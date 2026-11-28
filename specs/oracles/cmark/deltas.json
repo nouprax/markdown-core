@@ -176,6 +176,11 @@
             "note": "O9: image suffix syntax and its composed inline contexts are owned by dialect/links-and-images.md and the package fixtures; cmark keeps the suffix in alt content."
         },
         {
+            "id": "image-dimensions",
+            "input": "![img\f|20x30](/x)\n",
+            "note": "packages/markdown-core/tests/fixtures/regression.txt: a form feed before the pipe is no space, tab or line ending, so `20x30` is the image's dimensions; cmark keeps it in the alt text."
+        },
+        {
             "id": "spec-text-whitespace",
             "input": "[a](\n\u000b\n/u)\n",
             "note": "a vertical tab between two line endings: cmark reads a link."
@@ -244,6 +249,21 @@
             "id": "spec-text-whitespace",
             "input": ">  `\n*foo\\\n      with two lines.\n",
             "note": "Spaces at the beginning of the line after a hard line break are ignored (CommonMark 6.7); cmark keeps them on a lazy continuation line of a block quote, and the text drops them."
+        },
+        {
+            "id": "spec-text-whitespace",
+            "input": "```&#32;\njs\n```\n",
+            "note": "cmark decodes `&#32;` before trimming, so its info string is empty; the text trims first and keeps the space."
+        },
+        {
+            "id": "spec-text-whitespace",
+            "input": "```&#10;\t",
+            "note": "cmark decodes `&#10;` before trimming, so its info string is empty; the text trims first and keeps the line feed."
+        },
+        {
+            "id": "spec-text-whitespace",
+            "input": "```&#10;\\",
+            "note": "cmark decodes `&#10;` before trimming, so its info string is `\\`; the text trims first and keeps the line feed before it."
         },
         {
             "id": "topics",

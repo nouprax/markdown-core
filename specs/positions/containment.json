@@ -2,35 +2,11 @@
     "schemaVersion": 1,
     "script": "scripts/audit/check-scope-containment.mjs",
     "subject": "Two geometric invariants over every fixture example: a child's extent lies inside its parent's, and no two siblings claim the same byte.",
-    "purpose": "101 reviewed findings across fifty-five fixture inputs, with two causes: seventy-five inline notes that begin before their owning Citation, and twenty-six table-cell findings from empty/autocompleted cells and multiline/grid-cell rectangles. An inline note's Footnote covers ^[content] while its owning Citation covers only the content inside the brackets, so the note's range starts two bytes before its owner's. Empty/autocompleted cells point at the row byte where they were completed, which can also be the preceding cell's final byte (Q44). Multiline cell rectangles overlap when projected to linear source intervals, and rowspan scopes extend below the row that owns their anchor (P11). These are documented source-mapping semantics, not evidence that the parser consumed the same syntax twice.\n\nThe audit still checks containment and sibling ordering across every fixture, treating unscoped dump groups as transparent and independent owned fields as separate sequences. A new finding, a removed finding, or changed coordinates requires review. The ledger does not suppress geometry checks or establish that unrelated parser defects are absent.\n\nThe audit must remain independent of upstream output: cmark-gfm shared earlier emphasis and link scope defects with this engine, so upstream agreement alone could not detect them. No child relations are skipped for missing parent positions in the current corpus.",
+    "purpose": "142 reviewed findings across seventy-nine fixture inputs, with two causes: 123 inline notes that begin before their owning Citation, and nineteen table-cell findings from empty/autocompleted cells and multiline/grid-cell rectangles. An inline note's Footnote covers ^[content] while its owning Citation covers only the content inside the brackets, so the note's range starts two bytes before its owner's. Empty/autocompleted cells point at the row byte where they were completed, which can also be the preceding cell's final byte (Q44). Multiline cell rectangles overlap when projected to linear source intervals, and rowspan scopes extend below the row that owns their anchor (P11). These are documented source-mapping semantics, not evidence that the parser consumed the same syntax twice.\n\nThe audit still checks containment and sibling ordering across every fixture, treating unscoped dump groups as transparent and independent owned fields as separate sequences. A new finding, a removed finding, or changed coordinates requires review. The ledger does not suppress geometry checks or establish that unrelated parser defects are absent.\n\nThe audit must remain independent of upstream output: cmark-gfm shared earlier emphasis and link scope defects with this engine, so upstream agreement alone could not detect them. No child relations are skipped for missing parent positions in the current corpus.",
     "corpus": "every example in packages/markdown-core/tests/fixtures/*.txt",
     "expected": [
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:1266",
-            "input": "[^n]({.x} [^[note]]{.x} ^[note]{.x}\n\n[^n]: note\n",
-            "findings": [
-                {
-                    "nodePath": "0.0.2.0.0.0",
-                    "violation": "containment",
-                    "kind": "Footnote",
-                    "scope": "1:12..1:18",
-                    "parentKind": "Citation",
-                    "parentScope": "1:14..1:17",
-                    "closedBy": "unassigned"
-                },
-                {
-                    "nodePath": "0.0.4.0.0",
-                    "violation": "containment",
-                    "kind": "Footnote",
-                    "scope": "1:25..1:31",
-                    "parentKind": "Citation",
-                    "parentScope": "1:27..1:30",
-                    "closedBy": "unassigned"
-                }
-            ]
-        },
-        {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:2423",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:1072",
             "input": "[^n]({.x} \"[^[note]]{.x} ^[note]{.x}\n\n[^n]: note\n",
             "findings": [
                 {
@@ -49,6 +25,573 @@
                     "scope": "1:26..1:32",
                     "parentKind": "Citation",
                     "parentScope": "1:28..1:31",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5952",
+            "input": "[^n]({.x} [^[nWote]]{.x} ^[note]{.x}\n\n[^n]: note\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.2.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:12..1:19",
+                    "parentKind": "Citation",
+                    "parentScope": "1:14..1:18",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:26..1:32",
+                    "parentKind": "Citation",
+                    "parentScope": "1:28..1:31",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5984",
+            "input": "[^n]({.x} [^[note\t]]{.x} ^[note]{.x}\n\n[^n]: note\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.2.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:12..1:19",
+                    "parentKind": "Citation",
+                    "parentScope": "1:14..1:18",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:26..1:32",
+                    "parentKind": "Citation",
+                    "parentScope": "1:28..1:31",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:8797",
+            "input": "| Code | Link |\n| - | - |\n| `x`{#c .cell} | [x](/u){.link} |\n\\",
+            "findings": [
+                {
+                    "nodePath": "0.0.1.1.1",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "4:1..4:1",
+                    "previousKind": "TableCell",
+                    "previousScope": "4:1..4:1",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9369",
+            "input": "> [!Mixed]- **bold** *em* ~~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt[](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.22.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:119..1:127",
+                    "parentKind": "Citation",
+                    "parentScope": "1:121..1:126",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9430",
+            "input": "> [!Mixed]- **bold** *em* ~~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.22.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:118..1:126",
+                    "parentKind": "Citation",
+                    "parentScope": "1:120..1:125",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9721",
+            "input": "[@a x\\ ] [\\ @a] ^[@a\\\r ]^\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:17..2:2",
+                    "parentKind": "Citation",
+                    "parentScope": "1:19..2:0",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9883",
+            "input": "@d[^[>]] and @e [^1]\n\n[^1]: n\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.2.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:4..1:7",
+                    "parentKind": "Citation",
+                    "parentScope": "1:6..1:6",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10717",
+            "input": "[^a] ^[top [^a]]\n\n[^a]: ^[nested [^a]] [^b]\n[^b]: [^a]",
+            "findings": [
+                {
+                    "nodePath": "0.0.2.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:6..1:16",
+                    "parentKind": "Citation",
+                    "parentScope": "1:8..1:15",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.1.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "3:7..3:20",
+                    "parentKind": "Citation",
+                    "parentScope": "3:9..3:19",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10765",
+            "input": "^[see http://example.com] ^[https://example.com/a\\?q=1] ^[ftp://example.com/a] ^[www.example.com/a]\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.2.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:27..1:55",
+                    "parentKind": "Citation",
+                    "parentScope": "1:29..1:54",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:57..1:78",
+                    "parentKind": "Citation",
+                    "parentScope": "1:59..1:77",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.6.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:80..1:99",
+                    "parentKind": "Citation",
+                    "parentScope": "1:82..1:98",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10804",
+            "input": "^[see http://example.com] ^[https://example.com/a?q\\=1] ^[ftp://example.com/a] ^[www.example.com/a]\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.2.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:27..1:55",
+                    "parentKind": "Citation",
+                    "parentScope": "1:29..1:54",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:57..1:78",
+                    "parentKind": "Citation",
+                    "parentScope": "1:59..1:77",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.6.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:80..1:99",
+                    "parentKind": "Citation",
+                    "parentScope": "1:82..1:98",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10843",
+            "input": "^[http://example.com/a\\:]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10870",
+            "input": "^[http://example.com/a\\;]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10897",
+            "input": "^[http://example.com/a\\>]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10923",
+            "input": "^[http://example.com/a\\@]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10949",
+            "input": "^[http://example.com/a\\^]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10975",
+            "input": "^[http://example.com/a\\_]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11002",
+            "input": "^[http://example.com/a\\`]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11028",
+            "input": "^[http://example.com/a\\{]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11054",
+            "input": "^[http://example.com/a\\|]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11080",
+            "input": "^[http://example.com/a\\}]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11106",
+            "input": "^[http://example.com/a\\~]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:1..1:25",
+                    "parentKind": "Citation",
+                    "parentScope": "1:3..1:24",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.4.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:51..1:75",
+                    "parentKind": "Citation",
+                    "parentScope": "1:53..1:74",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:13634",
+            "input": "[^a\\\\ b^]{} ^[a\\ b] :d[^x^ ~y~]\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.2.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:13..1:19",
+                    "parentKind": "Citation",
+                    "parentScope": "1:15..1:18",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:14000",
+            "input": "aaa | bbb | ccc | ddd | eee\n:-- | --- | :-: | --- | -\n-:\nfff | ggg | hhh | iii | jjj\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.1.0.1",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "3:2..3:2",
+                    "previousKind": "TableCell",
+                    "previousScope": "3:1..3:2",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.1.0.2",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "3:2..3:2",
+                    "previousKind": "TableCell",
+                    "previousScope": "3:2..3:2",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.1.0.3",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "3:2..3:2",
+                    "previousKind": "TableCell",
+                    "previousScope": "3:2..3:2",
+                    "closedBy": "unassigned"
+                },
+                {
+                    "nodePath": "0.0.1.0.4",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "3:2..3:2",
+                    "previousKind": "TableCell",
+                    "previousScope": "3:2..3:2",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:15419",
+            "input": "| Code | Link |\n| - | - |\n| `x`{#c .cell} | [x](/u){.link} |\n\\\\",
+            "findings": [
+                {
+                    "nodePath": "0.0.1.1.1",
+                    "violation": "sibling-overlap",
+                    "kind": "TableCell",
+                    "scope": "4:2..4:2",
+                    "previousKind": "TableCell",
+                    "previousScope": "4:1..4:2",
                     "closedBy": "unassigned"
                 }
             ]
@@ -1180,6 +1723,21 @@
                     "scope": "3:2..3:2",
                     "previousKind": "TableCell",
                     "previousScope": "3:2..3:2",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/regression.txt:2459",
+            "input": "> [!Mixed]- **bold** *em* ~\u0000~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.22.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:119..1:127",
+                    "parentKind": "Citation",
+                    "parentScope": "1:121..1:126",
                     "closedBy": "unassigned"
                 }
             ]

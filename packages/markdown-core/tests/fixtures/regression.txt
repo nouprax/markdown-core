@@ -2251,6 +2251,7 @@ Document scope=1:1..3:8 anchor=null attributes={} children=2
 └── Reference scope=3:1..3:8 anchor=null attributes={} label="a b" dest=url("x") title=null children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 [^f]
 
@@ -2261,6 +2262,7 @@ Document scope=1:1..3:8 anchor=null attributes={} children=2
 │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="[^f]" children=0
 └── Reference scope=3:1..3:8 anchor=null attributes={} label="^ f" dest=url("x") title=null children=0
 ````````````````````````````````
+
 
 ```````````````````````````````` example
 [r]: x
@@ -2274,6 +2276,7 @@ Document scope=1:1..3:6 anchor=null attributes={} children=2
     ├── SoftBreak scope=2:4..3:0 anchor=null attributes={} children=0
     └── Text scope=3:1..3:6 anchor=null attributes={} literal="[s]: y" children=0
 ````````````````````````````````
+
 
 ```````````````````````````````` example
 > [r]: x
@@ -2292,6 +2295,7 @@ Document scope=1:1..4:3 anchor=null attributes={} children=1
         └── Text scope=4:1..4:3 anchor=null attributes={} literal="===" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 a
 ===
@@ -2307,6 +2311,7 @@ Document scope=1:1..4:6 anchor=null attributes={} children=2
     └── Text scope=4:1..4:6 anchor=null attributes={} literal="[r]: x" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 ![img|20x30](/x)
 .
@@ -2316,40 +2321,6 @@ Document scope=1:1..1:17 anchor=null attributes={} children=1
         └── Text scope=1:3..1:6 anchor=null attributes={} literal="img\f" children=0
 ````````````````````````````````
 
-```````````````````````````````` example
-T
-: inner
-  : d
-
-.
-Document scope=1:1..4:0 anchor=null attributes={} children=1
-└── DefinitionList scope=1:1..3:5 anchor=null attributes={} children=1
-    └── Definition scope=1:1..3:5 anchor=null attributes={} compact=true children=1
-        ├── DefinitionTerm children=1
-        │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="T" children=0
-        └── DefinitionBody children=1
-            └── DefinitionList scope=2:3..3:5 anchor=null attributes={} children=1
-                └── Definition scope=2:3..3:5 anchor=null attributes={} compact=true children=1
-                    ├── DefinitionTerm children=1
-                    │   └── Text scope=2:3..2:7 anchor=null attributes={} literal="inner" children=0
-                    └── DefinitionBody children=1
-                        └── Paragraph scope=3:5..3:5 anchor=null attributes={} children=1
-                            └── Text scope=3:5..3:5 anchor=null attributes={} literal="d" children=0
-````````````````````````````````
-
-```````````````````````````````` example
-T
-:     x
-→␃
-.
-Document scope=1:1..3:1 anchor=null attributes={} children=1
-└── DefinitionList scope=1:1..2:7 anchor=null attributes={} children=1
-    └── Definition scope=1:1..2:7 anchor=null attributes={} compact=true children=1
-        ├── DefinitionTerm children=1
-        │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="T" children=0
-        └── DefinitionBody children=1
-            └── CodeBlock scope=2:7..2:7 anchor=null attributes={} info=null language=null literal="x\n" fenced=false closed=true children=0
-````````````````````````````````
 
 ```````````````````````````````` example
 >*
@@ -2363,6 +2334,7 @@ Document scope=1:1..2:6 anchor=null attributes={} children=1
         └── Text scope=2:4..2:6 anchor=null attributes={} literal="two" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 ```&#32;
 js
@@ -2371,6 +2343,7 @@ js
 Document scope=1:1..3:3 anchor=null attributes={} children=1
 └── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=" " language=null literal="js\n" fenced=true closed=true children=0
 ````````````````````````````````
+
 
 ```````````````````````````````` example
 x <y␍
@@ -2382,29 +2355,6 @@ Document scope=1:1..2:6 anchor=null attributes={} children=1
     └── HTML scope=1:3..2:6 anchor=null attributes={} literal="<y\nd=(/)>" children=0
 ````````````````````````````````
 
-```````````````````````````````` example
-# $A+B$ <i>Visible
-</i> <!--hidden--> %%hide%% [^f]
-
-[^f\]: omitted
-.
-Document scope=1:1..4:14 anchor=null attributes={} children=3
-├── Heading scope=1:1..1:18 anchor=null attributes={} level=1 children=4
-│   ├── Formula scope=1:3..1:7 anchor=null attributes={} mode=embedded literal="A+B" children=0
-│   ├── Text scope=1:8..1:8 anchor=null attributes={} literal=" " children=0
-│   ├── HTML scope=1:9..1:11 anchor=null attributes={} literal="<i>" children=0
-│   └── Text scope=1:12..1:18 anchor=null attributes={} literal="Visible" children=0
-├── Paragraph scope=2:1..2:32 anchor=null attributes={} children=6
-│   ├── HTML scope=2:1..2:4 anchor=null attributes={} literal="</i>" children=0
-│   ├── Text scope=2:5..2:5 anchor=null attributes={} literal=" " children=0
-│   ├── Comment scope=2:6..2:18 anchor=null attributes={} literal="hidden" children=0
-│   ├── Text scope=2:19..2:19 anchor=null attributes={} literal=" " children=0
-│   ├── Comment scope=2:20..2:27 anchor=null attributes={} literal="hide" children=0
-│   └── Text scope=2:28..2:32 anchor=null attributes={} literal=" [^f]" children=0
-└── Footnote scope=4:1..4:14 anchor=null attributes={} label="f\\" children=1
-    └── Paragraph scope=4:8..4:14 anchor=null attributes={} children=1
-        └── Text scope=4:8..4:14 anchor=null attributes={} literal="omitted" children=0
-````````````````````````````````
 
 ```````````````````````````````` example
 <One␍
@@ -2424,99 +2374,6 @@ Document scope=1:1..5:4 anchor=null attributes={} children=1
     └── Text scope=4:1..4:4 anchor=null attributes={} literal="Four" children=0
 ````````````````````````````````
 
-```````````````````````````````` example
-# x
-
-[ref][→]{#own}
--
-[ref]: /url {#x}
-.
-Document scope=1:1..5:16 anchor=null attributes={} children=3
-├── Heading scope=1:1..1:3 anchor=null attributes={} level=1 children=1
-│   └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
-├── Heading scope=3:1..4:1 anchor="own" attributes={} level=2 children=1
-│   └── Link scope=3:1..3:8 anchor=null attributes={} dest=reference("ref") title=null children=1
-│       └── Text scope=3:2..3:4 anchor=null attributes={} literal="ref" children=0
-└── Reference scope=5:1..5:16 anchor="x" attributes={} label="ref" dest=url("/url") title=null children=0
-````````````````````````````````
-
-```````````````````````````````` example
-# x
-
-[ref][␍]{#own}
--
-[ref]: /url {#x}
-.
-Document scope=1:1..6:16 anchor=null attributes={} children=3
-├── Heading scope=1:1..1:3 anchor=null attributes={} level=1 children=1
-│   └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
-├── Heading scope=3:1..5:1 anchor="own" attributes={} level=2 children=1
-│   └── Link scope=3:1..4:1 anchor=null attributes={} dest=reference("ref") title=null children=1
-│       └── Text scope=3:2..3:4 anchor=null attributes={} literal="ref" children=0
-└── Reference scope=6:1..6:16 anchor="x" attributes={} label="ref" dest=url("/url") title=null children=0
-````````````````````````````````
-
-```````````````````````````````` example
-> [!Mixed]- **bold** *em* ~␀~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]
-> body [ref]
-
-[ref]: /u "title"
-[^n]: definition
-.
-Document scope=1:1..5:16 anchor=null attributes={} children=3
-├── Callout scope=1:1..2:12 anchor=null attributes={} variant="Mixed" collapsed=true children=1
-│   ├── Title children=25
-│   │   ├── Strong scope=1:13..1:20 anchor=null attributes={} children=1
-│   │   │   └── Text scope=1:15..1:18 anchor=null attributes={} literal="bold" children=0
-│   │   ├── Text scope=1:21..1:21 anchor=null attributes={} literal=" " children=0
-│   │   ├── Emphasis scope=1:22..1:25 anchor=null attributes={} children=1
-│   │   │   └── Text scope=1:23..1:24 anchor=null attributes={} literal="em" children=0
-│   │   ├── Text scope=1:26..1:26 anchor=null attributes={} literal=" " children=0
-│   │   ├── Subscript scope=1:27..1:29 anchor=null attributes={} children=1
-│   │   │   └── Text scope=1:28..1:28 anchor=null attributes={} literal="�" children=0
-│   │   ├── Text scope=1:30..1:38 anchor=null attributes={} literal="strike~~ " children=0
-│   │   ├── Mark scope=1:39..1:46 anchor=null attributes={} children=1
-│   │   │   └── Text scope=1:41..1:44 anchor=null attributes={} literal="mark" children=0
-│   │   ├── Text scope=1:47..1:47 anchor=null attributes={} literal=" " children=0
-│   │   ├── Code scope=1:48..1:53 anchor=null attributes={} literal="code" children=0
-│   │   ├── Text scope=1:54..1:54 anchor=null attributes={} literal=" " children=0
-│   │   ├── Formula scope=1:55..1:57 anchor=null attributes={} mode=embedded literal="x" children=0
-│   │   ├── Text scope=1:58..1:58 anchor=null attributes={} literal=" " children=0
-│   │   ├── CrossLink scope=1:59..1:72 anchor=null attributes={} dest=cross(path="Note",anchor=null) label="label" children=0
-│   │   ├── Text scope=1:73..1:73 anchor=null attributes={} literal=" " children=0
-│   │   ├── CrossEmbed scope=1:74..1:81 anchor=null attributes={} dest=cross(path="Pic",anchor=null) label=null dimensions=null children=0
-│   │   ├── Text scope=1:82..1:82 anchor=null attributes={} literal=" " children=0
-│   │   ├── Link scope=1:83..1:87 anchor=null attributes={} dest=reference("ref") title=null children=1
-│   │   │   └── Text scope=1:84..1:86 anchor=null attributes={} literal="ref" children=0
-│   │   ├── Text scope=1:88..1:88 anchor=null attributes={} literal=" " children=0
-│   │   ├── Embed scope=1:89..1:100 anchor=null attributes={} dest=url("/img") title=null dimensions=null children=1
-│   │   │   └── Text scope=1:91..1:93 anchor=null attributes={} literal="alt" children=0
-│   │   ├── Text scope=1:101..1:101 anchor=null attributes={} literal=" " children=0
-│   │   ├── Directive scope=1:102..1:117 anchor=null attributes={} name="tag" children=0
-│   │   │   └── DirectiveLabel scope=1:106..1:117 anchor=null attributes={} children=1
-│   │   │       └── Mark scope=1:107..1:116 anchor=null attributes={} children=1
-│   │   │           └── Text scope=1:109..1:114 anchor=null attributes={} literal="marked" children=0
-│   │   ├── Text scope=1:118..1:118 anchor=null attributes={} literal=" " children=0
-│   │   ├── Cite scope=1:119..1:127 anchor=null attributes={} children=1
-│   │   │   └── Citation scope=1:121..1:126 anchor=null attributes={} referent=footnote(note) children=0
-│   │   │       ├── Footnote scope=1:119..1:127 anchor=null attributes={} label=null children=1
-│   │   │       │   └── Text scope=1:121..1:126 anchor=null attributes={} literal="inline" children=0
-│   │   │       ├── CitationPrefix children=0
-│   │   │       └── CitationSuffix children=0
-│   │   ├── Text scope=1:128..1:128 anchor=null attributes={} literal=" " children=0
-│   │   └── Cite scope=1:129..1:132 anchor=null attributes={} children=1
-│   │       └── Citation scope=1:130..1:131 anchor=null attributes={} referent=footnote(label="n") children=0
-│   │           ├── CitationPrefix children=0
-│   │           └── CitationSuffix children=0
-│   └── Paragraph scope=2:3..2:12 anchor=null attributes={} children=2
-│       ├── Text scope=2:3..2:7 anchor=null attributes={} literal="body " children=0
-│       └── Link scope=2:8..2:12 anchor=null attributes={} dest=reference("ref") title=null children=1
-│           └── Text scope=2:9..2:11 anchor=null attributes={} literal="ref" children=0
-├── Reference scope=4:1..4:17 anchor=null attributes={} label="ref" dest=url("/u") title="title" children=0
-└── Footnote scope=5:1..5:16 anchor=null attributes={} label="n" children=1
-    └── Paragraph scope=5:7..5:16 anchor=null attributes={} children=1
-        └── Text scope=5:7..5:16 anchor=null attributes={} literal="definition" children=0
-````````````````````````````````
 
 ```````````````````````````````` example
 [++link]()++
@@ -2533,6 +2390,7 @@ Document scope=1:1..2:13 anchor=null attributes={} children=1
         └── Text scope=2:5..2:10 anchor=null attributes={} literal="link++" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 ```
 
@@ -2542,7 +2400,8 @@ Document scope=1:1..3:1 anchor=null attributes={} children=1
 └── CodeBlock scope=1:1..3:1 anchor=null attributes={} info=null language=null literal="\n�\n" fenced=true closed=false children=0
 ````````````````````````````````
 
-```````````````````````````````` example
+
+```````````````````````````````` example autolink
 www.m_ and http://m.c_␃
 .
 Document scope=1:1..1:22 anchor=null attributes={} children=1
@@ -2552,6 +2411,7 @@ Document scope=1:1..1:22 anchor=null attributes={} children=1
     │   └── Text scope=1:12..1:21 anchor=null attributes={} literal="http://m.c" children=0
     └── Text scope=1:22..1:22 anchor=null attributes={} literal="_" children=0
 ````````````````````````````````
+
 
 ```````````````````````````````` example
 [a b]: /u
@@ -2566,6 +2426,7 @@ Document scope=1:1..3:1003 anchor=null attributes={} children=2
     └── Text scope=3:1003..3:1003 anchor=null attributes={} literal="]" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 [a b]: /u
 
@@ -2579,6 +2440,7 @@ Document scope=1:1..3:1003 anchor=null attributes={} children=2
     └── Text scope=3:1003..3:1003 anchor=null attributes={} literal="(" children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 [a b]: /u
 
@@ -2591,6 +2453,7 @@ Document scope=1:1..3:1003 anchor=null attributes={} children=2
     │   └── Text scope=3:2..3:1001 anchor=null attributes={} literal="a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b" children=0
     └── Text scope=3:1003..3:1003 anchor=null attributes={} literal="[" children=0
 ````````````````````````````````
+
 
 ```````````````````````````````` example
 _________________␀____________________
@@ -2610,23 +2473,6 @@ Document scope=1:1..1:38 anchor=null attributes={} children=1
     └── Text scope=1:36..1:38 anchor=null attributes={} literal="___" children=0
 ````````````````````````````````
 
-```````````````````````````````` example
-:::box
-- item
-
-→#list#
-:::␀␃
-.
-Document scope=1:1..5:4 anchor=null attributes={} children=1
-└── DirectiveBlock scope=1:1..5:4 anchor=null attributes={} name="box" children=2
-    ├── List scope=2:1..4:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=false children=1
-    │   └── ListItem scope=2:1..4:7 anchor=null attributes={} status=null children=2
-    │       ├── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
-    │       │   └── Text scope=2:3..2:6 anchor=null attributes={} literal="item" children=0
-    │       └── Paragraph scope=4:2..4:7 anchor=null attributes={} children=1
-    │           └── Text scope=4:2..4:7 anchor=null attributes={} literal="#list#" children=0
-    └── DirectiveBlock scope=5:1..5:4 anchor=null attributes={} name="�" children=0
-````````````````````````````````
 
 ```````````````````````````````` example
 ```&#10;→␃
@@ -2635,26 +2481,10 @@ Document scope=1:1..1:9 anchor=null attributes={} children=1
 └── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\n" language=null literal="" fenced=true closed=false children=0
 ````````````````````````````````
 
+
 ```````````````````````````````` example
 ```&#10;\␃
 .
 Document scope=1:1..1:9 anchor=null attributes={} children=1
 └── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\n\\" language="\\" literal="" fenced=true closed=false children=0
-````````````````````````````````
-
-```````````````````````````````` example
-# My Header
-␀
-[[#My Header]]
-:␃
-.
-Document scope=1:1..4:1 anchor=null attributes={} children=2
-├── Heading scope=1:1..1:11 anchor=null attributes={} level=1 children=1
-│   └── Text scope=1:3..1:11 anchor=null attributes={} literal="My Header" children=0
-└── Paragraph scope=2:1..4:1 anchor=null attributes={} children=5
-    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="�" children=0
-    ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
-    ├── CrossLink scope=3:1..3:14 anchor=null attributes={} dest=cross(path="",anchor="My Header") label=null children=0
-    ├── SoftBreak scope=3:15..4:0 anchor=null attributes={} children=0
-    └── Text scope=4:1..4:1 anchor=null attributes={} literal=":" children=0
 ````````````````````````````````

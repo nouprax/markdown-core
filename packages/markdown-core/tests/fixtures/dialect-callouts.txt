@@ -1100,3 +1100,66 @@ Document scope=1:1..2:11 anchor=null attributes={} children=2
     └── Title children=1
         └── Text scope=2:11..2:11 anchor=null attributes={} literal="t" children=0
 ````````````````````````````````
+
+```````````````````````````````` example
+> [!Mixed]- **bold** *em* ~␀~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]
+> body [ref]
+
+[ref]: /u "title"
+[^n]: definition
+.
+Document scope=1:1..5:16 anchor=null attributes={} children=3
+├── Callout scope=1:1..2:12 anchor=null attributes={} variant="Mixed" collapsed=true children=1
+│   ├── Title children=25
+│   │   ├── Strong scope=1:13..1:20 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:15..1:18 anchor=null attributes={} literal="bold" children=0
+│   │   ├── Text scope=1:21..1:21 anchor=null attributes={} literal=" " children=0
+│   │   ├── Emphasis scope=1:22..1:25 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:23..1:24 anchor=null attributes={} literal="em" children=0
+│   │   ├── Text scope=1:26..1:26 anchor=null attributes={} literal=" " children=0
+│   │   ├── Subscript scope=1:27..1:29 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:28..1:28 anchor=null attributes={} literal="�" children=0
+│   │   ├── Text scope=1:30..1:38 anchor=null attributes={} literal="strike~~ " children=0
+│   │   ├── Mark scope=1:39..1:46 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:41..1:44 anchor=null attributes={} literal="mark" children=0
+│   │   ├── Text scope=1:47..1:47 anchor=null attributes={} literal=" " children=0
+│   │   ├── Code scope=1:48..1:53 anchor=null attributes={} literal="code" children=0
+│   │   ├── Text scope=1:54..1:54 anchor=null attributes={} literal=" " children=0
+│   │   ├── Formula scope=1:55..1:57 anchor=null attributes={} mode=embedded literal="x" children=0
+│   │   ├── Text scope=1:58..1:58 anchor=null attributes={} literal=" " children=0
+│   │   ├── CrossLink scope=1:59..1:72 anchor=null attributes={} dest=cross(path="Note",anchor=null) label="label" children=0
+│   │   ├── Text scope=1:73..1:73 anchor=null attributes={} literal=" " children=0
+│   │   ├── CrossEmbed scope=1:74..1:81 anchor=null attributes={} dest=cross(path="Pic",anchor=null) label=null dimensions=null children=0
+│   │   ├── Text scope=1:82..1:82 anchor=null attributes={} literal=" " children=0
+│   │   ├── Link scope=1:83..1:87 anchor=null attributes={} dest=reference("ref") title=null children=1
+│   │   │   └── Text scope=1:84..1:86 anchor=null attributes={} literal="ref" children=0
+│   │   ├── Text scope=1:88..1:88 anchor=null attributes={} literal=" " children=0
+│   │   ├── Embed scope=1:89..1:100 anchor=null attributes={} dest=url("/img") title=null dimensions=null children=1
+│   │   │   └── Text scope=1:91..1:93 anchor=null attributes={} literal="alt" children=0
+│   │   ├── Text scope=1:101..1:101 anchor=null attributes={} literal=" " children=0
+│   │   ├── Directive scope=1:102..1:117 anchor=null attributes={} name="tag" children=0
+│   │   │   └── DirectiveLabel scope=1:106..1:117 anchor=null attributes={} children=1
+│   │   │       └── Mark scope=1:107..1:116 anchor=null attributes={} children=1
+│   │   │           └── Text scope=1:109..1:114 anchor=null attributes={} literal="marked" children=0
+│   │   ├── Text scope=1:118..1:118 anchor=null attributes={} literal=" " children=0
+│   │   ├── Cite scope=1:119..1:127 anchor=null attributes={} children=1
+│   │   │   └── Citation scope=1:121..1:126 anchor=null attributes={} referent=footnote(note) children=0
+│   │   │       ├── Footnote scope=1:119..1:127 anchor=null attributes={} label=null children=1
+│   │   │       │   └── Text scope=1:121..1:126 anchor=null attributes={} literal="inline" children=0
+│   │   │       ├── CitationPrefix children=0
+│   │   │       └── CitationSuffix children=0
+│   │   ├── Text scope=1:128..1:128 anchor=null attributes={} literal=" " children=0
+│   │   └── Cite scope=1:129..1:132 anchor=null attributes={} children=1
+│   │       └── Citation scope=1:130..1:131 anchor=null attributes={} referent=footnote(label="n") children=0
+│   │           ├── CitationPrefix children=0
+│   │           └── CitationSuffix children=0
+│   └── Paragraph scope=2:3..2:12 anchor=null attributes={} children=2
+│       ├── Text scope=2:3..2:7 anchor=null attributes={} literal="body " children=0
+│       └── Link scope=2:8..2:12 anchor=null attributes={} dest=reference("ref") title=null children=1
+│           └── Text scope=2:9..2:11 anchor=null attributes={} literal="ref" children=0
+├── Reference scope=4:1..4:17 anchor=null attributes={} label="ref" dest=url("/u") title="title" children=0
+└── Footnote scope=5:1..5:16 anchor=null attributes={} label="n" children=1
+    └── Paragraph scope=5:7..5:16 anchor=null attributes={} children=1
+        └── Text scope=5:7..5:16 anchor=null attributes={} literal="definition" children=0
+````````````````````````````````
+
