@@ -106,7 +106,7 @@ fn reference(tokenizer: &Tokenizer, eol: usize) -> bool {
     // Whether found or not, the test ends well; a found one leaves events.
     scratch.attempt(State::Ok, State::Ok);
     scratch.run(
-        (tokenizer.point.index, 0),
+        (tokenizer.point.index, tokenizer.point.vs),
         (eol, 0),
         State::Next(StateName::Definition(definition::Step::Start)),
     );
