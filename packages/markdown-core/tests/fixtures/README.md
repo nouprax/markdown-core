@@ -9,9 +9,10 @@ tag (`table`, `footnotes`, `directive`, ...) classifies the example for the
 oracle corpora, which select `tagged` or `untagged` examples, and selects
 nothing; `disabled` is the one tag the runner acts on.
 
-Inputs write a tab as `→` (U+2192) and NUL as `␀` (U+2400). A `␃` (U+2403)
-ending the last input line means the input ends there, without a final line
-ending; every other input ends with one.
+Inputs write a tab as `→` (U+2192), NUL as `␀` (U+2400), and a carriage
+return as `␍` (U+240D). A `␃` (U+2403) ending the last input line means the
+input ends there, without a final line ending; every other input ends with
+one.
 
 `coverage.txt` is generated: the inputs of the minimal test set
 (`scripts/correctness/minimal.mjs --write`) that no other fixture holds. The

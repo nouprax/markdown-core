@@ -13,7 +13,7 @@ use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::util::stack::room;
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
-    classes::normalize_label,
+    classes::{normalize_label, whitespace},
     infer::{list_loose, table_align},
     properties,
     slice::{Position, Slice},
@@ -351,8 +351,12 @@ impl<'a> Compiler<'a> {
             let event = &self.events[index];
             if event.kind == EventKind::Exit {
                 // A blank line ends a block quote or a definition body: it
-                // is not inside it.
-                if matches!(event.name, Name::BlockQuote | Name::DefinitionBody) {
+                // is not inside it, nor is the whitespace before the end of
+                // a body.
+                if event.name == Name::DefinitionBody {
+                    return None;
+                }
+                if event.name == Name::BlockQuote {
                     break;
                 }
                 index = self.ahead[index];
@@ -842,20 +846,26 @@ impl<'a> Compiler<'a> {
                 })
                 .collect();
             if let (Some(first), Some(last)) = (parts.first(), parts.last()) {
-                // Attributes after the info take the spaces before them.
-                info = Some(
-                    self.string(*first, self.exits[*last] + 1)
-                        .trim_end_matches([' ', '\t'])
-                        .to_string(),
-                );
+                // Attributes after the info take the spaces before them:
+                // the written ones, as the string is trimmed before it is
+                // decoded (CommonMark 4.5).
+                let written = &self.bytes[self.start(*first)..self.end(*last)];
+                let spaces = written.len()
+                    - written
+                        .iter()
+                        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+                        .map_or(0, |at| at + 1);
+                let mut string = self.string(*first, self.exits[*last] + 1);
+                string.truncate(string.len() - spaces);
+                info = Some(string);
             }
         }
-        let language = info.as_ref().map(|info| {
+        let language = info.as_ref().and_then(|info| {
             info.trim_start_matches([' ', '\t'])
                 .split([' ', '\t'])
                 .next()
-                .unwrap_or("")
-                .to_string()
+                .filter(|word| !word.is_empty())
+                .map(str::to_string)
         });
         let closed = self
             .inside(index)
@@ -1013,7 +1023,10 @@ impl<'a> Compiler<'a> {
                     // A body ends with its last line, the whitespace after
                     // its marker included; a whitespace-only line after it
                     // is not its own.
-                    let (_, last) = self.last(child);
+                    let content = self.block_content(child);
+                    // Its last block's end: a block in it, as a nested
+                    // list, may hold the line ending after its last line.
+                    let last = content.last().map_or_else(|| self.last(child).1, Node::end);
                     let inside = self.inside(child);
                     let marker = inside
                         .iter()
@@ -1023,7 +1036,7 @@ impl<'a> Compiler<'a> {
                         .filter(|space| self.name(**space) == Name::SpaceOrTab)
                         .map_or(last, |space| self.end(*space));
                     end = end.max(last).max(lead);
-                    bodies.push(self.block_content(child));
+                    bodies.push(content);
                 }
                 _ => {}
             }
@@ -1113,6 +1126,9 @@ impl<'a> Compiler<'a> {
                 Name::BlankLineEnding if found.is_some() => {
                     found = Some(event.point.index);
                 }
+                // The whitespace before a container's marker is not the
+                // line's own.
+                Name::SpaceOrTab if line_stop(self.bytes, self.end(at)) != self.end(at) => {}
                 Name::SpaceOrTab if ended => {
                     if self.events[self.exits[at]].point.column - event.point.column < size {
                         break;
@@ -1780,8 +1796,11 @@ impl<'a> Compiler<'a> {
         let mut literal = String::new();
         for child in self.inside(index) {
             let name = self.name(child);
-            if name == data || name == Name::LineEnding {
+            if name == data {
                 literal.push_str(&self.value(child));
+            } else if name == Name::LineEnding {
+                // A literal's line ends are line feeds, as in a block's.
+                literal.push('\n');
             }
         }
         literal
@@ -2235,7 +2254,7 @@ fn label_dimensions(label: &str, pipes: Pipes) -> Option<(&str, usize, Dimension
         None => ("", label),
     };
     let width = cut.map_or(0, |(before, after)| after - before);
-    if rest.ends_with(|c: char| c.is_ascii_whitespace()) {
+    if rest.ends_with(whitespace) {
         return None;
     }
     let (across, height) = match tail.split_once('x') {

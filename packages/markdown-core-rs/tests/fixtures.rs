@@ -49,7 +49,8 @@ fn load(text: &str) -> Vec<Example> {
                     line: start,
                     markdown: ended(&markdown)
                         .replace('\u{2192}', "\t")
-                        .replace('\u{2400}', "\0"),
+                        .replace('\u{2400}', "\0")
+                        .replace('\u{240D}', "\r"),
                     expected: expected.replace('\u{2192}', "\t"),
                 });
             }

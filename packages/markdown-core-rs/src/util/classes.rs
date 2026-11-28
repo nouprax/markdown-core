@@ -36,8 +36,8 @@ fn fold(char: char) -> Option<&'static str> {
     core::str::from_utf8(&FOLD_IMAGES[offset..offset + size]).ok()
 }
 
-/// Whether `byte` is whitespace for label normalization.
-fn label_space(char: char) -> bool {
+/// Whether `char` is whitespace: a space, tab, or line ending.
+pub fn whitespace(char: char) -> bool {
     matches!(char, ' ' | '\t' | '\n' | '\r')
 }
 
@@ -47,7 +47,7 @@ pub fn normalize_label(value: &str) -> String {
     let mut result = String::new();
     let mut space = false;
     for char in value.chars() {
-        if label_space(char) {
+        if whitespace(char) {
             space = !result.is_empty();
             continue;
         }

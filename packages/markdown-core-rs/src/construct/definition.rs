@@ -25,7 +25,7 @@
 //!
 //! Definitions match to references through identifiers.
 //! To match, both labels must be equal after normalizing with
-//! [`normalize_identifier`][normalize_identifier].
+//! [`normalize_label`][normalize_label].
 //! One definition can match to multiple references.
 //! Multiple definitions with the same, normalized, identifier are ignored: the
 //! first definition is preferred.
@@ -96,7 +96,7 @@
 //! [label]: crate::construct::parts::label
 //! [label_end]: crate::construct::label_end
 //! [title]: crate::construct::parts::title
-//! [normalize_identifier]: crate::util::normalize_identifier
+//! [normalize_label]: crate::util::classes::normalize_label
 //! [html_a]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
 //! [html_img]: https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element
 
@@ -107,7 +107,7 @@ use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::{
-    normalize_identifier::normalize_identifier,
+    classes::normalize_label,
     skip,
     slice::{Position, Slice},
 };
@@ -298,7 +298,7 @@ fn after_whitespace(tokenizer: &mut Tokenizer, end: usize) -> State {
             // It is more likely that it wastes precious time.
             tokenizer.definitions.links.push(
                 // Note: we don’t care about virtual spaces, so `as_str` is fine.
-                normalize_identifier(
+                normalize_label(
                     Slice::from_position(
                         tokenizer.parse_state.bytes,
                         &Position::from_exit_event(&tokenizer.events, end),

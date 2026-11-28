@@ -85,11 +85,12 @@ if (process.argv.includes("--write") && !differ.length) {
     for (const index of chosen) {
         const { input } = results[index];
         if (held.has(input)) continue;
-        // The fixture form: tabs as U+2192, NUL as U+2400, and U+2403 for an
-        // input without a final line ending.
+        // The fixture form: tabs as U+2192, NUL as U+2400, carriage returns
+        // as U+240D, and U+2403 for an input without a final line ending.
         const written = (input.endsWith("\n") ? input : `${input}\u2403\n`)
             .replace(/\t/g, "\u2192")
-            .replace(/\0/g, "\u2400");
+            .replace(/\0/g, "\u2400")
+            .replace(/\r/g, "\u240D");
         const dump = execFileSync(c, [], { input, encoding: "utf8", maxBuffer: 1 << 28 });
         blocks.push(`${fence} example\n${written}.\n${dump}${fence}\n`);
     }

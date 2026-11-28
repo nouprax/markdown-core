@@ -34,16 +34,21 @@ export function readExamples(root, relativePath, { includeExampleNumber = false 
         let end = cursor + 1;
         for (; end < lines.length && !lines[end].startsWith(FENCE); end++);
         if (attributes !== "disabled") {
-            // The fixtures write tabs as U+2192 and NUL as U+2400 so they
-            // survive editing; U+2403 ending the last line means the input
-            // ends there, without a final line ending.
+            // The fixtures write tabs as U+2192, NUL as U+2400 and carriage
+            // returns as U+240D so they survive editing; U+2403 ending the
+            // last line means the input ends there, without a final line
+            // ending.
             cases.push({
                 ...(includeExampleNumber ? { example } : {}),
                 source: `${relativePath}:${String(i + 1)}`,
                 attributes,
                 tags: attributes === "" ? [] : attributes.split(/\s+/),
                 gfmExtension: headings.some((title) => /\(extension\)$/.test(title)),
-                input: `${body.join("\n").replace(/→/g, "\t").replace(/␀/g, "\0")}\n`.replace(/␃\n$/, "")
+                input: `${body.join("\n")}\n`
+                    .replace(/→/g, "\t")
+                    .replace(/␀/g, "\0")
+                    .replace(/␍/g, "\r")
+                    .replace(/␃\n$/, "")
             });
         }
         i = end;

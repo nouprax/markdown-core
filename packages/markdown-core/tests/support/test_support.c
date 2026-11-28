@@ -65,8 +65,9 @@ static int ts_buffer_append(ts_buffer *buffer, const char *text, size_t length) 
     return 0;
 }
 
-/* Replaces the U+2192 arrow used by spec fixtures with a real tab, and the
- * U+2400 symbol for null with a NUL byte. */
+/* Replaces the U+2192 arrow used by spec fixtures with a real tab, the
+ * U+2400 symbol for null with a NUL byte, and the U+240D symbol for carriage
+ * return with a carriage return. */
 static char *ts_replace_arrows(const char *text, size_t length, size_t *out_length) {
     ts_buffer buffer = {NULL, 0, 0};
     size_t i = 0;
@@ -80,6 +81,12 @@ static char *ts_replace_arrows(const char *text, size_t length, size_t *out_leng
         } else if (i + 2 < length && (unsigned char)text[i] == 0xE2 && (unsigned char)text[i + 1] == 0x90 &&
                    (unsigned char)text[i + 2] == 0x80) {
             if (ts_buffer_append(&buffer, "", 1) != 0) {
+                goto fail;
+            }
+            i += 3;
+        } else if (i + 2 < length && (unsigned char)text[i] == 0xE2 && (unsigned char)text[i + 1] == 0x90 &&
+                   (unsigned char)text[i + 2] == 0x8D) {
+            if (ts_buffer_append(&buffer, "\r", 1) != 0) {
                 goto fail;
             }
             i += 3;

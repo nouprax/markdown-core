@@ -29,7 +29,7 @@
 //!
 //! Definitions match to calls through identifiers.
 //! To match, both labels must be equal after normalizing with
-//! [`normalize_identifier`][].
+//! [`normalize_label`][].
 //! One definition can match to multiple calls.
 //! Multiple definitions with the same, normalized, identifier are ignored: the
 //! first definition is preferred.
@@ -164,6 +164,7 @@
 //! [html_p]: https://html.spec.whatwg.org/multipage/grouping-content.html#the-p-element
 //! [html_section]: https://html.spec.whatwg.org/multipage/sections.html#the-section-element
 //! [html_sup]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-sub-and-sup-elements
+//! [`normalize_label`]: crate::util::classes::normalize_label
 
 use crate::construct::blank_line;
 use crate::construct::parts::space_or_tab::{
@@ -173,8 +174,8 @@ use crate::event::{Content, Link, Name};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::{
+    classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, TAB_SIZE},
-    normalize_identifier::normalize_identifier,
     skip,
     slice::{Position, Slice},
 };
@@ -323,7 +324,7 @@ fn label_after(tokenizer: &mut Tokenizer) -> State {
             );
 
             // Note: we don’t care about virtual spaces, so `as_str` is fine.
-            let id = normalize_identifier(
+            let id = normalize_label(
                 Slice::from_position(
                     tokenizer.parse_state.bytes,
                     &Position::from_exit_event(&tokenizer.events, end),

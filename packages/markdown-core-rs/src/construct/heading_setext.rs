@@ -72,8 +72,8 @@
 
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
-use crate::construct::{block_identifier, parts};
-use crate::event::{Content, Event, Kind, Link, Name};
+use crate::construct::{block_identifier, content, parts};
+use crate::event::{Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -103,46 +103,93 @@ fn start(tokenizer: &mut Tokenizer) -> State {
             .name,
         )
     };
-    if !tokenizer.lazy
-        && !tokenizer.pierce
-        // Require a paragraph before, or an underline, which this line
-        // does not continue when it is a thematic break.
-        && (before == Some(Name::Content)
-            || (before == Some(Name::HeadingSetextUnderline) && !rule(tokenizer)))
-    {
-        tokenizer.enter(Name::HeadingSetextUnderline);
+    if tokenizer.lazy || tokenizer.pierce || before != Some(Name::Content) {
+        return State::Nok;
+    }
+    // Content of definitions alone has no paragraph to underline: the line
+    // is the next line of that content, and so starts its paragraph
+    // (CommonMark 4.3, 4.7).
+    if shaped(tokenizer) && barren(tokenizer) {
+        return State::Redo(StateName::Content(content::Step::ChunkStart));
+    }
+    tokenizer.enter(Name::HeadingSetextUnderline);
 
-        if matches!(tokenizer.current, Some(b'\t' | b' ')) {
-            tokenizer.attempt(
-                State::Next(StateName::HeadingSetext(Step::Before)),
-                State::Nok,
-            );
-            State::Redo(space_or_tab_min_max(0, TAB_SIZE - 1))
-        } else {
-            State::Redo(StateName::HeadingSetext(Step::Before))
-        }
+    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
+        tokenizer.attempt(
+            State::Next(StateName::HeadingSetext(Step::Before)),
+            State::Nok,
+        );
+        State::Redo(space_or_tab_min_max(0, TAB_SIZE - 1))
     } else {
-        State::Nok
+        State::Redo(StateName::HeadingSetext(Step::Before))
     }
 }
 
-/// Whether the line from here is three or more `-` and the spaces or tabs
-/// after them: a thematic break, which only a paragraph's underline is.
-fn rule(tokenizer: &Tokenizer) -> bool {
+/// Whether the line from here is an underline: one run of `-` or of `=`
+/// between spaces and tabs.
+fn shaped(tokenizer: &Tokenizer) -> bool {
     let bytes = tokenizer.parse_state.bytes;
     let mut index = tokenizer.point.index;
     while matches!(bytes.get(index), Some(b' ' | b'\t')) {
         index += 1;
     }
-    let start = index;
-    while bytes.get(index) == Some(&b'-') {
+    let Some(&marker @ (b'-' | b'=')) = bytes.get(index) else {
+        return false;
+    };
+    while bytes.get(index) == Some(&marker) {
         index += 1;
     }
-    let dashes = index - start;
     while matches!(bytes.get(index), Some(b' ' | b'\t')) {
         index += 1;
     }
-    dashes >= 3 && matches!(bytes.get(index), None | Some(b'\n' | b'\r'))
+    matches!(bytes.get(index), None | Some(b'\n' | b'\r'))
+}
+
+/// Whether the content that the events end in holds definitions alone: its
+/// chunks, joined as the content resolver joins them, tokenized as content
+/// make no paragraph.
+fn barren(tokenizer: &Tokenizer) -> bool {
+    let events = &tokenizer.events;
+    let mut enters = vec![];
+    let mut index = events.len();
+    while index > 0 {
+        index -= 1;
+        match events[index].name {
+            Name::LineEnding | Name::SpaceOrTab => {}
+            Name::Content if events[index].kind == Kind::Exit => {
+                index -= 1;
+                enters.push(index);
+            }
+            _ => break,
+        }
+    }
+    let Some(&first) = enters.last() else {
+        return false;
+    };
+    // A definition starts with its label.
+    if tokenizer.parse_state.bytes.get(events[first].point.index) != Some(&b'[') {
+        return false;
+    }
+    let mut content = Tokenizer::new(events[first].point.clone(), tokenizer.parse_state);
+    let mut state = State::Next(StateName::Content(content::Step::DefinitionBefore));
+    for (place, &enter) in enters.iter().rev().enumerate() {
+        if place > 0 {
+            content.define_skip(events[enter].point.clone());
+        }
+        // A chunk takes the line ending after it, but the last.
+        let end = if place + 1 < enters.len() && events[enter + 2].name == Name::LineEnding {
+            &events[enter + 3].point
+        } else {
+            &events[enter + 1].point
+        };
+        let start = &events[enter].point;
+        state = content.push((start.index, start.vs), (end.index, end.vs), state);
+    }
+    content.flush(state, false);
+    !content
+        .events
+        .iter()
+        .any(|event| event.name == Name::Paragraph)
 }
 
 /// After optional whitespace, at `-` or `=`.
@@ -213,9 +260,6 @@ fn after(tokenizer: &mut Tokenizer) -> State {
 /// Resolve heading (setext).
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut enter = skip::to(&tokenizer.events, 0, &[Name::HeadingSetextUnderline]);
-    // A paragraph an underline was moved into opens where the underline did:
-    // its old enter, which the map removes, and its new one.
-    let mut moved: Option<(usize, usize)> = None;
 
     while enter < tokenizer.events.len() {
         let exit = skip::to(
@@ -224,7 +268,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             &[Name::HeadingSetextUnderline],
         );
 
-        // Find paragraph before
+        // An underline is only made after content that makes a paragraph.
         let paragraph_exit_before = skip::opt_back(
             &tokenizer.events,
             enter - 1,
@@ -235,88 +279,31 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 Name::BlockQuotePrefix,
             ],
         );
+        debug_assert_eq!(
+            tokenizer.events[paragraph_exit_before].name,
+            Name::Paragraph,
+            "expected a paragraph before an underline"
+        );
+        let paragraph_enter = skip::to_back(
+            &tokenizer.events,
+            paragraph_exit_before - 1,
+            &[Name::Paragraph],
+        );
 
-        // There’s a paragraph before: this is a setext heading.
-        if tokenizer.events[paragraph_exit_before].name == Name::Paragraph {
-            let mut paragraph_enter = skip::to_back(
-                &tokenizer.events,
-                paragraph_exit_before - 1,
-                &[Name::Paragraph],
-            );
-            if let Some((old, new)) = moved {
-                if paragraph_enter == old {
-                    paragraph_enter = new;
-                }
-            }
+        // A heading has no block identifier.
+        block_identifier::restore(tokenizer, paragraph_enter, paragraph_exit_before);
+        // Change types of Enter:Paragraph, Exit:Paragraph.
+        tokenizer.events[paragraph_enter].name = Name::HeadingSetextText;
+        tokenizer.events[paragraph_exit_before].name = Name::HeadingSetextText;
 
-            // A heading has no block identifier.
-            block_identifier::restore(tokenizer, paragraph_enter, paragraph_exit_before);
-            // Change types of Enter:Paragraph, Exit:Paragraph.
-            tokenizer.events[paragraph_enter].name = Name::HeadingSetextText;
-            tokenizer.events[paragraph_exit_before].name = Name::HeadingSetextText;
-
-            // Add Enter:HeadingSetext, Exit:HeadingSetext.
-            let mut heading_enter = tokenizer.events[paragraph_enter].clone();
-            heading_enter.name = Name::HeadingSetext;
-            tokenizer.map.add(paragraph_enter, 0, vec![heading_enter]);
-            let mut heading_exit = tokenizer.events[exit].clone();
-            heading_exit.name = Name::HeadingSetext;
-            tokenizer.map.add(exit + 1, 0, vec![heading_exit]);
-            tail(tokenizer, paragraph_exit_before);
-        } else {
-            // There’s a following paragraph, move this underline inside it.
-            if exit + 3 < tokenizer.events.len()
-                && tokenizer.events[exit + 1].name == Name::LineEnding
-                && tokenizer.events[exit + 3].name == Name::Paragraph
-            {
-                // Swap type, HeadingSetextUnderline:Enter -> Paragraph:Enter.
-                tokenizer.events[enter].name = Name::Paragraph;
-                // Swap type, LineEnding -> Data.
-                tokenizer.events[exit + 1].name = Name::Data;
-                tokenizer.events[exit + 2].name = Name::Data;
-                // Move new data (was line ending) back to include whole line,
-                // and link data together.
-                tokenizer.events[exit + 1].point = tokenizer.events[enter].point.clone();
-                tokenizer.events[exit + 1].link = Some(Link {
-                    previous: None,
-                    next: Some(exit + 4),
-                    content: Content::Text,
-                });
-                tokenizer.events[exit + 4].link.as_mut().unwrap().previous = Some(exit + 1);
-                // Remove *including* HeadingSetextUnderline:Exit, until the line ending.
-                tokenizer.map.add(enter + 1, exit - enter, vec![]);
-                // Remove old Paragraph:Enter.
-                tokenizer.map.add(exit + 3, 1, vec![]);
-                moved = Some((exit + 3, enter));
-            } else {
-                // Swap type.
-                tokenizer.events[enter].name = Name::Paragraph;
-                tokenizer.events[exit].name = Name::Paragraph;
-                // Replace what’s inside the underline (whitespace, sequence).
-                tokenizer.map.add(
-                    enter + 1,
-                    exit - enter - 1,
-                    vec![
-                        Event {
-                            name: Name::Data,
-                            kind: Kind::Enter,
-                            point: tokenizer.events[enter].point.clone(),
-                            link: Some(Link {
-                                previous: None,
-                                next: None,
-                                content: Content::Text,
-                            }),
-                        },
-                        Event {
-                            name: Name::Data,
-                            kind: Kind::Exit,
-                            point: tokenizer.events[exit].point.clone(),
-                            link: None,
-                        },
-                    ],
-                );
-            }
-        }
+        // Add Enter:HeadingSetext, Exit:HeadingSetext.
+        let mut heading_enter = tokenizer.events[paragraph_enter].clone();
+        heading_enter.name = Name::HeadingSetext;
+        tokenizer.map.add(paragraph_enter, 0, vec![heading_enter]);
+        let mut heading_exit = tokenizer.events[exit].clone();
+        heading_exit.name = Name::HeadingSetext;
+        tokenizer.map.add(exit + 1, 0, vec![heading_exit]);
+        tail(tokenizer, paragraph_exit_before);
 
         enter = skip::to(&tokenizer.events, exit + 1, &[Name::HeadingSetextUnderline]);
     }

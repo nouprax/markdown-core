@@ -29,7 +29,7 @@
 //! interpreting the text provided between the first, implicit, label (`x`).
 //! To match, the effective label of the reference must be equal to the label
 //! of the definition after normalizing with
-//! [`normalize_identifier`][].
+//! [`normalize_label`][].
 //!
 //! Importantly, while the label of a full reference *can* include [string][string]
 //! content, and in case of collapsed and shortcut references even [text][]
@@ -173,7 +173,7 @@
 //! [label_start_footnote]: crate::construct::label_start_footnote
 //! [definition]: crate::construct::definition
 //! [autolink]: crate::construct::autolink
-//! [normalize_identifier]: crate::util::normalize_identifier::normalize_identifier
+//! [normalize_label]: crate::util::classes::normalize_label
 //! [html_a]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
 //! [html_img]: https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element
 //! [html_sup]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-sub-and-sup-elements
@@ -187,8 +187,8 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Shut, Tokenizer};
 use crate::util::{
+    classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
-    normalize_identifier::normalize_identifier,
     skip,
     slice::{Position, Slice},
 };
@@ -345,7 +345,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
         || body.iter().filter(|byte| *byte & 0xC0 != 0x80).count() > LINK_REFERENCE_SIZE_MAX;
     // We don’t care about virtual spaces, so `indices` and `as_str` are fine.
     let mut id = (!over).then(|| {
-        normalize_identifier(
+        normalize_label(
             Slice::from_indices(tokenizer.parse_state.bytes, indices.0, indices.1).as_str(),
         )
     });
@@ -873,7 +873,7 @@ fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
         .definitions
         .links
         // We don’t care about virtual spaces, so `as_str` is fine.
-        .contains(&normalize_identifier(
+        .contains(&normalize_label(
             Slice::from_position(
                 tokenizer.parse_state.bytes,
                 &Position::from_exit_event(
