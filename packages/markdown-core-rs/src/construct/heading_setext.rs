@@ -166,8 +166,14 @@ fn barren(tokenizer: &Tokenizer) -> bool {
     let Some(&first) = enters.last() else {
         return false;
     };
-    // A definition starts with its label.
-    if tokenizer.parse_state.bytes.get(events[first].point.index) != Some(&b'[') {
+    // A definition starts with its label, after the spaces and tabs that a
+    // chunk can start with.
+    let bytes = tokenizer.parse_state.bytes;
+    let mut index = events[first].point.index;
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'[') {
         return false;
     }
     let mut content = Tokenizer::new(events[first].point.clone(), tokenizer.parse_state);
