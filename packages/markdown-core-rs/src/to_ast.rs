@@ -1304,7 +1304,8 @@ impl<'a> Compiler<'a> {
     // Strings.
 
     /// The decoded value of the string content in events `from..to`. The
-    /// whitespace that starts a line is the block's, not the string's.
+    /// whitespace that starts a line is the block's, not the string's, and
+    /// every line ending is a line feed, as in a literal.
     fn string(&self, from: usize, to: usize) -> String {
         let mut value = String::new();
         let mut index = from;
@@ -1319,8 +1320,12 @@ impl<'a> Compiler<'a> {
                     _ if at_line_start && (prefix(name) || name == Name::SpaceOrTab) => {
                         index = self.exits[index];
                     }
-                    Name::Data | Name::SpaceOrTab | Name::LineEnding => {
+                    Name::Data | Name::SpaceOrTab => {
                         value.push_str(self.text(index));
+                        index = self.exits[index];
+                    }
+                    Name::LineEnding => {
+                        value.push('\n');
                         index = self.exits[index];
                     }
                     Name::CharacterEscape => {
