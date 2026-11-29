@@ -2441,6 +2441,7 @@ Paragraph(Inside)|Content(DefinitionBefore)
 Paragraph(Inside)|HeadingSetext(Before)
 Paragraph(Inside)|Paragraph(Inside)
 Paragraph(Inside)|Paragraph(LineStart)
+Paragraph(Inside)|SpaceOrTab(Start(Options))
 Paragraph(Inside)|String(Start)
 Paragraph(Inside)|Text(Before)
 Paragraph(LineStart)#other
@@ -5051,10 +5052,12 @@ code 13395
 code 13396
 code 1340
 code 13400
+code 13401
 code 13405
 code 13406
 code 1341
 code 13410
+code 13411
 code 13413
 code 13414
 code 13417
@@ -5200,10 +5203,12 @@ code 13680
 code 13682
 code 13683
 code 13684
+code 13685
 code 13686
 code 13687
 code 13688
 code 13689
+code 13690
 code 13694
 code 13695
 code 13699
@@ -5214,6 +5219,7 @@ code 13702
 code 13703
 code 13708
 code 1371
+code 13710
 code 13711
 code 13712
 code 13713
@@ -7154,6 +7160,7 @@ code 17050
 code 17051
 code 17052
 code 17053
+code 17054
 code 17055
 code 17056
 code 17057
@@ -7907,6 +7914,7 @@ code 3665
 code 3667
 code 3668
 code 3670
+code 3678
 code 3679
 code 3680
 code 3682
@@ -8106,7 +8114,9 @@ code 4060
 code 4063
 code 4065
 code 4066
+code 4067
 code 4068
+code 4069
 code 4070
 code 4071
 code 4073

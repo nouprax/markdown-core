@@ -172,7 +172,8 @@ fn fixtures() {
 /// A line ending is a line feed, a carriage return or both (spec 2.1): each
 /// fixture example with its line feeds written as carriage returns, or as
 /// both, dumps as it does with line feeds, but for the endings in
-/// literals.
+/// literals (so an example whose dump already holds a carriage return is
+/// left out).
 #[test]
 fn returns() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../markdown-core/tests/fixtures");
@@ -194,6 +195,11 @@ fn returns() {
             }
             let document = markdown_core::parse(&case.markdown);
             let expected = markdown_core::dump::dump(&document, &case.markdown);
+            // A carriage return the source makes by reference, as `&#xD;`,
+            // is not told from an ending once endings are mapped back.
+            if expected.contains("\\r") {
+                continue;
+            }
             for eol in ["\r", "\r\n"] {
                 total += 1;
                 let source = case.markdown.replace('\n', eol);

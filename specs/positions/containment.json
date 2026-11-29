@@ -6,7 +6,7 @@
     "corpus": "every example in packages/markdown-core/tests/fixtures/*.txt",
     "expected": [
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:1072",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:1008",
             "input": "[^n]({.x} \"[^[note]]{.x} ^[note]{.x}\n\n[^n]: note\n",
             "findings": [
                 {
@@ -30,7 +30,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5952",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5833",
             "input": "[^n]({.x} [^[nWote]]{.x} ^[note]{.x}\n\n[^n]: note\n",
             "findings": [
                 {
@@ -54,7 +54,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5984",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:5865",
             "input": "[^n]({.x} [^[note\t]]{.x} ^[note]{.x}\n\n[^n]: note\n",
             "findings": [
                 {
@@ -78,7 +78,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:8797",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:8678",
             "input": "| Code | Link |\n| - | - |\n| `x`{#c .cell} | [x](/u){.link} |\n\\",
             "findings": [
                 {
@@ -93,22 +93,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9369",
-            "input": "> [!Mixed]- **bold** *em* ~~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt[](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
-            "findings": [
-                {
-                    "nodePath": "0.0.0.22.0.0",
-                    "violation": "containment",
-                    "kind": "Footnote",
-                    "scope": "1:119..1:127",
-                    "parentKind": "Citation",
-                    "parentScope": "1:121..1:126",
-                    "closedBy": "unassigned"
-                }
-            ]
-        },
-        {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9430",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9229",
             "input": "> [!Mixed]- **bold** *em* ~~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
             "findings": [
                 {
@@ -123,7 +108,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9721",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9520",
             "input": "[@a x\\ ] [\\ @a] ^[@a\\\r ]^\n",
             "findings": [
                 {
@@ -138,7 +123,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9883",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:9682",
             "input": "@d[^[>]] and @e [^1]\n\n[^1]: n\n",
             "findings": [
                 {
@@ -153,7 +138,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10717",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10516",
             "input": "[^a] ^[top [^a]]\n\n[^a]: ^[nested [^a]] [^b]\n[^b]: [^a]",
             "findings": [
                 {
@@ -177,7 +162,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10765",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10564",
             "input": "^[see http://example.com] ^[https://example.com/a\\?q=1] ^[ftp://example.com/a] ^[www.example.com/a]\n",
             "findings": [
                 {
@@ -219,7 +204,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10804",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10603",
             "input": "^[see http://example.com] ^[https://example.com/a?q\\=1] ^[ftp://example.com/a] ^[www.example.com/a]\n",
             "findings": [
                 {
@@ -261,7 +246,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10843",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10642",
             "input": "^[http://example.com/a\\:]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -285,7 +270,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10870",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10669",
             "input": "^[http://example.com/a\\;]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -309,7 +294,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10897",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10696",
             "input": "^[http://example.com/a\\>]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -333,7 +318,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10923",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10722",
             "input": "^[http://example.com/a\\@]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -357,7 +342,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10949",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10748",
             "input": "^[http://example.com/a\\^]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -381,7 +366,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10975",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10774",
             "input": "^[http://example.com/a\\_]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -405,7 +390,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11002",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10801",
             "input": "^[http://example.com/a\\`]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -429,7 +414,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11028",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10827",
             "input": "^[http://example.com/a\\{]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -453,7 +438,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11054",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10853",
             "input": "^[http://example.com/a\\|]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -477,7 +462,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11080",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10879",
             "input": "^[http://example.com/a\\}]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -501,7 +486,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:11106",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:10905",
             "input": "^[http://example.com/a\\~]b] http://example.com/a] ^[http://example.com/a\\\\] tail\n",
             "findings": [
                 {
@@ -525,7 +510,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:13634",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:13433",
             "input": "[^a\\\\ b^]{} ^[a\\ b] :d[^x^ ~y~]\n",
             "findings": [
                 {
@@ -540,7 +525,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:14000",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:13753",
             "input": "aaa | bbb | ccc | ddd | eee\n:-- | --- | :-: | --- | -\n-:\nfff | ggg | hhh | iii | jjj\n",
             "findings": [
                 {
@@ -582,7 +567,7 @@
             ]
         },
         {
-            "source": "packages/markdown-core/tests/fixtures/coverage.txt:15419",
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:15138",
             "input": "| Code | Link |\n| - | - |\n| `x`{#c .cell} | [x](/u){.link} |\n\\\\",
             "findings": [
                 {
@@ -592,6 +577,21 @@
                     "scope": "4:2..4:2",
                     "previousKind": "TableCell",
                     "previousScope": "4:1..4:2",
+                    "closedBy": "unassigned"
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/coverage.txt:16541",
+            "input": "> [!Mixed]- **bold** *em* ~~strike~~ ==mark== `code` $x$ [[Note|label]] :![[Pic]] [ref] ![alt[](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.22.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:120..1:128",
+                    "parentKind": "Citation",
+                    "parentScope": "1:122..1:127",
                     "closedBy": "unassigned"
                 }
             ]
@@ -647,6 +647,21 @@
                     "parentKind": "Citation",
                     "parentScope": "1:120..1:125",
                     "closedBy": "4.5: an inline note's Footnote covers ^[content] while its owning Citation covers only the content inside the brackets (canonical-ast.md), so the note begins two bytes before its owner."
+                }
+            ]
+        },
+        {
+            "source": "packages/markdown-core/tests/fixtures/dialect-callouts.txt:1104",
+            "input": "> [!Mixed]- **bold** *em* ~\u0000~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
+            "findings": [
+                {
+                    "nodePath": "0.0.0.22.0.0",
+                    "violation": "containment",
+                    "kind": "Footnote",
+                    "scope": "1:119..1:127",
+                    "parentKind": "Citation",
+                    "parentScope": "1:121..1:126",
+                    "closedBy": "unassigned"
                 }
             ]
         },
@@ -1723,21 +1738,6 @@
                     "scope": "3:2..3:2",
                     "previousKind": "TableCell",
                     "previousScope": "3:2..3:2",
-                    "closedBy": "unassigned"
-                }
-            ]
-        },
-        {
-            "source": "packages/markdown-core/tests/fixtures/regression.txt:2459",
-            "input": "> [!Mixed]- **bold** *em* ~\u0000~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]\n> body [ref]\n\n[ref]: /u \"title\"\n[^n]: definition\n",
-            "findings": [
-                {
-                    "nodePath": "0.0.0.22.0.0",
-                    "violation": "containment",
-                    "kind": "Footnote",
-                    "scope": "1:119..1:127",
-                    "parentKind": "Citation",
-                    "parentScope": "1:121..1:126",
                     "closedBy": "unassigned"
                 }
             ]
