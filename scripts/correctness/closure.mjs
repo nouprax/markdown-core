@@ -6,11 +6,11 @@
 // alphabet (`alphabet.mjs`) and its keywords. The pool starts as the
 // fixture inputs and takes, in a fixed order, every edit that reaches a new
 // transition; it is closed when a round takes none. Then every transition
-// the pool reaches (cover.mjs: a step after a step) is reached by an input
-// that no single edit of a pool
-// input improves on.
+// the pool reaches (cover.mjs: a step after a step of Rust, or a coverage
+// guard of C, the oracle) is reached by an input that no single edit of a
+// pool input improves on.
 //
-// `node scripts/correctness/closure.mjs [--rounds N] [--seeds N] [--out FILE] [--resume]`
+// `node scripts/correctness/closure.mjs [--rounds N] [--seeds N] [--more FILE] [--out FILE] [--resume]`
 // writes the pool, each input with the transitions only it reached when taken,
 // and, while the closure runs, where it is: `--resume` goes on from there,
 // with the same binary (a parser change moves the transitions, so a closure
@@ -20,7 +20,7 @@ import { availableParallelism } from "node:os";
 import { dirname } from "node:path";
 import { representatives, words } from "./alphabet.mjs";
 import { createHash } from "node:crypto";
-import { build, fixtures, number, start, transitions } from "./cover.mjs";
+import { build, buildC, fixtures, number, startBoth, transitions } from "./cover.mjs";
 
 const flag = (name, fallback) => {
     const at = process.argv.indexOf(name);
@@ -50,7 +50,8 @@ function edits(input) {
 }
 
 const binary = build();
-const made = createHash("sha256").update(readFileSync(binary)).digest("hex");
+const driver = buildC();
+const made = createHash("sha256").update(readFileSync(binary)).update(readFileSync(driver)).digest("hex");
 const workers = availableParallelism();
 const chunk = 4000;
 
@@ -63,7 +64,7 @@ async function each(inputs, take) {
     let next = 0;
     for (let index = 0; index < chunks.length; index += 1) {
         while (next < chunks.length && next < index + workers) {
-            pending.set(next, start(binary, chunks[next]));
+            pending.set(next, startBoth(binary, driver, chunks[next]));
             next += 1;
         }
         const done = await pending.get(index);
@@ -114,6 +115,8 @@ if (process.argv.includes("--resume") && existsSync(out)) {
     );
 } else {
     const seeds = fixtures().slice(0, Number(flag("--seeds", "Infinity")));
+    // More seeds, as a JSON list of inputs: those a fuzzer found, say.
+    if (flag("--more")) seeds.push(...JSON.parse(readFileSync(flag("--more"), "utf8")));
     await each(seeds, (done) => done.forEach((result) => offer(result, undefined)));
     console.log(`seeds: ${pool.length} inputs, ${reached.size} transitions`);
     frontier = pool.map((_, index) => index);

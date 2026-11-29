@@ -1,7 +1,7 @@
 // The minimal test set: from the closure pool (`closure.mjs`), a smallest
 // set of inputs, by greedy set cover, that reaches every transition the pool
-// reaches; then the C parser and the Rust parser compared on it, past the
-// registered departures.
+// reaches, of Rust and of C (`cover.mjs` `buildC`); then the C parser and the
+// Rust parser compared on it, past the registered departures.
 //
 // `node scripts/correctness/minimal.mjs [--pool FILE] [--out FILE]` writes
 // the set, and lists the inputs where the parsers differ. With `--write`, it
@@ -14,7 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readExamples } from "../shared/fixture-corpus.mjs";
-import { build, fixtures, record, run, transitions } from "./cover.mjs";
+import { build, buildC, fixtures, record, runBoth, transitions } from "./cover.mjs";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const flag = (name, fallback) => {
@@ -24,8 +24,9 @@ const flag = (name, fallback) => {
 const { closed, pool } = JSON.parse(readFileSync(flag("--pool", "build/closure/pool.json"), "utf8"));
 const out = flag("--out", "build/closure/minimal.json");
 
-const results = run(
+const results = runBoth(
     build(),
+    buildC(),
     pool.map((entry) => entry.input)
 );
 
@@ -101,7 +102,10 @@ if (process.argv.includes("--write") && !differ.length) {
             `no fixture reaches. Generated; the dumps are C's, reviewed like any other.\n\n` +
             blocks.join("\n")
     );
-    const edges = [...new Set(results.flatMap(({ edges }) => [...edges]))].map((edge) => transitions[edge]);
+    // The guards of C choose the set; the crate's record is of Rust alone.
+    const edges = [...new Set(results.flatMap(({ edges }) => [...edges]))]
+        .map((edge) => transitions[edge])
+        .filter((edge) => !edge.startsWith("c "));
     writeFileSync(record, `${edges.sort().join("\n")}\n`);
     console.log(`wrote ${blocks.length} examples to coverage.txt, ${edges.length} transitions to tests/edges.txt`);
 }

@@ -40,6 +40,80 @@ export function build() {
     return join(target, host, "release/markdown-core");
 }
 
+/// Build the C parser with clang's coverage guards, and the driver that
+/// reports them (`c-guards.c`); return the path of the driver. C is the
+/// oracle, so the closure keeps an input that reaches a guard of C no input
+/// reached before, as it keeps one that reaches a new transition of Rust.
+export function buildC() {
+    const dir = join(repo, "build/c-guards");
+    execFileSync(
+        "cmake",
+        [
+            "-S",
+            repo,
+            "-B",
+            dir,
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_C_FLAGS=-fsanitize-coverage=trace-pc-guard",
+            "-DMARKDOWN_CORE_TESTS=OFF",
+            "-DMARKDOWN_CORE_SHARED=OFF"
+        ],
+        { stdio: "ignore" }
+    );
+    execFileSync("cmake", ["--build", dir, "--parallel"], { stdio: "ignore" });
+    const driver = join(dir, "c-guards");
+    execFileSync("clang", [
+        "-O2",
+        "-I",
+        join(repo, "packages/markdown-core/include"),
+        join(repo, "scripts/correctness/c-guards.c"),
+        join(dir, "packages/markdown-core/elements/libmarkdown-core.a"),
+        "-o",
+        driver
+    ]);
+    return driver;
+}
+
+/// The guards of C each of `inputs` reaches, as transitions `c <guard>`.
+function guards(out, inputs) {
+    const lines = out.toString().split("\n");
+    return inputs.map(
+        (_, index) =>
+            new Set(
+                lines[index]
+                    .trim()
+                    .split(" ")
+                    .filter(Boolean)
+                    .map((guard) => number(`c ${guard}`))
+            )
+    );
+}
+
+/// As [`run`][], with the guards of C (`buildC`) among the transitions.
+export function runBoth(binary, driver, inputs) {
+    const both = guards(execFileSync(driver, [], { input: batch(inputs), maxBuffer: 1 << 30 }), inputs);
+    return run(binary, inputs).map((result, index) => ({
+        ...result,
+        edges: new Set([...result.edges, ...both[index]])
+    }));
+}
+
+/// As [`start`][], with the guards of C (`buildC`) among the transitions.
+export async function startBoth(binary, driver, inputs) {
+    const [results, { stdout }] = await Promise.all([
+        start(binary, inputs),
+        new Promise((resolve, reject) => {
+            const child = execFile(driver, [], { maxBuffer: 1 << 30, encoding: "buffer" }, (error, stdout) =>
+                error ? reject(error) : resolve({ stdout })
+            );
+            child.stdin.end(batch(inputs));
+        })
+    ]);
+    const both = guards(stdout, inputs);
+    return results.map((result, index) => ({ ...result, edges: new Set([...result.edges, ...both[index]]) }));
+}
+
 /// The records of a batch: a byte count, a line ending, and that many bytes.
 function records(out) {
     const found = [];
