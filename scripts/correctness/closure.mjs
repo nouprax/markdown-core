@@ -115,9 +115,14 @@ if (process.argv.includes("--resume") && existsSync(out)) {
     );
 } else {
     const seeds = fixtures().slice(0, Number(flag("--seeds", "Infinity")));
-    // More seeds, as a JSON list of inputs: those a fuzzer found, say.
-    if (flag("--more")) seeds.push(...JSON.parse(readFileSync(flag("--more"), "utf8")));
     await each(seeds, (done) => done.forEach((result) => offer(result, undefined)));
+    // More inputs, as a JSON list: those a fuzzer found, say. Shortest
+    // first, each is taken only when it reaches a transition the pool does
+    // not.
+    if (flag("--more")) {
+        const more = JSON.parse(readFileSync(flag("--more"), "utf8")).sort((a, b) => a.length - b.length);
+        await each(more, (done) => done.forEach((result) => offer(result, null)));
+    }
     console.log(`seeds: ${pool.length} inputs, ${reached.size} transitions`);
     frontier = pool.map((_, index) => index);
 }

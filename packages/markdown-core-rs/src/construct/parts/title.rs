@@ -70,9 +70,9 @@ pub struct Title {
 
 /// Start of title.
 ///
-/// A quoted title that the end of its content leaves open closes at its last
-/// escaped closing marker instead, the backslash before it literal, as the
-/// reference implementations of `CommonMark` read `"\"`.
+/// A title that its content leaves open, or that holds a `(` unescaped in
+/// parentheses, closes at its last escaped closing marker instead, the
+/// backslash before it literal, as cmark reads `"\"` and `(\)`.
 ///
 /// ```markdown
 /// > | "a"
@@ -187,8 +187,7 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
     }
 }
 
-/// At the end of the content, the title open: leave the escaped closing
-/// markers read for [`rerun`].
+/// The title fails: leave the escaped closing markers read for [`rerun`].
 fn fail(tokenizer: &mut Tokenizer, title: Title) -> State {
     tokenizer.mark = title.escapes;
     State::Nok
@@ -218,7 +217,7 @@ fn inside(tokenizer: &mut Tokenizer, title: Title) -> State {
         State::Redo(StateName::Title(Step::AtBreak(title)))
     } else if title.close == b')' && tokenizer.current == Some(b'(') {
         // A parenthesized title holds a `(` only escaped.
-        State::Nok
+        fail(tokenizer, title)
     } else {
         let next = if tokenizer.current == Some(b'\\') {
             Step::Escape(title)
@@ -237,7 +236,7 @@ fn inside(tokenizer: &mut Tokenizer, title: Title) -> State {
 ///      ^
 /// ```
 fn escape(tokenizer: &mut Tokenizer, mut title: Title) -> State {
-    if title.close != b')' && tokenizer.current == Some(title.close) {
+    if tokenizer.current == Some(title.close) {
         title.escapes += 1;
         if title.escapes == title.stop {
             return State::Redo(StateName::Title(Step::Inside(title)));
