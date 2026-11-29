@@ -208,7 +208,9 @@ fn sequence_open(tokenizer: &mut Tokenizer, mut fence: Fence) -> State {
         fence.size += 1;
         tokenizer.consume();
         State::Next(StateName::RawFlow(Step::SequenceOpen { fence }))
-    } else if fence.size < CODE_FENCED_SEQUENCE_SIZE_MIN {
+    } else if fence.size < CODE_FENCED_SEQUENCE_SIZE_MIN
+        || (fence.marker == b'`' && ticked(tokenizer))
+    {
         State::Nok
     } else {
         let next = StateName::RawFlow(Step::InfoBefore { fence });
@@ -221,6 +223,15 @@ fn sequence_open(tokenizer: &mut Tokenizer, mut fence: Fence) -> State {
             State::Redo(next)
         }
     }
+}
+
+/// Whether the rest of the line holds a grave accent: the info string of a
+/// grave accent fence, attributes included, holds none (`CommonMark` 4.5).
+fn ticked(tokenizer: &Tokenizer) -> bool {
+    tokenizer.parse_state.bytes[tokenizer.point.index..]
+        .iter()
+        .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
+        .any(|byte| *byte == b'`')
 }
 
 /// In opening fence, after the sequence (and optional whitespace), before info.
@@ -304,17 +315,10 @@ fn info(tokenizer: &mut Tokenizer, fence: Fence) -> State {
             tokenizer.consume();
             State::Next(StateName::RawFlow(Step::FieldEscape { fence, meta: false }))
         }
-        Some(byte) => {
-            // This looks like code (text).
-            // Note: no reason to check for `~`, because 3 of them can‘t be
-            // used as strikethrough in text.
-            if fence.marker == byte && byte == b'`' {
-                tokenizer.concrete = false;
-                State::Nok
-            } else {
-                tokenizer.consume();
-                State::Next(StateName::RawFlow(Step::Info { fence }))
-            }
+        // A grave accent fence has none on its line (`ticked`).
+        Some(_) => {
+            tokenizer.consume();
+            State::Next(StateName::RawFlow(Step::Info { fence }))
         }
     }
 }
@@ -379,17 +383,10 @@ fn meta(tokenizer: &mut Tokenizer, fence: Fence) -> State {
             tokenizer.consume();
             State::Next(StateName::RawFlow(Step::FieldEscape { fence, meta: true }))
         }
-        Some(byte) => {
-            // This looks like code (text).
-            // Note: no reason to check for `~`, because 3 of them can‘t be
-            // used as strikethrough in text.
-            if fence.marker == byte && byte == b'`' {
-                tokenizer.concrete = false;
-                State::Nok
-            } else {
-                tokenizer.consume();
-                State::Next(StateName::RawFlow(Step::Meta { fence }))
-            }
+        // A grave accent fence has none on its line (`ticked`).
+        Some(_) => {
+            tokenizer.consume();
+            State::Next(StateName::RawFlow(Step::Meta { fence }))
         }
     }
 }
@@ -449,7 +446,7 @@ fn field_byte(tokenizer: &mut Tokenizer, fence: Fence, meta: bool) -> State {
 /// ```
 fn field_escape(tokenizer: &mut Tokenizer, fence: Fence, meta: bool) -> State {
     match tokenizer.current {
-        Some(byte) if byte.is_ascii_punctuation() && !(byte == b'`' && fence.marker == b'`') => {
+        Some(byte) if byte.is_ascii_punctuation() => {
             tokenizer.consume();
             State::Next(field_step(fence, meta))
         }

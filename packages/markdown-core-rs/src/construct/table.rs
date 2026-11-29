@@ -665,7 +665,7 @@ fn head_delimiter_nok(_tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn body_row_start(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer.lazy {
+    if tokenizer.lazy || celless(tokenizer) {
         State::Nok
     } else {
         tokenizer.enter(Name::TableRow);
@@ -685,6 +685,16 @@ fn body_row_start(tokenizer: &mut Tokenizer) -> State {
             _ => State::Redo(StateName::Table(Step::BodyRowBreak)),
         }
     }
+}
+
+/// Whether the line from here is a pipe alone between spaces and tabs: a
+/// row of no cells, which is no row (as cmark-gfm reads it).
+fn celless(tokenizer: &Tokenizer) -> bool {
+    let mut rest = tokenizer.parse_state.bytes[tokenizer.point.index..]
+        .iter()
+        .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
+        .filter(|byte| !matches!(byte, b'\t' | b' '));
+    rest.next() == Some(&b'|') && rest.next().is_none()
 }
 
 /// At break in table body row.
