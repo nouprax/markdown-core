@@ -1163,3 +1163,24 @@ Document scope=1:1..5:16 anchor=null attributes={} children=3
         └── Text scope=5:7..5:16 anchor=null attributes={} literal="definition" children=0
 ````````````````````````````````
 
+```````````````````````````````` example
+> [!note] `x{#y k=`}
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:20 anchor=null attributes={} variant="note" collapsed=null children=0
+    └── Title children=2
+        ├── Code scope=1:11..1:19 anchor=null attributes={} literal="x{#y k=" children=0
+        └── Text scope=1:20..1:20 anchor=null attributes={} literal="}" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> [!note] @{a}
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:14 anchor=null attributes={} variant="note" collapsed=null children=0
+    └── Title children=1
+        └── Cite scope=1:11..1:14 anchor=null attributes={} children=1
+            └── Citation scope=1:11..1:14 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+                ├── CitationPrefix children=0
+                └── CitationSuffix children=0
+````````````````````````````````

@@ -48,61 +48,19 @@ pub fn list_loose(
         } else {
             balance -= 1;
 
-            if balance == 1 && event.name == Name::BlankLineEnding {
-                // Blank line directly after item, which is just a prefix.
-                //
-                // ```markdown
-                // > | -␊
-                //      ^
-                //   | - a
-                // ```
-                let mut at_bare_list_item = false;
-                // Blank line at block quote prefix:
-                //
-                // ```markdown
-                // > | * >␊
-                //        ^
-                //   | * a
-                // ```
-                let mut at_bare_block_quote = false;
-
-                // List.
-                let mut before = index - 2;
-
-                if events[before].name == Name::ListItem {
-                    before -= 1;
-
-                    if matches!(
-                        events[before].name,
-                        Name::SpaceOrTab | Name::ContainerIndent
-                    ) {
-                        before -= 2;
-                    }
-
-                    // A quote that holds only its prefix, or a container
-                    // directive only its opening fence, through the bare
-                    // containers in it.
-                    let mut at = before;
-                    while matches!(events[at].name, Name::BlockQuote | Name::DirectiveContainer)
-                        && events[at].kind == Kind::Exit
-                    {
-                        at -= 1;
-                        if matches!(
-                            events[at].name,
-                            Name::BlockQuotePrefix | Name::DirectiveContainerFence
-                        ) {
-                            at_bare_block_quote = true;
-                            break;
-                        }
-                    }
-                    if !at_bare_block_quote && events[before].name == Name::ListItemPrefix {
-                        at_bare_list_item = true;
-                    }
-                }
-
-                if !at_bare_list_item && !at_bare_block_quote {
-                    blank = true;
-                }
+            // The line ending of a line that holds something of an item,
+            // which is not blank: a bare item, a quote that holds only its
+            // prefix, a list in it that ended on the line.
+            //
+            // ```markdown
+            // > | -␊
+            //      ^
+            // > | * >␊
+            //        ^
+            //   | - a
+            // ```
+            if balance == 1 && event.name == Name::BlankLineEnding && !filled(events, index - 2) {
+                blank = true;
             }
 
             // Done.
@@ -147,44 +105,20 @@ pub fn list_item_loose(events: &[Event], exits: &[usize], mut index: usize) -> b
             balance -= 1;
 
             if balance == 1 && event.name == Name::BlankLineEnding {
-                // Blank line directly after a prefix:
+                // The line ending of a line that holds something of the
+                // item, which is not blank: its prefix, or a container in
+                // it that ended on the line.
                 //
                 // ```markdown
                 // > | -␊
                 //      ^
-                //   |   a
-                // ```
-                let mut at_prefix = false;
-
-                // List item.
-                let mut before = index - 2;
-
-                if matches!(
-                    events[before].name,
-                    Name::SpaceOrTab | Name::ContainerIndent
-                ) {
-                    before -= 2;
-                }
-
-                if events[before].name == Name::ListItemPrefix {
-                    at_prefix = true;
-                }
-
-                // The line ending of a line that a quote or a container
-                // directive in the item ended on, which is not blank:
-                //
-                // ```markdown
                 // > | - >␊
+                //        ^
+                // > | - -␊
                 //        ^
                 //   |   a
                 // ```
-                let enter = &events[index - 1];
-                let ended = &events[index - 2];
-                let inner = ended.kind == Kind::Exit
-                    && matches!(ended.name, Name::BlockQuote | Name::DirectiveContainer)
-                    && ended.point.line == enter.point.line;
-
-                if !at_prefix && !inner {
+                if !filled(events, index - 2) {
                     blank = true;
                 }
             }
@@ -199,6 +133,46 @@ pub fn list_item_loose(events: &[Event], exits: &[usize], mut index: usize) -> b
     }
 
     false
+}
+
+/// Whether the line of the event at `index`, back to the line ending
+/// before it, holds something of the list or item those events are directly
+/// in: anything but whitespace, the prefixes of the quotes around it, and
+/// the containers in it themselves.
+pub fn filled(events: &[Event], mut index: usize) -> bool {
+    // How deep in the containers in it the walk is, and in how many quotes
+    // of them, whose prefixes are theirs.
+    let mut depth = 0usize;
+    let mut quotes = 0usize;
+    loop {
+        let event = &events[index];
+        match event.name {
+            Name::LineEnding | Name::BlankLineEnding => return false,
+            Name::SpaceOrTab | Name::ContainerIndent => {}
+            Name::BlockQuotePrefix | Name::BlockQuoteMarker if quotes == 0 => {}
+            Name::BlockQuote
+            | Name::DirectiveContainer
+            | Name::ListOrdered
+            | Name::ListUnordered
+            | Name::ListItem => {
+                let quote = usize::from(event.name == Name::BlockQuote);
+                if event.kind == Kind::Exit {
+                    depth += 1;
+                    quotes += quote;
+                } else if depth == 0 {
+                    return false;
+                } else {
+                    depth -= 1;
+                    quotes -= quote;
+                }
+            }
+            _ => return true,
+        }
+        if index == 0 {
+            return false;
+        }
+        index -= 1;
+    }
 }
 
 /// Whether a token directly in a list item is none of its blocks.

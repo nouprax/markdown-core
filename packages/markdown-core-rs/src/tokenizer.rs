@@ -388,8 +388,9 @@ pub struct Tokenizer<'a> {
     ///
     /// Used when tokenizing [document content][crate::construct::document].
     pub term: Option<usize>,
-    /// An index a construct's check leaves for the attempt after it: where
-    /// the check found its construct ends.
+    /// An index a construct's check or failed attempt leaves for the attempt
+    /// after it: where the check found its construct ends, or what the
+    /// attempt read.
     pub mark: usize,
     /// Whether this is the text of a table cell, where each `\\|` is a `|`
     /// before the text is read.

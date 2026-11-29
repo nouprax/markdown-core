@@ -61,15 +61,49 @@ pub struct Title {
     close: u8,
     /// Whether data before connects to the next data.
     connect: bool,
+    /// The escaped closing markers read so far.
+    escapes: usize,
+    /// The escaped closing marker that closes instead, its backslash
+    /// literal, counted from 1: 0 for none.
+    stop: usize,
 }
 
 /// Start of title.
+///
+/// A quoted title that the end of its content leaves open closes at its last
+/// escaped closing marker instead, the backslash before it literal, as the
+/// reference implementations of `CommonMark` read `"\"`.
 ///
 /// ```markdown
 /// > | "a"
 ///     ^
 /// ```
 fn start(tokenizer: &mut Tokenizer, names: Names) -> State {
+    tokenizer.attempt(State::Ok, State::Next(StateName::Title(Step::Rerun(names))));
+    State::Redo(StateName::Title(Step::Open(names, 0)))
+}
+
+/// After a title that the end of its content left open.
+///
+/// ```markdown
+/// > | "a\"
+///     ^
+/// ```
+fn rerun(tokenizer: &mut Tokenizer, names: Names) -> State {
+    match tokenizer.mark {
+        0 => State::Nok,
+        stop => State::Redo(StateName::Title(Step::Open(names, stop))),
+    }
+}
+
+/// At the opening marker.
+///
+/// ```markdown
+/// > | "a"
+///     ^
+/// ```
+fn open(tokenizer: &mut Tokenizer, names: Names, stop: usize) -> State {
+    tokenizer.mark = 0;
     match tokenizer.current {
         Some(marker @ (b'"' | b'\'' | b'(')) => {
             tokenizer.enter(names.whole);
@@ -80,6 +114,8 @@ fn start(tokenizer: &mut Tokenizer, names: Names) -> State {
                 names,
                 close: if marker == b'(' { b')' } else { marker },
                 connect: false,
+                escapes: 0,
+                stop,
             })))
         }
         _ => State::Nok,
@@ -121,7 +157,7 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
         } else if byte == b'\n' {
             tokenizer.attempt(
                 State::Next(StateName::Title(Step::AfterEol(title))),
-                State::Nok,
+                State::Next(StateName::Title(Step::Fail(title))),
             );
             State::Redo(space_or_tab_eol_with_options(Options {
                 content: Some(Content::String),
@@ -147,8 +183,15 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
             State::Redo(StateName::Title(Step::Inside(title)))
         }
     } else {
-        State::Nok
+        fail(tokenizer, title)
     }
+}
+
+/// At the end of the content, the title open: leave the escaped closing
+/// markers read for [`rerun`].
+fn fail(tokenizer: &mut Tokenizer, title: Title) -> State {
+    tokenizer.mark = title.escapes;
+    State::Nok
 }
 
 /// In title, after whitespace.
@@ -193,7 +236,13 @@ fn inside(tokenizer: &mut Tokenizer, title: Title) -> State {
 /// > | "a\*b"
 ///      ^
 /// ```
-fn escape(tokenizer: &mut Tokenizer, title: Title) -> State {
+fn escape(tokenizer: &mut Tokenizer, mut title: Title) -> State {
+    if title.close != b')' && tokenizer.current == Some(title.close) {
+        title.escapes += 1;
+        if title.escapes == title.stop {
+            return State::Redo(StateName::Title(Step::Inside(title)));
+        }
+    }
     match tokenizer.current {
         Some(b'"' | b'\'' | b'(' | b')' | b'\\') => {
             tokenizer.consume();
@@ -207,6 +256,9 @@ fn escape(tokenizer: &mut Tokenizer, title: Title) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start(Names),
+    Rerun(Names),
+    Open(Names, usize),
+    Fail(Title),
     Lead(Title),
     AfterEol(Title),
     AtBreak(Title),
@@ -224,6 +276,9 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start(names) => start(tokenizer, names),
+        Step::Rerun(names) => rerun(tokenizer, names),
+        Step::Open(names, last) => open(tokenizer, names, last),
+        Step::Fail(title) => fail(tokenizer, title),
         Step::Lead(title) => lead(tokenizer, title),
         Step::AfterEol(title) => after_eol(title),
         Step::AtBreak(title) => at_break(tokenizer, title),

@@ -288,14 +288,19 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
             State::Redo(StateName::Formula(Step::Close { form, size: 0 }))
         }
         Some(b'$') => {
-            // A `$` closer is not after whitespace, and a body that starts
-            // with a backtick ends with another one.
-            let fits = form == Form::Dollars
-                || (!white(tokenizer.previous)
-                    && (!seen.tick || (seen.size > 1 && tokenizer.previous == Some(b'`'))));
-            if fits {
+            // A `$` closer is not after whitespace; at the first one, a body
+            // that starts with a backtick ends with another one, or the
+            // formula is none.
+            if form == Form::Dollars || !white(tokenizer.previous) {
+                let wrapped = form == Form::Dollars
+                    || !seen.tick
+                    || (seen.size > 1 && tokenizer.previous == Some(b'`'));
                 tokenizer.attempt(
-                    State::Next(StateName::Formula(Step::Done)),
+                    if wrapped {
+                        State::Next(StateName::Formula(Step::Done))
+                    } else {
+                        State::Nok
+                    },
                     State::Next(StateName::Formula(Step::Skip { form, seen })),
                 );
                 State::Redo(StateName::Formula(Step::Close { form, size: 0 }))

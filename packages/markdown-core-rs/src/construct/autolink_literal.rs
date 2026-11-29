@@ -361,11 +361,15 @@ fn www_prefix_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
 ///         ^
 /// ```
 fn www_prefix_after(tokenizer: &mut Tokenizer) -> State {
-    // If there is *anything*, we can link.
-    if tokenizer.current.is_none() {
-        State::Nok
-    } else {
-        State::Ok
+    // If there is *anything*, we can link: the whitespace that ends the text
+    // is none, as cmark-gfm strips it.
+    match tokenizer.current {
+        None => State::Nok,
+        Some(b'\t' | b' ') => {
+            tokenizer.consume();
+            State::Next(StateName::AutolinkLiteral(Step::WwwPrefixAfter))
+        }
+        Some(_) => State::Ok,
     }
 }
 

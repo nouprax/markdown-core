@@ -422,8 +422,8 @@ fn complete_attribute_name_before(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlFlow(Step::CompleteEnd))
         }
-        // ASCII alphanumerical and `:` and `_`.
-        Some(b'0'..=b'9' | b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z') => {
+        // ASCII alphabetical and `:` and `_` (`CommonMark` 6.6).
+        Some(b':' | b'A'..=b'Z' | b'_' | b'a'..=b'z') => {
             tokenizer.consume();
             State::Next(StateName::HtmlFlow(Step::CompleteAttributeName))
         }
@@ -792,7 +792,11 @@ fn continuation_cdata_inside(tokenizer: &mut Tokenizer, kind: u8) -> State {
 ///                   ^
 /// ```
 fn continuation_declaration_inside(tokenizer: &mut Tokenizer, kind: u8) -> State {
-    if kind == COMMENT && tokenizer.current == Some(b'-') {
+    // More dashes or brackets still end in the last two of them: `--->`,
+    // `]]]>`.
+    if (kind == COMMENT && tokenizer.current == Some(b'-'))
+        || (kind == CDATA && tokenizer.current == Some(b']'))
+    {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
             kind,

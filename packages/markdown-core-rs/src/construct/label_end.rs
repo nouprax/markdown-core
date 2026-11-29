@@ -190,7 +190,7 @@ use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
     skip,
-    slice::{Position, Slice},
+    slice::{enter_of, label},
 };
 use std::collections::BTreeSet;
 
@@ -322,12 +322,13 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     let start_index = tokenizer.labels.starts.len() - 1;
     let start = &tokenizer.labels.starts[start_index];
 
-    let indices = (
-        tokenizer.events[start.start.1].point.index,
-        tokenizer.events[end].point.index,
+    let written = label(
+        tokenizer.parse_state.bytes,
+        &tokenizer.events,
+        start.start.1,
+        end,
     );
-
-    let body = &tokenizer.parse_state.bytes[indices.0..indices.1];
+    let body = written.as_bytes();
 
     // An inline note holds more than spaces and tabs, and takes nothing
     // after it.
@@ -343,12 +344,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     // matches no definition.
     let over = body.len() > LINK_REFERENCE_SIZE_MAX * 4
         || body.iter().filter(|byte| *byte & 0xC0 != 0x80).count() > LINK_REFERENCE_SIZE_MAX;
-    // We don’t care about virtual spaces, so `indices` and `as_str` are fine.
-    let mut id = (!over).then(|| {
-        normalize_label(
-            Slice::from_indices(tokenizer.parse_state.bytes, indices.0, indices.1).as_str(),
-        )
-    });
+    let mut id = (!over).then(|| normalize_label(&written));
 
     // See if this matches a footnote definition.
     if start.kind == LabelKind::Footnote {
@@ -873,20 +869,19 @@ fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
         .definitions
         .links
         // We don’t care about virtual spaces, so `as_str` is fine.
-        .contains(&normalize_label(
-            Slice::from_position(
+        .contains(&normalize_label(&{
+            let end = skip::to_back(
+                &tokenizer.events,
+                tokenizer.events.len() - 1,
+                &[Name::ReferenceText],
+            );
+            label(
                 tokenizer.parse_state.bytes,
-                &Position::from_exit_event(
-                    &tokenizer.events,
-                    skip::to_back(
-                        &tokenizer.events,
-                        tokenizer.events.len() - 1,
-                        &[Name::ReferenceText],
-                    ),
-                ),
+                &tokenizer.events,
+                enter_of(&tokenizer.events, end),
+                end,
             )
-            .as_str(),
-        ))
+        }))
     {
         State::Ok
     } else {

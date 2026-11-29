@@ -107,11 +107,16 @@ fn trim_data(
 
     if trim_end {
         let mut index = slice.bytes.len();
-        let mut all_spaces = slice.after == 0;
+        // The spaces right before the line ending, past any tab: a hard
+        // break is a line ending preceded by two or more spaces (`CommonMark`
+        // 6.7), whatever whitespace is before them.
+        let mut spaces = 0;
+        let mut tabbed = slice.after > 0;
         while index > 0 {
             match slice.bytes[index - 1] {
+                b' ' if !tabbed => spaces += 1,
                 b' ' => {}
-                b'\t' => all_spaces = false,
+                b'\t' => tabbed = true,
                 _ => break,
             }
 
@@ -120,8 +125,7 @@ fn trim_data(
 
         let diff = slice.bytes.len() - index;
         let name = if hard_break
-            && all_spaces
-            && diff >= HARD_BREAK_PREFIX_SIZE_MIN
+            && spaces >= HARD_BREAK_PREFIX_SIZE_MIN
             && exit_index + 1 < tokenizer.events.len()
         {
             Name::HardBreakTail

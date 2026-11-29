@@ -177,7 +177,7 @@ use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, TAB_SIZE},
     skip,
-    slice::{Position, Slice},
+    slice::{enter_of, label},
 };
 
 /// Start of GFM footnote definition.
@@ -323,14 +323,12 @@ fn label_after(tokenizer: &mut Tokenizer) -> State {
                 &[Name::FootnoteDefinitionLabelText],
             );
 
-            // Note: we don’t care about virtual spaces, so `as_str` is fine.
-            let id = normalize_label(
-                Slice::from_position(
-                    tokenizer.parse_state.bytes,
-                    &Position::from_exit_event(&tokenizer.events, end),
-                )
-                .as_str(),
-            );
+            let id = normalize_label(&label(
+                tokenizer.parse_state.bytes,
+                &tokenizer.events,
+                enter_of(&tokenizer.events, end),
+                end,
+            ));
 
             // Note: we don’t care about uniqueness.
             // It’s likely that that doesn’t happen very frequently.

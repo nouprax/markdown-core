@@ -395,6 +395,9 @@ fn after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn follow(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
+        // A line that opens a container is content that follows, even when
+        // the input ends in it.
+        _ if tokenizer.pierce => State::Nok,
         None if end(tokenizer) => State::Ok,
         // The end of a container, at a line that closes it or holds no
         // more of it, is content that follows, and so is a line of other

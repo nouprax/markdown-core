@@ -16,7 +16,7 @@ use crate::util::{
     classes::{normalize_label, whitespace},
     infer::{list_loose, table_align},
     properties,
-    slice::{Position, Slice},
+    slice::{label, Position, Slice},
 };
 use core::str;
 
@@ -235,6 +235,11 @@ impl<'a> Compiler<'a> {
 
     fn text(&self, index: usize) -> &'a str {
         self.slice(self.start(index), self.end(index))
+    }
+
+    /// The label the token at `index` holds, normalized.
+    fn label(&self, index: usize) -> String {
+        normalize_label(&label(self.bytes, self.events, index, self.exits[index]))
     }
 
     /// The text of the token at `index`, the columns of a tab it starts or
@@ -607,7 +612,7 @@ impl<'a> Compiler<'a> {
                     .child(index, Name::FootnoteDefinitionPrefix)
                     .and_then(|prefix| self.child(prefix, Name::FootnoteDefinitionLabel))
                     .and_then(|label| self.child(label, Name::FootnoteDefinitionLabelText))
-                    .map(|string| normalize_label(self.text(string)));
+                    .map(|string| self.label(string));
                 let (last, content_end) = self.last(index);
                 let end = self.blank_tail(last).unwrap_or(content_end);
                 let runs = Self::whole(self.lead(index), end);
@@ -1162,7 +1167,7 @@ impl<'a> Compiler<'a> {
         let label = self
             .child(index, Name::DefinitionLabel)
             .and_then(|label| self.child(label, Name::DefinitionLabelText))
-            .map(|string| normalize_label(self.text(string)))
+            .map(|string| self.label(string))
             .unwrap_or_default();
         let dest = self
             .child(index, Name::DefinitionDestination)
@@ -1657,7 +1662,7 @@ impl<'a> Compiler<'a> {
                 let label = self
                     .child(index, Name::Label)
                     .and_then(|label| self.child(label, Name::LabelText))
-                    .map(|text| normalize_label(self.text(text)))
+                    .map(|text| self.label(text))
                     .unwrap_or_default();
                 let citation = Node::new(
                     Kind::Citation {
@@ -2099,12 +2104,11 @@ impl<'a> Compiler<'a> {
             let reference = self
                 .child(index, Name::Reference)
                 .and_then(|reference| self.child(reference, Name::ReferenceText));
-            let written = match (reference, text) {
-                (Some(string), _) => self.text(string),
-                (None, Some(text)) => self.text(text),
-                (None, None) => "",
-            };
-            dest = Destination::Reference(normalize_label(written));
+            dest = Destination::Reference(match (reference, text) {
+                (Some(string), _) => self.label(string),
+                (None, Some(text)) => self.label(text),
+                (None, None) => String::new(),
+            });
         }
         if self.name(index) == Name::Link {
             Kind::Link {

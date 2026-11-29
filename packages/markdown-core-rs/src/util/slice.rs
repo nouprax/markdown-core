@@ -1,9 +1,49 @@
 //! Deal with bytes.
 
-use crate::event::{Event, Kind, Point};
+use crate::event::{Event, Kind, Name, Point};
 use crate::tokenizer::continues;
 use crate::util::constant::TAB_SIZE;
 use core::str;
+
+/// The label the events `from..to` hold, as written: the bytes from the
+/// first to the last, less the prefixes of the containers on its lines after
+/// the first, which are not the label's (`CommonMark` 4.7: the lines of a
+/// paragraph, a label's among them, are its own once the prefixes are taken
+/// off).
+///
+/// While tokenizing, those prefixes are the gaps after line endings; once the
+/// document is whole, they are its prefix events.
+pub fn label(bytes: &[u8], events: &[Event], from: usize, to: usize) -> String {
+    let mut written = vec![];
+    let mut depth = 0usize;
+    for index in from..to {
+        let event = &events[index];
+        if matches!(event.name, Name::BlockQuotePrefix | Name::ContainerIndent) {
+            if event.kind == Kind::Enter {
+                depth += 1;
+            } else {
+                depth -= 1;
+            }
+        }
+        let hole = event.kind == Kind::Exit
+            && matches!(event.name, Name::LineEnding | Name::BlankLineEnding);
+        let next = events[index + 1].point.index;
+        if depth == 0 && !hole && next > event.point.index {
+            written.extend_from_slice(&bytes[event.point.index..next]);
+        }
+    }
+    String::from_utf8_lossy(&written).into_owned()
+}
+
+/// The index of the enter of the exit at `index`.
+pub fn enter_of(events: &[Event], index: usize) -> usize {
+    let name = events[index].name;
+    let mut index = index - 1;
+    while !(events[index].kind == Kind::Enter && events[index].name == name) {
+        index -= 1;
+    }
+    index
+}
 
 /// The point `index` is at, from `point` before it on its line.
 pub fn advance(bytes: &[u8], point: &Point, index: usize) -> Point {

@@ -444,8 +444,9 @@ pub fn sections(
                             };
                         }
                         // A space after a backslash is content (a nonbreaking
-                        // space in Pandoc).
-                        b'\t' | b' ' if at == first || bytes[at - 1] != b'\\' => {}
+                        // space in Pandoc); a tab is not.
+                        b'\t' => {}
+                        b' ' if at == first || bytes[at - 1] != b'\\' => {}
                         byte => {
                             if byte == b']' && depth > 0 {
                                 depth -= 1;

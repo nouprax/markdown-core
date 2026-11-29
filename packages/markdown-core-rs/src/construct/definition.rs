@@ -109,7 +109,7 @@ use crate::tokenizer::Tokenizer;
 use crate::util::{
     classes::normalize_label,
     skip,
-    slice::{Position, Slice},
+    slice::{enter_of, label},
 };
 
 /// At start of a definition.
@@ -296,16 +296,12 @@ fn after_whitespace(tokenizer: &mut Tokenizer, end: usize) -> State {
             // Note: we don’t care about uniqueness.
             // It’s likely that that doesn’t happen very frequently.
             // It is more likely that it wastes precious time.
-            tokenizer.definitions.links.push(
-                // Note: we don’t care about virtual spaces, so `as_str` is fine.
-                normalize_label(
-                    Slice::from_position(
-                        tokenizer.parse_state.bytes,
-                        &Position::from_exit_event(&tokenizer.events, end),
-                    )
-                    .as_str(),
-                ),
-            );
+            tokenizer.definitions.links.push(normalize_label(&label(
+                tokenizer.parse_state.bytes,
+                &tokenizer.events,
+                enter_of(&tokenizer.events, end),
+                end,
+            )));
 
             // You’d be interrupting.
             tokenizer.interrupt = true;

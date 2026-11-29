@@ -557,7 +557,12 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                 } else if size < spec.min || (spec.exact && size != spec.min) {
                     (false, false)
                 } else {
-                    let before = near(bytes, bounds, enter.point.index, false);
+                    // What is before a sequence that starts a line is its
+                    // line ending, not the prefixes of the containers around.
+                    let start = index.checked_sub(1).map_or(enter.point.index, |prior| {
+                        tokenizer.events[prior].point.index
+                    });
+                    let before = near(bytes, bounds, start, false);
                     let after = near(bytes, bounds, exit.point.index, true);
                     flanks(spec.flank, &before, &after)
                 };
