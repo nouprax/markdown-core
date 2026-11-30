@@ -596,7 +596,123 @@ impl TextStore {
         }
     }
 
-    /// Atomically validate and apply `edits` against `self`.
+    /// Convert a UTF-16 code-unit offset into a UTF-8 byte offset in `O(log n)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] if `utf16_offset > self.len_utf16()`, or
+    /// [`SessionError::NotCharBorder`] if `utf16_offset` lands between the surrogates of a 4-byte scalar.
+    pub fn utf16_to_byte(&self, utf16_offset: usize) -> Result<usize, SessionError> {
+        if utf16_offset == 0 {
+            return Ok(0);
+        }
+        if utf16_offset == self.stats.utf16 {
+            return Ok(self.stats.bytes);
+        }
+        if utf16_offset > self.stats.utf16 {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(utf16_offset, utf16_offset),
+                len: self.stats.utf16,
+            });
+        }
+
+        let mut rem = utf16_offset;
+        let mut byte_pos = 0usize;
+        let mut r_idx = 0;
+        while r_idx < self.roots.len() && rem >= self.roots[r_idx].stats.utf16 {
+            rem -= self.roots[r_idx].stats.utf16;
+            byte_pos += self.roots[r_idx].stats.bytes;
+            r_idx += 1;
+        }
+        if rem == 0 {
+            return Ok(byte_pos);
+        }
+        let n2 = &self.roots[r_idx];
+        let mut i1 = 0;
+        while i1 < n2.items.len() && rem >= n2.items[i1].stats.utf16 {
+            rem -= n2.items[i1].stats.utf16;
+            byte_pos += n2.items[i1].stats.bytes;
+            i1 += 1;
+        }
+        if rem == 0 {
+            return Ok(byte_pos);
+        }
+        let n1 = &n2.items[i1];
+        let mut i0 = 0;
+        while i0 < n1.items.len() && rem >= n1.items[i0].stats.utf16 {
+            rem -= n1.items[i0].stats.utf16;
+            byte_pos += n1.items[i0].stats.bytes;
+            i0 += 1;
+        }
+        if rem == 0 {
+            return Ok(byte_pos);
+        }
+        let leaf = &n1.items[i0];
+        let slice = &leaf.data;
+        let mut idx = 0usize;
+        while rem > 0 && idx < slice.len() {
+            let b = slice[idx];
+            if b < 0x80 {
+                rem -= 1;
+                idx += 1;
+            } else if b < 0xE0 {
+                rem -= 1;
+                idx += 2;
+            } else if b < 0xF0 {
+                rem -= 1;
+                idx += 3;
+            } else {
+                if rem == 1 {
+                    return Err(SessionError::NotCharBorder {
+                        offset: utf16_offset,
+                    });
+                }
+                rem -= 2;
+                idx += 4;
+            }
+        }
+        Ok(byte_pos + idx)
+    }
+
+    /// Atomically validate and apply `edits` expressed in `unit` (`Unit::Utf8` or `Unit::Utf16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on out-of-bounds, mid-scalar/mid-surrogate offsets, overlaps, or border insertions.
+    pub fn commit_batch_in_unit(
+        &self,
+        base_rev: Revision,
+        unit: Unit,
+        edits: &[Edit],
+    ) -> Result<Option<(Self, PositionMap)>, SessionError> {
+        match unit {
+            Unit::Utf8 => self.commit_batch(base_rev, edits),
+            Unit::Utf16 => {
+                if edits.is_empty() {
+                    return Ok(None);
+                }
+                let u16_len = self.stats.utf16;
+                let mut byte_edits = Vec::with_capacity(edits.len());
+                for edit in edits {
+                    if edit.range.start > edit.range.end || edit.range.end > u16_len {
+                        return Err(SessionError::OutOfBounds {
+                            range: edit.range,
+                            len: u16_len,
+                        });
+                    }
+                    let b_start = self.utf16_to_byte(edit.range.start)?;
+                    let b_end = self.utf16_to_byte(edit.range.end)?;
+                    byte_edits.push(Edit {
+                        range: Bounds::new(b_start, b_end),
+                        text: edit.text.clone(),
+                    });
+                }
+                self.commit_batch(base_rev, &byte_edits)
+            }
+        }
+    }
+
+    /// Atomically validate and apply `edits` (in UTF-8 byte offsets) against `self`.
     ///
     /// Returns `Ok(None)` when `edits` is empty or every edit is an identity replacement.
     ///

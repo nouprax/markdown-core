@@ -82,10 +82,16 @@ pub struct BlockRecord {
 
 impl BlockRecord {
     pub fn stats(&self) -> BlockStats {
+        let max_reach = if self.read_ahead_bytes > 0 {
+            self.tile_bytes + self.read_ahead_bytes
+        } else {
+            0
+        };
         BlockStats {
             bytes: self.tile_bytes,
             tiles: 1,
             ast_blocks: self.rel_nodes.len(),
+            max_reach,
         }
     }
 }
@@ -96,15 +102,24 @@ pub struct BlockStats {
     pub bytes: usize,
     pub tiles: usize,
     pub ast_blocks: usize,
+    /// Furthest byte offset (relative to subtree start) reached by any tile with `read_ahead_bytes > 0`,
+    /// or `0` if every tile in this subtree has `read_ahead_bytes == 0`.
+    pub max_reach: usize,
 }
 
 impl BlockStats {
     #[must_use]
     pub fn combine(self, right: Self) -> Self {
+        let right_reach = if right.max_reach > 0 {
+            self.bytes + right.max_reach
+        } else {
+            0
+        };
         Self {
             bytes: self.bytes + right.bytes,
             tiles: self.tiles + right.tiles,
             ast_blocks: self.ast_blocks + right.ast_blocks,
+            max_reach: self.max_reach.max(right_reach),
         }
     }
 }
@@ -297,6 +312,69 @@ impl BlockTree {
             }
         }
         None
+    }
+
+    /// Find the earliest tile in `0..limit_tile` whose `read_ahead_bytes > 0` reaches `>= mark_offset`,
+    /// pruning entire subtrees whose `max_reach` falls short in `O(log B)`. Returns `(tile_idx, visited_steps)`.
+    pub fn first_reach_tile(
+        &self,
+        limit_tile: usize,
+        mark_offset: usize,
+    ) -> (Option<usize>, usize) {
+        let cap = limit_tile.min(self.stats.tiles);
+        if cap == 0 || self.stats.max_reach == 0 || self.stats.max_reach < mark_offset {
+            return (None, 1);
+        }
+        let mut steps = 0usize;
+        let mut tile_idx = 0usize;
+        let mut byte_pos = 0usize;
+        for n2 in &self.roots {
+            steps += 1;
+            if tile_idx >= cap {
+                break;
+            }
+            if n2.stats.max_reach == 0 || byte_pos + n2.stats.max_reach < mark_offset {
+                tile_idx += n2.stats.tiles;
+                byte_pos += n2.stats.bytes;
+                continue;
+            }
+            for n1 in &n2.items {
+                steps += 1;
+                if tile_idx >= cap {
+                    break;
+                }
+                if n1.stats.max_reach == 0 || byte_pos + n1.stats.max_reach < mark_offset {
+                    tile_idx += n1.stats.tiles;
+                    byte_pos += n1.stats.bytes;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    steps += 1;
+                    if tile_idx >= cap {
+                        break;
+                    }
+                    if leaf.stats.max_reach == 0 || byte_pos + leaf.stats.max_reach < mark_offset {
+                        tile_idx += leaf.stats.tiles;
+                        byte_pos += leaf.stats.bytes;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        steps += 1;
+                        if tile_idx >= cap {
+                            break;
+                        }
+                        if rec.read_ahead_bytes > 0
+                            && byte_pos + rec.tile_bytes + rec.read_ahead_bytes >= mark_offset
+                        {
+                            return (Some(tile_idx), steps);
+                        }
+                        tile_idx += 1;
+                        byte_pos += rec.tile_bytes;
+                    }
+                }
+            }
+        }
+        (None, steps)
     }
 
     /// Look up the `ast_idx`-th top-level content AST block in `O(log B)`, returning

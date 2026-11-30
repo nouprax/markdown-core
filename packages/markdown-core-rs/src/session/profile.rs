@@ -547,12 +547,33 @@ fn compute_profile_id(
     }
     for (&phase, specs) in ordered_per_phase {
         mix(&mut hash, phase as u64 + 17);
+        mix(&mut hash, specs.len() as u64);
         for s in specs {
             mix(&mut hash, u64::from(s.id.0));
-            mix(&mut hash, u64::from(s.schema_version));
-            if let Some(fp) = s.custom_inline {
-                mix(&mut hash, fp as usize as u64);
+            mix(&mut hash, s.phase as u64 + 3);
+            mix(&mut hash, s.feature.map_or(0, |f| f as u64 + 1));
+            mix(&mut hash, s.starters.len() as u64);
+            for &b in s.starters {
+                mix(&mut hash, u64::from(b));
             }
+            mix(&mut hash, s.before.len() as u64);
+            for dep in &s.before {
+                mix(&mut hash, u64::from(dep.0));
+            }
+            mix(&mut hash, s.after.len() as u64);
+            for dep in &s.after {
+                mix(&mut hash, u64::from(dep.0));
+            }
+            mix(&mut hash, s.requires.len() as u64);
+            for req in &s.requires {
+                mix(&mut hash, u64::from(req.0));
+            }
+            mix(&mut hash, u64::from(s.can_interrupt_paragraph));
+            mix(&mut hash, u64::from(s.schema_version));
+            mix(
+                &mut hash,
+                s.custom_inline.map_or(0, |fp| fp as usize as u64),
+            );
         }
     }
     ProfileId(hash)

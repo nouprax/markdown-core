@@ -11,6 +11,7 @@ use crate::ast::{
     Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode, Node, Note,
     Placement, Referent, Scalar, Status, Value,
 };
+use crate::session::{Edit, EditDiff, SessionError};
 use crate::util::classes::normalize_label;
 
 /// The magic of a message.
@@ -19,13 +20,144 @@ pub const MARK: &[u8; 4] = b"MCB4";
 const DOCUMENT: u8 = 0;
 /// The status of a failure message.
 const FAILURE: u8 = 1;
-/// The failure a message reports when the document is too large for it.
-const BOUNDS: u32 = 2;
+/// The status of a message that holds a session [`EditDiff`].
+const DIFF: u8 = 2;
+/// The status of a message that holds a session's UTF-8 source text.
+const TEXT: u8 = 3;
+/// The failure a message reports when an offset or document size is out of bounds.
+pub const BOUNDS: u32 = 2;
+/// The failure a message reports when a session edit's `base_revision` is stale.
+pub const STALE: u32 = 4;
+/// The failure a message reports when an edit batch overlaps, inverts order, or is malformed.
+pub const BAD_EDIT: u32 = 5;
+/// The failure a message reports when a session handle is closed.
+pub const CLOSED: u32 = 6;
 
 /// The message of `source`: its document, or a failure.
 pub fn parse(source: &str) -> Vec<u8> {
     let document = crate::parse(source);
     encode(&document).unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// A failure message with `status`.
+pub fn failure_wire(status: u32) -> Vec<u8> {
+    failure(status)
+}
+
+/// A failure message corresponding to `err`.
+pub fn error_wire(err: &SessionError) -> Vec<u8> {
+    match err {
+        SessionError::OutOfBounds { .. } | SessionError::NotCharBorder { .. } => failure(BOUNDS),
+        SessionError::StaleRevision { .. } => failure(STALE),
+        SessionError::EditOverlap { .. }
+        | SessionError::BorderInsert { .. }
+        | SessionError::InvalidProfile(_)
+        | SessionError::Unimplemented => failure(BAD_EDIT),
+    }
+}
+
+/// Encode a committed [`EditDiff`] into an `MCB4` message (`status = 2`).
+pub fn encode_diff(diff: &EditDiff) -> Vec<u8> {
+    let mut out = Out::new(DIFF);
+    out.u64(diff.base_revision.0);
+    out.u64(diff.new_revision.0);
+    out.count(diff.text_edits.len());
+    for edit in &diff.text_edits {
+        out.offset(edit.old_range.start);
+        out.offset(edit.old_range.end);
+        out.offset(edit.new_range.start);
+        out.offset(edit.new_range.end);
+    }
+    out.count(diff.removed_owners.len());
+    for (_, span) in &diff.removed_owners {
+        out.offset(span.start);
+        out.offset(span.end);
+    }
+    out.count(diff.inserted_owners.len());
+    for (_, span) in &diff.inserted_owners {
+        out.offset(span.start);
+        out.offset(span.end);
+    }
+    out.count(diff.replaced_owners.len());
+    for (_, old_span, new_span) in &diff.replaced_owners {
+        out.offset(old_span.start);
+        out.offset(old_span.end);
+        out.offset(new_span.start);
+        out.offset(new_span.end);
+    }
+    out.count(diff.semantic_owners.len());
+    for (_, span) in &diff.semantic_owners {
+        out.offset(span.start);
+        out.offset(span.end);
+    }
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// Encode a session's current UTF-8 text into an `MCB4` message (`status = 3`).
+pub fn encode_text(text: &str) -> Vec<u8> {
+    let mut out = Out::new(TEXT);
+    out.text(text);
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// Decode a batch of [`Edit`]s from a host edit buffer.
+///
+/// # Errors
+///
+/// Returns [`SessionError::Unimplemented`] if the wire payload is malformed or truncated,
+/// or [`SessionError::OutOfBounds`] if an offset overflows `usize`.
+pub fn decode_edits(bytes: &[u8]) -> Result<Vec<Edit>, SessionError> {
+    let read_u32 = |buf: &[u8], cur: &mut usize| -> Result<u32, SessionError> {
+        let end = cur.checked_add(4).ok_or(SessionError::Unimplemented)?;
+        let part = buf.get(*cur..end).ok_or(SessionError::Unimplemented)?;
+        *cur = end;
+        Ok(u32::from_le_bytes([part[0], part[1], part[2], part[3]]))
+    };
+    let read_u64 = |buf: &[u8], cur: &mut usize| -> Result<u64, SessionError> {
+        let end = cur.checked_add(8).ok_or(SessionError::Unimplemented)?;
+        let part = buf.get(*cur..end).ok_or(SessionError::Unimplemented)?;
+        *cur = end;
+        Ok(u64::from_le_bytes([
+            part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7],
+        ]))
+    };
+
+    let mut cursor = 0usize;
+    let count = read_u32(bytes, &mut cursor)? as usize;
+    let mut edits = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let start_u64 = read_u64(bytes, &mut cursor)?;
+        let end_u64 = read_u64(bytes, &mut cursor)?;
+        let text_len = read_u32(bytes, &mut cursor)? as usize;
+        let slice_end = cursor
+            .checked_add(text_len)
+            .ok_or(SessionError::Unimplemented)?;
+        let slice = bytes
+            .get(cursor..slice_end)
+            .ok_or(SessionError::Unimplemented)?;
+        cursor = slice_end;
+        let Ok(start) = usize::try_from(start_u64) else {
+            return Err(SessionError::OutOfBounds {
+                range: crate::ast::Bounds::new(usize::MAX, usize::MAX),
+                len: 0,
+            });
+        };
+        let Ok(end) = usize::try_from(end_u64) else {
+            return Err(SessionError::OutOfBounds {
+                range: crate::ast::Bounds::new(start, usize::MAX),
+                len: 0,
+            });
+        };
+        let text = String::from_utf8_lossy(slice).into_owned();
+        edits.push(Edit {
+            range: crate::ast::Bounds::new(start, end),
+            text,
+        });
+    }
+    if cursor != bytes.len() {
+        return Err(SessionError::Unimplemented);
+    }
+    Ok(edits)
 }
 
 /// A failure message with `status`.

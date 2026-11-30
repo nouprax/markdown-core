@@ -29,8 +29,13 @@ const html = `<!doctype html><meta charset="utf-8"><title>RUNNING</title><body i
   try {
     const api = await import('/index.js');
     const parsed = api.Document.parse('# Browser 🌍');
+    const session = api.Session.open('# Browser 🌍');
+    const diff = session.applyEdits([{ start: 10, end: 12, text: '🚀' }]);
+    const sessionOk = diff.newRevision === 2 && session.text() === '# Browser 🚀' &&
+      api.markupEquals(session.document(), api.Document.parse('# Browser 🚀'));
+    session.close();
     const table = api.Document.parse('| a | b |\\n| - | :-: |\\n| c | d |\\n').content[0];
-    const valid = table.kind === 'table' && table.columns[1].flow === 'center' &&
+    const valid = sessionOk && table.kind === 'table' && table.columns[1].flow === 'center' &&
       table.head[0].cells[1].content[0].literal === 'b' && table.content[0].cells[0].content[0].literal === 'c' &&
       parsed.content[0].kind === 'heading' &&
       parsed.content[0].content[0].literal === 'Browser 🌍' &&

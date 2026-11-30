@@ -2,7 +2,7 @@
 //! verification oracle for three-way equivalence checks.
 //!
 //! Production entry points (`markdown_core::parse`, `wire::parse`, and
-//! `DocumentSession`) must not delegate to this module once Stage 5 cutover
+//! `Session`) must not delegate to this module once Stage 5 cutover
 //! completes.
 
 use crate::ast::Node;

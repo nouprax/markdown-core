@@ -1,0 +1,83 @@
+package com.nouprax.markdown.core
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+
+class SessionTest {
+    @Test
+    fun incrementalUtf16AndUtf8EditsMatchDocumentParseAndReportDiffs() {
+        val initial = "# 🦀 Head\n\nSee [ref].\n\n[ref]: /v1\n"
+        val session = Session.open(initial)
+        try {
+            assertEquals(TextUnit.UTF16, session.unit)
+            assertEquals(1L, session.revision)
+            assertEquals(initial, session.text())
+            assertEquals(Document.parse(initial), session.document())
+
+            // Mid-surrogate offset (3 splits `🦀` at UTF-16 2..4) fails without mutating revision.
+            assertEquals(
+                ErrorCode.OUT_OF_BOUNDS,
+                assertFailsWith<MarkdownCoreException> {
+                    session.applyEdits(listOf(Edit.insert(3L, "!")))
+                }.code,
+            )
+            assertEquals(
+                ErrorCode.STALE_REVISION,
+                assertFailsWith<MarkdownCoreException> {
+                    session.applyEdits(listOf(Edit.insert(0L, "x")), baseRevision = 99L)
+                }.code,
+            )
+            assertEquals(
+                ErrorCode.INVALID_EDIT,
+                assertFailsWith<MarkdownCoreException> {
+                    session.applyEdits(
+                        listOf(
+                            Edit.replace(0L, 2L, "a"),
+                            Edit.replace(1L, 2L, "b"),
+                        ),
+                    )
+                }.code,
+            )
+            assertEquals(1L, session.revision)
+
+            // Replace `🦀` (UTF-16 2..4) with `Rocket` -> revision 2.
+            val diff1 = session.applyEdits(listOf(Edit.replace(2L, 4L, "Rocket")))
+            assertEquals(1L, diff1.baseRevision)
+            assertEquals(2L, diff1.newRevision)
+            assertEquals(listOf(CommittedEdit(Bounds(2L, 6L), Bounds(2L, 8L))), diff1.textEdits)
+            assertEquals(1, diff1.replaced.size)
+
+            // Update `[ref]` target -> remote semantic invalidation reported.
+            val text2 = session.text()
+            val v1Offset = text2.indexOf("/v1").toLong()
+            val diff2 = session.applyEdits(listOf(Edit.replace(v1Offset, v1Offset + 3L, "/v2")), baseRevision = 2L)
+            assertEquals(3L, diff2.newRevision)
+            assertEquals(1, diff2.semantic.size)
+
+            val doc = session.document()
+            assertEquals(Document.parse(session.text()), doc)
+            val ref = assertNotNull(doc.reference("ref"))
+            assertEquals(Destination.Url("/v2"), ref.dest)
+        } finally {
+            session.close()
+        }
+
+        // Idempotent close & post-close failure code.
+        session.close()
+        assertEquals(
+            ErrorCode.SESSION_CLOSED,
+            assertFailsWith<MarkdownCoreException> { session.document() }.code,
+        )
+
+        // Explicit UTF-8 unit session.
+        Session("猫\n\ntail", TextUnit.UTF8).use { utf8Session ->
+            assertEquals(TextUnit.UTF8, utf8Session.unit)
+            val diff = utf8Session.applyEdits(listOf(Edit.replace(0L, 3L, "dog")))
+            assertEquals(2L, diff.newRevision)
+            assertEquals("dog\n\ntail", utf8Session.text())
+            assertEquals(Document.parse("dog\n\ntail", TextUnit.UTF8), utf8Session.document())
+        }
+    }
+}

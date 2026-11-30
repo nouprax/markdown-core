@@ -1,13 +1,13 @@
 //! End-to-end release benchmark across all 6 required document shapes (Spec §7.2.F).
 //!
 //! Compares `oracle::baseline_parse` (isolated pre-rewrite batch parser),
-//! `markdown_core::parse` (unified new full parse), and `DocumentSession::submit_edits`
+//! `markdown_core::parse` (unified new full parse), and `Session::submit_edits`
 //! (incremental edit transaction) over 120 edits per shape, reporting p50/p95 latencies,
 //! average work counters, RSS memory, and enforcing the 10k-short-paragraph hard gate
 //! (`incremental p95 <= 20%` of `new_full p95`).
 
 use markdown_core::oracle::baseline_parse;
-use markdown_core::session::{DialectProfile, DocumentSession, Edit};
+use markdown_core::session::{DialectProfile, Edit, Session};
 use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
@@ -85,10 +85,9 @@ fn run_shape<F>(
     mut make_edit: F,
 ) -> BenchStats
 where
-    F: FnMut(usize, &DocumentSession) -> Edit,
+    F: FnMut(usize, &Session) -> Edit,
 {
-    let mut session =
-        DocumentSession::open(initial, DialectProfile::core()).expect("open bench session");
+    let mut session = Session::open(initial, DialectProfile::core()).expect("open bench session");
     let mut inc_ns = Vec::with_capacity(EDIT_STEPS);
     let mut inc_mat_ns = Vec::with_capacity(EDIT_STEPS);
     let mut docs = Vec::with_capacity(EDIT_STEPS);

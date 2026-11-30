@@ -67,9 +67,74 @@ static jbyteArray JNICALL native_parse(JNIEnv *environment, jobject receiver, jb
     return message_array(environment, message);
 }
 
+static jlong JNICALL native_open_session(JNIEnv *environment, jobject receiver, jbyteArray source, jint unit) {
+    jbyte *source_bytes;
+    markdown_core_session *session;
+    (void)receiver;
+
+    if (!pin_bytes(environment, source, &source_bytes)) {
+        return 0;
+    }
+    session = markdown_core_session_open((const uint8_t *)source_bytes,
+                                         (size_t)(*environment)->GetArrayLength(environment, source),
+                                         (uint8_t)unit);
+    unpin_bytes(environment, source, source_bytes);
+    return (jlong)(uintptr_t)session;
+}
+
+static void JNICALL native_close_session(JNIEnv *environment, jobject receiver, jlong handle) {
+    (void)environment;
+    (void)receiver;
+    markdown_core_session_close((markdown_core_session *)(uintptr_t)handle);
+}
+
+static jlong JNICALL native_session_revision(JNIEnv *environment, jobject receiver, jlong handle) {
+    (void)environment;
+    (void)receiver;
+    return (jlong)markdown_core_session_revision((const markdown_core_session *)(uintptr_t)handle);
+}
+
+static jbyteArray JNICALL native_edit_session(
+    JNIEnv *environment,
+    jobject receiver,
+    jlong handle,
+    jlong base_revision,
+    jbyteArray edits
+) {
+    jbyte *edit_bytes;
+    uint8_t *message;
+    (void)receiver;
+
+    if (!pin_bytes(environment, edits, &edit_bytes)) {
+        return NULL;
+    }
+    message = markdown_core_session_edit((markdown_core_session *)(uintptr_t)handle,
+                                         (uint64_t)base_revision,
+                                         (const uint8_t *)edit_bytes,
+                                         (size_t)(*environment)->GetArrayLength(environment, edits));
+    unpin_bytes(environment, edits, edit_bytes);
+    return message_array(environment, message);
+}
+
+static jbyteArray JNICALL native_session_document(JNIEnv *environment, jobject receiver, jlong handle) {
+    (void)receiver;
+    return message_array(environment, markdown_core_session_document((const markdown_core_session *)(uintptr_t)handle));
+}
+
+static jbyteArray JNICALL native_session_text(JNIEnv *environment, jobject receiver, jlong handle) {
+    (void)receiver;
+    return message_array(environment, markdown_core_session_text((const markdown_core_session *)(uintptr_t)handle));
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *virtual_machine, void *reserved) {
     static const JNINativeMethod methods[] = {
         {"parsePayload", "([B)[B", (void *)native_parse},
+        {"openSession", "([BI)J", (void *)native_open_session},
+        {"closeSession", "(J)V", (void *)native_close_session},
+        {"sessionRevision", "(J)J", (void *)native_session_revision},
+        {"editSessionPayload", "(JJ[B)[B", (void *)native_edit_session},
+        {"sessionDocumentPayload", "(J)[B", (void *)native_session_document},
+        {"sessionTextPayload", "(J)[B", (void *)native_session_text},
     };
     JNIEnv *environment;
     jclass parser_class;

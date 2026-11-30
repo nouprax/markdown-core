@@ -5,7 +5,8 @@
 //! forward/reverse dependency edges (including unresolved misses) per `HostId` and `OwnerId`.
 
 use crate::session::{HostId, OwnerId, ResolvedRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const ORDER_STEP: u64 = 1 << 24;
 
@@ -189,74 +190,334 @@ pub struct IndexOutcome {
     pub mutation_count: usize,
 }
 
-/// Persistent-cloneable semantic index mapping definitions to winners and dependent inline hosts.
+const SHARD_WIDTH: usize = 64;
+
+impl DefKey {
+    fn key_parts(&self) -> (u8, &str) {
+        match self {
+            Self::LinkRef(s) => (0, s.as_str()),
+            Self::Footnote(s) => (1, s.as_str()),
+        }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn mul_u64(a: u64, b: u64) -> u64 {
+    ((u128::from(a) * u128::from(b)) & u128::from(u64::MAX)) as u64
+}
+
+fn find_slot<T, F>(slice: &[T], mut cmp: F) -> Result<usize, usize>
+where
+    F: FnMut(&T) -> std::cmp::Ordering,
+{
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ord = cmp(&slice[mid]);
+        if ord == std::cmp::Ordering::Less {
+            lo = mid + 1;
+        } else if ord == std::cmp::Ordering::Equal {
+            return Ok(mid);
+        } else {
+            hi = mid;
+        }
+    }
+    Err(lo)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn hash_def(kind_mark: u8, text: &str) -> (usize, usize) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(kind_mark);
+    h = mul_u64(h, 0x0100_0000_01b3);
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = mul_u64(h, 0x0100_0000_01b3);
+    }
+    h ^= h >> 32;
+    ((h as usize) & 63, ((h >> 6) as usize) & 63)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn hash_id(val: u64) -> (usize, usize) {
+    let mut h = mul_u64(val, 0x9e37_79b9_7f4a_7c15);
+    h = mul_u64(h ^ (h >> 30), 0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 31;
+    ((h as usize) & 63, ((h >> 6) as usize) & 63)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DefSlot {
+    key: DefKey,
+    candidates: Vec<((OrderKey, u32), Candidate)>,
+    dependents: Vec<HostId>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct DefLeaf {
+    slots: Vec<DefSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct DefBank {
+    leaves: Vec<Arc<DefLeaf>>,
+}
+
+#[derive(Clone, Debug)]
+struct DefRoot {
+    banks: Vec<Arc<DefBank>>,
+}
+
+impl Default for DefRoot {
+    fn default() -> Self {
+        let vacant_leaf = Arc::new(DefLeaf::default());
+        let vacant_bank = Arc::new(DefBank {
+            leaves: vec![vacant_leaf; SHARD_WIDTH],
+        });
+        Self {
+            banks: vec![vacant_bank; SHARD_WIDTH],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OwnerSlot {
+    owner: OwnerId,
+    records: Vec<(DefKey, OrderKey, u32)>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OwnerLeaf {
+    slots: Vec<OwnerSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct OwnerBank {
+    leaves: Vec<Arc<OwnerLeaf>>,
+}
+
+#[derive(Clone, Debug)]
+struct OwnerRoot {
+    banks: Vec<Arc<OwnerBank>>,
+}
+
+impl Default for OwnerRoot {
+    fn default() -> Self {
+        let vacant_leaf = Arc::new(OwnerLeaf::default());
+        let vacant_bank = Arc::new(OwnerBank {
+            leaves: vec![vacant_leaf; SHARD_WIDTH],
+        });
+        Self {
+            banks: vec![vacant_bank; SHARD_WIDTH],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HostSlot {
+    host: HostId,
+    probes: Vec<DefKey>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct HostLeaf {
+    slots: Vec<HostSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct HostBank {
+    leaves: Vec<Arc<HostLeaf>>,
+}
+
+#[derive(Clone, Debug)]
+struct HostRoot {
+    banks: Vec<Arc<HostBank>>,
+}
+
+impl Default for HostRoot {
+    fn default() -> Self {
+        let vacant_leaf = Arc::new(HostLeaf::default());
+        let vacant_bank = Arc::new(HostBank {
+            leaves: vec![vacant_leaf; SHARD_WIDTH],
+        });
+        Self {
+            banks: vec![vacant_bank; SHARD_WIDTH],
+        }
+    }
+}
+
+/// Persistent `Arc`-shared semantic index mapping definitions to winners and dependent inline hosts.
+///
+/// Cloning a [`RelationIndex`] across snapshots is `O(1)` (three `Arc` increments, zero heap allocations),
+/// and mutations copy-on-write only touched `64 x 64` leaf shards in `O(touched)`.
 #[derive(Debug, Default)]
 pub struct RelationIndex {
-    candidates: BTreeMap<DefKey, BTreeMap<(OrderKey, u32), Candidate>>,
-    dependents: BTreeMap<DefKey, BTreeSet<HostId>>,
-    owner_defs: BTreeMap<OwnerId, Vec<(DefKey, OrderKey, u32)>>,
-    host_probes: BTreeMap<HostId, Vec<DefKey>>,
+    defs: Arc<DefRoot>,
+    owners: Arc<OwnerRoot>,
+    hosts: Arc<HostRoot>,
 }
 
 impl Clone for RelationIndex {
     fn clone(&self) -> Self {
-        let mut candidates = BTreeMap::new();
-        for (k, inner) in &self.candidates {
-            let mut next_inner = BTreeMap::new();
-            for (ord, cand) in inner {
-                next_inner.insert(ord.clone(), cand.clone());
-            }
-            candidates.insert(k.clone(), next_inner);
-        }
-
-        let mut dependents = BTreeMap::new();
-        for (k, hosts) in &self.dependents {
-            let mut next_hosts = BTreeSet::new();
-            for &hid in hosts {
-                next_hosts.insert(hid);
-            }
-            dependents.insert(k.clone(), next_hosts);
-        }
-
-        let mut owner_defs = BTreeMap::new();
-        for (&oid, list) in &self.owner_defs {
-            owner_defs.insert(oid, list.clone());
-        }
-
-        let mut host_probes = BTreeMap::new();
-        for (&hid, list) in &self.host_probes {
-            host_probes.insert(hid, list.clone());
-        }
-
         Self {
-            candidates,
-            dependents,
-            owner_defs,
-            host_probes,
+            defs: Arc::clone(&self.defs),
+            owners: Arc::clone(&self.owners),
+            hosts: Arc::clone(&self.hosts),
         }
     }
 }
 
 impl DefLookup for RelationIndex {
     fn has_link(&self, normalized: &str) -> bool {
-        self.candidates
-            .get(&DefKey::LinkRef(normalized.to_string()))
-            .is_some_and(|map| !map.is_empty())
+        self.def_slot_parts(0, normalized)
+            .is_some_and(|slot| !slot.candidates.is_empty())
     }
 
     fn has_note(&self, normalized: &str) -> bool {
-        self.candidates
-            .get(&DefKey::Footnote(normalized.to_string()))
-            .is_some_and(|map| !map.is_empty())
+        self.def_slot_parts(1, normalized)
+            .is_some_and(|slot| !slot.candidates.is_empty())
     }
 }
 
 impl RelationIndex {
-    /// Query the winning link reference definition for `label` (`O(log D)`).
+    /// Raw root allocation addresses `(defs, owners, hosts)` for `O(1)` sharing assertions.
+    pub fn shared_root_addrs(&self) -> (usize, usize, usize) {
+        (
+            Arc::as_ptr(&self.defs) as usize,
+            Arc::as_ptr(&self.owners) as usize,
+            Arc::as_ptr(&self.hosts) as usize,
+        )
+    }
+
+    /// Count of `DefLeaf` shards (`0..=4096`) pointer-shared with `other`.
+    pub fn shared_def_leaves(&self, other: &Self) -> usize {
+        let mut count = 0usize;
+        for b_idx in 0..SHARD_WIDTH {
+            let b_left = &self.defs.banks[b_idx];
+            let b_right = &other.defs.banks[b_idx];
+            if Arc::ptr_eq(b_left, b_right) {
+                count += SHARD_WIDTH;
+                continue;
+            }
+            for l_idx in 0..SHARD_WIDTH {
+                if Arc::ptr_eq(&b_left.leaves[l_idx], &b_right.leaves[l_idx]) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn def_slot_parts(&self, kind_mark: u8, text: &str) -> Option<&DefSlot> {
+        let (b_idx, l_idx) = hash_def(kind_mark, text);
+        let leaf = &self.defs.banks[b_idx].leaves[l_idx];
+        let pos = find_slot(&leaf.slots, |s| s.key.key_parts().cmp(&(kind_mark, text))).ok()?;
+        Some(&leaf.slots[pos])
+    }
+
+    fn def_slot(&self, key: &DefKey) -> Option<&DefSlot> {
+        let (kind_mark, text) = key.key_parts();
+        self.def_slot_parts(kind_mark, text)
+    }
+
+    fn def_slot_or_insert_mut(&mut self, key: &DefKey) -> &mut DefSlot {
+        let (kind_mark, text) = key.key_parts();
+        let (b_idx, l_idx) = hash_def(kind_mark, text);
+        let root = Arc::make_mut(&mut self.defs);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        match find_slot(&leaf.slots, |s| s.key.key_parts().cmp(&(kind_mark, text))) {
+            Ok(pos) => &mut leaf.slots[pos],
+            Err(ins) => {
+                leaf.slots.insert(
+                    ins,
+                    DefSlot {
+                        key: key.clone(),
+                        candidates: Vec::new(),
+                        dependents: Vec::new(),
+                    },
+                );
+                &mut leaf.slots[ins]
+            }
+        }
+    }
+
+    fn prune_def_slot_if_vacant(&mut self, key: &DefKey) {
+        let (kind_mark, text) = key.key_parts();
+        let (b_idx, l_idx) = hash_def(kind_mark, text);
+        let needs_prune = find_slot(&self.defs.banks[b_idx].leaves[l_idx].slots, |s| {
+            s.key.key_parts().cmp(&(kind_mark, text))
+        })
+        .ok()
+        .is_some_and(|pos| {
+            let s = &self.defs.banks[b_idx].leaves[l_idx].slots[pos];
+            s.candidates.is_empty() && s.dependents.is_empty()
+        });
+        if !needs_prune {
+            return;
+        }
+        let root = Arc::make_mut(&mut self.defs);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        if let Ok(pos) = find_slot(&leaf.slots, |s| s.key.key_parts().cmp(&(kind_mark, text))) {
+            if leaf.slots[pos].candidates.is_empty() && leaf.slots[pos].dependents.is_empty() {
+                leaf.slots.remove(pos);
+            }
+        }
+    }
+
+    fn owner_take(&mut self, owner: OwnerId) -> Option<Vec<(DefKey, OrderKey, u32)>> {
+        let (b_idx, l_idx) = hash_id(owner.0);
+        find_slot(&self.owners.banks[b_idx].leaves[l_idx].slots, |s| {
+            s.owner.cmp(&owner)
+        })
+        .ok()?;
+        let root = Arc::make_mut(&mut self.owners);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        let pos = find_slot(&leaf.slots, |s| s.owner.cmp(&owner)).ok()?;
+        Some(leaf.slots.remove(pos).records)
+    }
+
+    fn owner_put(&mut self, owner: OwnerId, records: Vec<(DefKey, OrderKey, u32)>) {
+        let (b_idx, l_idx) = hash_id(owner.0);
+        let root = Arc::make_mut(&mut self.owners);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        match find_slot(&leaf.slots, |s| s.owner.cmp(&owner)) {
+            Ok(pos) => leaf.slots[pos].records = records,
+            Err(ins) => leaf.slots.insert(ins, OwnerSlot { owner, records }),
+        }
+    }
+
+    fn host_take(&mut self, host: HostId) -> Option<Vec<DefKey>> {
+        let (b_idx, l_idx) = hash_id(host.0);
+        find_slot(&self.hosts.banks[b_idx].leaves[l_idx].slots, |s| {
+            s.host.cmp(&host)
+        })
+        .ok()?;
+        let root = Arc::make_mut(&mut self.hosts);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        let pos = find_slot(&leaf.slots, |s| s.host.cmp(&host)).ok()?;
+        Some(leaf.slots.remove(pos).probes)
+    }
+
+    fn host_put(&mut self, host: HostId, probes: Vec<DefKey>) {
+        let (b_idx, l_idx) = hash_id(host.0);
+        let root = Arc::make_mut(&mut self.hosts);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        match find_slot(&leaf.slots, |s| s.host.cmp(&host)) {
+            Ok(pos) => leaf.slots[pos].probes = probes,
+            Err(ins) => leaf.slots.insert(ins, HostSlot { host, probes }),
+        }
+    }
+
+    /// Query the winning link reference definition for `label` (`O(1)` shard + local binary search).
     pub fn resolve_link(&self, normalized_label: &str) -> Option<ResolvedRef> {
-        let key = DefKey::LinkRef(normalized_label.to_string());
-        let map = self.candidates.get(&key)?;
-        let (_, cand) = map.first_key_value()?;
+        let slot = self.def_slot_parts(0, normalized_label)?;
+        let (_, cand) = slot.candidates.first()?;
         Some(ResolvedRef {
             owner: cand.owner,
             label: normalized_label.to_string(),
@@ -267,12 +528,26 @@ impl RelationIndex {
 
     /// Withdraw all reverse dependency edges owned by `host` when `host` is deleted or reparsed.
     pub fn withdraw_host(&mut self, host: HostId) {
-        if let Some(old_probes) = self.host_probes.remove(&host) {
+        if let Some(old_probes) = self.host_take(host) {
             for key in old_probes {
-                let set = self.dependents.entry(key.clone()).or_default();
-                set.remove(&host);
-                if set.is_empty() {
-                    self.dependents.remove(&key);
+                let (kind_mark, text) = key.key_parts();
+                let (b_idx, l_idx) = hash_def(kind_mark, text);
+                let has_dep = find_slot(&self.defs.banks[b_idx].leaves[l_idx].slots, |s| {
+                    s.key.key_parts().cmp(&(kind_mark, text))
+                })
+                .ok()
+                .is_some_and(|pos| {
+                    self.defs.banks[b_idx].leaves[l_idx].slots[pos]
+                        .dependents
+                        .binary_search(&host)
+                        .is_ok()
+                });
+                if has_dep {
+                    let slot = self.def_slot_or_insert_mut(&key);
+                    if let Ok(d_pos) = slot.dependents.binary_search(&host) {
+                        slot.dependents.remove(d_pos);
+                    }
+                    self.prune_def_slot_if_vacant(&key);
                 }
             }
         }
@@ -285,9 +560,12 @@ impl RelationIndex {
             return;
         }
         for key in &probes {
-            self.dependents.entry(key.clone()).or_default().insert(host);
+            let slot = self.def_slot_or_insert_mut(key);
+            if let Err(ins) = slot.dependents.binary_search(&host) {
+                slot.dependents.insert(ins, host);
+            }
         }
-        self.host_probes.insert(host, probes);
+        self.host_put(host, probes);
     }
 
     /// Atomically apply owner definition withdrawals and additions, returning affected remote hosts.
@@ -296,28 +574,30 @@ impl RelationIndex {
         removed_owners: &[OwnerId],
         added_owners: &[(OwnerId, OrderKey, Vec<DefRecord>)],
     ) -> IndexOutcome {
-        let mut touched_set: BTreeSet<DefKey> = BTreeSet::new();
-        let mut prior_winners: BTreeMap<DefKey, Option<Candidate>> = BTreeMap::new();
+        let mut prior_list: Vec<(DefKey, Option<Candidate>)> = Vec::new();
         let mut mutation_count = 0usize;
 
+        let note_prior =
+            |idx_ref: &Self, prior_list: &mut Vec<(DefKey, Option<Candidate>)>, key: &DefKey| {
+                if let Err(ins) = find_slot(prior_list, |(k, _)| k.cmp(key)) {
+                    let cur = idx_ref
+                        .def_slot(key)
+                        .and_then(|s| s.candidates.first().map(|(_, c)| c.clone()));
+                    prior_list.insert(ins, (key.clone(), cur));
+                }
+            };
+
         for &owner in removed_owners {
-            if let Some(entries) = self.owner_defs.remove(&owner) {
-                for (key, ord_key, local_ord) in entries {
-                    if !touched_set.contains(&key) {
-                        let cur = self
-                            .candidates
-                            .get(&key)
-                            .and_then(|m| m.first_key_value().map(|(_, c)| c.clone()));
-                        prior_winners.insert(key.clone(), cur);
-                        touched_set.insert(key.clone());
-                    }
-                    let map = self.candidates.entry(key.clone()).or_default();
-                    if map.remove(&(ord_key, local_ord)).is_some() {
+            if let Some(records) = self.owner_take(owner) {
+                for (key, ord_key, local_ord) in records {
+                    note_prior(self, &mut prior_list, &key);
+                    let ord_pair = (ord_key, local_ord);
+                    let slot = self.def_slot_or_insert_mut(&key);
+                    if let Ok(pos) = find_slot(&slot.candidates, |(o, _)| o.cmp(&ord_pair)) {
+                        slot.candidates.remove(pos);
                         mutation_count += 1;
                     }
-                    if map.is_empty() {
-                        self.candidates.remove(&key);
-                    }
+                    self.prune_def_slot_if_vacant(&key);
                 }
             }
         }
@@ -328,49 +608,42 @@ impl RelationIndex {
             }
             let mut stored = Vec::with_capacity(records.len());
             for rec in records {
-                if !touched_set.contains(&rec.key) {
-                    let cur = self
-                        .candidates
-                        .get(&rec.key)
-                        .and_then(|m| m.first_key_value().map(|(_, c)| c.clone()));
-                    prior_winners.insert(rec.key.clone(), cur);
-                    touched_set.insert(rec.key.clone());
+                note_prior(self, &mut prior_list, &rec.key);
+                let ord_pair = (ord_key.clone(), rec.local_ord);
+                let cand = Candidate {
+                    owner: *owner,
+                    destination: rec.destination.clone(),
+                    title: rec.title.clone(),
+                };
+                let slot = self.def_slot_or_insert_mut(&rec.key);
+                match find_slot(&slot.candidates, |(o, _)| o.cmp(&ord_pair)) {
+                    Ok(pos) => slot.candidates[pos].1 = cand,
+                    Err(ins) => slot.candidates.insert(ins, (ord_pair, cand)),
                 }
-                self.candidates.entry(rec.key.clone()).or_default().insert(
-                    (ord_key.clone(), rec.local_ord),
-                    Candidate {
-                        owner: *owner,
-                        destination: rec.destination.clone(),
-                        title: rec.title.clone(),
-                    },
-                );
                 mutation_count += 1;
                 stored.push((rec.key.clone(), ord_key.clone(), rec.local_ord));
             }
-            self.owner_defs.insert(*owner, stored);
+            self.owner_put(*owner, stored);
         }
 
         let mut presence_hosts = BTreeSet::new();
         let mut value_hosts = BTreeSet::new();
 
-        for key in &touched_set {
-            let old_win = prior_winners.get(key).cloned().unwrap_or(None);
-            let new_win = self
-                .candidates
-                .get(key)
-                .and_then(|m| m.first_key_value().map(|(_, c)| c.clone()));
+        for (key, old_win) in &prior_list {
+            let slot_opt = self.def_slot(key);
+            let new_win = slot_opt.and_then(|s| s.candidates.first().map(|(_, c)| c));
 
-            match (old_win, new_win) {
+            match (old_win.as_ref(), new_win) {
                 (None, None) => {}
                 (None, Some(_)) | (Some(_), None) => {
-                    if let Some(hosts) = self.dependents.get(key) {
-                        presence_hosts.extend(hosts.iter().copied());
+                    if let Some(slot) = slot_opt {
+                        presence_hosts.extend(slot.dependents.iter().copied());
                     }
                 }
                 (Some(a), Some(b)) => {
                     if a.destination != b.destination || a.title != b.title || a.owner != b.owner {
-                        if let Some(hosts) = self.dependents.get(key) {
-                            value_hosts.extend(hosts.iter().copied());
+                        if let Some(slot) = slot_opt {
+                            value_hosts.extend(slot.dependents.iter().copied());
                         }
                     }
                 }
@@ -380,7 +653,7 @@ impl RelationIndex {
         IndexOutcome {
             presence_hosts,
             value_hosts,
-            touched_key_count: touched_set.len(),
+            touched_key_count: prior_list.len(),
             mutation_count,
         }
     }

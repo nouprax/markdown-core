@@ -29,6 +29,8 @@ mod tokenizer;
 mod util;
 pub mod wire;
 
+pub use session::Session;
+
 /// Parse `source` into the canonical AST.
 pub fn parse(source: &str) -> ast::Node {
     session::parse_oneshot(source)

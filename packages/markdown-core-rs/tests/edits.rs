@@ -2,7 +2,7 @@
 //! - Stage 2: `Send + Sync` snapshot concurrency, `UTF-8` & `UTF-16` `scope_of`,
 //!   `PositionMap` `Side::Left` / `Side::Right` mapping, and `W01`/`W02` wire round-trips.
 //! - Stage 3: Three-path equivalence (`oracle::baseline_parse` vs `session::parse_oneshot`
-//!   vs multi-step `DocumentSession`) across all 4,199 shared fixtures, all 676 upstream
+//!   vs multi-step `Session`) across all 4,199 shared fixtures, all 676 upstream
 //!   CommonMark/GFM examples, and all 15 conflict pairs `C01`..`C15`.
 //! - Stage 4: Deterministic local-edit bounds on `1k`/`10k`/`100k` short paragraphs,
 //!   Spec §7.2.G fault-switch failure proofs, and seeded random edit traces with shrinker.
@@ -13,8 +13,8 @@ use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{
-    parse_oneshot, DialectProfile, DocumentSession, Edit, Feature, Position, ProfileBuilder,
-    Revision, Scope, SessionError, Side, Snapshot, Unit,
+    parse_oneshot, DialectProfile, Edit, Feature, Position, ProfileBuilder, Revision, Scope,
+    Session, SessionError, Side, Snapshot, Unit,
 };
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
@@ -129,7 +129,7 @@ fn snapshot_threads_and_utf16_scope_and_position_map() {
     // Cross-thread snapshot readers (borrowing `&snap1` proves `Sync`; moving `moved_snap` proves `Send`)
     // while writer continues mutating session.
     let mut session =
-        DocumentSession::open("a\r\n猫🦀b\n\nlast", DialectProfile::core()).expect("open session");
+        Session::open("a\r\n猫🦀b\n\nlast", DialectProfile::core()).expect("open session");
     let snap1 = session.snapshot();
     let moved_snap = snap1.clone();
 
@@ -215,7 +215,7 @@ fn snapshot_threads_and_utf16_scope_and_position_map() {
 #[test]
 fn wire_equivalence_w01_and_w02() {
     let initial = "---\ntitle: Spec\n---\n\n# Head {#h1}\n\n> [!note] Info\n> Text with [[Page]] and [ref].\n\n[ref]: /a\n";
-    let session = DocumentSession::open(initial, DialectProfile::core()).expect("open");
+    let session = Session::open(initial, DialectProfile::core()).expect("open");
     let snap = session.snapshot();
 
     // W01: open snapshot AST, parse_oneshot AST, and wire decode round-trip match identically.
@@ -315,8 +315,7 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
 
         // Incremental build & edit-restore check on the same fixture!
         let split = mid_char_split(src);
-        let mut session =
-            DocumentSession::open(&src[..split], DialectProfile::core()).expect("open half");
+        let mut session = Session::open(&src[..split], DialectProfile::core()).expect("open half");
         let mut rev = session.snapshot().revision();
         if split < src.len() {
             let (s1, _) = session
@@ -430,8 +429,7 @@ fn conflict_pairs_incremental_forward_and_undo() {
     ];
 
     for &(cid, first_in, second_in, start, end, ins) in pairs {
-        let mut session =
-            DocumentSession::open(second_in, DialectProfile::core()).expect("open second_in");
+        let mut session = Session::open(second_in, DialectProfile::core()).expect("open second_in");
         assert_eq!(
             session.snapshot().materialize_ast(),
             baseline_parse(second_in),
@@ -488,8 +486,7 @@ fn local_workloads_1k_10k_100k_short_paragraphs() {
             doc.push_str(&format!("Paragraph {i:06} holds words."));
         }
 
-        let mut session =
-            DocumentSession::open(&doc, DialectProfile::core()).expect("open short paras");
+        let mut session = Session::open(&doc, DialectProfile::core()).expect("open short paras");
         let s1 = session.snapshot();
 
         // 1. Edit first paragraph
@@ -602,7 +599,7 @@ fn fault_switches_break_invariants_when_active() {
         }
         doc.push_str(&format!("Para {i:03}"));
     }
-    let mut s_broken_reuse = DocumentSession::open(&doc, DialectProfile::core()).expect("open");
+    let mut s_broken_reuse = Session::open(&doc, DialectProfile::core()).expect("open");
     s_broken_reuse.set_fault_switches(FaultSwitch {
         no_reuse: true,
         drop_miss_deps: false,
@@ -625,7 +622,7 @@ fn fault_switches_break_invariants_when_active() {
 
     // Fault 2 (`drop_miss_deps: true`): drops unresolved reverse edge so remote `[id]: /x` fails to update `[id]`.
     let mut s_broken_miss =
-        DocumentSession::open("[id]\n\nmid\n\ntail", DialectProfile::core()).expect("open");
+        Session::open("[id]\n\nmid\n\ntail", DialectProfile::core()).expect("open");
     s_broken_miss.set_fault_switches(FaultSwitch {
         no_reuse: false,
         drop_miss_deps: true,
@@ -647,7 +644,7 @@ fn fault_switches_break_invariants_when_active() {
 
     // Fault 3 (`weak_fence_check: true`): cuts unclosed `~~~` fence at blank line, breaking AST equivalence!
     let mut s_broken_fence =
-        DocumentSession::open("~~~\ncode\n\nafter", DialectProfile::core()).expect("open");
+        Session::open("~~~\ncode\n\nafter", DialectProfile::core()).expect("open");
     s_broken_fence.set_fault_switches(FaultSwitch {
         no_reuse: false,
         drop_miss_deps: false,
@@ -756,8 +753,7 @@ fn profile_for_mode(minimal: bool) -> DialectProfile {
 }
 
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
-    let mut session =
-        DocumentSession::open(initial, DialectProfile::core()).expect("open fuzz session");
+    let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
     let mut mode_minimal = false;
 
     for (idx, step) in steps.iter().enumerate() {
@@ -783,8 +779,8 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
 
         let snap = session.snapshot();
         let cur_text = snap.text();
-        let fresh_session = DocumentSession::open(&cur_text, profile_for_mode(mode_minimal))
-            .expect("fresh session");
+        let fresh_session =
+            Session::open(&cur_text, profile_for_mode(mode_minimal)).expect("fresh session");
         let inc_ast = snap.materialize_ast();
         let fresh_ast = fresh_session.snapshot().materialize_ast();
         if inc_ast != fresh_ast {
@@ -954,7 +950,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
 
         // Also inject invalid edits against a live session on every seed and verify zero state corruption!
         let mut err_session =
-            DocumentSession::open("猫\n\nworld", DialectProfile::core()).expect("open err session");
+            Session::open("猫\n\nworld", DialectProfile::core()).expect("open err session");
         let before_snap = err_session.snapshot();
         assert!(matches!(
             err_session.submit_edits(Revision(99), &[Edit::insert(0, "x")]),
@@ -981,7 +977,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
 
     // Verify long delimiter run linear resilience in incremental session.
     let stars = "*".repeat(5_000) + " tail";
-    let mut star_session = DocumentSession::open(&stars, DialectProfile::core()).expect("stars");
+    let mut star_session = Session::open(&stars, DialectProfile::core()).expect("stars");
     let (s_star, _) = star_session
         .submit_edits(Revision(1), &[Edit::insert(stars.len(), "!")])
         .expect("append !");
@@ -994,7 +990,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
 #[test]
 fn editor_consumer_contract_flow() {
     let doc = "# 🦀 Title\n\nParagraph with [ref].\n\n[ref]: /v1\n";
-    let mut session = DocumentSession::open(doc, DialectProfile::core()).expect("open editor");
+    let mut session = Session::open(doc, DialectProfile::core()).expect("open editor");
     let s1 = session.snapshot();
     assert_eq!(s1.revision(), Revision(1));
     assert_eq!(
@@ -1033,4 +1029,293 @@ fn editor_consumer_contract_flow() {
 
     let wire_bytes = wire::encode(&s2.materialize_ast()).expect("encode MCB4");
     assert_eq!(wire_bytes, wire::parse(&s2.text()));
+}
+
+fn scan_pair_token(
+    buf: &[u8],
+    pos: usize,
+) -> Result<markdown_core::session::CustomInlineMatch, usize> {
+    let Some(&first) = buf.get(pos) else {
+        return Err(pos);
+    };
+    if buf.get(pos + 1) != Some(&first) {
+        return Err(pos + 1);
+    }
+    let mut cur = pos + 2;
+    while cur + 1 < buf.len() {
+        if buf[cur] == b'\n' || buf[cur] == b'\r' {
+            return Err(cur);
+        }
+        if buf[cur] == first && buf[cur + 1] == first && cur > pos + 2 {
+            let text = String::from_utf8_lossy(&buf[pos + 2..cur]).into_owned();
+            return Ok(markdown_core::session::CustomInlineMatch {
+                consumed: (cur + 2) - pos,
+                read_end: cur + 2,
+                literal: text,
+                as_code: true,
+            });
+        }
+        cur += 1;
+    }
+    Err(buf.len())
+}
+
+#[test]
+fn custom_rule_starter_switch_updates_profile() {
+    use markdown_core::session::{Phase, RuleId, RuleSpec};
+
+    let make_prof = |starter: &'static [u8]| {
+        ProfileBuilder::core()
+            .register_rule(RuleSpec {
+                id: RuleId(900),
+                name: "pair_code",
+                phase: Phase::InlineLexical,
+                feature: None,
+                starters: starter,
+                before: Vec::new(),
+                after: Vec::new(),
+                requires: Vec::new(),
+                can_interrupt_paragraph: false,
+                schema_version: 1,
+                custom_inline: Some(scan_pair_token),
+            })
+            .build()
+            .expect("valid custom profile")
+    };
+
+    let prof_q = make_prof(b"?");
+    let prof_semi = make_prof(b";");
+    assert_ne!(
+        prof_q.id(),
+        prof_semi.id(),
+        "custom rules with distinct starters must produce distinct ProfileIds"
+    );
+
+    let src = "alpha ??one?? and ;;two;;";
+    let mut session = Session::open(src, prof_q).expect("open prof_q");
+    let s1 = session.snapshot();
+    let d1 = dump(&s1.materialize_ast(), src);
+    assert!(d1.contains("Code") && d1.contains("\"one\""));
+
+    let (s2, diff) = session
+        .set_profile(s1.revision(), prof_semi.clone())
+        .expect("switch starter ? -> ;");
+    assert_eq!(s2.revision(), Revision(2));
+    assert!(!diff.is_vacant());
+    let fresh_semi = Session::open(src, prof_semi).expect("fresh semi");
+    assert_eq!(
+        s2.materialize_ast(),
+        fresh_semi.snapshot().materialize_ast()
+    );
+}
+
+#[test]
+fn tail_edit_reach_search_is_sublinear() {
+    let mut doc_text = String::with_capacity(100_000 * 10);
+    for idx in 0..100_000usize {
+        if idx > 0 {
+            doc_text.push_str("\n\n");
+        }
+        doc_text.push_str(&format!("P{idx:06}"));
+    }
+    let mut session = Session::open(&doc_text, DialectProfile::core()).expect("open 100k");
+    let s1 = session.snapshot();
+    let tail_pos = doc_text.len() - 3;
+    let (s2, _) = session
+        .submit_edits(
+            s1.revision(),
+            &[Edit::replace(tail_pos, tail_pos + 3, "XYZ")],
+        )
+        .expect("edit 100k tail");
+
+    assert!(
+        s2.counters().tree_steps <= 64,
+        "100k tail edit must prune max_reach subtrees in O(log B), got {} steps",
+        s2.counters().tree_steps
+    );
+
+    // Also verify a wide-lookahead unclosed `%%` block at tile 0 is discovered in O(log B)!
+    let mut unclosed = String::from("%% open comment\n\n");
+    for idx in 0..5_000usize {
+        unclosed.push_str(&format!("Mid {idx:04}\n\n"));
+    }
+    unclosed.push_str("Tail line");
+    let mut c_session = Session::open(&unclosed, DialectProfile::core()).expect("open unclosed");
+    let cs1 = c_session.snapshot();
+    let (cs2, _) = c_session
+        .submit_edits(cs1.revision(), &[Edit::insert(unclosed.len(), " %%")])
+        .expect("close comment at tail");
+    assert!(
+        cs2.counters().tree_steps <= 64,
+        "wide-lookahead tile discovery must remain O(log B), got {} steps",
+        cs2.counters().tree_steps
+    );
+    assert_eq!(cs2.materialize_ast(), parse_oneshot(&cs2.text()));
+}
+
+#[test]
+fn persistent_index_shares_untouched_shards() {
+    let mut doc_text = String::from("Lead paragraph.\n\n");
+    for idx in 0..1_500usize {
+        doc_text.push_str(&format!("Use [r{idx}].\n\n"));
+    }
+    for idx in 0..1_500usize {
+        doc_text.push_str(&format!("[r{idx}]: /u{idx}\n\n"));
+    }
+    doc_text.push_str("Tail plain text.");
+
+    let mut session = Session::open(&doc_text, DialectProfile::core()).expect("open high-ref");
+    let s1 = session.snapshot();
+
+    // Unrelated edit in lead paragraph touches 0 definitions and 0 probes -> O(1) root pointer sharing!
+    let (s2, _) = session
+        .submit_edits(s1.revision(), &[Edit::replace(0, 4, "Head")])
+        .expect("edit plain lead");
+    assert_eq!(
+        s1.shared_index_addrs(),
+        s2.shared_index_addrs(),
+        "unrelated edit must share all 3 RelationIndex roots in O(1) with zero shard copies"
+    );
+
+    // Editing a single definition URL updates at most 1 of the 4,096 DefLeaf shards!
+    let cur = s2.text();
+    let url_pos = cur.find("/u750").expect("find /u750");
+    let (s3, diff3) = session
+        .submit_edits(
+            s2.revision(),
+            &[Edit::replace(url_pos, url_pos + 5, "/v750")],
+        )
+        .expect("update 1 of 1500 defs");
+    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert!(
+        s2.shared_index_leaves(&s3) >= 4095,
+        "updating 1 definition must share >= 4095 / 4096 DefLeaf shards, got {}",
+        s2.shared_index_leaves(&s3)
+    );
+    assert_eq!(s3.materialize_ast(), parse_oneshot(&s3.text()));
+}
+
+#[test]
+fn utf16_session_edits_and_astral_borders() {
+    // "hi 😀 ok": "hi " = 3 u16 (3 u8), "😀" = 2 u16 (4 u8), " ok" = 3 u16 (3 u8). Total = 8 u16, 10 u8.
+    let mut u16_session = Session::open_with_unit("hi 😀 ok", DialectProfile::core(), Unit::Utf16)
+        .expect("open utf16");
+    assert_eq!(u16_session.unit(), Unit::Utf16);
+    assert_eq!(u16_session.snapshot().len_utf16(), 8);
+
+    // Offset 4 lands between high and low UTF-16 code units of "😀" -> rejected without mutation!
+    assert_eq!(
+        u16_session
+            .submit_edits(Revision(1), &[Edit::insert(4, "!")])
+            .unwrap_err(),
+        SessionError::NotCharBorder { offset: 4 }
+    );
+    assert_eq!(
+        u16_session
+            .submit_edits(Revision(1), &[Edit::replace(0, 9, "!")])
+            .unwrap_err(),
+        SessionError::OutOfBounds {
+            range: Bounds::new(0, 9),
+            len: 8
+        }
+    );
+    assert_eq!(u16_session.revision(), Revision(1));
+
+    // Replace "😀" (UTF-16 range 3..5) with "🦀!" (3 UTF-16 code units).
+    let (s2, diff) = u16_session
+        .submit_edits(Revision(1), &[Edit::replace(3, 5, "🦀!")])
+        .expect("replace emoji in UTF-16");
+    assert_eq!(s2.text(), "hi 🦀! ok");
+    assert_eq!(diff.text_edits[0].old_range, Bounds::new(3, 7));
+    assert_eq!(diff.text_edits[0].new_range, Bounds::new(3, 8));
+    assert_eq!(s2.materialize_ast(), parse_oneshot("hi 🦀! ok"));
+}
+
+#[test]
+fn c_abi_session_flow_and_wire_codes() {
+    use markdown_core::ffi::{
+        markdown_core_session_close, markdown_core_session_document, markdown_core_session_edit,
+        markdown_core_session_open, markdown_core_session_revision, markdown_core_session_text,
+        markdown_core_wire_free,
+    };
+
+    let push_edit_wire = |out: &mut Vec<u8>, edits: &[(u64, u64, &str)]| {
+        out.clear();
+        out.extend_from_slice(&u32::try_from(edits.len()).expect("len").to_le_bytes());
+        for &(start, end, text) in edits {
+            out.extend_from_slice(&start.to_le_bytes());
+            out.extend_from_slice(&end.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(text.len()).expect("tlen").to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+    };
+
+    let read_wire = |ptr: *mut u8| -> Vec<u8> {
+        let len_slice = unsafe { core::slice::from_raw_parts(ptr.add(4), 4) };
+        let total =
+            u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]]) as usize;
+        let out = unsafe { core::slice::from_raw_parts(ptr, total) }.to_vec();
+        unsafe { markdown_core_wire_free(ptr) };
+        out
+    };
+
+    let u32_at = |buf: &[u8], off: usize| {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+
+    let raw_src = "# 🦀 Head\n\nBody";
+    let handle = unsafe { markdown_core_session_open(raw_src.as_ptr(), raw_src.len(), 1) };
+    assert!(!handle.is_null());
+    assert_eq!(unsafe { markdown_core_session_revision(handle) }, 1);
+
+    let mut edit_buf = Vec::new();
+    // Stale revision -> status 1, code 4 (STALE)
+    push_edit_wire(&mut edit_buf, &[(0, 0, "x")]);
+    let stale_wire = read_wire(unsafe {
+        markdown_core_session_edit(handle, 99, edit_buf.as_ptr(), edit_buf.len())
+    });
+    assert_eq!(stale_wire[8], 1);
+    assert_eq!(u32_at(&stale_wire, 9), wire::STALE);
+
+    // Mid-UTF-16 astral scalar (offset 3 splits `🦀` at UTF-16 2..4) -> status 1, code 2 (BOUNDS)
+    push_edit_wire(&mut edit_buf, &[(3, 3, "x")]);
+    let bounds_wire = read_wire(unsafe {
+        markdown_core_session_edit(handle, 1, edit_buf.as_ptr(), edit_buf.len())
+    });
+    assert_eq!(bounds_wire[8], 1);
+    assert_eq!(u32_at(&bounds_wire, 9), wire::BOUNDS);
+
+    // Overlapping batch -> status 1, code 5 (BAD_EDIT)
+    push_edit_wire(&mut edit_buf, &[(0, 2, "a"), (1, 2, "b")]);
+    let bad_wire = read_wire(unsafe {
+        markdown_core_session_edit(handle, 1, edit_buf.as_ptr(), edit_buf.len())
+    });
+    assert_eq!(bad_wire[8], 1);
+    assert_eq!(u32_at(&bad_wire, 9), wire::BAD_EDIT);
+    assert_eq!(unsafe { markdown_core_session_revision(handle) }, 1);
+
+    // Valid UTF-16 edit: replace `🦀` (UTF-16 2..4) with `Star` -> status 2 (DIFF), revision 2
+    push_edit_wire(&mut edit_buf, &[(2, 4, "Star")]);
+    let diff_wire = read_wire(unsafe {
+        markdown_core_session_edit(handle, 1, edit_buf.as_ptr(), edit_buf.len())
+    });
+    assert_eq!(&diff_wire[0..4], b"MCB4");
+    assert_eq!(diff_wire[8], 2);
+    assert_eq!(unsafe { markdown_core_session_revision(handle) }, 2);
+
+    let text_wire = read_wire(unsafe { markdown_core_session_text(handle) });
+    assert_eq!(text_wire[8], 3);
+    let str_len = u32_at(&text_wire, 9) as usize;
+    let exported = std::str::from_utf8(&text_wire[13..13 + str_len]).expect("utf8");
+    assert_eq!(exported, "# Star Head\n\nBody");
+
+    let doc_wire = read_wire(unsafe { markdown_core_session_document(handle) });
+    assert_eq!(doc_wire, wire::parse("# Star Head\n\nBody"));
+
+    unsafe { markdown_core_session_close(handle) };
+
+    // Null/closed handle returns CLOSED (code 6)
+    let closed_wire = read_wire(unsafe { markdown_core_session_document(core::ptr::null()) });
+    assert_eq!(closed_wire[8], 1);
+    assert_eq!(u32_at(&closed_wire, 9), wire::CLOSED);
 }

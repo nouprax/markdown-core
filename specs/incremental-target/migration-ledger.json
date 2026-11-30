@@ -21,19 +21,19 @@
             "surface": "markdown_core::parse(source: &str) -> ast::Node",
             "location": "packages/markdown-core-rs/src/lib.rs",
             "consumer": "Rust callers, CLI markdown-core, fixture & upstream conformance suites",
-            "action": "Retain exact signature and output; route production implementation through DocumentSession::open(source, DialectProfile::core()) + Snapshot::materialize_ast(); isolate former monolithic parser::parse in oracle::baseline_parse for test verification only."
+            "action": "Retain exact signature and output; route production implementation through Session::open(source, DialectProfile::core()) + Snapshot::materialize_ast(); isolate former monolithic parser::parse in oracle::baseline_parse for test verification only."
         },
         {
-            "surface": "markdown_core::session::{DocumentSession, Snapshot, Edit, EditDiff, DialectProfile, Revision, Unit, Scope, Position, SessionError, Counters}",
-            "location": "packages/markdown-core-rs/src/session/mod.rs",
+            "surface": "markdown_core::Session & markdown_core::session::{Session, Snapshot, Edit, EditDiff, DialectProfile, Revision, Unit, Scope, Position, SessionError, Counters}",
+            "location": "packages/markdown-core-rs/src/{lib.rs,session/mod.rs}",
             "consumer": "Editor / LSP / incremental Rust callers and consumer-contract integration tests",
-            "action": "New versioned incremental editing entry point sharing the same block, index, inline, and relative-to-canonical AST lowering engine as markdown_core::parse."
+            "action": "Versioned incremental editing entry point supporting both Unit::Utf8 and Unit::Utf16 edit offsets and sharing the same block, index, inline, and relative-to-canonical AST lowering engine as markdown_core::parse."
         },
         {
-            "surface": "markdown_core::wire::{parse, encode} & C ABI markdown_core_wire_{parse,free} + markdown_core_{alloc,release}",
+            "surface": "markdown_core::wire::{parse, encode, encode_diff, encode_text, decode_edits} & C ABI markdown_core_wire_{parse,free} + markdown_core_{alloc,release} + markdown_core_session_{open,close,revision,edit,document,text}",
             "location": "packages/markdown-core-rs/src/{wire.rs,ffi.rs} & include/markdown_core_wire.h",
-            "consumer": "es-markdown-core (WASM), kotlin-markdown-core (JNI & Linux/macOS cinterop + 4 Maven/Gradle/KMP consumers), swift-markdown-core (MarkdownCoreWire.xcframework)",
-            "action": "Preserve exact 4-function C ABI and MCB4 post-order binary wire schema enforced by scripts/audit/check-public-surface.sh; rebuild WASM, JNI, and MarkdownCoreWire.xcframework from the new Rust core."
+            "consumer": "es-markdown-core (WASM Session + Document), kotlin-markdown-core (JNI & Native Session + Document), swift-markdown-core (MarkdownCoreWire.xcframework Session + Document)",
+            "action": "Expose 10-function C ABI and unified MCB4 message envelope (status 0 document, 1 failure, 2 edit diff, 3 source text) across Rust, Swift, Kotlin, and ES."
         }
     ],
     "priorDivergenceLedger": {

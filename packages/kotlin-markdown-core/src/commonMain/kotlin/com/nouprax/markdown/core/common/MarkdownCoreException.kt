@@ -5,11 +5,20 @@ public enum class ErrorCode {
     /** The engine could not allocate, or the input exceeds a capacity: the 1 GiB source limit or an array's. */
     ALLOCATION_FAILED,
 
-    /** The source is too short for the node, or a position's line or column is below 1. */
+    /** The source is too short for the node, an edit offset is outside the document or splits a scalar, or a position's line or column is below 1. */
     OUT_OF_BOUNDS,
 
     /** A value was read as another kind: the engine's code, shared by every binding; typed nodes never reach it. */
     KIND_MISMATCH,
+
+    /** `baseRevision` passed to [Session.applyEdits] does not match the session's current committed revision. */
+    STALE_REVISION,
+
+    /** Edits in a single [Session.applyEdits] batch overlap or violate boundary ordering. */
+    INVALID_EDIT,
+
+    /** An operation was called on a [Session] after [Session.close]. */
+    SESSION_CLOSED,
 }
 
 /**

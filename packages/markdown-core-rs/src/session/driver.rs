@@ -45,7 +45,7 @@ pub(crate) struct DriverState {
     pub doc_span_end: usize,
 }
 
-/// Monotonic ID allocator owned by [`crate::session::DocumentSession`].
+/// Monotonic ID allocator owned by [`crate::session::Session`].
 #[derive(Clone, Debug)]
 pub(crate) struct IdSource {
     next_owner: u64,
@@ -387,7 +387,7 @@ pub(crate) fn commit_transaction(
     }
 
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
-    let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile);
+    let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
 
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -868,6 +868,7 @@ fn add_sub_counters(dst: &mut Counters, sub: &Counters) {
     dst.created_blocks += sub.created_blocks;
     dst.created_inlines += sub.created_inlines;
     dst.index_updates += sub.index_updates;
+    dst.tree_steps += sub.tree_steps;
     dst.ran_to_eof |= sub.ran_to_eof;
 }
 
@@ -1025,6 +1026,7 @@ fn build_rescan_windows(
     new_text: &TextStore,
     pos_map: &PositionMap,
     profile: &DialectProfile,
+    counters: &mut Counters,
 ) -> Vec<RescanWindow> {
     let tile_count = prior.tree.tile_count();
     let new_len = new_text.len_bytes();
@@ -1063,6 +1065,7 @@ fn build_rescan_windows(
 
         // Rewind predecessor tiles if lookahead, blank-line border, or cross-blank interaction requires it.
         while start_tile > 0 {
+            counters.tree_steps += 1;
             let prev_idx = start_tile - 1;
             let (p_old_start, p_rec) = prior.tree.tile_at(prev_idx).expect("prev tile");
             let p_old_end = p_old_start + p_rec.tile_bytes;
@@ -1082,16 +1085,12 @@ fn build_rescan_windows(
             }
         }
 
-        // Also check any earlier tile whose wide `read_ahead_bytes` (e.g. unclosed `%%`) crossed `o_s`!
+        // Prune subtrees in O(log B) via `max_reach` to find any earlier wide-lookahead tile crossing `o_s`.
         if start_tile > 0 {
-            for idx in 0..start_tile {
-                let (t_start, rec) = prior.tree.tile_at(idx).expect("tile");
-                if rec.read_ahead_bytes > 0
-                    && t_start + rec.tile_bytes + rec.read_ahead_bytes >= o_s
-                {
-                    start_tile = idx;
-                    break;
-                }
+            let (reach_hit, steps) = prior.tree.first_reach_tile(start_tile, o_s);
+            counters.tree_steps += steps;
+            if let Some(idx) = reach_hit {
+                start_tile = idx;
             }
         }
 

@@ -15,7 +15,7 @@ pub use profile::{
 };
 use std::sync::Arc;
 
-/// Monotonic document revision identifier within a [`DocumentSession`].
+/// Monotonic document revision identifier within a [`Session`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Revision(pub u64);
 
@@ -27,13 +27,13 @@ pub struct OwnerId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct HostId(pub u64);
 
-/// External column unit for editor coordinates.
+/// External column and edit offset unit for editor coordinates.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Unit {
     /// UTF-8 code units (bytes), with tab counted as 1 column per canonical spec.
     #[default]
     Utf8,
-    /// UTF-16 code units (surrogate pairs count as 2 columns).
+    /// UTF-16 code units (surrogate pairs count as 2 code units).
     Utf16,
 }
 
@@ -60,10 +60,10 @@ pub struct Scope {
     pub end: Position,
 }
 
-/// One edit expressed in UTF-8 byte offsets of the base revision.
+/// One edit expressed in offsets of the base revision (in the active [`Unit`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Edit {
-    /// Half-open UTF-8 byte span `[start, end)` in `base_revision`.
+    /// Half-open span `[start, end)` in `base_revision`.
     pub range: Bounds,
     /// Replacement UTF-8 string.
     pub text: String,
@@ -122,6 +122,7 @@ pub struct Counters {
     pub created_inlines: usize,
     pub reused_inlines: usize,
     pub index_updates: usize,
+    pub tree_steps: usize,
     pub materialized_nodes: usize,
     pub full_fallbacks: usize,
     pub fallback_reasons: Vec<FallbackReason>,
@@ -129,7 +130,7 @@ pub struct Counters {
     pub flattened_bytes: usize,
 }
 
-/// Error returned by [`DocumentSession`] operations without mutating session state.
+/// Error returned by [`Session`] operations without mutating session state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionError {
     /// Provided `base_revision` does not equal the session's current revision.
@@ -273,6 +274,18 @@ impl Snapshot {
         rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
     }
 
+    /// Shared allocation addresses of the semantic index roots `(defs, owners, hosts)`.
+    pub fn shared_index_addrs(&self) -> (usize, usize, usize) {
+        self.state.relations.shared_root_addrs()
+    }
+
+    /// Count of definition shards (`0..=4096`) pointer-shared with `other`.
+    pub fn shared_index_leaves(&self, other: &Self) -> usize {
+        self.state
+            .relations
+            .shared_def_leaves(&other.state.relations)
+    }
+
     /// Physical UTF-8 byte segments of the first inline host of top-level block `index`.
     pub fn host_pieces_at(&self, index: usize) -> Vec<Bounds> {
         let Some((tile_start, rec, _)) = self.state.tree.ast_block_at(index) else {
@@ -313,19 +326,33 @@ impl Snapshot {
 
 /// Single-writer incremental Markdown editing session.
 #[derive(Debug)]
-pub struct DocumentSession {
+pub struct Session {
     current: Snapshot,
+    unit: Unit,
     ids: IdSource,
     switches: FaultSwitch,
 }
 
-impl DocumentSession {
-    /// Open a new session over `source` with `profile`.
+impl Session {
+    /// Open a new session over `source` with `profile` using [`Unit::Utf8`] edit offsets.
     ///
     /// # Errors
     ///
     /// Returns [`SessionError`] if initialization fails.
     pub fn open(source: &str, profile: DialectProfile) -> Result<Self, SessionError> {
+        Self::open_with_unit(source, profile, Unit::Utf8)
+    }
+
+    /// Open a new session over `source` with `profile` and edit coordinate `unit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if initialization fails.
+    pub fn open_with_unit(
+        source: &str,
+        profile: DialectProfile,
+        unit: Unit,
+    ) -> Result<Self, SessionError> {
         let shared_profile = profile.into_shared();
         let mut ids = IdSource::default();
         let switches = FaultSwitch::default();
@@ -338,9 +365,20 @@ impl DocumentSession {
         };
         Ok(Self {
             current,
+            unit,
             ids,
             switches,
         })
+    }
+
+    /// Active coordinate unit for [`Self::submit_edits`].
+    pub fn unit(&self) -> Unit {
+        self.unit
+    }
+
+    /// Current committed document [`Revision`].
+    pub fn revision(&self) -> Revision {
+        self.current.revision
     }
 
     /// Configure test-only fault switches for negative/mutation verification (Spec §7.2.G).
@@ -401,15 +439,30 @@ impl DocumentSession {
         Ok((snap, diff))
     }
 
-    /// Atomically validate and commit `edits` against `base_revision`.
+    /// Atomically validate and commit `edits` (in [`Self::unit`]) against `base_revision`.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError`] on stale revision, out-of-bounds or mid-scalar offsets,
+    /// Returns [`SessionError`] on stale revision, out-of-bounds or mid-scalar/mid-surrogate offsets,
     /// or overlapping/border-conflicting edits, leaving the session state unchanged.
     pub fn submit_edits(
         &mut self,
         base_revision: Revision,
+        edits: &[Edit],
+    ) -> Result<(Snapshot, EditDiff), SessionError> {
+        self.submit_edits_in_unit(base_revision, self.unit, edits)
+    }
+
+    /// Atomically validate and commit `edits` expressed in explicit `unit` against `base_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on stale revision, out-of-bounds or mid-scalar/mid-surrogate offsets,
+    /// or overlapping/border-conflicting edits, leaving the session state unchanged.
+    pub fn submit_edits_in_unit(
+        &mut self,
+        base_revision: Revision,
+        unit: Unit,
         edits: &[Edit],
     ) -> Result<(Snapshot, EditDiff), SessionError> {
         if base_revision != self.current.revision {
@@ -420,7 +473,10 @@ impl DocumentSession {
         }
 
         let Some((new_text, pos_map)) =
-            self.current.state.text.commit_batch(base_revision, edits)?
+            self.current
+                .state
+                .text
+                .commit_batch_in_unit(base_revision, unit, edits)?
         else {
             let mut noop_snap = self.current.clone();
             noop_snap.counters = Counters::default();
@@ -454,7 +510,7 @@ impl DocumentSession {
 
 /// One-shot canonical AST parse using the unified incremental engine core.
 pub fn parse_oneshot(source: &str) -> Node {
-    let session = DocumentSession::open(source, DialectProfile::core())
+    let session = Session::open(source, DialectProfile::core())
         .expect("canonical core profile open must succeed");
     session.snapshot().materialize_ast()
 }

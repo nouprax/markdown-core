@@ -46,4 +46,13 @@ import Testing
         #expect(Array(document.references) == [reference])
         #expect((document.reference(for: "label") as? Reference) == reference)
     }
+
+    @Test("public Session supports incremental edits and on-demand materialization")
+    func incrementalSession() throws {
+        let session = try Session("# One\n\nBody\n")
+        defer { session.close() }
+        let diff = try session.applyEdits([.replace(start: 2, end: 5, with: "Two")])
+        #expect(diff.newRevision == 2)
+        #expect(try session.document() == Document.parse("# Two\n\nBody\n"))
+    }
 }

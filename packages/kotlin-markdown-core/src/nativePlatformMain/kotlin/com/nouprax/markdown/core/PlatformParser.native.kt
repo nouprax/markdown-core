@@ -2,6 +2,12 @@
 
 package com.nouprax.markdown.core
 
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_close
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_document
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_edit
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_open
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_revision
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_text
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_free
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_parse
 import kotlinx.cinterop.CPointer
@@ -11,6 +17,7 @@ import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.readBytes
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.toCPointer
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 
@@ -27,6 +34,50 @@ internal actual fun parsePlatformDocument(
     source: ByteArray,
     unit: TextUnit,
 ): Document = WireDecoder.decode(copy(source.withAddress { markdown_core_wire_parse(it, source.size.convert()) }), unit)
+
+internal actual fun openPlatformSession(
+    source: ByteArray,
+    unit: Int,
+): Long {
+    val ptr =
+        source.withAddress {
+            markdown_core_session_open(it, source.size.convert(), unit.toUByte())
+        } ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    return ptr.toLong()
+}
+
+internal actual fun closePlatformSession(handle: Long) {
+    markdown_core_session_close(handle.toCPointer<UByteVar>()?.reinterpret())
+}
+
+internal actual fun platformSessionRevision(handle: Long): Long =
+    markdown_core_session_revision(handle.toCPointer<UByteVar>()?.reinterpret()).toLong()
+
+internal actual fun editPlatformSession(
+    handle: Long,
+    baseRevision: Long,
+    edits: ByteArray,
+): EditDiff {
+    val raw =
+        edits.withAddress {
+            markdown_core_session_edit(
+                handle.toCPointer<UByteVar>()?.reinterpret(),
+                baseRevision.toULong(),
+                it,
+                edits.size.convert(),
+            )
+        }
+    return WireDecoder.decodeDiff(copy(raw))
+}
+
+internal actual fun platformSessionDocument(
+    handle: Long,
+    unit: TextUnit,
+): Document =
+    WireDecoder.decode(copy(markdown_core_session_document(handle.toCPointer<UByteVar>()?.reinterpret())), unit)
+
+internal actual fun platformSessionText(handle: Long): String =
+    WireDecoder.decodeText(copy(markdown_core_session_text(handle.toCPointer<UByteVar>()?.reinterpret())))
 
 /**
  * Runs [block] with the address of this array's bytes, pinned for the call;

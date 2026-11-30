@@ -266,7 +266,14 @@ import Testing
 @Suite("errors") struct ErrorSuite {
     @Test("each failure status maps to the error code of the same name")
     func statusCodes() {
-        let cases: [(UInt8, ErrorCode)] = [(1, .allocationFailed), (2, .outOfBounds), (3, .kindMismatch)]
+        let cases: [(UInt8, ErrorCode)] = [
+            (1, .allocationFailed),
+            (2, .outOfBounds),
+            (3, .kindMismatch),
+            (4, .staleRevision),
+            (5, .invalidEdit),
+            (6, .sessionClosed),
+        ]
         for (status, code) in cases {
             // "MCB4", the message length 13, status 1 (a failure), the u32 code.
             let wire: [UInt8] = [0x4D, 0x43, 0x42, 0x34, 13, 0, 0, 0, 1, status, 0, 0, 0]

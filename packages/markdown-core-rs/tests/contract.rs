@@ -3,12 +3,12 @@
 //! Keeps `SpecExpected`, `PriorObserved`, `NewFullActual`, and `IncActual`
 //! strictly distinct, explains expected outcomes without invoking the prior
 //! parser, validates `DialectProfile` order invariants, and drives
-//! `DocumentSession` through every locked target fixture.
+//! `Session` through every locked target fixture.
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{
-    CustomInlineMatch, DialectProfile, DocumentSession, Edit, Feature, Phase, ProfileBuilder,
-    ProfileError, Revision, RuleId, RuleSpec, SessionError,
+    CustomInlineMatch, DialectProfile, Edit, Feature, Phase, ProfileBuilder, ProfileError,
+    Revision, RuleId, RuleSpec, Session, SessionError,
 };
 use std::fs;
 use std::path::Path;
@@ -28,14 +28,14 @@ struct PriorObserved {
     blocks: Vec<BlockExpect>,
 }
 
-/// Fresh full parse produced by opening a clean `DocumentSession`.
+/// Fresh full parse produced by opening a clean `Session`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NewFullActual {
     doc_span: Bounds,
     blocks: Vec<BlockExpect>,
 }
 
-/// Incremental snapshot produced by `DocumentSession::submit_edits`.
+/// Incremental snapshot produced by `Session::submit_edits`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct IncActual {
     doc_span: Bounds,
@@ -200,7 +200,7 @@ fn map_doc(doc: &Node) -> (Bounds, Vec<BlockExpect>) {
 }
 
 fn fresh_actual(source: &str, profile: DialectProfile) -> Result<NewFullActual, SessionError> {
-    let session = DocumentSession::open(source, profile)?;
+    let session = Session::open(source, profile)?;
     let snap = session.snapshot();
     let ast = snap.materialize_ast();
     let (doc_span, blocks) = map_doc(&ast);
@@ -342,8 +342,8 @@ fn spec_file_and_profile_invariants_without_old_parser() {
 
 #[test]
 fn e01_middle_paragraph_text_replacement() {
-    let mut session = DocumentSession::open("a\n\n猫\n\nz", DialectProfile::core())
-        .expect("E01 open must succeed");
+    let mut session =
+        Session::open("a\n\n猫\n\nz", DialectProfile::core()).expect("E01 open must succeed");
     let old_snap = session.snapshot();
     assert_eq!(old_snap.block_bounds_at(2), Some(Bounds::new(8, 9)));
     let old_first = old_snap.shared_block_addr(0).expect("block 0 addr");
@@ -400,8 +400,8 @@ fn e01_middle_paragraph_text_replacement() {
 
 #[test]
 fn e02_setext_heading_promotion_and_undo() {
-    let mut session = DocumentSession::open("Title\n\nend", DialectProfile::core())
-        .expect("E02 open must succeed");
+    let mut session =
+        Session::open("Title\n\nend", DialectProfile::core()).expect("E02 open must succeed");
     let s0 = session.snapshot();
     let end_addr = s0.shared_block_addr(1).expect("end block addr");
 
@@ -466,8 +466,8 @@ fn e02_setext_heading_promotion_and_undo() {
 
 #[test]
 fn e03_remote_unresolved_reference_activation_and_undo() {
-    let mut session = DocumentSession::open("A [id].\n\nend", DialectProfile::core())
-        .expect("E03 open must succeed");
+    let mut session =
+        Session::open("A [id].\n\nend", DialectProfile::core()).expect("E03 open must succeed");
     let s0 = session.snapshot();
     let end_inline = s0.shared_inline_addr(1).expect("end inline addr");
 
@@ -527,7 +527,7 @@ fn e03_remote_unresolved_reference_activation_and_undo() {
 
 #[test]
 fn e04_delete_closing_fence_extends_paragraph_to_eof() {
-    let mut session = DocumentSession::open("~~~\nx\n~~~\n\nafter", DialectProfile::core())
+    let mut session = Session::open("~~~\nx\n~~~\n\nafter", DialectProfile::core())
         .expect("E04 open must succeed");
     let s0 = session.snapshot();
     assert_eq!(s0.block_owners().len(), 2);
@@ -557,7 +557,7 @@ fn e04_delete_closing_fence_extends_paragraph_to_eof() {
 #[test]
 fn e05_blockquote_multiline_emphasis_pieces_and_spans() {
     let mut session =
-        DocumentSession::open("> *a\n> b*", DialectProfile::core()).expect("E05 open must succeed");
+        Session::open("> *a\n> b*", DialectProfile::core()).expect("E05 open must succeed");
     let s0 = session.snapshot();
     let (s1, _) = session
         .submit_edits(s0.revision(), &[Edit::replace(7, 8, "c")])
@@ -596,7 +596,7 @@ fn e05_blockquote_multiline_emphasis_pieces_and_spans() {
 
 #[test]
 fn e06_duplicate_definition_winner_and_restore() {
-    let mut session = DocumentSession::open(
+    let mut session = Session::open(
         "[id]\n\nmid\n\n[id]: /a\n\n[id]: /b",
         DialectProfile::core(),
     )
@@ -642,7 +642,7 @@ fn e07_hundred_thousand_paragraphs_dual_end_edit_bounds() {
     }
 
     let mut session =
-        DocumentSession::open(&source, DialectProfile::core()).expect("E07 open must succeed");
+        Session::open(&source, DialectProfile::core()).expect("E07 open must succeed");
     let s0 = session.snapshot();
     let mid_addr = s0.shared_block_addr(50_000).expect("mid block addr");
     let first_edit_at = offsets[2] + 7;
@@ -682,7 +682,7 @@ fn e07_hundred_thousand_paragraphs_dual_end_edit_bounds() {
 
 #[test]
 fn e08_atomic_error_refusal_and_e09_noop_zero_work() {
-    let mut session = DocumentSession::open("hi 😀 ok", DialectProfile::core()).expect("E08 open");
+    let mut session = Session::open("hi 😀 ok", DialectProfile::core()).expect("E08 open");
     let s0 = session.snapshot();
 
     assert_eq!(
@@ -851,8 +851,8 @@ fn e10_extension_profile_switch_and_e11_custom_rule_hook() {
         .build()
         .expect("custom profile");
 
-    let mut session = DocumentSession::open("hi !!one!! and !!open\n\ntail", custom_on.clone())
-        .expect("E11 open");
+    let mut session =
+        Session::open("hi !!one!! and !!open\n\ntail", custom_on.clone()).expect("E11 open");
     let s0 = session.snapshot();
     let tail_addr = s0.shared_block_addr(1).expect("tail addr");
     let (s1, _) = session

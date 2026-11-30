@@ -14,17 +14,36 @@ same way it changes every binding's model.
 ## Ownership and lifetime
 
 ```c
+typedef struct markdown_core_session markdown_core_session;
+
 uint8_t *markdown_core_wire_parse(const uint8_t *source, size_t size);
 void markdown_core_wire_free(uint8_t *message);
 uint8_t *markdown_core_alloc(size_t size);
 void markdown_core_release(uint8_t *area, size_t size);
+
+markdown_core_session *markdown_core_session_open(const uint8_t *source, size_t size, uint8_t unit);
+void markdown_core_session_close(markdown_core_session *session);
+uint64_t markdown_core_session_revision(const markdown_core_session *session);
+uint8_t *markdown_core_session_edit(markdown_core_session *session, uint64_t base_revision, const uint8_t *edits, size_t size);
+uint8_t *markdown_core_session_document(const markdown_core_session *session);
+uint8_t *markdown_core_session_text(const markdown_core_session *session);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
 message. A result too large to encode is a failure message. The message
 borrows nothing: the document is freed before the call returns. A
-WebAssembly host copies the source into an area `markdown_core_alloc` gives
-it and releases it with the same size.
+WebAssembly host copies sources and encoded edit batches into an area
+`markdown_core_alloc` gives it and releases it with the same size.
+
+`markdown_core_session_open` opens a stateful incremental session with edit
+coordinate `unit` (`0` = UTF-8 bytes, `1` = UTF-16 code units), released with
+`markdown_core_session_close`. `markdown_core_session_edit` reads a batch of
+`u32 count` edits (`u64 start`, `u64 end`, `String text`), advances the session
+atomically without materializing the AST, and returns a status `2` diff message
+(or status `1` failure). `markdown_core_session_document` materializes the
+session's current revision as a standard status `0` document message on demand,
+and `markdown_core_session_text` exports the current source as a status `3`
+message. Every returned message is freed with `markdown_core_wire_free`.
 
 ## Primitives
 
@@ -47,13 +66,17 @@ All integers are little-endian and unaligned.
 The message length counts every byte of the message, the header included, so
 a reader that received only a pointer knows where the message ends.
 
-- Status 1 is a failure. The body is one `u32` status (`ALLOCATION_FAILED`
-  1, `OUT_OF_BOUNDS` 2, `KIND_MISMATCH` 3), and the message ends. A parse
-  fails only with `OUT_OF_BOUNDS`, for a document too large for the message
-  length.
+- Status 1 is a failure. The body is one `u32` status (`ALLOCATION_FAILED` 1,
+  `OUT_OF_BOUNDS` 2, `KIND_MISMATCH` 3, `STALE_REVISION` 4, `INVALID_EDIT` 5,
+  `SESSION_CLOSED` 6), and the message ends.
 - Status 0 is a document. The body is a sequence of node records in
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
+- Status 2 is a session edit diff: `u64 base_revision`, `u64 new_revision`,
+  `[(Bounds, Bounds)]` committed UTF-8 text edits, `[Bounds]` removed block
+  spans, `[Bounds]` inserted block spans, `[(Bounds, Bounds)]` replaced block
+  spans, and `[Bounds]` remote semantic block spans.
+- Status 3 is a session source text export: one `String`.
 
 ## Values
 

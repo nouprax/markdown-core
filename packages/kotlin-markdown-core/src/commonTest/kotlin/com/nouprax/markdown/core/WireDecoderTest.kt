@@ -131,6 +131,9 @@ class WireDecoderTest {
         assertEquals(ErrorCode.ALLOCATION_FAILED, failure(1).code)
         assertEquals(ErrorCode.OUT_OF_BOUNDS, failure(2).code)
         assertEquals(ErrorCode.KIND_MISMATCH, failure(3).code)
+        assertEquals(ErrorCode.STALE_REVISION, failure(4).code)
+        assertEquals(ErrorCode.INVALID_EDIT, failure(5).code)
+        assertEquals(ErrorCode.SESSION_CLOSED, failure(6).code)
     }
 
     @Test
