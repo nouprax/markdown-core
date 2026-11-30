@@ -1,0 +1,16 @@
+[package]
+authors = ["Titus Wormer <tituswormer@gmail.com>"]
+categories = ["compilers", "encoding", "parser-implementations", "parsing", "text-processing"]
+description = "CommonMark compliant markdown parser in Rust with ASTs and extensions"
+edition = "2021"
+homepage = "https://github.com/nouprax/markdown-core"
+include = ["src/", "license"]
+keywords = ["commonmark", "markdown", "parse", "render", "tokenize"]
+license = "MIT"
+name = "markdown-core"
+repository = "https://github.com/nouprax/markdown-core"
+rust-version = "1.88"
+version = "3.0.0"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]

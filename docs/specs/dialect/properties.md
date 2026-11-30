@@ -81,8 +81,8 @@ is empty. Names may also be quoted. Supported values are:
 `authors: - Ada` is text, not a list. A single quote is escaped by doubling it
 inside single-quoted text. Double-quoted strings accept JSON-style escapes and
 valid `\uXXXX` surrogate pairs. A decoded CR or LF invalidates a single-line
-field. Quoted strings are always text. A NUL reads as U+FFFD, as it does in
-the rest of the document, and NEL, LS and PS are text, not line endings.
+field. Quoted strings are always text. A NUL in a field reads as U+FFFD,
+because YAML text cannot hold one, and NEL, LS and PS are text, not line endings.
 
 Plain text cannot start with reserved indicators such as `&`, `*`, `!`, `|`,
 `>`, `[`, or `{`; quote them to store text. A separated `#` starts an ignored
@@ -125,7 +125,11 @@ The opening and closing lines must be exactly `---` at column one, without
 trailing spaces, starting at the document's first byte. The opener needs
 a line ending; the closer can end the file. The first later exact closer wins.
 Only one envelope is recognized, at the document's start. Without a closer,
-the input follows normal Markdown parsing.
+the input follows normal Markdown parsing. So `---` lines that open a document
+are an envelope where CommonMark reads thematic breaks and setext underlines:
+`---` then `---` is an empty envelope, and in `---`, `Foo`, `---`, `Bar`,
+`---` the envelope holds the unnamed line `Foo` and `Bar` is a setext heading
+(CommonMark examples 96 and 98).
 
 A complete envelope is accepted even when some or all members are unsupported.
 Unknown names, unnamed lines, comments, `...`, invalid values, and later valid
@@ -150,12 +154,6 @@ reads one way the properties grammar reads the same way or rejects.
 `Metadata` is a leaf Markup node exposed through `Document.metadata`, outside
 `Document.content`. A document walk reports its `enter` and `exit` callbacks
 before visiting content, including when every metadata field is absent.
-Every `MarkupVisitor` must handle Metadata. The node has one envelope scope,
-and the field query gives each decoded member's name a scope of slot kind
-`field` and each of its values one of slot kind `value`, inside a quoted
-value's quotes and from a literal's first text to its last line's end; the
-values have no separate Markup callbacks. In an envelope, the context query
-answers the same slots at a cursor (the completion engine's plan, 3.2): a
-`field` on a name or at the start of a line that names no field yet, and a
-`value` on a value or after a name's colon and a space where the member's
-value is empty. The named `comment` field is data, not a `Comment` node.
+Every `MarkupVisitor` must handle Metadata. The node has one envelope scope;
+the values have no separate Markup callbacks. The named `comment` field is
+data, not a `Comment` node.

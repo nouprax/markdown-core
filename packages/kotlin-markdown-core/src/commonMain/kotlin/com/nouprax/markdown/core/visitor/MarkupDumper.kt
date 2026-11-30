@@ -29,9 +29,7 @@ public object MarkupDumper {
 /**
  * Draws one line per item of the canonical walk: a node's line, or a group
  * line naming a node-valued list. The walk's stack is the tree's depth, never
- * the call stack's. A node's first run leads from where the source of the
- * node before it ends, so the walk starts at the document even for a node
- * below it.
+ * the call stack's.
  */
 private class Tree(
     private val lines: SourceLines,
@@ -68,7 +66,7 @@ private class Tree(
                     .append(traversal.count)
                     .append('\n')
             } else {
-                node(node, traversal.places())
+                node(node)
             }
         }
         return output.toString()
@@ -94,18 +92,12 @@ private class Tree(
         ends[depth] = prefix.length
     }
 
-    /** A node's line, with a scope for each of its source ranges, which [lines] must cover. */
-    private fun node(
-        node: Markup,
-        places: SourcePlaces,
-    ) {
-        if (places.end(places.count - 1) > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
+    /** A node's line, with the scope of its span, which [lines] must cover. */
+    private fun node(node: Markup) {
+        if (node.span.end > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
         val line = describe(node)
         output.append(line.kind).append(" scope=")
-        for (index in 0 until places.count) {
-            if (index > 0) output.append(',')
-            output.append(scope(lines.scope(places.start(index).toInt(), places.end(index).toInt(), TextUnit.UTF8)))
-        }
+        output.append(scope(lines.scope(node.span.start.toInt(), node.span.end.toInt(), TextUnit.UTF8)))
         output
             .append(" anchor=")
             .append(optional(node.anchor))
@@ -152,14 +144,6 @@ private fun describe(node: Markup): Line =
             Line("Footnote", node.content.size, listOf("label=${optional(node.label)}"))
         }
 
-        is Specimen -> {
-            Line(
-                "Specimen",
-                node.content.size,
-                listOf("label=${optional(node.label)}", "start=${node.start ?: "null"}"),
-            )
-        }
-
         is Callout -> {
             Line(
                 "Callout",
@@ -187,7 +171,6 @@ private fun describe(node: Markup): Line =
                 listOf(
                     "flavor=${node.flavor.token()}",
                     "start=${node.start ?: "null"}",
-                    "variant=${node.variant?.token() ?: "null"}",
                     "delimiter=${node.delimiter?.token() ?: "null"}",
                     "tight=${node.tight}",
                 ),
@@ -195,7 +178,7 @@ private fun describe(node: Markup): Line =
         }
 
         is ListItem -> {
-            Line("ListItem", node.content.size, listOf("marker=${optional(node.marker)}"))
+            Line("ListItem", node.content.size, listOf("status=${node.status?.name?.lowercase() ?: "null"}"))
         }
 
         is CodeBlock -> {
@@ -234,7 +217,7 @@ private fun describe(node: Markup): Line =
         }
 
         is DirectiveBlock -> {
-            Line("DirectiveBlock", node.content.size, listOf("name=${optional(node.name)}"))
+            Line("DirectiveBlock", node.content.size, listOf("name=${escaped(node.name)}"))
         }
 
         is DirectiveLabel -> {
@@ -265,9 +248,9 @@ private fun describe(node: Markup): Line =
             Line("CrossLink", 0, listOf("dest=${destination(node.dest)}", "label=${optional(node.label)}"))
         }
 
-        is CrossEmbedded -> {
+        is CrossEmbed -> {
             Line(
-                "CrossEmbedded",
+                "CrossEmbed",
                 0,
                 listOf(
                     "dest=${destination(node.dest)}",
@@ -333,9 +316,9 @@ private fun describe(node: Markup): Line =
             )
         }
 
-        is Embedded -> {
+        is Embed -> {
             Line(
-                "Embedded",
+                "Embed",
                 node.content.size,
                 listOf(
                     "dest=${destination(node.dest)}",
@@ -399,10 +382,6 @@ private fun referent(value: CitationReferent): String =
                 is FootnoteTarget.Note -> "footnote(note)"
             }
         }
-
-        is CitationReferent.Specimen -> {
-            "specimen(label=${escaped(value.label)})"
-        }
     }
 
 private fun BibMode.token(): String =
@@ -416,20 +395,7 @@ private fun Placement.token(): String = name.lowercase()
 
 private fun ListFlavor.token(): String = name.lowercase()
 
-private fun OrderedListVariant.token(): String =
-    when (this) {
-        OrderedListVariant.Decimal -> "decimal"
-        is OrderedListVariant.Alpha -> "alpha(lowercased=$lowercased)"
-        is OrderedListVariant.Roman -> "roman(lowercased=$lowercased)"
-        OrderedListVariant.Default -> "default"
-    }
-
-private fun OrderedListDelimiter.token(): String =
-    when (this) {
-        OrderedListDelimiter.Period -> "period"
-        is OrderedListDelimiter.Parenthesis -> "parenthesis(closed=$closed)"
-        OrderedListDelimiter.Default -> "default"
-    }
+private fun OrderedListDelimiter.token(): String = name.lowercase()
 
 private fun Flow.token(): String = name.lowercase()
 

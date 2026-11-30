@@ -24,8 +24,7 @@ public struct Position: Sendable, Hashable {
 /// A SCOPE IS A PAIR OF BOUNDARIES, NOT A BYTE RANGE. It tells an editor which
 /// range of the source an element covers; it does not name a substring, and no
 /// substring can be taken with it. A node stores no scope: ``Document`` computes
-/// one for each of the node's runs from the runs and the source when it is
-/// asked.
+/// it from the node's span and the source when it is asked.
 public struct Scope: Sendable, Hashable {
     /// The position of the element's first byte.
     public let start: Position
@@ -66,52 +65,19 @@ public struct MarkupID: Hashable, Sendable {
     }
 }
 
-/// Where a node is, relative to its neighbours, in bytes of the input of the
-/// parser that produced it: a block's in the UTF-8 source, and an inline
-/// node's in its inline root's content, which starts at 0.
-///
-/// `lead` is the signed distance from the end of the previous node in the same
-/// relation (or from the owner's start, for the first node of a relation) to
-/// this node's start, and `span` the length of its range. A table's rows, in
-/// head then content order, are one relation. Neither changes when text
-/// before the node moves. Scopes are computed on request from the node's runs
-/// and the source, and extents take no part; see ``Document/scope(of:in:)``.
-public struct Extent: Sendable, Hashable {
-    /// The signed byte distance from the node's anchor to its start.
-    public let lead: Int32
-    /// The node's length in bytes.
-    public let span: UInt32
+/// A node's range of the UTF-8 source the parser read: the bytes from
+/// `start` up to `end`, exclusive. Scopes are computed on request from it and
+/// the source; see ``Document/scope(of:in:)``.
+public struct Bounds: Sendable, Hashable {
+    /// The offset of the node's first byte.
+    public let start: UInt32
+    /// The offset just past the node's last byte.
+    public let end: UInt32
 
-    /// Creates an extent. Neither number is validated.
-    public init(lead: Int32, span: UInt32) {
-        self.lead = lead
-        self.span = span
-    }
-}
-
-/// A run of a node's own source: a range of the UTF-8 source.
-///
-/// The first run's `lead` is the signed distance from the end of the source of
-/// the previous node in the same relation (or from the start of the owner's
-/// source, for a relation's first node) to its start; every other run's is
-/// from the end of the run before. `span` is the run's length. Every node has
-/// at least one run, and its runs are in source order. A node's source starts
-/// where its first run starts and ends where its last ends, so a block's source
-/// and its range start and end together. Between them its runs cover exactly
-/// its own source: the source between two runs is not the node's, and runs
-/// that touch are one run. An inline node's runs are its window of the source
-/// less the gaps between its root's runs.
-public struct Run: Sendable, Hashable {
-    /// The signed byte distance from the end of the run before, or from the
-    /// node's anchor for the first run, to the run's start.
-    public let lead: Int32
-    /// The run's length in bytes.
-    public let span: UInt32
-
-    /// Creates a run. Neither number is validated.
-    public init(lead: Int32, span: UInt32) {
-        self.lead = lead
-        self.span = span
+    /// Creates a range. Neither number is validated.
+    public init(start: UInt32, end: UInt32) {
+        self.start = start
+        self.end = end
     }
 }
 
@@ -119,11 +85,11 @@ public struct Run: Sendable, Hashable {
 ///
 /// Every kind is an immutable value and every kind is `Sendable`: the native
 /// parse is released before ``Document/parse(_:unit:)`` returns, so nothing
-/// here borrows memory the C library owns and a tree can cross an isolation
+/// here borrows memory the native parser owns and a tree can cross an isolation
 /// boundary unchanged.
 ///
 /// Equality is deep value equality including ``id``: two nodes are equal when
-/// they have the same kind, id, fields, extent, runs and pairwise equal
+/// they have the same kind, id, fields, span and pairwise equal
 /// children in every relation. Hashing reads only the id. For two existentials,
 /// use ``isEqual(_:)``.
 ///
@@ -132,10 +98,8 @@ public struct Run: Sendable, Hashable {
 public protocol Markup: Hashable, Identifiable, Sendable, CustomStringConvertible where ID == MarkupID {
     /// The node's identifier within its document.
     var id: MarkupID { get }
-    /// Where the node is, relative to its neighbours. See ``Extent``.
-    var extent: Extent { get }
-    /// Its own source ranges, in source order, at least one. See ``Run``.
-    var runs: [Run] { get }
+    /// Its range of the UTF-8 source. See ``Bounds``.
+    var span: Bounds { get }
     var anchor: String? { get }
     var attributes: Attributes { get }
 }

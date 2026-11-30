@@ -1,7 +1,5 @@
-import MarkdownCoreC
-
-/// The target of a ``Link``, ``Embedded`` or ``Reference``: a tagged value, not
-/// a node, so it has no id, no extent and no children, and a branch's fields
+/// The target of a ``Link``, ``Embed`` or ``Reference``: a tagged value, not
+/// a node, so it has no id, no span and no children, and a branch's fields
 /// exist only in that branch.
 public enum Destination: Sendable, Hashable {
     /// The complete semantic destination the inherited grammar produced: the
@@ -18,20 +16,4 @@ public enum Destination: Sendable, Hashable {
     /// `[l]` — names. ``Document/reference(for:)`` finds the node it resolves
     /// to.
     case reference(label: String)
-}
-
-extension Destination {
-    init(from node: OpaquePointer) {
-        let destination = answer(markdown_core_destination()) { markdown_core_node_destination(node, $0) }
-        switch destination.kind {
-        case MARKDOWN_CORE_DESTINATION_URL:
-            self = .url(destination.url.required)
-        case MARKDOWN_CORE_DESTINATION_CROSS:
-            self = .cross(path: destination.path.required, anchor: destination.anchor.string)
-        // A C enum switch is never exhaustive in Swift; the one kind
-        // left is MARKDOWN_CORE_DESTINATION_REFERENCE.
-        default:
-            self = .reference(label: destination.label.required)
-        }
-    }
 }

@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A comment: an inline HTML comment token, or an HTML block that opened with
 /// `<!--` and closed on a `-->` line. The one kind valid in both block and
 /// inline content; the parent records which.
@@ -8,10 +6,8 @@ public struct Comment: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -32,12 +28,6 @@ final class CommentRecord: MarkupRecord, @unchecked Sendable {
 
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         literal == unsafeDowncast(other, to: CommentRecord.self).literal
-    }
-}
-
-extension CommentRecord {
-    convenience init(from node: OpaquePointer) {
-        self.init(InheritedFields(from: node), literal: nativeLiteral(of: node))
     }
 }
 

@@ -1,15 +1,11 @@
-import MarkdownCoreC
-
 /// A workspace link written as `[[...]]`.
 public struct CrossLink: Markup {
     let record: CrossLinkRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The full authored extent, including the delimiters.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The declaration-side anchor, independent of the reference destination.
     public var anchor: String? { record.anchor }
     /// Ordered attached classes and records.
@@ -35,16 +31,6 @@ final class CrossLinkRecord: MarkupRecord, @unchecked Sendable {
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         let other = unsafeDowncast(other, to: CrossLinkRecord.self)
         return dest == other.dest && label == other.label
-    }
-}
-
-extension CrossLinkRecord {
-    convenience init(from node: OpaquePointer) {
-        self.init(
-            InheritedFields(from: node),
-            dest: Destination(from: node),
-            label: answer(markdown_core_optional_string()) { markdown_core_node_cross_label(node, $0) }.string
-        )
     }
 }
 

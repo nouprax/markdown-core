@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A formula. Requires the `formula` extension.
 ///
 /// The one kind that still carries ``Placement``, because here it is a fact
@@ -9,10 +7,8 @@ public struct Formula: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -40,15 +36,6 @@ final class FormulaRecord: MarkupRecord, @unchecked Sendable {
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         let other = unsafeDowncast(other, to: FormulaRecord.self)
         return mode == other.mode && literal == other.literal
-    }
-}
-
-extension FormulaRecord {
-    convenience init(from node: OpaquePointer) {
-        var mode = MARKDOWN_CORE_PLACEMENT_EMBEDDED
-        var literal = markdown_core_string()
-        answered(markdown_core_node_formula_properties(node, &mode, &literal))
-        self.init(InheritedFields(from: node), mode: Placement(from: mode), literal: literal.required)
     }
 }
 

@@ -3,8 +3,8 @@ package com.nouprax.markdown.core
 /**
  * THE LINES OF A SOURCE: its UTF-8 bytes and the offset each line begins at.
  * A line ends after LF, after CR, or after CRLF, which is one terminator.
- * Scope queries build one per call from the caller's source or the session's
- * text; a document keeps none.
+ * Scope queries build one per call from the caller's source; a document
+ * keeps none.
  */
 internal class SourceLines(
     val bytes: ByteArray,
@@ -107,38 +107,5 @@ internal class SourceLines(
     private companion object {
         const val LF: Byte = 0x0a
         const val CR: Byte = 0x0d
-    }
-}
-
-/**
- * A NODE'S SOURCE RANGES, absolute byte ranges of the source in source order,
- * each [start] inclusive and [end] exclusive: one per run of the node. A walk
- * refills one for each node it is asked about.
- */
-internal class SourcePlaces {
-    private var starts = LongArray(4)
-    private var ends = LongArray(4)
-
-    var count: Int = 0
-        private set
-
-    fun start(index: Int): Long = starts[index]
-
-    fun end(index: Int): Long = ends[index]
-
-    fun clear() {
-        count = 0
-    }
-
-    fun add(
-        start: Long,
-        end: Long,
-    ) {
-        if (count == starts.size) {
-            starts = starts.copyOf(count * 2)
-            ends = ends.copyOf(count * 2)
-        }
-        starts[count] = start
-        ends[count++] = end
     }
 }

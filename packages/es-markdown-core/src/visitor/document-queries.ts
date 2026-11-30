@@ -5,30 +5,19 @@ import type { Markup } from "../markup/markup.js";
 import type { Position, Scope } from "../markup/values.js";
 import { markupEquals } from "./markup-equals.js";
 import { traverse } from "./markup-walker.js";
-import { holds, placesOf, type Place } from "./source-places.js";
+import { holds } from "./source-places.js";
 
-/** The source ranges of `target`, a node of `document`, found by one
- * canonical walk. A node is found by reference. */
-function placesIn(document: Document, target: Markup): Place[] {
-    let places!: Place[];
-    traverse(document, (node, phase, anchor) => {
-        if (node === target && phase === "enter") places = placesOf(node, anchor);
-    });
-    return places;
-}
-
-/** `Document.scope`: one walk for the node's source ranges, then a scan of
+/** `Document.scope`: the node's span in editor coordinates, from a scan of
  * the source for its lines, with columns in the document's unit. The public
  * boundary: `outOfBounds` when `source` ends before the node does. */
-export function scopeOf(document: Document, node: Markup, source: string): Scope[] {
-    const places = placesIn(document, node);
+export function scopeOf(document: Document, node: Markup, source: string): Scope {
     const lines = new SourceLines(source);
-    if (places[places.length - 1]!.end > lines.bytes.length) throw new MarkdownCoreError("outOfBounds");
-    return places.map(({ start, end }) => lines.scope(start, end, document.unit));
+    if (node.span.end > lines.bytes.length) throw new MarkdownCoreError("outOfBounds");
+    return lines.scope(node.span.start, node.span.end, document.unit);
 }
 
 /** `Document.nodeAt`: the position's byte offset, then one walk that keeps
- * the last node one of whose source ranges holds it. The public boundary:
+ * the last node whose source holds it. The public boundary:
  * `outOfBounds` unless the line and column are integers of at least 1. */
 export function nodeAt(document: Document, position: Position, source: string): Markup | null {
     const { line, column } = position;
@@ -38,18 +27,18 @@ export function nodeAt(document: Document, position: Position, source: string): 
     const offset = new SourceLines(source).offset(position, document.unit);
     if (offset === null) return null;
     let found: Markup | null = null;
-    traverse(document, (node, phase, anchor) => {
-        if (phase === "enter" && holds(node, anchor, offset)) found = node;
+    traverse(document, (node, phase) => {
+        if (phase === "enter" && holds(node, offset)) found = node;
     });
     return found;
 }
 
-/** Every node of `document` one of whose source ranges holds the byte at
+/** Every node of `document` whose source holds the byte at
  * `offset`, in canonical walk order, found by one walk. */
 export function holdersOf(document: Document, offset: number): Markup[] {
     const found: Markup[] = [];
-    traverse(document, (node, phase, anchor) => {
-        if (phase === "enter" && holds(node, anchor, offset)) found.push(node);
+    traverse(document, (node, phase) => {
+        if (phase === "enter" && holds(node, offset)) found.push(node);
     });
     return found;
 }
@@ -61,10 +50,10 @@ export function holdersOf(document: Document, offset: number): Markup[] {
 export function leadOf(document: Document, target: Markup): number | null {
     let held: Markup | undefined;
     let lead: number | null = null;
-    traverse(document, (node, phase, anchor) => {
+    traverse(document, (node, phase) => {
         if (phase !== "enter" || held !== undefined || node.id !== target.id) return;
         held = node;
-        lead = placesOf(node, anchor).find(({ start, end }) => start < end)?.start ?? null;
+        lead = node.span.start < node.span.end ? node.span.start : null;
     });
     if (held === undefined || !(held === target || markupEquals(held, target))) {
         throw new MarkdownCoreError("outOfBounds");

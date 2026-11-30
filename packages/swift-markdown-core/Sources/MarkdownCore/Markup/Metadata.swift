@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A leaf Markup node containing ten optional metadata values.
 public struct Metadata: Markup {
     let record: MetadataRecord
@@ -26,10 +24,8 @@ public struct Metadata: Markup {
     public var comment: MetadataValue? { record.comment }
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The source extent of the complete metadata envelope.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The optional anchor attached to this node.
     public var anchor: String? { record.anchor }
     /// The ordered attributes attached to this node.
@@ -112,64 +108,4 @@ public enum MetadataListItem: Sendable, Hashable {
     case number(String)
     /// Text, including an explicitly empty string.
     case text(String)
-}
-
-extension MetadataRecord {
-    convenience init(from metadata: OpaquePointer) {
-        self.init(
-            InheritedFields(from: metadata),
-            name: answer { markdown_core_metadata_name(metadata, $0) }.map { MetadataValue(from: $0) },
-            title: answer { markdown_core_metadata_title(metadata, $0) }.map { MetadataValue(from: $0) },
-            subtitle: answer { markdown_core_metadata_subtitle(metadata, $0) }.map { MetadataValue(from: $0) },
-            time: answer { markdown_core_metadata_time(metadata, $0) }.map { MetadataValue(from: $0) },
-            date: answer { markdown_core_metadata_date(metadata, $0) }.map { MetadataValue(from: $0) },
-            authors: answer { markdown_core_metadata_authors(metadata, $0) }.map { MetadataValue(from: $0) },
-            keywords: answer { markdown_core_metadata_keywords(metadata, $0) }.map { MetadataValue(from: $0) },
-            abstract: answer { markdown_core_metadata_abstract(metadata, $0) }.map { MetadataValue(from: $0) },
-            state: answer { markdown_core_metadata_state(metadata, $0) }.map { MetadataValue(from: $0) },
-            comment: answer { markdown_core_metadata_comment(metadata, $0) }.map { MetadataValue(from: $0) }
-        )
-    }
-}
-
-extension MetadataValue {
-    init(from record: OpaquePointer) {
-        if markdown_core_metadata_value_get_kind(record) == MARKDOWN_CORE_METADATA_SCALAR {
-            let scalar = answer(markdown_core_metadata_scalar()) { markdown_core_metadata_value_scalar(record, $0) }
-            self = .scalar(MetadataScalar(from: scalar))
-        } else {
-            self = .list(
-                (0..<answer(0) { markdown_core_metadata_value_item_count(record, $0) }).map { index in
-                    MetadataListItem(
-                        from: answer(markdown_core_metadata_list_item()) {
-                            markdown_core_metadata_value_item_at(record, index, $0)
-                        }
-                    )
-                }
-            )
-        }
-    }
-}
-
-extension MetadataScalar {
-    init(from scalar: markdown_core_metadata_scalar) {
-        switch scalar.kind {
-        case MARKDOWN_CORE_METADATA_NULL: self = .null
-        case MARKDOWN_CORE_METADATA_BOOL: self = .bool(scalar.value.boolean)
-        case MARKDOWN_CORE_METADATA_NUMBER: self = .number(scalar.value.string.required)
-        // A C enum switch is never exhaustive in Swift; the one kind
-        // left is MARKDOWN_CORE_METADATA_TEXT.
-        default: self = .text(scalar.value.string.required)
-        }
-    }
-}
-
-extension MetadataListItem {
-    init(from item: markdown_core_metadata_list_item) {
-        if item.kind == MARKDOWN_CORE_METADATA_ITEM_NUMBER {
-            self = .number(item.value.required)
-        } else {
-            self = .text(item.value.required)
-        }
-    }
 }

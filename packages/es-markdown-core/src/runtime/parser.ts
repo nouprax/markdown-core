@@ -13,12 +13,11 @@ export function parseDocument(source: string, unit: TextUnit): Document {
 /** Internal dependency boundary used to verify terminal native failures. */
 export function parseDocumentWithNative(nativeExports: NativeExports, source: string, unit: TextUnit): Document {
     const bytes = utf8Encoder.encode(source);
-    let sourcePointer = 0;
+    const region = allocateBytes(nativeExports, bytes);
     try {
-        sourcePointer = allocateBytes(nativeExports, bytes);
-        return decodeMessage(nativeExports, nativeExports.markdown_core_wire_parse(sourcePointer, bytes.length), unit);
+        return decodeMessage(nativeExports, nativeExports.markdown_core_wire_parse(region, bytes.length), unit);
     } finally {
-        if (sourcePointer) nativeExports.free(sourcePointer);
+        nativeExports.markdown_core_release(region, bytes.length);
     }
 }
 
@@ -38,16 +37,11 @@ export function decodeMessage(nativeExports: NativeExports, message: number, uni
     }
 }
 
-/** `bytes` copied into the module's memory. malloc(0) may return NULL, which
- * would read as allocation failure, so no bytes still take one. */
+/** `bytes` copied into a region of the module's memory, which the caller
+ * releases with `markdown_core_release` and the same length. */
 export function allocateBytes(nativeExports: NativeExports, bytes: Uint8Array): number {
-    const pointer = allocate(nativeExports, Math.max(bytes.length, 1));
-    new Uint8Array(nativeExports.memory.buffer, pointer, bytes.length).set(bytes);
-    return pointer;
-}
-
-export function allocate(nativeExports: NativeExports, size: number): number {
-    const pointer = nativeExports.malloc(size);
-    if (!pointer) throw new MarkdownCoreError("allocationFailed");
-    return pointer;
+    const region = nativeExports.markdown_core_alloc(bytes.length);
+    if (!region) throw new MarkdownCoreError("allocationFailed");
+    new Uint8Array(nativeExports.memory.buffer, region, bytes.length).set(bytes);
+    return region;
 }

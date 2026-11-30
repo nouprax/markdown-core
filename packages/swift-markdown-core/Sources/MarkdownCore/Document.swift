@@ -1,22 +1,17 @@
-import MarkdownCoreC
+import MarkdownCoreWire
 
 /// Why a call of the library failed.
 public enum ErrorCode: Sendable, Hashable {
-    /// An allocation failed, or the source or a session's text exceeds the
-    /// engine's 1 GiB capacity. The parse is abandoned rather than
-    /// returning a document with something missing from it.
+    /// An allocation failed. The parse is abandoned rather than returning a
+    /// document with something missing from it.
     case allocationFailed
-    /// The source is too short for the node a scope or dump reads, or a
-    /// position's line or column is below 1.
+    /// The source is too short for the node a scope or dump reads, a
+    /// position's line or column is below 1, or a document is too large for
+    /// the parser's message.
     case outOfBounds
     /// A value was read as another kind. It is the engine's code, shared by
     /// every binding; typed Swift nodes never reach it.
     case kindMismatch
-    /// A ``MarkdownSession`` was asked to append or flush after it was
-    /// flushed.
-    case sessionFlushed
-    /// A ``MarkdownSession`` was asked to edit before it was flushed.
-    case sessionStreaming
 }
 
 /// The library's one error: a call that cannot answer without crashing or
@@ -29,7 +24,7 @@ public struct MarkdownCoreError: Error, Sendable, Hashable {
 
 /// The immutable semantic root returned by a parse.
 ///
-/// Every footnote, specimen and reference definition stays in the tree where
+/// Every footnote and reference definition stays in the tree where
 /// it was written. The document lists them in source order and looks a label
 /// up in those lists; it owns no definition of its own.
 public struct Document: Markup {
@@ -37,10 +32,8 @@ public struct Document: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The whole document's extent. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// The whole document's range of the UTF-8 source.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -59,8 +52,6 @@ public struct Document: Markup {
     /// Every footnote in source order: each definition where it was written,
     /// and each inline note at its call site.
     public var footnotes: MarkupCollection<Footnote> { MarkupCollection(records: record.footnotes[...]) }
-    /// Every specimen definition in source order.
-    public var specimens: MarkupCollection<Specimen> { MarkupCollection(records: record.specimens[...]) }
     /// Every link reference definition in source order, duplicates and unused
     /// ones included.
     public var references: MarkupCollection<Reference> { MarkupCollection(records: record.references[...]) }
@@ -71,18 +62,11 @@ public struct Document: Markup {
         record.footnoteLabels[Array(label.utf8)].map { Footnote(record: $0) }
     }
 
-    /// The first specimen in source order whose label equals `label` byte for
-    /// byte, or `nil`. An anonymous definition is never found.
-    public func specimen(for label: String) -> Specimen? {
-        record.specimenLabels[Array(label.utf8)].map { Specimen(record: $0) }
-    }
-
-    /// The node a ``Destination/reference(label:)`` naming `label`, a
+    /// The definition a ``Destination/reference(label:)`` naming `label`, a
     /// normalized label, resolves to, byte for byte: the first ``Reference``
-    /// in source order whose label equals it, or else the first ``Heading``
-    /// in source order whose text declares it; `nil` when none does.
-    public func reference(for label: String) -> (any Markup)? {
-        record.referenceLabels[Array(label.utf8)]?.markup
+    /// in source order whose label equals it; `nil` when none does.
+    public func reference(for label: String) -> Reference? {
+        record.referenceLabels[Array(label.utf8)].map { Reference(record: $0) }
     }
 
     /// Parses `source` and returns the whole tree as values.
@@ -96,30 +80,16 @@ public struct Document: Markup {
     ///   - source: the Markdown to parse. It is read as UTF-8.
     ///   - unit: how the document's scope queries count columns.
     /// - Returns: the parsed document.
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed``
-    ///   when an allocation fails or `source` exceeds 1 GiB of UTF-8.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the document is too large for the parser's message, whose length is
+    ///   a 32-bit count of bytes.
     public static func parse(_ source: String, unit: TextUnit = .utf16) throws -> Document {
-        var document: OpaquePointer?
         var text = source
-        let status = text.withUTF8 { bytes in
-            markdown_core_document_parse_in(bytes.baseAddress, bytes.count, unit.native, &document)
-        }
-        guard status == MARKDOWN_CORE_OK, let document else { throw MarkdownCoreError(status) }
-        defer { markdown_core_document_free(document) }
-
-        return try Document(native: document, unit: unit)
-    }
-}
-
-extension Document {
-    /// The value copy of a native document, from a parse or a session. It
-    /// borrows nothing from `native`, which may be released right after.
-    ///
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed``
-    ///   when an allocation fails.
-    init(native: OpaquePointer, unit: TextUnit) throws {
-        var builder = try DocumentBuilder(document: native, root: markdown_core_document_root(native), unit: unit)
-        self.init(record: builder.build())
+        // The parser never answers NULL: it aborts when it cannot allocate.
+        // swift-format-ignore: NeverForceUnwrap
+        let wire = text.withUTF8 { bytes in markdown_core_wire_parse(bytes.baseAddress, bytes.count) }!
+        defer { markdown_core_wire_free(wire) }
+        return Document(record: try WireDecoder.decode(UnsafePointer(wire), unit: unit))
     }
 }
 
@@ -131,11 +101,9 @@ final class DocumentRecord: MarkupRecord, @unchecked Sendable {
     let unit: TextUnit
     let metadataCount: Int
     let footnotes: [MarkupRecord]
-    let specimens: [MarkupRecord]
     let references: [MarkupRecord]
     let footnoteLabels: [[UInt8]: FootnoteRecord]
-    let specimenLabels: [[UInt8]: SpecimenRecord]
-    let referenceLabels: [[UInt8]: MarkupRecord]
+    let referenceLabels: [[UInt8]: ReferenceRecord]
 
     init(
         _ fields: InheritedFields,
@@ -143,19 +111,16 @@ final class DocumentRecord: MarkupRecord, @unchecked Sendable {
         metadata: MetadataRecord?,
         content: [MarkupRecord],
         footnotes: [FootnoteRecord],
-        specimens: [SpecimenRecord],
         references: [ReferenceRecord],
-        referenceLabels: [[UInt8]: MarkupRecord]
+        referenceLabels: [[UInt8]: ReferenceRecord]
     ) {
         let metadatas: [MarkupRecord] = metadata.map { [$0] } ?? []
         self.unit = unit
         metadataCount = metadatas.count
         self.footnotes = footnotes
-        self.specimens = specimens
         self.references = references
         self.referenceLabels = referenceLabels
         footnoteLabels = DocumentRecord.labels(of: footnotes, \.label)
-        specimenLabels = DocumentRecord.labels(of: specimens, \.label)
         super.init(fields, children: metadatas + content)
     }
 

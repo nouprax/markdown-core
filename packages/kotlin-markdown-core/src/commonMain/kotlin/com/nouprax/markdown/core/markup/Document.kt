@@ -3,8 +3,8 @@ package com.nouprax.markdown.core
 import kotlin.jvm.JvmOverloads
 
 /**
- * The immutable semantic root returned by a parse. Every footnote, specimen
- * and reference stays in the tree where it was written; the document lists
+ * The immutable semantic root returned by a parse. Every footnote and
+ * reference stays in the tree where it was written; the document lists
  * them in source order and answers lookups by label.
  */
 public class Document internal constructor(
@@ -14,20 +14,16 @@ public class Document internal constructor(
     public val unit: TextUnit,
     /** Every footnote of the document, inline notes included, in source order. */
     public val footnotes: kotlin.collections.List<Footnote>,
-    /** Every specimen of the document, in source order. */
-    public val specimens: kotlin.collections.List<Specimen>,
     /** Every link reference definition of the document, in source order. */
     public val references: kotlin.collections.List<Reference>,
     /** Each normalized label a reference occurrence resolves, with the node it resolves to. */
-    private val labels: Map<String, Markup>,
+    private val labels: Map<String, Reference>,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup() {
     private val footnoteLabels = firstByLabel(footnotes) { it.label }
-    private val specimenLabels = firstByLabel(specimens) { it.label }
 
     /** The first definition of each label, in source order; a definition without a label is never found. */
     private fun <T : Markup> firstByLabel(
@@ -45,22 +41,17 @@ public class Document internal constructor(
     /** The first footnote in source order whose label is [label]; an inline note has none. */
     public fun footnote(label: String): Footnote? = footnoteLabels[label]
 
-    /** The first specimen in source order whose label is [label]. */
-    public fun specimen(label: String): Specimen? = specimenLabels[label]
-
     /**
-     * The node a [Destination.Reference] naming [label], a normalized label,
-     * resolves to: the first [Reference] in source order whose label is
-     * [label], or, when none is, the first [Heading] in source order whose
-     * text declares it; null when neither does.
+     * The definition a [Destination.Reference] naming [label], a normalized
+     * label, resolves to: the first [Reference] in source order whose label
+     * is [label]; null when none is.
      */
-    public fun reference(label: String): Markup? = labels[label]
+    public fun reference(label: String): Reference? = labels[label]
 
     /**
-     * The editor coordinates of [node]'s source ranges, one scope per run in
-     * source order, computed from the runs and [source], the text this
-     * document was parsed from, with columns in the document's [unit]. [node]
-     * is a node of this document, found by reference.
+     * The editor coordinates of [node]'s span, computed from it and [source],
+     * the text this document was parsed from, with columns in the document's
+     * [unit]. [node] is a node of this document.
      *
      * @throws MarkdownCoreException [ErrorCode.OUT_OF_BOUNDS] when [source]
      *   ends before [node] does.
@@ -68,21 +59,14 @@ public class Document internal constructor(
     public fun scope(
         node: Markup,
         source: String,
-    ): kotlin.collections.List<Scope> {
-        val traversal = MarkupTraversal(this)
-        while (traversal.next() && !(traversal.step == MarkupTraversal.Step.ENTER && traversal.node === node)) {
-            continue
-        }
-        val places = traversal.places()
+    ): Scope {
         val lines = SourceLines(source)
-        if (places.end(places.count - 1) > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
-        return kotlin.collections.List(places.count) {
-            lines.scope(places.start(it).toInt(), places.end(it).toInt(), unit)
-        }
+        if (node.span.end > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
+        return lines.scope(node.span.start.toInt(), node.span.end.toInt(), unit)
     }
 
     /**
-     * The last node in canonical walk order one of whose source ranges holds
+     * The last node in canonical walk order whose span holds
      * the scalar that starts at [position] of [source], the text this document
      * was parsed from, with the column in the document's [unit]. Null when
      * [source] has no scalar there or no node holds it.
@@ -100,7 +84,7 @@ public class Document internal constructor(
     }
 
     /**
-     * Every node one of whose source ranges holds the byte at [offset], in
+     * Every node whose span holds the byte at [offset], in
      * canonical walk order, found by one walk.
      */
     internal fun holders(offset: Int): kotlin.collections.List<Markup> {
@@ -108,13 +92,8 @@ public class Document internal constructor(
         val traversal = MarkupTraversal(this)
         while (traversal.next()) {
             if (traversal.step != MarkupTraversal.Step.ENTER) continue
-            val places = traversal.places()
-            for (index in 0 until places.count) {
-                if (places.start(index) <= offset && offset < places.end(index)) {
-                    found += traversal.node!!
-                    break
-                }
-            }
+            val span = traversal.node!!.span
+            if (span.start <= offset && offset < span.end) found += traversal.node!!
         }
         return found
     }
@@ -133,8 +112,7 @@ public class Document internal constructor(
             val found = traversal.node
             if (traversal.step != MarkupTraversal.Step.ENTER || found!!.id != node.id) continue
             if (found !== node && found != node) break
-            val places = traversal.places()
-            return (0 until places.count).firstOrNull { places.start(it) < places.end(it) }?.let { places.start(it) }
+            return found.span.takeIf { it.start < it.end }?.start
         }
         throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
     }

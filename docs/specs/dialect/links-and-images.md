@@ -40,8 +40,8 @@ wins when labels repeat. Each link keeps the scope of its own occurrence.
 
 An undefined reference remains bracket text. A definition is recognized only
 where the block grammar permits it. A footnote definition beginning `[^label]:`
-is not a link definition. Headings can also supply
-[implicit references](anchors.md#implicit-heading-references).
+is not a link definition. A heading declares no label; link to it by its
+[anchor](anchors.md#linking-to-a-heading).
 
 ## Automatic links
 
@@ -66,6 +66,12 @@ links do not start inside an open link or image label. Inline footnotes have
 their own inline body, where these forms can start and end at the footnote's
 closing bracket. Email recognition applies to remaining text.
 
+Bare URLs, `www.` and email addresses are the GFM autolink extension, which
+CommonMark does not have: they link in text CommonMark keeps literal, such as
+a bare `https://example.com`, and inside angle brackets that do not make an
+angle autolink, as in `<https://foo.bar/baz bim>` and `< https://foo.bar >`
+(CommonMark examples 602, 608, 611 and 612).
+
 ## Images
 
 Add `!` before a link or reference image:
@@ -78,7 +84,7 @@ Add `!` before a link or reference image:
 [photo]: /sunrise.png
 ```
 
-Each image becomes `Embedded`. Its content is parsed alt text, its destination is
+Each image becomes `Embed`. Its content is parsed alt text, its destination is
 a URL value, and its title is optional. The parser does not infer a media type
 from the filename or load the resource. Internal `![[...]]` embeds use the
 separate [cross-embed syntax](cross-links.md).

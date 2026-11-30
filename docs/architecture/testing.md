@@ -2,8 +2,8 @@
 
 [Documentation](../specs/README.md) · [Syntax conformance](syntax-conformance.md)
 
-The repository separates platform correctness tests, public-contract
-conformance, and performance measurement. Each platform's native
+The repository separates platform correctness tests and public-contract
+conformance. Each platform's native
 runner owns its suite graph, discovery, filters, timeouts, and expectations.
 Root package scripts route to those runners without defining another test graph.
 
@@ -14,7 +14,7 @@ then select a platform available on the current host:
 
 | Platform | Correctness | Conformance |
 | --- | --- | --- |
-| C host | `pnpm test:c-host` | `pnpm conformance:c-host` |
+| Rust parser | `pnpm test:rust` | Shared fixtures in the same `cargo test` run |
 | Swift macOS | `pnpm test:swift-macos` | `pnpm conformance:swift-macos` |
 | Swift iOS Simulator | `pnpm test:swift-ios-simulator` | `pnpm conformance:swift-ios-simulator` |
 | Kotlin JVM | `pnpm test:kotlin-jvm` | `pnpm conformance:kotlin-jvm` |
@@ -34,19 +34,14 @@ explicitly. There is no cross-host aggregate and no public stress task.
 
 | Platform | Owner | Discovery and focused runs |
 | --- | --- | --- |
-| C | One CMake/CTest graph with presets and labels | `ctest --test-dir build/cmake -N`; `ctest --preset correctness -L spec`; `ctest --preset correctness -R pathological_backticks` |
+| Rust | Cargo test targets in `packages/markdown-core-rs/tests` | `cargo test -- --list`; `cargo test --test fixtures` |
 | Swift | SwiftPM correctness and conformance test targets; xcodebuild on iOS | `swift test list`; `swift test --filter`; xcodebuild `-only-testing` |
-| Kotlin | Gradle/KMP named platform tasks; instrumentation class selection on Android | `scripts/tooling/run-gradle.sh :packages:kotlin-markdown-core:tasks --group verification`; native `--tests` or runner arguments |
+| Kotlin | Gradle/KMP named platform tasks; instrumentation class selection on Android | `scripts/tools/run-gradle.sh :packages:kotlin-markdown-core:tasks --group verification`; native `--tests` or runner arguments |
 | ECMAScript | Package-native Node/browser correctness runner and separate conformance runner | `node packages/es-markdown-core/scripts/run-tests.mjs --list`; `--target` and `--suite`; Node `--test-name-pattern` |
 
 Root `pnpm` tasks map task families to execution platforms in one step. Do not
 add suite-specific aliases, `:full` variants, a second case registry, or a general
 family router. Diagnostic sharding uses the native filters.
-
-C data-driven runners also offer `spec_runner --list/--example/--section`,
-`pathological_runner --list/--case`, and `concurrency_runner --case`.
-`scripts/audit/check-test-topology.sh` compares discovery with CTest registration.
-The stage benchmark's runners are not in the test graph at all.
 
 ## Correctness and conformance
 
@@ -55,18 +50,6 @@ robustness, consumers, packaging, and adversarial inputs. Shared concepts keep
 consistent suite names across platforms: `api`, `ast`, `consumer`, `errors`,
 `ownership`, `unicode`, `robustness`, `pathological`, and `packaging`, with
 platform-specific categories where needed.
-
-C labels are `api`, `facade`, `consumer`, `spec`, `elements`, `regression`,
-`pathological`, `fuzz`, `packaging`, and `incremental`. Each registered test has
-one label. The independent `conformance` label is excluded from correctness
-presets. `incremental` runs the
-[incremental correctness set](../../specs/incremental/README.md) as one test
-per family its manifest declares, side by side, in its own release
-`incremental` preset; the correctness presets exclude it. A family that runs
-long is one test per shard instead (`incremental_runner --shard K/N`), and its
-shards deal its cases round, so together they check each case once.
-The [C test graph](../../packages/markdown-core/tests/CMakeLists.txt) owns exact
-case names and timeouts; documentation does not duplicate that registry.
 
 Swift's `MarkdownCoreConformanceTests` target is separate from
 `MarkdownCoreTests`. Kotlin's named conformance tasks select `AstTest`
@@ -79,10 +62,10 @@ JNI decoder tests stay in the applicable source sets; they do not become
 Kotlin/Native payload tests. ES type and runtime consumers install the actual
 `npm pack` tarball and resolve declarations through package exports. Browser
 checks use real headless Chrome/Chromium over HTTP ESM/Wasm loading, rather than
-substituting a Node run. The C++ installed consumer and Swift consumer package
-exercise their actual public integration paths.
+substituting a Node run. The Swift consumer package exercises its actual public
+integration path.
 
-Every C and binding correctness suite parses and inspects a 10,000-level list
+The parser and every binding correctness suite parse and inspects a 10,000-level list
 nest to protect stack-safe parser finalization, transport, and materialization.
 Stress is an input shape, not a separate task family. Tests assert semantics,
 lifecycle, and bounded resource behavior; timings do not substitute for those
@@ -94,7 +77,7 @@ size-doubling rules.
 The [canonical manifest](../../specs/canonical-ast/manifest.json) is the only
 cross-platform case list. Each native conformance runner parses its inputs
 through the public API and dumps the resulting typed AST independently.
-Bindings never call the C dumper, read another binding's output, or construct
+Bindings never call another dumper, read another binding's output, or construct
 production AST values from dump text. Walking visitors are checked separately.
 
 Swift generates test resources in its plugin work directory. Kotlin generates
@@ -110,14 +93,20 @@ distinguishes package goldens from external oracle inputs and policies.
 
 ## Platform and IDE execution
 
-CMake presets provide the single C graph for builds, tests, and IDEs. `make test`
-delegates to CTest. SwiftPM indexes production parser/facade sources, excluding
-CLI, tests, fuzzers, and benchmarks from the production target. Gradle imports
-actual Kotlin/KMP and Android runtime modules; it does not mirror the C package
-as an IDE-only module or under an Android `cpp` tree.
+Cargo owns the parser's builds and tests. SwiftPM links the parser as the
+`MarkdownCoreWire` binary target, the tracked
+`packages/swift-markdown-core/MarkdownCoreWire.xcframework`, so a SwiftPM
+consumer of the Git repository resolves it with no Rust toolchain. Its build is
+reproducible: `scripts/build/create-swift-parser.sh` cross-compiles the Apple
+targets with the pinned toolchain from any host, and `Test - Rust` runs it with
+`--check`, which fails unless the tracked framework is byte for byte the build
+of the commit's Rust sources. A change to the parser therefore commits the
+rebuilt framework with it (`pnpm build:swift-parser`). SwiftPM indexes only the
+binding's sources. Gradle imports actual
+Kotlin/KMP and Android runtime modules.
 
 Kotlin/Native IDE import can generate cinterop declarations from the wire header
-without building CMake. Actual product/test KLIB tasks build and embed their
+without building the parser. Actual product/test KLIB tasks build and embed its
 static library. The developer-only `allKotlinTests` Gradle task runs applicable
 host tasks and managed-device tests, but does not replace platform-specific
 CI gates or duplicate native suite discovery. Personal IDE state is not required.
@@ -142,40 +131,8 @@ Kotlin Linux x64 acceptance runs on the supported Linux CI host. A macOS
 container or translated local run is not replacement evidence. macOS arm64 and
 Linux x64 native jobs together cover the published native runtimes.
 
-## Sanitizers and deterministic failures
+## Deterministic failures
 
-The C `asan`, `ubsan`, and `tsan` presets reuse the production test graph:
-
-```sh
-cmake --preset asan
-cmake --build --preset asan --parallel
-ctest --preset correctness-asan
-```
-
-Use the corresponding preset names for other sanitizers. Where TSan is
-unsupported, default builds still run the native concurrency regressions.
-
-## The construction assertion
-
-The engine attaches a child, to a children array or to the scaffold an inline
-tree is built with, only where its parent may hold it: by the fixed grammar, or
-by a dynamic containment policy decided before the child was made. A build
-without `NDEBUG` asserts so at every attachment (`core/node.h`), and it is the
-only structural self-check this tree has. The `debug` preset is that build:
-
-```sh
-cmake --preset debug
-cmake --build --preset debug --parallel
-ctest --preset correctness-debug
-```
-
-A configuration that compiles the assertion out is indistinguishable from one
-where it holds, which is how the self-check this one replaced stayed dead for
-the whole of its life: its define was set in `core/`, where `set()` cannot
-reach the sibling directory that builds the archive the test runners link, and
-no preset configured `Debug` at all. `pnpm audit:construction-assertions` holds
-the configuration against the generated compiler flags and the CI graph rather
-than against the source text.
 Tests must not silently skip. Swift time limits belong to Swift Testing traits;
 other timeouts belong to their native runner declarations.
 
@@ -187,130 +144,19 @@ that failed parses publish no partial document.
 
 Build-once/run-elsewhere CI artifacts come from clean staging/build trees, so
 deleted targets cannot leak stale executables into an archive. Swift uses
-`build/ci-swift-tests`, Kotlin cleans its test-artifact staging, and C rebuilds
-its artifact-specific CTest tree.
-
-## Benchmarks and external corpora
-
-`pnpm benchmark` runs Markdown Core and the pinned cmark/cmark-gfm
-on the grammar-certified corpus under Callgrind and reports what
-each engine spends on the two parse paths: source bytes into block buffers,
-and those buffers into an AST. cmark splits exactly those two paths across
-`cmark_parser_feed` and `cmark_parser_finish`, so the boundary is a real one on
-both sides. Parser allocation, dialect attachment, element discovery, and tree
-release are not parsing. They are fixed costs that no document-size argument
-applies to, and no benchmark figure includes them. The contract is in the
-[benchmark README](../../packages/markdown-core/benchmarks/README.md).
-
-Instruction and data-reference counts do not depend on how fast the machine was
-or what else was running on it, so a hosted runner is as good a place to measure
-as a quiet laptop. That is why no wall-clock pipeline remains: every one this
-repository has had measured a shared runner as much as the parser.
-
-They are not independent of the machine, though, and the report says so rather
-than implying otherwise. Every report heads with an identity table — resolved
-compiler, C library and valgrind versions, the compiler's full code generation
-target, both engines' real compile options, what the C library dispatched on,
-and a digest of the corpus. Comparisons require matching toolchain, environment,
-corpus and compile-option identities. Source inventories and binary hashes are
-provenance: they can differ because the code under comparison changed. The base
-and current reports each retain their own object counts, source paths and option
-digests. Adding, removing or renaming a translation unit is allowed when the
-distinct compile-option sets match; surviving source paths must also retain
-their own options. A hosted runner and a developer's machine reproduce each
-other only as far as the measurement identities match.
-
-The counts are still not time: they do not price cache misses, branch misses,
-or stalls. Reference ratios remain diagnostic evidence. Both parse stages also
-have a required regression budget: CI rebuilds its event base with the current
-harness and corpus in the same job, verifies identical compile options and
-runtime libraries, and allows at most 2% more `source_to_buffer` instructions
-and at most 2% more `buffer_to_ast` instructions for each document/scale. A
-cheaper stage cannot offset a regression in the other. Both reports and raw
-dumps are published even when that budget fails.
-
-The runners exist only with `MARKDOWN_CORE_BENCHMARKS=ON`; CTest owns
-correctness, while the reusable `Benchmark` workflow supplies the stage budget
-and attribute/lexbor measurement to `Required gates`. CI invokes it only when
-its shared preflight requires execution, so Benchmark does not repeat preflight
-or overwrite CI's input evidence. Manual Benchmark runs always measure. A
-required run must finish both measurements and artifact uploads successfully.
-
-After a PR's CI run completes, `Benchmark Comment` publishes validated numeric
-results to one ordinary PR comment and updates it on later runs. It creates no
-review thread to resolve. The comment includes base/current source, AST and
-complete-parse counts, the stage budget, attribute results and a link to all
-reports and raw profiles. Missing or invalid reports are explicitly unavailable;
-failed measurements do not silently retain an older result as current. A
-documentation-only follow-up that reuses validation publishes the original
-measurement for the current commit, identifying both the measured commit and
-its run. Publication does not depend on whether the original run's comment
-arrived before the follow-up push. A wholly documentation-only PR has no
-measurement to publish.
-
-Measurement runs have read-only permissions, including on fork PRs. The
-`workflow_run` publisher checks out only its default-branch commit, reads
-bounded JSON members without extracting or executing PR artifacts, and renders
-only validated counts and identifiers. Candidate PRs come from GitHub's commit
-association API, restricted to the triggering run's PR identities when present.
-A PR created after the run cannot receive its results, including for fork runs
-whose PR list is empty. The existing `ci-inputs` snapshot then narrows these
-candidates to the recorded PR number, merge ref, head and tested base; an
-artifact cannot nominate an unrelated PR. Missing or invalid input evidence
-prevents publication. This snapshot is necessary because historical run API
-responses can contain a PR's updated base rather than the base actually tested.
-The stage report's baseline must also equal that recorded base.
-
-For reused validation, the publisher follows the original CI run and attempt
-recorded by preflight. That run must still be successful, belong to the same
-PR, head repository and branch, and contain a full-validation snapshot with
-identical execution inputs and tested base. It never searches for an older
-green measurement. Missing, expired or inconsistent source evidence produces
-an explicitly unavailable result. The comment's ordering belongs to the current
-run, so an old publisher cannot overwrite a newer reused result.
-
-Immediately before writing, the publisher rechecks the PR identity, current
-head and base, head repository, branch, open state and run attempt, plus the
-original run's attempt and successful completion when reusing validation. It will
-not overwrite a newer run's bot-owned comment. The publisher must first exist
-on the default branch before GitHub can trigger it.
-
-Artifacts are scoped to each measurement's run attempt. On failed-job retries,
-the publisher uses GitHub's latest job records to retain earlier successful
-measurements. A new failed measurement without a report cannot fall back to its
-previous attempt's artifact.
-
-The engine has no measurement mode: it keeps one
-parse entry with no feed/finish lifecycle, and the stage split is read out of
-the recorded call graph afterwards. The profiling flavour differs from Release by
-debug information, by keeping the single-call-site stage boundary out of line,
-and by `-fvisibility=hidden` — which cmark sets for its own build and Markdown
-Core's static objects did not, worth 2.1% of the source stage and 5.9% of the AST
-stage until both engines got it. The driver verifies both boundaries survived the
-build rather than reporting a folded-away stage as a cheap one.
-
-Each case is also measured at twice the size, because a stage whose cost stops
-being linear in the input is a complexity finding rather than a tuning one. A
-timing concern becomes a correctness gate only when expressed as a reproducible
-semantic, operation-count, or resource invariant. Bindings do not maintain
-wall-clock or RSS benchmark loops.
-
-External test corpora follow the owning package's
-[manifest, license, and hash policy](../../packages/markdown-core/tests/corpora/README.md).
-Deterministic fuzz smoke belongs to correctness. Long fuzz campaigns are
-explicit tasks using the native harness and corpus, not default tests.
+`build/ci-swift-tests` and Kotlin cleans its test-artifact staging.
 
 ## CI and repository audits
 
 Pull requests and merge-group snapshots must produce the fail-closed
 `Required gates`, `CodeQL gate`, and `Release Dry Run - Ready` contexts.
-Release readiness includes coordinated versions and all C, Swift, npm, and
+Release readiness includes coordinated versions and all Swift, npm, and
 cross-host Maven artifact producers. When full validation is required, a
 failed, cancelled, skipped, or missing producer blocks readiness; a manual
 dry run has a different context.
 
 Every CI, CodeQL, and release dry-run run first uses the
-shared `changes.yml` preflight; CI's Benchmark call uses that same decision.
+shared `changes.yml` preflight.
 Repository integrity, documentation contracts, test
 topology, and documented release coordinates are checked even for
 documentation-only changes. Required workflows and their final gates always
@@ -328,8 +174,7 @@ also remain inputs. Renaming source into a documentation path changes the
 fingerprint because the original source disappears.
 
 A PR or merge-group snapshot containing only documentation relative to its
-integration base skips the build, test, security scan, release artifact, and
-benchmark jobs. A documentation follow-up on a PR containing code may instead
+integration base skips the build, test, security scan, and release artifact jobs. A documentation follow-up on a PR containing code may instead
 reuse validation from the immediately preceding push, provided the latest CI,
 CodeQL, and Release Dry Run runs all completed successfully with identical
 execution inputs and the same tested merge base. Main-branch pushes apply the
@@ -350,20 +195,13 @@ from a successful run for the same repository, event, ref, and PR. Re-running a
 workflow replaces its record; failed-job retries can retain the original record
 for that fixed snapshot. Missing, expired, incomplete, or unreadable evidence
 falls back to full validation. Manual, scheduled, and formal release runs always
-execute fully. A skipped stage benchmark produces no report.
+execute fully.
 
-`pnpm audit:tests` checks contracts without compiling. After an existing C build,
-`scripts/audit/check-test-topology.sh build/cmake` additionally checks dynamic discovery,
-nonempty labels, and disjoint correctness/conformance selection. Audits must not
-rebuild C or Swift just to inspect their topology.
+`pnpm audit:tests` checks contracts without compiling. Audits must not rebuild
+a platform just to inspect its topology.
 
-CI policy audits enforce required execution, release/test artifact boundaries,
-and the stage benchmark's measurement contract: its stage boundaries, its
-pinned profile flags, the absence of profiler instrumentation or a benchmark
-parse lifecycle in the product sources, and the absence of any retired
-wall-clock pipeline. Source layout, router implementation text,
+CI policy audits enforce required execution and release/test artifact
+boundaries. Source layout, router implementation text,
 managed-device orchestration details, and Action major versions are not CI
-contracts to enforce through static string matching. Element inventories compare
-actual descriptor identities and attachment tables, detecting missing, duplicate,
-and unreadable declarations without hardcoding a count. Contract projections,
+contracts to enforce through static string matching. Contract projections,
 source manifests, public surfaces, and package contents are checked separately.

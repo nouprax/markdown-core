@@ -9,111 +9,17 @@ fail() {
     exit 1
 }
 
-public_headers=$(find packages/markdown-core/include -maxdepth 1 -type f -print | sort)
-if [ "$public_headers" != "packages/markdown-core/include/markdown_core.h" ]; then
-    printf '%s\n' "$public_headers" >&2
-    fail "the C package must install exactly one facade header"
-fi
-
-test -f packages/markdown-core/core/element.h \
-    || fail "the internal parser-element descriptor header is missing"
-for retired_header in syntax_extension.h extension.h markdown-core-extension-api.h markdown-core.h \
-    include/markdown-core-export.h; do
-    test ! -e "packages/markdown-core/core/$retired_header" \
-        || fail "the retired $retired_header header still exists"
-done
-# One mechanism decides what the library exports: MARKDOWN_CORE_API in the
-# installed header, bounded by the export maps. An internal header that marks
-# a symbol for export is a second, unreviewed public surface.
-if grep -R -n -E '__declspec|visibility\("default"\)|MARKDOWN_CORE_(API|EXPORT)\b' \
-    packages/markdown-core/core packages/markdown-core/elements --include='*.h' --exclude-dir=build; then
-    fail "an internal header marks a symbol for export"
-fi
-test ! -e packages/markdown-core/extensions \
-    || fail "the retired extensions directory still exists"
-if grep -R -n -E \
-    'markdown_core_[a-z0-9_]*extension|MARKDOWN_CORE_[A-Z0-9_]*EXTENSION|syntax_extension\.h' \
-    packages/markdown-core scripts --exclude-dir=build --exclude=check-public-surface.sh; then
-    fail "the retired extension identifier family still exists"
-fi
-grep -q 'typedef struct markdown_core_element markdown_core_element;' \
-    packages/markdown-core/core/markdown-core-element-api.h \
-    || fail "the parser-element descriptor does not use markdown_core_element"
-grep -q 'markdown_core_dialect_builder_attach' \
-    packages/markdown-core/core/markdown-core-element-api.h \
-    || fail "the parser-element attachment API was not renamed coherently"
-if grep -R -n -E 'markdown_core_parser_attach_element|markdown_core_parser_set_backslash_ispunct_func' \
-    packages/markdown-core --exclude-dir=build; then
-    fail "an element registers through the dialect builder, never through a parser"
-fi
-if grep -R -n 'markdown_core_map_entry' packages/markdown-core --exclude-dir=build; then
-    fail "the retired map-entry type still exists"
-fi
-grep -q 'typedef struct markdown_core_roster_record {' \
-    packages/markdown-core/core/roster.h \
-    || fail "the label roster record does not use markdown_core_roster_record"
-
-temp_dir=$(mktemp -d)
-trap 'rm -rf "$temp_dir"' EXIT
-
-node - packages/markdown-core/include/markdown_core.h \
-    packages/markdown-core/core/exports/markdown_core.map \
-    packages/markdown-core/core/exports/markdown_core.exports "$temp_dir" <<'NODE'
-import fs from "node:fs";
-import path from "node:path";
-
-const [, , headerPath, mapPath, machOPath, outputDirectory] = process.argv;
-const header = fs.readFileSync(headerPath, "utf8");
-const map = fs.readFileSync(mapPath, "utf8");
-// THE MACH-O LIST IS THE ONE THAT LINKS ON macOS, and until Step 13 nothing
-// compared it with anything: a symbol added to the header and the ELF version
-// script and forgotten here left this audit green and the macOS shared library
-// short one symbol, which surfaces as a link error in a binding build.
-const machO = fs.readFileSync(machOPath, "utf8");
-const declared = [
-    ...header.matchAll(/MARKDOWN_CORE_API[\s\S]*?\b(markdown_core_[a-z0-9_]+)\s*\(/g)
-].map((match) => match[1]).sort();
-const exported = [...map.matchAll(/^\s+(markdown_core_[a-z0-9_]+);$/gm)]
-    .map((match) => match[1])
-    .sort();
-const machOExported = [...machO.matchAll(/^_(markdown_core_[a-z0-9_]+)$/gm)]
-    .map((match) => match[1])
-    .sort();
-fs.writeFileSync(path.join(outputDirectory, "declared.txt"), `${declared.join("\n")}\n`);
-fs.writeFileSync(path.join(outputDirectory, "exported.txt"), `${exported.join("\n")}\n`);
-if (declared.join("\n") !== exported.join("\n")) {
-    throw new Error("C header declarations and export allowlist differ");
-}
-if (declared.join("\n") !== machOExported.join("\n")) {
-    throw new Error("C header declarations and the Mach-O export list differ");
-}
-// A session is the one object that changes: its text takes appends, and
-// edits once flushed (docs/plans/2026-09-29-incremental-parsing.md, R6, R8
-// and 12.3).
-const sessionText = /^markdown_core_session_(?:new|append|edit)$/;
-for (const symbol of declared) {
-    if (
-        (!sessionText.test(symbol) && /_(?:set|insert|append|prepend|replace|unlink|edit|new|render)(?:_|$)/.test(symbol)) ||
-        /_(?:feed|stream|snapshot|delta|diagnostic)(?:_|$)/.test(symbol) ||
-        /_parser_(?:new|new_with_mem|feed|finish|free)$/.test(symbol) ||
-        /_parse_file$/.test(symbol)
-    ) {
-        throw new Error(`Retired or mutable C symbol is public: ${symbol}`);
-    }
-}
-NODE
-
-# THE DIALECT HAS NO SWITCHES. No surface names a parse option and the
-# installed CLI takes no flag that would select a language: not the facade
-# header, not the export lists, not a binding.
-if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' \
-    packages/markdown-core/include/markdown_core.h \
-    packages/markdown-core/core/exports/markdown_core.map \
-    packages/markdown-core/core/exports/markdown_core.exports; then
-    fail "the C facade still publishes a parse option"
-fi
-if grep -n -E '"--profile"|"--smart"|"--extension"|"-e"' packages/markdown-core/core/main.c; then
-    fail "the installed CLI still exposes a language switch"
+# THE PARSER'S C ABI IS FOUR FUNCTIONS. The header every binding links and the
+# Rust exports name the same set; a fifth is a second, unreviewed surface.
+abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
+abi_source=packages/markdown-core-rs/src/ffi.rs
+declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
+exported=$(sed -n -E 's/^pub (unsafe )?extern "C" fn (markdown_core_[a-z_0-9]+)\(.*/\2/p' "$abi_source" | sort)
+expected=$(printf '%s\n' markdown_core_alloc markdown_core_release markdown_core_wire_free markdown_core_wire_parse)
+test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"
+test "$exported" = "$expected" || fail "the Rust parser exports: $(echo $exported)"
+if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' "$abi_header" "$abi_source"; then
+    fail "the C ABI publishes a parse option"
 fi
 if grep -R -n -E 'ParseOptions|parseOptions|smartPunctuation|stripHTMLComments' \
     packages/swift-markdown-core/Sources packages/kotlin-markdown-core/src/commonMain \
@@ -124,24 +30,15 @@ fi
 if grep -n 'parseOptions' specs/canonical-ast/manifest.json; then
     fail "the canonical manifest still names a parse option"
 fi
-# ONE LANGUAGE. The library builds every parser the same way: no entry point
-# takes a feature set, no registry names one, and no test parses a part of the
-# dialect that nothing ships.
-if grep -R -n -E 'markdown_core_document_parse_features|feature-registry|markdown_core_feature_' \
-    packages/markdown-core --include='*.c' --include='*.h' --include='CMakeLists.txt'; then
-    fail "a second parse entry or a feature registry has returned; the dialect is one language"
-fi
 
 # These are API identifier checks, not prose checks.
 retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;
 # a noun sharing a lowercase prefix does not name a mutation operation.
 mutation_surface_terms='set[A-Z]|(insert|append|prepend|replace|unlink|edit)([A-Z_]|\b)'
-# A session is the one object that changes: its text takes appends, and
-# edits once flushed (docs/plans/2026-09-29-incremental-parsing.md, R6, R8
-# and 12.3). Only its own `append` and `edit` are exempt from the mutation
-# verbs.
-session_text_operation='/MarkdownSession\.(swift|kt):[0-9]+:[[:space:]]*public (func|fun) (append|edit)\('
+
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT
 
 CLANG_MODULE_CACHE_PATH="$temp_dir/swift-module-cache" \
     swift package --disable-sandbox dump-package >"$temp_dir/swift-package.json"
@@ -150,14 +47,14 @@ import fs from "node:fs";
 
 const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const products = manifest.products.map((product) => `${product.name}:${product.targets.join(",")}`);
-if (products.join("\n") !== "MarkdownCore:MarkdownCore\nMarkdownCoreLSP:MarkdownCoreLSP") {
+if (products.join("\n") !== "MarkdownCore:MarkdownCore") {
     throw new Error(`Unexpected SwiftPM products: ${products.join(", ")}`);
 }
 NODE
 
 if grep -R -n -E \
     "public (class|struct|enum|protocol|typealias|func|var|let|static func).*\\b(${retired_surface_terms}|${mutation_surface_terms}|nativeHandle|pointer|memory|wasm)" \
-    packages/swift-markdown-core/Sources/MarkdownCore | grep -v -E "$session_text_operation"; then
+    packages/swift-markdown-core/Sources/MarkdownCore; then
     fail "Swift exports a retired API, mutation, or native implementation detail"
 fi
 grep -q 'public func dump(in source: String)' packages/swift-markdown-core/Sources/MarkdownCore/DocumentScope.swift \
@@ -202,7 +99,7 @@ grep -q 'explicitApi()' packages/kotlin-markdown-core/build.gradle.kts \
     || fail "Kotlin explicit API mode is disabled"
 if grep -R -n -E \
     "public (class|data class|sealed class|enum class|object|interface|typealias|fun|val|var).*\\b(${retired_surface_terms}|${mutation_surface_terms}|nativeHandle|pointer|memory|wasm)" \
-    packages/kotlin-markdown-core/src/commonMain | grep -v -E "$session_text_operation"; then
+    packages/kotlin-markdown-core/src/commonMain; then
     fail "Kotlin exports a retired API, mutation, or native implementation detail"
 fi
 grep -q 'public fun dump(source: String): String' \
@@ -240,17 +137,15 @@ grep -q 'public enum class MarkupVisitPhase' \
     && grep -q 'public fun Markup.walk(visitor: MarkupVisitor)' \
         packages/kotlin-markdown-core/src/commonMain/kotlin/com/nouprax/markdown/core/visitor/MarkupVisitor.kt \
     || fail "Kotlin does not use the unified visitor for no-result walks"
-# ONE WIRE. Every Kotlin target reads a parse the same way: the core's MCB2
-# encoder writes it and the one commonMain decoder reads it
+# ONE WIRE. Every Kotlin target reads a parse the same way: the Rust parser's
+# MCB4 encoder writes it and the one commonMain decoder reads it
 # (docs/architecture/wire-format.md). No target keeps its own encoder or walks
-# the C tree itself.
+# a native tree itself.
 kotlin_src=packages/kotlin-markdown-core/src
-# The language engine's header and library ride beside the wire's; its calls
-# answer statuses and plain values, not trees.
-grep -q '^headers = markdown_core_wire.h markdown_core_lsp.h$' "$kotlin_src/nativeInterop/cinterop/markdown_core_kotlin.def" \
+grep -q '^headers = markdown_core_wire.h$' "$kotlin_src/nativeInterop/cinterop/markdown_core_kotlin.def" \
     && grep -q '^package = com.nouprax.markdown.core.internal.capi$' \
         "$kotlin_src/nativeInterop/cinterop/markdown_core_kotlin.def" \
-    && grep -q '^staticLibraries = libmarkdown-core-lsp.a libmarkdown-core-wire.a libmarkdown-core.a$' \
+    && grep -q '^staticLibraries = libmarkdown_core.a$' \
         "$kotlin_src/nativeInterop/cinterop/markdown_core_kotlin.def" \
     && grep -q 'markdown_core_wire_parse' "$kotlin_src/nativePlatformMain/kotlin/com/nouprax/markdown/core/PlatformParser.native.kt" \
     && grep -q 'markdown_core_wire_parse' "$kotlin_src/native/markdown_core_kotlin_jni.c" \
@@ -258,10 +153,10 @@ grep -q '^headers = markdown_core_wire.h markdown_core_lsp.h$' "$kotlin_src/nati
         "$kotlin_src/jvmMain/kotlin/com/nouprax/markdown/core/PlatformParser.jvm.kt" \
         "$kotlin_src/androidMain/kotlin/com/nouprax/markdown/core/PlatformParser.android.kt" \
         "$kotlin_src/nativePlatformMain/kotlin/com/nouprax/markdown/core/PlatformParser.native.kt" | wc -l)" -eq 3 \
-    || fail "every Kotlin target must read the core's MCB2 message through the one commonMain decoder"
+    || fail "every Kotlin target must read the parser's MCB4 message through the one commonMain decoder"
 if grep -R -q -E 'markdown_core_(node|document|attribute|resource|metadata)_' "$kotlin_src/nativePlatformMain" \
     || find "$kotlin_src" -type f \( -name '*payload*' -o -name 'Jni*Decoder.kt' -o -name 'JniNodeKind.kt' \) | grep -q .; then
-    fail "a Kotlin target keeps its own AST encoder, decoder or C tree walk beside MCB2"
+    fail "a Kotlin target keeps its own AST encoder, decoder or native tree walk beside MCB4"
 fi
 if find packages/kotlin-markdown-core/src -type f -name 'NativeBridge*' | grep -q . \
     || grep -R -q -E '\bnativeParse\b|internal\.nativebridge' packages/kotlin-markdown-core/src; then
@@ -309,12 +204,8 @@ const [, , manifestPath, runtimePath] = process.argv;
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const rootExport = manifest.exports?.["."];
 const exportKeys = Object.keys(manifest.exports ?? {}).sort();
-if (exportKeys.join("\n") !== ".\n./lsp\n./markdown-core.wasm") {
+if (exportKeys.join("\n") !== ".\n./markdown-core.wasm") {
     throw new Error(`Unexpected npm export paths: ${exportKeys.join(", ")}`);
-}
-const lspExport = manifest.exports?.["./lsp"];
-if (lspExport?.types !== "./dist/lsp.d.ts" || lspExport?.import !== "./dist/lsp.js") {
-    throw new Error("npm lsp export does not point at the reviewed ESM and declaration files");
 }
 if (rootExport?.types !== "./dist/index.d.ts" || rootExport?.import !== "./dist/index.js") {
     throw new Error("npm root export does not point at the reviewed ESM and declaration files");
@@ -328,7 +219,7 @@ const runtimeExports = [
         match[1].split(",").map((name) => name.trim())
     )
 ].sort();
-const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkdownSession", "MarkupDumper", "Metadata", "Slot", "markupEquals", "walk"].sort();
+const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "markupEquals", "walk"].sort();
 if (runtimeExports.join("\n") !== expectedRuntime.join("\n")) {
     throw new Error(`Unexpected ES runtime exports: ${runtimeExports.join(", ")}`);
 }

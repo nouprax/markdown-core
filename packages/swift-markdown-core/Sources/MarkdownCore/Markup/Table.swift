@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// One logical column.
 public struct TableColumn: Sendable, Hashable {
     /// Alignment of this logical column.
@@ -18,18 +16,16 @@ public struct Table: Markup {
     public var head: MarkupCollection<TableRow> { record.collection(record.head) }
     /// Body rows in stored order.
     public var content: MarkupCollection<TableRow> { record.collection(record.body) }
-    /// Authored source extent. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
     public var attributes: Attributes { record.attributes }
 }
 
-/// Children: the head rows, then the body rows. The rows, in that order, are
-/// one relation the dump draws as two groups: the body continues the head.
+/// Children: the head rows, then the body rows, two relations the dump draws
+/// as two groups.
 final class TableRecord: MarkupRecord, @unchecked Sendable {
     let columns: [TableColumn]
     let headCount: Int
@@ -53,28 +49,9 @@ final class TableRecord: MarkupRecord, @unchecked Sendable {
     override func relation(at step: Int) -> Relation? {
         switch step {
         case 0: Relation(name: "TableHead", indices: head)
-        case 1: Relation(name: "TableBody", indices: body, continues: true)
+        case 1: Relation(name: "TableBody", indices: body)
         default: nil
         }
-    }
-}
-
-extension TableRecord {
-    convenience init(from node: OpaquePointer, rows: [MarkupRecord]) {
-        var count = 0
-        var headCount = 0
-        var bodyCount = 0
-        answered(markdown_core_node_table_properties(node, &count, &headCount, &bodyCount))
-        let columns = (0..<count).map { index in
-            let column = answer(markdown_core_table_column()) { markdown_core_node_table_column_at(node, index, $0) }
-            return TableColumn(flow: Flow(from: column.flow))
-        }
-        self.init(
-            InheritedFields(from: node),
-            columns: columns,
-            head: Array(rows[..<headCount]),
-            body: Array(rows[headCount...])
-        )
     }
 }
 
@@ -90,10 +67,8 @@ public struct TableRow: Markup {
     public var id: MarkupID { record.id }
     /// The row's cells, in column order.
     public var cells: MarkupCollection<TableCell> { record.collection(record.children.indices) }
-    /// Authored source extent. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -102,12 +77,6 @@ public struct TableRow: Markup {
 
 final class TableRowRecord: MarkupRecord, @unchecked Sendable {
     override var markup: any Markup { TableRow(record: self) }
-}
-
-extension TableRowRecord {
-    convenience init(from node: OpaquePointer, cells: [MarkupRecord]) {
-        self.init(InheritedFields(from: node), children: cells)
-    }
 }
 
 extension TableRow: RecordBacked {
@@ -122,10 +91,8 @@ public struct TableCell: Markup {
     public var id: MarkupID { record.id }
     /// Inline content as parsed.
     public var content: MarkupCollection<any Markup> { record.collection(record.children.indices) }
-    /// Authored source extent. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -134,12 +101,6 @@ public struct TableCell: Markup {
 
 final class TableCellRecord: MarkupRecord, @unchecked Sendable {
     override var markup: any Markup { TableCell(record: self) }
-}
-
-extension TableCellRecord {
-    convenience init(from node: OpaquePointer, content: [MarkupRecord]) {
-        self.init(InheritedFields(from: node), children: content)
-    }
 }
 
 extension TableCell: RecordBacked {

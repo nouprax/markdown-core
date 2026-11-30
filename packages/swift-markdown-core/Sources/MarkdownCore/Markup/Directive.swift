@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// An inline or leaf directive — `:name[label]{key=value}` or `::name[…]{…}`.
 ///
 /// Requires the `directives` extension. There is no placement mode: an inline
@@ -10,10 +8,8 @@ public struct Directive: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, its leading colon included. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -40,15 +36,6 @@ final class DirectiveRecord: MarkupRecord, @unchecked Sendable {
 
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         name == unsafeDowncast(other, to: DirectiveRecord.self).name
-    }
-}
-
-extension DirectiveRecord {
-    convenience init(from node: OpaquePointer, label: DirectiveLabelRecord?) {
-        let name = answer(markdown_core_optional_string()) {
-            markdown_core_node_directive_properties(node, $0)
-        }.value.required
-        self.init(InheritedFields(from: node), name: name, label: label)
     }
 }
 

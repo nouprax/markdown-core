@@ -1,0 +1,1301 @@
+---
+title: Extensions test
+author: Yuki Izumi
+version: 0.1
+date: '2016-08-31'
+license: '[CC-BY-SA 4.0](http://creativecommons.org/licenses/by-sa/4.0/)'
+...
+
+## Tables
+
+Here's a well-formed table, doing everything it should.
+
+```````````````````````````````` example
+| abc | def |
+| --- | --- |
+| ghi | jkl |
+| mno | pqr |
+.
+Document scope=1:1..4:13 anchor=null attributes={} children=1
+└── Table scope=1:1..4:13 anchor=null attributes={} columns=[none,none] children=3
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:13 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:6 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="abc" children=0
+    │       └── TableCell scope=1:8..1:12 anchor=null attributes={} children=1
+    │           └── Text scope=1:9..1:11 anchor=null attributes={} literal="def" children=0
+    └── TableBody children=2
+        ├── TableRow scope=3:1..3:13 anchor=null attributes={} children=2
+        │   ├── TableCell scope=3:2..3:6 anchor=null attributes={} children=1
+        │   │   └── Text scope=3:3..3:5 anchor=null attributes={} literal="ghi" children=0
+        │   └── TableCell scope=3:8..3:12 anchor=null attributes={} children=1
+        │       └── Text scope=3:9..3:11 anchor=null attributes={} literal="jkl" children=0
+        └── TableRow scope=4:1..4:13 anchor=null attributes={} children=2
+            ├── TableCell scope=4:2..4:6 anchor=null attributes={} children=1
+            │   └── Text scope=4:3..4:5 anchor=null attributes={} literal="mno" children=0
+            └── TableCell scope=4:8..4:12 anchor=null attributes={} children=1
+                └── Text scope=4:9..4:11 anchor=null attributes={} literal="pqr" children=0
+````````````````````````````````
+
+We're going to mix up the table now; we'll demonstrate that inline formatting
+works fine, but block elements don't.  You can also have empty cells, and the
+textual alignment of the columns is shown to be irrelevant.
+
+```````````````````````````````` example
+Hello!
+
+| _abc_ | セン |
+| ----- | ---- |
+| 1. Block elements inside cells don't work. | |
+| But _**inline elements do**_. | x |
+
+Hi!
+.
+Document scope=1:1..8:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:6 anchor=null attributes={} literal="Hello!" children=0
+├── Table scope=3:1..6:37 anchor=null attributes={} columns=[none,none] children=3
+│   ├── TableHead children=1
+│   │   └── TableRow scope=3:1..3:18 anchor=null attributes={} children=2
+│   │       ├── TableCell scope=3:2..3:8 anchor=null attributes={} children=1
+│   │       │   └── Emphasis scope=3:3..3:7 anchor=null attributes={} children=1
+│   │       │       └── Text scope=3:4..3:6 anchor=null attributes={} literal="abc" children=0
+│   │       └── TableCell scope=3:10..3:17 anchor=null attributes={} children=1
+│   │           └── Text scope=3:11..3:16 anchor=null attributes={} literal="セン" children=0
+│   └── TableBody children=2
+│       ├── TableRow scope=5:1..5:48 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=5:2..5:45 anchor=null attributes={} children=1
+│       │   │   └── Text scope=5:3..5:44 anchor=null attributes={} literal="1. Block elements inside cells don't work." children=0
+│       │   └── TableCell scope=5:47..5:47 anchor=null attributes={} children=0
+│       └── TableRow scope=6:1..6:37 anchor=null attributes={} children=2
+│           ├── TableCell scope=6:2..6:32 anchor=null attributes={} children=3
+│           │   ├── Text scope=6:3..6:6 anchor=null attributes={} literal="But " children=0
+│           │   ├── Emphasis scope=6:7..6:30 anchor=null attributes={} children=1
+│           │   │   └── Strong scope=6:8..6:29 anchor=null attributes={} children=1
+│           │   │       └── Text scope=6:10..6:27 anchor=null attributes={} literal="inline elements do" children=0
+│           │   └── Text scope=6:31..6:31 anchor=null attributes={} literal="." children=0
+│           └── TableCell scope=6:34..6:36 anchor=null attributes={} children=1
+│               └── Text scope=6:35..6:35 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=8:1..8:3 anchor=null attributes={} children=1
+    └── Text scope=8:1..8:3 anchor=null attributes={} literal="Hi!" children=0
+````````````````````````````````
+
+Here we demonstrate some edge cases about what is and isn't a table.
+
+```````````````````````````````` example
+| Not enough table | to be considered table |
+
+| Not enough table | to be considered table |
+| Not enough table | to be considered table |
+
+| Just enough table | to be considered table |
+| ----------------- | ---------------------- |
+
+| ---- | --- |
+
+|x|
+|-|
+
+| xyz |
+| --- |
+.
+Document scope=1:1..15:7 anchor=null attributes={} children=6
+├── Paragraph scope=1:1..1:45 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:45 anchor=null attributes={} literal="| Not enough table | to be considered table |" children=0
+├── Paragraph scope=3:1..4:45 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:45 anchor=null attributes={} literal="| Not enough table | to be considered table |" children=0
+│   ├── SoftBreak scope=3:46..4:0 anchor=null attributes={} children=0
+│   └── Text scope=4:1..4:45 anchor=null attributes={} literal="| Not enough table | to be considered table |" children=0
+├── Table scope=6:1..7:46 anchor=null attributes={} columns=[none,none] children=1
+│   ├── TableHead children=1
+│   │   └── TableRow scope=6:1..6:46 anchor=null attributes={} children=2
+│   │       ├── TableCell scope=6:2..6:20 anchor=null attributes={} children=1
+│   │       │   └── Text scope=6:3..6:19 anchor=null attributes={} literal="Just enough table" children=0
+│   │       └── TableCell scope=6:22..6:45 anchor=null attributes={} children=1
+│   │           └── Text scope=6:23..6:44 anchor=null attributes={} literal="to be considered table" children=0
+│   └── TableBody children=0
+├── Paragraph scope=9:1..9:14 anchor=null attributes={} children=1
+│   └── Text scope=9:1..9:14 anchor=null attributes={} literal="| ---- | --- |" children=0
+├── Table scope=11:1..12:3 anchor=null attributes={} columns=[none] children=1
+│   ├── TableHead children=1
+│   │   └── TableRow scope=11:1..11:3 anchor=null attributes={} children=1
+│   │       └── TableCell scope=11:2..11:2 anchor=null attributes={} children=1
+│   │           └── Text scope=11:2..11:2 anchor=null attributes={} literal="x" children=0
+│   └── TableBody children=0
+└── Table scope=14:1..15:7 anchor=null attributes={} columns=[none] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=14:1..14:7 anchor=null attributes={} children=1
+    │       └── TableCell scope=14:2..14:6 anchor=null attributes={} children=1
+    │           └── Text scope=14:3..14:5 anchor=null attributes={} literal="xyz" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+A "simpler" table, GFM style:
+
+```````````````````````````````` example
+abc | def
+--- | ---
+xyz | ghi
+.
+Document scope=1:1..3:9 anchor=null attributes={} children=1
+└── Table scope=1:1..3:9 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:1..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:3 anchor=null attributes={} literal="abc" children=0
+    │       └── TableCell scope=1:6..1:9 anchor=null attributes={} children=1
+    │           └── Text scope=1:7..1:9 anchor=null attributes={} literal="def" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:9 anchor=null attributes={} children=2
+            ├── TableCell scope=3:1..3:4 anchor=null attributes={} children=1
+            │   └── Text scope=3:1..3:3 anchor=null attributes={} literal="xyz" children=0
+            └── TableCell scope=3:6..3:9 anchor=null attributes={} children=1
+                └── Text scope=3:7..3:9 anchor=null attributes={} literal="ghi" children=0
+````````````````````````````````
+
+We are making the parser slighly more lax here. Here is a table with spaces at
+the end:
+
+```````````````````````````````` example
+Hello!
+
+| _abc_ | セン |
+| ----- | ---- |
+| this row has a space at the end | | 
+| But _**inline elements do**_. | x |
+
+Hi!
+.
+Document scope=1:1..8:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:6 anchor=null attributes={} literal="Hello!" children=0
+├── Table scope=3:1..6:37 anchor=null attributes={} columns=[none,none] children=3
+│   ├── TableHead children=1
+│   │   └── TableRow scope=3:1..3:18 anchor=null attributes={} children=2
+│   │       ├── TableCell scope=3:2..3:8 anchor=null attributes={} children=1
+│   │       │   └── Emphasis scope=3:3..3:7 anchor=null attributes={} children=1
+│   │       │       └── Text scope=3:4..3:6 anchor=null attributes={} literal="abc" children=0
+│   │       └── TableCell scope=3:10..3:17 anchor=null attributes={} children=1
+│   │           └── Text scope=3:11..3:16 anchor=null attributes={} literal="セン" children=0
+│   └── TableBody children=2
+│       ├── TableRow scope=5:1..5:38 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=5:2..5:34 anchor=null attributes={} children=1
+│       │   │   └── Text scope=5:3..5:33 anchor=null attributes={} literal="this row has a space at the end" children=0
+│       │   └── TableCell scope=5:36..5:36 anchor=null attributes={} children=0
+│       └── TableRow scope=6:1..6:37 anchor=null attributes={} children=2
+│           ├── TableCell scope=6:2..6:32 anchor=null attributes={} children=3
+│           │   ├── Text scope=6:3..6:6 anchor=null attributes={} literal="But " children=0
+│           │   ├── Emphasis scope=6:7..6:30 anchor=null attributes={} children=1
+│           │   │   └── Strong scope=6:8..6:29 anchor=null attributes={} children=1
+│           │   │       └── Text scope=6:10..6:27 anchor=null attributes={} literal="inline elements do" children=0
+│           │   └── Text scope=6:31..6:31 anchor=null attributes={} literal="." children=0
+│           └── TableCell scope=6:34..6:36 anchor=null attributes={} children=1
+│               └── Text scope=6:35..6:35 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=8:1..8:3 anchor=null attributes={} children=1
+    └── Text scope=8:1..8:3 anchor=null attributes={} literal="Hi!" children=0
+````````````````````````````````
+
+Table alignment:
+
+```````````````````````````````` example
+aaa | bbb | ccc | ddd | eee
+:-- | --- | :-: | --- | --:
+fff | ggg | hhh | iii | jjj
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=1
+└── Table scope=1:1..3:27 anchor=null attributes={} columns=[left,none,center,none,right] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:27 anchor=null attributes={} children=5
+    │       ├── TableCell scope=1:1..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:3 anchor=null attributes={} literal="aaa" children=0
+    │       ├── TableCell scope=1:6..1:10 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:7..1:9 anchor=null attributes={} literal="bbb" children=0
+    │       ├── TableCell scope=1:12..1:16 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:13..1:15 anchor=null attributes={} literal="ccc" children=0
+    │       ├── TableCell scope=1:18..1:22 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:19..1:21 anchor=null attributes={} literal="ddd" children=0
+    │       └── TableCell scope=1:24..1:27 anchor=null attributes={} children=1
+    │           └── Text scope=1:25..1:27 anchor=null attributes={} literal="eee" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:27 anchor=null attributes={} children=5
+            ├── TableCell scope=3:1..3:4 anchor=null attributes={} children=1
+            │   └── Text scope=3:1..3:3 anchor=null attributes={} literal="fff" children=0
+            ├── TableCell scope=3:6..3:10 anchor=null attributes={} children=1
+            │   └── Text scope=3:7..3:9 anchor=null attributes={} literal="ggg" children=0
+            ├── TableCell scope=3:12..3:16 anchor=null attributes={} children=1
+            │   └── Text scope=3:13..3:15 anchor=null attributes={} literal="hhh" children=0
+            ├── TableCell scope=3:18..3:22 anchor=null attributes={} children=1
+            │   └── Text scope=3:19..3:21 anchor=null attributes={} literal="iii" children=0
+            └── TableCell scope=3:24..3:27 anchor=null attributes={} children=1
+                └── Text scope=3:25..3:27 anchor=null attributes={} literal="jjj" children=0
+````````````````````````````````
+
+### Table cell count mismatches
+
+The header and delimiter row must match.
+
+```````````````````````````````` example
+| a | b | c |
+| --- | --- |
+| this | isn't | okay |
+.
+Document scope=1:1..3:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:23 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:13 anchor=null attributes={} literal="| a | b | c |" children=0
+    ├── SoftBreak scope=1:14..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:13 anchor=null attributes={} literal="| --- | --- |" children=0
+    ├── SoftBreak scope=2:14..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:23 anchor=null attributes={} literal="| this | isn't | okay |" children=0
+````````````````````````````````
+
+But any of the body rows can be shorter. Rows longer
+than the header are truncated.
+
+```````````````````````````````` example
+| a | b | c |
+| --- | --- | ---
+| x
+| a | b
+| 1 | 2 | 3 | 4 | 5 |
+.
+Document scope=1:1..5:21 anchor=null attributes={} children=1
+└── Table scope=1:1..5:21 anchor=null attributes={} columns=[none,none,none] children=4
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:13 anchor=null attributes={} children=3
+    │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    │       ├── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+    │       └── TableCell scope=1:10..1:12 anchor=null attributes={} children=1
+    │           └── Text scope=1:11..1:11 anchor=null attributes={} literal="c" children=0
+    └── TableBody children=3
+        ├── TableRow scope=3:1..3:3 anchor=null attributes={} children=3
+        │   ├── TableCell scope=3:2..3:3 anchor=null attributes={} children=1
+        │   │   └── Text scope=3:3..3:3 anchor=null attributes={} literal="x" children=0
+        │   ├── TableCell scope=3:3..3:3 anchor=null attributes={} children=0
+        │   └── TableCell scope=3:3..3:3 anchor=null attributes={} children=0
+        ├── TableRow scope=4:1..4:7 anchor=null attributes={} children=3
+        │   ├── TableCell scope=4:2..4:4 anchor=null attributes={} children=1
+        │   │   └── Text scope=4:3..4:3 anchor=null attributes={} literal="a" children=0
+        │   ├── TableCell scope=4:6..4:7 anchor=null attributes={} children=1
+        │   │   └── Text scope=4:7..4:7 anchor=null attributes={} literal="b" children=0
+        │   └── TableCell scope=4:7..4:7 anchor=null attributes={} children=0
+        └── TableRow scope=5:1..5:21 anchor=null attributes={} children=3
+            ├── TableCell scope=5:2..5:4 anchor=null attributes={} children=1
+            │   └── Text scope=5:3..5:3 anchor=null attributes={} literal="1" children=0
+            ├── TableCell scope=5:6..5:8 anchor=null attributes={} children=1
+            │   └── Text scope=5:7..5:7 anchor=null attributes={} literal="2" children=0
+            └── TableCell scope=5:10..5:12 anchor=null attributes={} children=1
+                └── Text scope=5:11..5:11 anchor=null attributes={} literal="3" children=0
+````````````````````````````````
+
+### Embed pipes
+
+Tables with embedded pipes could be tricky.
+
+```````````````````````````````` example
+| a | b |
+| --- | --- |
+| Escaped pipes are \|okay\|. | Like \| this. |
+| Within `\|code\| is okay` too. |
+| _**`c\|`**_ \| complex
+| don't **\_reparse\_**
+.
+Document scope=1:1..6:23 anchor=null attributes={} children=1
+└── Table scope=1:1..6:23 anchor=null attributes={} columns=[none,none] children=5
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+    │           └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=4
+        ├── TableRow scope=3:1..3:47 anchor=null attributes={} children=2
+        │   ├── TableCell scope=3:2..3:30 anchor=null attributes={} children=1
+        │   │   └── Text scope=3:3..3:29 anchor=null attributes={} literal="Escaped pipes are |okay|." children=0
+        │   └── TableCell scope=3:32..3:46 anchor=null attributes={} children=1
+        │       └── Text scope=3:33..3:45 anchor=null attributes={} literal="Like | this." children=0
+        ├── TableRow scope=4:1..4:34 anchor=null attributes={} children=2
+        │   ├── TableCell scope=4:2..4:33 anchor=null attributes={} children=3
+        │   │   ├── Text scope=4:3..4:9 anchor=null attributes={} literal="Within " children=0
+        │   │   ├── Code scope=4:10..4:27 anchor=null attributes={} literal="|code| is okay" children=0
+        │   │   └── Text scope=4:28..4:32 anchor=null attributes={} literal=" too." children=0
+        │   └── TableCell scope=4:34..4:34 anchor=null attributes={} children=0
+        ├── TableRow scope=5:1..5:24 anchor=null attributes={} children=2
+        │   ├── TableCell scope=5:2..5:24 anchor=null attributes={} children=2
+        │   │   ├── Emphasis scope=5:3..5:13 anchor=null attributes={} children=1
+        │   │   │   └── Strong scope=5:4..5:12 anchor=null attributes={} children=1
+        │   │   │       └── Code scope=5:6..5:10 anchor=null attributes={} literal="c|" children=0
+        │   │   └── Text scope=5:14..5:24 anchor=null attributes={} literal=" | complex" children=0
+        │   └── TableCell scope=5:24..5:24 anchor=null attributes={} children=0
+        └── TableRow scope=6:1..6:23 anchor=null attributes={} children=2
+            ├── TableCell scope=6:2..6:23 anchor=null attributes={} children=2
+            │   ├── Text scope=6:3..6:8 anchor=null attributes={} literal="don't " children=0
+            │   └── Strong scope=6:9..6:23 anchor=null attributes={} children=1
+            │       └── Text scope=6:11..6:21 anchor=null attributes={} literal="_reparse_" children=0
+            └── TableCell scope=6:23..6:23 anchor=null attributes={} children=0
+````````````````````````````````
+
+### Oddly-formatted markers
+
+This shouldn't assert.
+
+```````````````````````````````` example
+| a |
+--- |
+.
+Document scope=1:1..2:5 anchor=null attributes={} children=1
+└── Table scope=1:1..2:5 anchor=null attributes={} columns=[none] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:5 anchor=null attributes={} children=1
+    │       └── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │           └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+### Escaping
+
+```````````````````````````````` example
+| a | b |
+| --- | --- |
+| \\ | `\\` |
+| \\\\ | `\\\\` |
+| \_ | `\_` |
+| \| | `\|` |
+| \a | `\a` |
+
+\\ `\\`
+
+\\\\ `\\\\`
+
+\_ `\_`
+
+\| `\|`
+
+\a `\a`
+.
+Document scope=1:1..17:7 anchor=null attributes={} children=6
+├── Table scope=1:1..7:13 anchor=null attributes={} columns=[none,none] children=6
+│   ├── TableHead children=1
+│   │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+│   │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+│   │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+│   │       └── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+│   │           └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+│   └── TableBody children=5
+│       ├── TableRow scope=3:1..3:13 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=3:2..3:5 anchor=null attributes={} children=1
+│       │   │   └── Text scope=3:3..3:4 anchor=null attributes={} literal="\\" children=0
+│       │   └── TableCell scope=3:7..3:12 anchor=null attributes={} children=1
+│       │       └── Code scope=3:8..3:11 anchor=null attributes={} literal="\\\\" children=0
+│       ├── TableRow scope=4:1..4:17 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=4:2..4:7 anchor=null attributes={} children=1
+│       │   │   └── Text scope=4:3..4:6 anchor=null attributes={} literal="\\\\" children=0
+│       │   └── TableCell scope=4:9..4:16 anchor=null attributes={} children=1
+│       │       └── Code scope=4:10..4:15 anchor=null attributes={} literal="\\\\\\\\" children=0
+│       ├── TableRow scope=5:1..5:13 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=5:2..5:5 anchor=null attributes={} children=1
+│       │   │   └── Text scope=5:3..5:4 anchor=null attributes={} literal="_" children=0
+│       │   └── TableCell scope=5:7..5:12 anchor=null attributes={} children=1
+│       │       └── Code scope=5:8..5:11 anchor=null attributes={} literal="\\_" children=0
+│       ├── TableRow scope=6:1..6:13 anchor=null attributes={} children=2
+│       │   ├── TableCell scope=6:2..6:5 anchor=null attributes={} children=1
+│       │   │   └── Text scope=6:3..6:4 anchor=null attributes={} literal="|" children=0
+│       │   └── TableCell scope=6:7..6:12 anchor=null attributes={} children=1
+│       │       └── Code scope=6:8..6:11 anchor=null attributes={} literal="|" children=0
+│       └── TableRow scope=7:1..7:13 anchor=null attributes={} children=2
+│           ├── TableCell scope=7:2..7:5 anchor=null attributes={} children=1
+│           │   └── Text scope=7:3..7:4 anchor=null attributes={} literal="\\a" children=0
+│           └── TableCell scope=7:7..7:12 anchor=null attributes={} children=1
+│               └── Code scope=7:8..7:11 anchor=null attributes={} literal="\\a" children=0
+├── Paragraph scope=9:1..9:7 anchor=null attributes={} children=2
+│   ├── Text scope=9:1..9:3 anchor=null attributes={} literal="\\ " children=0
+│   └── Code scope=9:4..9:7 anchor=null attributes={} literal="\\\\" children=0
+├── Paragraph scope=11:1..11:11 anchor=null attributes={} children=2
+│   ├── Text scope=11:1..11:5 anchor=null attributes={} literal="\\\\ " children=0
+│   └── Code scope=11:6..11:11 anchor=null attributes={} literal="\\\\\\\\" children=0
+├── Paragraph scope=13:1..13:7 anchor=null attributes={} children=2
+│   ├── Text scope=13:1..13:3 anchor=null attributes={} literal="_ " children=0
+│   └── Code scope=13:4..13:7 anchor=null attributes={} literal="\\_" children=0
+├── Paragraph scope=15:1..15:7 anchor=null attributes={} children=2
+│   ├── Text scope=15:1..15:3 anchor=null attributes={} literal="| " children=0
+│   └── Code scope=15:4..15:7 anchor=null attributes={} literal="\\|" children=0
+└── Paragraph scope=17:1..17:7 anchor=null attributes={} children=2
+    ├── Text scope=17:1..17:3 anchor=null attributes={} literal="\\a " children=0
+    └── Code scope=17:4..17:7 anchor=null attributes={} literal="\\a" children=0
+````````````````````````````````
+
+### Embed HTML
+
+```````````````````````````````` example
+| a |
+| --- |
+| <strong>hello</strong> |
+| ok <br> sure |
+.
+Document scope=1:1..4:16 anchor=null attributes={} children=1
+└── Table scope=1:1..4:16 anchor=null attributes={} columns=[none] children=3
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:5 anchor=null attributes={} children=1
+    │       └── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │           └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── TableBody children=2
+        ├── TableRow scope=3:1..3:26 anchor=null attributes={} children=1
+        │   └── TableCell scope=3:2..3:25 anchor=null attributes={} children=3
+        │       ├── HTML scope=3:3..3:10 anchor=null attributes={} literal="<strong>" children=0
+        │       ├── Text scope=3:11..3:15 anchor=null attributes={} literal="hello" children=0
+        │       └── HTML scope=3:16..3:24 anchor=null attributes={} literal="</strong>" children=0
+        └── TableRow scope=4:1..4:16 anchor=null attributes={} children=1
+            └── TableCell scope=4:2..4:15 anchor=null attributes={} children=3
+                ├── Text scope=4:3..4:5 anchor=null attributes={} literal="ok " children=0
+                ├── HTML scope=4:6..4:9 anchor=null attributes={} literal="<br>" children=0
+                └── Text scope=4:10..4:14 anchor=null attributes={} literal=" sure" children=0
+````````````````````````````````
+
+### Reference-style links
+
+```````````````````````````````` example
+Here's a link to [Freedom Planet 2][].
+
+| Here's a link to [Freedom Planet 2][] in a table header. |
+| --- |
+| Here's a link to [Freedom Planet 2][] in a table row. |
+
+[Freedom Planet 2]: http://www.freedomplanet2.com/
+.
+Document scope=1:1..7:50 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:38 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:17 anchor=null attributes={} literal="Here's a link to " children=0
+│   ├── Link scope=1:18..1:37 anchor=null attributes={} dest=reference("freedom planet 2") title=null children=1
+│   │   └── Text scope=1:19..1:34 anchor=null attributes={} literal="Freedom Planet 2" children=0
+│   └── Text scope=1:38..1:38 anchor=null attributes={} literal="." children=0
+├── Table scope=3:1..5:57 anchor=null attributes={} columns=[none] children=2
+│   ├── TableHead children=1
+│   │   └── TableRow scope=3:1..3:60 anchor=null attributes={} children=1
+│   │       └── TableCell scope=3:2..3:59 anchor=null attributes={} children=3
+│   │           ├── Text scope=3:3..3:19 anchor=null attributes={} literal="Here's a link to " children=0
+│   │           ├── Link scope=3:20..3:39 anchor=null attributes={} dest=reference("freedom planet 2") title=null children=1
+│   │           │   └── Text scope=3:21..3:36 anchor=null attributes={} literal="Freedom Planet 2" children=0
+│   │           └── Text scope=3:40..3:58 anchor=null attributes={} literal=" in a table header." children=0
+│   └── TableBody children=1
+│       └── TableRow scope=5:1..5:57 anchor=null attributes={} children=1
+│           └── TableCell scope=5:2..5:56 anchor=null attributes={} children=3
+│               ├── Text scope=5:3..5:19 anchor=null attributes={} literal="Here's a link to " children=0
+│               ├── Link scope=5:20..5:39 anchor=null attributes={} dest=reference("freedom planet 2") title=null children=1
+│               │   └── Text scope=5:21..5:36 anchor=null attributes={} literal="Freedom Planet 2" children=0
+│               └── Text scope=5:40..5:55 anchor=null attributes={} literal=" in a table row." children=0
+└── Reference scope=7:1..7:50 anchor=null attributes={} label="freedom planet 2" dest=url("http://www.freedomplanet2.com/") title=null children=0
+````````````````````````````````
+
+### Sequential cells
+
+```````````````````````````````` example
+| a | b | c |
+| --- | --- | --- |
+| d || e |
+.
+Document scope=1:1..3:10 anchor=null attributes={} children=1
+└── Table scope=1:1..3:10 anchor=null attributes={} columns=[none,none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:13 anchor=null attributes={} children=3
+    │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    │       ├── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+    │       └── TableCell scope=1:10..1:12 anchor=null attributes={} children=1
+    │           └── Text scope=1:11..1:11 anchor=null attributes={} literal="c" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:10 anchor=null attributes={} children=3
+            ├── TableCell scope=3:2..3:4 anchor=null attributes={} children=1
+            │   └── Text scope=3:3..3:3 anchor=null attributes={} literal="d" children=0
+            ├── TableCell scope=3:6..3:6 anchor=null attributes={} children=0
+            └── TableCell scope=3:7..3:9 anchor=null attributes={} children=1
+                └── Text scope=3:8..3:8 anchor=null attributes={} literal="e" children=0
+````````````````````````````````
+
+### Interaction with emphasis
+
+```````````````````````````````` example
+| a | b |
+| --- | --- |
+|***(a)***|
+.
+Document scope=1:1..3:11 anchor=null attributes={} children=1
+└── Table scope=1:1..3:11 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+    │           └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:11 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:10 anchor=null attributes={} children=1
+            │   └── Emphasis scope=3:2..3:10 anchor=null attributes={} children=1
+            │       └── Strong scope=3:3..3:9 anchor=null attributes={} children=1
+            │           └── Text scope=3:5..3:7 anchor=null attributes={} literal="(a)" children=0
+            └── TableCell scope=3:11..3:11 anchor=null attributes={} children=0
+````````````````````````````````
+
+### a table can be recognised when separated from a paragraph of text without an empty line
+
+```````````````````````````````` example
+123
+456
+| a | b |
+| ---| --- |
+d | e
+.
+Document scope=1:1..5:5 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..2:3 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:3 anchor=null attributes={} literal="123" children=0
+│   ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
+│   └── Text scope=2:1..2:3 anchor=null attributes={} literal="456" children=0
+└── Table scope=3:1..5:5 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=3:1..3:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=3:2..3:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=3:3..3:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=3:6..3:8 anchor=null attributes={} children=1
+    │           └── Text scope=3:7..3:7 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=1
+        └── TableRow scope=5:1..5:5 anchor=null attributes={} children=2
+            ├── TableCell scope=5:1..5:2 anchor=null attributes={} children=1
+            │   └── Text scope=5:1..5:1 anchor=null attributes={} literal="d" children=0
+            └── TableCell scope=5:4..5:5 anchor=null attributes={} children=1
+                └── Text scope=5:5..5:5 anchor=null attributes={} literal="e" children=0
+````````````````````````````````
+
+The lead a table is split out of is not a cell, so it is not pipe-unescaped:
+an escaped backslash in front of a pipe stays an escaped backslash, and the
+inline phase reads the escape the author wrote rather than one this extension
+manufactured. Upstream disagrees and the difference is registered.
+
+```````````````````````````````` example
+pre \\| lead
+| a | b |
+| - | - |
+.
+Document scope=1:1..3:9 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:12 anchor=null attributes={} literal="pre \\| lead" children=0
+└── Table scope=2:1..3:9 anchor=null attributes={} columns=[none,none] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=2:1..2:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=2:2..2:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=2:3..2:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=2:6..2:8 anchor=null attributes={} children=1
+    │           └── Text scope=2:7..2:7 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+The lead, the header row and its cells are all recovered from the paragraph's
+content buffer, and an offset in that buffer is not a column. Inside a block
+quote the two differ by the stripped prefix, so this is where reading one as
+the other shows: every position below comes from the content-to-source map.
+
+```````````````````````````````` example
+> 123
+> | a | b |
+> | --- | --- |
+.
+Document scope=1:1..3:15 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:15 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Paragraph scope=1:3..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="123" children=0
+    └── Table scope=2:3..3:15 anchor=null attributes={} columns=[none,none] children=1
+        ├── TableHead children=1
+        │   └── TableRow scope=2:3..2:11 anchor=null attributes={} children=2
+        │       ├── TableCell scope=2:4..2:6 anchor=null attributes={} children=1
+        │       │   └── Text scope=2:5..2:5 anchor=null attributes={} literal="a" children=0
+        │       └── TableCell scope=2:8..2:10 anchor=null attributes={} children=1
+        │           └── Text scope=2:9..2:9 anchor=null attributes={} literal="b" children=0
+        └── TableBody children=0
+````````````````````````````````
+
+## Strikethroughs
+
+A well-formed strikethrough.
+
+```````````````````````````````` example
+A proper ~strikethrough~.
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="A proper " children=0
+    ├── Subscript scope=1:10..1:24 anchor=null attributes={} children=1
+    │   └── Text scope=1:11..1:23 anchor=null attributes={} literal="strikethrough" children=0
+    └── Text scope=1:25..1:25 anchor=null attributes={} literal="." children=0
+````````````````````````````````
+
+Some strikethrough edge cases.
+
+```````````````````````````````` example
+These are ~not strikethroughs.
+
+No, they are not~
+
+This ~is ~ legit~ isn't ~ legit.
+
+This is not ~~~~~one~~~~~ huge strikethrough.
+
+~one~ ~~two~~ ~~~three~~~
+
+No ~mismatch~~
+.
+Document scope=1:1..11:14 anchor=null attributes={} children=6
+├── Paragraph scope=1:1..1:30 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:30 anchor=null attributes={} literal="These are ~not strikethroughs." children=0
+├── Paragraph scope=3:1..3:17 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:17 anchor=null attributes={} literal="No, they are not~" children=0
+├── Paragraph scope=5:1..5:32 anchor=null attributes={} children=1
+│   └── Text scope=5:1..5:32 anchor=null attributes={} literal="This ~is ~ legit~ isn't ~ legit." children=0
+├── Paragraph scope=7:1..7:45 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:45 anchor=null attributes={} literal="This is not ~~~~~one~~~~~ huge strikethrough." children=0
+├── Paragraph scope=9:1..9:25 anchor=null attributes={} children=4
+│   ├── Subscript scope=9:1..9:5 anchor=null attributes={} children=1
+│   │   └── Text scope=9:2..9:4 anchor=null attributes={} literal="one" children=0
+│   ├── Text scope=9:6..9:6 anchor=null attributes={} literal=" " children=0
+│   ├── Strikethrough scope=9:7..9:13 anchor=null attributes={} children=1
+│   │   └── Text scope=9:9..9:11 anchor=null attributes={} literal="two" children=0
+│   └── Text scope=9:14..9:25 anchor=null attributes={} literal=" ~~~three~~~" children=0
+└── Paragraph scope=11:1..11:14 anchor=null attributes={} children=1
+    └── Text scope=11:1..11:14 anchor=null attributes={} literal="No ~mismatch~~" children=0
+````````````````````````````````
+
+Using 200 tilde since it overflows the internal buffer
+size (100) for parsing delimiters in inlines.c
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~striked~
+
+## Autolinks
+
+```````````````````````````````` example
+: http://google.com https://google.com
+
+<http://google.com/å> http://google.com/å
+
+scyther@pokemon.com
+
+scy.the_rbe-edr+ill@pokemon.com
+
+scyther@pokemon.com.
+
+scyther@pokemon.com/
+
+scyther@pokemon.com/beedrill@pokemon.com
+.
+Document scope=1:1..13:40 anchor=null attributes={} children=7
+├── Paragraph scope=1:1..1:38 anchor=null attributes={} children=4
+│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal=": " children=0
+│   ├── Link scope=1:3..1:19 anchor=null attributes={} dest=url("http://google.com") title=null children=1
+│   │   └── Text scope=1:3..1:19 anchor=null attributes={} literal="http://google.com" children=0
+│   ├── Text scope=1:20..1:20 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=1:21..1:38 anchor=null attributes={} dest=url("https://google.com") title=null children=1
+│       └── Text scope=1:21..1:38 anchor=null attributes={} literal="https://google.com" children=0
+├── Paragraph scope=3:1..3:43 anchor=null attributes={} children=3
+│   ├── Link scope=3:1..3:22 anchor=null attributes={} dest=url("http://google.com/å") title=null children=1
+│   │   └── Text scope=3:2..3:21 anchor=null attributes={} literal="http://google.com/å" children=0
+│   ├── Text scope=3:23..3:23 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=3:24..3:43 anchor=null attributes={} dest=url("http://google.com/å") title=null children=1
+│       └── Text scope=3:24..3:43 anchor=null attributes={} literal="http://google.com/å" children=0
+├── Paragraph scope=5:1..5:19 anchor=null attributes={} children=1
+│   └── Link scope=5:1..5:19 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│       └── Text scope=5:1..5:19 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+├── Paragraph scope=7:1..7:31 anchor=null attributes={} children=1
+│   └── Link scope=7:1..7:31 anchor=null attributes={} dest=url("mailto:scy.the_rbe-edr+ill@pokemon.com") title=null children=1
+│       └── Text scope=7:1..7:31 anchor=null attributes={} literal="scy.the_rbe-edr+ill@pokemon.com" children=0
+├── Paragraph scope=9:1..9:20 anchor=null attributes={} children=2
+│   ├── Link scope=9:1..9:19 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=9:1..9:19 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+│   └── Text scope=9:20..9:20 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=11:1..11:20 anchor=null attributes={} children=2
+│   ├── Link scope=11:1..11:19 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=11:1..11:19 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+│   └── Text scope=11:20..11:20 anchor=null attributes={} literal="/" children=0
+└── Paragraph scope=13:1..13:40 anchor=null attributes={} children=3
+    ├── Link scope=13:1..13:19 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+    │   └── Text scope=13:1..13:19 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+    ├── Text scope=13:20..13:20 anchor=null attributes={} literal="/" children=0
+    └── Link scope=13:21..13:40 anchor=null attributes={} dest=url("mailto:beedrill@pokemon.com") title=null children=1
+        └── Text scope=13:21..13:40 anchor=null attributes={} literal="beedrill@pokemon.com" children=0
+````````````````````````````````
+
+The `mailto:` and `xmpp:` forms collide with the dialect's text directive:
+`:scyther` is also a valid directive name. The recognition order of
+`docs/specs/dialect.md` puts the autolink scanner (A3) before the text
+directive (A10), so the autolink scanner claims a colon that an address
+follows before the directive scanner sees it, and every line below links
+exactly as cmark-gfm links it; remark-directive, which would claim the
+directive, is not the authority here.
+
+```````````````````````````````` example
+mailto:scyther@pokemon.com
+
+This is a mailto:scyther@pokemon.com
+
+mailto:scyther@pokemon.com.
+
+mmmmailto:scyther@pokemon.com
+
+mailto:scyther@pokemon.com/
+
+mailto:scyther@pokemon.com/message
+
+mailto:scyther@pokemon.com/mailto:beedrill@pokemon.com
+
+xmpp:scyther@pokemon.com
+
+xmpp:scyther@pokemon.com.
+
+xmpp:scyther@pokemon.com/message
+
+xmpp:scyther@pokemon.com/message.
+
+Email me at:scyther@pokemon.com
+.
+Document scope=1:1..23:31 anchor=null attributes={} children=12
+├── Paragraph scope=1:1..1:26 anchor=null attributes={} children=1
+│   └── Link scope=1:1..1:26 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│       └── Text scope=1:1..1:26 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+├── Paragraph scope=3:1..3:36 anchor=null attributes={} children=2
+│   ├── Text scope=3:1..3:10 anchor=null attributes={} literal="This is a " children=0
+│   └── Link scope=3:11..3:36 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│       └── Text scope=3:11..3:36 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+├── Paragraph scope=5:1..5:27 anchor=null attributes={} children=2
+│   ├── Link scope=5:1..5:26 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=5:1..5:26 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+│   └── Text scope=5:27..5:27 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:29 anchor=null attributes={} children=2
+│   ├── Text scope=7:1..7:10 anchor=null attributes={} literal="mmmmailto:" children=0
+│   └── Link scope=7:11..7:29 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│       └── Text scope=7:11..7:29 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+├── Paragraph scope=9:1..9:27 anchor=null attributes={} children=2
+│   ├── Link scope=9:1..9:26 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=9:1..9:26 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+│   └── Text scope=9:27..9:27 anchor=null attributes={} literal="/" children=0
+├── Paragraph scope=11:1..11:34 anchor=null attributes={} children=2
+│   ├── Link scope=11:1..11:26 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=11:1..11:26 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+│   └── Text scope=11:27..11:34 anchor=null attributes={} literal="/message" children=0
+├── Paragraph scope=13:1..13:54 anchor=null attributes={} children=3
+│   ├── Link scope=13:1..13:26 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=13:1..13:26 anchor=null attributes={} literal="mailto:scyther@pokemon.com" children=0
+│   ├── Text scope=13:27..13:27 anchor=null attributes={} literal="/" children=0
+│   └── Link scope=13:28..13:54 anchor=null attributes={} dest=url("mailto:beedrill@pokemon.com") title=null children=1
+│       └── Text scope=13:28..13:54 anchor=null attributes={} literal="mailto:beedrill@pokemon.com" children=0
+├── Paragraph scope=15:1..15:24 anchor=null attributes={} children=1
+│   └── Link scope=15:1..15:24 anchor=null attributes={} dest=url("xmpp:scyther@pokemon.com") title=null children=1
+│       └── Text scope=15:1..15:24 anchor=null attributes={} literal="xmpp:scyther@pokemon.com" children=0
+├── Paragraph scope=17:1..17:25 anchor=null attributes={} children=2
+│   ├── Link scope=17:1..17:24 anchor=null attributes={} dest=url("xmpp:scyther@pokemon.com") title=null children=1
+│   │   └── Text scope=17:1..17:24 anchor=null attributes={} literal="xmpp:scyther@pokemon.com" children=0
+│   └── Text scope=17:25..17:25 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=19:1..19:32 anchor=null attributes={} children=1
+│   └── Link scope=19:1..19:32 anchor=null attributes={} dest=url("xmpp:scyther@pokemon.com/message") title=null children=1
+│       └── Text scope=19:1..19:32 anchor=null attributes={} literal="xmpp:scyther@pokemon.com/message" children=0
+├── Paragraph scope=21:1..21:33 anchor=null attributes={} children=2
+│   ├── Link scope=21:1..21:32 anchor=null attributes={} dest=url("xmpp:scyther@pokemon.com/message") title=null children=1
+│   │   └── Text scope=21:1..21:32 anchor=null attributes={} literal="xmpp:scyther@pokemon.com/message" children=0
+│   └── Text scope=21:33..21:33 anchor=null attributes={} literal="." children=0
+└── Paragraph scope=23:1..23:31 anchor=null attributes={} children=2
+    ├── Text scope=23:1..23:12 anchor=null attributes={} literal="Email me at:" children=0
+    └── Link scope=23:13..23:31 anchor=null attributes={} dest=url("mailto:scyther@pokemon.com") title=null children=1
+        └── Text scope=23:13..23:31 anchor=null attributes={} literal="scyther@pokemon.com" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+www.github.com www.github.com/á
+
+www.google.com/a_b
+
+Underscores not allowed in host name www.xxx.yyy._zzz
+
+Underscores not allowed in host name www.xxx._yyy.zzz
+
+Underscores allowed in domain name www._xxx.yyy.zzz
+
+**Autolink and http://inlines**
+
+![http://inline.com/image](http://inline.com/image)
+
+a.w@b.c
+
+Full stop outside parens shouldn't be included http://google.com/ok.
+
+(Full stop inside parens shouldn't be included http://google.com/ok.)
+
+"http://google.com"
+
+'http://google.com'
+
+http://🍄.ga/ http://x🍄.ga/
+.
+Document scope=1:1..25:32 anchor=null attributes={} children=13
+├── Paragraph scope=1:1..1:32 anchor=null attributes={} children=3
+│   ├── Link scope=1:1..1:14 anchor=null attributes={} dest=url("http://www.github.com") title=null children=1
+│   │   └── Text scope=1:1..1:14 anchor=null attributes={} literal="www.github.com" children=0
+│   ├── Text scope=1:15..1:15 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=1:16..1:32 anchor=null attributes={} dest=url("http://www.github.com/á") title=null children=1
+│       └── Text scope=1:16..1:32 anchor=null attributes={} literal="www.github.com/á" children=0
+├── Paragraph scope=3:1..3:18 anchor=null attributes={} children=1
+│   └── Link scope=3:1..3:18 anchor=null attributes={} dest=url("http://www.google.com/a_b") title=null children=1
+│       └── Text scope=3:1..3:18 anchor=null attributes={} literal="www.google.com/a_b" children=0
+├── Paragraph scope=5:1..5:53 anchor=null attributes={} children=1
+│   └── Text scope=5:1..5:53 anchor=null attributes={} literal="Underscores not allowed in host name www.xxx.yyy._zzz" children=0
+├── Paragraph scope=7:1..7:53 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:53 anchor=null attributes={} literal="Underscores not allowed in host name www.xxx._yyy.zzz" children=0
+├── Paragraph scope=9:1..9:51 anchor=null attributes={} children=2
+│   ├── Text scope=9:1..9:35 anchor=null attributes={} literal="Underscores allowed in domain name " children=0
+│   └── Link scope=9:36..9:51 anchor=null attributes={} dest=url("http://www._xxx.yyy.zzz") title=null children=1
+│       └── Text scope=9:36..9:51 anchor=null attributes={} literal="www._xxx.yyy.zzz" children=0
+├── Paragraph scope=11:1..11:31 anchor=null attributes={} children=1
+│   └── Strong scope=11:1..11:31 anchor=null attributes={} children=2
+│       ├── Text scope=11:3..11:15 anchor=null attributes={} literal="Autolink and " children=0
+│       └── Link scope=11:16..11:29 anchor=null attributes={} dest=url("http://inlines") title=null children=1
+│           └── Text scope=11:16..11:29 anchor=null attributes={} literal="http://inlines" children=0
+├── Paragraph scope=13:1..13:51 anchor=null attributes={} children=1
+│   └── Embed scope=13:1..13:51 anchor=null attributes={} dest=url("http://inline.com/image") title=null dimensions=null children=1
+│       └── Text scope=13:3..13:25 anchor=null attributes={} literal="http://inline.com/image" children=0
+├── Paragraph scope=15:1..15:7 anchor=null attributes={} children=1
+│   └── Link scope=15:1..15:7 anchor=null attributes={} dest=url("mailto:a.w@b.c") title=null children=1
+│       └── Text scope=15:1..15:7 anchor=null attributes={} literal="a.w@b.c" children=0
+├── Paragraph scope=17:1..17:68 anchor=null attributes={} children=3
+│   ├── Text scope=17:1..17:47 anchor=null attributes={} literal="Full stop outside parens shouldn't be included " children=0
+│   ├── Link scope=17:48..17:67 anchor=null attributes={} dest=url("http://google.com/ok") title=null children=1
+│   │   └── Text scope=17:48..17:67 anchor=null attributes={} literal="http://google.com/ok" children=0
+│   └── Text scope=17:68..17:68 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=19:1..19:69 anchor=null attributes={} children=3
+│   ├── Text scope=19:1..19:47 anchor=null attributes={} literal="(Full stop inside parens shouldn't be included " children=0
+│   ├── Link scope=19:48..19:67 anchor=null attributes={} dest=url("http://google.com/ok") title=null children=1
+│   │   └── Text scope=19:48..19:67 anchor=null attributes={} literal="http://google.com/ok" children=0
+│   └── Text scope=19:68..19:69 anchor=null attributes={} literal=".)" children=0
+├── Paragraph scope=21:1..21:19 anchor=null attributes={} children=3
+│   ├── Text scope=21:1..21:1 anchor=null attributes={} literal="\"" children=0
+│   ├── Link scope=21:2..21:18 anchor=null attributes={} dest=url("http://google.com") title=null children=1
+│   │   └── Text scope=21:2..21:18 anchor=null attributes={} literal="http://google.com" children=0
+│   └── Text scope=21:19..21:19 anchor=null attributes={} literal="\"" children=0
+├── Paragraph scope=23:1..23:19 anchor=null attributes={} children=3
+│   ├── Text scope=23:1..23:1 anchor=null attributes={} literal="'" children=0
+│   ├── Link scope=23:2..23:18 anchor=null attributes={} dest=url("http://google.com") title=null children=1
+│   │   └── Text scope=23:2..23:18 anchor=null attributes={} literal="http://google.com" children=0
+│   └── Text scope=23:19..23:19 anchor=null attributes={} literal="'" children=0
+└── Paragraph scope=25:1..25:32 anchor=null attributes={} children=3
+    ├── Link scope=25:1..25:15 anchor=null attributes={} dest=url("http://🍄.ga/") title=null children=1
+    │   └── Text scope=25:1..25:15 anchor=null attributes={} literal="http://🍄.ga/" children=0
+    ├── Text scope=25:16..25:16 anchor=null attributes={} literal=" " children=0
+    └── Link scope=25:17..25:32 anchor=null attributes={} dest=url("http://x🍄.ga/") title=null children=1
+        └── Text scope=25:17..25:32 anchor=null attributes={} literal="http://x🍄.ga/" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+This shouldn't crash everything: (_A_@_.A
+.
+Document scope=1:1..1:41 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:41 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:34 anchor=null attributes={} literal="This shouldn't crash everything: (" children=0
+    ├── Emphasis scope=1:35..1:37 anchor=null attributes={} children=1
+    │   └── Text scope=1:36..1:36 anchor=null attributes={} literal="A" children=0
+    └── Text scope=1:38..1:41 anchor=null attributes={} literal="@_.A" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+These should not link:
+
+* @a.b.c@. x
+* n@.  b
+.
+Document scope=1:1..4:8 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:22 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:22 anchor=null attributes={} literal="These should not link:" children=0
+└── List scope=3:1..4:8 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=3:1..3:12 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=3:3..3:12 anchor=null attributes={} children=2
+    │       ├── Cite scope=3:3..3:8 anchor=null attributes={} children=1
+    │       │   └── Citation scope=3:3..3:8 anchor=null attributes={} referent=bib(key="a.b.c",mode=authorInText) children=0
+    │       │       ├── CitationPrefix children=0
+    │       │       └── CitationSuffix children=0
+    │       └── Text scope=3:9..3:12 anchor=null attributes={} literal="@. x" children=0
+    └── ListItem scope=4:1..4:8 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=4:3..4:8 anchor=null attributes={} children=1
+            └── Text scope=4:3..4:8 anchor=null attributes={} literal="n@.  b" children=0
+````````````````````````````````
+
+## HTML tag filter
+
+
+```````````````````````````````` example
+This is <xmp> not okay, but **this** <strong>is</strong>.
+
+<p>This is <xmp> not okay, but **this** <strong>is</strong>.</p>
+
+Nope, I won't have <textarea>.
+
+<p>No <textarea> here either.</p>
+
+<p>This <random /> <thing> is okay</thing> though.</p>
+
+Yep, <totally>okay</totally>.
+
+<!-- HTML comments are okay, though. -->
+<!- But we're strict. ->
+<! No nonsense. >
+<!-- Leave multiline comments the heck alone, though, okay?
+Even with {"x":"y"} or 1 > 2 or whatever. Even **markdown**.
+-->
+<!--- Support everything CommonMark's parser does. -->
+<!---->
+<!--thistoo-->
+.
+Document scope=1:1..21:14 anchor=null attributes={} children=12
+├── Paragraph scope=1:1..1:57 anchor=null attributes={} children=9
+│   ├── Text scope=1:1..1:8 anchor=null attributes={} literal="This is " children=0
+│   ├── HTML scope=1:9..1:13 anchor=null attributes={} literal="<xmp>" children=0
+│   ├── Text scope=1:14..1:28 anchor=null attributes={} literal=" not okay, but " children=0
+│   ├── Strong scope=1:29..1:36 anchor=null attributes={} children=1
+│   │   └── Text scope=1:31..1:34 anchor=null attributes={} literal="this" children=0
+│   ├── Text scope=1:37..1:37 anchor=null attributes={} literal=" " children=0
+│   ├── HTML scope=1:38..1:45 anchor=null attributes={} literal="<strong>" children=0
+│   ├── Text scope=1:46..1:47 anchor=null attributes={} literal="is" children=0
+│   ├── HTML scope=1:48..1:56 anchor=null attributes={} literal="</strong>" children=0
+│   └── Text scope=1:57..1:57 anchor=null attributes={} literal="." children=0
+├── HTMLBlock scope=3:1..3:64 anchor=null attributes={} literal="<p>This is <xmp> not okay, but **this** <strong>is</strong>.</p>\n" children=0
+├── Paragraph scope=5:1..5:30 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:19 anchor=null attributes={} literal="Nope, I won't have " children=0
+│   ├── HTML scope=5:20..5:29 anchor=null attributes={} literal="<textarea>" children=0
+│   └── Text scope=5:30..5:30 anchor=null attributes={} literal="." children=0
+├── HTMLBlock scope=7:1..7:33 anchor=null attributes={} literal="<p>No <textarea> here either.</p>\n" children=0
+├── HTMLBlock scope=9:1..9:54 anchor=null attributes={} literal="<p>This <random /> <thing> is okay</thing> though.</p>\n" children=0
+├── Paragraph scope=11:1..11:29 anchor=null attributes={} children=5
+│   ├── Text scope=11:1..11:5 anchor=null attributes={} literal="Yep, " children=0
+│   ├── HTML scope=11:6..11:14 anchor=null attributes={} literal="<totally>" children=0
+│   ├── Text scope=11:15..11:18 anchor=null attributes={} literal="okay" children=0
+│   ├── HTML scope=11:19..11:28 anchor=null attributes={} literal="</totally>" children=0
+│   └── Text scope=11:29..11:29 anchor=null attributes={} literal="." children=0
+├── Comment scope=13:1..13:40 anchor=null attributes={} literal=" HTML comments are okay, though. " children=0
+├── Paragraph scope=14:1..15:17 anchor=null attributes={} children=3
+│   ├── Text scope=14:1..14:24 anchor=null attributes={} literal="<!- But we're strict. ->" children=0
+│   ├── SoftBreak scope=14:25..15:0 anchor=null attributes={} children=0
+│   └── Text scope=15:1..15:17 anchor=null attributes={} literal="<! No nonsense. >" children=0
+├── Comment scope=16:1..18:3 anchor=null attributes={} literal=" Leave multiline comments the heck alone, though, okay?\nEven with {\"x\":\"y\"} or 1 > 2 or whatever. Even **markdown**.\n" children=0
+├── Comment scope=19:1..19:54 anchor=null attributes={} literal="- Support everything CommonMark's parser does. " children=0
+├── Comment scope=20:1..20:7 anchor=null attributes={} literal="" children=0
+└── Comment scope=21:1..21:14 anchor=null attributes={} literal="thistoo" children=0
+````````````````````````````````
+
+## Footnotes
+
+```````````````````````````````` example
+This is some text![^1]. Other text.[^footnote].
+
+Here's a thing[^other-note].
+
+And another thing[^codeblock-note].
+
+This doesn't have a referent[^nope].
+
+
+[^other-note]:       no code block here (spaces are stripped away)
+
+[^codeblock-note]:
+        this is now a code block (8 spaces indentation)
+
+[^1]: Some *bolded* footnote definition.
+
+Hi!
+
+[^footnote]:
+    > Blockquotes can be in a footnote.
+
+        as well as code blocks
+
+    or, naturally, simple paragraphs.
+
+[^unused]: This is unused.
+.
+Document scope=1:1..26:26 anchor=null attributes={} children=10
+├── Paragraph scope=1:1..1:47 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:18 anchor=null attributes={} literal="This is some text!" children=0
+│   ├── Cite scope=1:19..1:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:23..1:35 anchor=null attributes={} literal=". Other text." children=0
+│   ├── Cite scope=1:36..1:46 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:37..1:45 anchor=null attributes={} referent=footnote(label="footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:47..1:47 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:28 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:14 anchor=null attributes={} literal="Here's a thing" children=0
+│   ├── Cite scope=3:15..3:27 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:16..3:26 anchor=null attributes={} referent=footnote(label="other-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:28..3:28 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=5:1..5:35 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:17 anchor=null attributes={} literal="And another thing" children=0
+│   ├── Cite scope=5:18..5:34 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:19..5:33 anchor=null attributes={} referent=footnote(label="codeblock-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=5:35..5:35 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:36 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:36 anchor=null attributes={} literal="This doesn't have a referent[^nope]." children=0
+├── Footnote scope=10:1..11:0 anchor=null attributes={} label="other-note" children=1
+│   └── Paragraph scope=10:22..10:66 anchor=null attributes={} children=1
+│       └── Text scope=10:22..10:66 anchor=null attributes={} literal="no code block here (spaces are stripped away)" children=0
+├── Footnote scope=12:1..14:0 anchor=null attributes={} label="codeblock-note" children=1
+│   └── CodeBlock scope=13:9..14:0 anchor=null attributes={} info=null language=null literal="this is now a code block (8 spaces indentation)\n" fenced=false closed=true children=0
+├── Footnote scope=15:1..16:0 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=15:7..15:40 anchor=null attributes={} children=3
+│       ├── Text scope=15:7..15:11 anchor=null attributes={} literal="Some " children=0
+│       ├── Emphasis scope=15:12..15:19 anchor=null attributes={} children=1
+│       │   └── Text scope=15:13..15:18 anchor=null attributes={} literal="bolded" children=0
+│       └── Text scope=15:20..15:40 anchor=null attributes={} literal=" footnote definition." children=0
+├── Paragraph scope=17:1..17:3 anchor=null attributes={} children=1
+│   └── Text scope=17:1..17:3 anchor=null attributes={} literal="Hi!" children=0
+├── Footnote scope=19:1..25:0 anchor=null attributes={} label="footnote" children=3
+│   ├── Callout scope=20:5..20:39 anchor=null attributes={} variant=null collapsed=null children=1
+│   │   └── Paragraph scope=20:7..20:39 anchor=null attributes={} children=1
+│   │       └── Text scope=20:7..20:39 anchor=null attributes={} literal="Blockquotes can be in a footnote." children=0
+│   ├── CodeBlock scope=22:9..23:0 anchor=null attributes={} info=null language=null literal="as well as code blocks\n" fenced=false closed=true children=0
+│   └── Paragraph scope=24:5..24:37 anchor=null attributes={} children=1
+│       └── Text scope=24:5..24:37 anchor=null attributes={} literal="or, naturally, simple paragraphs." children=0
+└── Footnote scope=26:1..26:26 anchor=null attributes={} label="unused" children=1
+    └── Paragraph scope=26:12..26:26 anchor=null attributes={} children=1
+        └── Text scope=26:12..26:26 anchor=null attributes={} literal="This is unused." children=0
+````````````````````````````````
+
+## When a footnote is used multiple times, we insert multiple backrefs.
+
+```````````````````````````````` example
+This is some text. It has a footnote[^a-footnote].
+
+This footnote is referenced[^a-footnote] multiple times, in lots of different places.[^a-footnote]
+
+[^a-footnote]: This footnote definition should have three backrefs.
+.
+Document scope=1:1..5:67 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:50 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:36 anchor=null attributes={} literal="This is some text. It has a footnote" children=0
+│   ├── Cite scope=1:37..1:49 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:38..1:48 anchor=null attributes={} referent=footnote(label="a-footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:50..1:50 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:98 anchor=null attributes={} children=4
+│   ├── Text scope=3:1..3:27 anchor=null attributes={} literal="This footnote is referenced" children=0
+│   ├── Cite scope=3:28..3:40 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:29..3:39 anchor=null attributes={} referent=footnote(label="a-footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=3:41..3:85 anchor=null attributes={} literal=" multiple times, in lots of different places." children=0
+│   └── Cite scope=3:86..3:98 anchor=null attributes={} children=1
+│       └── Citation scope=3:87..3:97 anchor=null attributes={} referent=footnote(label="a-footnote") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Footnote scope=5:1..5:67 anchor=null attributes={} label="a-footnote" children=1
+    └── Paragraph scope=5:16..5:67 anchor=null attributes={} children=1
+        └── Text scope=5:16..5:67 anchor=null attributes={} literal="This footnote definition should have three backrefs." children=0
+````````````````````````````````
+
+## Footnote reference labels are href escaped
+
+```````````````````````````````` example
+Hello[^"><script>alert(1)</script>]
+
+[^"><script>alert(1)</script>]: pwned
+.
+Document scope=1:1..3:37 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:35 anchor=null attributes={} children=2
+│   ├── Text scope=1:1..1:5 anchor=null attributes={} literal="Hello" children=0
+│   └── Cite scope=1:6..1:35 anchor=null attributes={} children=1
+│       └── Citation scope=1:7..1:34 anchor=null attributes={} referent=footnote(label="\"><script>alert(1)</script>") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Footnote scope=3:1..3:37 anchor=null attributes={} label="\"><script>alert(1)</script>" children=1
+    └── Paragraph scope=3:33..3:37 anchor=null attributes={} children=1
+        └── Text scope=3:33..3:37 anchor=null attributes={} literal="pwned" children=0
+````````````````````````````````
+
+## Interop
+
+Autolink and strikethrough.
+
+```````````````````````````````` example
+~~www.google.com~~
+
+~~http://google.com~~
+.
+Document scope=1:1..3:21 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:18 anchor=null attributes={} children=1
+│   └── Strikethrough scope=1:1..1:18 anchor=null attributes={} children=1
+│       └── Link scope=1:3..1:16 anchor=null attributes={} dest=url("http://www.google.com") title=null children=1
+│           └── Text scope=1:3..1:16 anchor=null attributes={} literal="www.google.com" children=0
+└── Paragraph scope=3:1..3:21 anchor=null attributes={} children=1
+    └── Strikethrough scope=3:1..3:21 anchor=null attributes={} children=1
+        └── Link scope=3:3..3:19 anchor=null attributes={} dest=url("http://google.com") title=null children=1
+            └── Text scope=3:3..3:19 anchor=null attributes={} literal="http://google.com" children=0
+````````````````````````````````
+
+Autolink and tables.
+
+```````````````````````````````` example
+| a | b |
+| --- | --- |
+| https://github.com www.github.com | http://pokemon.com |
+.
+Document scope=1:1..3:58 anchor=null attributes={} children=1
+└── Table scope=1:1..3:58 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=1:6..1:8 anchor=null attributes={} children=1
+    │           └── Text scope=1:7..1:7 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:58 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:36 anchor=null attributes={} children=3
+            │   ├── Link scope=3:3..3:20 anchor=null attributes={} dest=url("https://github.com") title=null children=1
+            │   │   └── Text scope=3:3..3:20 anchor=null attributes={} literal="https://github.com" children=0
+            │   ├── Text scope=3:21..3:21 anchor=null attributes={} literal=" " children=0
+            │   └── Link scope=3:22..3:35 anchor=null attributes={} dest=url("http://www.github.com") title=null children=1
+            │       └── Text scope=3:22..3:35 anchor=null attributes={} literal="www.github.com" children=0
+            └── TableCell scope=3:38..3:57 anchor=null attributes={} children=1
+                └── Link scope=3:39..3:56 anchor=null attributes={} dest=url("http://pokemon.com") title=null children=1
+                    └── Text scope=3:39..3:56 anchor=null attributes={} literal="http://pokemon.com" children=0
+````````````````````````````````
+
+## Task lists
+
+```````````````````````````````` example
+- [ ] foo
+- [x] bar
+.
+Document scope=1:1..2:9 anchor=null attributes={} children=1
+└── List scope=1:1..2:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:9 anchor=null attributes={} status=open children=1
+    │   └── Paragraph scope=1:7..1:9 anchor=null attributes={} children=1
+    │       └── Text scope=1:7..1:9 anchor=null attributes={} literal="foo" children=0
+    └── ListItem scope=2:1..2:9 anchor=null attributes={} status=done children=1
+        └── Paragraph scope=2:7..2:9 anchor=null attributes={} children=1
+            └── Text scope=2:7..2:9 anchor=null attributes={} literal="bar" children=0
+````````````````````````````````
+
+O5 recognizes the historical `[@]` controls below as custom tasks.
+Both marker families retain the same nesting.
+
+Show that a task list and a regular list get processed the same in
+the way that sublists are created. If something works in a list
+item, then it should work the same way with a task.  The only
+difference should be the tasklist marker. So, if we use something
+other than a space or x, it won't be recognized as a task item, and
+so will be treated as a regular item.
+
+```````````````````````````````` example
+- [x] foo
+  - [ ] bar
+  - [x] baz
+- [ ] bim
+
+Show a regular (non task) list to show that it has the same structure
+- [@] foo
+  - [@] bar
+  - [@] baz
+- [@] bim
+.
+Document scope=1:1..10:9 anchor=null attributes={} children=3
+├── List scope=1:1..5:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+│   ├── ListItem scope=1:1..3:11 anchor=null attributes={} status=done children=2
+│   │   ├── Paragraph scope=1:7..1:9 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:7..1:9 anchor=null attributes={} literal="foo" children=0
+│   │   └── List scope=2:3..3:11 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+│   │       ├── ListItem scope=2:3..2:11 anchor=null attributes={} status=open children=1
+│   │       │   └── Paragraph scope=2:9..2:11 anchor=null attributes={} children=1
+│   │       │       └── Text scope=2:9..2:11 anchor=null attributes={} literal="bar" children=0
+│   │       └── ListItem scope=3:3..3:11 anchor=null attributes={} status=done children=1
+│   │           └── Paragraph scope=3:9..3:11 anchor=null attributes={} children=1
+│   │               └── Text scope=3:9..3:11 anchor=null attributes={} literal="baz" children=0
+│   └── ListItem scope=4:1..5:0 anchor=null attributes={} status=open children=1
+│       └── Paragraph scope=4:7..4:9 anchor=null attributes={} children=1
+│           └── Text scope=4:7..4:9 anchor=null attributes={} literal="bim" children=0
+├── Paragraph scope=6:1..6:69 anchor=null attributes={} children=1
+│   └── Text scope=6:1..6:69 anchor=null attributes={} literal="Show a regular (non task) list to show that it has the same structure" children=0
+└── List scope=7:1..10:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=7:1..9:11 anchor=null attributes={} status=null children=2
+    │   ├── Paragraph scope=7:3..7:9 anchor=null attributes={} children=1
+    │   │   └── Text scope=7:3..7:9 anchor=null attributes={} literal="[@] foo" children=0
+    │   └── List scope=8:3..9:11 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    │       ├── ListItem scope=8:3..8:11 anchor=null attributes={} status=null children=1
+    │       │   └── Paragraph scope=8:5..8:11 anchor=null attributes={} children=1
+    │       │       └── Text scope=8:5..8:11 anchor=null attributes={} literal="[@] bar" children=0
+    │       └── ListItem scope=9:3..9:11 anchor=null attributes={} status=null children=1
+    │           └── Paragraph scope=9:5..9:11 anchor=null attributes={} children=1
+    │               └── Text scope=9:5..9:11 anchor=null attributes={} literal="[@] baz" children=0
+    └── ListItem scope=10:1..10:9 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=10:3..10:9 anchor=null attributes={} children=1
+            └── Text scope=10:3..10:9 anchor=null attributes={} literal="[@] bim" children=0
+````````````````````````````````
+Use a larger indent -- a task list and a regular list should produce
+the same structure.
+
+```````````````````````````````` example
+- [x] foo
+    - [ ] bar
+    - [x] baz
+- [ ] bim
+
+Show a regular (non task) list to show that it has the same structure
+- [@] foo
+    - [@] bar
+    - [@] baz
+- [@] bim
+.
+Document scope=1:1..10:9 anchor=null attributes={} children=3
+├── List scope=1:1..5:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+│   ├── ListItem scope=1:1..3:13 anchor=null attributes={} status=done children=2
+│   │   ├── Paragraph scope=1:7..1:9 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:7..1:9 anchor=null attributes={} literal="foo" children=0
+│   │   └── List scope=2:5..3:13 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+│   │       ├── ListItem scope=2:5..2:13 anchor=null attributes={} status=open children=1
+│   │       │   └── Paragraph scope=2:11..2:13 anchor=null attributes={} children=1
+│   │       │       └── Text scope=2:11..2:13 anchor=null attributes={} literal="bar" children=0
+│   │       └── ListItem scope=3:5..3:13 anchor=null attributes={} status=done children=1
+│   │           └── Paragraph scope=3:11..3:13 anchor=null attributes={} children=1
+│   │               └── Text scope=3:11..3:13 anchor=null attributes={} literal="baz" children=0
+│   └── ListItem scope=4:1..5:0 anchor=null attributes={} status=open children=1
+│       └── Paragraph scope=4:7..4:9 anchor=null attributes={} children=1
+│           └── Text scope=4:7..4:9 anchor=null attributes={} literal="bim" children=0
+├── Paragraph scope=6:1..6:69 anchor=null attributes={} children=1
+│   └── Text scope=6:1..6:69 anchor=null attributes={} literal="Show a regular (non task) list to show that it has the same structure" children=0
+└── List scope=7:1..10:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=7:1..9:13 anchor=null attributes={} status=null children=2
+    │   ├── Paragraph scope=7:3..7:9 anchor=null attributes={} children=1
+    │   │   └── Text scope=7:3..7:9 anchor=null attributes={} literal="[@] foo" children=0
+    │   └── List scope=8:5..9:13 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    │       ├── ListItem scope=8:5..8:13 anchor=null attributes={} status=null children=1
+    │       │   └── Paragraph scope=8:7..8:13 anchor=null attributes={} children=1
+    │       │       └── Text scope=8:7..8:13 anchor=null attributes={} literal="[@] bar" children=0
+    │       └── ListItem scope=9:5..9:13 anchor=null attributes={} status=null children=1
+    │           └── Paragraph scope=9:7..9:13 anchor=null attributes={} children=1
+    │               └── Text scope=9:7..9:13 anchor=null attributes={} literal="[@] baz" children=0
+    └── ListItem scope=10:1..10:9 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=10:3..10:9 anchor=null attributes={} children=1
+            └── Text scope=10:3..10:9 anchor=null attributes={} literal="[@] bim" children=0
+````````````````````````````````
+
+A task item's checked state is decided by the marker the scanner matched, not
+by a substring search over the line. `[x]` inside an unchecked item's own text
+answers for the wrong bytes: this item is open and mentions a closed one.
+cmark-gfm searches the line and reports it checked; that divergence is
+registered as `tasklist-authored-marker`.
+
+```````````````````````````````` example
+- [ ] call me [x] later
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── List scope=1:1..1:23 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:23 anchor=null attributes={} status=open children=1
+        └── Paragraph scope=1:7..1:23 anchor=null attributes={} children=1
+            └── Text scope=1:7..1:23 anchor=null attributes={} literal="call me [x] later" children=0
+````````````````````````````````

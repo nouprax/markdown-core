@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A node-independent size. Every present component is a positive 32-bit integer.
 public struct Dimensions: Sendable, Hashable {
     /// Required width in 1...2147483647.
@@ -11,12 +9,6 @@ public struct Dimensions: Sendable, Hashable {
     public init(width: Int, height: Int? = nil) {
         self.width = width
         self.height = height
-    }
-}
-
-extension Dimensions {
-    init(_ value: markdown_core_dimensions) {
-        self.init(width: Int(value.width), height: value.height.has_value ? Int(value.height.value) : nil)
     }
 }
 

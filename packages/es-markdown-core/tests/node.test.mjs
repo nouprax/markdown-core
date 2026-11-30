@@ -1,20 +1,10 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-    Document,
-    MarkdownCoreError,
-    MarkdownSession,
-    MarkupDumper,
-    Metadata,
-    Slot,
-    markupEquals,
-    walk
-} from "../dist/index.js";
+import { Document, MarkdownCoreError, MarkupDumper, markupEquals, walk } from "../dist/index.js";
 // Past index.js for the instance itself: the heap is what this asserts about,
 // and it is observable without the source carrying anything for the test.
 import { native } from "../dist/runtime/native.js";
-import { Server, ServerError } from "../dist/lsp.js";
 import { parseDocumentWithNative } from "../dist/runtime/parser.js";
 import { Decoder } from "../dist/wire/node-decoder.js";
 import { emptyVisitor } from "./visitor.mjs";
@@ -23,7 +13,7 @@ import { MessageWriter, nativeMessage } from "./wire.mjs";
 test("ast: dimensions belong to each image occurrence while each one names its Reference", () => {
     const source = '![*alt*|2147483647x2][r] ![3][r] ![bad|01][r]\n\n[r]: /shared "title"\n';
     const document = Document.parse(source);
-    const images = document.content[0].content.filter((node) => node.kind === "embedded");
+    const images = document.content[0].content.filter((node) => node.kind === "embed");
     assert.deepEqual(
         images.map((node) => node.dimensions),
         [{ width: 2147483647, height: 2 }, { width: 3, height: null }, null]
@@ -38,7 +28,7 @@ test("ast: dimensions belong to each image occurrence while each one names its R
     assert.equal(reference.title, "title");
     assert.equal(images[0].content[0].kind, "emphasis");
     assert.equal(images[0].content[0].content[0].literal, "alt");
-    assert.equal(document.scope(images[0].content[0], source)[0].end.column, 7);
+    assert.equal(document.scope(images[0].content[0], source).end.column, 7);
     assert.deepEqual(images[1].content, []);
     assert.equal(images[2].content[0].literal, "bad|01");
     const events = [];
@@ -47,12 +37,12 @@ test("ast: dimensions belong to each image occurrence while each one names its R
         walkingVisitor((node, phase) => events.push(`${phase}:${nodeKindName(node)}`))
     );
     assert.deepEqual(events, [
-        "enter:Embedded",
+        "enter:Embed",
         "enter:Emphasis",
         "enter:Text",
         "exit:Text",
         "exit:Emphasis",
-        "exit:Embedded"
+        "exit:Embed"
     ]);
 });
 
@@ -139,7 +129,7 @@ test("api: walking dispatch is typed and preserves owned-field semantics", () =>
         table,
         walkingVisitor((node, phase) => {
             if (phase === "enter" && node.kind === "tableRow")
-                tableRowKinds.push(document.scope(node, source)[0].start.line);
+                tableRowKinds.push(document.scope(node, source).start.line);
         })
     );
     assert.deepEqual(tableRowKinds, [1, 3]);
@@ -172,9 +162,7 @@ test("ast: marks retain typed content and walk both phases after native release"
         "exit:mark"
     ]);
     assert.equal(mark.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(mark, "==a *b*=="), [
-        { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } }
-    ]);
+    assert.deepEqual(document.scope(mark, "==a *b*=="), { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } });
 });
 
 test("ast: insertions retain typed content and walk both phases after native release", () => {
@@ -204,12 +192,10 @@ test("ast: insertions retain typed content and walk both phases after native rel
         "exit:insertion"
     ]);
     assert.equal(insertion.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(insertion, "++a *b*++"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 9 }
-        }
-    ]);
+    assert.deepEqual(document.scope(insertion, "++a *b*++"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 9 }
+    });
 });
 
 test("ast: spans retain typed content and walk both phases after native release", () => {
@@ -239,9 +225,7 @@ test("ast: spans retain typed content and walk both phases after native release"
         "exit:span"
     ]);
     assert.equal(span.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(span, "[a *b*]{}"), [
-        { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } }
-    ]);
+    assert.deepEqual(document.scope(span, "[a *b*]{}"), { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } });
 });
 
 test("ast: superscripts retain typed content and walk both phases after native release", () => {
@@ -271,12 +255,10 @@ test("ast: superscripts retain typed content and walk both phases after native r
         "exit:superscript"
     ]);
     assert.equal(superscript.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(superscript, "^a*b*^"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 6 }
-        }
-    ]);
+    assert.deepEqual(document.scope(superscript, "^a*b*^"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("ast: subscripts retain typed content and walk both phases after native release", () => {
@@ -306,12 +288,10 @@ test("ast: subscripts retain typed content and walk both phases after native rel
         "exit:subscript"
     ]);
     assert.equal(subscript.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(subscript, "~a*b*~"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 6 }
-        }
-    ]);
+    assert.deepEqual(document.scope(subscript, "~a*b*~"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("api: the dialect has no switches, so a plain parse recognizes every feature", () => {
@@ -321,7 +301,7 @@ test("api: the dialect has no switches, so a plain parse recognizes every featur
     for (const [source, witness] of [
         ["~~x~~\n", "Strikethrough scope="],
         ["www.example.com\n", "Link scope="],
-        ["- [x] task\n", 'marker="x"'],
+        ["- [x] task\n", "status=done"],
         ["ref[^a]\n\n[^a]: note\n", "Cite scope="],
         ["$x$\n", "Formula scope="],
         [":badge[label]\n", "Directive scope="],
@@ -349,21 +329,11 @@ test("ast: the document dumps itself and any of its nodes from the source", () =
     assert.equal(document.dump(document.content[0], source), MarkupDumper.dump(document, document.content[0], source));
     // Only the contract's fields are enumerable; the unit, the tables and the
     // queries are the document's.
-    assert.deepEqual(Object.keys(document), [
-        "kind",
-        "id",
-        "extent",
-        "runs",
-        "anchor",
-        "attributes",
-        "content",
-        "metadata"
-    ]);
+    assert.deepEqual(Object.keys(document), ["kind", "id", "span", "anchor", "attributes", "content", "metadata"]);
     assert.deepEqual(Object.keys(document.content[0]), [
         "kind",
         "id",
-        "extent",
-        "runs",
+        "span",
         "anchor",
         "attributes",
         "level",
@@ -381,17 +351,17 @@ test("unicode: UTF-8 survives native document release", () => {
 test("errors: empty input is valid", () => {
     assert.deepEqual(Document.parse("").content, []);
     const empty = Document.parse("");
-    assert.deepEqual(empty.scope(empty, ""), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 0 } }]);
+    assert.deepEqual(empty.scope(empty, ""), { start: { line: 1, column: 1 }, end: { line: 1, column: 0 } });
     const accent = Document.parse("é", { unit: "utf8" });
-    assert.deepEqual(accent.scope(accent, "é"), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 2 } }]);
+    assert.deepEqual(accent.scope(accent, "é"), { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } });
 });
 
 test("errors: allocation failure is terminal across the WASM boundary", () => {
     let parseCalled = false;
     const allocationFailure = {
         memory: new globalThis.WebAssembly.Memory({ initial: 1 }),
-        malloc: () => 0,
-        free: () => {},
+        markdown_core_alloc: () => 0,
+        markdown_core_release: () => {},
         markdown_core_wire_parse: () => {
             parseCalled = true;
             return 0;
@@ -411,8 +381,8 @@ test("errors: allocation failure is terminal across the WASM boundary", () => {
     const freedResults = [];
     const nativeFailure = {
         memory,
-        malloc: () => 8,
-        free: (pointer) => frees.push(pointer),
+        markdown_core_alloc: () => 8,
+        markdown_core_release: (pointer) => frees.push(pointer),
         markdown_core_wire_parse: () => 64,
         markdown_core_wire_free: (pointer) => freedResults.push(pointer)
     };
@@ -471,25 +441,25 @@ test("ownership: a definition crosses the boundary once, as its Reference, howev
     assert.equal(document.reference("a"), reference);
 });
 
-test("ownership: forward heading references name their heading without its attributes", () => {
+test("ownership: forward references name their definition without its attributes", () => {
     const count = 5_000;
-    const source = (size) => `${"[Target]\n\n".repeat(count)}# Target {#${"a".repeat(size)} .heading k=1}\n`;
+    const source = (size) => `${"[Target]\n\n".repeat(count)}[Target]: /t {#${"a".repeat(size)} .ref k=1}\n`;
     const size = 1024;
     const anchor = "a".repeat(size);
-    // The anchor crosses once, on the heading, whatever the number of
+    // The anchor crosses once, on the definition, whatever the number of
     // references.
     const growth = nativeMessage(source(size)).length - nativeMessage(source(1)).length;
     assert.ok(growth < 2 * (size - 1), `the message grew ${growth} bytes`);
     const document = Document.parse(source(size));
-    const head = document.content[count];
+    const definition = document.content[count];
     const links = document.content.slice(0, count).map((paragraph) => paragraph.content[0]);
-    assert.equal(head.anchor, anchor);
+    assert.equal(definition.anchor, anchor);
     assert.deepEqual(links[0].dest, { kind: "reference", label: "target" });
     assert.ok(links.every((link) => link.dest.kind === "reference" && link.dest.label === "target"));
     assert.ok(links.every((link) => link.anchor === null && link.title === null));
     assert.deepEqual(links[0].attributes, { classes: [], records: [] });
-    assert.deepEqual(document.references, []);
-    assert.equal(document.reference("target"), head);
+    assert.deepEqual(document.references, [definition]);
+    assert.equal(document.reference("target"), definition);
 });
 
 test("ast: an ordinary quote is a metadata-free callout", () => {
@@ -547,17 +517,16 @@ test("ast: a title is decoded before the content and dumped as a group", () => {
     // The title is a node-valued field written before the content, whose
     // count is present exactly when a title was authored. This message is
     // written by hand: a document holding one collapsed `note` callout whose
-    // title is the text `T` and whose content is empty. The title is an
-    // inline root's content: its first node's extent leads from 0, and its
-    // run is its own source, 11 bytes past the start of the callout's.
+    // title is the text `T` and whose content is empty. Spans are bytes of
+    // the source: the title's is its own byte, 11 past the callout's start.
     const bytes = new MessageWriter()
-        .text("T", { extent: [0, 1], runs: [[11, 1]] })
-        .record("callout", { extent: [0, 12] })
+        .text("T", { span: [11, 12] })
+        .record("callout", { span: [0, 12] })
         .optional("note", MessageWriter.prototype.string)
         .optional(true, MessageWriter.prototype.bool)
         .optional(1, MessageWriter.prototype.u32)
         .u32(0)
-        .root(1, { extent: [0, 12] })
+        .root(1, { span: [0, 12] })
         .document();
 
     const document = decoder(bytes).decode();
@@ -578,11 +547,12 @@ test("ast: a title is decoded before the content and dumped as a group", () => {
             "    └── Title children=1\n" +
             '        └── Text scope=1:12..1:12 anchor=null attributes={} literal="T" children=0\n'
     );
-    assert.deepEqual(callout.runs, [{ lead: 0, span: 12 }]);
-    assert.deepEqual(callout.title[0].runs, [{ lead: 11, span: 1 }]);
-    assert.deepEqual(document.scope(callout.title[0], source), [
-        { start: { line: 1, column: 12 }, end: { line: 1, column: 12 } }
-    ]);
+    assert.deepEqual(callout.span, { start: 0, end: 12 });
+    assert.deepEqual(callout.title[0].span, { start: 11, end: 12 });
+    assert.deepEqual(document.scope(callout.title[0], source), {
+        start: { line: 1, column: 12 },
+        end: { line: 1, column: 12 }
+    });
     const events = [];
     walk(
         callout,
@@ -597,8 +567,8 @@ test("robustness: a large document crosses the WASM boundary in one AST result",
     let resultFrees = 0;
     const countedNative = {
         memory: native.memory,
-        malloc: native.malloc,
-        free: native.free,
+        markdown_core_alloc: native.markdown_core_alloc,
+        markdown_core_release: native.markdown_core_release,
         markdown_core_wire_parse: (...arguments_) => {
             parseCalls += 1;
             return native.markdown_core_wire_parse(...arguments_);
@@ -644,407 +614,6 @@ test("robustness: uncapped list nesting remains traversable", () => {
     assert.equal(node.kind, "paragraph");
 });
 
-test("robustness: a session continues a deep document", () => {
-    // Plan gates 4.8: the deep document of a session, appended to at its
-    // deepest leaf, compares, walks, locates and describes like a fresh parse.
-    const depth = 10_000;
-    const source = "- ".repeat(depth) + "lea";
-    const session = new MarkdownSession(source);
-    try {
-        const first = session.document;
-        assert.ok(markupEquals(first, Document.parse(source)));
-        const appended = session.append("n\n");
-        assert.equal(markupEquals(appended, first), false);
-        assert.equal(appended.content[0].id, first.content[0].id);
-        let entered = 0;
-        walk(
-            appended,
-            walkingVisitor((_node, phase) => {
-                if (phase === "enter") entered += 1;
-            })
-        );
-        assert.equal(entered, depth * 2 + 3);
-        let node = appended.content[0];
-        while (node.kind === "list") node = node.items[0].content[0];
-        const leaf = node.content[0];
-        assert.equal(leaf.literal, "lean");
-        const column = depth * 2 + 1;
-        assert.deepEqual(appended.scope(leaf, session.text), [
-            {
-                start: { line: 1, column },
-                end: { line: 1, column: column + 3 }
-            }
-        ]);
-        assert.equal(appended.nodeAt({ line: 1, column }, session.text), leaf);
-    } finally {
-        session.dispose();
-    }
-});
-
-test("api: a session's flush returns the final document and ends the session", () => {
-    for (const unit of ["utf8", "utf16"]) {
-        const session = new MarkdownSession("[a]\n\n", { unit });
-        try {
-            const snapshot = session.append("[a]: /url\n");
-            // A snapshot's lookup sees only the definitions written before it.
-            assert.notEqual(snapshot.dump(session.text), Document.parse(session.text, { unit }).dump(session.text));
-            const final = session.flush();
-            const text = session.text;
-            assert.equal(final, session.document);
-            assert.equal(final.dump(text), Document.parse(text, { unit }).dump(text));
-            const flushed = (error) => error instanceof MarkdownCoreError && error.code === "sessionFlushed";
-            assert.throws(() => session.append("more"), flushed);
-            assert.throws(() => session.flush(), flushed);
-            assert.equal(session.text, text);
-            assert.equal(session.document, final);
-        } finally {
-            session.dispose();
-        }
-    }
-});
-
-test("api: a session's first document is a snapshot of its source", () => {
-    for (const unit of ["utf8", "utf16"]) {
-        const session = new MarkdownSession("[a]\n\n[a]: /url\n", { unit });
-        try {
-            const text = session.text;
-            // The source is the first append, so the use before its definition stays unresolved.
-            assert.notEqual(session.document.dump(text), Document.parse(text, { unit }).dump(text));
-            assert.equal(session.flush().dump(text), Document.parse(text, { unit }).dump(text));
-        } finally {
-            session.dispose();
-        }
-    }
-});
-
-/** The text every edit sweep starts from: ASCII, so a column is a byte. */
-const sweepSource =
-    "# Title [a]\n\nfirst *one* `code`{.c}\n\n- item\n- second\n\n> quote\n\n<https://a.b>{.e} [a]{k=1}\n\n[a]: /url\n";
-/** What each sweep writes at a cursor, and so removes again. */
-const sweepWrites = ["*", "\n", "- ", "#", "`", "> ", "[a]", "x"];
-
-/** Every cursor of an ASCII `text`: each line's columns, its end included. */
-function cursors(text) {
-    return text
-        .split("\n")
-        .flatMap((content, line) =>
-            Array.from({ length: content.length + 1 }, (_, column) => ({ line: line + 1, column: column + 1 }))
-        );
-}
-
-/** The cursor after the ASCII `written` is written at `cursor`. */
-function cursorAfter(written, cursor) {
-    const lines = written.split("\n");
-    if (lines.length === 1) return { line: cursor.line, column: cursor.column + written.length };
-    return { line: cursor.line + lines.length - 1, column: lines.at(-1).length + 1 };
-}
-
-/** Each definition table of `document` as dumps of its entries, in order. */
-function tables(document, text) {
-    return [document.footnotes, document.specimens, document.references].map((table) =>
-        table.map((item) => MarkupDumper.dump(document, item, text))
-    );
-}
-
-/** A context's openers and slots: what the edit oracle compares of it. */
-function contextFields(context) {
-    const opener = ({ kind, scope }) => ({ kind, scope });
-    return {
-        blocks: context.blocks.map(opener),
-        inlines: context.inlines.map(opener),
-        slots: context.slots.map(({ kind, owner, before, after, closed, prefix }) => ({
-            kind,
-            owner,
-            before,
-            after,
-            closed,
-            prefix: [...prefix]
-        }))
-    };
-}
-
-/**
- * The edit oracle (incremental plan 12.7) on the edited `session`: its
- * document dumps as a fresh parse of its text, its definition tables hold the
- * fresh parse's, and its context after every slot cue of the ASCII text is
- * that of a session opened on the text.
- */
-function assertOracle(session, unit, label) {
-    const text = session.text;
-    const fresh = Document.parse(text, { unit });
-    assert.equal(session.document.dump(text), fresh.dump(text), label);
-    assert.deepEqual(tables(session.document, text), tables(fresh, text), label);
-    const opened = new MarkdownSession(text, { unit });
-    try {
-        opened.flush();
-        let line = 1;
-        let column = 1;
-        for (const character of text) {
-            if (character === "\n") {
-                line++;
-                column = 1;
-            } else {
-                column++;
-            }
-            if (!Slot.cues.includes(character)) continue;
-            const place = { line, column };
-            session.locate(place);
-            opened.locate(place);
-            assert.deepEqual(
-                contextFields(session.context),
-                contextFields(opened.context),
-                `${label} at ${line}:${column}`
-            );
-        }
-    } finally {
-        opened.dispose();
-    }
-}
-
-test("api: an edit at every cursor, and its undoing, hold the edit oracle", () => {
-    for (const unit of ["utf8", "utf16"]) {
-        const session = new MarkdownSession(sweepSource, { unit });
-        try {
-            session.flush();
-            cursors(sweepSource).forEach((place, index) => {
-                const written = sweepWrites[index % sweepWrites.length];
-                const document = session.edit(place, place, written);
-                assert.equal(document, session.document);
-                const where = `${JSON.stringify(written)} at ${place.line}:${place.column}`;
-                assertOracle(session, unit, where);
-                session.edit(place, cursorAfter(written, place), "");
-                assert.equal(session.text, sweepSource);
-                const undone = session.document.dump(sweepSource);
-                assert.equal(undone, Document.parse(sweepSource, { unit }).dump(sweepSource), `${where}, undone`);
-            });
-        } finally {
-            session.dispose();
-        }
-    }
-});
-
-test("api: an edit's cursors count columns in the session's unit", () => {
-    // 🚀 is four UTF-8 bytes and two UTF-16 units.
-    for (const [unit, column] of [
-        ["utf8", 5],
-        ["utf16", 3]
-    ]) {
-        const session = new MarkdownSession("🚀 one\n\ntwo\n", { unit });
-        try {
-            session.flush();
-            session.edit({ line: 1, column }, { line: 1, column: column + 4 }, "*won*");
-            assert.equal(session.text, "🚀*won*\n\ntwo\n");
-            assert.equal(
-                session.document.dump(session.text),
-                Document.parse(session.text, { unit }).dump(session.text)
-            );
-        } finally {
-            session.dispose();
-        }
-    }
-});
-
-test("api: a node an edit did not reach is the old node, and one it read again keeps its id", () => {
-    const session = new MarkdownSession("# Title\n\nfirst\n\nsecond\n");
-    try {
-        const before = session.flush();
-        const end = { line: 5, column: 7 };
-        const after = session.edit(end, end, " one");
-        assert.equal(session.text, "# Title\n\nfirst\n\nsecond one\n");
-        // Each step decodes a new value tree, so an unchanged node is equal, not the same object.
-        assert.ok(markupEquals(after.content[0], before.content[0]));
-        assert.ok(markupEquals(after.content[1], before.content[1]));
-        assert.equal(after.content[0].id, before.content[0].id);
-        assert.equal(after.content[2].id, before.content[2].id);
-        assert.equal(markupEquals(after.content[2], before.content[2]), false);
-    } finally {
-        session.dispose();
-    }
-});
-
-test("errors: an edit before flush, out of bounds or backwards throws and changes nothing", () => {
-    const session = new MarkdownSession("- text\n");
-    try {
-        const start = { line: 1, column: 1 };
-        const inside = { line: 1, column: 4 };
-        const nowhere = { line: 9, column: 1 };
-        assert.throws(() => session.edit(start, start, "x"), { code: "sessionStreaming" });
-        session.append("more\n");
-        const final = session.flush();
-        session.locate(inside);
-        const open = session.context;
-        assert.ok(open.blocks.length > 0);
-        assert.throws(() => session.edit(inside, start, ""), { code: "outOfBounds" });
-        assert.throws(() => session.edit(nowhere, nowhere, ""), { code: "outOfBounds" });
-        assert.throws(() => session.edit({ line: 0, column: 1 }, start, ""), { code: "outOfBounds" });
-        assert.equal(session.text, "- text\nmore\n");
-        assert.equal(session.document, final);
-        assert.equal(session.context, open);
-        // An edit that runs empties the context, since it changes the text.
-        session.edit(start, start, "a ");
-        assert.equal(session.context.blocks.length, 0);
-    } finally {
-        session.dispose();
-    }
-});
-
-test("errors: a disposed session takes no further call", () => {
-    const session = new MarkdownSession("text\n");
-    session.dispose();
-    session.dispose();
-    assert.throws(() => session.append("more"), Error);
-    assert.throws(() => session.flush(), Error);
-    assert.throws(() => session.edit({ line: 1, column: 1 }, { line: 1, column: 1 }, ""), Error);
-    assert.throws(() => session.text, Error);
-    assert.equal(session.document.content.length, 1);
-});
-
-test("api: a session's context lists what the text before the cursor leaves open, and its slots spell", () => {
-    const session = new MarkdownSession("[[No\n");
-    session.flush();
-    session.locate({ line: 1, column: 5 });
-    const context = session.context;
-    assert.deepEqual(context.blocks, [{ kind: "paragraph", scope: scope(1, 1, 1, 4) }]);
-    assert.deepEqual(
-        context.inlines.map((opener) => opener.kind),
-        ["crossLink", null, null]
-    );
-    const [slot] = context.slots;
-    assert.equal(context.slots.length, 1);
-    assert.equal(slot.kind, "dest");
-    assert.equal(slot.owner, "crossLink");
-    assert.deepEqual(
-        [slot.before, slot.after, slot.closed, slot.prefix],
-        [scope(1, 3, 1, 4), scope(1, 5, 1, 4), false, []]
-    );
-    // The closer follows the value and the caret stands before it, in columns
-    // of the session's unit.
-    assert.deepEqual(session.spell(slot, "é🚀"), { text: "é🚀]]", cursor: 3 });
-    assert.deepEqual(session.spell(slot, ["x", "a|b"]), [{ text: "x]]", cursor: 1 }, null]);
-    const bytes = new MarkdownSession("[[No\n", { unit: "utf8" });
-    bytes.locate({ line: 1, column: 5 });
-    assert.deepEqual(bytes.spell(bytes.context.slots[0], "é🚀"), { text: "é🚀]]", cursor: 6 });
-    bytes.dispose();
-    session.dispose();
-});
-
-test("api: the context is the session's state, which a locate replaces and text clears", () => {
-    const session = new MarkdownSession("[[No");
-    assert.deepEqual(session.context, { blocks: [], inlines: [], slots: [] });
-    session.locate({ line: 1, column: 5 });
-    const [slot] = session.context.slots;
-    assert.equal(session.context, session.context);
-    session.locate({ line: 1, column: 1 });
-    assert.deepEqual(session.context.slots, []);
-    assert.throws(() => session.spell(slot, "x"), { code: "outOfBounds" });
-    session.locate({ line: 1, column: 5 });
-    const [next] = session.context.slots;
-    assert.throws(() => session.locate({ line: 3, column: 1 }), { code: "outOfBounds" });
-    assert.equal(session.context.slots[0], next);
-    session.append("te]]\n");
-    assert.deepEqual(session.context.slots, []);
-    assert.throws(() => session.spell(next, "x"), { code: "outOfBounds" });
-    session.locate({ line: 1, column: 5 });
-    assert.equal(session.context.slots[0].closed, true);
-    session.flush();
-    assert.deepEqual(session.context.slots, []);
-    session.locate({ line: 1, column: 5 });
-    const [last] = session.context.slots;
-    assert.throws(() => session.flush(), { code: "sessionFlushed" });
-    assert.equal(session.context.slots[0], last);
-    assert.deepEqual(session.spell(last, "x"), { text: "x", cursor: 1 });
-    const other = new MarkdownSession("[[No te]]\n");
-    other.locate({ line: 1, column: 5 });
-    assert.throws(() => other.spell(last, "x"), { code: "outOfBounds" });
-    other.dispose();
-    session.dispose();
-});
-
-test("api: the lexicons are the dialect's metadata fields and slot cues", () => {
-    assert.deepEqual(Metadata.fields, [
-        "name",
-        "title",
-        "subtitle",
-        "time",
-        "date",
-        "authors",
-        "keywords",
-        "abstract",
-        "state",
-        "comment"
-    ]);
-    assert.ok(Slot.cues.includes("[") && Slot.cues.includes("(") && Slot.cues.includes("\n"));
-    assert.deepEqual([...Slot.cues].sort(), Slot.cues);
-    assert.ok(Slot.cues.every((cue) => cue.length === 1));
-    assert.equal(Slot.cues, Slot.cues);
-});
-
-test("api: a session's path, field and marker queries divide a node's own source", () => {
-    const source = '**a** [t](/x "T")\n';
-    const session = new MarkdownSession(source, { unit: "utf8" });
-    const document = session.flush();
-    const [strong, , link] = document.content[0].content;
-    assert.deepEqual(
-        session.path({ line: 1, column: 2 }).map((node) => node.kind),
-        ["document", "paragraph", "strong"]
-    );
-    assert.deepEqual(session.path({ line: 1, column: 3 }).at(-1), document.nodeAt({ line: 1, column: 3 }, source));
-    assert.deepEqual(session.path({ line: 9, column: 1 }), []);
-    assert.deepEqual(session.markers(strong), [scope(1, 1, 1, 2), scope(1, 4, 1, 5)]);
-    assert.deepEqual(session.scope(strong, null), []);
-    assert.deepEqual(session.scope(link, "dest"), [scope(1, 11, 1, 12)]);
-    assert.deepEqual(session.scope(link, null), [scope(1, 15, 1, 15)]);
-    assert.deepEqual(session.scope(link, "label"), []);
-    session.dispose();
-});
-
-test("api: a node an append left alone is held by the later document", () => {
-    const session = new MarkdownSession("**a**\n\n");
-    const strong = session.document.content[0].content[0];
-    session.append("b\n");
-    assert.deepEqual(session.markers(strong), [scope(1, 1, 1, 2), scope(1, 4, 1, 5)]);
-    session.dispose();
-});
-
-test("errors: the session's queries reject a position, node or slot kind they cannot read", () => {
-    const session = new MarkdownSession("**a**\n");
-    const strong = session.document.content[0].content[0];
-    for (const position of [
-        { line: 0, column: 1 },
-        { line: 1, column: 0 },
-        { line: 1.5, column: 1 },
-        { line: 1, column: 2 ** 31 }
-    ]) {
-        assert.throws(() => session.locate(position), { code: "outOfBounds" });
-        assert.throws(() => session.path(position), { code: "outOfBounds" });
-    }
-    assert.throws(() => session.locate({ line: 3, column: 1 }), { code: "outOfBounds" });
-    const other = new MarkdownSession("*a*\n");
-    // The same id, in a document that holds another node with it.
-    assert.throws(() => session.markers(other.document.content[0].content[0]), { code: "outOfBounds" });
-    other.dispose();
-    assert.throws(() => session.scope(strong, "unknown"), { code: "outOfBounds" });
-    assert.throws(() => session.scope(Document.parse("x").content[0], null), { code: "outOfBounds" });
-    session.dispose();
-});
-
-test("errors: a disposed session answers no query and its slots spell nothing", () => {
-    const session = new MarkdownSession("[[No\n");
-    session.locate({ line: 1, column: 5 });
-    const [slot] = session.context.slots;
-    const node = session.document.content[0];
-    session.dispose();
-    assert.throws(() => session.locate({ line: 1, column: 5 }), /disposed/);
-    assert.throws(() => session.path({ line: 1, column: 1 }), /disposed/);
-    assert.throws(() => session.scope(node, null), /disposed/);
-    assert.throws(() => session.markers(node), /disposed/);
-    assert.throws(() => session.spell(slot, "x"), /disposed/);
-});
-
-function scope(startLine, startColumn, endLine, endColumn) {
-    return { start: { line: startLine, column: startColumn }, end: { line: endLine, column: endColumn } };
-}
-
 function decoder(bytes, unit = "utf16") {
     return new Decoder(bytes, unit);
 }
@@ -1079,7 +648,6 @@ test("ast: inline notes are owned by their referents and definitions stay where 
     // A lookup names the first definition of a label; an inline note has none.
     assert.equal(document.footnote("inline-1"), authored);
     assert.equal(document.footnote("inline-2"), null);
-    assert.deepEqual(document.specimens, []);
     const events = [];
     walk(
         document,
@@ -1111,13 +679,13 @@ test("ast: inline notes are owned by their referents and definitions stay where 
         "exit:Footnote",
         "exit:Document"
     ]);
-    // A note covers `^[...]` while its citation covers only the content, so
-    // its lead from the citation's start is negative.
-    assert.deepEqual(outer.extent, { lead: -2, span: 7 });
-    assert.deepEqual(document.scope(outer, source), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 7 } }]);
-    assert.deepEqual(document.scope(citation, source), [
-        { start: { line: 1, column: 3 }, end: { line: 1, column: 6 } }
-    ]);
+    // A note covers `^[...]` while its citation covers only the content.
+    assert.deepEqual(outer.span, { start: 0, end: 7 });
+    assert.deepEqual(document.scope(outer, source), { start: { line: 1, column: 1 }, end: { line: 1, column: 7 } });
+    assert.deepEqual(document.scope(citation, source), {
+        start: { line: 1, column: 3 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("ast: repeated calls name one definition by label, and definitions are content", () => {
@@ -1132,12 +700,10 @@ test("ast: repeated calls name one definition by label, and definitions are cont
     assert.deepEqual(cite.citations[0].referent, { kind: "footnote", target: { kind: "label", value: "a" } });
     assert.deepEqual(cite.citations[0].prefix, []);
     assert.deepEqual(cite.citations[0].suffix, []);
-    assert.deepEqual(document.scope(cite.citations[0], source), [
-        {
-            start: { line: 1, column: 2 },
-            end: { line: 1, column: 3 }
-        }
-    ]);
+    assert.deepEqual(document.scope(cite.citations[0], source), {
+        start: { line: 1, column: 2 },
+        end: { line: 1, column: 3 }
+    });
     assert.deepEqual([once.kind, once.label, twice.kind, twice.label], ["footnote", "a", "footnote", "a"]);
     assert.deepEqual(document.footnotes, [once, twice]);
     assert.equal(document.footnote("a"), once);
@@ -1271,9 +837,7 @@ test("errors: a native failure maps its status by value across the WASM boundary
     for (const [status, code] of [
         [1, "allocationFailed"],
         [2, "outOfBounds"],
-        [3, "kindMismatch"],
-        [4, "sessionFlushed"],
-        [5, "sessionStreaming"]
+        [3, "kindMismatch"]
     ]) {
         assert.throws(
             () => decoder(new MessageWriter().error(status)).decode(),
@@ -1303,17 +867,13 @@ test("errors: scope and dump reject a source that ends before the node", () => {
     assert.throws(() => MarkupDumper.dump(document, heading, short), outOfBounds);
     assert.throws(() => document.scope(heading, ""), outOfBounds);
     const covering = source.slice(0, 6);
-    assert.deepEqual(document.scope(heading, covering), [
-        { start: { line: 3, column: 1 }, end: { line: 3, column: 3 } }
-    ]);
+    assert.deepEqual(document.scope(heading, covering), { start: { line: 3, column: 1 }, end: { line: 3, column: 3 } });
     assert.match(document.dump(heading, covering), /^Heading scope=3:1..3:3 /);
     // A node that ends where the short source does is still covered.
-    assert.deepEqual(document.scope(document.content[0], "a"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 1 }
-        }
-    ]);
+    assert.deepEqual(document.scope(document.content[0], "a"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 1 }
+    });
 });
 
 test("errors: nodeAt rejects a line or column that is not an integer of at least 1", () => {
@@ -1358,7 +918,7 @@ test("ast: ids up to 2^53 - 1 and definition tables decode exactly", () => {
 test("ast: References, reference destinations and the reference label table decode exactly", () => {
     // Destination: url(0) | cross(1) | reference(2). A Reference record is
     // its label, its destination and its title; the label table pairs each
-    // label that resolves with the id of its Reference or Heading.
+    // label that resolves with the id of its Reference.
     const bytes = new MessageWriter()
         .text("H", { id: 1 })
         .record("heading", { id: 2, anchor: "h" })
@@ -1371,7 +931,7 @@ test("ast: References, reference destinations and the reference label table deco
         .bool(false)
         .u32(1)
         .text("b", { id: 5 })
-        .record("embedded", { id: 6 })
+        .record("embed", { id: 6 })
         .u8(2)
         .string("h")
         .bool(false)
@@ -1392,10 +952,7 @@ test("ast: References, reference destinations and the reference label table deco
         .root(4, {
             id: 10,
             references: [8, 9],
-            labels: [
-                ["h", 2],
-                ["r", 8]
-            ]
+            labels: [["r", 8]]
         })
         .document();
     const document = decoder(bytes).decode();
@@ -1418,7 +975,8 @@ test("ast: References, reference destinations and the reference label table deco
     assert.deepEqual(first.attributes, { classes: ["c"], records: [] });
     assert.deepEqual(document.references, [first, second]);
     assert.equal(document.reference("r"), first);
-    assert.equal(document.reference("h"), head);
+    assert.equal(document.reference("h"), null);
+    assert.equal(head.kind, "heading");
     assert.equal(document.reference("missing"), null);
     assert.ok(!Object.keys(document).includes("references"));
     const dumped = document.dump("");
@@ -1442,7 +1000,7 @@ test("ast: References, reference destinations and the reference label table deco
     ]);
 });
 
-test("api: Document lists every Reference and resolves a label to the first one, else to a heading", () => {
+test("api: Document lists every Reference and resolves a label to the first one", () => {
     const source = "[x] [Head] [none]\n\n[X]: /first {.a}\n\n[x]: /second\n\n# Head\n\n[head]: /shadow\n";
     const document = Document.parse(source);
     const [block, first, second, head, shadow] = document.content;
@@ -1463,19 +1021,12 @@ test("api: Document lists every Reference and resolves a label to the first one,
     assert.deepEqual(link.dest, { kind: "reference", label: "x" });
     assert.deepEqual(link.attributes, { classes: [], records: [] });
     assert.deepEqual(first.attributes, { classes: ["a"], records: [] });
-    assert.equal(Document.parse("# Only\n\n[Only]\n").reference("only").kind, "heading");
+    assert.equal(Document.parse("# Only\n\n[Only]\n").reference("only"), null);
 });
 
-test("ast: every ordered delimiter and associated numbering value survives decoding", () => {
-    // Branch indexes of OrderedListVariant and OrderedListDelimiter, in the
-    // contract's declaration order.
-    const delimiters = [
-        [0, null, "period"],
-        [1, false, { kind: "parenthesis", closed: false }],
-        [1, true, { kind: "parenthesis", closed: true }],
-        [2, null, "default"]
-    ];
-    const list = (variant, lowercased, delimiter, closed) => {
+test("ast: every ordered delimiter survives decoding", () => {
+    // Branch indexes of OrderedListDelimiter, in the contract's declaration order.
+    const list = (delimiter) => {
         const writer = new MessageWriter()
             .text("item")
             .record("paragraph")
@@ -1487,45 +1038,30 @@ test("ast: every ordered delimiter and associated numbering value survives decod
             .u8(1)
             .optional(1, MessageWriter.prototype.int)
             .bool(true)
-            .u8(variant);
-        if (lowercased !== null) writer.bool(lowercased);
-        writer.bool(true).u8(delimiter);
-        if (closed !== null) writer.bool(closed);
+            .u8(delimiter);
         return decoder(writer.bool(true).u32(1).root(1).document()).decode();
     };
-    for (const [variant, kind] of [
-        [1, "alpha"],
-        [2, "roman"]
+    for (const [delimiter, expected] of [
+        [0, "period"],
+        [1, "parenthesis"]
     ]) {
-        for (const lowercased of [false, true]) {
-            for (const [delimiter, closed, expected] of delimiters) {
-                const document = list(variant, lowercased, delimiter, closed);
-                assert.deepEqual(document.content[0].variant, { kind, lowercased });
-                assert.deepEqual(document.content[0].delimiter, expected);
-                assert.match(
-                    MarkupDumper.dump(document, ""),
-                    new RegExp(`variant=${kind}\\(lowercased=${lowercased}\\)`)
-                );
-                const spelling = typeof expected === "string" ? expected : `parenthesis(closed=${closed})`;
-                assert.ok(MarkupDumper.dump(document, "").includes(`delimiter=${spelling}`));
-            }
-        }
+        const document = list(delimiter);
+        assert.equal(document.content[0].delimiter, expected);
+        assert.ok(MarkupDumper.dump(document, "").includes(`delimiter=${expected}`));
     }
-    assert.equal(list(0, null, 0, null).content[0].variant, "decimal");
-    assert.equal(list(3, null, 2, null).content[0].variant, "default");
 });
 
-test("ast: a UTF-8 task marker is an owned string, independent of the payload", () => {
+test("ast: a task status is read from its wire index", () => {
     const bytes = new MessageWriter()
         .text("x")
         .record("paragraph")
         .u32(1)
         .record("listItem")
-        .optional("🚀", MessageWriter.prototype.string)
+        .bool(true)
+        .u8(2)
         .u32(1)
         .record("list")
         .u8(0)
-        .bool(false)
         .bool(false)
         .bool(false)
         .bool(true)
@@ -1534,83 +1070,8 @@ test("ast: a UTF-8 task marker is an owned string, independent of the payload", 
         .document();
     const document = decoder(bytes).decode();
     bytes.fill(0);
-    assert.equal(document.content[0].items[0].marker, "🚀");
-    assert.equal(document.content[0].items[0].completed, true);
-    assert.ok(MarkupDumper.dump(document, "").includes('marker="🚀"'));
-});
-
-test("ast: specimen definitions and references retain ownership, nulls and reset facts", () => {
-    // CitationReferent: bib(0) | footnote(1) | specimen(2); FootnoteTarget:
-    // label(0) | note(1).
-    const message = (start) => {
-        const writer = new MessageWriter();
-        writer.record("citation").u8(1).u8(0).string("note").u32(0).u32(0).record("cite").u32(1);
-        writer.text(" ");
-        writer.record("citation").u8(2).string("étude").u32(0).u32(0).record("cite").u32(1);
-        return writer
-            .record("paragraph")
-            .u32(3)
-            .text("note")
-            .record("paragraph")
-            .u32(1)
-            .record("footnote", { id: 20 })
-            .optional("note", MessageWriter.prototype.string)
-            .u32(1)
-            .text("body")
-            .record("paragraph")
-            .u32(1)
-            .record("specimen", { id: 30 })
-            .optional("étude", MessageWriter.prototype.string)
-            .optional(start, MessageWriter.prototype.int)
-            .u32(1)
-            .text("tail")
-            .record("paragraph")
-            .u32(1)
-            .record("specimen", { id: 31 })
-            .bool(false)
-            .bool(false)
-            .u32(1)
-            .root(4, { footnotes: [20], specimens: [30, 31] })
-            .document();
-    };
-    const bytes = message(5);
-    const document = decoder(bytes).decode();
-    bytes.fill(0);
-    assert.deepEqual(
-        document.content.map((node) => node.kind),
-        ["paragraph", "footnote", "specimen", "specimen"]
-    );
-    assert.deepEqual(document.footnotes, [document.content[1]]);
-    assert.deepEqual(document.specimens, [document.content[2], document.content[3]]);
-    assert.deepEqual(
-        document.specimens.map(({ label, start }) => [label, start]),
-        [
-            ["étude", 5],
-            [null, null]
-        ]
-    );
-    assert.equal(document.specimen("étude"), document.content[2]);
-    assert.equal(document.specimen("etude"), null);
-    assert.equal(document.footnote("note"), document.content[1]);
-    assert.equal(document.specimens[0].content[0].content[0].literal, "body");
-    assert.deepEqual(document.content[0].content[0].citations[0].referent, {
-        kind: "footnote",
-        target: { kind: "label", value: "note" }
-    });
-    assert.deepEqual(document.content[0].content[2].citations[0].referent, { kind: "specimen", label: "étude" });
-    const dumped = document.dump("");
-    assert.match(dumped, /Specimen scope=\S+ anchor=null attributes=\{\} label="étude" start=5 children=1/u);
-    assert.match(dumped, /Specimen scope=\S+ anchor=null attributes=\{\} label=null start=null children=1/u);
-    assert.match(dumped, /referent=footnote\(label="note"\)[^]*referent=specimen\(label="étude"\)/u);
-    const events = [];
-    walk(
-        document,
-        walkingVisitor((value, phase) => {
-            if (phase === "enter") events.push(value.kind);
-        })
-    );
-    assert.equal(events.filter((kind) => kind === "specimen").length, 2);
-    assert.ok(events.indexOf("footnote") < events.indexOf("specimen"));
+    assert.equal(document.content[0].items[0].status, "question");
+    assert.ok(MarkupDumper.dump(document, "").includes("status=question"));
 });
 
 test("ast: table groups and columns survive the wire as owned facts", () => {
@@ -1726,7 +1187,7 @@ test("ast: dimensions belong to occurrences and universal attributes survive rel
     const bytes = nativeMessage("![a|640x480][r] ![b][r]\n\n[r]: /u\n");
     const document = decoder(bytes).decode();
     bytes.fill(0);
-    const images = document.content[0].content.filter((value) => value.kind === "embedded");
+    const images = document.content[0].content.filter((value) => value.kind === "embed");
     assert.deepEqual(
         images.map((value) => value.dest),
         [
@@ -1755,15 +1216,13 @@ test("ast: dimensions belong to occurrences and universal attributes survive rel
 test("ast: cross links retain raw values after native release", () => {
     const bytes = nativeMessage("[[Note]] [[Note|]] ![[#^id|raw *label*]]\n");
     const document = decoder(bytes).decode();
-    const links = document.content[0].content.filter(
-        (node) => node.kind === "crossLink" || node.kind === "crossEmbedded"
-    );
+    const links = document.content[0].content.filter((node) => node.kind === "crossLink" || node.kind === "crossEmbed");
     assert.deepEqual(
         links.map((node) => [node.kind, node.dest, node.label]),
         [
             ["crossLink", { kind: "cross", path: "Note", anchor: null }, null],
             ["crossLink", { kind: "cross", path: "Note", anchor: null }, ""],
-            ["crossEmbedded", { kind: "cross", path: "", anchor: "id" }, "raw *label*"]
+            ["crossEmbed", { kind: "cross", path: "", anchor: "id" }, "raw *label*"]
         ]
     );
     assert.ok(links.every((node) => !("embedded" in node)));
@@ -1774,7 +1233,7 @@ test("ast: cross links retain raw values after native release", () => {
         links[2],
         walkingVisitor((node, phase) => events.push(`${phase}:${node.kind}`))
     );
-    assert.deepEqual(events, ["enter:crossEmbedded", "exit:crossEmbedded"]);
+    assert.deepEqual(events, ["enter:crossEmbed", "exit:crossEmbed"]);
     bytes.fill(0);
     assert.equal(links[2].label, "raw *label*");
 });
@@ -1795,8 +1254,8 @@ test("ast: Properties keep recognized fields and literal prose after native rele
         ],
         ["9007199254740993", "first\n\nsecond\n", "# prose\n"]
     );
-    assert.equal(document.scope(document.content[0], source)[0].start.line, 15);
-    assert.equal(document.scope(document.metadata, source)[0].end.line, 14);
+    assert.equal(document.scope(document.content[0], source).start.line, 15);
+    assert.equal(document.scope(document.metadata, source).end.line, 14);
     const events = [];
     walk(
         document,
@@ -1809,13 +1268,13 @@ test("ast: Properties keep recognized fields and literal prose after native rele
     assert.ok(empty);
     assert.ok(
         Object.entries(empty).every(
-            ([key, value]) => ["kind", "id", "extent", "runs", "anchor", "attributes"].includes(key) || value === null
+            ([key, value]) => ["kind", "id", "span", "anchor", "attributes"].includes(key) || value === null
         )
     );
     assert.equal(Document.parse("---\nname: 1\n").metadata, null);
 });
 
-test("ast: embedded dimensions survive the wire lifetime", () => {
+test("ast: embed dimensions survive the wire lifetime", () => {
     const bytes = nativeMessage("![[#^id|raw *label*|2147483647x2]]\n");
     const document = decoder(bytes).decode();
     bytes.fill(0);
@@ -1833,7 +1292,7 @@ test("ast: P2 attributes preserve native arrays, ownership, dimensions and occur
     const [code, link, image] = document.content[1].content.filter((value) => value.kind !== "text");
     assert.deepEqual(code.attributes.classes, ["code"]);
     assert.equal(code.literal, "x");
-    assert.equal(document.scope(code, source)[0].end.column, 10);
+    assert.equal(document.scope(code, source).end.column, 10);
     // Each occurrence holds only the attributes it wrote; the definition's
     // stay on its Reference.
     assert.equal(link.anchor, "own");
@@ -1857,19 +1316,19 @@ test("ast: P2 attributes preserve native arrays, ownership, dimensions and occur
             { name: "k", value: "1" }
         ]
     });
-    assert.equal(document.scope(link, source)[0].end.line, 3);
-    assert.equal(document.scope(image, source)[0].end.line, 3);
-    assert.equal(document.scope(reference, source)[0].start.line, 5);
+    assert.equal(document.scope(link, source).end.line, 3);
+    assert.equal(document.scope(image, source).end.line, 3);
+    assert.equal(document.scope(reference, source).start.line, 5);
     assert.ok(Array.isArray(link.attributes.classes));
     assert.ok(document.dump(source).includes('Reference scope=5:1..5:35 anchor="definition"'));
 });
 
 test("ast: definition terms and ordered bodies are owned and walk without body wrapper nodes", () => {
-    const bytes = nativeMessage("::: box\n*T*\n: one\n~\n\nU\n\n: two\n:::\n");
+    const bytes = nativeMessage(":::box\n*T*\n: one\n:\n\nU\n\n: two\n:::\n");
     const block = decoder(bytes).decode().content[0];
     bytes.fill(0);
-    assert.equal(block.name, null);
-    assert.deepEqual(block.attributes.classes, ["box"]);
+    assert.equal(block.name, "box");
+    assert.deepEqual(block.attributes.classes, []);
     const list = block.content[0];
     assert.equal(list.kind, "definitionList");
     assert.equal(list.kind, "definitionList");
@@ -1932,13 +1391,13 @@ test("ast: a definition's term and bodies decode in field order", () => {
 });
 
 test("api: owned elements are Markup with finite walks and preserved labels", () => {
-    const source = "---\ntitle: Example\n---\n[^Label]\n\n[^label]: self [^LABEL]\n\n(@sample) Body\n";
+    const source = "---\ntitle: Example\n---\n[^Label]\n\n[^label]: self [^LABEL]\n";
     const document = Document.parse(source);
     const citation = document.content[0].content[0].citations[0];
-    const nodes = [document.metadata, citation, document.footnotes[0], document.specimens[0]];
+    const nodes = [document.metadata, citation, document.footnotes[0]];
     assert.deepEqual(
         nodes.map((node) => node.kind),
-        ["metadata", "citation", "footnote", "specimen"]
+        ["metadata", "citation", "footnote"]
     );
     for (const node of nodes) {
         assert.equal(node.anchor, null);
@@ -1956,7 +1415,6 @@ test("api: owned elements are Markup with finite walks and preserved labels", ()
     assert.deepEqual(citation.referent, { kind: "footnote", target: { kind: "label", value: "label" } });
     assert.equal(document.footnotes[0].label, "label");
     assert.equal(document.footnote("label"), document.footnotes[0]);
-    assert.equal(document.specimen("sample"), document.specimens[0]);
     // An inline note's Footnote is the first node its citation takes.
     const inline = decoder(
         new MessageWriter()
@@ -1979,10 +1437,11 @@ test("api: owned elements are Markup with finite walks and preserved labels", ()
     assert.equal(inline.referent.target.footnote.content[0].literal, "x");
 });
 
-test("api: scope queries count columns in the document's unit from the runs and the source", () => {
-    const scope = (startLine, startColumn, endLine, endColumn) => [
-        { start: { line: startLine, column: startColumn }, end: { line: endLine, column: endColumn } }
-    ];
+test("api: scope queries count columns in the document's unit from the span and the source", () => {
+    const scope = (startLine, startColumn, endLine, endColumn) => ({
+        start: { line: startLine, column: startColumn },
+        end: { line: endLine, column: endColumn }
+    });
     const scopes = (source, unit) => {
         const document = Document.parse(source, { unit });
         assert.equal(document.unit, unit);
@@ -2019,7 +1478,7 @@ test("api: scope queries count columns in the document's unit from the runs and 
         ["document", scope(1, 1, 4, 4)],
         ["paragraph", scope(1, 1, 2, 7)],
         ["text", scope(1, 1, 1, 1)],
-        ["softBreak", scope(1, 2, 1, 2)],
+        ["softBreak", scope(1, 2, 2, 0)],
         ["text", scope(2, 1, 2, 7)],
         ["list", scope(4, 1, 4, 4)],
         ["listItem", scope(4, 1, 4, 4)],
@@ -2030,7 +1489,7 @@ test("api: scope queries count columns in the document's unit from the runs and 
         ["document", scope(1, 1, 4, 3)],
         ["paragraph", scope(1, 1, 2, 5)],
         ["text", scope(1, 1, 1, 1)],
-        ["softBreak", scope(1, 2, 1, 2)],
+        ["softBreak", scope(1, 2, 2, 0)],
         ["text", scope(2, 1, 2, 5)],
         ["list", scope(4, 1, 4, 3)],
         ["listItem", scope(4, 1, 4, 3)],
@@ -2041,97 +1500,77 @@ test("api: scope queries count columns in the document's unit from the runs and 
     assert.equal(Document.parse("é🚀x\n").unit, "utf16");
 });
 
-test("api: a node's scopes are its own runs, one per run in source order", () => {
+test("api: a node's scope is its span: from its first own byte to its end", () => {
     const scope = (startLine, startColumn, endLine, endColumn) => ({
         start: { line: startLine, column: startColumn },
         end: { line: endLine, column: endColumn }
     });
-    // A paragraph inside a block quote owns its lines past the `> ` prefixes:
-    // it has one run per line, and the prefix between them is not its own.
-    // A block whose own source is its range has one run, its range.
+    // A paragraph inside a block quote starts past the first `> ` prefix and
+    // ends after its last byte; the prefixes inside it are the quote's.
     const source = "> a *b\n> c* d\n";
     const document = Document.parse(source, { unit: "utf8" });
     const [quote] = document.content;
     const [paragraph] = quote.content;
     const [, emphasis] = paragraph.content;
     const c = emphasis.content[2];
-    assert.deepEqual(document.runs, [{ lead: 0, span: 13 }]);
-    assert.deepEqual(quote.runs, [{ lead: 0, span: 13 }]);
-    assert.deepEqual(paragraph.runs, [
-        { lead: 2, span: 5 },
-        { lead: 2, span: 4 }
-    ]);
-    assert.deepEqual(document.scope(paragraph, source), [scope(1, 3, 2, 0), scope(2, 3, 2, 6)]);
-    // Inline extents are offsets in the content, which starts at 0, and
-    // inline runs are source: `c` leads 0 from the end of the soft break
-    // before it in the content, and its run 2 from the end of the soft
-    // break's source, past the `> ` that is not its own.
-    assert.deepEqual(emphasis.extent, { lead: 0, span: 5 });
-    assert.deepEqual(emphasis.runs, [
-        { lead: 0, span: 3 },
-        { lead: 2, span: 2 }
-    ]);
-    assert.deepEqual(c.extent, { lead: 0, span: 1 });
-    assert.deepEqual(c.runs, [{ lead: 2, span: 1 }]);
-    assert.deepEqual(document.scope(emphasis, source), [scope(1, 5, 2, 0), scope(2, 3, 2, 4)]);
-    assert.deepEqual(document.scope(c, source), [scope(2, 3, 2, 3)]);
-    // A prefix byte belongs to the quote alone; a byte of a run to the last
-    // node in walk order whose runs hold it.
-    assert.equal(document.nodeAt({ line: 2, column: 1 }, source), quote);
+    assert.deepEqual(document.span, { start: 0, end: 13 });
+    assert.deepEqual(quote.span, { start: 0, end: 13 });
+    assert.deepEqual(paragraph.span, { start: 2, end: 13 });
+    assert.deepEqual(document.scope(paragraph, source), scope(1, 3, 2, 6));
+    assert.deepEqual(emphasis.span, { start: 4, end: 11 });
+    assert.deepEqual(c.span, { start: 9, end: 10 });
+    assert.deepEqual(document.scope(emphasis, source), scope(1, 5, 2, 4));
+    assert.deepEqual(document.scope(c, source), scope(2, 3, 2, 3));
+    // A prefix byte inside the paragraph is held by the paragraph's span too;
+    // a byte goes to the last node in walk order whose span holds it.
     assert.equal(document.nodeAt({ line: 2, column: 3 }, source), c);
     assert.equal(document.nodeAt({ line: 2, column: 4 }, source), emphasis);
-    // A subtree's dump places its nodes in the source by the document's walk,
-    // and its levels count from the node.
+    // A subtree's dump computes each node's scope from its own span, and its
+    // levels count from the node.
     assert.equal(
         document.dump(emphasis, source),
-        "Emphasis scope=1:5..2:0,2:3..2:4 anchor=null attributes={} children=3\n" +
+        "Emphasis scope=1:5..2:4 anchor=null attributes={} children=3\n" +
             '├── Text scope=1:6..1:6 anchor=null attributes={} literal="b" children=0\n' +
             "├── SoftBreak scope=1:7..2:0 anchor=null attributes={} children=0\n" +
             '└── Text scope=2:3..2:3 anchor=null attributes={} literal="c" children=0\n'
     );
-    assert.ok(document.dump(source).includes("Paragraph scope=1:3..2:0,2:3..2:6 "));
+    assert.ok(document.dump(source).includes("Paragraph scope=1:3..2:6 "));
     assert.throws(
         () => document.scope(c, source.slice(0, 9)),
         (error) => error.code === "outOfBounds"
     );
 
-    // A callout's title is an inline root's content whose nodes have runs of
-    // their own, leading from the start of the callout's source. Its content
-    // is a relation of its own, so its first block leads from there too.
+    // A callout's title and content are spans of the source like any other.
     const titled = "> [!note] T *u*\n> body\n";
     const callout = Document.parse(titled, { unit: "utf8" });
     const [note] = callout.content;
-    assert.deepEqual(note.runs, [{ lead: 0, span: 22 }]);
-    assert.deepEqual(note.title[0].runs, [{ lead: 10, span: 2 }]);
-    assert.deepEqual(callout.scope(note.title[1].content[0], titled), [scope(1, 14, 1, 14)]);
-    assert.deepEqual(note.content[0].extent, { lead: 18, span: 4 });
-    assert.deepEqual(note.content[0].runs, [{ lead: 18, span: 4 }]);
-    assert.deepEqual(callout.scope(note.content[0], titled), [scope(2, 3, 2, 6)]);
+    assert.deepEqual(note.span, { start: 0, end: 22 });
+    assert.deepEqual(note.title[0].span, { start: 10, end: 12 });
+    assert.deepEqual(callout.scope(note.title[1].content[0], titled), scope(1, 14, 1, 14));
+    assert.deepEqual(note.content[0].span, { start: 18, end: 22 });
+    assert.deepEqual(callout.scope(note.content[0], titled), scope(2, 3, 2, 6));
 
-    // A block's first run leads from where the source of the block before it
-    // ends: the fence's source ends before its line terminator.
+    // A fence's source ends before its line terminator.
     const fenced = "```\nx\n```\n---\n";
     const blocks = Document.parse(fenced, { unit: "utf8" });
     const [code, rule] = blocks.content;
-    assert.deepEqual(code.runs, [{ lead: 0, span: 9 }]);
-    assert.deepEqual(rule.runs, [{ lead: 1, span: 3 }]);
-    assert.deepEqual(blocks.scope(rule, fenced), [scope(4, 1, 4, 3)]);
+    assert.deepEqual(code.span, { start: 0, end: 9 });
+    assert.deepEqual(rule.span, { start: 10, end: 13 });
+    assert.deepEqual(blocks.scope(rule, fenced), scope(4, 1, 4, 3));
 });
 
-test("api: a table's rows, in head then content order, are one relation", () => {
-    const scope = (line, end) => [{ start: { line, column: 1 }, end: { line, column: end } }];
-    // The head row leads from the table's start; the first body row leads
-    // from the end of the head row, past the delimiter row.
+test("api: a table's rows have the spans of their lines", () => {
+    const scope = (line, end) => ({ start: { line, column: 1 }, end: { line, column: end } });
     const source = "| h |\n| - |\n| a |\n| b |\n";
     const document = Document.parse(source, { unit: "utf8" });
     const [table] = document.content;
     const rows = [...table.head, ...table.content];
     assert.deepEqual(
-        rows.map((row) => [row.extent, row.runs]),
+        rows.map((row) => row.span),
         [
-            [{ lead: 0, span: 5 }, [{ lead: 0, span: 5 }]],
-            [{ lead: 7, span: 5 }, [{ lead: 7, span: 5 }]],
-            [{ lead: 1, span: 5 }, [{ lead: 1, span: 5 }]]
+            { start: 0, end: 5 },
+            { start: 12, end: 17 },
+            { start: 18, end: 23 }
         ]
     );
     assert.deepEqual(
@@ -2139,15 +1578,16 @@ test("api: a table's rows, in head then content order, are one relation", () => 
         [scope(1, 5), scope(3, 5), scope(4, 5)]
     );
     const [last] = table.content[1].cells[0].content;
-    assert.deepEqual(document.scope(last, source), [{ start: { line: 4, column: 3 }, end: { line: 4, column: 3 } }]);
+    assert.deepEqual(document.scope(last, source), { start: { line: 4, column: 3 }, end: { line: 4, column: 3 } });
     assert.equal(document.nodeAt({ line: 4, column: 3 }, source), last);
     assert.ok(document.dump(source).includes("TableBody children=2\n        ├── TableRow scope=3:1..3:5 "));
 });
 
-test("api: every node has runs, and its scopes are one per run in source order", () => {
+test("api: every node's span lies in the source, and its scope is computed from it", () => {
     const source =
         "# Heading\n\n> Quote *a\n> b*\n\n- [x] task ^[note]\n\n| a | b |\n| - | - |\n| c | d |\n\n" +
         ":::container[Title]{kind=demo}\nBody\n:::\n\n> [!note] T *u*\n> body\n\nTerm\n: body\n";
+    const length = Buffer.byteLength(source, "utf8");
     for (const unit of ["utf8", "utf16"]) {
         const document = Document.parse(source, { unit });
         let count = 0;
@@ -2156,49 +1596,29 @@ test("api: every node has runs, and its scopes are one per run in source order",
             walkingVisitor((node, phase) => {
                 if (phase !== "enter") return;
                 count += 1;
-                assert.ok(node.runs.length >= 1, node.kind);
-                const scopes = document.scope(node, source);
-                assert.equal(scopes.length, node.runs.length, node.kind);
-                for (let index = 1; index < scopes.length; index += 1) {
-                    const before = scopes[index - 1].end;
-                    const after = scopes[index].start;
-                    assert.ok(
-                        after.line > before.line || (after.line === before.line && after.column > before.column),
-                        node.kind
-                    );
-                }
+                assert.ok(node.span.start <= node.span.end && node.span.end <= length, node.kind);
+                const { start, end } = document.scope(node, source);
+                assert.ok(end.line > start.line || end.column >= start.column - 1, node.kind);
             })
         );
         assert.ok(count > 40);
     }
 });
 
-test("api: runs take part in value equality", () => {
-    const message = (inherited) =>
+test("api: spans take part in value equality", () => {
+    const message = (span) =>
         decoder(
             new MessageWriter()
-                .text("a", { id: 2, extent: [0, 1] })
-                .record("paragraph", { id: 3, extent: [0, 1], ...inherited })
+                .text("a", { id: 2, span: [0, 1] })
+                .record("paragraph", { id: 3, span })
                 .u32(1)
-                .root(1, { id: 1, extent: [0, 1] })
+                .root(1, { id: 1, span: [0, 1] })
                 .document()
         ).decode();
-    const plain = message({ runs: [[0, 1]] });
-    assert.ok(markupEquals(plain, message({ runs: [[0, 1]] })));
-    assert.equal(markupEquals(plain, message({ runs: [[0, 2]] })), false);
-    assert.equal(markupEquals(plain, message({ runs: [[1, 1]] })), false);
-    assert.equal(
-        markupEquals(
-            plain,
-            message({
-                runs: [
-                    [0, 1],
-                    [1, 1]
-                ]
-            })
-        ),
-        false
-    );
+    const plain = message([0, 1]);
+    assert.ok(markupEquals(plain, message([0, 1])));
+    assert.equal(markupEquals(plain, message([0, 2])), false);
+    assert.equal(markupEquals(plain, message([1, 1])), false);
 });
 
 test("api: nodeAt finds the last node in walk order holding the byte at a position", () => {
@@ -2227,7 +1647,7 @@ test("api: nodeAt finds the last node in walk order holding the byte at a positi
     const document = Document.parse(crlf);
     const [paragraph, list] = document.content;
     assert.equal(at(document, crlf, 1, 2), paragraph.content[1]);
-    assert.equal(at(document, crlf, 1, 3), paragraph);
+    assert.equal(at(document, crlf, 1, 3), paragraph.content[1]);
     assert.equal(at(document, crlf, 2, 5), paragraph.content[2]);
     assert.equal(at(document, crlf, 4, 3), list.items[0].content[0].content[0]);
     assert.equal(at(document, crlf, 4, 4), null);
@@ -2247,7 +1667,7 @@ test("api: markupEquals is deep value equality including ids, keyed by id", () =
     assert.ok(markupEquals(left, left));
     assert.ok(markupEquals(left.content[1], right.content[1]));
     assert.equal(markupEquals(left.content[0], right.content[1]), false);
-    // A difference at the deepest leaf, in an extent alone, or in the unit's
+    // A difference at the deepest leaf, in a span alone, or in the unit's
     // absence from the contract.
     assert.equal(markupEquals(left, Document.parse(source.replace("*b*", "*c*"))), false);
     assert.equal(markupEquals(Document.parse("# a\n"), Document.parse("#  a\n")), false);
@@ -2334,7 +1754,7 @@ test("robustness: deep trees are released, compared, walked and queried with a s
             const leaf = deepest(left).items[0].content[0].content[0];
             const column = depth * 2 + 1;
             const scope = { start: { line: 1, column }, end: { line: 1, column: column + 3 } };
-            assert.deepEqual(left.scope(leaf, source), [scope]);
+            assert.deepEqual(left.scope(leaf, source), scope);
             assert.equal(left.nodeAt({ line: 1, column }, source), leaf);
             assert.equal(
                 left.dump(leaf, source),
@@ -2350,103 +1770,4 @@ test("robustness: deep trees are released, compared, walked and queried with a s
         }
     );
     assert.equal(result.status, 0, result.stderr);
-});
-
-test("api: a session's documents are the parses of its text, continuing the previous document's ids", () => {
-    const session = new MarkdownSession("# One\n\nfirst 😀 here\n\nlast");
-    try {
-        const before = session.document;
-        assert.equal(before.unit, "utf16");
-        const after = session.append(" line\n\nmore\n");
-        assert.equal(session.document, after);
-        assert.equal(session.text, "# One\n\nfirst 😀 here\n\nlast line\n\nmore\n");
-        assert.equal(after.dump(session.text), Document.parse(session.text).dump(session.text));
-        // The extended paragraph continues its id; the blocks before it are unchanged.
-        assert.deepEqual(
-            after.content.slice(0, 3).map((node) => node.id),
-            before.content.map((node) => node.id)
-        );
-        assert.ok(markupEquals(after.content[0], before.content[0]));
-        assert.ok(markupEquals(after.content[1], before.content[1]));
-        assert.equal(markupEquals(after.content[2], before.content[2]), false);
-        assert.equal(after.content[3].kind, "paragraph");
-    } finally {
-        session.dispose();
-    }
-});
-
-test("api: a session's documents count columns in its unit", () => {
-    // 😀 is two UTF-16 units and four UTF-8 bytes.
-    for (const [unit, column] of [
-        ["utf16", 4],
-        ["utf8", 6]
-    ]) {
-        const session = new MarkdownSession("😀a", { unit });
-        try {
-            const document = session.append("b\n");
-            assert.equal(session.unit, unit);
-            assert.equal(document.unit, unit);
-            const text = document.content[0].content[0];
-            assert.deepEqual(document.scope(text, session.text), [
-                { start: { line: 1, column: 1 }, end: { line: 1, column } }
-            ]);
-        } finally {
-            session.dispose();
-        }
-    }
-});
-
-test("api: the language server checks an update's edits whole, and a refused one leaves the document as it was", () => {
-    const server = new Server();
-    try {
-        assert.equal(server.phase, "fresh");
-        assert.throws(() => server.open("file:///a.md", 1, "x"), { name: "ServerError", code: "notInitialized" });
-        assert.deepEqual(server.initialize(["utf8"]).unit, "utf8");
-        assert.equal(server.phase, "active");
-        server.open("file:///a.md", 1, "one\n");
-        const start = { line: 0, character: 3 };
-        const append = { scope: { start, end: start }, text: " two" };
-        const backwards = { scope: { start, end: { line: 0, character: 0 } }, text: "" };
-        assert.throws(() => server.update("file:///a.md", 2, [append, backwards]), {
-            code: "invalidParams",
-            value: -32602
-        });
-        assert.equal(server.complete("file:///a.md", start).version, 1);
-        server.update("file:///a.md", 3, [append, { text: "whole" }]);
-        assert.deepEqual(server.complete("file:///a.md", start), { version: 3, count: 0 });
-        server.close("file:///a.md");
-        assert.throws(() => server.complete("file:///a.md", start), ServerError);
-        assert.throws(() => server.initialize([]), { code: "invalidRequest" });
-        server.shutdown();
-        assert.equal(server.phase, "halted");
-    } finally {
-        server.dispose();
-    }
-    server.dispose();
-    assert.throws(() => server.phase, { message: "The server is disposed." });
-});
-
-test("errors: the language server refuses a version or position the protocol does not hold there", () => {
-    const server = new Server();
-    try {
-        server.initialize(["utf16"]);
-        for (const version of [1.5, 2 ** 31, -(2 ** 31) - 1, Number.NaN]) {
-            assert.throws(() => server.open("file:///a.md", version, ""), { code: "invalidParams" });
-        }
-        server.open("file:///a.md", -(2 ** 31), "a\n");
-        for (const position of [
-            { line: -1, character: 0 },
-            { line: 0, character: 2 ** 32 },
-            { line: 0.5, character: 0 }
-        ]) {
-            assert.throws(() => server.complete("file:///a.md", position), { code: "invalidParams" });
-        }
-        // The protocol's bound stands at the text's end.
-        assert.equal(
-            server.complete("file:///a.md", { line: 2 ** 32 - 1, character: 2 ** 32 - 1 }).version,
-            -(2 ** 31)
-        );
-    } finally {
-        server.dispose();
-    }
 });

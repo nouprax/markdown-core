@@ -1,0 +1,2973 @@
+### Regression tests
+
+Issue #113: EOL character weirdness on Windows
+(Important: first line ends with CR + CR + LF)
+
+```````````````````````````````` example
+line1
+
+line2
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:5 anchor=null attributes={} literal="line1" children=0
+└── Paragraph scope=3:1..3:5 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:5 anchor=null attributes={} literal="line2" children=0
+````````````````````````````````
+
+Issue #114: markdown_core skipping first character in line
+(Important: the blank lines around "Repeatedly" contain a tab.)
+
+```````````````````````````````` example
+By taking it apart
+
+- alternative solutions
+→
+Repeatedly solving
+→
+- how techniques
+.
+Document scope=1:1..7:16 anchor=null attributes={} children=4
+├── Paragraph scope=1:1..1:18 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:18 anchor=null attributes={} literal="By taking it apart" children=0
+├── List scope=3:1..4:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=3:1..4:1 anchor=null attributes={} status=null children=1
+│       └── Paragraph scope=3:3..3:23 anchor=null attributes={} children=1
+│           └── Text scope=3:3..3:23 anchor=null attributes={} literal="alternative solutions" children=0
+├── Paragraph scope=5:1..5:18 anchor=null attributes={} children=1
+│   └── Text scope=5:1..5:18 anchor=null attributes={} literal="Repeatedly solving" children=0
+└── List scope=7:1..7:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=7:1..7:16 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=7:3..7:16 anchor=null attributes={} children=1
+            └── Text scope=7:3..7:16 anchor=null attributes={} literal="how techniques" children=0
+````````````````````````````````
+
+Issue jgm/CommonMark#430:  h2..h6 not recognized as block tags.
+
+```````````````````````````````` example
+<h1>lorem</h1>
+
+<h2>lorem</h2>
+
+<h3>lorem</h3>
+
+<h4>lorem</h4>
+
+<h5>lorem</h5>
+
+<h6>lorem</h6>
+.
+Document scope=1:1..11:14 anchor=null attributes={} children=6
+├── HTMLBlock scope=1:1..1:14 anchor=null attributes={} literal="<h1>lorem</h1>\n" children=0
+├── HTMLBlock scope=3:1..3:14 anchor=null attributes={} literal="<h2>lorem</h2>\n" children=0
+├── HTMLBlock scope=5:1..5:14 anchor=null attributes={} literal="<h3>lorem</h3>\n" children=0
+├── HTMLBlock scope=7:1..7:14 anchor=null attributes={} literal="<h4>lorem</h4>\n" children=0
+├── HTMLBlock scope=9:1..9:14 anchor=null attributes={} literal="<h5>lorem</h5>\n" children=0
+└── HTMLBlock scope=11:1..11:14 anchor=null attributes={} literal="<h6>lorem</h6>\n" children=0
+````````````````````````````````
+
+Issue jgm/commonmark.js#109 - tabs after setext header line
+
+
+```````````````````````````````` example
+hi
+--→
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Heading scope=1:1..2:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=1:1..1:2 anchor=null attributes={} literal="hi" children=0
+````````````````````````````````
+
+Issue #177 - incorrect emphasis parsing
+
+```````````````````````````````` example
+a***b* c*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a*" children=0
+    └── Emphasis scope=1:3..1:9 anchor=null attributes={} children=2
+        ├── Emphasis scope=1:4..1:6 anchor=null attributes={} children=1
+        │   └── Text scope=1:5..1:5 anchor=null attributes={} literal="b" children=0
+        └── Text scope=1:7..1:8 anchor=null attributes={} literal=" c" children=0
+````````````````````````````````
+
+Issue #193 - unescaped left angle brackets in link destination
+
+```````````````````````````````` example
+[a]
+
+[a]: <te<st>
+.
+Document scope=1:1..3:12 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:3 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:3 anchor=null attributes={} literal="[a]" children=0
+└── Paragraph scope=3:1..3:12 anchor=null attributes={} children=2
+    ├── Text scope=3:1..3:8 anchor=null attributes={} literal="[a]: <te" children=0
+    └── HTML scope=3:9..3:12 anchor=null attributes={} literal="<st>" children=0
+````````````````````````````````
+
+A type-7 HTML block cannot interrupt a paragraph, including when the line is a
+lazy continuation whose list-item prefix did not match. The block opener must
+therefore retain the parser's `maybe_lazy` guard instead of using only the
+last matched container kind.
+
+```````````````````````````````` example
+- one
+<a href="bar">
+two
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── List scope=1:1..3:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..3:3 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..3:3 anchor=null attributes={} children=5
+            ├── Text scope=1:3..1:5 anchor=null attributes={} literal="one" children=0
+            ├── SoftBreak scope=1:6..2:0 anchor=null attributes={} children=0
+            ├── HTML scope=2:1..2:14 anchor=null attributes={} literal="<a href=\"bar\">" children=0
+            ├── SoftBreak scope=2:15..3:0 anchor=null attributes={} children=0
+            └── Text scope=3:1..3:3 anchor=null attributes={} literal="two" children=0
+````````````````````````````````
+
+Issue #192 - escaped spaces in link destination
+
+
+```````````````````````````````` example
+[a](te\ st)
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="[a](te\\ st)" children=0
+````````````````````````````````
+
+Issue github/github#76615:  multiple delimiter combinations gets sketchy
+
+
+```````````````````````````````` example strikethrough
+~~**_`this`_**~~  
+~~***`this`***~~  
+~~___`this`___~~
+
+**_`this`_**  
+***`this`***  
+___`this`___
+
+~~**_this_**~~  
+~~***this***~~  
+~~___this___~~
+
+**_this_**  
+***this***  
+___this___
+.
+Document scope=1:1..15:10 anchor=null attributes={} children=4
+├── Paragraph scope=1:1..3:16 anchor=null attributes={} children=5
+│   ├── Strikethrough scope=1:1..1:16 anchor=null attributes={} children=1
+│   │   └── Strong scope=1:3..1:14 anchor=null attributes={} children=1
+│   │       └── Emphasis scope=1:5..1:12 anchor=null attributes={} children=1
+│   │           └── Code scope=1:6..1:11 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=1:19..2:0 anchor=null attributes={} children=0
+│   ├── Strikethrough scope=2:1..2:16 anchor=null attributes={} children=1
+│   │   └── Emphasis scope=2:3..2:14 anchor=null attributes={} children=1
+│   │       └── Strong scope=2:4..2:13 anchor=null attributes={} children=1
+│   │           └── Code scope=2:6..2:11 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=2:19..3:0 anchor=null attributes={} children=0
+│   └── Strikethrough scope=3:1..3:16 anchor=null attributes={} children=1
+│       └── Emphasis scope=3:3..3:14 anchor=null attributes={} children=1
+│           └── Strong scope=3:4..3:13 anchor=null attributes={} children=1
+│               └── Code scope=3:6..3:11 anchor=null attributes={} literal="this" children=0
+├── Paragraph scope=5:1..7:12 anchor=null attributes={} children=5
+│   ├── Strong scope=5:1..5:12 anchor=null attributes={} children=1
+│   │   └── Emphasis scope=5:3..5:10 anchor=null attributes={} children=1
+│   │       └── Code scope=5:4..5:9 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=5:15..6:0 anchor=null attributes={} children=0
+│   ├── Emphasis scope=6:1..6:12 anchor=null attributes={} children=1
+│   │   └── Strong scope=6:2..6:11 anchor=null attributes={} children=1
+│   │       └── Code scope=6:4..6:9 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=6:15..7:0 anchor=null attributes={} children=0
+│   └── Emphasis scope=7:1..7:12 anchor=null attributes={} children=1
+│       └── Strong scope=7:2..7:11 anchor=null attributes={} children=1
+│           └── Code scope=7:4..7:9 anchor=null attributes={} literal="this" children=0
+├── Paragraph scope=9:1..11:14 anchor=null attributes={} children=5
+│   ├── Strikethrough scope=9:1..9:14 anchor=null attributes={} children=1
+│   │   └── Strong scope=9:3..9:12 anchor=null attributes={} children=1
+│   │       └── Emphasis scope=9:5..9:10 anchor=null attributes={} children=1
+│   │           └── Text scope=9:6..9:9 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=9:17..10:0 anchor=null attributes={} children=0
+│   ├── Strikethrough scope=10:1..10:14 anchor=null attributes={} children=1
+│   │   └── Emphasis scope=10:3..10:12 anchor=null attributes={} children=1
+│   │       └── Strong scope=10:4..10:11 anchor=null attributes={} children=1
+│   │           └── Text scope=10:6..10:9 anchor=null attributes={} literal="this" children=0
+│   ├── LineBreak scope=10:17..11:0 anchor=null attributes={} children=0
+│   └── Strikethrough scope=11:1..11:14 anchor=null attributes={} children=1
+│       └── Emphasis scope=11:3..11:12 anchor=null attributes={} children=1
+│           └── Strong scope=11:4..11:11 anchor=null attributes={} children=1
+│               └── Text scope=11:6..11:9 anchor=null attributes={} literal="this" children=0
+└── Paragraph scope=13:1..15:10 anchor=null attributes={} children=5
+    ├── Strong scope=13:1..13:10 anchor=null attributes={} children=1
+    │   └── Emphasis scope=13:3..13:8 anchor=null attributes={} children=1
+    │       └── Text scope=13:4..13:7 anchor=null attributes={} literal="this" children=0
+    ├── LineBreak scope=13:13..14:0 anchor=null attributes={} children=0
+    ├── Emphasis scope=14:1..14:10 anchor=null attributes={} children=1
+    │   └── Strong scope=14:2..14:9 anchor=null attributes={} children=1
+    │       └── Text scope=14:4..14:7 anchor=null attributes={} literal="this" children=0
+    ├── LineBreak scope=14:13..15:0 anchor=null attributes={} children=0
+    └── Emphasis scope=15:1..15:10 anchor=null attributes={} children=1
+        └── Strong scope=15:2..15:9 anchor=null attributes={} children=1
+            └── Text scope=15:4..15:7 anchor=null attributes={} literal="this" children=0
+````````````````````````````````
+
+Issue #527 - meta tags in inline contexts
+
+```````````````````````````````` example
+City:
+<span itemprop="contentLocation" itemscope itemtype="https://schema.org/City">
+  <meta itemprop="name" content="Springfield">
+</span>
+.
+Document scope=1:1..4:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..4:7 anchor=null attributes={} children=7
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="City:" children=0
+    ├── SoftBreak scope=1:6..2:0 anchor=null attributes={} children=0
+    ├── HTML scope=2:1..2:78 anchor=null attributes={} literal="<span itemprop=\"contentLocation\" itemscope itemtype=\"https://schema.org/City\">" children=0
+    ├── SoftBreak scope=2:79..3:0 anchor=null attributes={} children=0
+    ├── HTML scope=3:3..3:46 anchor=null attributes={} literal="<meta itemprop=\"name\" content=\"Springfield\">" children=0
+    ├── SoftBreak scope=3:47..4:0 anchor=null attributes={} children=0
+    └── HTML scope=4:1..4:7 anchor=null attributes={} literal="</span>" children=0
+````````````````````````````````
+
+markdown-core strikethrough rules
+
+```````````````````````````````` example strikethrough
+~Hi~ Hello, world!
+.
+Document scope=1:1..1:18 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:18 anchor=null attributes={} children=2
+    ├── Subscript scope=1:1..1:4 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:3 anchor=null attributes={} literal="Hi" children=0
+    └── Text scope=1:5..1:18 anchor=null attributes={} literal=" Hello, world!" children=0
+````````````````````````````````
+
+```````````````````````````````` example strikethrough
+This ~text~ ~~is~~ ~~~curious~~~.
+.
+Document scope=1:1..1:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:33 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="This " children=0
+    ├── Subscript scope=1:6..1:11 anchor=null attributes={} children=1
+    │   └── Text scope=1:7..1:10 anchor=null attributes={} literal="text" children=0
+    ├── Text scope=1:12..1:12 anchor=null attributes={} literal=" " children=0
+    ├── Strikethrough scope=1:13..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:15..1:16 anchor=null attributes={} literal="is" children=0
+    └── Text scope=1:19..1:33 anchor=null attributes={} literal=" ~~~curious~~~." children=0
+````````````````````````````````
+
+`~` should not be escaped in href — https://github.com/github/markup/issues/311
+
+```````````````````````````````` example
+[x](http://members.aon.at/~nkehrer/ibm_5110/emu5110.html)
+.
+Document scope=1:1..1:57 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:57 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:57 anchor=null attributes={} dest=url("http://members.aon.at/~nkehrer/ibm_5110/emu5110.html") title=null children=1
+        └── Text scope=1:2..1:2 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+Footnotes in tables
+
+```````````````````````````````` example table footnotes
+A footnote in a paragraph[^1]
+
+| Column1   | Column2 |
+| --------- | ------- |
+| foot [^1] | note    |
+
+[^1]: a footnote
+.
+Document scope=1:1..7:16 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:29 anchor=null attributes={} children=2
+│   ├── Text scope=1:1..1:25 anchor=null attributes={} literal="A footnote in a paragraph" children=0
+│   └── Cite scope=1:26..1:29 anchor=null attributes={} children=1
+│       └── Citation scope=1:27..1:28 anchor=null attributes={} referent=footnote(label="1") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+├── Table scope=3:1..5:23 anchor=null attributes={} columns=[none,none] children=2
+│   ├── TableHead children=1
+│   │   └── TableRow scope=3:1..3:23 anchor=null attributes={} children=2
+│   │       ├── TableCell scope=3:2..3:12 anchor=null attributes={} children=1
+│   │       │   └── Text scope=3:3..3:9 anchor=null attributes={} literal="Column1" children=0
+│   │       └── TableCell scope=3:14..3:22 anchor=null attributes={} children=1
+│   │           └── Text scope=3:15..3:21 anchor=null attributes={} literal="Column2" children=0
+│   └── TableBody children=1
+│       └── TableRow scope=5:1..5:23 anchor=null attributes={} children=2
+│           ├── TableCell scope=5:2..5:12 anchor=null attributes={} children=2
+│           │   ├── Text scope=5:3..5:7 anchor=null attributes={} literal="foot " children=0
+│           │   └── Cite scope=5:8..5:11 anchor=null attributes={} children=1
+│           │       └── Citation scope=5:9..5:10 anchor=null attributes={} referent=footnote(label="1") children=0
+│           │           ├── CitationPrefix children=0
+│           │           └── CitationSuffix children=0
+│           └── TableCell scope=5:14..5:22 anchor=null attributes={} children=1
+│               └── Text scope=5:15..5:18 anchor=null attributes={} literal="note" children=0
+└── Footnote scope=7:1..7:16 anchor=null attributes={} label="1" children=1
+    └── Paragraph scope=7:7..7:16 anchor=null attributes={} children=1
+        └── Text scope=7:7..7:16 anchor=null attributes={} literal="a footnote" children=0
+````````````````````````````````
+
+Issue #527 - meta tags in inline contexts
+
+```````````````````````````````` example
+City:
+<span itemprop="contentLocation" itemscope itemtype="https://schema.org/City">
+  <meta itemprop="name" content="Springfield">
+</span>
+.
+Document scope=1:1..4:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..4:7 anchor=null attributes={} children=7
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="City:" children=0
+    ├── SoftBreak scope=1:6..2:0 anchor=null attributes={} children=0
+    ├── HTML scope=2:1..2:78 anchor=null attributes={} literal="<span itemprop=\"contentLocation\" itemscope itemtype=\"https://schema.org/City\">" children=0
+    ├── SoftBreak scope=2:79..3:0 anchor=null attributes={} children=0
+    ├── HTML scope=3:3..3:46 anchor=null attributes={} literal="<meta itemprop=\"name\" content=\"Springfield\">" children=0
+    ├── SoftBreak scope=3:47..4:0 anchor=null attributes={} children=0
+    └── HTML scope=4:1..4:7 anchor=null attributes={} literal="</span>" children=0
+````````````````````````````````
+
+Issue #530 - link parsing corner cases
+
+```````````````````````````````` example
+[a](\ b)
+
+[a](<<b)
+
+[a](<b
+)
+.
+Document scope=1:1..6:1 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:8 anchor=null attributes={} literal="[a](\\ b)" children=0
+├── Paragraph scope=3:1..3:8 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:8 anchor=null attributes={} literal="[a](<<b)" children=0
+└── Paragraph scope=5:1..6:1 anchor=null attributes={} children=3
+    ├── Text scope=5:1..5:6 anchor=null attributes={} literal="[a](<b" children=0
+    ├── SoftBreak scope=5:7..6:0 anchor=null attributes={} children=0
+    └── Text scope=6:1..6:1 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+Issue commonmark#526 - unescaped ( in link title
+
+```````````````````````````````` example
+[link](url ((title))
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="[link](url ((title))" children=0
+````````````````````````````````
+
+Issue commonamrk#517 - script, pre, style close tag without
+opener.
+
+```````````````````````````````` example
+</script>
+
+</pre>
+
+</style>
+.
+Document scope=1:1..5:8 anchor=null attributes={} children=3
+├── HTMLBlock scope=1:1..1:9 anchor=null attributes={} literal="</script>\n" children=0
+├── HTMLBlock scope=3:1..3:6 anchor=null attributes={} literal="</pre>\n" children=0
+└── HTMLBlock scope=5:1..5:8 anchor=null attributes={} literal="</style>\n" children=0
+````````````````````````````````
+
+Issue #289.
+
+```````````````````````````````` example
+[a](<b) c>
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="[a](<b) c>" children=0
+````````````````````````````````
+
+Pull request #128 - Buffer overread in tables extension
+
+```````````````````````````````` example table
+|
+-|
+.
+Document scope=1:1..2:2 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:2 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="|" children=0
+    ├── SoftBreak scope=1:2..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:2 anchor=null attributes={} literal="-|" children=0
+````````````````````````````````
+
+Footnotes may be nested inside other footnotes.
+
+```````````````````````````````` example footnotes
+This is some text. It has a citation.[^citation]
+
+[^another-citation]: My second citation.
+
+[^citation]: This is a long winded parapgraph that also has another citation.[^another-citation]
+.
+Document scope=1:1..5:96 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:48 anchor=null attributes={} children=2
+│   ├── Text scope=1:1..1:37 anchor=null attributes={} literal="This is some text. It has a citation." children=0
+│   └── Cite scope=1:38..1:48 anchor=null attributes={} children=1
+│       └── Citation scope=1:39..1:47 anchor=null attributes={} referent=footnote(label="citation") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+├── Footnote scope=3:1..4:0 anchor=null attributes={} label="another-citation" children=1
+│   └── Paragraph scope=3:22..3:40 anchor=null attributes={} children=1
+│       └── Text scope=3:22..3:40 anchor=null attributes={} literal="My second citation." children=0
+└── Footnote scope=5:1..5:96 anchor=null attributes={} label="citation" children=1
+    └── Paragraph scope=5:14..5:96 anchor=null attributes={} children=2
+        ├── Text scope=5:14..5:77 anchor=null attributes={} literal="This is a long winded parapgraph that also has another citation." children=0
+        └── Cite scope=5:78..5:96 anchor=null attributes={} children=1
+            └── Citation scope=5:79..5:95 anchor=null attributes={} referent=footnote(label="another-citation") children=0
+                ├── CitationPrefix children=0
+                └── CitationSuffix children=0
+````````````````````````````````
+
+Footnotes are similar to, but should not be confused with, link references
+
+```````````````````````````````` example footnotes
+This is some text. It has two footnotes references, side-by-side without any spaces,[^footnote1][^footnote2] which are definitely not link references.
+
+[^footnote1]: Hello.
+
+[^footnote2]: Goodbye.
+.
+Document scope=1:1..5:22 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:150 anchor=null attributes={} children=4
+│   ├── Text scope=1:1..1:84 anchor=null attributes={} literal="This is some text. It has two footnotes references, side-by-side without any spaces," children=0
+│   ├── Cite scope=1:85..1:96 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:86..1:95 anchor=null attributes={} referent=footnote(label="footnote1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Cite scope=1:97..1:108 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:98..1:107 anchor=null attributes={} referent=footnote(label="footnote2") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:109..1:150 anchor=null attributes={} literal=" which are definitely not link references." children=0
+├── Footnote scope=3:1..4:0 anchor=null attributes={} label="footnote1" children=1
+│   └── Paragraph scope=3:15..3:20 anchor=null attributes={} children=1
+│       └── Text scope=3:15..3:20 anchor=null attributes={} literal="Hello." children=0
+└── Footnote scope=5:1..5:22 anchor=null attributes={} label="footnote2" children=1
+    └── Paragraph scope=5:15..5:22 anchor=null attributes={} children=1
+        └── Text scope=5:15..5:22 anchor=null attributes={} literal="Goodbye." children=0
+````````````````````````````````
+
+Footnotes may begin with or have a 'w' or a '_' in their reference label.
+
+```````````````````````````````` example footnotes autolink
+This is some text. Sometimes the autolinker splits up text into multiple nodes, hoping it will find a hyperlink, so this text has a footnote whose reference label begins with a `w`.[^widely-cited]
+
+It has another footnote that contains many different characters (the autolinker was also breaking on `_`).[^sphinx-of-black-quartz_judge-my-vow-0123456789]
+
+[^sphinx-of-black-quartz_judge-my-vow-0123456789]: so does this.
+
+[^widely-cited]: this renders properly.
+.
+Document scope=1:1..7:39 anchor=null attributes={} children=4
+├── Paragraph scope=1:1..1:196 anchor=null attributes={} children=4
+│   ├── Text scope=1:1..1:177 anchor=null attributes={} literal="This is some text. Sometimes the autolinker splits up text into multiple nodes, hoping it will find a hyperlink, so this text has a footnote whose reference label begins with a " children=0
+│   ├── Code scope=1:178..1:180 anchor=null attributes={} literal="w" children=0
+│   ├── Text scope=1:181..1:181 anchor=null attributes={} literal="." children=0
+│   └── Cite scope=1:182..1:196 anchor=null attributes={} children=1
+│       └── Citation scope=1:183..1:195 anchor=null attributes={} referent=footnote(label="widely-cited") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+├── Paragraph scope=3:1..3:155 anchor=null attributes={} children=4
+│   ├── Text scope=3:1..3:101 anchor=null attributes={} literal="It has another footnote that contains many different characters (the autolinker was also breaking on " children=0
+│   ├── Code scope=3:102..3:104 anchor=null attributes={} literal="_" children=0
+│   ├── Text scope=3:105..3:106 anchor=null attributes={} literal=")." children=0
+│   └── Cite scope=3:107..3:155 anchor=null attributes={} children=1
+│       └── Citation scope=3:108..3:154 anchor=null attributes={} referent=footnote(label="sphinx-of-black-quartz_judge-my-vow-0123456789") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+├── Footnote scope=5:1..6:0 anchor=null attributes={} label="sphinx-of-black-quartz_judge-my-vow-0123456789" children=1
+│   └── Paragraph scope=5:52..5:64 anchor=null attributes={} children=1
+│       └── Text scope=5:52..5:64 anchor=null attributes={} literal="so does this." children=0
+└── Footnote scope=7:1..7:39 anchor=null attributes={} label="widely-cited" children=1
+    └── Paragraph scope=7:18..7:39 anchor=null attributes={} children=1
+        └── Text scope=7:18..7:39 anchor=null attributes={} literal="this renders properly." children=0
+````````````````````````````````
+
+Footnotes interacting with strikethrough should not lead to a use-after-free.
+Since Step 9a nothing defines `_a_`, so this is not a footnote call at all: the
+brackets are an unmatched `[`, and the emphasis the core parser built inside
+them stays. Upstream flattens the whole span into one literal, which is the
+registered `footnote-failed-call-interior` divergence.
+
+```````````````````````````````` example footnotes autolink strikethrough table
+|Tot.....[^_a_]|
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:11 anchor=null attributes={} literal="|Tot.....[^" children=0
+    ├── Emphasis scope=1:12..1:14 anchor=null attributes={} children=1
+    │   └── Text scope=1:13..1:13 anchor=null attributes={} literal="a" children=0
+    └── Text scope=1:15..1:16 anchor=null attributes={} literal="]|" children=0
+````````````````````````````````
+
+Footnotes interacting with strikethrough should not lead to a use-after-free, pt2.
+Same rule as above, with a strikethrough as the interior.
+
+```````````````````````````````` example footnotes autolink strikethrough table
+[^~~is~~1]
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="[^" children=0
+    ├── Strikethrough scope=1:3..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:5..1:6 anchor=null attributes={} literal="is" children=0
+    └── Text scope=1:9..1:10 anchor=null attributes={} literal="1]" children=0
+````````````````````````````````
+
+Adjacent unused footnote definitions should not lead to a use after free -- and
+since Step 9a they are KEPT rather than dropped, so this example also pins that
+a definition nothing refers to is still a node, and that a definition written
+inside another one stays inside it.
+
+```````````````````````````````` example footnotes autolink strikethrough table
+Hello world
+
+
+[^a]:[^b]:
+.
+Document scope=1:1..4:10 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:11 anchor=null attributes={} literal="Hello world" children=0
+└── Footnote scope=4:1..4:10 anchor=null attributes={} label="a" children=1
+    └── Footnote scope=4:6..4:10 anchor=null attributes={} label="b" children=0
+````````````````````````````````
+
+Issue #424 - emphasis before links
+
+```````````````````````````````` example
+*text* [link](#section)
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:23 anchor=null attributes={} children=3
+    ├── Emphasis scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:5 anchor=null attributes={} literal="text" children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal=" " children=0
+    └── Link scope=1:8..1:23 anchor=null attributes={} dest=url("#section") title=null children=1
+        └── Text scope=1:9..1:12 anchor=null attributes={} literal="link" children=0
+````````````````````````````````
+
+A footnote call whose label holds a superscript's carets releases the
+label's nodes from the first one after its opener: closing the call's
+delimiters wraps `^a^` in a Superscript, so the node that began the label
+is no longer the opener's next, and releasing from it freed the
+Superscript's children twice.
+
+```````````````````````````````` example footnotes
+[^a^b]
+
+[^a^b]: o
+.
+Document scope=1:1..3:9 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+│   └── Cite scope=1:1..1:6 anchor=null attributes={} children=1
+│       └── Citation scope=1:2..1:5 anchor=null attributes={} referent=footnote(label="a^b") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Footnote scope=3:1..3:9 anchor=null attributes={} label="a^b" children=1
+    └── Paragraph scope=3:9..3:9 anchor=null attributes={} children=1
+        └── Text scope=3:9..3:9 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+A footnote call whose label crosses a line ending keeps its bytes
+
+```````````````````````````````` example footnotes
+x[^a
+b] tail
+.
+Document scope=1:1..2:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="x[^a" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:7 anchor=null attributes={} literal="b] tail" children=0
+````````````````````````````````
+
+An entity-spelled caret is read out of the source, not out of a freed node.
+Recognition is a question about the SOURCE, so this opens no call at all and the
+entity simply decodes; before 0a.9 it opened one and came back as
+`x [^Hat;abcdefghij] y`, with the caret invented and the entity's own bytes left
+in the label.
+
+```````````````````````````````` example footnotes
+x [&Hat;abcdefghij] y
+
+[^z]: note
+.
+Document scope=1:1..3:10 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:21 anchor=null attributes={} literal="x [^abcdefghij] y" children=0
+└── Footnote scope=3:1..3:10 anchor=null attributes={} label="z" children=1
+    └── Paragraph scope=3:7..3:10 anchor=null attributes={} children=1
+        └── Text scope=3:7..3:10 anchor=null attributes={} literal="note" children=0
+````````````````````````````````
+
+An escaped caret opens no call and does not manufacture a closing bracket. `\^`
+is an escaped punctuation character, so the text is one caret; before 0a.9 this
+came back as `[^^abc] x`, with a second caret invented, and before 0a.2 as
+`[^abc]] x`, with a bracket nobody wrote.
+
+```````````````````````````````` example footnotes
+[\^abc] x
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="[^abc] x" children=0
+````````````````````````````````
+
+Recognition depends on the raw source byte and on nothing else, and a matching
+definition does not change that. This is the 432-case matrix reduced: six caret
+spellings against one label, with the definition present. Only the raw caret is
+a call, so exactly one Cite appears and the definition resolves to
+it; the other five decode to the identical text and open nothing. The six are
+separate paragraphs rather than one, so the example adds no unrelated
+positionless SoftBreak scope.
+
+The full matrix is six caret spellings x eight labels x three tails x three
+definition contexts. 360 of the 432 move at 0a.9, and the split is exactly the
+caret: all 72 raw-caret cases are untouched, and all 72 of each of the five
+other spellings move. The label and tail dimensions never affect the decision,
+which is why the fixture drops them.
+
+```````````````````````````````` example footnotes
+a[^n] b
+
+a[\^n] b
+
+a[&#94;n] b
+
+a[&#x5E;n] b
+
+a[&#x5e;n] b
+
+a[&Hat;n] b
+
+[^n]: note
+.
+Document scope=1:1..13:10 anchor=null attributes={} children=7
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+│   ├── Cite scope=1:2..1:5 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:3..1:4 anchor=null attributes={} referent=footnote(label="n") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:6..1:7 anchor=null attributes={} literal=" b" children=0
+├── Paragraph scope=3:1..3:8 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:8 anchor=null attributes={} literal="a[^n] b" children=0
+├── Paragraph scope=5:1..5:11 anchor=null attributes={} children=1
+│   └── Text scope=5:1..5:11 anchor=null attributes={} literal="a[^n] b" children=0
+├── Paragraph scope=7:1..7:12 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:12 anchor=null attributes={} literal="a[^n] b" children=0
+├── Paragraph scope=9:1..9:12 anchor=null attributes={} children=1
+│   └── Text scope=9:1..9:12 anchor=null attributes={} literal="a[^n] b" children=0
+├── Paragraph scope=11:1..11:11 anchor=null attributes={} children=1
+│   └── Text scope=11:1..11:11 anchor=null attributes={} literal="a[^n] b" children=0
+└── Footnote scope=13:1..13:10 anchor=null attributes={} label="n" children=1
+    └── Paragraph scope=13:7..13:10 anchor=null attributes={} children=1
+        └── Text scope=13:7..13:10 anchor=null attributes={} literal="note" children=0
+````````````````````````````````
+
+A footnote definition nested inside a duplicate of itself keeps both
+
+```````````````````````````````` example footnotes
+Ref [^dup].
+
+[^dup]: OUTER opens first
+
+    [^dup]: INNER closes first
+.
+Document scope=1:1..5:30 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:4 anchor=null attributes={} literal="Ref " children=0
+│   ├── Cite scope=1:5..1:10 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:6..1:9 anchor=null attributes={} referent=footnote(label="dup") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:11..1:11 anchor=null attributes={} literal="." children=0
+└── Footnote scope=3:1..5:30 anchor=null attributes={} label="dup" children=2
+    ├── Paragraph scope=3:9..3:25 anchor=null attributes={} children=1
+    │   └── Text scope=3:9..3:25 anchor=null attributes={} literal="OUTER opens first" children=0
+    └── Footnote scope=5:5..5:30 anchor=null attributes={} label="dup" children=1
+        └── Paragraph scope=5:13..5:30 anchor=null attributes={} children=1
+            └── Text scope=5:13..5:30 anchor=null attributes={} literal="INNER closes first" children=0
+````````````````````````````````
+
+An autolink inside a block quote contains its own text. Its columns used to
+come from a raw subject-buffer offset with neither the container's block offset
+nor the line's column offset added, so the Link and the Text it holds were
+computed in two different coordinate spaces and the child escaped the parent.
+cmark-gfm reports the same wrong columns, so upstream sourcepos cannot be the
+oracle here.
+
+```````````````````````````````` example autolink
+> see <https://x.example/> ok
+.
+Document scope=1:1..1:29 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:29 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..1:29 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:6 anchor=null attributes={} literal="see " children=0
+        ├── Link scope=1:7..1:26 anchor=null attributes={} dest=url("https://x.example/") title=null children=1
+        │   └── Text scope=1:8..1:25 anchor=null attributes={} literal="https://x.example/" children=0
+        └── Text scope=1:27..1:29 anchor=null attributes={} literal=" ok" children=0
+````````````````````````````````
+
+The same defect on a continuation line, where the missing term is the column
+offset rather than the block offset.
+
+```````````````````````````````` example autolink
+lead
+see <https://x.example/> ok
+.
+Document scope=1:1..2:27 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:27 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="lead" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:4 anchor=null attributes={} literal="see " children=0
+    ├── Link scope=2:5..2:24 anchor=null attributes={} dest=url("https://x.example/") title=null children=1
+    │   └── Text scope=2:6..2:23 anchor=null attributes={} literal="https://x.example/" children=0
+    └── Text scope=2:25..2:27 anchor=null attributes={} literal=" ok" children=0
+````````````````````````````````
+
+THIS EXAMPLE PINS A DEFECT (D27), and the row below is the wrong answer.
+
+A node's scope covers its literal: `a <b c> d` gives `HTML scope=1:3..1:7` for
+five bytes of tag. When the same tag crosses a line ending the end column is one
+short — `2:1` below, where the `>` is at column 2 — so the closing byte belongs
+to no node while the text after it is placed correctly at `2:3`. The cause is
+the span handed to `adjust_subj_node_newlines`: raw HTML passes `matchlen` with
+an `extra` of 1, which omits the tag's last byte from the newline count, and the
+same `extra` makes the following node's column right. cmark-gfm is wrong the
+same way, so fixing it is a deliberate divergence and belongs to Step 8's
+position model, not to a defect commit that would have to decide it in passing.
+Unpinning this row is that step's gate.
+
+```````````````````````````````` example
+a <b
+c> d
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:4 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── HTML scope=1:3..2:2 anchor=null attributes={} literal="<b\nc>" children=0
+    └── Text scope=2:3..2:4 anchor=null attributes={} literal=" d" children=0
+````````````````````````````````
+
+A code span that crosses a line ending inside a block quote ends at a column of
+the SOURCE line, not of the container's stripped content. `since_newline` counts
+from the start of the content, which begins at column 3 here, so the block
+offset has to be added back. Without it the span ends at 2:1 and every gate in
+this repository stays green, which is why this example exists.
+
+```````````````````````````````` example
+> a `x
+> y` b
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:4 anchor=null attributes={} literal="a " children=0
+        ├── Code scope=1:5..2:4 anchor=null attributes={} literal="x y" children=0
+        └── Text scope=2:5..2:6 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+A definition's title candidate followed by non-whitespace is un-read: the
+rewind puts the position back before it, the bytes stay paragraph text, and the
+definition has no title. The scanned chunk used to go into the reference map
+anyway, so a reference to the label resolved with a title the definition does
+not have — and the same bytes were stated twice, once as prose and once as a
+title. The CommonMark specification's own prose for this construct says "this
+is a link reference definition, but it has no title". cmark-gfm keeps the
+title; that divergence is registered as `refdef-title-rewind`.
+
+The first paragraph's position is D18: the definition was consumed off its
+front, and it used to keep the definition's line and column. 0a.12 fixed the
+line and left the column to Q22, which requirement 10 then answered from the
+content-to-source map. NEITHER ROW MOVED THERE, and this paragraph used to
+predict that both would: the definition's line and the surviving line have the
+same stripped prefix here, so the column D18 declined to touch was already
+right. The input that separates them is the last example in this file, and it
+had to be written because no existing one could tell the two rules apart.
+
+```````````````````````````````` example
+[foo]: /url
+"title" ok
+
+[foo]
+.
+Document scope=1:1..4:5 anchor=null attributes={} children=3
+├── Reference scope=1:1..1:11 anchor=null attributes={} label="foo" dest=url("/url") title=null children=0
+├── Paragraph scope=2:1..2:10 anchor=null attributes={} children=1
+│   └── Text scope=2:1..2:10 anchor=null attributes={} literal="\"title\" ok" children=0
+└── Paragraph scope=4:1..4:5 anchor=null attributes={} children=1
+    └── Link scope=4:1..4:5 anchor=null attributes={} dest=reference("foo") title=null children=1
+        └── Text scope=4:2..4:4 anchor=null attributes={} literal="foo" children=0
+````````````````````````````````
+
+A link begins at its own opening bracket. It used to take its start line from
+the CLOSING bracket, so a link whose label crosses a line ending began after its
+own first child — `Link 2:1..2:6` around a `Text` at `1:2`. That half of D19 has
+no other witness in this repository: reverting it alone leaves `correctness`
+67/67 and all three position oracles green, and only this example plus
+`scripts/audit-scope-containment.mjs`'s sibling/parent rule catches it.
+
+```````````````````````````````` example
+[a
+b](/u) tail
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:11 anchor=null attributes={} children=2
+    ├── Link scope=1:1..2:6 anchor=null attributes={} dest=url("/u") title=null children=3
+    │   ├── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    │   ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+    │   └── Text scope=2:1..2:1 anchor=null attributes={} literal="b" children=0
+    └── Text scope=2:7..2:11 anchor=null attributes={} literal=" tail" children=0
+````````````````````````````````
+
+A reference definition consumed off the front of a paragraph leaves the
+paragraph starting on a later line — and, where the surviving line's stripped
+prefix differs from the definition's, in a different column. D18 corrected the
+line and left the column with a note that it was right in every corpus case,
+which was true and is why nothing here caught it: this input is the missing
+one. Lazily continuing a block quote strips two bytes from the definition's
+line and none from the paragraph's, so the paragraph used to begin at column 3
+of a line whose first byte is at column 1 — starting after its own only child,
+which `scripts/audit-scope-containment.mjs` also sees. Requirement 10 answers
+both coordinates from the content-to-source map instead of counting line
+endings and leaving the column alone.
+
+```````````````````````````````` example
+> [a]: /x
+bar
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:3 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Reference scope=1:3..1:9 anchor=null attributes={} label="a" dest=url("/x") title=null children=0
+    └── Paragraph scope=2:1..2:3 anchor=null attributes={} children=1
+        └── Text scope=2:1..2:3 anchor=null attributes={} literal="bar" children=0
+````````````````````````````````
+
+Two link reference definitions in one paragraph, the second one indented. The
+indentation ahead of a definition's opening bracket belongs to the block's
+PARENT, which is where the FIRST line's indentation already went, before the
+block existed to claim it. Giving it to either definition puts a region outside
+its owner's scope — before the second one's bracket, after the first one's last
+byte — and `scripts/audit-concrete-records.mjs` says so. NOTHING ELSE DOES:
+with the rule reversed, `correctness` reads 69/69 and every ledger holds,
+because no other fixture has two definitions in one paragraph with the second
+one indented.
+
+```````````````````````````````` example
+  [a]: /1
+  [b]: /2
+.
+Document scope=1:1..2:9 anchor=null attributes={} children=2
+├── Reference scope=1:3..1:9 anchor=null attributes={} label="a" dest=url("/1") title=null children=0
+└── Reference scope=2:3..2:9 anchor=null attributes={} label="b" dest=url("/2") title=null children=0
+````````````````````````````````
+
+Three link reference definitions and a paragraph, all in ONE region. Regions
+are laid down left to right and merged when owner, role and cursor line up, so
+consecutive unindented definitions with prose after them are a SINGLE region
+that has to be cut into four. The cut is counted first, the array grown once
+and the surviving rows right-aligned inside the window they will occupy, so the
+forward fill can never overtake its own source; dropping the right-alignment
+SEGFAULTS on this input. No other fixture reaches the arithmetic: every other
+multi-definition case in this repository indents at least one of them, and an
+indent breaks the merge.
+
+```````````````````````````````` example
+[a]: /1
+[b]: /2
+[c]: /3
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=4
+├── Reference scope=1:1..1:7 anchor=null attributes={} label="a" dest=url("/1") title=null children=0
+├── Reference scope=2:1..2:7 anchor=null attributes={} label="b" dest=url("/2") title=null children=0
+├── Reference scope=3:1..3:7 anchor=null attributes={} label="c" dest=url("/3") title=null children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+A LABEL DEFINED TWICE. The first definition wins the label and the second one
+defines nothing. Neither leaves a node: a definition is consumed into the
+parser's map, which owns the winning destination once, and the occurrence is
+the `Link` that map names. Records are linked newest-first and the index is
+built by replacing as it walks, so this fixture is what pins that the loser
+cannot displace the winner.
+
+```````````````````````````````` example
+[a]: /1
+[a]: /2
+
+[a]
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=3
+├── Reference scope=1:1..1:7 anchor=null attributes={} label="a" dest=url("/1") title=null children=0
+├── Reference scope=2:1..2:7 anchor=null attributes={} label="a" dest=url("/2") title=null children=0
+└── Paragraph scope=4:1..4:3 anchor=null attributes={} children=1
+    └── Link scope=4:1..4:3 anchor=null attributes={} dest=reference("a") title=null children=1
+        └── Text scope=4:2..4:2 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+AN UNRESOLVED FULL REFERENCE AND A NON-MATCHING TABLE DELIMITER STAY AS PROSE.
+Neither near-match creates a partial node or a second recovery representation.
+
+```````````````````````````````` example
+see [x][nope] here
+| a | b |
+| --- |
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:7 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:18 anchor=null attributes={} literal="see [x][nope] here" children=0
+    ├── SoftBreak scope=1:19..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:9 anchor=null attributes={} literal="| a | b |" children=0
+    ├── SoftBreak scope=2:10..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:7 anchor=null attributes={} literal="| --- |" children=0
+````````````````````````````````
+
+REQUIREMENT 14, EVERY ARM OF IT ON ONE PAGE. `null` means the source did not
+write this and `""` means it wrote it and it was empty, and before Step 14 the
+two shared one representation -- a chunk with a NULL pointer -- which three
+separate reads then folded. The corpus could see almost none of it: one
+`title=""` row existed in the whole repository and it was in a canonical-AST
+fixture, `source=""` appeared nowhere, and `destination=null` was what the dump
+printed for `[a]()`.
+
+A destination is REQUIRED (Q26): the empty parentheses ARE the destination the
+author wrote. A title is OPTIONAL and both answers are reachable. No external
+parity oracle can see any of this -- `scripts/lib/upstream-cmark.mjs` folds `""`
+to `null` on both sides before comparing, for every field but `literal` -- so
+these rows are the only gate there is.
+
+```````````````````````````````` example
+[a]() [b](<>) [c](/u) [d](/u "") [e](/u "t")
+
+![f]() ![g](<>) ![h](/s "") ![i](/s "t")
+
+[j]: <>
+[k]: <> ""
+[l]: /u "t"
+.
+Document scope=1:1..7:11 anchor=null attributes={} children=5
+├── Paragraph scope=1:1..1:44 anchor=null attributes={} children=9
+│   ├── Link scope=1:1..1:5 anchor=null attributes={} dest=url("") title=null children=1
+│   │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+│   ├── Text scope=1:6..1:6 anchor=null attributes={} literal=" " children=0
+│   ├── Link scope=1:7..1:13 anchor=null attributes={} dest=url("") title=null children=1
+│   │   └── Text scope=1:8..1:8 anchor=null attributes={} literal="b" children=0
+│   ├── Text scope=1:14..1:14 anchor=null attributes={} literal=" " children=0
+│   ├── Link scope=1:15..1:21 anchor=null attributes={} dest=url("/u") title=null children=1
+│   │   └── Text scope=1:16..1:16 anchor=null attributes={} literal="c" children=0
+│   ├── Text scope=1:22..1:22 anchor=null attributes={} literal=" " children=0
+│   ├── Link scope=1:23..1:32 anchor=null attributes={} dest=url("/u") title="" children=1
+│   │   └── Text scope=1:24..1:24 anchor=null attributes={} literal="d" children=0
+│   ├── Text scope=1:33..1:33 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=1:34..1:44 anchor=null attributes={} dest=url("/u") title="t" children=1
+│       └── Text scope=1:35..1:35 anchor=null attributes={} literal="e" children=0
+├── Paragraph scope=3:1..3:40 anchor=null attributes={} children=7
+│   ├── Embed scope=3:1..3:6 anchor=null attributes={} dest=url("") title=null dimensions=null children=1
+│   │   └── Text scope=3:3..3:3 anchor=null attributes={} literal="f" children=0
+│   ├── Text scope=3:7..3:7 anchor=null attributes={} literal=" " children=0
+│   ├── Embed scope=3:8..3:15 anchor=null attributes={} dest=url("") title=null dimensions=null children=1
+│   │   └── Text scope=3:10..3:10 anchor=null attributes={} literal="g" children=0
+│   ├── Text scope=3:16..3:16 anchor=null attributes={} literal=" " children=0
+│   ├── Embed scope=3:17..3:27 anchor=null attributes={} dest=url("/s") title="" dimensions=null children=1
+│   │   └── Text scope=3:19..3:19 anchor=null attributes={} literal="h" children=0
+│   ├── Text scope=3:28..3:28 anchor=null attributes={} literal=" " children=0
+│   └── Embed scope=3:29..3:40 anchor=null attributes={} dest=url("/s") title="t" dimensions=null children=1
+│       └── Text scope=3:31..3:31 anchor=null attributes={} literal="i" children=0
+├── Reference scope=5:1..5:7 anchor=null attributes={} label="j" dest=url("") title=null children=0
+├── Reference scope=6:1..6:10 anchor=null attributes={} label="k" dest=url("") title="" children=0
+└── Reference scope=7:1..7:11 anchor=null attributes={} label="l" dest=url("/u") title="t" children=0
+````````````````````````````````
+
+The autolink scanner owns a colon that an address follows, so the text
+directive cannot split `mailto:x@y.z` or `at:x@y.z`; it claims only the
+colon, so the address bytes still go through the base scanner and an
+emphasis inside a link's address survives, exactly as cmark-gfm parses it.
+Inside a link nothing is linked; outside one the whole spelling is.
+
+```````````````````````````````` example autolink directive
+[foo:_x_@y.z](u) and [mailto:x@y.z](u)
+
+Email me at:x@y.z or mailto:x@y.z, not word:name@nodot.
+.
+Document scope=1:1..3:55 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:38 anchor=null attributes={} children=3
+│   ├── Link scope=1:1..1:16 anchor=null attributes={} dest=url("u") title=null children=3
+│   │   ├── Text scope=1:2..1:5 anchor=null attributes={} literal="foo:" children=0
+│   │   ├── Emphasis scope=1:6..1:8 anchor=null attributes={} children=1
+│   │   │   └── Text scope=1:7..1:7 anchor=null attributes={} literal="x" children=0
+│   │   └── Text scope=1:9..1:12 anchor=null attributes={} literal="@y.z" children=0
+│   ├── Text scope=1:17..1:21 anchor=null attributes={} literal=" and " children=0
+│   └── Link scope=1:22..1:38 anchor=null attributes={} dest=url("u") title=null children=1
+│       └── Text scope=1:23..1:34 anchor=null attributes={} literal="mailto:x@y.z" children=0
+└── Paragraph scope=3:1..3:55 anchor=null attributes={} children=5
+    ├── Text scope=3:1..3:12 anchor=null attributes={} literal="Email me at:" children=0
+    ├── Link scope=3:13..3:17 anchor=null attributes={} dest=url("mailto:x@y.z") title=null children=1
+    │   └── Text scope=3:13..3:17 anchor=null attributes={} literal="x@y.z" children=0
+    ├── Text scope=3:18..3:21 anchor=null attributes={} literal=" or " children=0
+    ├── Link scope=3:22..3:33 anchor=null attributes={} dest=url("mailto:x@y.z") title=null children=1
+    │   └── Text scope=3:22..3:33 anchor=null attributes={} literal="mailto:x@y.z" children=0
+    └── Text scope=3:34..3:55 anchor=null attributes={} literal=", not word:name@nodot." children=0
+````````````````````````````````
+
+Whitespace follows the text of CommonMark 0.31.2, where cmark does not.
+
+Only spaces, tabs and one line ending separate the parts of an inline link;
+the vertical tab between two line endings is text.
+
+```````````````````````````````` example
+[a](
+
+/u)
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:3 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="[a](" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="\u000b" children=0
+    ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:3 anchor=null attributes={} literal="/u)" children=0
+````````````````````````````````
+
+A pointy destination keeps the spaces it encloses.
+
+```````````````````````````````` example
+[a](< u >)
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:10 anchor=null attributes={} dest=url(" u ") title=null children=1
+        └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+An unbracketed destination includes no ASCII control character.
+
+```````````````````````````````` example
+[a](/ux)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="[a](/u\u0001x)" children=0
+````````````````````````````````
+
+DEL is an ASCII control character too.
+
+```````````````````````````````` example
+[a](/ux)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="[a](/ux)" children=0
+````````````````````````````````
+
+A backslash before a line ending does not escape it, so the pointy
+destination contains a line ending.
+
+```````````````````````````````` example
+[a](<b\
+c>)
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="[a](<b" children=0
+    ├── LineBreak scope=1:7..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:3 anchor=null attributes={} literal="c>)" children=0
+````````````````````````````````
+
+A vertical tab does not collapse into a label's whitespace.
+
+```````````````````````````````` example
+[ab]
+
+[a b]: /u
+.
+Document scope=1:1..3:9 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:5 anchor=null attributes={} literal="[a\u000bb]" children=0
+└── Reference scope=3:1..3:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+````````````````````````````````
+
+A list marker must be followed by a space, a tab or the end of the line.
+
+```````````````````````````````` example
+-item
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="-\u000bitem" children=0
+````````````````````````````````
+
+An attribute is separated from a tag name by spaces, tabs and up to one
+line ending, not by a vertical tab.
+
+```````````````````````````````` example
+<spanclass="x">
+
+a <spanclass="x"> b
+.
+Document scope=1:1..3:20 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:16 anchor=null attributes={} literal="<span\u000bclass=\"x\">" children=0
+└── Paragraph scope=3:1..3:20 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:20 anchor=null attributes={} literal="a <span\u000bclass=\"x\"> b" children=0
+````````````````````````````````
+
+An HTML block's tag name must be followed by a space, a tab, the end of the
+line, `>` or `/>`.
+
+```````````````````````````````` example
+<prex>
+foo
+
+<divx>
+foo
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..2:3 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:7 anchor=null attributes={} literal="<pre\u000bx>" children=0
+│   ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+│   └── Text scope=2:1..2:3 anchor=null attributes={} literal="foo" children=0
+└── Paragraph scope=4:1..5:3 anchor=null attributes={} children=3
+    ├── Text scope=4:1..4:7 anchor=null attributes={} literal="<div\fx>" children=0
+    ├── SoftBreak scope=4:8..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:3 anchor=null attributes={} literal="foo" children=0
+````````````````````````````````
+
+A tag opens an HTML block of type 7 only when spaces or tabs alone follow it.
+
+```````````````````````````````` example
+<a>
+foo
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=4
+    ├── HTML scope=1:1..1:3 anchor=null attributes={} literal="<a>" children=0
+    ├── Text scope=1:4..1:4 anchor=null attributes={} literal="\f" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:3 anchor=null attributes={} literal="foo" children=0
+````````````````````````````````
+
+An absolute URI includes no ASCII control character.
+
+```````````````````````````````` example
+<ab:cd>
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="<ab:cd>" children=0
+````````````````````````````````
+
+The info string is trimmed of spaces and tabs before its references are
+decoded.
+
+```````````````````````````````` example
+```&#32;js
+code
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=" js" language="js" literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+A table header row that reads as a reference definition is the header as
+written: changing a paragraph into a table cuts nothing off its front.
+
+```````````````````````````````` example table
+[a]: /u|b
+-|-
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Table scope=1:1..2:3 anchor=null attributes={} columns=[none,none] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:9 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:1..1:7 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:7 anchor=null attributes={} literal="[a]: /u" children=0
+    │       └── TableCell scope=1:9..1:9 anchor=null attributes={} children=1
+    │           └── Text scope=1:9..1:9 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+A block quote or list item that starts after a paragraph closes the
+paragraph before it: its first line may be indented code.
+
+```````````````````````````````` example
+c
+>     o
+.
+Document scope=1:1..2:7 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="c" children=0
+└── Callout scope=2:1..2:7 anchor=null attributes={} variant=null collapsed=null children=1
+    └── CodeBlock scope=2:7..2:7 anchor=null attributes={} info=null language=null literal="o\n" fenced=false closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example
+)
+1.     e
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal=")" children=0
+└── List scope=2:1..2:8 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=1
+    └── ListItem scope=2:1..2:8 anchor=null attributes={} status=null children=1
+        └── CodeBlock scope=2:8..2:8 anchor=null attributes={} info=null language=null literal="e\n" fenced=false closed=true children=0
+````````````````````````````````
+
+A new container after a paragraph may hold an empty list item.
+
+```````````````````````````````` example
+a
+> +
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+└── Callout scope=2:1..2:3 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=2:3..2:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        └── ListItem scope=2:3..2:3 anchor=null attributes={} status=null children=0
+````````````````````````````````
+
+A lazy line continues the paragraph of a list item, even one that could
+start HTML.
+
+```````````````````````````````` example
++ t
+<
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── List scope=1:1..2:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..2:1 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..2:1 anchor=null attributes={} children=3
+            ├── Text scope=1:3..1:3 anchor=null attributes={} literal="t" children=0
+            ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
+            └── Text scope=2:1..2:1 anchor=null attributes={} literal="<" children=0
+````````````````````````````````
+
+A setext heading in a block quote is closed: the line after it is no lazy
+continuation.
+
+```````````````````````````````` example
+>r
+>=
+a
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:2 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Heading scope=1:2..2:2 anchor=null attributes={} level=1 children=1
+│       └── Text scope=1:2..1:2 anchor=null attributes={} literal="r" children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+An unclosed fence holds the lines its containers go on to, an empty last
+one included.
+
+```````````````````````````````` example
+```
+
+.
+Document scope=1:1..2:0 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..2:0 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+````````````````````````````````
+
+```````````````````````````````` example
+- a
+- ```
+  b
+
+
+- c
+.
+Document scope=1:1..6:3 anchor=null attributes={} children=1
+└── List scope=1:1..6:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=3
+    ├── ListItem scope=1:1..1:3 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:3..1:3 anchor=null attributes={} children=1
+    │       └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    ├── ListItem scope=2:1..5:0 anchor=null attributes={} status=null children=1
+    │   └── CodeBlock scope=2:3..5:0 anchor=null attributes={} info=null language=null literal="b\n\n\n" fenced=true closed=false children=0
+    └── ListItem scope=6:1..6:3 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=6:3..6:3 anchor=null attributes={} children=1
+            └── Text scope=6:3..6:3 anchor=null attributes={} literal="c" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> ```
+>
+x
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── CodeBlock scope=1:3..2:1 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+An email address in a Text whose trailing spaces are trimmed before a line
+ending is placed on its own bytes.
+
+```````````````````````````````` example autolink
+x a@b.c 
+b
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="x " children=0
+    ├── Link scope=1:3..1:7 anchor=null attributes={} dest=url("mailto:a@b.c") title=null children=1
+    │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="a@b.c" children=0
+    ├── SoftBreak scope=1:9..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+At a second `@` the address is read anew from the first: the text between
+the two is its local part.
+
+An extended email autolink's domain has at least one period (GFM 6.9).
+
+```````````````````````````````` example autolink
+r@b.c@d.e
+
+d@.b@a
+.
+Document scope=1:1..3:6 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal="r@" children=0
+│   └── Link scope=1:3..1:9 anchor=null attributes={} dest=url("mailto:b.c@d.e") title=null children=1
+│       └── Text scope=1:3..1:9 anchor=null attributes={} literal="b.c@d.e" children=0
+└── Paragraph scope=3:1..3:6 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:6 anchor=null attributes={} literal="d@.b@a" children=0
+````````````````````````````````
+
+An extended autolink ends at whitespace, a space, a tab or a line ending,
+not at other Unicode whitespace.
+
+```````````````````````````````` example autolink
+www.a.b/x y
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:13 anchor=null attributes={} dest=url("http://www.a.b/x y") title=null children=1
+        └── Text scope=1:1..1:13 anchor=null attributes={} literal="www.a.b/x y" children=0
+````````````````````````````````
+
+An escape or a character reference is text an address is read in.
+
+```````````````````````````````` example autolink
+x \_@b.c a&#64;b.c
+.
+Document scope=1:1..1:18 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:18 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="x " children=0
+    ├── Link scope=1:3..1:8 anchor=null attributes={} dest=url("mailto:_@b.c") title=null children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="_@b.c" children=0
+    ├── Text scope=1:9..1:9 anchor=null attributes={} literal=" " children=0
+    └── Link scope=1:10..1:18 anchor=null attributes={} dest=url("mailto:a@b.c") title=null children=1
+        └── Text scope=1:10..1:18 anchor=null attributes={} literal="a@b.c" children=0
+````````````````````````````````
+
+An `xmpp:` address has a local part.
+
+An `xmpp:` autolink is `xmpp:` before a valid email address, whose local part
+has one or more characters (GFM 6.9).
+
+```````````````````````````````` example autolink
+xmpp:@.o
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="xmpp:@.o" children=0
+````````````````````````````````
+
+A code span opens at each backtick string a later one of its length closes,
+after a longer string that none closes.
+
+A code span begins with a backtick string and ends with the next backtick
+string of equal length (CommonMark 6.1), so `` `r` `` is one.
+
+```````````````````````````````` example
+``u`c`d`r`
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="``u" children=0
+    ├── Code scope=1:4..1:6 anchor=null attributes={} literal="c" children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal="d" children=0
+    └── Code scope=1:8..1:10 anchor=null attributes={} literal="r" children=0
+````````````````````````````````
+
+After a block quote closes, a paragraph it did not hold takes no ordered
+list item that starts at another number than 1.
+
+```````````````````````````````` example
+>
+a
+0)
+.
+Document scope=1:1..3:2 anchor=null attributes={} children=2
+├── Callout scope=1:1..1:1 anchor=null attributes={} variant=null collapsed=null children=0
+└── Paragraph scope=2:1..3:2 anchor=null attributes={} children=3
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:2 anchor=null attributes={} literal="0)" children=0
+````````````````````````````````
+
+A footnote definition's label may hold an opening bracket.
+
+```````````````````````````````` example footnotes
+[^[]: x
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Footnote scope=1:1..1:7 anchor=null attributes={} label="[" children=1
+    └── Paragraph scope=1:7..1:7 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:7 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+A first cell no divider opens starts after the whitespace before it.
+
+```````````````````````````````` example table
+ a|b
+-|-
+ c
+.
+Document scope=1:1..3:2 anchor=null attributes={} children=1
+└── Table scope=1:2..3:2 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:2..1:4 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:2 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=1:4..1:4 anchor=null attributes={} children=1
+    │           └── Text scope=1:4..1:4 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:2..3:2 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:2 anchor=null attributes={} children=1
+            │   └── Text scope=3:2..3:2 anchor=null attributes={} literal="c" children=0
+            └── TableCell scope=3:2..3:2 anchor=null attributes={} children=0
+````````````````````````````````
+
+A Text after an address keeps the whitespace before its line ending in its
+scope.
+
+```````````````````````````````` example autolink
+z@b.e]	
+a
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=4
+    ├── Link scope=1:1..1:5 anchor=null attributes={} dest=url("mailto:z@b.e") title=null children=1
+    │   └── Text scope=1:1..1:5 anchor=null attributes={} literal="z@b.e" children=0
+    ├── Text scope=1:6..1:7 anchor=null attributes={} literal="]" children=0
+    ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+A second `@` ends the domain of an address a colon claims.
+
+```````````````````````````````` example autolink directive
+:_@.c@[]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal=":_@.c@[]" children=0
+````````````````````````````````
+
+A last line of only a container prefix is blank: it ends the containers it
+does not continue, and continues no paragraph.
+
+```````````````````````````````` example
+>>t
+>
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Callout scope=1:2..1:3 anchor=null attributes={} variant=null collapsed=null children=1
+        └── Paragraph scope=1:3..1:3 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:3 anchor=null attributes={} literal="t" children=0
+````````````````````````````````
+
+An email autolink's local part may hold `!`.
+
+```````````````````````````````` example
+<!@c>
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:5 anchor=null attributes={} dest=url("mailto:!@c") title=null children=1
+        └── Text scope=1:2..1:4 anchor=null attributes={} literal="!@c" children=0
+````````````````````````````````
+
+A link holds no link: the link inside closes the bracket around it to links.
+
+Links may not contain other links (CommonMark 6.3): the link `[]()` makes the
+bracket before it inactive, so its `]()` is text.
+
+```````````````````````````````` example
+[[]()[]]()
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Link scope=1:2..1:5 anchor=null attributes={} dest=url("") title=null children=0
+    └── Text scope=1:6..1:10 anchor=null attributes={} literal="[]]()" children=0
+````````````````````````````````
+
+A link destination holds a parenthesis only when escaped or in a balanced
+pair (CommonMark 6.3), so `((` makes none and nothing links.
+
+```````````````````````````````` example
+[](( "")
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="[](( \"\")" children=0
+````````````````````````````````
+
+A bare URL's trail is read from its back, as cmark-gfm reads it: a closing
+parenthesis the literal balances stays, with the quote or asterisk before
+it, and a domain with an underscore in its last two segments makes none.
+
+```````````````````````````````` example autolink
+www.(")
+
+www._)
+
+http://🍄(*)
+.
+Document scope=1:1..5:14 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+│   └── Link scope=1:1..1:7 anchor=null attributes={} dest=url("http://www.(\")") title=null children=1
+│       └── Text scope=1:1..1:7 anchor=null attributes={} literal="www.(\")" children=0
+├── Paragraph scope=3:1..3:6 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:6 anchor=null attributes={} literal="www._)" children=0
+└── Paragraph scope=5:1..5:14 anchor=null attributes={} children=1
+    └── Link scope=5:1..5:14 anchor=null attributes={} dest=url("http://🍄(*)") title=null children=1
+        └── Text scope=5:1..5:14 anchor=null attributes={} literal="http://🍄(*)" children=0
+````````````````````````````````
+
+The domain is checked as written, its underscores included, before the
+trail goes: at the end of a paragraph as before a space.
+
+A domain has no underscore in its last two segments (GFM 6.9), and that does
+not depend on where the paragraph ends.
+
+```````````````````````````````` example autolink
+_see http://x.com_
+
+_see http://x.com_ here
+.
+Document scope=1:1..3:23 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:18 anchor=null attributes={} children=1
+│   └── Emphasis scope=1:1..1:18 anchor=null attributes={} children=1
+│       └── Text scope=1:2..1:17 anchor=null attributes={} literal="see http://x.com" children=0
+└── Paragraph scope=3:1..3:23 anchor=null attributes={} children=2
+    ├── Emphasis scope=3:1..3:18 anchor=null attributes={} children=1
+    │   └── Text scope=3:2..3:17 anchor=null attributes={} literal="see http://x.com" children=0
+    └── Text scope=3:19..3:23 anchor=null attributes={} literal=" here" children=0
+````````````````````````````````
+
+A numeric character reference to a control character is that character:
+only U+0000 and invalid code points are U+FFFD (CommonMark 2.5). (A C0
+control would do as well, but cmark's XML, which judges this file, cannot
+carry one.)
+
+```````````````````````````````` example
+&#x7F; &#x80; &#x9F; &#0; &#xD800;
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:34 anchor=null attributes={} literal="   � �" children=0
+````````````````````````````````
+
+A thematic break after a setext heading's underline is a thematic break:
+only a paragraph has an underline.
+
+```````````````````````````````` example
+a
+-
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── Heading scope=1:1..2:1 anchor=null attributes={} level=2 children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+└── ThematicBreak scope=3:1..3:3 anchor=null attributes={} children=0
+````````````````````````````````
+
+A closer that can also open, failing by the rule of three, bounds only the
+searches of closers that can also open, as in cmark 0.31: the last `*`,
+which only closes, still finds the opener before it.
+
+```````````````````````````````` example
+**d*n*r*
+
+*]**=**=**
+.
+Document scope=1:1..3:10 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:8 anchor=null attributes={} children=2
+│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal="*" children=0
+│   └── Emphasis scope=1:2..1:8 anchor=null attributes={} children=3
+│       ├── Text scope=1:3..1:3 anchor=null attributes={} literal="d" children=0
+│       ├── Emphasis scope=1:4..1:6 anchor=null attributes={} children=1
+│       │   └── Text scope=1:5..1:5 anchor=null attributes={} literal="n" children=0
+│       └── Text scope=1:7..1:7 anchor=null attributes={} literal="r" children=0
+└── Paragraph scope=3:1..3:10 anchor=null attributes={} children=2
+    ├── Emphasis scope=3:1..3:9 anchor=null attributes={} children=3
+    │   ├── Text scope=3:2..3:2 anchor=null attributes={} literal="]" children=0
+    │   ├── Strong scope=3:3..3:7 anchor=null attributes={} children=1
+    │   │   └── Text scope=3:5..3:5 anchor=null attributes={} literal="=" children=0
+    │   └── Text scope=3:8..3:8 anchor=null attributes={} literal="=" children=0
+    └── Text scope=3:10..3:10 anchor=null attributes={} literal="*" children=0
+````````````````````````````````
+
+An HTML comment's text is any not holding `-->` (CommonMark 6.6), so
+`<!----->` is a comment holding `-`; and `<!l>` after an unclosed
+comment opener is a declaration.
+
+An HTML comment is `<!--`, text not holding `-->`, and `-->` (CommonMark 6.6),
+so `<!----->` holds `-`; a declaration is `<!`, a letter, text without `>`,
+and `>`, so `<!l>` is one after an unclosed `<!--`.
+
+```````````````````````````````` example
+a <!-----> b
+
+a <!--<!l> b
+.
+Document scope=1:1..3:12 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+│   ├── Comment scope=1:3..1:10 anchor=null attributes={} literal="-" children=0
+│   └── Text scope=1:11..1:12 anchor=null attributes={} literal=" b" children=0
+└── Paragraph scope=3:1..3:12 anchor=null attributes={} children=3
+    ├── Text scope=3:1..3:6 anchor=null attributes={} literal="a <!--" children=0
+    ├── HTML scope=3:7..3:10 anchor=null attributes={} literal="<!l>" children=0
+    └── Text scope=3:11..3:12 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+The `mailto:` and `xmpp:` before an address are spelled in lowercase.
+
+```````````````````````````````` example autolink
+Mailto:o@a.b XMPP:o@a.b mailto:o@a.b
+.
+Document scope=1:1..1:36 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:36 anchor=null attributes={} children=6
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="Mailto:" children=0
+    ├── Link scope=1:8..1:12 anchor=null attributes={} dest=url("mailto:o@a.b") title=null children=1
+    │   └── Text scope=1:8..1:12 anchor=null attributes={} literal="o@a.b" children=0
+    ├── Text scope=1:13..1:18 anchor=null attributes={} literal=" XMPP:" children=0
+    ├── Link scope=1:19..1:23 anchor=null attributes={} dest=url("mailto:o@a.b") title=null children=1
+    │   └── Text scope=1:19..1:23 anchor=null attributes={} literal="o@a.b" children=0
+    ├── Text scope=1:24..1:24 anchor=null attributes={} literal=" " children=0
+    └── Link scope=1:25..1:36 anchor=null attributes={} dest=url("mailto:o@a.b") title=null children=1
+        └── Text scope=1:25..1:36 anchor=null attributes={} literal="mailto:o@a.b" children=0
+````````````````````````````````
+
+The blocks open in a block quote go on to the end of its empty last lines,
+prefix and whitespace included, an empty item aside; a line after the
+quote is not theirs.
+
+```````````````````````````````` example
+>- a
+>
+>
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:1 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=1:2..3:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        └── ListItem scope=1:2..3:1 anchor=null attributes={} status=null children=1
+            └── Paragraph scope=1:4..1:4 anchor=null attributes={} children=1
+                └── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>-
+>
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=1:2..2:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        └── ListItem scope=1:2..1:2 anchor=null attributes={} status=null children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>+
+   
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:2 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=1:2..1:2 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        └── ListItem scope=1:2..1:2 anchor=null attributes={} status=null children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>     m
+>
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+    └── CodeBlock scope=1:7..2:1 anchor=null attributes={} info=null language=null literal="m\n" fenced=false closed=true children=0
+````````````````````````````````
+
+An HTML comment is `<!--`, text that does not hold `-->`, and `-->`
+(CommonMark 6.6), so `<!----->` is one, with the text `-`.
+
+```````````````````````````````` example
+x<!----->
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+    └── Comment scope=1:2..1:9 anchor=null attributes={} literal="-" children=0
+````````````````````````````````
+
+`<!--` with no `-->` after it opens no comment, and the `<!l>` after it is a
+declaration (CommonMark 6.6).
+
+```````````````````````````````` example
+a<!--<!l>
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="a<!--" children=0
+    └── HTML scope=1:6..1:9 anchor=null attributes={} literal="<!l>" children=0
+````````````````````````````````
+
+A backtick string is neither preceded nor followed by a backtick (CommonMark
+6.1), so after the code span `c` the single backticks around `r` make another.
+
+```````````````````````````````` example
+``u`c`d`r`
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="``u" children=0
+    ├── Code scope=1:4..1:6 anchor=null attributes={} literal="c" children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal="d" children=0
+    └── Code scope=1:8..1:10 anchor=null attributes={} literal="r" children=0
+````````````````````````````````
+
+Links may not contain other links (CommonMark 6.3): the inner `[]()` makes the
+bracket before it inactive, so that bracket is text.
+
+```````````````````````````````` example
+[[]()[]]()
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Link scope=1:2..1:5 anchor=null attributes={} dest=url("") title=null children=0
+    └── Text scope=1:6..1:10 anchor=null attributes={} literal="[]]()" children=0
+````````````````````````````````
+
+An extended email autolink's domain holds at least one period (GFM 6.9), and
+`a` holds none.
+
+```````````````````````````````` example autolink
+d@.b@a
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="d@.b@a" children=0
+````````````````````````````````
+
+An xmpp autolink is `xmpp:` followed by a valid email autolink (GFM 6.9), and
+`@.o` has no local part.
+
+```````````````````````````````` example autolink
+xmpp:@.o
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="xmpp:@.o" children=0
+````````````````````````````````
+
+No underscore may be in the last two segments of an extended autolink's valid
+domain (GFM 6.9), and `m_` and `c_` hold one.
+
+```````````````````````````````` example autolink
+www.m_ and http://m.c_
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:22 anchor=null attributes={} literal="www.m_ and http://m.c_" children=0
+````````````````````````````````
+
+A mailto autolink is `mailto:` followed by a valid email autolink (GFM 6.9),
+and `@.c` has no local part.
+
+```````````````````````````````` example autolink
+mailto:@.c
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="mailto:@.c" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+1.     e
+       l
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── List scope=1:1..2:8 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=1
+    └── ListItem scope=1:1..2:8 anchor=null attributes={} status=null children=1
+        └── CodeBlock scope=1:8..2:8 anchor=null attributes={} info=null language=null literal="e\nl\n" fenced=false closed=true children=0
+````````````````````````````````
+
+A link label must contain a character that is not a space, tab, or line ending
+(CommonMark 6.3), so `[ ]` is no label and not the `[]` of a collapsed
+reference: `[foo]` is a shortcut reference followed by the text `[ ]`.
+
+```````````````````````````````` example
+[foo][ ]
+
+[foo]: /l
+.
+Document scope=1:1..3:9 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:8 anchor=null attributes={} children=2
+│   ├── Link scope=1:1..1:5 anchor=null attributes={} dest=reference("foo") title=null children=1
+│   │   └── Text scope=1:2..1:4 anchor=null attributes={} literal="foo" children=0
+│   └── Text scope=1:6..1:8 anchor=null attributes={} literal="[ ]" children=0
+└── Reference scope=3:1..3:9 anchor=null attributes={} label="foo" dest=url("/l") title=null children=0
+````````````````````````````````
+
+The language is the first space/tab-delimited token of the decoded info string
+(code.md); a decoded line feed is neither, so the language is the line feed.
+
+```````````````````````````````` example
+```&#10;
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:8 anchor=null attributes={} info="\n" language="\n" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>-
+>
+N
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── List scope=1:2..2:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│       └── ListItem scope=1:2..1:2 anchor=null attributes={} status=null children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="N" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>- a
+>
+N
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── List scope=1:2..2:1 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│       └── ListItem scope=1:2..2:1 anchor=null attributes={} status=null children=1
+│           └── Paragraph scope=1:4..1:4 anchor=null attributes={} children=1
+│               └── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="N" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[foo]: /l
+
+[foo][x
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="foo" dest=url("/l") title=null children=0
+└── Paragraph scope=3:1..3:7 anchor=null attributes={} children=2
+    ├── Link scope=3:1..3:5 anchor=null attributes={} dest=reference("foo") title=null children=1
+    │   └── Text scope=3:2..3:4 anchor=null attributes={} literal="foo" children=0
+    └── Text scope=3:6..3:7 anchor=null attributes={} literal="[x" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>`
+>  `
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:4 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:2..2:4 anchor=null attributes={} children=1
+        └── Code scope=1:2..2:4 anchor=null attributes={} literal=" " children=0
+````````````````````````````````
+
+```````````````````````````````` example
+- `
+    `
+.
+Document scope=1:1..2:5 anchor=null attributes={} children=1
+└── List scope=1:1..2:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..2:5 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..2:5 anchor=null attributes={} children=1
+            └── Code scope=1:3..2:5 anchor=null attributes={} literal=" " children=0
+````````````````````````````````
+
+The domain is `www._..`; its last two segments are empty, so no underscore is
+in them (GFM 6.9), and the trailing punctuation `._..` is not part of the
+literal: the link is `www`.
+
+```````````````````````````````` example autolink
+www._..
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
+    ├── Link scope=1:1..1:3 anchor=null attributes={} dest=url("http://www") title=null children=1
+    │   └── Text scope=1:1..1:3 anchor=null attributes={} literal="www" children=0
+    └── Text scope=1:4..1:7 anchor=null attributes={} literal="._.." children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[^]()
+
+[^](/u) [^][x]
+
+[x]: /u
+.
+Document scope=1:1..5:7 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+│   └── Link scope=1:1..1:5 anchor=null attributes={} dest=url("") title=null children=1
+│       └── Text scope=1:2..1:2 anchor=null attributes={} literal="^" children=0
+├── Paragraph scope=3:1..3:14 anchor=null attributes={} children=3
+│   ├── Link scope=3:1..3:7 anchor=null attributes={} dest=url("/u") title=null children=1
+│   │   └── Text scope=3:2..3:2 anchor=null attributes={} literal="^" children=0
+│   ├── Text scope=3:8..3:8 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=3:9..3:14 anchor=null attributes={} dest=reference("x") title=null children=1
+│       └── Text scope=3:10..3:10 anchor=null attributes={} literal="^" children=0
+└── Reference scope=5:1..5:7 anchor=null attributes={} label="x" dest=url("/u") title=null children=0
+````````````````````````````````
+
+A backslash before ASCII punctuation is an escape in an info string
+(CommonMark 2.4, 4.5), so `\&` is a literal `&` and `&uml;` is no character
+reference: the info string is `&uml;`.
+
+```````````````````````````````` example
+~~~\&uml;
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="&uml;" language="&uml;" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+An extended email autolink's domain needs at least one period (GFM 6.9); `a`
+has none, so nothing links.
+
+```````````````````````````````` example autolink
+a&#64;.c@a
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a@.c@a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<http://a.b/&amp;x>
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:19 anchor=null attributes={} dest=url("http://a.b/&x") title=null children=1
+        └── Text scope=1:2..1:18 anchor=null attributes={} literal="http://a.b/&x" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+-	x
+
+  y
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── List scope=1:1..2:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=1:1..2:0 anchor=null attributes={} status=null children=1
+│       └── Paragraph scope=1:3..1:3 anchor=null attributes={} children=1
+│           └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=3:3..3:3 anchor=null attributes={} children=1
+    └── Text scope=3:3..3:3 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+- >
+  a
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── List scope=1:1..2:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..2:3 anchor=null attributes={} status=null children=2
+        ├── Callout scope=1:3..1:3 anchor=null attributes={} variant=null collapsed=null children=0
+        └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+            └── Text scope=2:3..2:3 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+- > ```
+  >
+  a
+
+> > ```
+> >
+b
+.
+Document scope=1:1..7:1 anchor=null attributes={} children=3
+├── List scope=1:1..4:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=1:1..4:0 anchor=null attributes={} status=null children=2
+│       ├── Callout scope=1:3..2:3 anchor=null attributes={} variant=null collapsed=null children=1
+│       │   └── CodeBlock scope=1:5..2:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+│       └── Paragraph scope=3:3..3:3 anchor=null attributes={} children=1
+│           └── Text scope=3:3..3:3 anchor=null attributes={} literal="a" children=0
+├── Callout scope=5:1..6:3 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Callout scope=5:3..6:3 anchor=null attributes={} variant=null collapsed=null children=1
+│       └── CodeBlock scope=5:5..6:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+└── Paragraph scope=7:1..7:1 anchor=null attributes={} children=1
+    └── Text scope=7:1..7:1 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+A code span begins with a backtick string and ends with the next backtick
+string of equal length (CommonMark 6.1), so after the code span `x` the
+backticks around `;` make another.
+
+```````````````````````````````` example
+\```
+`x`e`;`
+.
+Document scope=1:1..2:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:7 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="```" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Code scope=2:1..2:3 anchor=null attributes={} literal="x" children=0
+    ├── Text scope=2:4..2:4 anchor=null attributes={} literal="e" children=0
+    └── Code scope=2:5..2:7 anchor=null attributes={} literal=";" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+*	 	*
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── List scope=1:1..1:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:5 anchor=null attributes={} status=null children=1
+        └── CodeBlock scope=1:4..1:5 anchor=null attributes={} info=null language=null literal="  *\n" fenced=false closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>-
+>  
+
+>- a
+>  
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:3 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── List scope=1:2..2:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│       └── ListItem scope=1:2..1:2 anchor=null attributes={} status=null children=0
+└── Callout scope=4:1..5:3 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=4:2..5:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        └── ListItem scope=4:2..5:3 anchor=null attributes={} status=null children=1
+            └── Paragraph scope=4:4..4:4 anchor=null attributes={} children=1
+                └── Text scope=4:4..4:4 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>  `
+*foo\
+      with two lines.
+.
+Document scope=1:1..3:21 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:21 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:4..3:21 anchor=null attributes={} children=5
+        ├── Text scope=1:4..1:4 anchor=null attributes={} literal="`" children=0
+        ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+        ├── Text scope=2:1..2:4 anchor=null attributes={} literal="*foo" children=0
+        ├── LineBreak scope=2:5..3:0 anchor=null attributes={} children=0
+        └── Text scope=3:7..3:21 anchor=null attributes={} literal="with two lines." children=0
+````````````````````````````````
+
+A link may not contain another link (CommonMark 6.3): when `[]()` becomes a
+link, every `[` opener before it is deactivated, so the `]` before the last
+`()` finds the opener at the start inactive and is literal.
+
+```````````````````````````````` example
+[\][]()[]]()
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="[]" children=0
+    ├── Link scope=1:4..1:7 anchor=null attributes={} dest=url("") title=null children=0
+    └── Text scope=1:8..1:12 anchor=null attributes={} literal="[]]()" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>t
+ >  t
+.
+Document scope=1:1..2:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:2..2:5 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="t" children=0
+        ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:5..2:5 anchor=null attributes={} literal="t" children=0
+````````````````````````````````
+
+A code span begins with a backtick string and ends with the next backtick
+string of equal length (CommonMark 6.1): ``` `` ``` finds no closer and is
+literal, then the two pairs of single backticks are code spans.
+
+```````````````````````````````` example
+``x` `x` `
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="``x" children=0
+    ├── Code scope=1:4..1:6 anchor=null attributes={} literal=" " children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal="x" children=0
+    └── Code scope=1:8..1:10 anchor=null attributes={} literal=" " children=0
+````````````````````````````````
+
+A mailto autolink is `mailto:` followed by a valid email autolink (GFM 6.9);
+`l@o` is none, so `mailto:l@` is text, and `o@.b`, a valid email autolink,
+links to `mailto:o@.b`.
+
+```````````````````````````````` example autolink
+mailto:l@o@.b
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="mailto:l@" children=0
+    └── Link scope=1:10..1:13 anchor=null attributes={} dest=url("mailto:o@.b") title=null children=1
+        └── Text scope=1:10..1:13 anchor=null attributes={} literal="o@.b" children=0
+````````````````````````````````
+
+A link may not contain another link (CommonMark 6.3), and an extended autolink
+is a link, so inside link text `a@.c` is text, as it is in `[a@.c]()`.
+
+```````````````````````````````` example autolink
+[<O@Z>a@.c]()
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:13 anchor=null attributes={} dest=url("") title=null children=2
+        ├── Link scope=1:2..1:6 anchor=null attributes={} dest=url("mailto:O@Z") title=null children=1
+        │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="O@Z" children=0
+        └── Text scope=1:7..1:10 anchor=null attributes={} literal="a@.c" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[a](u "a 
+b")
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=1
+    └── Link scope=1:1..2:3 anchor=null attributes={} dest=url("u") title="a \nb" children=1
+        └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> [a](u "a
+>  b")
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=1
+        └── Link scope=1:3..2:6 anchor=null attributes={} dest=url("u") title="a\nb" children=1
+            └── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+    .
+-
+      u
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=2
+├── CodeBlock scope=1:5..1:5 anchor=null attributes={} info=null language=null literal=".\n" fenced=false closed=true children=0
+└── List scope=2:1..3:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=2:1..3:7 anchor=null attributes={} status=null children=1
+        └── CodeBlock scope=3:7..3:7 anchor=null attributes={} info=null language=null literal="u\n" fenced=false closed=true children=0
+````````````````````````````````
+
+A CDATA section is `<![CDATA[`, text that does not hold `]]>`, and `]]>`
+(CommonMark 6.6), so `<![CDATA[>&<]]]>` is one, with the text `>&<]`.
+
+```````````````````````````````` example
+foo <![CDATA[>&<]]]>
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="foo " children=0
+    └── HTML scope=1:5..1:20 anchor=null attributes={} literal="<![CDATA[>&<]]]>" children=0
+````````````````````````````````
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
+```````````````````````````````` example
+foo <![CDATA[>&<]]␀>
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="foo <![CDATA[>&<]]\u0000>" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<i e=/*>
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── HTMLBlock scope=1:1..1:8 anchor=null attributes={} literal="<i e=/*>\n" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<y
+d=(/)>
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:6 anchor=null attributes={} children=1
+    └── HTML scope=1:1..2:6 anchor=null attributes={} literal="<y\nd=(/)>" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+a <i e=a/b> c
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── HTML scope=1:3..1:11 anchor=null attributes={} literal="<i e=a/b>" children=0
+    └── Text scope=1:12..1:13 anchor=null attributes={} literal=" c" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>`
+ >  `
+.
+Document scope=1:1..2:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:2..2:5 anchor=null attributes={} children=1
+        └── Code scope=1:2..2:5 anchor=null attributes={} literal=" " children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[a b]: /u
+
+[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     b]
+.
+Document scope=1:1..3:1001 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:1001 anchor=null attributes={} children=1
+    └── Link scope=3:1..3:1001 anchor=null attributes={} dest=reference("a b") title=null children=1
+        └── Text scope=3:2..3:1000 anchor=null attributes={} literal="a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     b" children=0
+````````````````````````````````
+
+A link label holds at most 999 characters (CommonMark 6.3), and this shortcut
+reference holds 1000.
+
+```````````````````````````````` example
+[a b]: /u
+
+[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b]
+.
+Document scope=1:1..3:1002 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:1002 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1002 anchor=null attributes={} literal="[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b]" children=0
+````````````````````````````````
+
+A link label holds at most 999 characters (CommonMark 6.3), and these labels
+hold 999, in 1998 bytes.
+
+```````````````````````````````` example
+[ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé]: /u
+
+[ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé]
+.
+Document scope=1:1..3:2000 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:2004 anchor=null attributes={} label="ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:2000 anchor=null attributes={} children=1
+    └── Link scope=3:1..3:2000 anchor=null attributes={} dest=reference("ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé") title=null children=1
+        └── Text scope=3:2..3:1999 anchor=null attributes={} literal="ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>     a
+
+    
+b
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..1:7 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── CodeBlock scope=1:7..1:7 anchor=null attributes={} info=null language=null literal="a\n" fenced=false closed=true children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+ > -     a
+
+  	
+  b
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=2
+├── Callout scope=1:2..1:10 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── List scope=1:4..1:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│       └── ListItem scope=1:4..1:10 anchor=null attributes={} status=null children=1
+│           └── CodeBlock scope=1:10..1:10 anchor=null attributes={} info=null language=null literal="a\n" fenced=false closed=true children=0
+└── Paragraph scope=4:3..4:3 anchor=null attributes={} children=1
+    └── Text scope=4:3..4:3 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[oo]: /url
+===
+[foo]
+-␃
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:10 anchor=null attributes={} label="oo" dest=url("/url") title=null children=0
+└── Heading scope=2:1..4:1 anchor=null attributes={} level=2 children=3
+    ├── Text scope=2:1..2:3 anchor=null attributes={} literal="===" children=0
+    ├── SoftBreak scope=2:4..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:5 anchor=null attributes={} literal="[foo]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[ab]
+
+[a b]: x
+.
+Document scope=1:1..3:8 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:4 anchor=null attributes={} literal="[ab]" children=0
+└── Reference scope=3:1..3:8 anchor=null attributes={} label="a b" dest=url("x") title=null children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+[^f]
+
+[^ f]: x
+.
+Document scope=1:1..3:8 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:4 anchor=null attributes={} literal="[^f]" children=0
+└── Reference scope=3:1..3:8 anchor=null attributes={} label="^ f" dest=url("x") title=null children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+[r]: x
+---
+[s]: y
+.
+Document scope=1:1..3:6 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:6 anchor=null attributes={} label="r" dest=url("x") title=null children=0
+└── Paragraph scope=2:1..3:6 anchor=null attributes={} children=3
+    ├── Text scope=2:1..2:3 anchor=null attributes={} literal="---" children=0
+    ├── SoftBreak scope=2:4..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:6 anchor=null attributes={} literal="[s]: y" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+> [r]: x
+> ---
+> [s]: y
+===
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=1
+└── Callout scope=1:1..4:3 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Reference scope=1:3..1:8 anchor=null attributes={} label="r" dest=url("x") title=null children=0
+    └── Paragraph scope=2:3..4:3 anchor=null attributes={} children=5
+        ├── Text scope=2:3..2:5 anchor=null attributes={} literal="---" children=0
+        ├── SoftBreak scope=2:6..3:0 anchor=null attributes={} children=0
+        ├── Text scope=3:3..3:8 anchor=null attributes={} literal="[s]: y" children=0
+        ├── SoftBreak scope=3:9..4:0 anchor=null attributes={} children=0
+        └── Text scope=4:1..4:3 anchor=null attributes={} literal="===" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+a
+===
+===
+[r]: x
+.
+Document scope=1:1..4:6 anchor=null attributes={} children=2
+├── Heading scope=1:1..2:3 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+└── Paragraph scope=3:1..4:6 anchor=null attributes={} children=3
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="===" children=0
+    ├── SoftBreak scope=3:4..4:0 anchor=null attributes={} children=0
+    └── Text scope=4:1..4:6 anchor=null attributes={} literal="[r]: x" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+![img|20x30](/x)
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:17 anchor=null attributes={} dest=url("/x") title=null dimensions=(width=20,height=30) children=1
+        └── Text scope=1:3..1:6 anchor=null attributes={} literal="img\f" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+>*
+  >two
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── List scope=1:2..1:2 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │   └── ListItem scope=1:2..1:2 anchor=null attributes={} status=null children=0
+    └── Paragraph scope=2:4..2:6 anchor=null attributes={} children=1
+        └── Text scope=2:4..2:6 anchor=null attributes={} literal="two" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+```&#32;
+js
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=" " language=null literal="js\n" fenced=true closed=true children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+x <y␍
+d=(/)>
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:6 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="x " children=0
+    └── HTML scope=1:3..2:6 anchor=null attributes={} literal="<y\nd=(/)>" children=0
+````````````````````````````````
+
+
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0.
+
+```````````````````````````````` example
+<One␍
+Two  
+Three\
+Four
+====
+.
+Document scope=1:1..5:4 anchor=null attributes={} children=1
+└── Heading scope=1:1..5:4 anchor=null attributes={} level=1 children=7
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="<One" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:5 anchor=null attributes={} literal="Two" children=0
+    ├── LineBreak scope=2:6..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:5 anchor=null attributes={} literal="Three" children=0
+    ├── LineBreak scope=3:6..4:0 anchor=null attributes={} children=0
+    └── Text scope=4:1..4:4 anchor=null attributes={} literal="Four" children=0
+````````````````````````````````
+
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
+```````````````````````````````` example
+[++link]()++
+␀++[link++]()
+.
+Document scope=1:1..2:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:13 anchor=null attributes={} children=5
+    ├── Link scope=1:1..1:10 anchor=null attributes={} dest=url("") title=null children=1
+    │   └── Text scope=1:2..1:7 anchor=null attributes={} literal="++link" children=0
+    ├── Text scope=1:11..1:12 anchor=null attributes={} literal="++" children=0
+    ├── SoftBreak scope=1:13..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:3 anchor=null attributes={} literal="\u0000++" children=0
+    └── Link scope=2:4..2:13 anchor=null attributes={} dest=url("") title=null children=1
+        └── Text scope=2:5..2:10 anchor=null attributes={} literal="link++" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+```
+
+␀␃
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:1 anchor=null attributes={} info=null language=null literal="\n\u0000\n" fenced=true closed=false children=0
+````````````````````````````````
+
+
+No underscore may be in the last two segments of an extended autolink's valid
+domain (GFM 6.9), and `m_` and `c_` hold one.
+
+```````````````````````````````` example autolink
+www.m_ and http://m.c_␃
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:22 anchor=null attributes={} literal="www.m_ and http://m.c_" children=0
+````````````````````````````````
+
+
+A link label holds at most 999 characters (CommonMark 6.3), and this one holds
+1000.
+
+```````````````````````````````` example
+[a b]: /u
+
+[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b]]
+.
+Document scope=1:1..3:1003 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:1003 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1003 anchor=null attributes={} literal="[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b]]" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+[a b]: /u
+
+[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b](
+.
+Document scope=1:1..3:1003 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:1003 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1003 anchor=null attributes={} literal="[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b](" children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+[a b]: /u
+
+[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b][
+.
+Document scope=1:1..3:1003 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label="a b" dest=url("/u") title=null children=0
+└── Paragraph scope=3:1..3:1003 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1003 anchor=null attributes={} literal="[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      b][" children=0
+````````````````````````````````
+
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
+```````````````````````````````` example
+_________________␀____________________
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=2
+    ├── Emphasis scope=1:1..1:35 anchor=null attributes={} children=1
+    │   └── Strong scope=1:2..1:34 anchor=null attributes={} children=1
+    │       └── Strong scope=1:4..1:32 anchor=null attributes={} children=1
+    │           └── Strong scope=1:6..1:30 anchor=null attributes={} children=1
+    │               └── Strong scope=1:8..1:28 anchor=null attributes={} children=1
+    │                   └── Strong scope=1:10..1:26 anchor=null attributes={} children=1
+    │                       └── Strong scope=1:12..1:24 anchor=null attributes={} children=1
+    │                           └── Strong scope=1:14..1:22 anchor=null attributes={} children=1
+    │                               └── Strong scope=1:16..1:20 anchor=null attributes={} children=1
+    │                                   └── Text scope=1:18..1:18 anchor=null attributes={} literal="\u0000" children=0
+    └── Text scope=1:36..1:38 anchor=null attributes={} literal="___" children=0
+````````````````````````````````
+
+
+The language is the first space/tab-delimited token of the decoded info string
+(code.md); a decoded line feed is neither, so the language begins with the
+line feed.
+
+```````````````````````````````` example
+```&#10;→␃
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\n" language="\n" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+
+```````````````````````````````` example
+```&#10;\␃
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\n\\" language="\n\\" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+```````````````````````````````` example
+0. okCity:
+foo _*_foo\
+  [a]: /1[j]: <>
+# baz
+.
+Document scope=1:1..4:5 anchor=null attributes={} children=2
+├── List scope=1:1..3:16 anchor=null attributes={} flavor=ordered start=0 delimiter=period tight=true children=1
+│   └── ListItem scope=1:1..3:16 anchor=null attributes={} status=null children=1
+│       └── Paragraph scope=1:4..3:16 anchor=null attributes={} children=5
+│           ├── Text scope=1:4..1:10 anchor=null attributes={} literal="okCity:" children=0
+│           ├── SoftBreak scope=1:11..2:0 anchor=null attributes={} children=0
+│           ├── Text scope=2:1..2:10 anchor=null attributes={} literal="foo _*_foo" children=0
+│           ├── LineBreak scope=2:11..3:0 anchor=null attributes={} children=0
+│           └── Text scope=3:3..3:16 anchor=null attributes={} literal="[a]: /1[j]: <>" children=0
+└── Heading scope=4:1..4:5 anchor=null attributes={} level=1 children=1
+    └── Text scope=4:3..4:5 anchor=null attributes={} literal="baz" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+  [a]: /1
+  [b]: /2
+-
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=3
+├── Reference scope=1:3..1:9 anchor=null attributes={} label="a" dest=url("/1") title=null children=0
+├── Reference scope=2:3..2:9 anchor=null attributes={} label="b" dest=url("/2") title=null children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="-" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+  [a]: /1
+  [b]: /2
+=
+.
+Document scope=1:1..3:1 anchor=null attributes={} children=3
+├── Reference scope=1:3..1:9 anchor=null attributes={} label="a" dest=url("/1") title=null children=0
+├── Reference scope=2:3..2:9 anchor=null attributes={} label="b" dest=url("/2") title=null children=0
+└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:1 anchor=null attributes={} literal="=" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[t](/u "x␍y")
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=1
+    └── Link scope=1:1..2:3 anchor=null attributes={} dest=url("/u") title="x\ny" children=1
+        └── Text scope=1:2..1:2 anchor=null attributes={} literal="t" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[t](/u "x␍
+y")
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=1
+    └── Link scope=1:1..2:3 anchor=null attributes={} dest=url("/u") title="x\ny" children=1
+        └── Text scope=1:2..1:2 anchor=null attributes={} literal="t" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[a]: /u "x␍y"
+
+[a]
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=2
+├── Reference scope=1:1..2:2 anchor=null attributes={} label="a" dest=url("/u") title="x\ny" children=0
+└── Paragraph scope=4:1..4:3 anchor=null attributes={} children=1
+    └── Link scope=4:1..4:3 anchor=null attributes={} dest=reference("a") title=null children=1
+        └── Text scope=4:2..4:2 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+The domain of an extended email autolink holds at least one period (GFM 6.9).
+`a` holds none, so `.b@a` is text.
+
+```````````````````````````````` example autolink
+r@.b@a
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="r@.b@a" children=0
+````````````````````````````````
+
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0.
+
+```````````````````````````````` example
+/␍
+%
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="/" children=0
+    ├── SoftBreak scope=1:2..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="%" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+--␍
+a
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="--" children=0
+    ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+HTML block start condition 5 is the string `<![CDATA[` (CommonMark 4.6), read
+as written: only the tag names of conditions 1 and 6 match in any case.
+
+```````````````````````````````` example
+<![CDaTA[
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="<![CDaTA[" children=0
+````````````````````````````````
+
+A backtick string opens a code span that the next backtick string of the same
+length closes (CommonMark 6.1), so the second pair of single backticks makes a
+second code span.
+
+```````````````````````````````` example
+``x`a`y`b`
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="``x" children=0
+    ├── Code scope=1:4..1:6 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal="y" children=0
+    └── Code scope=1:8..1:10 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+A list is loose when an item directly holds two blocks with a blank line
+between them (CommonMark 5.3), and a link reference definition is a block
+(4.7).
+
+```````````````````````````````` example
+>- [a]:t
+>
+>   m
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:5 anchor=null attributes={} variant=null collapsed=null children=1
+    └── List scope=1:2..3:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=false children=1
+        └── ListItem scope=1:2..3:5 anchor=null attributes={} status=null children=2
+            ├── Reference scope=1:4..1:8 anchor=null attributes={} label="a" dest=url("t") title=null children=0
+            └── Paragraph scope=3:5..3:5 anchor=null attributes={} children=1
+                └── Text scope=3:5..3:5 anchor=null attributes={} literal="m" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+```{`}
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="```{`}" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+```{a=`}
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="```{a=`}" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+- -
+  o
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── List scope=1:1..2:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..2:3 anchor=null attributes={} status=null children=2
+        ├── List scope=1:3..1:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+        │   └── ListItem scope=1:3..1:3 anchor=null attributes={} status=null children=0
+        └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+            └── Text scope=2:3..2:3 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+>*o
+>*
+.
+Document scope=1:1..2:2 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:2 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:2..2:2 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:3 anchor=null attributes={} literal="*o" children=0
+        ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:2..2:2 anchor=null attributes={} literal="*" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+O→  
+1
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="O" children=0
+    ├── LineBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="1" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<![CDATA[]]]>
+a
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=2
+├── HTMLBlock scope=1:1..1:13 anchor=null attributes={} literal="<![CDATA[]]]>\n" children=0
+└── Paragraph scope=2:1..2:1 anchor=null attributes={} children=1
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[](s "\")
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:9 anchor=null attributes={} dest=url("s") title="\\" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[](s "a\"b\")
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:13 anchor=null attributes={} dest=url("s") title="a\"b\\" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[r]: s "\"
+
+[r]
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:10 anchor=null attributes={} label="r" dest=url("s") title="\\" children=0
+└── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1
+    └── Link scope=3:1..3:3 anchor=null attributes={} dest=reference("r") title=null children=1
+        └── Text scope=3:2..3:2 anchor=null attributes={} literal="r" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<t 1>
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:5 anchor=null attributes={} literal="<t 1>" children=0
+````````````````````````````````
+
+```````````````````````````````` example autolink
+www. 
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:4 anchor=null attributes={} literal="www." children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> [a
+> b]
+>
+> [a b]: /x
+.
+Document scope=1:1..4:11 anchor=null attributes={} children=1
+└── Callout scope=1:1..4:11 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Paragraph scope=1:3..2:4 anchor=null attributes={} children=1
+    │   └── Link scope=1:3..2:4 anchor=null attributes={} dest=reference("a b") title=null children=3
+    │       ├── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
+    │       ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    │       └── Text scope=2:3..2:3 anchor=null attributes={} literal="b" children=0
+    └── Reference scope=4:3..4:11 anchor=null attributes={} label="a b" dest=url("/x") title=null children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> [a b]: /x
+>
+> [x][a
+> b]
+.
+Document scope=1:1..4:4 anchor=null attributes={} children=1
+└── Callout scope=1:1..4:4 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Reference scope=1:3..1:11 anchor=null attributes={} label="a b" dest=url("/x") title=null children=0
+    └── Paragraph scope=3:3..4:4 anchor=null attributes={} children=1
+        └── Link scope=3:3..4:4 anchor=null attributes={} dest=reference("a b") title=null children=1
+            └── Text scope=3:4..3:4 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> [
+> y]:b
+
+[y]
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Reference scope=1:3..2:6 anchor=null attributes={} label="y" dest=url("b") title=null children=0
+└── Paragraph scope=4:1..4:3 anchor=null attributes={} children=1
+    └── Link scope=4:1..4:3 anchor=null attributes={} dest=reference("y") title=null children=1
+        └── Text scope=4:2..4:2 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+A processing instruction is `<?`, text that does not hold `?>`, and `?>`
+(CommonMark 6.6), so `<???>` is one of one question mark.
+
+```````````````````````````````` example
+-<???>
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="-" children=0
+    └── HTML scope=1:2..1:6 anchor=null attributes={} literal="<???>" children=0
+````````````````````````````````
+
+A list item can begin with at most one blank line (CommonMark 5.2): the item
+of `-` is empty when the next line is blank, and the line after is no part of
+it, as in `-\n\n  foo`.
+
+```````````````````````````````` example
+-
+  
+  *
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── List scope=1:1..2:2 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=1:1..2:2 anchor=null attributes={} status=null children=0
+└── List scope=3:3..3:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=3:3..3:3 anchor=null attributes={} status=null children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[:]:e (\)
+
+[:]
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── Reference scope=1:1..1:9 anchor=null attributes={} label=":" dest=url("e") title="\\" children=0
+└── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1
+    └── Link scope=3:1..3:3 anchor=null attributes={} dest=reference(":") title=null children=1
+        └── Text scope=3:2..3:2 anchor=null attributes={} literal=":" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+           hi           bar
+    Foo
+![*foo* bar][]
+> [r]: x
+  →foo→baz→→bim
+> baz
+.
+Document scope=1:1..6:5 anchor=null attributes={} children=3
+├── CodeBlock scope=1:5..2:7 anchor=null attributes={} info=null language=null literal="       hi           bar\nFoo\n" fenced=false closed=true children=0
+├── Paragraph scope=3:1..3:14 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:2 anchor=null attributes={} literal="![" children=0
+│   ├── Emphasis scope=3:3..3:7 anchor=null attributes={} children=1
+│   │   └── Text scope=3:4..3:6 anchor=null attributes={} literal="foo" children=0
+│   └── Text scope=3:8..3:14 anchor=null attributes={} literal=" bar][]" children=0
+└── Callout scope=4:1..6:5 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Reference scope=4:3..4:8 anchor=null attributes={} label="r" dest=url("x") title=null children=0
+    └── Paragraph scope=5:4..6:5 anchor=null attributes={} children=3
+        ├── Text scope=5:4..5:15 anchor=null attributes={} literal="foo\tbaz\t\tbim" children=0
+        ├── SoftBreak scope=5:16..6:0 anchor=null attributes={} children=0
+        └── Text scope=6:3..6:5 anchor=null attributes={} literal="baz" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+> a `x
+    `> [s]: y
+-----
+<div
+.
+Document scope=1:1..4:4 anchor=null attributes={} children=3
+├── Callout scope=1:1..2:13 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..2:13 anchor=null attributes={} children=3
+│       ├── Text scope=1:3..1:4 anchor=null attributes={} literal="a " children=0
+│       ├── Code scope=1:5..2:5 anchor=null attributes={} literal="x " children=0
+│       └── Text scope=2:6..2:13 anchor=null attributes={} literal="> [s]: y" children=0
+├── ThematicBreak scope=3:1..3:5 anchor=null attributes={} children=0
+└── HTMLBlock scope=4:1..4:4 anchor=null attributes={} literal="<div\n" children=0
+````````````````````````````````

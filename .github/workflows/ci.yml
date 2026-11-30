@@ -50,7 +50,7 @@ jobs:
             - name: Install JavaScript dependencies
               run: pnpm install --frozen-lockfile
             - name: Check prepared repository environment
-              run: scripts/tooling/setup-environment.sh --check node java wrappers dependencies
+              run: scripts/tools/setup-environment.sh --check node java wrappers dependencies
             - name: Check cross-platform contracts
               run: pnpm check:contracts
             - name: Audit test layout and public surface
@@ -58,48 +58,8 @@ jobs:
                   pnpm audit:repository:clean
                   pnpm audit:ci
                   pnpm audit:surface
-                  pnpm check:element-inventory
-                  pnpm audit:element-peers
-                  pnpm audit:core-kinds
-                  pnpm audit:element-special-chars
-                  pnpm audit:element-attach-order
-                  pnpm audit:parser-kind-record
-                  pnpm audit:input-end
-                  pnpm audit:allocator-seam
-                  pnpm audit:source-lists
                   pnpm audit:node-kinds
-                  pnpm audit:incremental-set
                   pnpm audit:ast-projections
-                  pnpm audit:context-coverage
-
-    health-check-c:
-        needs: changes
-        if: ${{ needs.changes.outputs.required == 'true' }}
-        name: Health Check - C
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-              with:
-                  node-version: 26.12.1
-            - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-              with:
-                  run_install: false
-                  version: 11.28.7
-            - name: Install C health-check dependencies
-              run: |
-                  scripts/tooling/install-clang-format.sh
-                  sudo apt-get update
-                  sudo apt-get install --no-install-recommends --yes valgrind
-                  pnpm install --frozen-lockfile
-            - name: Check C and CMake formatting
-              run: |
-                  pnpm format:c:check
-                  pnpm format:cmake:check
-            - name: Lint C
-              run: pnpm lint:c
-            - name: Audit the construction assertions
-              run: pnpm audit:construction-assertions
 
     health-check-es:
         needs: changes
@@ -180,9 +140,8 @@ jobs:
             - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
               with:
                   packages: platform-tools
-            - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
-              with:
-                  version: 6.0.9
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Install package-audit dependencies
               run: |
                   if ! command -v pkg-config >/dev/null 2>&1; then
@@ -193,7 +152,7 @@ jobs:
                   sdkmanager "platforms;android-36" "cmake;3.22.1" "ndk;28.2.13676358"
                   pnpm install --frozen-lockfile
             - name: Check prepared package-audit environment
-              run: scripts/tooling/setup-environment.sh --check core node java wrappers android emscripten dependencies
+              run: scripts/tools/setup-environment.sh --check core node java wrappers android rust dependencies
             - name: Audit installed and published package contents
               run: pnpm audit:packages
 
@@ -215,87 +174,50 @@ jobs:
                   run_install: false
                   version: 11.28.7
             - name: Check prepared Swift environment
-              run: scripts/tooling/setup-environment.sh --check node wrappers swift
+              run: scripts/tools/setup-environment.sh --check node wrappers swift
             - name: Check Swift formatting
-              run: scripts/tooling/format-swift.sh --check
+              run: scripts/tools/format-swift.sh --check
             - name: Lint Swift
-              run: scripts/tooling/lint-swift.sh
+              run: scripts/tools/lint-swift.sh
+
+    health-check-rust:
+        needs: changes
+        if: ${{ needs.changes.outputs.required == 'true' }}
+        name: Health Check - Rust
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
+            - name: Check prepared Rust environment
+              run: scripts/tools/setup-environment.sh --check rust
+            - name: Check Rust formatting
+              run: scripts/tools/format-rust.sh --check
+            - name: Lint Rust
+              run: scripts/tools/lint-rust.sh
+            - name: Check Rust call cycles
+              run: node scripts/tools/check-rust-recursion.mjs
+            - name: Install callgrind
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install --no-install-recommends --yes valgrind
+            - name: Check Rust parse cost is linear
+              run: node scripts/correctness/check-rust-linear.mjs
 
     health-checks-ready:
         name: Health Checks - Ready
         needs:
             - health-check-repository
-            - health-check-c
             - health-check-es
             - health-check-kotlin
             - health-check-swift
+            - health-check-rust
         runs-on: ubuntu-latest
         steps:
             - name: Release checked source to build producers
               run: echo "Every repository and platform health check passed."
-
-    c-product-build:
-        name: Build - C / ${{ matrix.label }}
-        needs: health-checks-ready
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      label: Linux · Clang · Shared
-                      compiler: clang
-                      cc: clang
-                      cxx: clang++
-                      shared: "ON"
-                      variant: linux-clang-shared
-                    - os: ubuntu-latest
-                      label: Linux · GCC · Static
-                      compiler: gcc
-                      cc: gcc
-                      cxx: g++
-                      shared: "OFF"
-                      variant: linux-gcc-static
-                    - os: macos-latest
-                      label: macOS · Clang · Shared
-                      compiler: clang
-                      cc: clang
-                      cxx: clang++
-                      shared: "ON"
-                      variant: macos-clang-shared
-        env:
-            CC: ${{ matrix.cc }}
-            CXX: ${{ matrix.cxx }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build immutable C product artifact
-              run: |
-                  scripts/build/create-c-product.sh \
-                      "${{ matrix.variant }}" \
-                      "${{ matrix.shared }}" \
-                      build/ci-artifacts/c-product
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-product-${{ matrix.variant }}-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c-product
-
-    c-product-build-windows:
-        name: Build - C / Windows · Static
-        needs: health-checks-ready
-        runs-on: windows-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build immutable C product artifact
-              shell: bash
-              run: scripts/build/create-c-product.sh windows-static OFF build/ci-artifacts/c-product Release
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-product-windows-static-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c-product
 
     es-product-build:
         name: Build - ES / WASM Package
@@ -310,9 +232,8 @@ jobs:
               with:
                   run_install: false
                   version: 11.28.7
-            - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
-              with:
-                  version: 6.0.9
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Install ES build dependencies
               run: pnpm install --frozen-lockfile
             - name: Build immutable ES product artifact
@@ -342,6 +263,8 @@ jobs:
                       artifact-label: macos-native
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   cache: gradle
@@ -375,6 +298,8 @@ jobs:
             - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
               with:
                   xcode-version: "26.6"
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Build immutable Swift product artifact
               run: scripts/build/create-swift-product.sh
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -460,6 +385,8 @@ jobs:
             - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
               with:
                   xcode-version: "26.6"
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Build declared deployment target
               env:
                   PLATFORM: ${{ matrix.platform }}
@@ -484,6 +411,8 @@ jobs:
                       label: macOS arm64 · Host Tests
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   cache: gradle
@@ -584,6 +513,8 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   cache: gradle
@@ -619,6 +550,8 @@ jobs:
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   cache: gradle
@@ -787,9 +720,8 @@ jobs:
               with:
                   run_install: false
                   version: 11.28.7
-            - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
-              with:
-                  version: 6.0.9
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Install JavaScript dependencies
               run: pnpm install --frozen-lockfile
             - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -842,269 +774,9 @@ jobs:
               env:
                   CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
 
-    c-test-build:
-        name: Build Test - C / ${{ matrix.label }}
-        needs: builds-ready
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      label: Linux · Clang · Shared
-                      compiler: clang
-                      cc: clang
-                      cxx: clang++
-                      shared: "ON"
-                      product-variant: linux-clang-shared
-                    - os: ubuntu-latest
-                      label: Linux · GCC · Static
-                      compiler: gcc
-                      cc: gcc
-                      cxx: g++
-                      shared: "OFF"
-                      product-variant: linux-gcc-static
-                    - os: macos-latest
-                      label: macOS · Clang · Shared
-                      compiler: clang
-                      cc: clang
-                      cxx: clang++
-                      shared: "ON"
-                      product-variant: macos-clang-shared
-        env:
-            CC: ${{ matrix.cc }}
-            CXX: ${{ matrix.cxx }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-product-${{ matrix.product-variant }}-${{ github.sha }}
-                  path: build/ci-artifacts/c-product
-            - name: Restore C product tree
-              run: |
-                  cd build/ci-artifacts/c-product
-                  if command -v sha256sum >/dev/null 2>&1; then
-                      sha256sum --check SHA256SUMS
-                  else
-                      shasum -a 256 -c SHA256SUMS
-                  fi
-                  tar -xzf c-product-tree.tar.gz -C ../../..
-            - name: Configure
-              run: scripts/build/create-c-tests.sh default "${{ matrix.shared }}" build/ci-artifacts/c
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.shared }}-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c
-
-    c-test-build-windows:
-        name: Build Test - C / Windows · Static
-        needs: builds-ready
-        runs-on: windows-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-product-windows-static-${{ github.sha }}
-                  path: build/ci-artifacts/c-product
-            - name: Restore C product tree
-              shell: bash
-              run: |
-                  cd build/ci-artifacts/c-product
-                  sha256sum --check SHA256SUMS
-                  tar -xzf c-product-tree.tar.gz -C ../../..
-            - name: Build immutable C test artifact
-              shell: bash
-              run: scripts/build/create-c-tests.sh default OFF build/ci-artifacts/c Release
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-windows-static-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c
-
-    # The node integrity check is compiled in only by the Debug configuration.
-    # It is the tree's only structural self-check, so the configuration that
-    # carries it is built and run like any other test consumer rather than
-    # left to whoever remembers to configure Debug by hand.
-    c-debug-test-build:
-        name: Build Test - C Debug / Node Integrity
-        needs: builds-ready
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build immutable debug test artifact
-              run: scripts/build/create-c-tests.sh debug - build/ci-artifacts/c
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-debug-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c
-
-    c-sanitizer-test-build:
-        name: Build Test - C Sanitizer / ${{ matrix.label }}
-        needs: builds-ready
-        runs-on: ubuntu-latest
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - sanitizer: asan
-                      label: ASan
-                    - sanitizer: ubsan
-                      label: UBSan
-                    - sanitizer: tsan
-                      label: TSan
-        env: { CC: clang, CXX: clang++ }
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build immutable sanitizer test artifact
-              run: scripts/build/create-c-tests.sh "${{ matrix.sanitizer }}" - build/ci-artifacts/c
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: c-${{ matrix.sanitizer }}-${{ github.sha }}
-                  if-no-files-found: error
-                  retention-days: 7
-                  path: build/ci-artifacts/c
-
-    c-test:
-        name: Test - C / ${{ matrix.label }}
-        needs: build-tests-ready
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: correctness
-                      label: Linux · Clang · Shared · Correctness
-                    - os: ubuntu-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: conformance
-                      label: Linux · Clang · Shared · Conformance
-                    - os: ubuntu-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: incremental
-                      label: Linux · Clang · Shared · Incremental
-                    - os: ubuntu-latest
-                      compiler: gcc
-                      shared: "OFF"
-                      suite: correctness
-                      label: Linux · GCC · Static · Correctness
-                    - os: ubuntu-latest
-                      compiler: gcc
-                      shared: "OFF"
-                      suite: conformance
-                      label: Linux · GCC · Static · Conformance
-                    - os: ubuntu-latest
-                      compiler: gcc
-                      shared: "OFF"
-                      suite: incremental
-                      label: Linux · GCC · Static · Incremental
-                    - os: macos-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: correctness
-                      label: macOS · Clang · Shared · Correctness
-                    - os: macos-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: conformance
-                      label: macOS · Clang · Shared · Conformance
-                    - os: macos-latest
-                      compiler: clang
-                      shared: "ON"
-                      suite: incremental
-                      label: macOS · Clang · Shared · Incremental
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.shared }}-${{ github.sha }}
-                  path: build/ci-artifacts/c
-            - name: Run CTest suite without building
-              run: scripts/shared/run-c-test-artifact.sh build/ci-artifacts/c "${{ matrix.suite }}"
-
-    c-test-windows:
-        name: Test - C / ${{ matrix.label }}
-        needs: build-tests-ready
-        runs-on: windows-latest
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - suite: correctness
-                      label: Windows · Static · Correctness
-                    - suite: conformance
-                      label: Windows · Static · Conformance
-                    - suite: incremental
-                      label: Windows · Static · Incremental
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-windows-static-${{ github.sha }}
-                  path: build/ci-artifacts/c
-            - name: Run CTest suite without building
-              shell: bash
-              run: scripts/shared/run-c-test-artifact.sh build/ci-artifacts/c "${{ matrix.suite }}" Release
-
-    c-debug-test:
-        name: Test - C Debug / Node Integrity
-        needs: build-tests-ready
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-debug-${{ github.sha }}
-                  path: build/ci-artifacts/c
-            - name: Run the debug suite without building
-              run: scripts/shared/run-c-test-artifact.sh build/ci-artifacts/c correctness-debug
-
-    # ThreadSanitizer gates the frozen concurrency contract. All sanitizer
-    # consumers execute a prebuilt instrumented tree on a fresh runner.
-    c-sanitizer-test:
-        name: Test - C Sanitizer / ${{ matrix.label }}
-        needs: build-tests-ready
-        runs-on: ubuntu-latest
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - sanitizer: asan
-                      preset: correctness-asan
-                      label: ASan
-                    - sanitizer: ubsan
-                      preset: correctness-ubsan
-                      label: UBSan
-                    - sanitizer: tsan
-                      preset: correctness-tsan
-                      label: TSan
-        env:
-            ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_leaks=1
-            UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_stacktrace=1
-            TSAN_OPTIONS: halt_on_error=1:abort_on_error=1
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  name: c-${{ matrix.sanitizer }}-${{ github.sha }}
-                  path: build/ci-artifacts/c
-            - name: Run sanitizer suite without building
-              run: scripts/shared/run-c-test-artifact.sh build/ci-artifacts/c "${{ matrix.preset }}"
-
     builds-ready:
         name: Builds - Ready
         needs:
-            - c-product-build
-            - c-product-build-windows
             - es-product-build
             - kotlin-product-build
             - swift-product-build
@@ -1123,14 +795,31 @@ jobs:
             - kotlin-test-build
             - kotlin-android-test-build
             - es-test-build
-            - c-test-build
-            - c-test-build-windows
-            - c-debug-test-build
-            - c-sanitizer-test-build
         runs-on: ubuntu-latest
         steps:
             - name: Release build-tested artifacts to parallel test consumers
               run: echo "Every platform build test passed."
+
+    rust-test:
+        needs: changes
+        if: ${{ needs.changes.outputs.required == 'true' }}
+        name: Test - Rust
+        runs-on: ubuntu-latest
+        defaults:
+            run:
+                working-directory: packages/markdown-core-rs
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Install the pinned Rust toolchain
+              working-directory: .
+              run: scripts/tools/setup-environment.sh --install rust
+            - name: Test the Rust core
+              run: cargo test --locked
+            - name: Check the tracked Swift parser is the build of the Rust core
+              working-directory: .
+              run: scripts/build/create-swift-parser.sh --check
 
     tests-ready:
         name: Tests - Ready
@@ -1141,10 +830,7 @@ jobs:
             - kotlin-test
             - kotlin-android-test
             - es-test
-            - c-test
-            - c-test-windows
-            - c-debug-test
-            - c-sanitizer-test
+            - rust-test
         runs-on: ubuntu-latest
         steps:
             - name: Require every platform test
@@ -1153,96 +839,20 @@ jobs:
                   KOTLIN_TEST: ${{ needs.kotlin-test.result }}
                   KOTLIN_ANDROID_TEST: ${{ needs.kotlin-android-test.result }}
                   ES_TEST: ${{ needs.es-test.result }}
-                  C_TEST: ${{ needs.c-test.result }}
-                  C_TEST_WINDOWS: ${{ needs.c-test-windows.result }}
-                  C_DEBUG_TEST: ${{ needs.c-debug-test.result }}
-                  C_SANITIZER_TEST: ${{ needs.c-sanitizer-test.result }}
+                  RUST_TEST: ${{ needs.rust-test.result }}
               run: |
                   for result in \
                       "$SWIFT_TEST" \
                       "$KOTLIN_TEST" \
                       "$KOTLIN_ANDROID_TEST" \
                       "$ES_TEST" \
-                      "$C_TEST" \
-                      "$C_TEST_WINDOWS" \
-                      "$C_DEBUG_TEST" \
-                      "$C_SANITIZER_TEST"
+                      "$RUST_TEST"
                   do
                       if [ "$result" != success ]; then
                           echo "A required test dependency concluded: $result" >&2
                           exit 1
                       fi
                   done
-
-    # Disjoint external authorities: current cmark for CommonMark, cmark-gfm
-    # only for the GFM extension layer, remark/micromark as a corrective and
-    # supplementary implementation, and the pinned Obsidian/Properties
-    # oracles for the extension intersection they implement. They build this
-    # parser, so they remain separate from the compiler-free Test layer.
-    upstream-parity:
-        name: External parity
-        needs: health-checks-ready
-        runs-on: ubuntu-latest
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-              with:
-                  node-version: 26.12.1
-            - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-              with:
-                  run_install: false
-                  version: 11.28.7
-            - name: Install parity dependencies
-              run: pnpm install --frozen-lockfile
-            - name: Build this parser
-              run: pnpm build:c
-            - name: Build the pinned parser oracles
-              run: scripts/tooling/setup-environment.sh --install oracle-cmark oracle-cmark-gfm oracle-pandoc
-            - name: Compare CommonMark against current cmark
-              run: pnpm check:commonmark-parity
-            - name: Compare GFM extensions against cmark-gfm
-              run: pnpm check:gfm-parity
-            - name: Run the corrective and supplementary remark oracle
-              run: pnpm check:mdast-parity
-            - name: Run the supplementary Obsidian and Properties oracles
-              run: pnpm check:obsidian-parity
-            - name: Pandoc oracle parity
-              run: pnpm check:pandoc-parity
-            - name: Insertion oracle parity
-              run: pnpm check:ins-parity
-            # The position oracles. They live here because one of the three
-            # needs the pinned upstream parser this job already builds, and
-            # because all three are ratchets over registered rows: they fail on
-            # a row appearing AND on a row clearing, so a fix that moves one
-            # without recording it fails in CI rather than in review.
-            - name: Check inline positions against current cmark
-              run: pnpm audit:inline-sourcepos
-            - name: Check scope containment and sibling overlap
-              run: pnpm audit:scope-containment
-            - name: Check that every position is a place
-              run: pnpm audit:position-places
-            # Registered RED until Step 9a: it fails when a row stops
-            # reproducing, not only when one appears.
-            - name: Check that reference resolution is order-independent
-              run: pnpm audit:reference-order
-            # Bounded and seeded, so a CI failure replays locally with the seed
-            # it prints. Each run draws only from its authority's selected
-            # corpus rather than recombining syntax outside that scope.
-            - name: Fuzz CommonMark against current cmark
-              run: pnpm fuzz:parity -- --oracle commonmark --iterations 400 --seed 1
-            - name: Fuzz GFM extensions against cmark-gfm
-              run: pnpm fuzz:parity -- --oracle gfm --iterations 400 --seed 1
-            - name: Fuzz against the remark ecosystem
-              run: pnpm fuzz:parity -- --oracle remark --iterations 400 --seed 1
-
-    benchmark:
-        name: Benchmark
-        needs: changes
-        if: ${{ needs.changes.outputs.required == 'true' }}
-        uses: ./.github/workflows/benchmark.yml
-        permissions:
-            actions: read
-            contents: read
 
     required-gates:
         # Push runs use an independent, non-required context. PR and
@@ -1252,8 +862,6 @@ jobs:
         needs:
             - changes
             - tests-ready
-            - upstream-parity
-            - benchmark
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

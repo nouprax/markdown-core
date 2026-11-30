@@ -5,14 +5,8 @@ import { SourceLines } from "../common/source-lines.js";
 import type { Document } from "../markup/document.js";
 import type { MetadataValue } from "../markup/metadata.js";
 import type { Markup } from "../markup/markup.js";
-import type {
-    CitationReferent,
-    Destination,
-    OrderedListDelimiter,
-    OrderedListVariant,
-    Scope
-} from "../markup/values.js";
-import { walkTree } from "./markup-walker.js";
+import type { CitationReferent, Destination, OrderedListDelimiter, Scope } from "../markup/values.js";
+import { walk } from "./markup-walker.js";
 import type { MarkupVisitor } from "./markup-visitor.js";
 
 /** Produces the canonical debug tree for immutable Markdown markup. */
@@ -44,8 +38,6 @@ class State {
     private readonly frames: OutputFrame[] = [];
     private readonly remainingNodes: number[] = [];
     private readonly lines: string[] = [];
-    /** The scopes of the node being entered, set before its callback runs. */
-    private at!: readonly Scope[];
 
     constructor(private readonly source: SourceLines) {}
 
@@ -114,7 +106,6 @@ class State {
                 [
                     `flavor=${node.flavor}`,
                     `start=${node.start ?? "null"}`,
-                    `variant=${variant(node.variant)}`,
                     `delimiter=${delimiter(node.delimiter)}`,
                     `tight=${node.tight}`
                 ],
@@ -127,7 +118,7 @@ class State {
                 return;
             }
             this.start();
-            this.container("ListItem", node, [`marker=${optional(node.marker)}`], node.content);
+            this.container("ListItem", node, [`status=${node.status ?? "null"}`], node.content);
         },
         codeBlock: (node, phase) => {
             if (phase === "exit") {
@@ -212,7 +203,7 @@ class State {
                 return;
             }
             this.start();
-            this.line("DirectiveBlock", node, [`name=${optional(node.name)}`], node.content.length, [
+            this.line("DirectiveBlock", node, [`name=${escaped(node.name)}`], node.content.length, [
                 { name: null, count: node.content.length + (node.label === null ? 0 : 1) }
             ]);
         },
@@ -272,13 +263,13 @@ class State {
             this.start();
             this.line("CrossLink", node, [`dest=${destination(node.dest)}`, `label=${optional(node.label)}`]);
         },
-        crossEmbedded: (node, phase) => {
+        crossEmbed: (node, phase) => {
             if (phase === "exit") {
                 this.end();
                 return;
             }
             this.start();
-            this.line("CrossEmbedded", node, [
+            this.line("CrossEmbed", node, [
                 `dest=${destination(node.dest)}`,
                 `label=${optional(node.label)}`,
                 `dimensions=${dimensions(node.dimensions)}`
@@ -377,14 +368,14 @@ class State {
                 node.content
             );
         },
-        embedded: (node, phase) => {
+        embed: (node, phase) => {
             if (phase === "exit") {
                 this.end();
                 return;
             }
             this.start();
             this.container(
-                "Embedded",
+                "Embed",
                 node,
                 [
                     `dest=${destination(node.dest)}`,
@@ -465,19 +456,6 @@ class State {
             this.start();
             this.line("Footnote", node, [`label=${optional(node.label)}`], node.content.length);
         },
-        specimen: (node, phase) => {
-            if (phase === "exit") {
-                this.end();
-                return;
-            }
-            this.start();
-            this.line(
-                "Specimen",
-                node,
-                [`label=${optional(node.label)}`, `start=${node.start ?? "null"}`],
-                node.content.length
-            );
-        },
         reference: (node, phase) => {
             if (phase === "exit") {
                 this.end();
@@ -492,18 +470,15 @@ class State {
         }
     };
 
-    /**
-     * Draws `target`'s tree. Where a node's source is depends on where the
-     * source of the node before it ends, so the walk is the document's, and
-     * only the target's tree is drawn, from its own level.
-     */
-    dump(document: Document, target: Markup): void {
-        walkTree(document, target, this.visitor, (places) => {
-            if (places[places.length - 1]!.end > this.source.bytes.length) {
-                throw new MarkdownCoreError("outOfBounds");
-            }
-            this.at = places.map((place) => this.source.scope(place.start, place.end, "utf8"));
-        });
+    /** Draws `target`'s tree, from its own level. */
+    dump(_document: Document, target: Markup): void {
+        walk(target, this.visitor);
+    }
+
+    /** The node's scope; `outOfBounds` when the source ends before it does. */
+    private scope(node: Markup): Scope {
+        if (node.span.end > this.source.bytes.length) throw new MarkdownCoreError("outOfBounds");
+        return this.source.scope(node.span.start, node.span.end, "utf8");
     }
 
     result(): string {
@@ -523,7 +498,7 @@ class State {
     ): void {
         this.value(
             kind,
-            this.at,
+            this.scope(node),
             [`anchor=${optional(node.anchor)}`, `attributes=${attributes(node.attributes)}`, ...fields],
             children
         );
@@ -532,7 +507,7 @@ class State {
     }
 
     /** A value line prints like a node line: scope, fields, `children`. */
-    private value(kind: string, at: readonly Scope[], fields: readonly string[], children: number): void {
+    private value(kind: string, at: Scope, fields: readonly string[], children: number): void {
         const fieldText = fields.length === 0 ? "" : ` ${fields.join(" ")}`;
         this.emit(`${kind} ${scope(at)}${fieldText} children=${children}`);
     }
@@ -588,9 +563,9 @@ class State {
     }
 }
 
-/** Every scope of a node, joined by commas. */
-function scope(scopes: readonly Scope[]): string {
-    return `scope=${scopes.map(({ start, end }) => `${start.line}:${start.column}..${end.line}:${end.column}`).join(",")}`;
+/** A node's scope. */
+function scope({ start, end }: Scope): string {
+    return `scope=${start.line}:${start.column}..${end.line}:${end.column}`;
 }
 
 function optional(value: string | null): string {
@@ -598,13 +573,7 @@ function optional(value: string | null): string {
 }
 
 function delimiter(value: OrderedListDelimiter | null): string {
-    if (value === null || typeof value === "string") return value ?? "null";
-    return `parenthesis(closed=${value.closed})`;
-}
-
-function variant(value: OrderedListVariant | null): string {
-    if (value === null || typeof value === "string") return value ?? "null";
-    return `${value.kind}(lowercased=${value.lowercased})`;
+    return value ?? "null";
 }
 
 /** A tagged value prints its branch and its named fields with no spaces. */
@@ -614,8 +583,6 @@ function referent(value: CitationReferent): string {
             return `bib(key=${escaped(value.key)},mode=${value.mode})`;
         case "footnote":
             return value.target.kind === "label" ? `footnote(label=${escaped(value.target.value)})` : "footnote(note)";
-        case "specimen":
-            return `specimen(label=${escaped(value.label)})`;
     }
 }
 

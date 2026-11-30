@@ -1,0 +1,1564 @@
+# Citations
+
+```````````````````````````````` example
+[see @doe99, pp. 3]
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:19 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:18 anchor=null attributes={} referent=bib(key="doe99",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:2..1:4 anchor=null attributes={} literal="see" children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:12..1:18 anchor=null attributes={} literal=", pp. 3" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@Foo_bar.baz. @Foo_bar,baz @{https://example.com/x}.
+.
+Document scope=1:1..1:52 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:52 anchor=null attributes={} children=6
+    ├── Cite scope=1:1..1:12 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:12 anchor=null attributes={} referent=bib(key="Foo_bar.baz",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:13..1:14 anchor=null attributes={} literal=". " children=0
+    ├── Cite scope=1:15..1:22 anchor=null attributes={} children=1
+    │   └── Citation scope=1:15..1:22 anchor=null attributes={} referent=bib(key="Foo_bar",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:23..1:27 anchor=null attributes={} literal=",baz " children=0
+    ├── Cite scope=1:28..1:51 anchor=null attributes={} children=1
+    │   └── Citation scope=1:28..1:51 anchor=null attributes={} referent=bib(key="https://example.com/x",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:52..1:52 anchor=null attributes={} literal="." children=0
+````````````````````````````````
+
+A key ends where the next character is not a letter, a digit or `_` by its
+Unicode category, as in Pandoc. Nothing separates a key from the punctuation
+after it in prose that puts no space before punctuation, so `@张三，如此说`
+keys `张三` and `[@张三，第 3 页]` keys `张三` with the rest as suffix; reading
+the class off the bytes would run the key into the clause.
+
+```````````````````````````````` example
+@张三，如此说。 [@张三，第 3 页] @张三、@李四 @Foo_bar。
+.
+Document scope=1:1..1:74 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:74 anchor=null attributes={} children=10
+    ├── Cite scope=1:1..1:7 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:7 anchor=null attributes={} referent=bib(key="张三",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:8..1:23 anchor=null attributes={} literal="，如此说。 " children=0
+    ├── Cite scope=1:24..1:44 anchor=null attributes={} children=1
+    │   └── Citation scope=1:25..1:43 anchor=null attributes={} referent=bib(key="张三",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:32..1:43 anchor=null attributes={} literal="，第 3 页" children=0
+    ├── Text scope=1:45..1:45 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:46..1:52 anchor=null attributes={} children=1
+    │   └── Citation scope=1:46..1:52 anchor=null attributes={} referent=bib(key="张三",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:53..1:55 anchor=null attributes={} literal="、" children=0
+    ├── Cite scope=1:56..1:62 anchor=null attributes={} children=1
+    │   └── Citation scope=1:56..1:62 anchor=null attributes={} referent=bib(key="李四",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:63..1:63 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:64..1:71 anchor=null attributes={} children=1
+    │   └── Citation scope=1:64..1:71 anchor=null attributes={} referent=bib(key="Foo_bar",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:72..1:74 anchor=null attributes={} literal="。" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+foo@bar 1@bar x_@bar (@bar)
+.
+Document scope=1:1..1:27 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:27 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:22 anchor=null attributes={} literal="foo@bar 1@bar x_@bar (" children=0
+    ├── Cite scope=1:23..1:26 anchor=null attributes={} children=1
+    │   └── Citation scope=1:23..1:26 anchor=null attributes={} referent=bib(key="bar",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:27..1:27 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+\@bar <x@y.z> x@y.z
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="@bar " children=0
+    ├── Link scope=1:7..1:13 anchor=null attributes={} dest=url("mailto:x@y.z") title=null children=1
+    │   └── Text scope=1:8..1:12 anchor=null attributes={} literal="x@y.z" children=0
+    ├── Text scope=1:14..1:14 anchor=null attributes={} literal=" " children=0
+    └── Link scope=1:15..1:19 anchor=null attributes={} dest=url("mailto:x@y.z") title=null children=1
+        └── Text scope=1:15..1:19 anchor=null attributes={} literal="x@y.z" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a; @b, p. 1; see @c]
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:22 anchor=null attributes={} children=3
+        ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        ├── Citation scope=1:6..1:13 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=1
+        │       └── Text scope=1:8..1:13 anchor=null attributes={} literal=", p. 1" children=0
+        └── Citation scope=1:16..1:21 anchor=null attributes={} referent=bib(key="c",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:16..1:18 anchor=null attributes={} literal="see" children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a, *emphasis*]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:16 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:15 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=2
+                ├── Text scope=1:4..1:5 anchor=null attributes={} literal=", " children=0
+                └── Emphasis scope=1:6..1:15 anchor=null attributes={} children=1
+                    └── Text scope=1:7..1:14 anchor=null attributes={} literal="emphasis" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a @b] [foo@bar @baz]
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=3
+    ├── Cite scope=1:1..1:7 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:6 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Cite scope=1:5..1:6 anchor=null attributes={} children=1
+    │               └── Citation scope=1:5..1:6 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+    │                   ├── CitationPrefix children=0
+    │                   └── CitationSuffix children=0
+    ├── Text scope=1:8..1:8 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:9..1:22 anchor=null attributes={} children=1
+        └── Citation scope=1:10..1:21 anchor=null attributes={} referent=bib(key="baz",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:10..1:16 anchor=null attributes={} literal="foo@bar" children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[-@doe99] [Smith -@1990] [Smith-@1990]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=5
+    ├── Cite scope=1:1..1:9 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:8 anchor=null attributes={} referent=bib(key="doe99",mode=suppressAuthor) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:10..1:10 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:11..1:24 anchor=null attributes={} children=1
+    │   └── Citation scope=1:12..1:23 anchor=null attributes={} referent=bib(key="1990",mode=suppressAuthor) children=0
+    │       ├── CitationPrefix children=1
+    │       │   └── Text scope=1:12..1:16 anchor=null attributes={} literal="Smith" children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:25..1:25 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:26..1:38 anchor=null attributes={} children=1
+        └── Citation scope=1:27..1:37 anchor=null attributes={} referent=bib(key="1990",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:27..1:32 anchor=null attributes={} literal="Smith-" children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a;
+@b]
+.
+Document scope=1:1..2:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:3 anchor=null attributes={} children=1
+    └── Cite scope=1:1..2:3 anchor=null attributes={} children=2
+        ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        └── Citation scope=2:1..2:2 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@smith{ii, A, D-Z}, with a suffix]
+.
+Document scope=1:1..1:35 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:35 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:35 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:34 anchor=null attributes={} referent=bib(key="smith",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:8..1:34 anchor=null attributes={} literal="{ii, A, D-Z}, with a suffix" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[see p. 3] [@foo; no key]
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:12 anchor=null attributes={} literal="[see p. 3] [" children=0
+    ├── Cite scope=1:13..1:16 anchor=null attributes={} children=1
+    │   └── Citation scope=1:13..1:16 anchor=null attributes={} referent=bib(key="foo",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:17..1:25 anchor=null attributes={} literal="; no key]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@foo][nope] [@foo](u)
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=3
+    ├── Cite scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:5 anchor=null attributes={} referent=bib(key="foo",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:7..1:13 anchor=null attributes={} literal="[nope] " children=0
+    └── Link scope=1:14..1:22 anchor=null attributes={} dest=url("u") title=null children=1
+        └── Cite scope=1:15..1:18 anchor=null attributes={} children=1
+            └── Citation scope=1:15..1:18 anchor=null attributes={} referent=bib(key="foo",mode=authorInText) children=0
+                ├── CitationPrefix children=0
+                └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@foo]{.key}
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Span scope=1:1..1:12 anchor=null attributes={.key} children=1
+        └── Cite scope=1:2..1:5 anchor=null attributes={} children=1
+            └── Citation scope=1:2..1:5 anchor=null attributes={} referent=bib(key="foo",mode=authorInText) children=0
+                ├── CitationPrefix children=0
+                └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@smith04 says blah.
+
+-@jones says blah.
+.
+Document scope=1:1..3:18 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+│   ├── Cite scope=1:1..1:8 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:8 anchor=null attributes={} referent=bib(key="smith04",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:9..1:19 anchor=null attributes={} literal=" says blah." children=0
+└── Paragraph scope=3:1..3:18 anchor=null attributes={} children=2
+    ├── Cite scope=3:1..3:7 anchor=null attributes={} children=1
+    │   └── Citation scope=3:1..3:7 anchor=null attributes={} referent=bib(key="jones",mode=suppressAuthor) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=3:8..3:18 anchor=null attributes={} literal=" says blah." children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@smith04 [p. 33] says blah.
+
+@k [s1; @k2, s2]
+.
+Document scope=1:1..3:16 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:27 anchor=null attributes={} children=2
+│   ├── Cite scope=1:1..1:16 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:15 anchor=null attributes={} referent=bib(key="smith04",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Text scope=1:11..1:15 anchor=null attributes={} literal="p. 33" children=0
+│   └── Text scope=1:17..1:27 anchor=null attributes={} literal=" says blah." children=0
+└── Paragraph scope=3:1..3:16 anchor=null attributes={} children=1
+    └── Cite scope=3:1..3:16 anchor=null attributes={} children=2
+        ├── Citation scope=3:1..3:6 anchor=null attributes={} referent=bib(key="k",mode=authorInText) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=1
+        │       └── Text scope=3:5..3:6 anchor=null attributes={} literal="s1" children=0
+        └── Citation scope=3:9..3:15 anchor=null attributes={} referent=bib(key="k2",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=3:12..3:15 anchor=null attributes={} literal=", s2" children=0
+````````````````````````````````
+
+## Ownership and boundary regressions
+
+```````````````````````````````` example
+[pre **bold** @a *suffix*; cf. -@b, :tag[label]]
+.
+Document scope=1:1..1:48 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:48 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:48 anchor=null attributes={} children=2
+        ├── Citation scope=1:2..1:25 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=2
+        │   │   ├── Text scope=1:2..1:5 anchor=null attributes={} literal="pre " children=0
+        │   │   └── Strong scope=1:6..1:13 anchor=null attributes={} children=1
+        │   │       └── Text scope=1:8..1:11 anchor=null attributes={} literal="bold" children=0
+        │   └── CitationSuffix children=1
+        │       └── Emphasis scope=1:18..1:25 anchor=null attributes={} children=1
+        │           └── Text scope=1:19..1:24 anchor=null attributes={} literal="suffix" children=0
+        └── Citation scope=1:28..1:47 anchor=null attributes={} referent=bib(key="b",mode=suppressAuthor) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:28..1:30 anchor=null attributes={} literal="cf." children=0
+            └── CitationSuffix children=2
+                ├── Text scope=1:35..1:36 anchor=null attributes={} literal=", " children=0
+                └── Directive scope=1:37..1:47 anchor=null attributes={} name="tag" children=0
+                    └── DirectiveLabel scope=1:41..1:47 anchor=null attributes={} children=1
+                        └── Text scope=1:42..1:46 anchor=null attributes={} literal="label" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a [x]] [@a [@b]] [@a [x]](u) [@a [x]]{.c}
+.
+Document scope=1:1..1:43 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:43 anchor=null attributes={} children=7
+    ├── Cite scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:7 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:5..1:7 anchor=null attributes={} literal="[x]" children=0
+    ├── Text scope=1:9..1:9 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:10..1:18 anchor=null attributes={} children=1
+    │   └── Citation scope=1:11..1:17 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Cite scope=1:14..1:17 anchor=null attributes={} children=1
+    │               └── Citation scope=1:15..1:16 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+    │                   ├── CitationPrefix children=0
+    │                   └── CitationSuffix children=0
+    ├── Text scope=1:19..1:19 anchor=null attributes={} literal=" " children=0
+    ├── Link scope=1:20..1:30 anchor=null attributes={} dest=url("u") title=null children=1
+    │   └── Cite scope=1:21..1:26 anchor=null attributes={} children=1
+    │       └── Citation scope=1:21..1:25 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │           ├── CitationPrefix children=0
+    │           └── CitationSuffix children=1
+    │               └── Text scope=1:25..1:25 anchor=null attributes={} literal="x" children=0
+    ├── Text scope=1:31..1:31 anchor=null attributes={} literal=" " children=0
+    └── Span scope=1:32..1:43 anchor=null attributes={.c} children=1
+        └── Cite scope=1:33..1:38 anchor=null attributes={} children=1
+            └── Citation scope=1:33..1:37 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+                ├── CitationPrefix children=0
+                └── CitationSuffix children=1
+                    └── Text scope=1:37..1:37 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a @b [x]] @a [@b [x]] [@a[x]; no key]
+.
+Document scope=1:1..1:39 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:39 anchor=null attributes={} children=6
+    ├── Cite scope=1:1..1:11 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:10 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Cite scope=1:5..1:10 anchor=null attributes={} children=1
+    │               └── Citation scope=1:5..1:9 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+    │                   ├── CitationPrefix children=0
+    │                   └── CitationSuffix children=1
+    │                       └── Text scope=1:9..1:9 anchor=null attributes={} literal="x" children=0
+    ├── Text scope=1:12..1:12 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:13..1:23 anchor=null attributes={} children=2
+    │   ├── Citation scope=1:13..1:14 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │   ├── CitationPrefix children=0
+    │   │   └── CitationSuffix children=0
+    │   └── Citation scope=1:17..1:22 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:20..1:22 anchor=null attributes={} literal="[x]" children=0
+    ├── Text scope=1:24..1:25 anchor=null attributes={} literal=" [" children=0
+    ├── Cite scope=1:26..1:30 anchor=null attributes={} children=1
+    │   └── Citation scope=1:26..1:29 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:29..1:29 anchor=null attributes={} literal="x" children=0
+    └── Text scope=1:31..1:39 anchor=null attributes={} literal="; no key]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a[x] [@a[x]] [@a[x]][r]
+
+[x]: /x
+[r]: /r
+.
+Document scope=1:1..4:7 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:24 anchor=null attributes={} children=5
+│   ├── Cite scope=1:1..1:5 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:4 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Text scope=1:4..1:4 anchor=null attributes={} literal="x" children=0
+│   ├── Text scope=1:6..1:6 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=1:7..1:13 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:8..1:12 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Link scope=1:10..1:12 anchor=null attributes={} dest=reference("x") title=null children=1
+│   │               └── Text scope=1:11..1:11 anchor=null attributes={} literal="x" children=0
+│   ├── Text scope=1:14..1:14 anchor=null attributes={} literal=" " children=0
+│   └── Link scope=1:15..1:24 anchor=null attributes={} dest=reference("r") title=null children=1
+│       └── Cite scope=1:16..1:20 anchor=null attributes={} children=1
+│           └── Citation scope=1:16..1:19 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│               ├── CitationPrefix children=0
+│               └── CitationSuffix children=1
+│                   └── Text scope=1:19..1:19 anchor=null attributes={} literal="x" children=0
+├── Reference scope=3:1..3:7 anchor=null attributes={} label="x" dest=url("/x") title=null children=0
+└── Reference scope=4:1..4:7 anchor=null attributes={} label="r" dest=url("/r") title=null children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@α x@α _@α -@α x-@α \@α @a..b @a-b @a--b
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=12
+    ├── Cite scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:3 anchor=null attributes={} referent=bib(key="α",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:4..1:14 anchor=null attributes={} literal=" x@α _@α " children=0
+    ├── Cite scope=1:15..1:18 anchor=null attributes={} children=1
+    │   └── Citation scope=1:15..1:18 anchor=null attributes={} referent=bib(key="α",mode=suppressAuthor) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:19..1:21 anchor=null attributes={} literal=" x-" children=0
+    ├── Cite scope=1:22..1:24 anchor=null attributes={} children=1
+    │   └── Citation scope=1:22..1:24 anchor=null attributes={} referent=bib(key="α",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:25..1:30 anchor=null attributes={} literal=" @α " children=0
+    ├── Cite scope=1:31..1:32 anchor=null attributes={} children=1
+    │   └── Citation scope=1:31..1:32 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:33..1:36 anchor=null attributes={} literal="..b " children=0
+    ├── Cite scope=1:37..1:40 anchor=null attributes={} children=1
+    │   └── Citation scope=1:37..1:40 anchor=null attributes={} referent=bib(key="a-b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:41..1:41 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:42..1:43 anchor=null attributes={} children=1
+    │   └── Citation scope=1:42..1:43 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:44..1:46 anchor=null attributes={} literal="--b" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@{a`}`b} @{a<i title="}">b} @{a<!--}-->b} @{a{}b} @{} @{a b}
+.
+Document scope=1:1..1:60 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:60 anchor=null attributes={} children=6
+    ├── Cite scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:8 anchor=null attributes={} referent=bib(key="a`}`b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:9..1:12 anchor=null attributes={} literal=" @{a" children=0
+    ├── HTML scope=1:13..1:25 anchor=null attributes={} literal="<i title=\"}\">" children=0
+    ├── Text scope=1:26..1:28 anchor=null attributes={} literal="b} " children=0
+    ├── Cite scope=1:29..1:41 anchor=null attributes={} children=1
+    │   └── Citation scope=1:29..1:41 anchor=null attributes={} referent=bib(key="a<!--}-->b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:42..1:60 anchor=null attributes={} literal=" @{a{}b} @{} @{a b}" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[	α  @é , tail	 ]
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:20 anchor=null attributes={} children=1
+        └── Citation scope=1:3..1:17 anchor=null attributes={} referent=bib(key="é",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:3..1:6 anchor=null attributes={} literal="α " children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:12..1:17 anchor=null attributes={} literal=", tail" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a; no key] [no key; @a] [@a;] [;@a] [@a\;@b]
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=10
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Cite scope=1:2..1:3 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:4..1:22 anchor=null attributes={} literal="; no key] [no key; " children=0
+    ├── Cite scope=1:23..1:24 anchor=null attributes={} children=1
+    │   └── Citation scope=1:23..1:24 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:25..1:27 anchor=null attributes={} literal="] [" children=0
+    ├── Cite scope=1:28..1:29 anchor=null attributes={} children=1
+    │   └── Citation scope=1:28..1:29 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:30..1:34 anchor=null attributes={} literal=";] [;" children=0
+    ├── Cite scope=1:35..1:36 anchor=null attributes={} children=1
+    │   └── Citation scope=1:35..1:36 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:37..1:38 anchor=null attributes={} literal="] " children=0
+    └── Cite scope=1:39..1:46 anchor=null attributes={} children=1
+        └── Citation scope=1:40..1:45 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=2
+                ├── Text scope=1:42..1:43 anchor=null attributes={} literal=";" children=0
+                └── Cite scope=1:44..1:45 anchor=null attributes={} children=1
+                    └── Citation scope=1:44..1:45 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+                        ├── CitationPrefix children=0
+                        └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a
+ [tail] @b	[suffix] @c[^n] @d[x](u) @e[x]{.c}
+
+[^n]: note
+.
+Document scope=1:1..4:10 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..2:45 anchor=null attributes={} children=12
+│   ├── Cite scope=1:1..2:7 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..2:6 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Text scope=2:3..2:6 anchor=null attributes={} literal="tail" children=0
+│   ├── Text scope=2:8..2:8 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=2:9..2:19 anchor=null attributes={} children=1
+│   │   └── Citation scope=2:9..2:18 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Text scope=2:13..2:18 anchor=null attributes={} literal="suffix" children=0
+│   ├── Text scope=2:20..2:20 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=2:21..2:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=2:21..2:22 anchor=null attributes={} referent=bib(key="c",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Cite scope=2:23..2:26 anchor=null attributes={} children=1
+│   │   └── Citation scope=2:24..2:25 anchor=null attributes={} referent=footnote(label="n") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=2:27..2:27 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=2:28..2:29 anchor=null attributes={} children=1
+│   │   └── Citation scope=2:28..2:29 anchor=null attributes={} referent=bib(key="d",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Link scope=2:30..2:35 anchor=null attributes={} dest=url("u") title=null children=1
+│   │   └── Text scope=2:31..2:31 anchor=null attributes={} literal="x" children=0
+│   ├── Text scope=2:36..2:36 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=2:37..2:38 anchor=null attributes={} children=1
+│   │   └── Citation scope=2:37..2:38 anchor=null attributes={} referent=bib(key="e",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Span scope=2:39..2:45 anchor=null attributes={.c} children=1
+│       └── Text scope=2:40..2:40 anchor=null attributes={} literal="x" children=0
+└── Footnote scope=4:1..4:10 anchor=null attributes={} label="n" children=1
+    └── Paragraph scope=4:7..4:10 anchor=null attributes={} children=1
+        └── Text scope=4:7..4:10 anchor=null attributes={} literal="note" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+^[@a a\ b]^ ^[@a a b]^ [@a `; @x` <i title="; @x"> ; @b]
+.
+Document scope=1:1..1:56 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:56 anchor=null attributes={} children=5
+    ├── Cite scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Citation scope=1:3..1:9 anchor=null attributes={} referent=footnote(note) children=0
+    │       ├── Footnote scope=1:1..1:10 anchor=null attributes={} label=null children=2
+    │       │   ├── Cite scope=1:3..1:4 anchor=null attributes={} children=1
+    │       │   │   └── Citation scope=1:3..1:4 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       │   │       ├── CitationPrefix children=0
+    │       │   │       └── CitationSuffix children=0
+    │       │   └── Text scope=1:5..1:9 anchor=null attributes={} literal=" a\\ b" children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:11..1:12 anchor=null attributes={} literal="^ " children=0
+    ├── Cite scope=1:13..1:21 anchor=null attributes={} children=1
+    │   └── Citation scope=1:15..1:20 anchor=null attributes={} referent=footnote(note) children=0
+    │       ├── Footnote scope=1:13..1:21 anchor=null attributes={} label=null children=2
+    │       │   ├── Cite scope=1:15..1:16 anchor=null attributes={} children=1
+    │       │   │   └── Citation scope=1:15..1:16 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       │   │       ├── CitationPrefix children=0
+    │       │   │       └── CitationSuffix children=0
+    │       │   └── Text scope=1:17..1:20 anchor=null attributes={} literal=" a b" children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:22..1:23 anchor=null attributes={} literal="^ " children=0
+    └── Cite scope=1:24..1:56 anchor=null attributes={} children=2
+        ├── Citation scope=1:25..1:50 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=3
+        │       ├── Code scope=1:28..1:33 anchor=null attributes={} literal="; @x" children=0
+        │       ├── Text scope=1:34..1:34 anchor=null attributes={} literal=" " children=0
+        │       └── HTML scope=1:35..1:50 anchor=null attributes={} literal="<i title=\"; @x\">" children=0
+        └── Citation scope=1:54..1:55 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+# [pre @a suffix; @b] { .reset-citation-positions}
+
+[pre @a suffix; @b]
+.
+Document scope=1:1..3:19 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:50 anchor=null attributes={.reset-citation-positions} level=1 children=1
+│   └── Cite scope=1:3..1:21 anchor=null attributes={} children=2
+│       ├── Citation scope=1:4..1:16 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+│       │   ├── CitationPrefix children=1
+│       │   │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="pre" children=0
+│       │   └── CitationSuffix children=1
+│       │       └── Text scope=1:11..1:16 anchor=null attributes={} literal="suffix" children=0
+│       └── Citation scope=1:19..1:20 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Paragraph scope=3:1..3:19 anchor=null attributes={} children=1
+    └── Cite scope=3:1..3:19 anchor=null attributes={} children=2
+        ├── Citation scope=3:2..3:14 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=1
+        │   │   └── Text scope=3:2..3:4 anchor=null attributes={} literal="pre" children=0
+        │   └── CitationSuffix children=1
+        │       └── Text scope=3:9..3:14 anchor=null attributes={} literal="suffix" children=0
+        └── Citation scope=3:17..3:18 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+# @a
+
+[@a] [@a][] [@a][@a]
+.
+Document scope=1:1..3:20 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:4 anchor=null attributes={} level=1 children=1
+│   └── Cite scope=1:3..1:4 anchor=null attributes={} children=1
+│       └── Citation scope=1:3..1:4 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Paragraph scope=3:1..3:20 anchor=null attributes={} children=6
+    ├── Cite scope=3:1..3:4 anchor=null attributes={} children=1
+    │   └── Citation scope=3:2..3:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=3:5..3:5 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=3:6..3:9 anchor=null attributes={} children=1
+    │   └── Citation scope=3:7..3:8 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=3:10..3:12 anchor=null attributes={} literal="[] " children=0
+    ├── Cite scope=3:13..3:16 anchor=null attributes={} children=1
+    │   └── Citation scope=3:14..3:15 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Cite scope=3:17..3:20 anchor=null attributes={} children=1
+        └── Citation scope=3:18..3:19 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a **suffix @b**; @c] [**prefix @a** suffix] [@a [z](u); @b]
+.
+Document scope=1:1..1:61 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:61 anchor=null attributes={} children=5
+    ├── Cite scope=1:1..1:22 anchor=null attributes={} children=2
+    │   ├── Citation scope=1:2..1:17 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │   │   ├── CitationPrefix children=0
+    │   │   └── CitationSuffix children=1
+    │   │       └── Strong scope=1:5..1:17 anchor=null attributes={} children=2
+    │   │           ├── Text scope=1:7..1:13 anchor=null attributes={} literal="suffix " children=0
+    │   │           └── Cite scope=1:14..1:15 anchor=null attributes={} children=1
+    │   │               └── Citation scope=1:14..1:15 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+    │   │                   ├── CitationPrefix children=0
+    │   │                   └── CitationSuffix children=0
+    │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=bib(key="c",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:23..1:23 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:24..1:45 anchor=null attributes={} children=1
+    │   └── Citation scope=1:25..1:44 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=1
+    │       │   └── Text scope=1:25..1:32 anchor=null attributes={} literal="**prefix" children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:36..1:44 anchor=null attributes={} literal="** suffix" children=0
+    ├── Text scope=1:46..1:46 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:47..1:61 anchor=null attributes={} children=2
+        ├── Citation scope=1:48..1:56 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=1
+        │       └── Link scope=1:51..1:56 anchor=null attributes={} dest=url("u") title=null children=1
+        │           └── Text scope=1:52..1:52 anchor=null attributes={} literal="z" children=0
+        └── Citation scope=1:59..1:60 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+| x |
+| - |
+| [pre @a suffix\|tail; @b] |
+.
+Document scope=1:1..3:29 anchor=null attributes={} children=1
+└── Table scope=1:1..3:29 anchor=null attributes={} columns=[none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:5 anchor=null attributes={} children=1
+    │       └── TableCell scope=1:2..1:4 anchor=null attributes={} children=1
+    │           └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:29 anchor=null attributes={} children=1
+            └── TableCell scope=3:2..3:28 anchor=null attributes={} children=1
+                └── Cite scope=3:3..3:27 anchor=null attributes={} children=2
+                    ├── Citation scope=3:4..3:22 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+                    │   ├── CitationPrefix children=1
+                    │   │   └── Text scope=3:4..3:6 anchor=null attributes={} literal="pre" children=0
+                    │   └── CitationSuffix children=1
+                    │       └── Text scope=3:11..3:22 anchor=null attributes={} literal="suffix|tail" children=0
+                    └── Citation scope=3:25..3:26 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+                        ├── CitationPrefix children=0
+                        └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a x\ ] [\ @a] ^[@a\ ]^
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=6
+    ├── Cite scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:7 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:5..1:7 anchor=null attributes={} literal="x\\ " children=0
+    ├── Text scope=1:9..1:9 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:10..1:15 anchor=null attributes={} children=1
+    │   └── Citation scope=1:11..1:14 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=1
+    │       │   └── Text scope=1:11..1:12 anchor=null attributes={} literal="\\ " children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:16..1:16 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:17..1:23 anchor=null attributes={} children=1
+    │   └── Citation scope=1:19..1:22 anchor=null attributes={} referent=footnote(note) children=0
+    │       ├── Footnote scope=1:17..1:23 anchor=null attributes={} label=null children=2
+    │       │   ├── Cite scope=1:19..1:20 anchor=null attributes={} children=1
+    │       │   │   └── Citation scope=1:19..1:20 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       │   │       ├── CitationPrefix children=0
+    │       │   │       └── CitationSuffix children=0
+    │       │   └── Text scope=1:21..1:22 anchor=null attributes={} literal="\\ " children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:24..1:24 anchor=null attributes={} literal="^" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a x\
+]
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=1
+    └── Cite scope=1:1..2:1 anchor=null attributes={} children=1
+        └── Citation scope=1:2..2:0 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=2
+                ├── Text scope=1:5..1:5 anchor=null attributes={} literal="x" children=0
+                └── LineBreak scope=1:6..2:0 anchor=null attributes={} children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@{a\`}`b} @{a\<!--}-->b}
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=4
+    ├── Cite scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:6 anchor=null attributes={} referent=bib(key="a\\`",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:7..1:10 anchor=null attributes={} literal="`b} " children=0
+    ├── Cite scope=1:11..1:19 anchor=null attributes={} children=1
+    │   └── Citation scope=1:11..1:19 anchor=null attributes={} referent=bib(key="a\\<!--",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:20..1:24 anchor=null attributes={} literal="-->b}" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a:b @a.b @a#b @a$b @a%b @a&b @a-b @a+b @a?b @a<b @a>b @a~b @a/b
+.
+Document scope=1:1..1:64 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:64 anchor=null attributes={} children=25
+    ├── Cite scope=1:1..1:4 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:4 anchor=null attributes={} referent=bib(key="a:b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:5..1:5 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:6..1:9 anchor=null attributes={} children=1
+    │   └── Citation scope=1:6..1:9 anchor=null attributes={} referent=bib(key="a.b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:10..1:10 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:11..1:14 anchor=null attributes={} children=1
+    │   └── Citation scope=1:11..1:14 anchor=null attributes={} referent=bib(key="a#b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:15..1:15 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:16..1:19 anchor=null attributes={} children=1
+    │   └── Citation scope=1:16..1:19 anchor=null attributes={} referent=bib(key="a$b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:20..1:20 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:21..1:24 anchor=null attributes={} children=1
+    │   └── Citation scope=1:21..1:24 anchor=null attributes={} referent=bib(key="a%b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:25..1:25 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:26..1:29 anchor=null attributes={} children=1
+    │   └── Citation scope=1:26..1:29 anchor=null attributes={} referent=bib(key="a&b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:30..1:30 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:31..1:34 anchor=null attributes={} children=1
+    │   └── Citation scope=1:31..1:34 anchor=null attributes={} referent=bib(key="a-b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:35..1:35 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:36..1:39 anchor=null attributes={} children=1
+    │   └── Citation scope=1:36..1:39 anchor=null attributes={} referent=bib(key="a+b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:40..1:40 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:41..1:44 anchor=null attributes={} children=1
+    │   └── Citation scope=1:41..1:44 anchor=null attributes={} referent=bib(key="a?b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:45..1:45 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:46..1:49 anchor=null attributes={} children=1
+    │   └── Citation scope=1:46..1:49 anchor=null attributes={} referent=bib(key="a<b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:50..1:50 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:51..1:54 anchor=null attributes={} children=1
+    │   └── Citation scope=1:51..1:54 anchor=null attributes={} referent=bib(key="a>b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:55..1:55 anchor=null attributes={} literal=" " children=0
+    ├── Cite scope=1:56..1:59 anchor=null attributes={} children=1
+    │   └── Citation scope=1:56..1:59 anchor=null attributes={} referent=bib(key="a~b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:60..1:60 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:61..1:64 anchor=null attributes={} children=1
+        └── Citation scope=1:61..1:64 anchor=null attributes={} referent=bib(key="a/b",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a::b
+
+@a..b
+
+@a##b
+
+@a$$b
+
+@a%%b
+
+@a&&b
+
+@a--b
+
+@a++b
+
+@a??b
+
+@a<<b
+
+@a>>b
+
+@a~~b
+
+@a//b
+.
+Document scope=1:1..25:5 anchor=null attributes={} children=13
+├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=2
+│   ├── Cite scope=1:1..1:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:3..1:5 anchor=null attributes={} literal="::b" children=0
+├── Paragraph scope=3:1..3:5 anchor=null attributes={} children=2
+│   ├── Cite scope=3:1..3:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:1..3:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:3..3:5 anchor=null attributes={} literal="..b" children=0
+├── Paragraph scope=5:1..5:5 anchor=null attributes={} children=3
+│   ├── Cite scope=5:1..5:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:1..5:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=5:3..5:3 anchor=null attributes={} literal="#" children=0
+│   └── Topic scope=5:4..5:5 anchor=null attributes={} name="b" children=0
+├── Paragraph scope=7:1..7:5 anchor=null attributes={} children=2
+│   ├── Cite scope=7:1..7:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=7:1..7:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=7:3..7:5 anchor=null attributes={} literal="$$b" children=0
+├── Paragraph scope=9:1..9:5 anchor=null attributes={} children=2
+│   ├── Cite scope=9:1..9:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=9:1..9:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=9:3..9:5 anchor=null attributes={} literal="%%b" children=0
+├── Paragraph scope=11:1..11:5 anchor=null attributes={} children=2
+│   ├── Cite scope=11:1..11:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=11:1..11:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=11:3..11:5 anchor=null attributes={} literal="&&b" children=0
+├── Paragraph scope=13:1..13:5 anchor=null attributes={} children=2
+│   ├── Cite scope=13:1..13:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=13:1..13:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=13:3..13:5 anchor=null attributes={} literal="--b" children=0
+├── Paragraph scope=15:1..15:5 anchor=null attributes={} children=2
+│   ├── Cite scope=15:1..15:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=15:1..15:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=15:3..15:5 anchor=null attributes={} literal="++b" children=0
+├── Paragraph scope=17:1..17:5 anchor=null attributes={} children=2
+│   ├── Cite scope=17:1..17:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=17:1..17:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=17:3..17:5 anchor=null attributes={} literal="??b" children=0
+├── Paragraph scope=19:1..19:5 anchor=null attributes={} children=2
+│   ├── Cite scope=19:1..19:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=19:1..19:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=19:3..19:5 anchor=null attributes={} literal="<<b" children=0
+├── Paragraph scope=21:1..21:5 anchor=null attributes={} children=2
+│   ├── Cite scope=21:1..21:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=21:1..21:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=21:3..21:5 anchor=null attributes={} literal=">>b" children=0
+├── Paragraph scope=23:1..23:5 anchor=null attributes={} children=2
+│   ├── Cite scope=23:1..23:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=23:1..23:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=23:3..23:5 anchor=null attributes={} literal="~~b" children=0
+└── Paragraph scope=25:1..25:5 anchor=null attributes={} children=2
+    ├── Cite scope=25:1..25:2 anchor=null attributes={} children=1
+    │   └── Citation scope=25:1..25:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=25:3..25:5 anchor=null attributes={} literal="//b" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+`@a` %%@b%% <i title="@c"> $@d$ [@e @f -@g]
+.
+Document scope=1:1..1:43 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:43 anchor=null attributes={} children=9
+    ├── Code scope=1:1..1:4 anchor=null attributes={} literal="@a" children=0
+    ├── Text scope=1:5..1:5 anchor=null attributes={} literal=" " children=0
+    ├── Comment scope=1:6..1:11 anchor=null attributes={} literal="@b" children=0
+    ├── Text scope=1:12..1:12 anchor=null attributes={} literal=" " children=0
+    ├── HTML scope=1:13..1:26 anchor=null attributes={} literal="<i title=\"@c\">" children=0
+    ├── Text scope=1:27..1:27 anchor=null attributes={} literal=" " children=0
+    ├── Formula scope=1:28..1:31 anchor=null attributes={} mode=embedded literal="@d" children=0
+    ├── Text scope=1:32..1:32 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:33..1:43 anchor=null attributes={} children=1
+        └── Citation scope=1:34..1:42 anchor=null attributes={} referent=bib(key="e",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=3
+                ├── Cite scope=1:37..1:38 anchor=null attributes={} children=1
+                │   └── Citation scope=1:37..1:38 anchor=null attributes={} referent=bib(key="f",mode=authorInText) children=0
+                │       ├── CitationPrefix children=0
+                │       └── CitationSuffix children=0
+                ├── Text scope=1:39..1:39 anchor=null attributes={} literal=" " children=0
+                └── Cite scope=1:40..1:42 anchor=null attributes={} children=1
+                    └── Citation scope=1:40..1:42 anchor=null attributes={} referent=bib(key="g",mode=suppressAuthor) children=0
+                        ├── CitationPrefix children=0
+                        └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a[x][r] @b[^n] @c[x] {.c}
+
+[r]: /r
+[^n]: note
+.
+Document scope=1:1..4:10 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:26 anchor=null attributes={} children=8
+│   ├── Cite scope=1:1..1:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Link scope=1:3..1:8 anchor=null attributes={} dest=reference("r") title=null children=1
+│   │   └── Text scope=1:4..1:4 anchor=null attributes={} literal="x" children=0
+│   ├── Text scope=1:9..1:9 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=1:10..1:11 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:10..1:11 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Cite scope=1:12..1:15 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:13..1:14 anchor=null attributes={} referent=footnote(label="n") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:16..1:16 anchor=null attributes={} literal=" " children=0
+│   ├── Cite scope=1:17..1:21 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:17..1:20 anchor=null attributes={} referent=bib(key="c",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=1
+│   │           └── Text scope=1:20..1:20 anchor=null attributes={} literal="x" children=0
+│   └── Text scope=1:22..1:26 anchor=null attributes={} literal=" {.c}" children=0
+├── Reference scope=3:1..3:7 anchor=null attributes={} label="r" dest=url("/r") title=null children=0
+└── Footnote scope=4:1..4:10 anchor=null attributes={} label="n" children=1
+    └── Paragraph scope=4:7..4:10 anchor=null attributes={} children=1
+        └── Text scope=4:7..4:10 anchor=null attributes={} literal="note" children=0
+````````````````````````````````
+
+## Oracle drift regressions
+
+```````````````````````````````` example
+@a [p. @b]
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:10 anchor=null attributes={} children=2
+        ├── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        └── Citation scope=1:5..1:9 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:5..1:6 anchor=null attributes={} literal="p." children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a [p. -@b, s; @c]
+.
+Document scope=1:1..1:18 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:18 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:18 anchor=null attributes={} children=3
+        ├── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        ├── Citation scope=1:5..1:13 anchor=null attributes={} referent=bib(key="b",mode=suppressAuthor) children=0
+        │   ├── CitationPrefix children=1
+        │   │   └── Text scope=1:5..1:6 anchor=null attributes={} literal="p." children=0
+        │   └── CitationSuffix children=1
+        │       └── Text scope=1:11..1:13 anchor=null attributes={} literal=", s" children=0
+        └── Citation scope=1:16..1:17 anchor=null attributes={} referent=bib(key="c",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a;]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Cite scope=1:2..1:3 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:4..1:5 anchor=null attributes={} literal=";]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a [p. @b];]
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Cite scope=1:2..1:11 anchor=null attributes={} children=2
+    │   ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │   ├── CitationPrefix children=0
+    │   │   └── CitationSuffix children=0
+    │   └── Citation scope=1:6..1:10 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+    │       ├── CitationPrefix children=1
+    │       │   └── Text scope=1:6..1:7 anchor=null attributes={} literal="p." children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:12..1:13 anchor=null attributes={} literal=";]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a [s1;] [@a;; @b] [; @a] [@a; no key]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=10
+    ├── Cite scope=1:1..1:2 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:3..1:10 anchor=null attributes={} literal=" [s1;] [" children=0
+    ├── Cite scope=1:11..1:12 anchor=null attributes={} children=1
+    │   └── Citation scope=1:11..1:12 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:13..1:15 anchor=null attributes={} literal=";; " children=0
+    ├── Cite scope=1:16..1:17 anchor=null attributes={} children=1
+    │   └── Citation scope=1:16..1:17 anchor=null attributes={} referent=bib(key="b",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:18..1:22 anchor=null attributes={} literal="] [; " children=0
+    ├── Cite scope=1:23..1:24 anchor=null attributes={} children=1
+    │   └── Citation scope=1:23..1:24 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:25..1:27 anchor=null attributes={} literal="] [" children=0
+    ├── Cite scope=1:28..1:29 anchor=null attributes={} children=1
+    │   └── Citation scope=1:28..1:29 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:30..1:38 anchor=null attributes={} literal="; no key]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a [*pre* @b *suf*; @c] [@a [p. @b]]
+.
+Document scope=1:1..1:36 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:36 anchor=null attributes={} children=3
+    ├── Cite scope=1:1..1:23 anchor=null attributes={} children=3
+    │   ├── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │   ├── CitationPrefix children=0
+    │   │   └── CitationSuffix children=0
+    │   ├── Citation scope=1:5..1:18 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+    │   │   ├── CitationPrefix children=1
+    │   │   │   └── Emphasis scope=1:5..1:9 anchor=null attributes={} children=1
+    │   │   │       └── Text scope=1:6..1:8 anchor=null attributes={} literal="pre" children=0
+    │   │   └── CitationSuffix children=1
+    │   │       └── Emphasis scope=1:14..1:18 anchor=null attributes={} children=1
+    │   │           └── Text scope=1:15..1:17 anchor=null attributes={} literal="suf" children=0
+    │   └── Citation scope=1:21..1:22 anchor=null attributes={} referent=bib(key="c",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:24..1:24 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:25..1:36 anchor=null attributes={} children=1
+        └── Citation scope=1:26..1:35 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Cite scope=1:29..1:35 anchor=null attributes={} children=1
+                    └── Citation scope=1:30..1:34 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+                        ├── CitationPrefix children=1
+                        │   └── Text scope=1:30..1:31 anchor=null attributes={} literal="p." children=0
+                        └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a [@b [@c [tail]]];] [@a;](/u) [@a;]{.c}
+.
+Document scope=1:1..1:42 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:42 anchor=null attributes={} children=6
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Cite scope=1:2..1:20 anchor=null attributes={} children=2
+    │   ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │   ├── CitationPrefix children=0
+    │   │   └── CitationSuffix children=0
+    │   └── Citation scope=1:6..1:19 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Cite scope=1:9..1:19 anchor=null attributes={} children=1
+    │               └── Citation scope=1:10..1:18 anchor=null attributes={} referent=bib(key="c",mode=normal) children=0
+    │                   ├── CitationPrefix children=0
+    │                   └── CitationSuffix children=1
+    │                       └── Text scope=1:13..1:18 anchor=null attributes={} literal="[tail]" children=0
+    ├── Text scope=1:21..1:23 anchor=null attributes={} literal=";] " children=0
+    ├── Link scope=1:24..1:32 anchor=null attributes={} dest=url("/u") title=null children=2
+    │   ├── Cite scope=1:25..1:26 anchor=null attributes={} children=1
+    │   │   └── Citation scope=1:25..1:26 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │       ├── CitationPrefix children=0
+    │   │       └── CitationSuffix children=0
+    │   └── Text scope=1:27..1:27 anchor=null attributes={} literal=";" children=0
+    ├── Text scope=1:33..1:33 anchor=null attributes={} literal=" " children=0
+    └── Span scope=1:34..1:42 anchor=null attributes={.c} children=2
+        ├── Cite scope=1:35..1:36 anchor=null attributes={} children=1
+        │   └── Citation scope=1:35..1:36 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+        │       ├── CitationPrefix children=0
+        │       └── CitationSuffix children=0
+        └── Text scope=1:37..1:37 anchor=null attributes={} literal=";" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+![alt [@a;]](/u) :d[[@a;]] ^[[@a;]]
+.
+Document scope=1:1..1:35 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:35 anchor=null attributes={} children=5
+    ├── Embed scope=1:1..1:16 anchor=null attributes={} dest=url("/u") title=null dimensions=null children=3
+    │   ├── Text scope=1:3..1:7 anchor=null attributes={} literal="alt [" children=0
+    │   ├── Cite scope=1:8..1:9 anchor=null attributes={} children=1
+    │   │   └── Citation scope=1:8..1:9 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │   │       ├── CitationPrefix children=0
+    │   │       └── CitationSuffix children=0
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal=";]" children=0
+    ├── Text scope=1:17..1:17 anchor=null attributes={} literal=" " children=0
+    ├── Directive scope=1:18..1:26 anchor=null attributes={} name="d" children=0
+    │   └── DirectiveLabel scope=1:20..1:26 anchor=null attributes={} children=3
+    │       ├── Text scope=1:21..1:21 anchor=null attributes={} literal="[" children=0
+    │       ├── Cite scope=1:22..1:23 anchor=null attributes={} children=1
+    │       │   └── Citation scope=1:22..1:23 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       │       ├── CitationPrefix children=0
+    │       │       └── CitationSuffix children=0
+    │       └── Text scope=1:24..1:25 anchor=null attributes={} literal=";]" children=0
+    ├── Text scope=1:27..1:27 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:28..1:35 anchor=null attributes={} children=1
+        └── Citation scope=1:30..1:34 anchor=null attributes={} referent=footnote(note) children=0
+            ├── Footnote scope=1:28..1:35 anchor=null attributes={} label=null children=3
+            │   ├── Text scope=1:30..1:30 anchor=null attributes={} literal="[" children=0
+            │   ├── Cite scope=1:31..1:32 anchor=null attributes={} children=1
+            │   │   └── Citation scope=1:31..1:32 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+            │   │       ├── CitationPrefix children=0
+            │   │       └── CitationSuffix children=0
+            │   └── Text scope=1:33..1:34 anchor=null attributes={} literal=";]" children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+A brace a code span may hold reads its code spans ahead of the run: a
+backtick the run gives to a formula still opens one there, and what that
+read learns of the closers after it is the brace index's own, so the run's
+own code span after it still finds its closer.
+
+```````````````````````````````` example
+$a`$@{`D`
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Formula scope=1:1..1:4 anchor=null attributes={} mode=embedded literal="a`" children=0
+    ├── Text scope=1:5..1:6 anchor=null attributes={} literal="@{" children=0
+    └── Code scope=1:7..1:9 anchor=null attributes={} literal="D" children=0
+````````````````````````````````
+
+An image bracket that is no image is its `!` and a citation group.
+
+```````````````````````````````` example
+![@a] and ![see @b, p. 3]
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="!" children=0
+    ├── Cite scope=1:2..1:5 anchor=null attributes={} children=1
+    │   └── Citation scope=1:3..1:4 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:6..1:11 anchor=null attributes={} literal=" and !" children=0
+    └── Cite scope=1:12..1:25 anchor=null attributes={} children=1
+        └── Citation scope=1:13..1:24 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:13..1:15 anchor=null attributes={} literal="see" children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:19..1:24 anchor=null attributes={} literal=", p. 3" children=0
+````````````````````````````````
+
+A citation key is its own: a bare URL does not take its letters back as a
+scheme.
+
+```````````````````````````````` example
+@http://e.f and a.http://g.h
+.
+Document scope=1:1..1:28 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:28 anchor=null attributes={} children=3
+    ├── Cite scope=1:1..1:5 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:5 anchor=null attributes={} referent=bib(key="http",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:6..1:18 anchor=null attributes={} literal="://e.f and a." children=0
+    └── Link scope=1:19..1:28 anchor=null attributes={} dest=url("http://g.h") title=null children=1
+        └── Text scope=1:19..1:28 anchor=null attributes={} literal="http://g.h" children=0
+````````````````````````````````
+
+An empty tail is a citation's suffix.
+
+```````````````````````````````` example
+@k [] and @j[;@i]
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=3
+    ├── Cite scope=1:1..1:5 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:4 anchor=null attributes={} referent=bib(key="k",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:6..1:10 anchor=null attributes={} literal=" and " children=0
+    └── Cite scope=1:11..1:17 anchor=null attributes={} children=2
+        ├── Citation scope=1:11..1:13 anchor=null attributes={} referent=bib(key="j",mode=authorInText) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        └── Citation scope=1:15..1:16 anchor=null attributes={} referent=bib(key="i",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+A `;` inside a bracket no label closes is the bracket's, not a separator.
+
+```````````````````````````````` example
+@c[[;]>]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:8 anchor=null attributes={} children=1
+        └── Citation scope=1:1..1:7 anchor=null attributes={} referent=bib(key="c",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:4..1:7 anchor=null attributes={} literal="[;]>" children=0
+````````````````````````````````
+
+A key in a group nested in a bracket is the nested group's: the bracket
+around it holds none of its own and is text.
+
+```````````````````````````````` example
+[[@a[]]]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="[" children=0
+    ├── Cite scope=1:2..1:7 anchor=null attributes={} children=1
+    │   └── Citation scope=1:3..1:6 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:5..1:6 anchor=null attributes={} literal="[]" children=0
+    └── Text scope=1:8..1:8 anchor=null attributes={} literal="]" children=0
+````````````````````````````````
+
+A backtick in an attribute container is the container's: it pairs with no
+later backtick, so the braces after it are a key's.
+
+An attribute container owns its bytes, its backtick included, and only braces
+owned by code or HTML tokens do not count in a braced key (citations.md).
+
+```````````````````````````````` example
+`a`{`} @{`}
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Code scope=1:1..1:6 anchor=null attributes={`="true"} literal="a" children=0
+    ├── Text scope=1:7..1:7 anchor=null attributes={} literal=" " children=0
+    └── Cite scope=1:8..1:11 anchor=null attributes={} children=1
+        └── Citation scope=1:8..1:11 anchor=null attributes={} referent=bib(key="`",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+The code span's attribute block takes the backtick inside it, so no code span
+owns the braces of the braced key `@{`}` (citations.md).
+
+```````````````````````````````` example
+`a`{`}@{`}
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Code scope=1:1..1:6 anchor=null attributes={`="true"} literal="a" children=0
+    └── Cite scope=1:7..1:10 anchor=null attributes={} children=1
+        └── Citation scope=1:7..1:10 anchor=null attributes={} referent=bib(key="`",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@d[^[]] and @e [^1]
+
+[^1]: n
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:19 anchor=null attributes={} children=5
+│   ├── Cite scope=1:1..1:2 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="d",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:3..1:12 anchor=null attributes={} literal="[^[]] and " children=0
+│   ├── Cite scope=1:13..1:14 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:13..1:14 anchor=null attributes={} referent=bib(key="e",mode=authorInText) children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:15..1:15 anchor=null attributes={} literal=" " children=0
+│   └── Cite scope=1:16..1:19 anchor=null attributes={} children=1
+│       └── Citation scope=1:17..1:18 anchor=null attributes={} referent=footnote(label="1") children=0
+│           ├── CitationPrefix children=0
+│           └── CitationSuffix children=0
+└── Footnote scope=3:1..3:7 anchor=null attributes={} label="1" children=1
+    └── Paragraph scope=3:7..3:7 anchor=null attributes={} children=1
+        └── Text scope=3:7..3:7 anchor=null attributes={} literal="n" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[[@o;]
+]
+.
+Document scope=1:1..2:1 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:1 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="[[" children=0
+    ├── Cite scope=1:3..1:4 anchor=null attributes={} children=1
+    │   └── Citation scope=1:3..1:4 anchor=null attributes={} referent=bib(key="o",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:5..1:6 anchor=null attributes={} literal=";]" children=0
+    ├── SoftBreak scope=1:7..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:1 anchor=null attributes={} literal="]" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@a](
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=2
+    ├── Cite scope=1:1..1:4 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:5..1:5 anchor=null attributes={} literal="(" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[![]{}[\]]@b]
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:13 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:12 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=3
+            │   ├── Text scope=1:2..1:2 anchor=null attributes={} literal="!" children=0
+            │   ├── Span scope=1:3..1:6 anchor=null attributes={} children=0
+            │   └── Text scope=1:7..1:10 anchor=null attributes={} literal="[]]" children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+A bracket holding a key is a citation group, and an inline note in it is
+prefix content, as in Pandoc (citations.md: inline notes are opaque children).
+
+```````````````````````````````` example
+[^[[]]@b]
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:9 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:8 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Cite scope=1:2..1:6 anchor=null attributes={} children=1
+            │       └── Citation scope=1:4..1:5 anchor=null attributes={} referent=footnote(note) children=0
+            │           ├── Footnote scope=1:2..1:6 anchor=null attributes={} label=null children=1
+            │           │   └── Text scope=1:4..1:5 anchor=null attributes={} literal="[]" children=0
+            │           ├── CitationPrefix children=0
+            │           └── CitationSuffix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+@a[[]()](
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=4
+    ├── Cite scope=1:1..1:2 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:2 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:3..1:3 anchor=null attributes={} literal="[" children=0
+    ├── Link scope=1:4..1:7 anchor=null attributes={} dest=url("") title=null children=0
+    └── Text scope=1:8..1:9 anchor=null attributes={} literal="](" children=0
+````````````````````````````````
+
+An inline note's body must hold more than spaces and tabs (footnotes.md), so
+`^[]` is text, and the bracket holding `@b` is a citation group with the
+prefix `^[]`.
+
+```````````````````````````````` example
+[^[]@b]
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:7 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:6 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=1
+            │   └── Text scope=1:2..1:4 anchor=null attributes={} literal="^[]" children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+The formula `a` ends at the second `$`, and the braced key `@{a}` after it is
+an author-in-text citation (citations.md); the last backtick has no closer and
+is text.
+
+```````````````````````````````` example
+$a`$@{a}`
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Formula scope=1:1..1:4 anchor=null attributes={} mode=embedded literal="a`" children=0
+    ├── Cite scope=1:5..1:8 anchor=null attributes={} children=1
+    │   └── Citation scope=1:5..1:8 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="`" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+# @{a}
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Heading scope=1:1..1:6 anchor=null attributes={} level=1 children=1
+    └── Cite scope=1:3..1:6 anchor=null attributes={} children=1
+        └── Citation scope=1:3..1:6 anchor=null attributes={} referent=bib(key="a",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example
+[@t\→]
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:6 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:4 anchor=null attributes={} referent=bib(key="t",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:4..1:4 anchor=null attributes={} literal="\\" children=0
+````````````````````````````````
+
+A directive's attribute container owns its bytes, its backtick included, so no
+code span owns the braces of the braced key `@{`}` (citations.md).
+
+```````````````````````````````` example
+:n{`}@{`}
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Directive scope=1:1..1:5 anchor=null attributes={`="true"} name="n" children=0
+    └── Cite scope=1:6..1:9 anchor=null attributes={} children=1
+        └── Citation scope=1:6..1:9 anchor=null attributes={} referent=bib(key="`",mode=authorInText) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+The scope of text is the bytes it runs over, the spaces and tabs before a line
+ending among them, as in a paragraph (`b \nc`); an affix trimmed of the
+whitespace it starts with is no different.
+
+```````````````````````````````` example
+[ b 
+/@r]
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:4 anchor=null attributes={} children=1
+    └── Cite scope=1:1..2:4 anchor=null attributes={} children=1
+        └── Citation scope=1:3..2:3 anchor=null attributes={} referent=bib(key="r",mode=normal) children=0
+            ├── CitationPrefix children=3
+            │   ├── Text scope=1:3..1:4 anchor=null attributes={} literal="b" children=0
+            │   ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+            │   └── Text scope=2:1..2:1 anchor=null attributes={} literal="/" children=0
+            └── CitationSuffix children=0
+````````````````````````````````

@@ -49,17 +49,24 @@ fi
 
 large_file_report=$(mktemp)
 trap 'rm -f "$large_file_report"' EXIT
+# The Swift parser framework's universal libraries hold two architectures
+# each and are tracked so SwiftPM consumers of the repository resolve the
+# parser; they have their own 8 MiB limit.
 git ls-files | while IFS= read -r path; do
     [ -f "$path" ] || continue
     size=$(wc -c <"$path" | tr -d ' ')
-    if [ "$size" -gt 5242880 ]; then
-        printf '%s (%s bytes)\n' "$path" "$size"
+    limit=5242880
+    case "$path" in
+        packages/swift-markdown-core/MarkdownCoreWire.xcframework/*/libmarkdown_core.a) limit=8388608 ;;
+    esac
+    if [ "$size" -gt "$limit" ]; then
+        printf '%s (%s bytes, limit %s)\n' "$path" "$size" "$limit"
     fi
 done >"$large_file_report"
 large_files=$(cat "$large_file_report")
 if [ -n "$large_files" ]; then
     printf '%s\n' "$large_files" >&2
-    fail "tracked files exceed the reviewed 5 MiB limit"
+    fail "tracked files exceed their reviewed size limit"
 fi
 
 git ls-files -s | awk '$1 == "120000" { print $4 }' | while IFS= read -r link; do

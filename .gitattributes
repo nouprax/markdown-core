@@ -21,14 +21,5 @@
 *.zip binary
 
 # Canonical fixtures and AST goldens are byte-exact UTF-8 text.
-packages/markdown-core/tests/fixtures/** text eol=lf
-packages/markdown-core/tests/fixtures/regression.txt -text
-packages/markdown-core/tests/canonical-ast/** text eol=lf
-
-# Line endings the incremental set tests, kept as written.
-specs/incremental/documents/hard-literal-pre-cr.md -text
-specs/incremental/documents/hard-literal-pre-crlf.md -text
-specs/incremental/documents/hard-paragraph-seams-cr.md -text
-specs/incremental/documents/hard-paragraph-seams-crlf.md -text
-specs/incremental/documents/hard-paragraph-tails-crlf.md -text
-specs/incremental/documents/hard-paragraph-splice-crlf.md -text
+specs/fixtures/** text eol=lf
+specs/fixtures/regression.txt -text

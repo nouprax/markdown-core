@@ -1,16 +1,8 @@
-import MarkdownCoreC
-
 /// One owned relation of a record: a range of its children in canonical
 /// order, and the name of the group line the dump draws for it, if any.
-///
-/// The extent and the first run of a relation's first node lead from the
-/// owner's start, and each later node's from the end of the node before it. A
-/// relation that `continues` the one before it goes on from where that one
-/// ended: a table's rows, in head then content order, are one relation.
 struct Relation {
     let name: String?
     let indices: Range<Int>
-    var continues = false
 }
 
 /// The one record behind every Markup value: an immutable node that holds its
@@ -33,8 +25,7 @@ struct Relation {
 /// restate, and a subclass adds only `let` scalars.
 class MarkupRecord: @unchecked Sendable, Hashable {
     let id: MarkupID
-    let extent: Extent
-    let runs: [Run]
+    let span: Bounds
     let anchor: String?
     let attributes: Attributes
     /// Every owned child, in canonical walk order across the node's relations.
@@ -42,8 +33,7 @@ class MarkupRecord: @unchecked Sendable, Hashable {
 
     init(_ fields: InheritedFields, children: [MarkupRecord]) {
         id = fields.id
-        extent = fields.extent
-        runs = fields.runs
+        span = fields.span
         anchor = fields.anchor
         attributes = fields.attributes
         self.children = children
@@ -89,8 +79,7 @@ class MarkupRecord: @unchecked Sendable, Hashable {
             if one === other { continue }
             guard ObjectIdentifier(type(of: one)) == ObjectIdentifier(type(of: other)),
                 one.id == other.id,
-                one.extent == other.extent,
-                one.runs == other.runs,
+                one.span == other.span,
                 one.anchor == other.anchor,
                 one.attributes == other.attributes,
                 one.children.count == other.children.count,
@@ -126,35 +115,7 @@ extension MarkupRecord {
 /// The fields every kind inherits, as one record is built.
 struct InheritedFields {
     let id: MarkupID
-    let extent: Extent
-    let runs: [Run]
+    let span: Bounds
     let anchor: String?
     let attributes: Attributes
-}
-
-extension InheritedFields {
-    /// The fields as the native node states them.
-    init(from node: OpaquePointer) {
-        var runCount = 0
-        let runs = markdown_core_node_runs(node, &runCount)
-        self.init(
-            id: MarkupID(markdown_core_node_id(node)),
-            extent: Extent(markdown_core_node_extent(node)),
-            runs: UnsafeBufferPointer(start: runs, count: runCount).map { Run($0) },
-            anchor: answer(markdown_core_optional_string()) { markdown_core_node_anchor(node, $0) }.string,
-            attributes: Attributes(from: node)
-        )
-    }
-}
-
-extension Extent {
-    init(_ extent: markdown_core_extent) {
-        self.init(lead: extent.lead, span: extent.span)
-    }
-}
-
-extension Run {
-    init(_ run: markdown_core_run) {
-        self.init(lead: run.lead, span: run.span)
-    }
 }

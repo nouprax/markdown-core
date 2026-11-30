@@ -8,16 +8,15 @@ and traversal. The node table below is checked against that inventory by
 `scripts/audit/check-ast-projections.mjs`.
 
 Each kind's `ordinal` in the contract is its wire number: the value of
-`markdown_core_node_kind` and of the JNI and ECMAScript wire kinds. A new kind
+the kind in the parser's [wire message](../architecture/wire-format.md). A new kind
 takes the next ordinal, because renumbering one renumbers every binding.
-`scripts/tooling/generate-node-kinds.mjs` generates every table that
-enumerates kinds from the contract and from
-`packages/markdown-core/node-types.json`, the native types that report them.
+`scripts/tools/generate-node-kinds.mjs` generates every table that
+enumerates kinds from the contract.
 
-The contract is implemented by the C facade and the Swift, Kotlin, and
-ECMAScript bindings. Platform APIs use idiomatic syntax while preserving names,
-nullability, ownership, traversal order, defaults, and semantics. Native C views
-borrow from their document; language bindings own their materialized values.
+The contract is implemented by the Swift, Kotlin, and ECMAScript bindings over
+the one Rust parser. Platform APIs use idiomatic syntax while preserving names,
+nullability, ownership, traversal order, defaults, and semantics. Bindings own
+their materialized values.
 
 The [syntax guide](dialect.md) defines the accepted Markdown language. Shared
 reviewed input/output pairs in [the conformance manifest](../../specs/canonical-ast/manifest.json)
@@ -29,10 +28,10 @@ maintaining the contract and comparison policies.
 
 - `Markup` is the only abstract AST node type.
 - Every `Markup` has the ordered inherited fields `id: MarkupID`,
-  `extent: Extent`, `runs: [Run]`, `anchor: String?`, and
+  `span: Bounds`, `anchor: String?`, and
   non-null `attributes: Attributes`.
 - AST values are immutable after construction and own their strings and
-  collections. No value retains a C node, document, allocator, or WASM handle.
+  collections. No value retains a parser message, allocator, or WASM handle.
 - Collections are ordered and read-only. Their order is source order unless a
   field below states otherwise.
 - `TableRow` and `TableCell` are scoped `Markup` kinds reached through typed
@@ -46,14 +45,14 @@ maintaining the contract and comparison policies.
 - Adjacent `Text` nodes in one content array are merged into one node spanning
   from the first's start to the last's end, and a `Text` node is never empty.
 - Every independently scoped semantic element is `Markup`, including `Citation`,
-  `Footnote`, `Specimen`, and `Metadata`. Other values use their owner’s scope.
+  `Footnote`, and `Metadata`. Other values use their owner’s scope.
 
 ## Identity and equality
 
 `MarkupID` is an opaque integer below 2^53. Swift models it as
 `MarkupID: Hashable, Sendable` and every kind conforms to `Identifiable`;
 Kotlin as `@JvmInline value class MarkupID(val value: Long)`; ECMAScript as
-`readonly id: number`; C answers `markdown_core_node_id(node)` as `uint64_t`.
+`readonly id: number`.
 
 - Ids are unique within a document, across every owned relation.
 - `Document.parse` numbers nodes from 1 in canonical walk order, so two
@@ -62,7 +61,7 @@ Kotlin as `@JvmInline value class MarkupID(val value: Long)`; ECMAScript as
 - Ids from different parses are not comparable.
 
 Equality is deep value equality including `id`: two nodes are equal when they
-have the same kind, id, scalar fields, extent, runs and pairwise equal
+have the same kind, id, scalar fields, span and pairwise equal
 children in every relation. Hashing uses `id` only. Swift: every kind is `Hashable`, and
 `any Markup` has `isEqual(_:)`. Kotlin: `equals` and `hashCode` on every kind.
 ECMAScript exports `markupEquals(a, b)`.
@@ -70,59 +69,29 @@ ECMAScript exports `markupEquals(a, b)`.
 ## Coordinates
 
 ```text
-Extent(lead: Int32, span: UInt32)
-Run(lead: Int32, span: UInt32)
+Bounds(start: UInt32, end: UInt32)
 Position(line: integer, column: integer)
 Scope(start: Position, end: Position)
 ```
 
-The C facade passes the supplied bytes to the native parser as UTF-8. The
-bytes are read as they are: Markdown Core has no validation or repair mode, and
-a malformed sequence is parsed like any other input. Swift, Kotlin, and
-ECMAScript strings are encoded as UTF-8 before entering that same parse path.
+The parser reads the source as UTF-8 bytes, as they are: Markdown Core has no
+validation or repair mode, and a malformed sequence is parsed like any other
+input. Swift, Kotlin, and ECMAScript strings are encoded as UTF-8 before
+entering that same parse path.
 
-Every node stores its `extent` in bytes of the input of the parser that
-produced it: a block's in the UTF-8 source, and an inline node's in the
-content of its inline root, which starts at 0. `lead` runs from the end of
-the previous node in the same relation, or from the owner's start for a
-relation's first node, to this node's start; `span` is the length of this
-node's range. Each typed field of an owner is a relation of its own, a
-table's rows, in head then content order, are one relation, and so are a
-definition's bodies, in order: the first node of a body after the first
-leads from the end of the last node of the bodies before it, or from the
-owner's start when none of them holds one, so an edit of one body moves
-none of the nodes after it. `lead` is signed, because ranges may overlap or
-nest as the rules below define. No node stores a line, a column or
-an absolute offset, and bindings copy extents and runs verbatim.
+Every node stores one `span`: the byte offsets in the UTF-8 source where its
+source starts and where it ends, exclusive. Spans are absolute, for blocks and
+inline nodes alike. A node's span holds the spans of the nodes it owns, except
+where the rules below say a range may overlap. No node stores a line or a
+column, and bindings copy spans verbatim.
 
-A node's `runs` are its own source, in source order, and every node has at
-least one. A run is a source range: the first run's `lead` is from the end of
-the source of the previous node in the same relation, or from the start of the
-owner's source for a relation's first node, and every other run's is from the
-end of the run before; `span` is the run's length. A node's source starts where
-its first run starts and ends where its last ends, so a block's source and its
-range start and end together.
-
-Between its first run and its last, a node's runs cover exactly its own
-source: the source between two runs is not the node's, such as the container
-prefixes between the lines of a leaf block inside a container. Runs that touch
-are one run. A node's own source on a line can be empty, such as an autocompleted
-table cell's. Empty own source is an empty run, which is one run with a run it touches. An
-inline node's runs are its window of the source less the gaps between its
-root's runs, where its window runs from where its root read its first content
-byte to where it read its last, or is the empty range where its start was read
-when it holds no content.
-
-A scope is computed on request for each source range of a node, from its runs
-and the source the document was parsed from:
-`document.scope(of: node, in: source)` in the bindings and
-`markdown_core_document_scope` in C answer `[Scope]`, in source order.
-`document.node(at: position, in: source)`
-(`markdown_core_document_node_at`) answers the last node in canonical walk
-order one of whose source ranges holds the byte at `position`, or none when no
-node holds it or the position names no byte of the source. A source that ends
-before a node's range does is `OUT_OF_BOUNDS` for a scope and for the dump,
-and so is a position whose line or column is below 1.
+A scope is computed on request from a node's span and the source the document
+was parsed from: `document.scope(of: node, in: source)` answers one `Scope`.
+`document.node(at: position, in: source)` answers the last node in canonical
+walk order whose span holds the byte at `position`, or none when no node holds
+it or the position names no byte of the source. A source that ends before a
+node's span does is `OUT_OF_BOUNDS` for a scope and for the dump, and so is a
+position whose line or column is below 1.
 
 A scope is a function of the byte range alone. Its start is the line holding
 the range's first byte and the columns before that byte on its line, plus
@@ -134,19 +103,19 @@ does a document containing only one newline, because the document's range
 ends at its last content.
 
 Columns count in the document's text unit, `utf8` or `utf16`, which
-`Document.parse` takes as a parameter: C defaults to UTF-8 and the bindings
-to UTF-16. A scope is not a string range: neither platform string indices nor
-the decoded `literal` determine these values. For example, the source
-`é &amp; 🚀` has Text scope `1:1..1:13` in UTF-8 and `1:1..1:10` in UTF-16,
-while its literal is `é & 🚀`. The canonical dump prints UTF-8 columns.
+`Document.parse` takes as a parameter; the bindings default to UTF-16. A scope
+is not a string range: neither platform string indices nor the decoded
+`literal` determine these values. For example, the source `é &amp; 🚀` has
+Text scope `1:1..1:13` in UTF-8 and `1:1..1:10` in UTF-16, while its literal
+is `é & 🚀`. The canonical dump prints UTF-8 columns.
 
 SoftBreak and LineBreak locate the authored break using this same convention;
 their scopes do not promise retrievable string slices. These positions describe
 editor locations, not a partition of the source into independently sliceable
 substrings.
 
-Every binding computes scopes with this one rule from the runs
-the C parser produced; none rescans, normalizes, expands, rejects, or otherwise
+Every binding computes scopes with this one rule from the spans the parser
+produced; none rescans, normalizes, expands, rejects, or otherwise
 reinterprets particular ranges.
 
 A node's scopes are the source-faithful editor cursor ranges of that node's
@@ -158,7 +127,7 @@ must not copy, union, substitute, or otherwise change its scopes. In particular,
 a resolved reference occurrence does not acquire the separate definition's
 range, and a generated value has no fictional source position.
 
-`TableRow` and `TableCell` have extents like every other `Markup`, so typed
+`TableRow` and `TableCell` have spans like every other `Markup`, so typed
 table boundaries do not discard source information.
 
 ### Syntax-specific ranges
@@ -166,8 +135,7 @@ table boundaries do not discard source information.
 The following rules describe authored editor positions, not independently
 sliceable string ranges. They refine the general coordinate contract. A syntax's
 punctuation can be inside its owner's scope without appearing in visible
-content. Unscoped semantic fields, including generated anchors, never gain a
-range of their own.
+content. Unscoped semantic fields never gain a range of their own.
 
 | Syntax | Range |
 | --- | --- |
@@ -183,7 +151,6 @@ range of their own.
 | Block identifier | Remains inside the receiving block's scope after removal from visible content. |
 | Metadata | Runs from the first hyphen of the opening fence through the third hyphen of the closing fence. Fields have no scopes of their own; the field query gives each decoded member's name and values field scopes (`field` and `value`). |
 | Definition list and definition | Ends at the last nonblank line of the final body. A definition includes its term, markers, padding, and every body. |
-| Specimen definition | Covers its marker and complete block body. |
 
 For a referenced footnote call, `Cite` covers `[^label]` and its `Citation`
 covers `^label`. The `Footnote` covers its definition through the final
@@ -198,8 +165,7 @@ mode marker or `@` and ends at the key or its claimed tail's closer. Its first
 item ends at the key when there is no tail or the tail's first section is
 keyed; otherwise it ends at the last non-whitespace byte of its suffix. Later
 keyed sections follow the bracketed item rule. An item includes neither a
-separator semicolon nor a closing bracket. A parenthesized specimen `Cite`
-includes parentheses, while its item covers `@label`.
+separator semicolon nor a closing bracket.
 
 A table and its head row begin at the head row's first non-space byte, after
 the block indentation and its container's prefix. A pipe row covers its
@@ -228,7 +194,7 @@ its placement determined by the owning relation rather than a stored mode.
 ### Universal attributes and metadata
 
 Every Markup carries the ordered inherited fields `id: MarkupID`,
-`extent: Extent`, `runs: [Run]`, `anchor: String?`, and
+`span: Bounds`, `anchor: String?`, and
 `attributes: Attributes`. The
 [attributes module](dialect/attributes.md) owns the single grammar,
 normalization, and attachment operation. `Attributes(classes: [String],
@@ -242,27 +208,22 @@ grammar. Every node's anchor and attributes are the ones written on it: a
 `Reference` has the definition's, and a reference occurrence has its own. Each binding keeps its native collection types and owns all
 returned values after the native document is released.
 
-Parsed headings always have a nonempty anchor: an explicit identifier wins,
-otherwise the [anchors module](dialect/anchors.md) derives one from parsed
-content after reserving every emitted explicit anchor. Generated anchors add
-no source range. Writable authored heading labels also declare reference
-labels, including for forward references: a `reference` destination whose
-label no `Reference` states resolves to the first such `Heading`, whose
-anchor is the target. Explicit definitions win.
+A heading's anchor is the explicit identifier its attributes declare, and
+null without one: the parser derives none from its content (see the
+[anchors module](dialect/anchors.md)). A heading declares no reference label:
+a `reference` destination resolves only to a `Reference`.
 `Document.metadata: Metadata?` holds ten named optional values defined by the
 [properties grammar](dialect/properties.md). Metadata is a leaf `Markup` node
 produced by the leading properties envelope. It receives ordinary visitor and
-walking callbacks. Its fields have no scopes of their own, but the field
-query reads each decoded member's name as a field of slot kind `field` and
-each of its values as one of slot kind `value`; absent fields differ from
-explicit null values.
+walking callbacks. Its fields have no scopes of their own; absent fields
+differ from explicit null values.
 
 ### Dimensions
 
 `Dimensions(width: Int, height: Int?)` is a node-independent value. Width is
 required and height is optional; every present component is in 1..2147483647.
-It has no kind, id, extent, anchor, attributes, children or visitor callbacks.
-`Embedded.dimensions` and `CrossEmbedded.dimensions` have type `Dimensions?`, absent when no complete valid suffix was
+It has no kind, id, span, anchor, attributes, children or visitor callbacks.
+`Embed.dimensions` and `CrossEmbed.dimensions` have type `Dimensions?`, absent when no complete valid suffix was
 recognized, including malformed labels. The dimension suffix produces this value from image
 labels and embedded cross-link labels. `CrossLink` has no dimensions field.
 The value is independent of a destination's shared identity and attribute records.
@@ -273,24 +234,21 @@ The value is independent of a destination's shared identity and attribute record
 Destination = url(String) | cross(path: String, anchor: String?) | reference(label: String)
 ```
 
-`Destination` is a tagged value, not a node: it has no id, extent, children,
+`Destination` is a tagged value, not a node: it has no id, span, children,
 anchor, or attributes, and a branch's fields exist only in that branch. It is
-the `dest` of every `Link`, `Embedded` and `Reference`. A direct `Link` or
-`Embedded` and every `Reference` own the `url` branch: the
+the `dest` of every `Link`, `Embed` and `Reference`. A direct `Link` or
+`Embed` and every `Reference` own the `url` branch: the
 complete semantic destination the inherited grammar produced, the bytes
 between angle brackets or the bare destination with backslash escapes and
 character references decoded and no percent-encoding, normalization, or
-resolution, and possibly empty. A reference `Link` or `Embedded` owns the
+resolution, and possibly empty. A reference `Link` or `Embed` owns the
 `reference` branch: the normalized label it names, which resolves to the
-first `Reference` in document source order whose label is equal, or, when
-none is, the first `Heading` in document source order whose text declares
-it. The `cross` branch is the workspace address of
+first `Reference` in document source order whose label is equal. The `cross`
+branch is the workspace address of
 the [cross links](dialect/cross-links.md) module and is stored by
-`CrossLink` and `CrossEmbedded`. The parser fetches no URL, opens no file, tests no
+`CrossLink` and `CrossEmbed`. The parser fetches no URL, opens no file, tests no
 existence, and infers no media type; no such result is a field or a branch.
-The C facade answers it through `markdown_core_node_destination`, whose
-`kind` names the branch and whose other branch's fields are zeroed; Swift
-models it as an enum with associated values, Kotlin as a sealed interface with
+Swift models it as an enum with associated values, Kotlin as a sealed interface with
 one class per branch, and ECMAScript as a discriminated union on `kind`.
 
 ### Other enums
@@ -298,8 +256,8 @@ one class per branch, and ECMAScript as a discriminated union on `kind`.
 ```text
 BibMode = normal | authorInText | suppressAuthor
 ListFlavor = bullet | ordered
-OrderedListVariant = decimal | alpha(lowercased: Bool) | roman(lowercased: Bool) | default
-OrderedListDelimiter = period | parenthesis(closed: Bool) | default
+TaskStatus = open | done | question | cancelled
+OrderedListDelimiter = period | parenthesis
 Flow = none | left | center | right
 ```
 
@@ -307,18 +265,17 @@ Flow = none | left | center | right
 means no explicit alignment was authored. `TableColumn.flow` uses this
 value; its producing syntax determines which value is stored.
 
-### CitationReferent, Citation, Footnote, and Specimen
+### CitationReferent, Citation, and Footnote
 
 ```text
-CitationReferent = bib(key: String, mode: BibMode) | footnote(target: FootnoteTarget) | specimen(label: String)
+CitationReferent = bib(key: String, mode: BibMode) | footnote(target: FootnoteTarget)
 FootnoteTarget = label(value: String) | note(footnote: Footnote)
 Citation(referent: CitationReferent, prefix: [Markup], suffix: [Markup])
 Footnote(label: String?, content: [Markup])
-Specimen(label: String?, start: Int?, content: [Markup])
 ```
 
 `CitationReferent` and `FootnoteTarget` are tagged values like
-`Destination`: no extent, and a branch's fields exist only in that branch.
+`Destination`: no span, and a branch's fields exist only in that branch.
 The `bib` branch is produced by [bibliography citations](dialect/citations.md).
 A referenced `[^label]` call produces `footnote(label(value))`, whose value
 is the normalized label without the caret. An inline `^[content]` note
@@ -335,29 +292,13 @@ written, with its normalized label without the caret as `label` and its
 parsed block content. An inline note keeps its parsed inline body directly,
 without a `Paragraph`.
 
-`Specimen` follows the same definition ownership: a specimen definition is a
-`Specimen` block in the content where it was written. Every definition
-remains present, including anonymous and duplicate ones. Its nullable `label`
-retains the authored label; its nullable `start` retains an effective
-explicit counter reset. A consumer derives displayed numbers in definition
-order; neither definitions nor references store that derived state. See
-[specimens](dialect/specimens.md) for definition and reference syntax.
-Ordinary lists have no specimen variant or label field.
-
-`Document` carries the parser's footnote, specimen and reference tables.
-`document.footnotes`, `document.specimens` and `document.references` list
-every definition in source order, inline notes included, and
-`document.footnote(for: label)` and `document.specimen(for: label)` return the
-first one whose stored label equals the referent's.
+`Document` carries the parser's footnote and reference tables.
+`document.footnotes` and `document.references` list every definition in
+source order, inline notes included, and `document.footnote(for: label)`
+returns the first footnote whose stored label equals the referent's.
 `document.reference(for: label)` returns the node a `reference` destination
-with that label resolves to: the first `Reference` whose label equals it, or,
-when none does, the first `Heading` whose text declares it. The C facade
-answers them through `markdown_core_document_footnote_count`, `_footnote_at`,
-`_footnote_for`, the specimen and reference equivalents, and
-`_reference_label_count` and `_reference_label_at`, which list each label that
-resolves with its node, and exposes the nodes through `markdown_core_node`
-and typed field accessors. Swift, Kotlin, and ECMAScript include them in
-`Markup`. `CitationReferent` and `FootnoteTarget` are modeled as
+with that label resolves to: the first `Reference` whose label equals it.
+Swift, Kotlin, and ECMAScript include them in `Markup`. `CitationReferent` and `FootnoteTarget` are modeled as
 `Destination` is modeled: a Swift enum with associated values, a Kotlin sealed
 interface, and an ECMAScript discriminated union on `kind`.
 
@@ -375,15 +316,15 @@ them without checking.
 | `Paragraph` | `content: [Markup]` | inline content |
 | `Heading` | `level: Int`, `content: [Markup]` | `level` is 1 through 6; inline content |
 | `ThematicBreak` | none | leaf |
-| `List` | `flavor: ListFlavor`, `start: Int?`, `variant: OrderedListVariant?`, `delimiter: OrderedListDelimiter?`, `tight: Bool`, `items: [ListItem]` | `start` is non-null only for ordered lists |
-| `ListItem` | `marker: String?`, `content: [Markup]` | `marker == null` means not a task item; block content |
+| `List` | `flavor: ListFlavor`, `start: Int?`, `delimiter: OrderedListDelimiter?`, `tight: Bool`, `items: [ListItem]` | `start` is non-null only for ordered lists |
+| `ListItem` | `status: TaskStatus?`, `content: [Markup]` | `status == null` means not a task item; `[ ]` is open, `[x]` and `[X]` done, `[?]` question and `[-]` cancelled; block content |
 | `CodeBlock` | `info: String?`, `language: String?`, `literal: String`, `fenced: Bool`, `closed: Bool` | mode is `standalone`; `info` is trimmed, escape/entity-decoded, and excludes attached attributes; `language` is its first space/tab-delimited token; indented blocks have `fenced=false, closed=true` |
 | `HTMLBlock` | `literal: String` | raw HTML is preserved; a block that opens with `<!--` and whose end line holds only whitespace after the first `-->` is a `Comment` |
 | `FormulaBlock` | `literal: String` | mode is `standalone` |
 | `Table` | `columns: [TableColumn]`, `head: [TableRow]`, `content: [TableRow]` | non-empty columns define the logical grid; rows are owned exactly once in head/content order: one head row, then the body rows |
 | `TableRow` | `cells: [TableCell]` | cells in column order; no row-local header state |
 | `TableCell` | `content: [Markup]` | inline content, stored as parsed |
-| `DirectiveBlock` | `name: String?`, `label: DirectiveLabel?`, `content: [Markup]` | null name for a nameless container, otherwise a letter-first name; attributes use the inherited fields; label is a typed Markup field spanning its brackets, never content; absent and empty labels remain distinct; block content |
+| `DirectiveBlock` | `name: String`, `label: DirectiveLabel?`, `content: [Markup]` | a required name; attributes use the inherited fields; label is a typed Markup field spanning its brackets, never content; absent and empty labels remain distinct; block content |
 | `DirectiveLabel` | `content: [Markup]` | inline content; the scope spans the brackets, so an empty label is still a place |
 | `Text` | `literal: String` | leaf |
 | `SoftBreak` | none | leaf |
@@ -391,7 +332,7 @@ them without checking.
 | `Code` | `literal: String` | mode is `embedded`; leaf |
 | `HTML` | `literal: String` | raw HTML is preserved; an HTML comment token is a `Comment`; leaf |
 | `CrossLink` | `dest: Destination`, `label: String?` | inline leaf; cross destination; complete raw label; no separator means null |
-| `CrossEmbedded` | `dest: Destination`, `label: String?`, `dimensions: Dimensions?` | inline leaf; workspace transclusion; cross destination; label is the raw prefix after a valid size suffix; no separator means null |
+| `CrossEmbed` | `dest: Destination`, `label: String?`, `dimensions: Dimensions?` | inline leaf; workspace transclusion; cross destination; label is the raw prefix after a valid size suffix; no separator means null |
 | `Comment` | `literal: String` | an HTML comment or a `%%` comment, the one kind valid in both block and inline content, which the parent edge records; `literal` excludes the delimiters and keeps every byte between them; leaf |
 | `Formula` | `mode: Placement`, `literal: String` | either mode; leaf |
 | `Emphasis` | `content: [Markup]` | inline content |
@@ -403,7 +344,7 @@ them without checking.
 | `Superscript` | `content: [Markup]` | inline content; empty bodies are retained |
 | `Subscript` | `content: [Markup]` | inline content; non-empty body |
 | `Link` | `dest: Destination`, `title: String?`, `content: [Markup]` | `dest` is the tagged `Destination` value and is never absent: `[a]()` and `[a](<>)` wrote one and wrote nothing in it, so it is `url("")`; a direct link owns the `url` branch; a reference occurrence owns the `reference` branch with the normalized label it names, and an unresolved reference is the inherited literal text; absent and empty title remain distinct; inline content |
-| `Embedded` | `dest: Destination`, `title: String?`, `dimensions: Dimensions?`, `content: [Markup]` | `dest` is the tagged `Destination` value and is never absent, for the reason `Link.dest` is not; a direct image owns the `url` branch and a reference image the `reference` branch; absent and empty title remain distinct; content is parsed alt-text inline content |
+| `Embed` | `dest: Destination`, `title: String?`, `dimensions: Dimensions?`, `content: [Markup]` | `dest` is the tagged `Destination` value and is never absent, for the reason `Link.dest` is not; a direct image owns the `url` branch and a reference image the `reference` branch; absent and empty title remain distinct; content is parsed alt-text inline content |
 | `Directive` | `name: String`, `label: DirectiveLabel?` | letter-first name; attributes use the inherited fields; label is a typed Markup field spanning its brackets, never content; absent and empty labels remain distinct; leaf |
 | `Cite` | `citations: [Citation]` | one or more items in source order; every item has exactly one referent and one cite never mixes referent families; an inherited `[^label]` call is one item with a `footnote(label)` referent whose value is the normalized label without the caret and with empty affixes; its items are owned Citation nodes in the citations field; ordinary content remains empty |
 | `Topic` | `name: String` | inline leaf; the name as written, without the `#`; null anchor and empty attributes |
@@ -411,16 +352,15 @@ them without checking.
 | `Definition` | `term: [Markup]`, `content: [[Markup]]`, `compact: Bool` | inline term; non-empty outer content; each inner collection is one block body; compact records the absence of a blank term gap; visit term then bodies |
 | `Citation` | `referent: CitationReferent`, `prefix: [Markup]`, `suffix: [Markup]` | One Markup node owned by Cite.citations. Its non-null prefix and suffix contain inline markup, empty when absent. It is not ordinary content. |
 | `Footnote` | `label: String?`, `content: [Markup]` | A definition where it was written, or an inline note owned by its `Citation`'s referent. A referenced definition keeps its normalized label and block content; an inline note has a null label and direct inline content. Duplicate and unused definitions remain. |
-| `Specimen` | `label: String?`, `start: Int?`, `content: [Markup]` | A definition where it was written, including duplicates and anonymous definitions. label is the authored label or null; start is an explicit effective counter reset or null. Display numbers are derived. |
 | `Metadata` | `name: MetadataValue?`, `title: MetadataValue?`, `subtitle: MetadataValue?`, `time: MetadataValue?`, `date: MetadataValue?`, `authors: MetadataValue?`, `keywords: MetadataValue?`, `abstract: MetadataValue?`, `state: MetadataValue?`, `comment: MetadataValue?` | A leaf Markup node owned by Document.metadata. Field absence differs from explicit null. Its scope covers the authored properties block; unsupported attribute syntax yields null anchor and empty attributes. |
 | `Reference` | `label: String`, `dest: Destination`, `title: String?` | A link reference definition where it was written: a leaf block with its normalized label, the `url` destination it states, and its title, absent and empty remaining distinct. Its anchor and attributes are the ones the definition states. Duplicates and unused definitions remain. |
 
 Every row also has the ordered inherited fields `id: MarkupID`,
-`extent: Extent`, `runs: [Run]`, `anchor: String?`, and `attributes: Attributes`; they are not repeated in the table. The `url` of a `Link` or `Embedded` destination, and
+`span: Bounds`, `anchor: String?`, and `attributes: Attributes`; they are not repeated in the table. The `url` of a `Link` or `Embed` destination, and
 every `title`, are the CommonMark-unescaped values with angle-bracket
 wrappers removed and no percent-encoding or normalization. A link reference
 definition is a `Reference` block where it was written, and every successful
-full, collapsed or shortcut form is a `Link` or `Embedded` whose `reference`
+full, collapsed or shortcut form is a `Link` or `Embed` whose `reference`
 destination names the definition's label, with no title and its own
 occurrence scope. An unresolved reference is the inherited literal text with
 its brackets.
@@ -435,7 +375,7 @@ TableCell(content: [Markup])
 ```
 
 Tables, rows, and cells are immutable `Markup`; a column is an unscoped value.
-The C child chain contains the rows in head then content order, partitioned by
+The wire message holds the rows in head then content order, partitioned by
 counts stored on the table. No row duplicates its owning group's identity.
 Bindings expose the two named arrays directly, and walkers visit them in that
 order. A table has one head row and its body rows in `content`. Every row has
@@ -445,55 +385,10 @@ nodes directly. An authored empty cell is a `TableCell` with empty `content`.
 
 The [tables guide](dialect/tables.md) defines the source geometry.
 
-## Slots
-
-A slot is the source of a field that holds a name, a key or a path an editor
-can complete, read where the field is written. The contract's `slots` lists
-the slot kinds, each with its `ordinal`, which is its value in
-`markdown_core_slot_kind` and in every binding, so a new slot kind takes the
-next ordinal. A field's `slots` names the kinds of the slots its source
-writes, in source order: a URL destination writes its path, then its
-fragment, and a properties member its name, then its value.
-`scripts/tooling/generate-node-kinds.mjs` generates every table that
-enumerates slot kinds from the contract, and C answers a kind's name through
-`markdown_core_slot_kind_name`.
-
-A slot's owner is the kind of the construct the field belongs to: the kind
-that has the field, or every kind that holds the value whose field it is,
-except where the value's `holders` names the kinds that hold one of its
-branches. A slot of an inherited field is one of every kind that writes the
-field, which is every attribute site and every block that takes a block
-identifier. A slot kind that several owners share means one role in each.
-
-| Slot | Fields |
-| --- | --- |
-| `dest` | `Destination.url.value`, `Destination.cross.path` |
-| `anchor` | `Destination.url.value`, `Destination.cross.anchor` |
-| `label` | `Reference.label`, `Destination.reference.label` |
-| `footnote` | `Footnote.label`, `FootnoteTarget.label.value` |
-| `bib` | `CitationReferent.bib.key` |
-| `specimen` | `Specimen.label`, `CitationReferent.specimen.label` |
-| `name` | `DirectiveBlock.name`, `Directive.name`, `Topic.name` |
-| `id` | `Markup.anchor` |
-| `class` | `Attributes.classes` |
-| `record` | `Record.name` |
-| `variant` | `Callout.variant` |
-| `info` | `CodeBlock.info` |
-| `field` | `Metadata.name`, `Metadata.title`, `Metadata.subtitle`, `Metadata.time`, `Metadata.date`, `Metadata.authors`, `Metadata.keywords`, `Metadata.abstract`, `Metadata.state`, `Metadata.comment` |
-| `value` | `Metadata.name`, `Metadata.title`, `Metadata.subtitle`, `Metadata.time`, `Metadata.date`, `Metadata.authors`, `Metadata.keywords`, `Metadata.abstract`, `Metadata.state`, `Metadata.comment`, `Record.value` |
-
-A slot that declares a name, such as a definition's label or a node's `id`,
-and a slot that refers to one, such as a call's label or a destination's
-anchor, are both slots: the one completes from the names used and the other
-from the names declared. A field that holds free text, a number or a flag,
-such as a title, a cross link's label or a list's start, has no slot.
-
 ## Parsing
 
-`Document.parse(source, unit)` is the binding entry point; C exposes
-`markdown_core_document_parse_in`, which takes the same unit, and
-`markdown_core_document_parse`, which counts in UTF-8. All return the same
-fixed dialect. The document does not retain source text,
+`Document.parse(source, unit)` is the binding entry point. Every binding
+parses the same fixed dialect. The document does not retain source text,
 a normalized source copy, a line index, tokens, trivia, or recovery records.
 
 Allocation failure aborts parsing and publishes no partial document; it is
@@ -560,7 +455,7 @@ Output frames describe group names, counts, and indentation only. They contain
 no Markup nodes and do not traverse the tree. This preserves empty groups and
 named sections such as `TableHead` and `DefinitionBody` without adding fake
 Markup kinds or giving the walker dump-specific events. Dumping a subtree uses
-that node as the root. No binding calls the C debug dump. The shared text
+that node as the root. No binding calls another binding's dump. The shared text
 grammar in `canonical-ast-dump.md` remains unchanged and is intended for debugging
 rather than serialization.
 

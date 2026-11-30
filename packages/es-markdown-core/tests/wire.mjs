@@ -1,4 +1,4 @@
-// MCB3 test support (docs/architecture/wire-format.md): the message the
+// MCB4 test support (docs/architecture/wire-format.md): the message the
 // native side sends for a source, and a writer for messages the parser never
 // produces, so decoder tests state records instead of patching byte offsets.
 import assert from "node:assert/strict";
@@ -10,8 +10,7 @@ const encoder = new globalThis.TextEncoder();
 /** A copy of the message the native side produces for `source`. */
 export function nativeMessage(source) {
     const encoded = encoder.encode(source);
-    const sourcePointer = native.malloc(Math.max(encoded.length, 1));
-    assert.notEqual(sourcePointer, 0);
+    const sourcePointer = native.markdown_core_alloc(encoded.length);
     let message = 0;
     try {
         new Uint8Array(native.memory.buffer, sourcePointer, encoded.length).set(encoded);
@@ -21,7 +20,7 @@ export function nativeMessage(source) {
         return Uint8Array.from(new Uint8Array(native.memory.buffer, message, length));
     } finally {
         if (message) native.markdown_core_wire_free(message);
-        native.free(sourcePointer);
+        native.markdown_core_release(sourcePointer, encoded.length);
     }
 }
 
@@ -90,18 +89,14 @@ export class MessageWriter {
 
     /**
      * A record's kind and inherited fields; its own fields follow. Records
-     * take the writer's next id unless one is given; an extent is
-     * `[lead, span]`, and so is a run. Every node has a run, so a record's
-     * runs are its extent's one unless given, as a block's whose own source is
-     * its range.
+     * take the writer's next id unless one is given; a span is
+     * `[start, end]`, in bytes of the source.
      */
-    record(kind, { id = this.#next, extent = [0, 0], runs = [extent], anchor = null, attributes } = {}) {
+    record(kind, { id = this.#next, span = [0, 0], anchor = null, attributes } = {}) {
         const ordinal = typeof kind === "number" ? kind : kinds.indexOf(kind);
         assert.ok(ordinal >= 0, `unknown kind ${kind}`);
         this.#next = typeof id === "bigint" ? this.#next : Math.max(this.#next, id + 1);
-        this.u8(ordinal).id(id).i32(extent[0]).u32(extent[1]);
-        this.u32(runs.length);
-        for (const [lead, span] of runs) this.i32(lead).u32(span);
+        this.u8(ordinal).id(id).u32(span[0]).u32(span[1]);
         this.optional(anchor, this.string);
         return this.attributes(attributes);
     }
@@ -111,11 +106,11 @@ export class MessageWriter {
     }
 
     /** A document record over the `content` nodes written before it, then
-     * its definition tables, which name footnote, specimen and Reference ids,
+     * its definition tables, which name footnote and Reference ids,
      * and its reference label table, `[label, id]` pairs in byte order. */
-    root(content, { metadata = false, footnotes = [], specimens = [], references = [], labels = [], id, extent } = {}) {
-        this.record("document", { id, extent }).u32(content).bool(metadata);
-        return this.table(footnotes).table(specimens).table(references).labels(labels);
+    root(content, { metadata = false, footnotes = [], references = [], labels = [], id, span } = {}) {
+        this.record("document", { id, span }).u32(content).bool(metadata);
+        return this.table(footnotes).table(references).labels(labels);
     }
 
     /** A definition table: a count, then that many ids. */
@@ -142,7 +137,7 @@ export class MessageWriter {
     }
 
     #message(status) {
-        const header = [0x4d, 0x43, 0x42, 0x33, 0, 0, 0, 0, status];
+        const header = [0x4d, 0x43, 0x42, 0x34, 0, 0, 0, 0, status];
         const bytes = Uint8Array.from([...header, ...this.#bytes]);
         new DataView(bytes.buffer).setUint32(4, bytes.length, true);
         return bytes;

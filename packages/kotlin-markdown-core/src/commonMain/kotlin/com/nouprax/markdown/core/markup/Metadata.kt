@@ -13,19 +13,10 @@ public class Metadata internal constructor(
     public val state: MetadataValue?,
     public val comment: MetadataValue?,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
-) : Markup() {
-    public companion object {
-        /**
-         * The field names the properties envelope reads, in the order of the
-         * dialect spec. The envelope drops a member with any other name.
-         */
-        public val fields: kotlin.collections.List<String> by lazy { dialect.first }
-    }
-}
+) : Markup()
 
 public sealed interface MetadataValue {
     public data class Scalar(

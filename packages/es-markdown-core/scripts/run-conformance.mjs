@@ -10,9 +10,8 @@ function run(command, args) {
 }
 
 // `--skip-build`, for the same reason `run-tests.mjs` has it: the build job
-// produces `dist/` and the test job consumes it, and the test job has no emsdk
-// on PATH -- so rebuilding here does not merely waste work, it fails outright
-// with `emcc ENOENT`. `run-es-tests.sh` has been passing this flag all
+// produces `dist/` and the test job consumes it, and the test job has no Rust
+// toolchain -- so rebuilding here does not merely waste work, it fails outright. `run-es-tests.sh` has been passing this flag all
 // along and this runner was the one that never read it.
 if (!process.argv.includes("--skip-build")) run("node", ["scripts/build.mjs"]);
 run("node", ["--test", "tests/conformance.test.mjs"]);

@@ -9,8 +9,6 @@ changes=.github/workflows/changes.yml
 codeql=.github/workflows/codeql.yml
 release=.github/workflows/release.yml
 release_dry_run=.github/workflows/release-dry-run.yml
-benchmark=.github/workflows/benchmark.yml
-benchmark_comment=.github/workflows/benchmark-comment.yml
 ruleset=.github/rulesets/main.json
 owner_review_ruleset=.github/rulesets/owner-review.json
 release_ruleset=.github/rulesets/release-tags.json
@@ -65,8 +63,6 @@ for required in \
     "$codeql" \
     "$release" \
     "$release_dry_run" \
-    "$benchmark" \
-    "$benchmark_comment" \
     "$ruleset" \
     "$owner_review_ruleset" \
     "$release_ruleset" \
@@ -78,333 +74,9 @@ for required in \
     fi
 done
 
-node --test scripts/shared/tests/ci-changes.test.mjs scripts/benchmark/tests/callgrind.test.mjs \
-    scripts/benchmark/tests/corpus.test.mjs \
-    scripts/benchmark/tests/run.test.mjs scripts/benchmark/tests/compile-identity.test.mjs \
-    scripts/benchmark/tests/stage-budget.test.mjs \
-    scripts/benchmark/tests/stream-gates.test.mjs scripts/benchmark/tests/streams.test.mjs \
-    scripts/benchmark/tests/publish-comment.test.mjs scripts/benchmark/tests/completion.test.mjs
-
-# THE PERFORMANCE PIPELINE MEASURES WORK, NOT TIME. Every hosted-runner
-# wall-clock pipeline this repository has had was retired for the same reason:
-# a number a neighbouring build can move is not evidence, and a comparison
-# against a moving baseline needs a trust protocol to be safe at all. The
-# replacement counts instructions and data references under callgrind and
-# compares references against pinned engines. Source regressions additionally
-# compare the event base and current source within the same measurement job.
-for retired in \
-    .github/workflows/stage-benchmark.yml \
-    .github/workflows/attribute-benchmark.yml \
-    .github/workflows/pr-benchmark.yml \
-    .github/workflows/pr-benchmark-comment.yml \
-    .github/workflows/pr-metrics.yml \
-    .github/workflows/pr-metrics-comment.yml \
-    scripts/collect-pr-metrics.mjs \
-    scripts/pr-benchmark-result.mjs \
-    packages/markdown-core/tests/runners/bench_runner.c \
-    packages/es-markdown-core/scripts/benchmark.mjs \
-    packages/kotlin-markdown-core/src/jvmBenchmark/kotlin/com/nouprax/markdown/core/benchmark/Benchmark.kt \
-    packages/swift-markdown-core/Benchmarks/MarkdownCoreBenchmarks/main.swift; do
-    if [ -e "$retired" ]; then
-        echo "retired hosted-runner wall-clock pipeline still exists: $retired" >&2
-        exit 1
-    fi
-done
-if grep -Eq 'MarkdownCoreBenchmarks|kotlinBenchmark|jvmBenchmark|benchmark:(swift|kotlin|es|c-host)' \
-    Package.swift \
-    package.json \
-    packages/kotlin-markdown-core/build.gradle.kts \
-    packages/es-markdown-core/package.json; then
-    echo "a retired wall-clock diagnostic is still routed by a package graph" >&2
-    exit 1
-fi
-
-# The measurement's own contract. Each of these is a way the comparison stops
-# being one without failing: a stage that stops being read from the call graph,
-# an engine built with flags the other was not, a corpus only one side sees, or
-# a report that reaches a privileged context as text.
-test -x scripts/benchmark/run.mjs
-grep -Fq 'name: Benchmark' "$benchmark"
-grep -Fq 'node scripts/benchmark/run.mjs' "$benchmark"
-grep -Fq 'install --no-install-recommends --yes valgrind' "$benchmark"
-grep -Fq 'scripts/tooling/setup-environment.sh --install oracle-cmark' "$benchmark"
-# Measurement executes PR code with read-only permissions; only the independent
-# default-branch publisher can write comments. Behavioral tests cover that split.
-if grep -Eq '^[[:space:]]+(pull-requests|issues|contents):[[:space:]]+write$' "$benchmark"; then
-    echo "a benchmark holds a write token while executing pull-request code" >&2
-    exit 1
-fi
-# One harness, one corpus: both runners are the same driver source over the same
-# generated document, and the driver checks each engine's receipt against it.
-grep -Fq 'stage_runner.c markdown_core_stages.c' packages/markdown-core/benchmarks/CMakeLists.txt
-grep -Fq 'stage_runner.c cmark_stages.c' packages/markdown-core/benchmarks/CMakeLists.txt
-grep -Fq 'receiptBytes !== document.bytes' scripts/benchmark/run.mjs
-for boundary in \
-    'markdown_core_parser_commit' \
-    'markdown_core_parser_finalize' \
-    'S_parse_source' \
-    'S_finish_parse' \
-    'cmark_parser_feed' \
-    'cmark_parser_finish'; do
-    grep -Fq "$boundary" scripts/benchmark/run.mjs || {
-        echo "the stage benchmark no longer names the $boundary boundary" >&2
-        exit 1
-    }
-done
-# A stage regression cannot be hidden by the other stage, total or median improvements.
-grep -Fq -- '--baseline-ref "$BASE_REVISION"' "$benchmark"
-grep -Fq 'stageBudget(cases, baseline.cases)' scripts/benchmark/run.mjs
-
-# Both engines must be compiled from one pinned description, and the flags must
-# keep the boundaries out of line: -O3 alone folds S_finish_parse into its
-# caller, which reports the AST stage as absent rather than as cheap.
-# -fvisibility=hidden is pinned for the same reason the rest of this line is:
-# cmark sets it for its own build and Markdown Core's static objects do not, and
-# an engine compiled without it pays for indirection the other side avoids --
-# measured at 2.1% of the source stage and 5.9% of the AST stage, which is a
-# build difference sitting inside a number meant to be about parsers.
-grep -Fq '"CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -g -fno-inline-functions-called-once -fvisibility=hidden"' CMakePresets.json
-grep -Fq 'CMAKE_C_FLAGS_RELEASE' scripts/benchmark/run.mjs
-grep -Fq 'verifyStageSymbols' scripts/benchmark/run.mjs
-# The preset is not the whole description of a build. CMake initializes
-# CMAKE_C_FLAGS from CFLAGS and CMAKE_EXE_LINKER_FLAGS from LDFLAGS, once, at
-# first configure -- so a tree keeps an inherited -march=native or -static for
-# every later build. All four reach a command line, so all four are what a tree
-# is identified and compared by; recording a subset makes two differently built
-# comparisons look like one report.
-#
-# Asked of the driver AND the module it reads them through. The attribute
-# benchmark describes a build too and reads the cache the same way, so the
-# implementation is shared rather than written twice -- and a check that named
-# one file would have this policy turn red the day that sharing happened, which
-# is what it did. What the policy is about is that the description is complete,
-# not where the lines that build it live.
-benchmark_build_description=(scripts/benchmark/run.mjs scripts/benchmark/compile-identity.mjs)
-for cached in \
-    'CMAKE_C_FLAGS' \
-    'CMAKE_C_FLAGS_RELEASE' \
-    'CMAKE_EXE_LINKER_FLAGS' \
-    'CMAKE_EXE_LINKER_FLAGS_RELEASE'; do
-    grep -Fq "\"$cached\"" "${benchmark_build_description[@]}" || {
-        echo "the stage benchmark does not read $cached, so it cannot describe the build it measured" >&2
-        exit 1
-    }
-done
-for inherited in CFLAGS LDFLAGS; do
-    grep -Fq "process.env.$inherited" scripts/benchmark/run.mjs || {
-        echo "the stage benchmark does not account for an inherited $inherited" >&2
-        exit 1
-    }
-done
-# The resolved target is the compiler's whole answer, not the two model names in
-# it: one -march/-mtune pair covers host CPUs that differ in which features they
-# expose, and the cache sizes that steer unrolling are in the params rather than
-# in --help=target.
-# --help=common belongs to that answer too: a configure-time default such as
-# --enable-default-pie shows up there as `-fPIE [enabled]` and nowhere else the
-# report reads -- not in a version string, not on a recorded compile line.
-for probe in '--help=target' '--help=params' '--help=common'; do
-    grep -Fq -- "$probe" scripts/benchmark/run.mjs || {
-        echo "the stage benchmark does not ask the compiler for $probe" >&2
-        exit 1
-    }
-done
-# A response file is a flag whose contents live elsewhere: `gcc @flags.rsp`
-# compiles with what that file says while the compile line, the resolved target
-# and the compiler's banner all see only the path. Editing it between two runs
-# changes the objects and moves no digest here.
-grep -Fq 'refuseResponseFiles' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark records a response file's path as though it were its contents" >&2
-    exit 1
-}
-# The version line names a release, not a build of it: two compilers that print
-# the same line can carry different configure-time defaults and built-in specs,
-# and those reach the object file without reaching any compile line.
-grep -Fq 'compilerConfiguration' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark identifies the compiler by its version line alone" >&2
-    exit 1
-}
-# Every probe that feeds a digest is asked twice and must agree. A digest that
-# moves between two identical probes makes every report incomparable and every
-# build tree foreign, and does it silently -- the counts stay plausible.
-grep -Fq 'function agreed(' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not check that its identity probes reproduce" >&2
-    exit 1
-}
-# An identity row that cannot be determined fails the run. Recording "unknown"
-# instead would make two hosts that could not answer compare as equal, which is
-# the one thing the identity exists to prevent.
-if grep -Eq '\breturn "unknown"|summary: "unknown"' scripts/benchmark/run.mjs; then
-    echo "the stage benchmark records an undetermined identity row as unknown" >&2
-    exit 1
-fi
-# The loader's inputs are not part of the identity because they are not allowed
-# into the measurement: an exported LD_PRELOAD or GLIBC_TUNABLES changes what
-# the parse stages execute while every row of the report stays as it was.
-grep -Fq 'measurementEnvironment' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark measures under the caller's environment" >&2
-    exit 1
-}
-# Built, not filtered. A denylist has to name every variable that can reach into
-# a measurement -- the loader's, glibc's allocator controls, the locale -- and
-# the one nobody named is admitted silently.
-if grep -Fq '...process.env' scripts/benchmark/run.mjs; then
-    echo "the stage benchmark hands the caller's whole environment to the measurement" >&2
-    exit 1
-fi
-# The build's environment is built too. A compiler reads more than its command
-# line: CPATH and C_INCLUDE_PATH add include directories that appear on no
-# compile line, so a header can be swapped under a build while the recorded
-# compile commands are character-for-character identical.
-grep -Fq 'buildEnvironment' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark builds under the caller's environment" >&2
-    exit 1
-}
-# The profiler reads rc files before its command line, so the options the driver
-# does not pass are the caller's unless HOME and the working directory are the
-# driver's own.
-grep -Fq 'measurementRoot' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark lets the caller's valgrindrc configure the measurement" >&2
-    exit 1
-}
-# The oracle is the pinned commit only if nothing untracked is shadowing it: a
-# stray src/config.h is neither tracked nor ignored, and the source directory
-# precedes the build directory on the include path.
-grep -Fq -- '--untracked-files=all' scripts/benchmark/run.mjs || {
-    echo "the cmark oracle check ignores untracked files" >&2
-    exit 1
-}
-# The comparison links the archive the driver just built, never a DSO an
-# earlier shared build left in the same tree ahead of it in suffix order.
-grep -Fq 'CMAKE_FIND_LIBRARY_SUFFIXES' packages/markdown-core/benchmarks/CMakeLists.txt || {
-    echo "the cmark oracle is linked by an unconstrained library lookup" >&2
-    exit 1
-}
-# The C library dispatches per routine on the CPU it detects, and those
-# instructions are inside the stage costs -- so the host's capabilities are part
-# of the identity, asked through valgrind because valgrind masks CPUID.
-grep -Fq 'dispatchIdentity' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not record what the C library dispatched on" >&2
-    exit 1
-}
-# `valgrind` is a name PATH resolves too, and the measurement keeps that PATH.
-# A wrapper there can pass --version through and add an option only for
-# --tool=callgrind; --collect-atstart=no alone takes the summary to zero.
-grep -Fq 'profilerBinaries' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not identify the profiler program that ran" >&2
-    exit 1
-}
-# `gcc` is a name PATH resolves, and what it resolves to can be a wrapper that
-# answers every probe as the real driver would and injects an option only when
-# it compiles. compiledFlags drops the compiler token, so nothing else sees it.
-grep -Fq 'compilerBinaries' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not identify the compiler program that ran" >&2
-    exit 1
-}
-# `ldd --version` names a release, not the build of it that ran: a distribution
-# patch or a local rebuild keeps that line and changes the instructions inside
-# memcpy and strlen, which are inside the stage costs.
-grep -Fq 'loadedLibraries' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark identifies the C library by its version line alone" >&2
-    exit 1
-}
-# And asked in the measurement's environment: ldd resolves what the caller's
-# LD_PRELOAD says rather than what the measured child loads, and the child is
-# given neither.
-grep -Fq 'run("ldd", [runner], { env: measurementEnvironment(isolated), cwd: isolated })' \
-    scripts/benchmark/run.mjs || {
-    echo "the stage benchmark asks ldd in the caller's environment, not the measurement's" >&2
-    exit 1
-}
-# The toolchain is half the identity: the same binaries over different documents
-# also move every count. The report names the workload it measured by digest,
-# so an edited manifest or sample cannot be read as a parser change.
-grep -Fq 'corpusDigest' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not identify the corpus it measured" >&2
-    exit 1
-}
-grep -Fq 'build/benchmark-grammar/corpus' "$benchmark" || {
-    echo "the stage benchmark does not publish the corpus its digest names" >&2
-    exit 1
-}
-# The output directory and the profile tree must not contain one another, and
-# containment is a question about where a path lands rather than how it is
-# spelled: a symlink into the profile tree reads as outside it, and the run
-# that follows deletes its own freshly built cmark archive.
-grep -Fq 'realPath' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark compares build trees by spelling, not by where they land" >&2
-    exit 1
-}
-# The preset places the profile build tree and the driver addresses it from a
-# dozen call sites. A second copy of that path in the driver would let the two
-# drift: `cmake --preset` would build one tree while the cleanup, the symbol
-# checks and the runner paths read another, stale one.
-grep -Fq 'presetBinaryDir' scripts/benchmark/run.mjs || {
-    echo "the stage benchmark does not take the profile build tree from the preset" >&2
-    exit 1
-}
-if grep -Eq '"build/benchmark"|build/benchmark[^-]' scripts/benchmark/run.mjs; then
-    echo "the stage benchmark hard-codes the profile build tree the preset places" >&2
-    exit 1
-fi
-# Both engines are rebuilt on every run. Nothing in a compiled binary says which
-# source produced it, so an option to reuse one is an option for the report to
-# state this commit's pins over another revision's instruction counts.
-if grep -Eq 'skip-build|options\.build' scripts/benchmark/run.mjs; then
-    echo "the stage benchmark can reuse binaries it did not build" >&2
-    exit 1
-fi
-# The engine keeps ONE parse entry and no measurement mode: the split is read
-# out of the call graph afterwards, never built into the product.
-if grep -R -nE 'markdown_core_parser_(begin|feed|read|finish)\b|MARKDOWN_CORE_(PARSE_)?PHASE' \
-    packages/markdown-core/core packages/markdown-core/elements packages/markdown-core/include; then
-    echo "a benchmark-only parse lifecycle leaked into the engine" >&2
-    exit 1
-fi
-if grep -R -nE 'valgrind/callgrind\.h|CALLGRIND_' \
-    packages/markdown-core/core packages/markdown-core/elements packages/markdown-core/include; then
-    echo "profiler instrumentation leaked into the product sources" >&2
-    exit 1
-fi
-# A measurement runner registered with CTest is a measurement one preset change
-# away from being a merge gate.
-if grep -Eq '(add_test|markdown_core_add_test)' packages/markdown-core/benchmarks/CMakeLists.txt; then
-    echo "the stage runners are registered as tests" >&2
-    exit 1
-fi
-if grep -R -nE 'START_TIMING|END_TIMING|TIMING[[:space:]]*[<>]=?|takes less than [0-9]+ms' \
-    packages/markdown-core/tests; then
-    echo "a wall-clock assertion leaked into the C correctness graph" >&2
-    exit 1
-fi
-
-# The repo-managed installers must stay content-pinned: the emsdk manager
-# to the immutable commit of its release tag, and the Python tool venvs to
-# hash-locked requirements so an index-side replacement cannot change the
-# bytes the tools run.
-grep -q 'EMSCRIPTEN_COMMIT=[0-9a-f]\{40\}' scripts/tooling/setup-environment.sh || {
-    echo "setup-environment.sh must pin the emsdk commit" >&2
-    exit 1
-}
-grep -Fq 'scripts/tooling/install-clang-format.sh' scripts/tooling/setup-environment.sh || {
-    echo "setup-environment.sh must use the repository clang-format installer" >&2
-    exit 1
-}
-grep -q -- '--require-hashes' scripts/tooling/install-clang-format.sh || {
-    echo "install-clang-format.sh must install from hash-locked requirements" >&2
-    exit 1
-}
-grep -Fq 'scripts/tooling/install-clang-format.sh' "$ci" || {
-    echo "CI must use the repository clang-format installer" >&2
-    exit 1
-}
-grep -q -- '--require-hashes' scripts/tooling/format-cmake.sh || {
-    echo "format-cmake.sh must install Python tools with --require-hashes" >&2
-    exit 1
-}
+node --test scripts/shared/tests/ci-changes.test.mjs
 
 for adapter in \
-    c \
     es \
     kotlin-host \
     swift; do
@@ -413,21 +85,15 @@ for adapter in \
 done
 test -x scripts/build/create-kotlin-android-tests.sh
 test -x scripts/shared/run-kotlin-android-test-artifact.sh
-test -x scripts/tooling/prepare-swift-ios-simulator.sh
-for platform in c es kotlin swift; do
+test -x scripts/tools/prepare-swift-ios-simulator.sh
+for platform in es kotlin swift; do
     test -x "scripts/build/create-${platform}-product.sh"
 done
-grep -Fq -- '-DMARKDOWN_CORE_TESTS=OFF' scripts/build/create-c-product.sh
-grep -Fq -- '-DMARKDOWN_CORE_TESTS=ON' scripts/build/create-c-tests.sh
-grep -Fq 'Total Tests: [1-9][0-9]*' scripts/build/create-c-tests.sh
-grep -Fq 'check-test-topology.sh" "$root/$build_dir" "$configuration"' scripts/build/create-c-tests.sh
-grep -Fq "tr -d '\\r'" scripts/audit/check-test-topology.sh
 if grep -Eq 'cmake --preset|cmake --build|swift test|run-gradle\.sh' scripts/audit/check-test-topology.sh; then
     echo "repository topology health-check must not duplicate a platform build or test discovery" >&2
     exit 1
 fi
 grep -Fq -- 'swift build --target MarkdownCore' scripts/build/create-swift-product.sh
-grep -Fq -- '-DMARKDOWN_CORE_TESTS=OFF' scripts/release/stage-c.sh
 grep -Fq 'Package.release.swift' scripts/release/check-swift-source-archive.sh
 if grep -Eq 'swift package archive-source|cp .*Tests|cp .*Benchmarks|swift test|specs/canonical-ast' \
     scripts/release/check-swift-source-archive.sh; then
@@ -447,7 +113,7 @@ grep -Fq 'publishes a test framework dependency' scripts/audit/check-maven-publi
 # below is the one that would have caught it.
 grep -Fq ':packages:kotlin-markdown-core:checkKotlinAbi' scripts/release/stage-maven-publications.sh
 grep -Fq '"${abi_tasks[@]}"' scripts/release/stage-maven-publications.sh
-scripts/tooling/run-gradle.sh --quiet :packages:kotlin-markdown-core:tasks --all |
+scripts/tools/run-gradle.sh --quiet :packages:kotlin-markdown-core:tasks --all |
     grep -Fq checkKotlinAbi ||
     {
         echo "stage-maven-publications.sh names checkKotlinAbi and the build defines no such task" >&2
@@ -460,13 +126,11 @@ fi
 
 for job in \
     health-check-repository \
-    health-check-c \
     health-check-es \
     health-check-kotlin \
     health-check-swift \
+    health-check-rust \
     health-checks-ready \
-    c-product-build \
-    c-product-build-windows \
     es-product-build \
     kotlin-product-build \
     swift-product-build \
@@ -479,15 +143,9 @@ for job in \
     kotlin-android-test \
     es-test-build \
     es-test \
-    c-test-build \
-    c-test-build-windows \
-    c-debug-test-build \
-    c-sanitizer-test-build \
-    c-test \
-    c-debug-test \
-    c-sanitizer-test \
     builds-ready \
     build-tests-ready \
+    rust-test \
     tests-ready; do
     search "^    ${job}:$" "$ci"
 done
@@ -497,9 +155,8 @@ search 'test-without-building' scripts/shared/run-swift-test-artifact.sh
 search -- '--skip-build' scripts/shared/run-swift-test-artifact.sh
 grep -Fq -- '--scratch-path "$root_scratch"' scripts/build/create-swift-tests.sh
 grep -Fq -- '--scratch-path "$root_scratch"' scripts/shared/run-swift-test-artifact.sh
-grep -Fq 'remove_directory "$root/$build_dir"' scripts/build/create-c-tests.sh
 grep -Fq 'rm -rf "$project_build/ci-test-artifact"' scripts/build/create-kotlin-host-tests.sh
-for producer in scripts/build/create-c-tests.sh scripts/build/create-kotlin-host-tests.sh scripts/build/create-swift-tests.sh; do
+for producer in scripts/build/create-kotlin-host-tests.sh scripts/build/create-swift-tests.sh; do
     grep -Eq 'benchmark (payload|executable)' "$producer"
 done
 if grep -Eq 'node-benchmark|macos-benchmark|stageJvmBenchmarkArtifact|jvm-benchmark|ci-benchmark' \
@@ -507,8 +164,7 @@ if grep -Eq 'node-benchmark|macos-benchmark|stageJvmBenchmarkArtifact|jvm-benchm
     scripts/shared/run-swift-test-artifact.sh \
     scripts/build/create-kotlin-host-tests.sh \
     scripts/shared/run-kotlin-host-test-artifact.sh \
-    scripts/shared/run-es-test-artifact.sh \
-    scripts/shared/run-c-test-artifact.sh; then
+    scripts/shared/run-es-test-artifact.sh; then
     echo "CI test artifacts still route a removed benchmark payload" >&2
     exit 1
 fi
@@ -549,11 +205,7 @@ for consumer in \
     swift-test \
     kotlin-test \
     kotlin-android-test \
-    es-test \
-    c-test \
-    c-test-windows \
-    c-debug-test \
-    c-sanitizer-test; do
+    es-test; do
     consumer_job=$(job_body "$consumer" "$ci")
     if ! grep -Fq '        needs: build-tests-ready' <<<"$consumer_job"; then
         echo "test consumer bypasses the global build-test barrier: $consumer" >&2
@@ -562,8 +214,6 @@ for consumer in \
 done
 
 for producer in \
-    c-product-build \
-    c-product-build-windows \
     es-product-build \
     kotlin-product-build \
     swift-product-build \
@@ -581,11 +231,7 @@ for contract in \
     swift-test-build \
     kotlin-test-build \
     kotlin-android-test-build \
-    es-test-build \
-    c-test-build \
-    c-test-build-windows \
-    c-debug-test-build \
-    c-sanitizer-test-build; do
+    es-test-build; do
     contract_job=$(job_body "$contract" "$ci")
     if ! grep -Fq '        needs: builds-ready' <<<"$contract_job"; then
         echo "build test bypasses the global build barrier: $contract" >&2
@@ -593,44 +239,22 @@ for contract in \
     fi
 done
 
-search '^        name: Health Check - C$' "$ci"
 search '^        name: Health Check - ES$' "$ci"
 search '^        name: Health Check - Kotlin$' "$ci"
 search '^        name: Health Check - Swift$' "$ci"
-search '^        name: Build - C ' "$ci"
 search '^        name: Build - ES / WASM Package$' "$ci"
 search '^        name: Build - Kotlin ' "$ci"
 search '^        name: Build - Swift / Product$' "$ci"
-search '^        name: Build Test - C ' "$ci"
 search '^        name: Build Test - ES / Test Bundle$' "$ci"
 search '^        name: Build Test - Kotlin ' "$ci"
 search '^        name: Build Test - Swift / Test Products$' "$ci"
-search '^        name: Test - C Sanitizer ' "$ci"
-# The node integrity check exists in exactly one configuration. A CI graph that
-# builds it and never runs it is the state this repository was already in.
-search '^        name: Build Test - C Debug / Node Integrity$' "$ci"
-search '^        name: Test - C Debug / Node Integrity$' "$ci"
 if search '^        name:.*matrix\.(os|suite|compiler|shared|sanitizer|platform|version|target-id|artifact-label)' "$ci"; then
     echo "matrix implementation fields leaked into a visible CI job name" >&2
     exit 1
 fi
 
-oracle_job=$(job_body upstream-parity "$ci")
-grep -Fq 'scripts/tooling/setup-environment.sh --install oracle-cmark oracle-cmark-gfm' <<<"$oracle_job"
-grep -Fq 'pnpm check:commonmark-parity' <<<"$oracle_job"
-grep -Fq 'pnpm check:gfm-parity' <<<"$oracle_job"
-grep -Fq 'pnpm check:mdast-parity' <<<"$oracle_job"
-grep -Fq 'pnpm fuzz:parity -- --oracle commonmark' <<<"$oracle_job"
-grep -Fq 'pnpm fuzz:parity -- --oracle gfm' <<<"$oracle_job"
-grep -Fq 'pnpm fuzz:parity -- --oracle remark' <<<"$oracle_job"
-if grep -Eq 'check:upstream-parity|--oracle (upstream|mdast)' <<<"$oracle_job"; then
-    echo "external parity job uses a retired ambiguous oracle name" >&2
-    exit 1
-fi
 required_gate_job=$(job_body required-gates "$ci")
 grep -Fq '            - tests-ready' <<<"$required_gate_job"
-grep -Fq '            - upstream-parity' <<<"$required_gate_job"
-grep -Fq '            - benchmark' <<<"$required_gate_job"
 if grep -Eq 'pr-metrics|collect-pr-metrics|binary\.size|coverage' <<<"$required_gate_job"; then
     echo "measurement-only work leaked into the required gate" >&2
     exit 1
@@ -666,13 +290,12 @@ if search 'GITHUB_SHA|check-runs|CodeQL gate|Required gates|Development branch g
     exit 1
 fi
 search 'merge-base --is-ancestor HEAD origin/main' "$release"
-if [ "$(grep -c '^        needs: quality$' "$release")" -ne 5 ]; then
+if [ "$(grep -c '^        needs: quality$' "$release")" -ne 4 ]; then
     echo "every initial release artifact job must wait for tag-local quality gates" >&2
     exit 1
 fi
 for release_name in \
     'Health Check - Release / Tag and Versions' \
-    'Build Release - C / ${{ matrix.label }}' \
     'Build Release - Swift / Product Source' \
     'Build Release - ES / npm Package' \
     'Build Release - Kotlin / Linux Publications' \
@@ -687,7 +310,7 @@ for release_name in \
 done
 release_ready_job=$(job_body release-artifacts-ready "$release")
 grep -Fq "if: \${{ github.event_name == 'push' && always() }}" <<<"$release_ready_job"
-for dependency in c-artifacts swift-source npm-package maven-assemble; do
+for dependency in swift-source npm-package maven-assemble; do
     grep -Fq "$dependency" <<<"$release_ready_job"
 done
 maven_stage_job=$(job_body maven-stage "$release")
@@ -765,7 +388,7 @@ done
 # or skipped result must fail when full validation is required. Documentation
 # skips and classification failures are covered by the behavioral tests above.
 dry_run_gate=$(job_body dry-run-gate "$release_dry_run")
-grep -Fq '        needs: [changes, validate, c-artifacts, swift-source, npm-package, maven-linux, maven-macos, maven-aggregate]' <<<"$dry_run_gate"
+grep -Fq '        needs: [changes, validate, swift-source, npm-package, maven-linux, maven-macos, maven-aggregate]' <<<"$dry_run_gate"
 maven_aggregate=$(job_body maven-aggregate "$release_dry_run")
 grep -Fq '        needs: [maven-linux, maven-macos]' <<<"$maven_aggregate"
 search '^    workflow_call:$' "$ci"

@@ -1,24 +1,19 @@
-import MarkdownCoreC
-
-/// A named leaf or container directive, or a nameless fenced container.
+/// A named leaf or container directive.
 ///
-/// Nameless containers use `::: {.class}` or `::: class` and have a nil name.
 /// All container forms share the same closing-fence and block-content rules.
 public struct DirectiveBlock: Markup {
     let record: DirectiveBlockRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, opening fence through closing fence. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
     public var attributes: Attributes { record.attributes }
-    /// The directive's name without colons, or nil for a nameless container.
-    public var name: String? { record.name }
+    /// The directive's name without colons.
+    public var name: String { record.name }
     /// The bracketed label, or `nil` when the source wrote none.
     public var label: DirectiveLabel? {
         record.labelCount == 0
@@ -32,10 +27,10 @@ public struct DirectiveBlock: Markup {
 
 /// Children: the label, when the source wrote one, then the content.
 final class DirectiveBlockRecord: MarkupRecord, @unchecked Sendable {
-    let name: String?
+    let name: String
     let labelCount: Int
 
-    init(_ fields: InheritedFields, name: String?, label: DirectiveLabelRecord?, content: [MarkupRecord]) {
+    init(_ fields: InheritedFields, name: String, label: DirectiveLabelRecord?, content: [MarkupRecord]) {
         self.name = name
         let labels: [MarkupRecord] = label.map { [$0] } ?? []
         labelCount = labels.count
@@ -55,13 +50,6 @@ final class DirectiveBlockRecord: MarkupRecord, @unchecked Sendable {
         case 1: Relation(name: nil, indices: labelCount..<children.count)
         default: nil
         }
-    }
-}
-
-extension DirectiveBlockRecord {
-    convenience init(from node: OpaquePointer, label: DirectiveLabelRecord?, content: [MarkupRecord]) {
-        let name = answer(markdown_core_optional_string()) { markdown_core_node_directive_properties(node, $0) }.string
-        self.init(InheritedFields(from: node), name: name, label: label, content: content)
     }
 }
 

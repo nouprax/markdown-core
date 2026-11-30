@@ -1,30 +1,18 @@
 # Language-specific formatters
 **/*.c
-**/*.cc
-**/*.cmake
-**/*.cpp
 **/*.h
-**/*.hpp
+**/*.rs
 **/*.kt
 **/*.kts
 **/*.swift
 **/*.xsl
 CMakeLists.txt
-Makefile
 
 # Documentation and byte-exact fixtures/goldens
 **/*.md
-packages/markdown-core/tests/fixtures/
-packages/markdown-core/tests/canonical-ast/
-specs/context/queries.json
+specs/fixtures/
 
 # Generated, copied, and package-manager content
-packages/markdown-core/core/case_fold.inc
-packages/markdown-core/core/case_fold_index.inc
-packages/markdown-core/elements/entities.inc
-packages/markdown-core/core/measure_tables.inc
-packages/markdown-core/core/anchor_scalars.inc
-packages/markdown-core/core/unicode_categories.inc
 node_modules/
 dist/
 build/

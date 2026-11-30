@@ -1,4 +1,3 @@
-import MarkdownCoreC
 import Testing
 
 // `@testable` covers reserved-value decoding paths that cannot yet be reached
@@ -6,60 +5,12 @@ import Testing
 @testable import MarkdownCore
 
 @Suite("api") struct APISuite {
-    @Test("specimen definitions are content the document lists, and absent facts stay absent")
-    func specimenValues() throws {
-        // These reserved scalar combinations are deliberately constructed as
-        // records; they need not depend on currently authored syntax.
-        let citation = CitationRecord(
-            fields(4),
-            referent: .specimen(label: "étude"),
-            note: nil,
-            prefix: [],
-            suffix: []
-        )
-        let paragraph = ParagraphRecord(fields(2), children: [CiteRecord(fields(3), children: [citation])])
-        let footnote = FootnoteRecord(fields(5), label: "n", content: [])
-        let named = SpecimenRecord(fields(6), label: "étude", start: 5, content: [])
-        let anonymous = SpecimenRecord(fields(7), label: nil, start: nil, content: [])
-        let document = Document(
-            record: DocumentRecord(
-                fields(1),
-                unit: .utf16,
-                metadata: nil,
-                content: [paragraph, footnote, named, anonymous],
-                footnotes: [footnote],
-                specimens: [named, anonymous],
-                references: [],
-                referenceLabels: [:]
-            )
-        )
-        #expect(document.specimens[0].start == 5)
-        #expect(document.specimens[1].label == nil)
-        #expect(document.specimen(for: "étude")?.id == MarkupID(6))
-        // A label matches byte for byte: the decomposed spelling is another label.
-        #expect(document.specimen(for: "e\u{301}tude") == nil)
-        #expect(document.footnote(for: "n")?.id == MarkupID(5))
-        let dump = try document.dump(in: "")
-        #expect(dump.contains("referent=specimen(label=\"étude\")"))
-        #expect(dump.contains("Specimen scope=1:1..1:0 anchor=null attributes={} label=null start=null children=0"))
-        var visitor = RecordingWalkingVisitor()
-        document.walk(with: &visitor)
-        #expect(visitor.events.filter { $0 == "enter:Specimen" }.count == 2)
-        let footnoteExit = try #require(visitor.events.firstIndex(of: "exit:Footnote"))
-        let specimenEnter = try #require(visitor.events.firstIndex(of: "enter:Specimen"))
-        #expect(footnoteExit < specimenEnter)
-    }
-
-    @Test("all native delimiter branches retain their authored value")
-    func listDelimiters() {
-        let cases: [(markdown_core_ordered_list_delimiter, OrderedListDelimiter)] = [
-            (.init(kind: MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PERIOD, closed: false), .period),
-            (.init(kind: MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PARENTHESIS, closed: false), .parenthesis(closed: false)),
-            (.init(kind: MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PARENTHESIS, closed: true), .parenthesis(closed: true)),
-            (.init(kind: MARKDOWN_CORE_ORDERED_LIST_DELIMITER_DEFAULT, closed: false), .default),
-        ]
-        for (value, expected) in cases {
-            #expect(ListRecord.delimiter(value) == expected)
+    @Test("both delimiter branches retain their authored value")
+    func listDelimiters() throws {
+        let cases: [(String, OrderedListDelimiter)] = [("1. a\n", .period), ("1) a\n", .parenthesis)]
+        for (source, expected) in cases {
+            let list = try #require(Document.parse(source).content.first as? MarkdownCore.List)
+            #expect(list.delimiter == expected)
         }
     }
 
@@ -87,7 +38,7 @@ import Testing
         #expect(try Document.parse("| a |\n| --- |\n| b |\n").content.first is Table)
         #expect(try dumped("~~x~~\n").contains("Strikethrough scope="))
         #expect(try dumped("www.example.com\n").contains("Link scope="))
-        #expect(try dumped("- [x] task\n").contains("marker=\"x\""))
+        #expect(try dumped("- [x] task\n").contains("status=done"))
         #expect(try dumped("ref[^a]\n\n[^a]: note\n").contains("Cite scope="))
         #expect(try dumped("$x$\n").contains("Formula scope="))
         #expect(try dumped(":badge[label]\n").contains("Directive scope="))
@@ -313,17 +264,17 @@ import Testing
 }
 
 @Suite("errors") struct ErrorSuite {
-    @Test("each C status maps to the error code of the same name")
+    @Test("each failure status maps to the error code of the same name")
     func statusCodes() {
-        let cases: [(markdown_core_status, ErrorCode)] = [
-            (MARKDOWN_CORE_ALLOCATION_FAILED, .allocationFailed),
-            (MARKDOWN_CORE_OUT_OF_BOUNDS, .outOfBounds),
-            (MARKDOWN_CORE_KIND_MISMATCH, .kindMismatch),
-            (MARKDOWN_CORE_SESSION_FLUSHED, .sessionFlushed),
-            (MARKDOWN_CORE_SESSION_STREAMING, .sessionStreaming),
-        ]
+        let cases: [(UInt8, ErrorCode)] = [(1, .allocationFailed), (2, .outOfBounds), (3, .kindMismatch)]
         for (status, code) in cases {
-            #expect(MarkdownCoreError(status).code == code)
+            // "MCB4", the message length 13, status 1 (a failure), the u32 code.
+            let wire: [UInt8] = [0x4D, 0x43, 0x42, 0x34, 13, 0, 0, 0, 1, status, 0, 0, 0]
+            let thrown = wire.withUnsafeBufferPointer { bytes in
+                // swift-format-ignore: NeverForceUnwrap
+                Result { try WireDecoder.decode(bytes.baseAddress!, unit: .utf8) }
+            }
+            #expect(throws: MarkdownCoreError(code: code)) { try thrown.get() }
         }
     }
 }

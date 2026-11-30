@@ -1,21 +1,17 @@
-import MarkdownCoreC
-
 /// A link reference definition — `[label]: destination "title"` — in the
 /// content where it was written. It is a leaf block.
 ///
 /// Its anchor and attributes are the ones the definition states; the links
 /// and images that name it keep their own. Duplicates and unused definitions
 /// remain. ``Document/references`` lists every definition in source order,
-/// and ``Document/reference(for:)`` finds the node a label resolves to.
+/// and ``Document/reference(for:)`` finds the one a label resolves to.
 public struct Reference: Markup {
     let record: ReferenceRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The source range of the definition.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -46,17 +42,6 @@ final class ReferenceRecord: MarkupRecord, @unchecked Sendable {
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         let other = unsafeDowncast(other, to: ReferenceRecord.self)
         return label == other.label && dest == other.dest && title == other.title
-    }
-}
-
-extension ReferenceRecord {
-    convenience init(from reference: OpaquePointer) {
-        self.init(
-            InheritedFields(from: reference),
-            label: answer(markdown_core_string()) { markdown_core_reference_label(reference, $0) }.required,
-            dest: Destination(from: reference),
-            title: answer(markdown_core_optional_string()) { markdown_core_node_title(reference, $0) }.string
-        )
     }
 }
 

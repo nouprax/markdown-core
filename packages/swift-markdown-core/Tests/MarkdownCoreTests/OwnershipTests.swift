@@ -21,12 +21,6 @@ import Testing
         #expect(failures.isEmpty, "\(failures)")
     }
 
-    @Test("deep session documents release, compare, walk, locate and describe", arguments: [30_000, 65_536])
-    func deepSessionTrees(depth: Int) throws {
-        let failures = try onSmallStack { deepSessionFailures(depth: depth) }
-        #expect(failures.isEmpty, "\(failures)")
-    }
-
     @Test("deep dumps consume walker callbacks without recursive node visits")
     func deepDump() throws {
         let depth = 512
@@ -87,7 +81,7 @@ import Testing
         #expect((second.content.first as? Text)?.literal == "second")
         #expect((other.content.first as? Text)?.literal == "other")
         #expect(first.id == MarkupID(2) && second.id == MarkupID(4) && other.id == MarkupID(2))
-        #expect(second.extent == Extent(lead: 2, span: 6))
+        #expect(second.span == Bounds(start: 7, end: 13))
         // Ids from different documents are not comparable; equality still is.
         #expect(first != other)
     }
@@ -148,7 +142,7 @@ private func deepTreeFailures(depth: Int) -> [String] {
     }
     guard let leaf = deepest?.content.first as? Text else { return failures + ["no leaf"] }
 
-    // Equality at the deepest leaf: same ids and extents, one literal apart.
+    // Equality at the deepest leaf: same ids and spans, one literal apart.
     check(document == (try? Document.parse(source)), "equal deep documents")
     check(document != lead, "deepest leaf difference")
     check(document != changed, "trailing difference")
@@ -157,7 +151,7 @@ private func deepTreeFailures(depth: Int) -> [String] {
     let column = Int32(depth * 2 + 1)
     let scope = try? document.scope(of: leaf, in: source)
     check(
-        scope == [Scope(start: Position(line: 1, column: column), end: Position(line: 1, column: column + 3))],
+        scope == Scope(start: Position(line: 1, column: column), end: Position(line: 1, column: column + 3)),
         "leaf scope"
     )
     check(
@@ -167,56 +161,6 @@ private func deepTreeFailures(depth: Int) -> [String] {
     check(document.description == "Document(id=1)", "description")
     check(leaf.description == "Text(id=\(depth * 2 + 3))", "leaf description")
     return failures + deepReleaseFailures(source: source)
-}
-
-/// The deep documents of a session (plan gates 4.8): the append that ends the
-/// deepest leaf publishes a document that compares, walks, locates and
-/// describes like a fresh one, and the previous document is released while
-/// the new one is alive.
-private func deepSessionFailures(depth: Int) -> [String] {
-    var failures: [String] = []
-    func check(_ condition: Bool, _ message: String) {
-        if !condition { failures.append(message) }
-    }
-    guard let session = try? MarkdownSession(String(repeating: "- ", count: depth) + "lea") else {
-        return ["session failed"]
-    }
-    weak var previous: MarkupRecord?
-    var appended: Document?
-    do {
-        let first = session.document
-        previous = first.record
-        appended = try? session.append("n\n")
-        check(appended != nil && appended != first, "deepest leaf difference")
-        check(appended?.content.first?.id == first.content.first?.id, "continued id")
-    }
-    check(previous == nil, "previous document released")
-    guard let document = appended else { return failures }
-
-    var visitor = RecordingWalkingVisitor(recordEvents: false)
-    document.walk(with: &visitor)
-    check(visitor.entered == depth * 2 + 3 && visitor.exited == visitor.entered, "walk count")
-    var deepest: Paragraph?
-    var list = document.content.first as? MarkdownCore.List
-    while let item = list?.items.first {
-        list = item.content.first as? MarkdownCore.List
-        if list == nil { deepest = item.content.first as? Paragraph }
-    }
-    guard let leaf = deepest?.content.first as? Text else { return failures + ["no leaf"] }
-    check(leaf.literal == "lean", "appended leaf")
-    let text = session.text
-    let column = Int32(depth * 2 + 1)
-    let scope = try? document.scope(of: leaf, in: text)
-    check(
-        scope == [Scope(start: Position(line: 1, column: column), end: Position(line: 1, column: column + 3))],
-        "leaf scope"
-    )
-    check(
-        (try? document.node(at: Position(line: 1, column: column), in: text)?.isEqual(leaf)) == true,
-        "hit test"
-    )
-    check(document.description == "Document(id=1)", "description")
-    return failures
 }
 
 /// Release of deep documents and of the deep subtrees views hold past them.

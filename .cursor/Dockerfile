@@ -2,14 +2,14 @@
 #
 # This image supplies only the stable, host-level toolchain the repository's
 # pinned versions require and that the default agent image does not already
-# provide at the exact version: Node.js, pnpm, a JDK 26, the C/C++ build
-# tools, and the Android SDK packages. Repository-version-pinned and
-# source-derived setup (Emscripten, the frozen pnpm install, and the
-# repo-managed clang-format/cmake-format/SwiftLint tools) is intentionally
-# left to the `install` phase in environment.json, where it can see the
+# provide at the exact version: Node.js, pnpm, a JDK 26, rustup, the C build
+# tools of the JNI adapters, and the Android SDK packages.
+# Repository-version-pinned and source-derived setup (the pinned Rust
+# toolchain and its targets, the frozen pnpm install, and the repo-managed
+# SwiftLint) is intentionally left to the `install` phase in environment.json, where it can see the
 # checked-out source and stay in lockstep with the repository.
 #
-# The pins below mirror docs/toolchains.md and scripts/tooling/setup-environment.sh.
+# The pins below mirror docs/toolchains.md and scripts/tools/setup-environment.sh.
 # Keep them in sync when those files change.
 FROM ubuntu:24.04
 
@@ -22,19 +22,15 @@ ARG ANDROID_NDK_VERSION=28.2.13676358
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# System build tools. clang is the repository's default C/C++ compiler and
-# resolves its C++ runtime against the newest installed GCC toolchain, so
+# System build tools. clang is the default C compiler of the JNI adapters and
+# resolves its runtime against the newest installed GCC toolchain, so
 # libstdc++-14-dev must be present for CMake's compiler probe to link.
-# python3-venv/pip back the repo-managed clang-format and cmake-format venvs.
-# valgrind carries callgrind, which is the stage benchmark's measurement tool;
-# the profile build it measures is compiled by gcc from build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         clang \
         libstdc++-14-dev \
         cmake \
-        valgrind \
         pkg-config \
         git \
         curl \
@@ -76,13 +72,14 @@ RUN curl -fsSL "https://api.adoptium.net/v3/binary/latest/26/ga/linux/x64/jdk/ho
 ENV JAVA_HOME=/opt/jdk-26
 ENV ANDROID_HOME=/opt/android-sdk
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
-# The Emscripten SDK is installed by the `install` phase into the repository's
-# .tools tree at the deterministic /workspace checkout path; adding its emcc
-# directory here puts emcc on PATH for the ECMAScript/WebAssembly build without
-# requiring each shell to source emsdk_env.sh. The directory does not exist at
-# image-build time; it is populated during bootstrap and preserved in the
-# environment snapshot.
-ENV PATH=/usr/local/bin:/opt/jdk-26/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/workspace/.tools/emsdk/6.0.9/upstream/emscripten:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# rustup, with no toolchain: the `install` phase installs the toolchain
+# packages/markdown-core-rs/rust-toolchain.toml pins, with every target a
+# binding builds.
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/opt/cargo
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none \
+    && chmod -R a+rwX /opt/rustup /opt/cargo
+ENV PATH=/usr/local/bin:/opt/jdk-26/bin:/opt/cargo/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Android SDK packages required to configure and build the Kotlin package's
 # Android Gradle Plugin target and its four-ABI JNI runtime. The Android

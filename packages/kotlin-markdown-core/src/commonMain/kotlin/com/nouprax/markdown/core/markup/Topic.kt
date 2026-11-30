@@ -5,8 +5,7 @@ public class Topic internal constructor(
     /** The name as written, without the `#`. */
     public val name: String,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

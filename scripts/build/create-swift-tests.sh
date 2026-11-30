@@ -14,8 +14,7 @@ CLANG_MODULE_CACHE_PATH="$root/build/swift-module-cache" \
     swift build --build-tests --disable-sandbox --scratch-path "$root_scratch"
 # The repository-wide test-layout audit runs on a Linux runner without a Swift
 # toolchain, so the producer itself must assert the built test products
-# discover a non-empty Swift Testing graph (mirroring the CTest inventory
-# assertion in create-c-tests.sh).
+# discover a non-empty Swift Testing graph.
 swift_test_list=$(CLANG_MODULE_CACHE_PATH="$root/build/swift-module-cache" \
     swift test --disable-sandbox --scratch-path "$root_scratch" list)
 if [ -z "$swift_test_list" ]; then

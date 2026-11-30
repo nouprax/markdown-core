@@ -9,7 +9,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
- * Writes MCB3 messages the parser never produces (docs/architecture/wire-format.md),
+ * Writes MCB4 messages the parser never produces (docs/architecture/wire-format.md),
  * so decoder tests state records instead of patching byte offsets.
  */
 private class MessageWriter {
@@ -68,17 +68,13 @@ private class MessageWriter {
         anchor: String? = null,
         classes: kotlin.collections.List<String> = emptyList(),
         id: Long = next,
-        lead: Int = 0,
-        span: Long = 0,
-        // Every node has a run; by default the one its extent places.
-        runs: kotlin.collections.List<Run> = listOf(Run(lead, span.toUInt())),
+        start: Long = 0,
+        end: Long = 0,
     ) = apply {
         next = id + 1
         u8(ordinal)
         int(id)
-        u32(lead).u32(span)
-        u32(runs.size)
-        runs.forEach { u32(it.lead).u32(it.span.toLong()) }
+        u32(start).u32(end)
         optional(anchor) { string(it) }
         attributes(classes)
     }
@@ -89,14 +85,12 @@ private class MessageWriter {
     fun root(
         content: Int,
         footnotes: kotlin.collections.List<Long> = emptyList(),
-        specimens: kotlin.collections.List<Long> = emptyList(),
         references: kotlin.collections.List<Long> = emptyList(),
         labels: kotlin.collections.List<Pair<String, Long>> = emptyList(),
     ) = record(NodeKind.DOCUMENT)
         .u32(content)
         .bool(false)
         .table(footnotes)
-        .table(specimens)
         .table(references)
         .apply {
             u32(labels.size)
@@ -119,7 +113,7 @@ private class MessageWriter {
                 .u8(0x4d)
                 .u8(0x43)
                 .u8(0x42)
-                .u8(0x33)
+                .u8(0x34)
                 .u32(9 + bytes.size)
                 .u8(status)
         return (header.bytes + bytes).toByteArray()
@@ -137,8 +131,6 @@ class WireDecoderTest {
         assertEquals(ErrorCode.ALLOCATION_FAILED, failure(1).code)
         assertEquals(ErrorCode.OUT_OF_BOUNDS, failure(2).code)
         assertEquals(ErrorCode.KIND_MISMATCH, failure(3).code)
-        assertEquals(ErrorCode.SESSION_FLUSHED, failure(4).code)
-        assertEquals(ErrorCode.SESSION_STREAMING, failure(5).code)
     }
 
     @Test
@@ -173,8 +165,7 @@ class WireDecoderTest {
 
     @Test
     fun everyBranchOfAnOrderedListSurvivesDecoding() {
-        // Variant and delimiter branches in the contract's declaration order,
-        // with the Bool payloads the Alpha, Roman and Parenthesis branches carry.
+        // Delimiter branches in the contract's declaration order.
         fun list(write: MessageWriter.() -> Unit): List =
             assertIs<List>(
                 decode(
@@ -188,39 +179,12 @@ class WireDecoderTest {
                         .root(1),
                 ).content.single(),
             )
-        for ((branch, expected) in listOf(0 to OrderedListVariant.Decimal, 3 to OrderedListVariant.Default)) {
-            val decoded = list { bool(true).u8(branch).bool(false) }
-            assertSame(expected, decoded.variant)
-            assertNull(decoded.delimiter)
-            assertEquals(ListFlavor.ORDERED, decoded.flavor)
-            assertEquals(7L, decoded.start)
-        }
-        for (lowercased in listOf(false, true)) {
-            assertEquals(
-                lowercased,
-                assertIs<OrderedListVariant.Alpha>(
-                    list {
-                        bool(true).u8(1).bool(lowercased).bool(false)
-                    }.variant,
-                ).lowercased,
-            )
-            assertEquals(
-                lowercased,
-                assertIs<OrderedListVariant.Roman>(
-                    list {
-                        bool(true).u8(2).bool(lowercased).bool(false)
-                    }.variant,
-                ).lowercased,
-            )
-            assertEquals(
-                lowercased,
-                assertIs<OrderedListDelimiter.Parenthesis>(
-                    list { bool(false).bool(true).u8(1).bool(lowercased) }.delimiter,
-                ).closed,
-            )
-        }
-        assertSame(OrderedListDelimiter.Period, list { bool(false).bool(true).u8(0) }.delimiter)
-        assertSame(OrderedListDelimiter.Default, list { bool(false).bool(true).u8(2) }.delimiter)
+        val decoded = list { bool(false) }
+        assertNull(decoded.delimiter)
+        assertEquals(ListFlavor.ORDERED, decoded.flavor)
+        assertEquals(7L, decoded.start)
+        assertSame(OrderedListDelimiter.PERIOD, list { bool(true).u8(0) }.delimiter)
+        assertSame(OrderedListDelimiter.PARENTHESIS, list { bool(true).u8(1) }.delimiter)
     }
 
     @Test
@@ -243,7 +207,7 @@ class WireDecoderTest {
                     .string("r")
                     .optional<String>(null) { string(it) }
                     .u32(0)
-                    .record(NodeKind.EMBEDDED)
+                    .record(NodeKind.EMBED)
                     .u8(2)
                     .string("r")
                     .optional<String>(null) { string(it) }
@@ -269,7 +233,7 @@ class WireDecoderTest {
         assertNull(occurrence.title)
         assertEquals("own", occurrence.anchor)
         assertEquals(listOf("mine"), occurrence.attributes.classes)
-        val image = assertIs<Embedded>(inlines[2])
+        val image = assertIs<Embed>(inlines[2])
         assertEquals(Destination.Reference("r"), image.dest)
         assertNull(image.title)
         assertNull(image.dimensions)
@@ -286,9 +250,9 @@ class WireDecoderTest {
     }
 
     @Test
-    fun theLabelTableNamesAReferenceOrASectionTitle() {
-        // A label resolves to the Heading its id names; an id naming any
-        // other kind is an invalid message.
+    fun theLabelTableNamesOnlyAReference() {
+        // A label resolves to the Reference its id names; an id naming any
+        // other kind, a heading's say, is an invalid message.
         fun document(id: Long) =
             decode(
                 MessageWriter()
@@ -296,41 +260,36 @@ class WireDecoderTest {
                     .record(NodeKind.HEADING)
                     .int(1)
                     .u32(1)
-                    .text("p")
-                    .record(NodeKind.PARAGRAPH)
-                    .u32(1)
-                    .root(2, labels = listOf("t" to id)),
+                    .record(NodeKind.REFERENCE)
+                    .string("t")
+                    .u8(0)
+                    .string("/t")
+                    .bool(false)
+                    .root(2, references = listOf(3), labels = listOf("t" to id)),
             )
-        val valid = document(2)
-        assertSame<Markup?>(valid.content[0], valid.reference("t"))
-        assertTrue(valid.references.isEmpty())
+        val valid = document(3)
+        assertSame(valid.references.single(), valid.reference("t"))
+        assertSame<Markup?>(valid.content[1], valid.reference("t"))
         assertNull(valid.reference("p"))
-        assertFailsWith<NoSuchElementException> { document(4) }
+        assertFailsWith<NoSuchElementException> { document(2) }
     }
 
     @Test
-    fun recordsCarryTheirIdAndTheirSignedExtentAndRunsVerbatim() {
-        val runs =
-            listOf(
-                Run(Int.MIN_VALUE, 0u),
-                Run(3, 2u),
-                Run(Int.MAX_VALUE, UInt.MAX_VALUE),
-            )
+    fun recordsCarryTheirIdAndTheirSpanVerbatim() {
         val document =
             decode(
                 MessageWriter()
-                    .record(NodeKind.TEXT.rawValue, id = 7, lead = -2, span = 0xffff_ffffL)
+                    .record(NodeKind.TEXT.rawValue, id = 7, start = 2, end = 0xffff_ffffL)
                     .string("t")
-                    .record(NodeKind.PARAGRAPH.rawValue, runs = runs)
+                    .record(NodeKind.PARAGRAPH.rawValue, end = 3)
                     .u32(1)
                     .root(1),
             )
         val paragraph = assertIs<Paragraph>(document.content.single())
         val text = paragraph.content.single()
         assertEquals(MarkupID(7), text.id)
-        assertEquals(Extent(-2, UInt.MAX_VALUE), text.extent)
-        assertEquals(listOf(Run(-2, UInt.MAX_VALUE)), text.runs)
-        assertEquals(runs, paragraph.runs)
+        assertEquals(Bounds(2, 0xffff_ffffL), text.span)
+        assertEquals(Bounds(0, 3), paragraph.span)
         assertEquals(MarkupID(9), document.id)
     }
 
@@ -369,25 +328,25 @@ class WireDecoderTest {
     fun definitionTablesNameDefinitionsOfTheirKind() {
         fun document(
             footnotes: kotlin.collections.List<Long>,
-            specimens: kotlin.collections.List<Long>,
+            references: kotlin.collections.List<Long>,
         ) = decode(
             MessageWriter()
                 .record(NodeKind.FOOTNOTE)
                 .optional("a") { string(it) }
                 .u32(0)
-                .record(NodeKind.SPECIMEN)
-                .optional("s") { string(it) }
-                .optional(3L) { int(it) }
-                .u32(0)
+                .record(NodeKind.REFERENCE)
+                .string("r")
+                .u8(0)
+                .string("/r")
+                .bool(false)
                 .record(NodeKind.FOOTNOTE)
                 .optional("a") { string(it) }
                 .u32(0)
-                .root(3, footnotes, specimens),
+                .root(3, footnotes, references),
         )
         val valid = document(listOf(1, 3), listOf(2))
         assertEquals(valid.content.filterIsInstance<Footnote>(), valid.footnotes)
         assertSame<Markup?>(valid.content[0], valid.footnote("a"))
-        assertSame<Markup?>(valid.content[1], valid.specimen("s"))
-        assertEquals(3L, valid.specimens.single().start)
+        assertSame<Markup?>(valid.content[1], valid.references.single())
     }
 }

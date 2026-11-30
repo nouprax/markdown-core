@@ -32,7 +32,11 @@ locators, or build a bibliography. Keys need no declaration to be recognized.
 A bare key uses `authorInText`. An eligible `-@` uses `suppressAuthor` and omits
 the mode marker from the key and affixes. Ordinary bracketed items use `normal`.
 An opener must be at the start of the inline container or after a character
-that is not a key character (below). Thus `foo@bar` is not a citation opener.
+that is not a key character (below). Thus `foo@bar` is not a citation opener,
+while in `foo+@bar.example.com` the `@` follows `+`, which is not a key
+character, and opens the key `bar.example.com`: the citation comes before
+email recognition, so text CommonMark keeps and GFM links as an email
+address cites here (CommonMark example 606).
 
 For `-@`, that condition is first tested at `-`. In `[Smith-@1990]`, the hyphen
 is prefix text and the citation has normal mode; `[Smith -@1990]` suppresses
@@ -92,7 +96,5 @@ A tail beginning with `^`, or followed immediately by `(`, `[`, or a valid
 attribute container, is left to its own bracket syntax. Ordinary link
 reference definitions are decided before citation parsing.
 
-A bare `@label` with no bibliography tail becomes a
-[specimen reference](specimens.md) if that label is declared anywhere in the
-document. `[@label]` remains a bibliography citation. Opaque code, comment,
-HTML, formula, cross-link, and automatic-link contents keep their own bytes.
+Opaque code, comment, HTML, formula, cross-link, and automatic-link contents
+keep their own bytes.

@@ -19,8 +19,7 @@ public class Reference internal constructor(
     /** Optional: `[a]: /u` states no title, `[a]: /u ""` states an empty one. */
     public val title: String?,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

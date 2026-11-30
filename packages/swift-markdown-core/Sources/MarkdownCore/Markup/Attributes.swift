@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// One attribute assignment. Names and values are case sensitive.
 public struct Record: Sendable, Hashable {
     /// The case-sensitive assignment name.
@@ -25,23 +23,5 @@ public struct Attributes: Sendable, Hashable {
     public init(classes: [String], records: [Record]) {
         self.classes = classes
         self.records = records
-    }
-}
-
-extension Attributes {
-    /// The attributes written on the native node.
-    init(from node: OpaquePointer) {
-        let value = markdown_core_node_attributes(node)
-        self.init(
-            classes: (0..<markdown_core_attribute_value_class_count(value)).map { index in
-                answer(markdown_core_string()) { markdown_core_attribute_value_class_at(value, index, $0) }.required
-            },
-            records: (0..<markdown_core_attribute_value_record_count(value)).map { index in
-                var name = markdown_core_string()
-                var string = markdown_core_string()
-                answered(markdown_core_attribute_value_record_at(value, index, &name, &string))
-                return Record(name: name.required, value: string.required)
-            }
-        )
     }
 }

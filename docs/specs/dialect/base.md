@@ -16,6 +16,15 @@ The result is two `Paragraph` nodes. The first contains text on either side of
 a `SoftBreak`. An empty document has no content nodes. Spaces and tabs on an
 otherwise empty line still count as a blank line.
 
+## Input as written
+
+The parser reads the source as written. A line ends at LF, CR, or CRLF, as
+CommonMark says, and no other character ends one. Unlike CommonMark, which
+replaces U+0000 with U+FFFD before parsing, a NUL byte is an ordinary
+character: it stays in the text, code and literals that hold it, and an
+application that renders HTML replaces it there. A numeric character
+reference to code point 0, `&#0;`, still decodes to U+FFFD.
+
 ## Indentation
 
 Use indentation to continue content inside a list or another container. Tabs
