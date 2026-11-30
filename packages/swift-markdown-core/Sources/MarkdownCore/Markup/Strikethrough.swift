@@ -1,15 +1,11 @@
-import MarkdownCoreC
-
 /// Struck-through text. Requires the `strikethrough` extension.
 public struct Strikethrough: Markup {
     let record: StrikethroughRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -20,12 +16,6 @@ public struct Strikethrough: Markup {
 
 final class StrikethroughRecord: MarkupRecord, @unchecked Sendable {
     override var markup: any Markup { Strikethrough(record: self) }
-}
-
-extension StrikethroughRecord {
-    convenience init(from node: OpaquePointer, content: [MarkupRecord]) {
-        self.init(InheritedFields(from: node), children: content)
-    }
 }
 
 extension Strikethrough: RecordBacked {

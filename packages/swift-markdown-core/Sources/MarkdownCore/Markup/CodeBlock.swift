@@ -1,15 +1,11 @@
-import MarkdownCoreC
-
 /// A fenced or indented code block.
 public struct CodeBlock: Markup {
     let record: CodeBlockRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -52,32 +48,6 @@ final class CodeBlockRecord: MarkupRecord, @unchecked Sendable {
         let other = unsafeDowncast(other, to: CodeBlockRecord.self)
         return info == other.info && language == other.language && literal == other.literal
             && fenced == other.fenced && closed == other.closed
-    }
-}
-
-extension CodeBlockRecord {
-    convenience init(from node: OpaquePointer) {
-        var info = markdown_core_optional_string()
-        var language = markdown_core_optional_string()
-        var literal = markdown_core_string()
-        var fenced = false
-        var closed = false
-        markdown_core_node_code_block_properties(
-            node,
-            &info,
-            &language,
-            &literal,
-            &fenced,
-            &closed
-        )
-        self.init(
-            InheritedFields(from: node),
-            info: info.string,
-            language: language.string,
-            literal: literal.required,
-            fenced: fenced,
-            closed: closed
-        )
     }
 }
 

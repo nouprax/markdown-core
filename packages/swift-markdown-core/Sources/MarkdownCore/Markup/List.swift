@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// Whether a list is bulleted or numbered.
 ///
 /// It does not record WHICH marker was used: `-`, `*` and `+` are all
@@ -37,10 +35,8 @@ public struct List: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -90,29 +86,6 @@ final class ListRecord: MarkupRecord, @unchecked Sendable {
     }
 }
 
-extension ListRecord {
-    convenience init(from node: OpaquePointer, items: [MarkupRecord]) {
-        var flavor = MARKDOWN_CORE_LIST_FLAVOR_BULLET
-        var start = markdown_core_optional_i64()
-        var delimiter = MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PERIOD
-        var tight = false
-        answered(markdown_core_node_list_properties(node, &flavor, &start, &delimiter, &tight))
-        self.init(
-            InheritedFields(from: node),
-            flavor: flavor == MARKDOWN_CORE_LIST_FLAVOR_ORDERED ? .ordered : .bullet,
-            start: start.has_value ? start.value : nil,
-            delimiter: start.has_value ? Self.delimiter(delimiter) : nil,
-            tight: tight,
-            items: items
-        )
-    }
-
-    static func delimiter(_ value: markdown_core_ordered_list_delimiter) -> OrderedListDelimiter {
-        // Any other value is MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PERIOD.
-        value == MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PARENTHESIS ? .parenthesis : .period
-    }
-}
-
 extension List: RecordBacked {
     var base: MarkupRecord { record }
 }
@@ -123,10 +96,8 @@ public struct ListItem: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -150,27 +121,6 @@ final class ListItemRecord: MarkupRecord, @unchecked Sendable {
 
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         status == unsafeDowncast(other, to: ListItemRecord.self).status
-    }
-}
-
-extension ListItemRecord {
-    convenience init(from node: OpaquePointer, content: [MarkupRecord]) {
-        var task = MARKDOWN_CORE_TASK_STATUS_NONE
-        answered(markdown_core_node_list_item_status(node, &task))
-        self.init(InheritedFields(from: node), status: TaskStatus(task), content: content)
-    }
-}
-
-extension TaskStatus {
-    /// The status the C core reports, `nil` for an item with no check.
-    init?(_ status: markdown_core_task_status) {
-        switch status {
-        case MARKDOWN_CORE_TASK_STATUS_OPEN: self = .open
-        case MARKDOWN_CORE_TASK_STATUS_DONE: self = .done
-        case MARKDOWN_CORE_TASK_STATUS_QUESTION: self = .question
-        case MARKDOWN_CORE_TASK_STATUS_CANCELLED: self = .cancelled
-        default: return nil
-        }
     }
 }
 

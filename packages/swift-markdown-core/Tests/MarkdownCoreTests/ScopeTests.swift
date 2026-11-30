@@ -10,8 +10,9 @@ import Testing
         #expect(wide.unit == .utf8 && narrow.unit == .utf16)
         // The unit is how positions are counted, not what was parsed.
         #expect(wide == narrow)
-        // The first text's start and end columns, then the soft break's.
-        let cases: [(Document, [Int32])] = [(wide, [1, 6, 7, 7]), (narrow, [1, 3, 4, 4])]
+        // The first text's start and end columns, then the soft break's
+        // start; the soft break, the whole CRLF, ends at column 0 of line 2.
+        let cases: [(Document, [Int32])] = [(wide, [1, 6, 7]), (narrow, [1, 3, 4])]
         for (document, columns) in cases {
             let paragraph = try #require(document.content.first as? Paragraph)
             #expect(
@@ -20,7 +21,7 @@ import Testing
             )
             #expect(
                 try scope(of: paragraph.content[1], in: document, source: source)
-                    == Scope(start: Position(line: 1, column: columns[2]), end: Position(line: 1, column: columns[3]))
+                    == Scope(start: Position(line: 1, column: columns[2]), end: Position(line: 2, column: 0))
             )
             #expect(
                 try scope(of: paragraph.content[2], in: document, source: source)
@@ -36,11 +37,11 @@ import Testing
     @Test("a position names a byte of its line at a scalar boundary, and finds the last node holding it")
     func hitTesting() throws {
         let source = "é🚀\r\nx"
-        // Ids: 1 document, 2 paragraph, 3 "é🚀", 4 the soft break (the CR),
-        // 5 "x". Zero is no node.
+        // Ids: 1 document, 2 paragraph, 3 "é🚀", 4 the soft break (the
+        // CRLF), 5 "x". Zero is no node.
         let expected: [(TextUnit, [UInt64])] = [
-            (.utf8, [3, 0, 3, 0, 0, 0, 4, 2, 0]),
-            (.utf16, [3, 3, 0, 4, 2, 0, 0, 0, 0]),
+            (.utf8, [3, 0, 3, 0, 0, 0, 4, 4, 0]),
+            (.utf16, [3, 3, 0, 4, 4, 0, 0, 0, 0]),
         ]
         for (unit, ids) in expected {
             let document = try Document.parse(source, unit: unit)
@@ -80,13 +81,13 @@ import Testing
         let covering = "a\n\nb\u{E9}"
         #expect(
             try document.scope(of: last, in: covering)
-                == [Scope(start: Position(line: 3, column: 1), end: Position(line: 3, column: 2))]
+                == Scope(start: Position(line: 3, column: 1), end: Position(line: 3, column: 2))
         )
         #expect(try document.dump(in: covering) == document.dump(in: source))
     }
 
-    @Test("an inline node has a scope per run of its own source")
-    func inlineSources() throws {
+    @Test("a node's span is one range of the source, from its first byte to past its last")
+    func spans() throws {
         let source = "> a *b\n> c* d\n"
         let document = try Document.parse(source)
         let callout = try #require(document.content.first as? Callout)
@@ -95,101 +96,83 @@ import Testing
         func place(_ start: (Int32, Int32), _ end: (Int32, Int32)) -> Scope {
             Scope(start: Position(line: start.0, column: start.1), end: Position(line: end.0, column: end.1))
         }
-        // The paragraph's runs are its own bytes, one line each, the first
-        // leading from the callout's start; the second quote marker between
-        // them is not its own.
-        #expect(block.runs == [Run(lead: 2, span: 5), Run(lead: 2, span: 4)])
-        #expect(try document.scope(of: block, in: source) == [place((1, 3), (2, 0)), place((2, 3), (2, 6))])
-        // The emphasis is at offset 2 of the content "a *b\nc* d", and its
-        // runs, the first leading from the end of the text before it, skip the
-        // marker too.
-        #expect(emphasis.extent == Extent(lead: 0, span: 5))
-        #expect(emphasis.runs == [Run(lead: 0, span: 3), Run(lead: 2, span: 2)])
-        #expect(try document.scope(of: emphasis, in: source) == [place((1, 5), (2, 0)), place((2, 3), (2, 4))])
-        #expect(try document.node(at: Position(line: 2, column: 1), in: source)?.isEqual(callout) == true)
+        // The paragraph's span starts after the first quote marker and holds
+        // the second, which falls between its first and last bytes.
+        #expect(block.span == Bounds(start: 2, end: 13))
+        #expect(try document.scope(of: block, in: source) == place((1, 3), (2, 6)))
+        #expect(emphasis.span == Bounds(start: 4, end: 11))
+        #expect(try document.scope(of: emphasis, in: source) == place((1, 5), (2, 4)))
+        // A byte inside a span is held by the node, the marker too.
+        #expect(try document.node(at: Position(line: 2, column: 1), in: source)?.isEqual(emphasis) == true)
         #expect(try document.node(at: Position(line: 2, column: 4), in: source)?.isEqual(emphasis) == true)
-        // A subtree's dump places it by the document's walk and draws it from
-        // its own level.
+        // A subtree's dump draws it from its own level.
         #expect(
             try document.dump(emphasis, in: source)
-                == "Emphasis scope=1:5..2:0,2:3..2:4 anchor=null attributes={} children=3\n"
+                == "Emphasis scope=1:5..2:4 anchor=null attributes={} children=3\n"
                 + "├── Text scope=1:6..1:6 anchor=null attributes={} literal=\"b\" children=0\n"
                 + "├── SoftBreak scope=1:7..2:0 anchor=null attributes={} children=0\n"
                 + "└── Text scope=2:3..2:3 anchor=null attributes={} literal=\"c\" children=0\n"
         )
-        // A continuation indent moves the runs, never the content's extents:
-        // the stripped space is the paragraph's own source, and the emphasis's
-        // second run starts at it.
+        // A continuation indent moves the spans after it.
         let wider = try Document.parse("> a *b\n>  c* d\n")
         let moved = try #require((wider.content.first as? Callout)?.content.first as? Paragraph)
-        #expect(moved.runs == [Run(lead: 2, span: 5), Run(lead: 2, span: 5)])
+        #expect(moved.span == Bounds(start: 2, end: 14))
         #expect(moved != block)
-        #expect(moved.content[1].extent == emphasis.extent)
-        #expect(moved.content[1].runs == [Run(lead: 0, span: 3), Run(lead: 2, span: 3)])
+        #expect(moved.content[1].span == Bounds(start: 4, end: 12))
         #expect(!moved.content[1].isEqual(emphasis))
     }
 
-    @Test("a block in a container has its own lines as runs, and the source between them is not its own")
+    @Test("a block in a container spans its lines and the markers between them")
     func containedLines() throws {
         let source = "> ```\n> x\n> ```\n"
         let document = try Document.parse(source)
         let callout = try #require(document.content.first as? Callout)
         let code = try #require(callout.content.first as? CodeBlock)
-        func place(_ start: (Int32, Int32), _ end: (Int32, Int32)) -> Scope {
-            Scope(start: Position(line: start.0, column: start.1), end: Position(line: end.0, column: end.1))
-        }
-        // The code block's runs are its lines, the first leading from the
-        // callout's start, so the quote markers between them are not its own.
         #expect(code.literal == "x\n")
-        #expect(code.runs == [Run(lead: 2, span: 4), Run(lead: 2, span: 2), Run(lead: 2, span: 3)])
+        #expect(code.span == Bounds(start: 2, end: 15))
         #expect(
             try document.scope(of: code, in: source)
-                == [place((1, 3), (2, 0)), place((2, 3), (3, 0)), place((3, 3), (3, 5))]
+                == Scope(start: Position(line: 1, column: 3), end: Position(line: 3, column: 5))
         )
-        #expect(try document.node(at: Position(line: 2, column: 1), in: source)?.isEqual(callout) == true)
+        #expect(try document.node(at: Position(line: 2, column: 1), in: source)?.isEqual(code) == true)
         #expect(try document.node(at: Position(line: 2, column: 3), in: source)?.isEqual(code) == true)
     }
 
-    @Test("every node has runs, the first leading from where the source before it ends")
-    func everyNodeHasRuns() throws {
+    @Test("each node has its span, a callout's title nodes included")
+    func eachNodeHasASpan() throws {
         let source = "> [!NOTE] Ti*t*le\n> x\n"
         let document = try Document.parse(source)
         let callout = try #require(document.content.first as? Callout)
-        // A block whose own source is its range has one run, its range.
-        #expect(document.runs == [Run(lead: 0, span: 21)])
-        #expect(callout.runs == [Run(lead: 0, span: 21)])
-        // The title's nodes lead from the callout's start, then each from
-        // where the source of the one before it ends.
+        #expect(document.span == Bounds(start: 0, end: 21))
+        #expect(callout.span == Bounds(start: 0, end: 21))
         let title = try #require(callout.title)
         let emphasis = try #require(title[1] as? Emphasis)
-        #expect(title[0].runs == [Run(lead: 10, span: 2)])
-        #expect(emphasis.runs == [Run(lead: 0, span: 3)])
-        #expect(emphasis.content[0].runs == [Run(lead: 1, span: 1)])
-        #expect(title[2].runs == [Run(lead: 0, span: 2)])
-        // The content's first node leads from the callout's start too.
+        #expect(title[0].span == Bounds(start: 10, end: 12))
+        #expect(emphasis.span == Bounds(start: 12, end: 15))
+        #expect(emphasis.content[0].span == Bounds(start: 13, end: 14))
+        #expect(title[2].span == Bounds(start: 15, end: 17))
         let block = try #require(callout.content.first as? Paragraph)
-        #expect(block.runs == [Run(lead: 20, span: 1)])
-        #expect(block.content[0].runs == [Run(lead: 0, span: 1)])
+        #expect(block.span == Bounds(start: 20, end: 21))
+        #expect(block.content[0].span == Bounds(start: 20, end: 21))
         #expect(
             try document.scope(of: emphasis, in: source)
-                == [Scope(start: Position(line: 1, column: 13), end: Position(line: 1, column: 15))]
+                == Scope(start: Position(line: 1, column: 13), end: Position(line: 1, column: 15))
         )
 
-        // The fence's source ends before its line terminator, which the
-        // thematic break's run leads past.
+        // The fence's span ends before its line terminator.
         let fenced = "```\nx\n```\n---\n"
         let blocks = try Document.parse(fenced)
         let code = try #require(blocks.content[0] as? CodeBlock)
         let rule = try #require(blocks.content[1] as? ThematicBreak)
-        #expect(code.runs == [Run(lead: 0, span: 9)])
-        #expect(rule.runs == [Run(lead: 1, span: 3)])
+        #expect(code.span == Bounds(start: 0, end: 9))
+        #expect(rule.span == Bounds(start: 10, end: 13))
         #expect(
             try blocks.scope(of: rule, in: fenced)
-                == [Scope(start: Position(line: 4, column: 1), end: Position(line: 4, column: 3))]
+                == Scope(start: Position(line: 4, column: 1), end: Position(line: 4, column: 3))
         )
     }
 
-    @Test("a table's rows, in head then content order, are one relation")
+    @Test("a table's rows span their own lines, the delimiter row no row's")
     func tableRows() throws {
         let source = "| h |\n| - |\n| a |\n| b |\n"
         let document = try Document.parse(source)
@@ -197,18 +180,12 @@ import Testing
         func place(_ start: (Int32, Int32), _ end: (Int32, Int32)) -> Scope {
             Scope(start: Position(line: start.0, column: start.1), end: Position(line: end.0, column: end.1))
         }
-        // The head row leads from the table's start, the body's first row
-        // from the end of the head row, past the delimiter row, and each
-        // later row from the end of the one before.
-        #expect(table.head[0].extent == Extent(lead: 0, span: 5))
-        #expect(table.head[0].runs == [Run(lead: 0, span: 5)])
-        #expect(table.content[0].extent == Extent(lead: 7, span: 5))
-        #expect(table.content[0].runs == [Run(lead: 7, span: 5)])
-        #expect(table.content[1].extent == Extent(lead: 1, span: 5))
-        #expect(table.content[1].runs == [Run(lead: 1, span: 5)])
-        #expect(try document.scope(of: table.head[0], in: source) == [place((1, 1), (1, 5))])
-        #expect(try document.scope(of: table.content[0], in: source) == [place((3, 1), (3, 5))])
-        #expect(try document.scope(of: table.content[1], in: source) == [place((4, 1), (4, 5))])
+        #expect(table.head[0].span == Bounds(start: 0, end: 5))
+        #expect(table.content[0].span == Bounds(start: 12, end: 17))
+        #expect(table.content[1].span == Bounds(start: 18, end: 23))
+        #expect(try document.scope(of: table.head[0], in: source) == place((1, 1), (1, 5)))
+        #expect(try document.scope(of: table.content[0], in: source) == place((3, 1), (3, 5)))
+        #expect(try document.scope(of: table.content[1], in: source) == place((4, 1), (4, 5)))
         #expect(try document.node(at: Position(line: 4, column: 1), in: source)?.isEqual(table.content[1]) == true)
         // The dump still draws each group's line.
         #expect(

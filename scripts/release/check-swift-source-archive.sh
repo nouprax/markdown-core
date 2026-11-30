@@ -11,14 +11,11 @@ package="$unpacked/markdown-core"
 consumer="$temporary/consumer"
 
 cd "$root"
-mkdir -p \
-    "$package/packages/markdown-core" \
-    "$package/packages/swift-markdown-core/Sources"
+scripts/build/create-swift-parser.sh "$temporary/MarkdownCoreWire.xcframework"
+mkdir -p "$package/packages/swift-markdown-core/Sources"
 cp packages/swift-markdown-core/Package.release.swift "$package/Package.swift"
 cp LICENSE README.md VERSION "$package/"
-cp -R packages/markdown-core/core "$package/packages/markdown-core/core"
-cp -R packages/markdown-core/elements "$package/packages/markdown-core/elements"
-cp -R packages/markdown-core/include "$package/packages/markdown-core/include"
+cp -R "$temporary/MarkdownCoreWire.xcframework" "$package/MarkdownCoreWire.xcframework"
 cp -R packages/swift-markdown-core/Sources/MarkdownCore \
     "$package/packages/swift-markdown-core/Sources/MarkdownCore"
 
@@ -29,7 +26,7 @@ for required in \
     LICENSE \
     README.md \
     VERSION \
-    packages/markdown-core/include/markdown_core.h \
+    MarkdownCoreWire.xcframework/Info.plist \
     packages/swift-markdown-core/Sources/MarkdownCore/Document.swift; do
     [ -f "$package/$required" ] || { echo "Swift source archive is missing $required" >&2; exit 1; }
 done

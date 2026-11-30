@@ -1,30 +1,24 @@
 extension Document {
-    /// The editor scopes of `node`, one per run in source order, computed
-    /// from its runs and `source`, with columns in the document's ``unit``;
-    /// extents take no part.
-    ///
-    /// A node's source ranges are its runs. Its first run leads from where
-    /// the source of the node before it in its relation ends, so each call
-    /// walks the document once to place the node and reads the source for
-    /// its lines; nothing is cached.
+    /// The editor scope of `node`, computed from its span and `source`, with
+    /// columns in the document's ``unit``. Each call reads the source for its
+    /// lines; nothing is cached.
     ///
     /// - Parameters:
     ///   - node: a node of this document.
     ///   - source: the source the document was parsed from.
     /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
     ///   `source` ends before `node` does.
-    public func scope(of node: some Markup, in source: String) throws -> [Scope] {
-        let places = self.places(of: MarkupRecord.of(node))
+    public func scope(of node: some Markup, in source: String) throws -> Scope {
+        let span = node.span
         var text = source
         return try text.withUTF8 { bytes in
-            guard (places.last?.end ?? 0) <= bytes.count else { throw MarkdownCoreError(code: .outOfBounds) }
-            let lines = SourceLines(bytes)
-            return places.map { lines.scope(from: $0.start, to: $0.end, in: bytes, unit: unit) }
+            guard Int(span.end) <= bytes.count else { throw MarkdownCoreError(code: .outOfBounds) }
+            return SourceLines(bytes).scope(from: Int(span.start), to: Int(span.end), in: bytes, unit: unit)
         }
     }
 
-    /// The last node in canonical walk order one of whose source ranges holds
-    /// the byte at `position`, with the column counted in the document's
+    /// The last node in canonical walk order whose span holds the byte at
+    /// `position`, with the column counted in the document's
     /// ``unit``.
     ///
     /// - Parameters:
@@ -43,16 +37,14 @@ extension Document {
         }
     }
 
-    /// The records one of whose source ranges holds the byte at `offset`, in
-    /// canonical walk order, found by one walk.
+    /// The records whose span holds the byte at `offset`, in canonical walk
+    /// order, found by one walk.
     func holders(of offset: Int) -> [MarkupRecord] {
         var walk = CanonicalWalk(root: record)
-        var places: [(start: Int, end: Int)] = []
         var found: [MarkupRecord] = []
         while let item = walk.next() {
             guard let node = item.record else { continue }
-            walk.places(of: item, into: &places)
-            if places.contains(where: { $0.start <= offset && offset < $0.end }) { found.append(node) }
+            if Int(node.span.start) <= offset && offset < Int(node.span.end) { found.append(node) }
         }
         return found
     }
@@ -76,26 +68,11 @@ extension Document {
         let top = MarkupRecord.of(node)
         var text = source
         return try text.withUTF8 { bytes in
-            // A node's first run leads from where the source of the node
-            // before it ends, so the walk starts at the document's root.
-            guard let output = MarkupDumper.render(top, in: record, bytes: bytes, lines: SourceLines(bytes)) else {
+            guard let output = MarkupDumper.render(top, bytes: bytes, lines: SourceLines(bytes)) else {
                 throw MarkdownCoreError(code: .outOfBounds)
             }
             return output
         }
-    }
-
-    /// The source ranges of `node`, found by one canonical walk.
-    private func places(of node: MarkupRecord) -> [(start: Int, end: Int)] {
-        var walk = CanonicalWalk(root: record)
-        var places: [(start: Int, end: Int)] = []
-        while let item = walk.next() {
-            if item.record === node {
-                walk.places(of: item, into: &places)
-                break
-            }
-        }
-        return places
     }
 }
 

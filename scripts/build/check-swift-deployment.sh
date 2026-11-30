@@ -19,6 +19,8 @@ case "$platform" in
         ;;
 esac
 
+[ -d build/swift/MarkdownCoreWire.xcframework ] || scripts/build/create-swift-parser.sh
+
 xcodebuild \
     -scheme swift-markdown-core-Package \
     -destination "$destination" \

@@ -140,22 +140,12 @@ func dumped(_ source: String) throws -> String {
     try Document.parse(source).dump(in: source)
 }
 
-/// The scope of `node` in `document`, parsed from `source`, whose source
-/// range is one.
+/// The scope of `node` in `document`, parsed from `source`.
 func scope(of node: any Markup, in document: Document, source: String) throws -> Scope {
-    let scopes = try document.scope(of: node, in: source)
-    try #require(scopes.count == 1)
-    return scopes[0]
+    try document.scope(of: node, in: source)
 }
 
-/// A hand-built record's inherited fields: an empty range, its one empty run,
-/// and no attributes.
+/// A hand-built record's inherited fields: an empty range and no attributes.
 func fields(_ id: UInt64) -> InheritedFields {
-    InheritedFields(
-        id: MarkupID(id),
-        extent: Extent(lead: 0, span: 0),
-        runs: [Run(lead: 0, span: 0)],
-        anchor: nil,
-        attributes: .empty
-    )
+    InheritedFields(id: MarkupID(id), span: Bounds(start: 0, end: 0), anchor: nil, attributes: .empty)
 }

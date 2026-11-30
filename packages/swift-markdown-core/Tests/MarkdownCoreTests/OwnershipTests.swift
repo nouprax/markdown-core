@@ -81,7 +81,7 @@ import Testing
         #expect((second.content.first as? Text)?.literal == "second")
         #expect((other.content.first as? Text)?.literal == "other")
         #expect(first.id == MarkupID(2) && second.id == MarkupID(4) && other.id == MarkupID(2))
-        #expect(second.extent == Extent(lead: 2, span: 6))
+        #expect(second.span == Bounds(start: 7, end: 13))
         // Ids from different documents are not comparable; equality still is.
         #expect(first != other)
     }
@@ -142,7 +142,7 @@ private func deepTreeFailures(depth: Int) -> [String] {
     }
     guard let leaf = deepest?.content.first as? Text else { return failures + ["no leaf"] }
 
-    // Equality at the deepest leaf: same ids and extents, one literal apart.
+    // Equality at the deepest leaf: same ids and spans, one literal apart.
     check(document == (try? Document.parse(source)), "equal deep documents")
     check(document != lead, "deepest leaf difference")
     check(document != changed, "trailing difference")
@@ -151,7 +151,7 @@ private func deepTreeFailures(depth: Int) -> [String] {
     let column = Int32(depth * 2 + 1)
     let scope = try? document.scope(of: leaf, in: source)
     check(
-        scope == [Scope(start: Position(line: 1, column: column), end: Position(line: 1, column: column + 3))],
+        scope == Scope(start: Position(line: 1, column: column), end: Position(line: 1, column: column + 3)),
         "leaf scope"
     )
     check(

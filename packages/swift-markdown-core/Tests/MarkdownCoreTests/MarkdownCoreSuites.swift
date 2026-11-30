@@ -1,4 +1,3 @@
-import MarkdownCoreC
 import Testing
 
 // `@testable` covers reserved-value decoding paths that cannot yet be reached
@@ -6,14 +5,12 @@ import Testing
 @testable import MarkdownCore
 
 @Suite("api") struct APISuite {
-    @Test("all native delimiter branches retain their authored value")
-    func listDelimiters() {
-        let cases: [(markdown_core_ordered_list_delimiter, OrderedListDelimiter)] = [
-            (MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PERIOD, .period),
-            (MARKDOWN_CORE_ORDERED_LIST_DELIMITER_PARENTHESIS, .parenthesis),
-        ]
-        for (value, expected) in cases {
-            #expect(ListRecord.delimiter(value) == expected)
+    @Test("both delimiter branches retain their authored value")
+    func listDelimiters() throws {
+        let cases: [(String, OrderedListDelimiter)] = [("1. a\n", .period), ("1) a\n", .parenthesis)]
+        for (source, expected) in cases {
+            let list = try #require(Document.parse(source).content.first as? MarkdownCore.List)
+            #expect(list.delimiter == expected)
         }
     }
 
@@ -267,15 +264,17 @@ import Testing
 }
 
 @Suite("errors") struct ErrorSuite {
-    @Test("each C status maps to the error code of the same name")
+    @Test("each failure status maps to the error code of the same name")
     func statusCodes() {
-        let cases: [(markdown_core_status, ErrorCode)] = [
-            (MARKDOWN_CORE_ALLOCATION_FAILED, .allocationFailed),
-            (MARKDOWN_CORE_OUT_OF_BOUNDS, .outOfBounds),
-            (MARKDOWN_CORE_KIND_MISMATCH, .kindMismatch),
-        ]
+        let cases: [(UInt8, ErrorCode)] = [(1, .allocationFailed), (2, .outOfBounds), (3, .kindMismatch)]
         for (status, code) in cases {
-            #expect(MarkdownCoreError(status).code == code)
+            // "MCB4", the message length 13, status 1 (a failure), the u32 code.
+            let wire: [UInt8] = [0x4D, 0x43, 0x42, 0x34, 13, 0, 0, 0, 1, status, 0, 0, 0]
+            let thrown = wire.withUnsafeBufferPointer { bytes in
+                // swift-format-ignore: NeverForceUnwrap
+                Result { try WireDecoder.decode(bytes.baseAddress!, unit: .utf8) }
+            }
+            #expect(throws: MarkdownCoreError(code: code)) { try thrown.get() }
         }
     }
 }

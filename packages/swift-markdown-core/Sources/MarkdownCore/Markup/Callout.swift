@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A callout — every `>` container.
 ///
 /// A plain quoted block is a callout without metadata: `variant`, `collapsed`
@@ -10,10 +8,8 @@ public struct Callout: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -68,21 +64,6 @@ final class CalloutRecord: MarkupRecord, @unchecked Sendable {
         case 1: Relation(name: nil, indices: titleCount..<children.count)
         default: nil
         }
-    }
-}
-
-extension CalloutRecord {
-    convenience init(from node: OpaquePointer, title: [MarkupRecord], content: [MarkupRecord]) {
-        var variant = markdown_core_optional_string()
-        var collapsed = markdown_core_optional_bool()
-        answered(markdown_core_node_callout_properties(node, &variant, &collapsed))
-        self.init(
-            InheritedFields(from: node),
-            variant: variant.string,
-            collapsed: collapsed.has_value ? collapsed.value : nil,
-            title: title,
-            content: content
-        )
     }
 }
 

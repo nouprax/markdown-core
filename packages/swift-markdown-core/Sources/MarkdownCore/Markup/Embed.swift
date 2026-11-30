@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// An inline embed — `![alt](source)` or a reference image, which answers the
 /// ``Destination/reference(label:)`` branch, no title, and its own anchor and
 /// attributes. The target type is not inferred.
@@ -13,10 +11,8 @@ public struct Embed: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, `![` through the closing parenthesis. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -55,18 +51,6 @@ final class EmbedRecord: MarkupRecord, @unchecked Sendable {
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         let other = unsafeDowncast(other, to: EmbedRecord.self)
         return dest == other.dest && title == other.title && dimensions == other.dimensions
-    }
-}
-
-extension EmbedRecord {
-    convenience init(from node: OpaquePointer, content: [MarkupRecord]) {
-        self.init(
-            InheritedFields(from: node),
-            dest: Destination(from: node),
-            title: answer(markdown_core_optional_string()) { markdown_core_node_title(node, $0) }.string,
-            dimensions: answer(nil) { markdown_core_node_dimensions(node, $0) }.map { Dimensions($0.pointee) },
-            content: content
-        )
     }
 }
 

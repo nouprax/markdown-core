@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A footnote: a definition `[^label]: body` in the content where it was
 /// written, or an inline note `^[body]` owned by its citation's referent.
 ///
@@ -11,11 +9,8 @@ public struct Footnote: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The source range, from the opening bracket of the definition or the
-    /// caret of an inline note.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The optional anchor attached to this node.
     public var anchor: String? { record.anchor }
     /// The ordered attributes attached to this node.
@@ -38,13 +33,6 @@ final class FootnoteRecord: MarkupRecord, @unchecked Sendable {
 
     override func hasEqualFields(_ other: MarkupRecord) -> Bool {
         label == unsafeDowncast(other, to: FootnoteRecord.self).label
-    }
-}
-
-extension FootnoteRecord {
-    convenience init(from footnote: OpaquePointer, content: [MarkupRecord]) {
-        let label = answer(markdown_core_optional_string()) { markdown_core_footnote_label(footnote, $0) }.string
-        self.init(InheritedFields(from: footnote), label: label, content: content)
     }
 }
 

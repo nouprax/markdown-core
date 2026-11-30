@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// A named leaf or container directive.
 ///
 /// All container forms share the same closing-fence and block-content rules.
@@ -8,10 +6,8 @@ public struct DirectiveBlock: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, opening fence through closing fence. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -54,13 +50,6 @@ final class DirectiveBlockRecord: MarkupRecord, @unchecked Sendable {
         case 1: Relation(name: nil, indices: labelCount..<children.count)
         default: nil
         }
-    }
-}
-
-extension DirectiveBlockRecord {
-    convenience init(from node: OpaquePointer, label: DirectiveLabelRecord?, content: [MarkupRecord]) {
-        let name = answer(markdown_core_string()) { markdown_core_node_directive_properties(node, $0) }.required
-        self.init(InheritedFields(from: node), name: name, label: label, content: content)
     }
 }
 

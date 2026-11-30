@@ -1,12 +1,13 @@
 # Swift value storage
 
-The public AST is immutable and `Sendable`. A parse copies each native node
-exactly once into one record, then frees the C document before returning. No
+The public AST is immutable and `Sendable`. A parse builds each node exactly
+once into one record from the parser's MCB4 message
+([wire format](wire-format.md)), then frees the message before returning. No
 record holds a native pointer, a container view, or a reference to its parent.
 
 Every Markup kind is a struct holding `let record`, a final class of the kind
 that inherits the internal base `MarkupRecord`. The base holds what every kind
-has (`id`, `extent`, `runs`, `anchor`, `attributes`) and every owned child record, in
+has (`id`, `span`, `anchor`, `attributes`) and every owned child record, in
 one array in canonical walk order across the node's relations. A kind adds
 only `let` scalars and says how its relations partition that array
 (`relation(at:)`): a table's head and body; a citation's inline
@@ -33,44 +34,37 @@ references, which is why records are `@unchecked Sendable`; the invariant is
 stated on `MarkupRecord`, and each subclass restates the conformance as
 Swift requires.
 
-Equality is deep value equality: kind, id, extent, runs, anchor,
+Equality is deep value equality: kind, id, span, anchor,
 attributes, the kind's scalars and pairwise-equal children in every relation,
 checked from a stack of record pairs with an identity shortcut. Hashing reads only the id.
 Every kind is `Hashable` and `Identifiable`; `isEqual(_:)` compares two
 `any Markup`. `description` is the kind and id; `dump(in:)` draws a tree.
 
-The conversion queues native nodes breadth first, so each node's children
-follow it, and builds records from the last queued node back to the root; no
-partially built node is ever visible. Only Markup nodes enter the queue.
-Each node's fields, attributes included, are the ones written on it, read
-from that node alone.
+`WireDecoder` reads the message's records in post-order: each record's
+nodes are the ones on top of its stack, so it builds every record from
+records already built, with no recursion and no partially built node ever
+visible.
 
 A document stores its text unit and its definition tables: every footnote
 (definitions and inline notes) and every reference in source
 order, as records of the tree, and a map from each label's UTF-8 bytes to its
 first definition, built with the document. The reference map is copied from
-the engine's label table, so each resolving label names the `Reference`
+the message's label table, so each resolving label names the `Reference`
 record the engine resolves it to; the binding normalizes no label.
 A label is never compared under Unicode equivalence. There is no lazy cache
 and no lock.
 
-Scopes are not stored. `scope(of:in:)` walks the document once to place the
-node, whose source ranges are its own runs: its first run leads from where
-the source of the node before it in its relation ends, or from where its
-owner's source starts, and a table's rows, in head then body order, are
-one relation. Extents take no part. It converts each range
-with the source's line starts to lines and columns in the document's unit;
+Scopes are not stored. `scope(of:in:)` converts the node's span with the
+source's line starts to lines and columns in the document's unit;
 `node(at:in:)` converts the position to a byte offset and returns the last
-node in walk order one of whose ranges holds it. Both
-mirror the C engine's rule exactly. The dump computes its scopes the same
-way, always in UTF-8 columns. Each checks its argument once, at the public
-function, and throws `MarkdownCoreError` with `.outOfBounds` as C does: a
-scope or dump whose source ends before the node does, and a position whose
-line or column is below 1. The `SourceLines` helpers beneath them assume that
-check.
+node in walk order whose span holds it. The dump computes its scopes the
+same way, always in UTF-8 columns. Each checks its argument once, at the
+public function, and throws `MarkdownCoreError` with `.outOfBounds`: a scope
+or dump whose source ends before the node does, and a position whose line or
+column is below 1. The `SourceLines` helpers beneath them assume that check.
 
 Tests cover canonical dumps, fresh-parse ids numbered 1 through n in walk
-order, deep equality, every node's runs and a table's rows as one relation,
+order, deep equality, every node's span,
 both units' scopes and hit testing, the definition
 tables and reference resolution, concurrent reads, and the last release of
 retained groups. The 30,000 and 65,536-level trees run on a thread with a

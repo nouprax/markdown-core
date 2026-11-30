@@ -1,15 +1,11 @@
 /// Draws the canonical debug tree over the canonical walk, one line per node
-/// or named relation, as the C dump does. The walk's frames are the tree's
-/// depth; the call stack stays constant.
+/// or named relation, as every binding's dump does. The walk's frames are the
+/// tree's depth; the call stack stays constant.
 enum MarkupDumper {
-    /// The canonical dump of `node`, a node of the tree `root`, with scopes in
+    /// The canonical dump of `node` and everything under it, with scopes in
     /// UTF-8 columns of `bytes`; `nil` when a node of it ends past them.
-    ///
-    /// It draws the canonical walk of `root` from `node` up to the next line
-    /// outside its tree, each line at its level below `node`.
     static func render(
         _ node: MarkupRecord,
-        in root: MarkupRecord,
         bytes: UnsafeBufferPointer<UInt8>,
         lines: SourceLines
     ) -> String? {
@@ -18,22 +14,15 @@ enum MarkupDumper {
         // sibling; `segments[n]` is the prefix segment lines below it draw.
         var more: [Bool] = []
         var segments: [String] = []
-        var places: [(start: Int, end: Int)] = []
-        // The level `node`'s line is drawn at in the walk, once it is reached.
-        var base: Int?
-        var walk = CanonicalWalk(root: root)
+        var walk = CanonicalWalk(root: node)
         while let item = walk.next() {
-            if base == nil, item.record === node { base = item.level }
-            guard let level = base.map({ item.level - $0 }) else { continue }
-            // The first line at `node`'s level or above after it is outside
-            // its tree.
-            if level <= 0, item.record !== node { break }
+            let level = item.level
             let text: String
             if let record = item.record {
-                walk.places(of: item, into: &places)
-                guard (places.last?.end ?? 0) <= bytes.count else { return nil }
-                let scopes = places.map { lines.scope(from: $0.start, to: $0.end, in: bytes, unit: .utf8) }
-                var visitor = LineVisitor(place: dump(scopes: scopes))
+                let span = record.span
+                guard Int(span.end) <= bytes.count else { return nil }
+                let scope = lines.scope(from: Int(span.start), to: Int(span.end), in: bytes, unit: .utf8)
+                var visitor = LineVisitor(place: dump(scope: scope))
                 dispatch(record.markup, to: &visitor, phase: .enter)
                 text = visitor.text
             } else {
@@ -321,10 +310,8 @@ private func dump(columns value: [TableColumn]) -> String {
 
 // Canonical spellings for values in the debug dump.
 /// One scope per run, in source order, joined by commas.
-private func dump(scopes value: [Scope]) -> String {
-    "scope="
-        + value.map { "\($0.start.line):\($0.start.column)..\($0.end.line):\($0.end.column)" }
-        .joined(separator: ",")
+private func dump(scope value: Scope) -> String {
+    "scope=\(value.start.line):\(value.start.column)..\(value.end.line):\(value.end.column)"
 }
 
 private func dump(boolean value: Bool) -> String { value ? "true" : "false" }

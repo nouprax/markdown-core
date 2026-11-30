@@ -1,5 +1,3 @@
-import MarkdownCoreC
-
 /// How a ``CitationReferent/bib(key:mode:)`` item is rendered.
 public enum BibMode: String, Sendable, Hashable {
     /// The default rendering, author and date in parentheses.
@@ -36,10 +34,8 @@ public struct Citation: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The optional anchor attached to this node.
     public var anchor: String? { record.anchor }
     /// The ordered attributes attached to this node.
@@ -120,10 +116,8 @@ public struct Cite: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// Where it is, relative to its neighbours. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -134,41 +128,6 @@ public struct Cite: Markup {
 
 final class CiteRecord: MarkupRecord, @unchecked Sendable {
     override var markup: any Markup { Cite(record: self) }
-}
-
-extension BibMode {
-    /// Indexed by the native value less one.
-    private static let native: [BibMode] = [.normal, .authorInText, .suppressAuthor]
-
-    init(from mode: markdown_core_bib_mode) {
-        self = BibMode.native[Int(mode.rawValue) - 1]
-    }
-}
-
-extension CitationRecord {
-    /// A branch's fields exist only in that branch, so only they are copied.
-    convenience init(
-        from citation: OpaquePointer,
-        note: FootnoteRecord?,
-        prefix: [MarkupRecord],
-        suffix: [MarkupRecord]
-    ) {
-        let native = answer(markdown_core_referent()) { markdown_core_citation_referent(citation, $0) }
-        let referent: Referent
-        if native.kind == MARKDOWN_CORE_REFERENT_BIB {
-            referent = .bib(key: native.key.required, mode: BibMode(from: native.mode))
-        } else {
-            // The one kind left is MARKDOWN_CORE_REFERENT_FOOTNOTE.
-            referent = native.note == nil ? .label(native.label.required) : .note
-        }
-        self.init(InheritedFields(from: citation), referent: referent, note: note, prefix: prefix, suffix: suffix)
-    }
-}
-
-extension CiteRecord {
-    convenience init(from node: OpaquePointer, citations: [MarkupRecord]) {
-        self.init(InheritedFields(from: node), children: citations)
-    }
 }
 
 extension Citation: RecordBacked {

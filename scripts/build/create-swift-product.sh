@@ -6,11 +6,12 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 output=${1:-"$root/build/ci-artifacts/swift-product"}
 
 cd "$root"
+scripts/build/create-swift-parser.sh
 CLANG_MODULE_CACHE_PATH="$root/build/swift-module-cache" \
     swift build --target MarkdownCore --disable-sandbox
 rm -rf "$output"
 mkdir -p "$output"
-tar -czf "$output/swift-product-tree.tar.gz" .build
+tar -czf "$output/swift-product-tree.tar.gz" .build build/swift/MarkdownCoreWire.xcframework
 cat >"$output/manifest.txt" <<EOF
 schema=1
 kind=swift-product-tree

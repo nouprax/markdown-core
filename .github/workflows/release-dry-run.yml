@@ -73,6 +73,8 @@ jobs:
             - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
               with:
                   xcode-version: "26.6"
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - name: Check prepared Swift release environment
               run: scripts/tools/setup-environment.sh --check wrappers swift
             - name: Validate Swift source archive and product consumer

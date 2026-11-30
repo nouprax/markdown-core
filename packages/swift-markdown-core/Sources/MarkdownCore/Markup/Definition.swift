@@ -1,15 +1,11 @@
-import MarkdownCoreC
-
 /// A definition-list association preserving its authored collections.
 public struct Definition: Markup {
     let record: DefinitionRecord
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The authored source range, including the term and all bodies.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// Its range of the UTF-8 source; scopes are computed from it.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -45,22 +41,9 @@ final class DefinitionRecord: MarkupRecord, @unchecked Sendable {
 
     override func relation(at step: Int) -> Relation? {
         guard step < ends.count else { return nil }
-        // Each body after the first continues the bodies before it.
         return Relation(
             name: step == 0 ? "DefinitionTerm" : "DefinitionBody",
-            indices: (step == 0 ? 0 : ends[step - 1])..<ends[step],
-            continues: step > 1
-        )
-    }
-}
-
-extension DefinitionRecord {
-    convenience init(from node: OpaquePointer, term: [MarkupRecord], bodies: [[MarkupRecord]]) {
-        self.init(
-            InheritedFields(from: node),
-            compact: answer(false) { markdown_core_node_definition_compact(node, $0) },
-            term: term,
-            bodies: bodies
+            indices: (step == 0 ? 0 : ends[step - 1])..<ends[step]
         )
     }
 }

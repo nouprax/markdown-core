@@ -1,13 +1,13 @@
-import MarkdownCoreC
+import MarkdownCoreWire
 
 /// Why a call of the library failed.
 public enum ErrorCode: Sendable, Hashable {
-    /// An allocation failed, or the source exceeds the engine's 1 GiB
-    /// capacity. The parse is abandoned rather than
-    /// returning a document with something missing from it.
+    /// An allocation failed. The parse is abandoned rather than returning a
+    /// document with something missing from it.
     case allocationFailed
-    /// The source is too short for the node a scope or dump reads, or a
-    /// position's line or column is below 1.
+    /// The source is too short for the node a scope or dump reads, a
+    /// position's line or column is below 1, or a document is too large for
+    /// the parser's message.
     case outOfBounds
     /// A value was read as another kind. It is the engine's code, shared by
     /// every binding; typed Swift nodes never reach it.
@@ -32,10 +32,8 @@ public struct Document: Markup {
 
     /// The node's identifier within its document.
     public var id: MarkupID { record.id }
-    /// The whole document's extent. See ``Extent``.
-    public var extent: Extent { record.extent }
-    /// Its own source ranges, in source order. See ``Run``.
-    public var runs: [Run] { record.runs }
+    /// The whole document's range of the UTF-8 source.
+    public var span: Bounds { record.span }
     /// The explicit anchor, absent when none was attached.
     public var anchor: String? { record.anchor }
     /// Ordered classes and records, including duplicates.
@@ -82,30 +80,16 @@ public struct Document: Markup {
     ///   - source: the Markdown to parse. It is read as UTF-8.
     ///   - unit: how the document's scope queries count columns.
     /// - Returns: the parsed document.
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed``
-    ///   when an allocation fails or `source` exceeds 1 GiB of UTF-8.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the document is too large for the parser's message, whose length is
+    ///   a 32-bit count of bytes.
     public static func parse(_ source: String, unit: TextUnit = .utf16) throws -> Document {
-        var document: OpaquePointer?
         var text = source
-        let status = text.withUTF8 { bytes in
-            markdown_core_document_parse_in(bytes.baseAddress, bytes.count, unit.native, &document)
-        }
-        guard status == MARKDOWN_CORE_OK, let document else { throw MarkdownCoreError(status) }
-        defer { markdown_core_document_free(document) }
-
-        return try Document(native: document, unit: unit)
-    }
-}
-
-extension Document {
-    /// The value copy of a native document, from a parse. It
-    /// borrows nothing from `native`, which may be released right after.
-    ///
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed``
-    ///   when an allocation fails.
-    init(native: OpaquePointer, unit: TextUnit) throws {
-        var builder = try DocumentBuilder(document: native, root: markdown_core_document_root(native), unit: unit)
-        self.init(record: builder.build())
+        // The parser never answers NULL: it aborts when it cannot allocate.
+        // swift-format-ignore: NeverForceUnwrap
+        let wire = text.withUTF8 { bytes in markdown_core_wire_parse(bytes.baseAddress, bytes.count) }!
+        defer { markdown_core_wire_free(wire) }
+        return Document(record: try WireDecoder.decode(UnsafePointer(wire), unit: unit))
     }
 }
 
