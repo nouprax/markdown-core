@@ -78,9 +78,9 @@ struct WireDecoder {
         return built
     }
 
+    // swiftlint:disable cyclomatic_complexity function_body_length
     /// A kind's fields in the contract's order; node-valued fields read
     /// their counts.
-    // swiftlint:disable:next cyclomatic_complexity function_body_length
     private mutating func build(_ kind: NodeKind, _ fields: InheritedFields) -> MarkupRecord {
         switch kind {
         case .document:
@@ -266,6 +266,8 @@ struct WireDecoder {
 
     // MARK: Nodes
 
+    // swiftlint:enable cyclomatic_complexity function_body_length
+
     /// Claims the nodes of every node-valued field of the record in hand,
     /// whose counts sum to the nodes it takes off the top of the stack.
     private mutating func claim(_ counts: Int...) {
@@ -369,9 +371,12 @@ struct WireDecoder {
         }
         return labels
     }
+}
 
-    // MARK: Primitives
+// MARK: Primitives
 
+// The message's values: counts, scalars and text.
+extension WireDecoder {
     private mutating func optional<Value>(_ read: (inout Self) -> Value) -> Value? {
         bool() ? read(&self) : nil
     }
