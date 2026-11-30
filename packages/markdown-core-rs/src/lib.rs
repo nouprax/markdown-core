@@ -18,19 +18,32 @@ pub mod dump;
 mod event;
 pub mod ffi;
 mod parser;
+pub mod profile;
 mod resolve;
+pub mod session;
 mod state;
 mod subtokenize;
 mod to_ast;
 mod tokenizer;
 mod util;
-pub mod session;
 pub mod wire;
 
-/// Parse `source` into the canonical AST.
+/// Parse `source` into the canonical AST, with the dialect: the segmented
+/// parse of an editing session, opened once.
 pub fn parse(source: &str) -> ast::Node {
-    let (events, bytes) = parser::parse(source);
-    to_ast::compile(&events, bytes)
+    session::parse(source, &profile::Profile::dialect())
+}
+
+/// The continuous parse of revision `120ddeb` (one tokenizer over the whole
+/// text), kept only as the oracle that tests check the segmented parse
+/// against. No production path calls it.
+#[doc(hidden)]
+pub mod oracle {
+    /// Parse `source` in one tokenizer.
+    pub fn parse(source: &str) -> crate::ast::Node {
+        let (events, bytes) = crate::parser::parse(source);
+        crate::to_ast::compile(&events, bytes)
+    }
 }
 
 /// The event stream of `source`, one line per event, for debugging.

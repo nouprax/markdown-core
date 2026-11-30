@@ -1,0 +1,69 @@
+//! Gate D: a local edit in a document of 1k, 10k and 100k short paragraphs
+//! does no full parse and no fallback, parses at most one inline region and
+//! 16 block lines, and copies O(bits n) nodes of the segment tree and the
+//! text rope (the rest is shared with the revision before).
+
+use markdown_core::session::{Edit, Profile, Session};
+
+fn paragraphs(count: usize) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(count);
+    for index in 0..count {
+        starts.push(text.len());
+        text.push_str(&format!("p{index:06} words words words\n\n"));
+    }
+    (text, starts)
+}
+
+fn limits(count: usize) {
+    let (text, starts) = paragraphs(count);
+    let profile = Profile::dialect();
+    let mut session = Session::open(&text, &profile);
+    // The bits of `count`: the depth of a balanced tree of it.
+    let mut bits = 0;
+    while count >> bits > 0 {
+        bits += 1;
+    }
+    for (number, at) in [count / 2, 0, count - 1, count / 3].into_iter().enumerate() {
+        let before = session.snapshot();
+        // Replace one byte, insert a word, delete a byte: one each.
+        let edit = match number % 3 {
+            0 => Edit::new(starts[at] + 7..starts[at] + 8, "X"),
+            1 => Edit::new(starts[at] + 8..starts[at] + 8, "more "),
+            _ => Edit::new(starts[at] + 9..starts[at] + 10, ""),
+        };
+        let applied = session.edit(before.revision(), &[edit]).unwrap();
+        let work = &applied.work;
+        let context = format!("{count} paragraphs, edit {number} at {at}: {work:?}");
+        assert_eq!(work.full_parses, 0, "{context}");
+        assert!(work.fallbacks.is_empty(), "{context}");
+        assert!(work.inline_hosts <= 1, "{context}");
+        assert!(work.block_lines <= 16, "{context}");
+        let (pieces, chunks) = applied.snapshot.unshared_nodes(&before);
+        // A path from the root and its rebalancing: a few nodes per level.
+        assert!(
+            pieces <= 4 * bits + 8,
+            "{context}: {pieces} segment tree nodes copied (bits {bits})"
+        );
+        assert!(
+            chunks <= 4 * bits + 8,
+            "{context}: {chunks} text nodes copied (bits {bits})"
+        );
+        assert_eq!(applied.snapshot.piece_count(), count, "{context}");
+    }
+}
+
+#[test]
+fn thousand() {
+    limits(1_000);
+}
+
+#[test]
+fn ten_thousand() {
+    limits(10_000);
+}
+
+#[test]
+fn hundred_thousand() {
+    limits(100_000);
+}

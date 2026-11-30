@@ -16,6 +16,7 @@
 //! * [`constructs.js` in `micromark`](https://github.com/micromark/micromark/blob/main/packages/micromark/dev/lib/constructs.js)
 
 use crate::construct::{flow, string, text};
+use crate::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 
@@ -118,11 +119,27 @@ impl List {
     }
 }
 
+/// The feature an entry belongs to, when it is not base grammar.
+pub fn feature(step: StateName) -> Option<Feature> {
+    match step {
+        StateName::CrossLink(_) => Some(Feature::CrossLinks),
+        _ => None,
+    }
+}
+
+/// Whether the profile of the parse has the entry starting at `step`.
+fn enabled(tokenizer: &Tokenizer, step: StateName) -> bool {
+    feature(step).is_none_or(|feature| tokenizer.parse_state.profile.has(feature))
+}
+
 /// At the entry `index` of `list`, or a later one.
 fn at(tokenizer: &mut Tokenizer, list: List, mut index: usize) -> State {
     let choice = list.choice();
 
-    while index < choice.entries.len() && !choice.entries[index].starts.matches(tokenizer.current) {
+    while index < choice.entries.len()
+        && (!choice.entries[index].starts.matches(tokenizer.current)
+            || !enabled(tokenizer, choice.entries[index].step))
+    {
         index += 1;
     }
 

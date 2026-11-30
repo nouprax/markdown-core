@@ -9,7 +9,8 @@
 
 use crate::ast::Node;
 use crate::event::Event;
-use crate::parser::{self, Asked, Defined};
+use crate::parser;
+use crate::profile::Profile;
 use crate::to_ast;
 
 /// The block phase of a segment.
@@ -37,15 +38,14 @@ pub struct BlockPart {
 
 /// Run the block phase of the segment that starts `prefix` bytes into
 /// `window`.
-pub fn parse_block(window: &[u8], prefix: usize) -> BlockPart {
-    let blocks = parser::block(window, prefix, true);
+pub fn parse_block(window: &[u8], prefix: usize, profile: Profile) -> BlockPart {
+    let blocks = parser::block(window, prefix, true, profile);
     let len = blocks.end - prefix;
     let lines = window[prefix..blocks.end]
         .iter()
         .enumerate()
         .filter(|(index, byte)| {
-            **byte == b'\n'
-                || (**byte == b'\r' && window.get(prefix + index + 1) != Some(&b'\n'))
+            **byte == b'\n' || (**byte == b'\r' && window.get(prefix + index + 1) != Some(&b'\n'))
         })
         .count()
         .max(1);
@@ -66,13 +66,6 @@ pub fn parse_block(window: &[u8], prefix: usize) -> BlockPart {
 /// not cut, or it saw the window's end.
 pub fn needs_more(part: &BlockPart, window_len: usize) -> bool {
     !part.cut || part.prefix + part.reach > window_len
-}
-
-/// Run the inline phase on a copy of `events`, asking `definitions`.
-pub fn parse_inline(events: &[Event], window: &[u8], definitions: &dyn Defined) -> (Vec<Event>, Vec<Asked>) {
-    let mut events = events.to_vec();
-    let asked = parser::inline(&mut events, window, definitions);
-    (events, asked)
 }
 
 /// Build the nodes of a segment, relative to its start, and the document's

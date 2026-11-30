@@ -572,6 +572,10 @@ fn reference_not_full(tokenizer: &mut Tokenizer, end: usize) -> State {
 
 /// Whether a link label (`[`, at most 999 characters with no unescaped bracket
 /// and not all whitespace, and `]`) starts at `at`.
+///
+/// A label is inline content: it never holds a blank line, which ends the
+/// text it would be in (and the segment, `construct::document`, so the scan
+/// reads nothing past the text's own segment).
 fn label_follows(bytes: &[u8], at: usize) -> bool {
     let mut index = at + 1;
     let mut filled = false;
@@ -588,7 +592,21 @@ fn label_follows(bytes: &[u8], at: usize) -> bool {
             }
             b'[' => return false,
             b']' => return filled,
-            b'\t' | b'\n' | b'\r' | b' ' => index += 1,
+            b'\n' | b'\r' => {
+                index += if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                let mut next = index;
+                while matches!(bytes.get(next), Some(b'\t' | b' ')) {
+                    next += 1;
+                }
+                if matches!(bytes.get(next), None | Some(b'\n' | b'\r')) {
+                    return false;
+                }
+            }
+            b'\t' | b' ' => index += 1,
             _ => {
                 filled = true;
                 index += 1;

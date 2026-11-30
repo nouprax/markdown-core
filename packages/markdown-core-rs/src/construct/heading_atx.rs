@@ -173,6 +173,7 @@ fn sequence_ends(tokenizer: &Tokenizer) -> bool {
     while bytes.get(index) == Some(&b'#') {
         index += 1;
     }
+    tokenizer.parse_state.read(index.min(bytes.len()));
     matches!(
         bytes.get(index),
         None | Some(b'\t' | b'\n' | b'\r' | b' ' | b'{')

@@ -40,6 +40,7 @@ use crate::construct::definition_body::{blank_at, marks};
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::construct::{blank_line, definition, definition_body, table};
 use crate::event::{Content, Link, Name};
+use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 
@@ -57,8 +58,9 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     let bytes = tokenizer.parse_state.bytes;
     let index = tokenizer.point.index;
     let eol = line_end(bytes, index);
+    tokenizer.parse_state.read(eol);
     // A quick refusal of almost every line: no marker is near.
-    let near = near(bytes, index);
+    let near = near(tokenizer.parse_state, index);
     // A term interrupts nothing, and a line that goes on with a table holds
     // none.
     if !near || tokenizer.interrupt || table::open(tokenizer) || reference(tokenizer, eol) {
@@ -87,7 +89,9 @@ fn line_end(bytes: &[u8], index: usize) -> usize {
 
 /// Whether a body marker is near the line at `index`: on the line after it,
 /// or on the one after a blank line, so that the line may be a term.
-pub fn near(bytes: &[u8], index: usize) -> bool {
+/// The bytes it examines are recorded.
+pub fn near(parse_state: &ParseState, index: usize) -> bool {
+    let bytes = parse_state.bytes;
     let eol = line_end(bytes, index);
     let next = eol
         + if bytes[eol..].starts_with(b"\r\n") {
@@ -95,8 +99,13 @@ pub fn near(bytes: &[u8], index: usize) -> bool {
         } else {
             1
         };
-    next < bytes.len()
-        && (marks(bytes, next) || blank_at(bytes, next).is_some_and(|after| marks(bytes, after)))
+    let mut seen = next;
+    let found = next < bytes.len()
+        && (marks(bytes, next, &mut seen)
+            || blank_at(bytes, next, &mut seen)
+                .is_some_and(|after| marks(bytes, after, &mut seen)));
+    parse_state.read(seen.min(bytes.len()));
+    found
 }
 
 /// Whether the line from the cursor to `eol` holds a reference definition,

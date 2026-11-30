@@ -325,10 +325,12 @@ fn marker_test_after(tokenizer: &mut Tokenizer) -> State {
 /// Whether the raw line starting at `index` of `bytes` may hold a definition
 /// marker, after the bytes a container prefix may have: a quick refusal of
 /// almost every line, before a lookahead decides.
-pub fn marks(bytes: &[u8], mut index: usize) -> bool {
+/// The furthest byte it examines is recorded in `seen`.
+pub fn marks(bytes: &[u8], mut index: usize, seen: &mut usize) -> bool {
     while index < bytes.len() && matches!(bytes[index], b'\t' | b' ' | b'>') {
         index += 1;
     }
+    *seen = (*seen).max(index + 1);
     matches!(bytes.get(index), Some(b':'))
         && matches!(
             bytes.get(index + 1),
@@ -338,10 +340,12 @@ pub fn marks(bytes: &[u8], mut index: usize) -> bool {
 
 /// Whether the raw line starting at `index` of `bytes` is blank, after the
 /// bytes a container prefix may have; and where the line after it starts.
-pub fn blank_at(bytes: &[u8], mut index: usize) -> Option<usize> {
+/// The furthest byte it examines is recorded in `seen`.
+pub fn blank_at(bytes: &[u8], mut index: usize, seen: &mut usize) -> Option<usize> {
     while index < bytes.len() && matches!(bytes[index], b'\t' | b' ' | b'>') {
         index += 1;
     }
+    *seen = (*seen).max(index + 1);
     match bytes.get(index) {
         Some(b'\r') if bytes.get(index + 1) == Some(&b'\n') => Some(index + 2),
         Some(b'\n' | b'\r') => Some(index + 1),

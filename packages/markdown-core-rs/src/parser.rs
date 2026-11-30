@@ -15,31 +15,14 @@
 
 use crate::construct::{document, heading};
 use crate::event::{Event, Point};
+use crate::profile::Profile;
+use crate::session::index::Multi;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Definitions, Tokenizer};
 use core::cell::{Cell, RefCell};
 use std::collections::HashSet;
-
-/// Whether labels are defined: what the inline phase asks the document.
-pub trait Defined {
-    /// Whether the normalized link label `id` has a definition.
-    fn link(&self, id: &str) -> bool;
-    /// Whether the normalized footnote label `id` has a definition.
-    fn note(&self, id: &str) -> bool;
-}
-
-/// No label is defined: the block phase, which asks nothing.
-pub struct Undefined;
-
-impl Defined for Undefined {
-    fn link(&self, _id: &str) -> bool {
-        false
-    }
-    fn note(&self, _id: &str) -> bool {
-        false
-    }
-}
+use std::sync::Arc;
 
 /// The labels of one document, as sets.
 #[derive(Default)]
@@ -48,12 +31,34 @@ pub struct LabelSet {
     pub notes: HashSet<String>,
 }
 
-impl Defined for LabelSet {
-    fn link(&self, id: &str) -> bool {
-        self.links.contains(id)
+/// Which labels are defined: what the inline phase asks the document.
+#[derive(Clone, Copy)]
+pub enum Known<'a> {
+    /// None: the block phase, which asks nothing.
+    Absent,
+    /// The labels of one document, as sets.
+    Sets(&'a LabelSet),
+    /// The labels of a session's index: links, notes.
+    Index(&'a Multi<Arc<str>>, &'a Multi<Arc<str>>),
+}
+
+impl Known<'_> {
+    /// Whether the normalized link label `id` has a definition.
+    pub fn link(self, id: &str) -> bool {
+        match self {
+            Known::Absent => false,
+            Known::Sets(sets) => sets.links.contains(id),
+            Known::Index(links, _) => links.has(&Arc::from(id)),
+        }
     }
-    fn note(&self, id: &str) -> bool {
-        self.notes.contains(id)
+
+    /// Whether the normalized footnote label `id` has a definition.
+    pub fn note(self, id: &str) -> bool {
+        match self {
+            Known::Absent => false,
+            Known::Sets(sets) => sets.notes.contains(id),
+            Known::Index(_, notes) => notes.has(&Arc::from(id)),
+        }
     }
 }
 
@@ -77,9 +82,11 @@ pub struct ParseState<'a> {
     /// The bytes of the window being parsed.
     pub bytes: &'a [u8],
     /// Which labels are defined.
-    definitions: &'a dyn Defined,
+    definitions: Known<'a>,
     /// Whether the document tokenizer stops at the first clean boundary.
     pub cuts: bool,
+    /// The grammar features on.
+    pub profile: Profile,
     /// One past the furthest byte examined; the end of the input counts as
     /// the byte at `bytes.len()`.
     reach: Cell<usize>,
@@ -92,19 +99,27 @@ pub struct ParseState<'a> {
 
 impl core::fmt::Debug for ParseState<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ParseState")
-            .field("len", &self.bytes.len())
-            .field("reach", &self.reach.get())
-            .finish_non_exhaustive()
+        write!(
+            f,
+            "ParseState {{ len: {}, reach: {} }}",
+            self.bytes.len(),
+            self.reach.get()
+        )
     }
 }
 
 impl<'a> ParseState<'a> {
-    pub fn new(bytes: &'a [u8], definitions: &'a dyn Defined, cuts: bool) -> ParseState<'a> {
+    pub fn new(
+        bytes: &'a [u8],
+        definitions: Known<'a>,
+        cuts: bool,
+        profile: Profile,
+    ) -> ParseState<'a> {
         ParseState {
             bytes,
             definitions,
             cuts,
+            profile,
             reach: Cell::new(0),
             quiet: Cell::new(false),
             asked: RefCell::new(vec![]),
@@ -181,8 +196,8 @@ pub struct Blocks {
 ///
 /// `start` is the start of the document, or a clean boundary; one byte
 /// before it is the line ending before it.
-pub fn block(bytes: &[u8], start: usize, cuts: bool) -> Blocks {
-    let parse_state = ParseState::new(bytes, &Undefined, cuts);
+pub fn block(bytes: &[u8], start: usize, cuts: bool, profile: Profile) -> Blocks {
+    let parse_state = ParseState::new(bytes, Known::Absent, cuts, profile);
     let point = Point {
         line: 1,
         column: 1,
@@ -216,8 +231,13 @@ pub fn block(bytes: &[u8], start: usize, cuts: bool) -> Blocks {
 
 /// Run the inline phase on the events of a block phase: tokenize every text
 /// and string they link, asking `definitions`. Returns the questions asked.
-pub fn inline(events: &mut Vec<Event>, bytes: &[u8], definitions: &dyn Defined) -> Vec<Asked> {
-    let parse_state = ParseState::new(bytes, definitions, false);
+pub fn inline(
+    events: &mut Vec<Event>,
+    bytes: &[u8],
+    definitions: Known<'_>,
+    profile: Profile,
+) -> Vec<Asked> {
+    let parse_state = ParseState::new(bytes, definitions, false, profile);
     loop {
         let result = subtokenize(events, &parse_state, None);
         if result.done {
@@ -231,11 +251,11 @@ pub fn inline(events: &mut Vec<Event>, bytes: &[u8], definitions: &dyn Defined) 
 /// the oracle the segmented parse is checked against.
 pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
     let bytes = value.as_bytes();
-    let blocks = block(bytes, 0, false);
+    let blocks = block(bytes, 0, false, Profile::dialect());
     let mut events = blocks.events;
     let mut set = LabelSet::default();
     set.links.extend(blocks.definitions.links);
     set.notes.extend(blocks.definitions.notes);
-    inline(&mut events, bytes, &set);
+    inline(&mut events, bytes, Known::Sets(&set), Profile::dialect());
     (events, bytes)
 }

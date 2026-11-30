@@ -48,16 +48,16 @@ pub fn compile_blocks(events: &[Event], bytes: &[u8]) -> (Vec<Node>, Option<Node
 
 /// Move every span of `node` and its descendants by `by` bytes, forward
 /// when `forward`; without recursion.
-pub fn shift(node: &mut Node, by: usize, forward: bool) {
-    if by == 0 {
+pub fn shift(node: &mut Node, delta: usize, forward: bool) {
+    if delta == 0 {
         return;
     }
     let mut stack: Vec<&mut Node> = vec![node];
     while let Some(node) = stack.pop() {
         if forward {
-            node.span = Bounds::new(node.span.start + by, node.span.end + by);
+            node.span = Bounds::new(node.span.start + delta, node.span.end + delta);
         } else {
-            node.span = Bounds::new(node.span.start - by, node.span.end - by);
+            node.span = Bounds::new(node.span.start - delta, node.span.end - delta);
         }
         stack.extend(node.owned_mut());
     }

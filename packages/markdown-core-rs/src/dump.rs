@@ -147,7 +147,7 @@ enum Task<'a> {
     Cut(usize),
 }
 
-fn name(kind: &Kind) -> &'static str {
+pub(crate) fn name(kind: &Kind) -> &'static str {
     match kind {
         Kind::Document { .. } => "Document",
         Kind::Callout { .. } => "Callout",

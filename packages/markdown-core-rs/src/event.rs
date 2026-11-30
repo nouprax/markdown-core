@@ -4342,7 +4342,7 @@ pub const VOID_EVENTS: [Name; 94] = [
 ];
 
 /// Embedded content type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Content {
     /// Represents [flow content][crate::construct::flow].
     Flow,
@@ -4359,7 +4359,7 @@ pub enum Content {
 }
 
 /// Link to another event.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Link {
     /// Previous event.
     pub previous: Option<usize>,
@@ -4373,7 +4373,7 @@ pub struct Link {
 ///
 /// The interface for the location in the document comes from unist
 /// [`Point`](https://github.com/syntax-tree/unist#point).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Point {
     /// 1-indexed line number.
     pub line: usize,
@@ -4425,7 +4425,7 @@ impl Point {
 }
 
 /// Event kinds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Kind {
     /// The start of something.
     Enter,
@@ -4434,7 +4434,7 @@ pub enum Kind {
 }
 
 /// Something semantic happening somewhere.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Event {
     /// Kind of event.
     pub kind: Kind,

@@ -134,6 +134,7 @@ fn shaped(tokenizer: &Tokenizer) -> bool {
         index += 1;
     }
     let Some(&marker @ (b'-' | b'=')) = bytes.get(index) else {
+        tokenizer.parse_state.read(index.min(bytes.len()));
         return false;
     };
     while bytes.get(index) == Some(&marker) {
@@ -142,6 +143,7 @@ fn shaped(tokenizer: &Tokenizer) -> bool {
     while matches!(bytes.get(index), Some(b' ' | b'\t')) {
         index += 1;
     }
+    tokenizer.parse_state.read(index.min(bytes.len()));
     matches!(bytes.get(index), None | Some(b'\n' | b'\r'))
 }
 

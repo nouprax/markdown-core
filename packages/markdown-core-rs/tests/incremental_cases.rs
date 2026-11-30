@@ -8,35 +8,35 @@ mod support;
 use markdown_core::dump::dump;
 use markdown_core::session::{Edit, Feature, Profile, Revision, Session, Snapshot};
 use std::path::Path;
-use support::json::Json;
+use support::notation::Value;
 
-fn targets() -> Json {
+fn cases_file() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/incremental/targets.json");
-    Json::parse(&std::fs::read_to_string(path).expect("expected the targets"))
+    Value::parse(&std::fs::read_to_string(path).expect("expected the targets"))
 }
 
-fn case(id: &str) -> Json {
-    targets()
+fn case(id: &str) -> Value {
+    cases_file()
         .get("cases")
         .unwrap()
-        .array()
+        .list()
         .iter()
-        .find(|case| case.get("id").and_then(Json::str) == Some(id))
+        .find(|case| case.get("id").and_then(Value::str) == Some(id))
         .unwrap_or_else(|| panic!("no case {id}"))
         .clone()
 }
 
-fn range(value: &Json) -> core::ops::Range<usize> {
-    let list = value.array();
+fn range(value: &Value) -> core::ops::Range<usize> {
+    let list = value.list();
     list[0].usize().unwrap()..list[1].usize().unwrap()
 }
 
-fn edits(value: &Json) -> Vec<Edit> {
+fn edits(value: &Value) -> Vec<Edit> {
     value
-        .array()
+        .list()
         .iter()
         .map(|edit| {
-            let list = edit.array();
+            let list = edit.list();
             Edit::new(
                 list[0].usize().unwrap()..list[1].usize().unwrap(),
                 list[2].str().unwrap(),
@@ -49,16 +49,22 @@ fn blocks(snapshot: &Snapshot) -> Vec<(String, usize, usize)> {
     snapshot
         .blocks()
         .iter()
-        .map(|block| (block.kind().to_string(), block.span().start, block.span().end))
+        .map(|block| {
+            (
+                block.kind().to_string(),
+                block.span().start,
+                block.span().end,
+            )
+        })
         .collect()
 }
 
-fn expected_blocks(value: &Json) -> Vec<(String, usize, usize)> {
+fn expected_blocks(value: &Value) -> Vec<(String, usize, usize)> {
     value
-        .array()
+        .list()
         .iter()
         .map(|row| {
-            let row = row.array();
+            let row = row.list();
             (
                 row[0].str().unwrap().to_string(),
                 row[1].usize().unwrap(),
@@ -68,8 +74,8 @@ fn expected_blocks(value: &Json) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
-fn covers(ranges: &[core::ops::Range<usize>], want: &core::ops::Range<usize>) -> bool {
-    ranges
+fn covers(spans: &[core::ops::Range<usize>], want: &core::ops::Range<usize>) -> bool {
+    spans
         .iter()
         .any(|range| range.start <= want.start && want.end <= range.end)
 }
@@ -88,18 +94,18 @@ fn check_fresh(snapshot: &Snapshot, profile: &Profile, context: &str) {
     );
 }
 
-fn check_resolve(snapshot: &Snapshot, rows: &Json, context: &str) {
-    for row in rows.array() {
-        let row = row.array();
+fn check_resolve(snapshot: &Snapshot, rows: &Value, context: &str) {
+    for row in rows.list() {
+        let row = row.list();
         let label = row[0].str().unwrap();
-        let got = snapshot.resolve(label);
+        let have = snapshot.resolve(label);
         if row[1].is_null() {
-            assert_eq!(got, None, "{context}: {label} resolves");
+            assert_eq!(have, None, "{context}: {label} resolves");
         } else {
-            let got = got.unwrap_or_else(|| panic!("{context}: {label} does not resolve"));
-            assert_eq!(got.dest, row[1].str().unwrap(), "{context}: destination");
+            let have = have.unwrap_or_else(|| panic!("{context}: {label} does not resolve"));
+            assert_eq!(have.dest, row[1].str().unwrap(), "{context}: destination");
             assert_eq!(
-                got.span,
+                have.span,
                 row[2].usize().unwrap()..row[3].usize().unwrap(),
                 "{context}: definition span"
             );
@@ -110,68 +116,92 @@ fn check_resolve(snapshot: &Snapshot, rows: &Json, context: &str) {
 fn run(id: &str) {
     let case = case(id);
     let profile = Profile::dialect();
-    let source = case.get("source").and_then(Json::str).unwrap();
+    let source = case.get("source").and_then(Value::str).unwrap();
     let mut session = Session::open(source, &profile);
     let mut previous = session.snapshot();
     if let Some(initial) = case.get("initial") {
         let text = previous.text();
         if let Some(want) = initial.get("dump") {
-            assert_eq!(dump(&previous.document(), &text), want.str().unwrap(), "{id} initial dump");
+            assert_eq!(
+                dump(&previous.document(), &text),
+                want.str().unwrap(),
+                "{id} initial dump"
+            );
         }
         if let Some(want) = initial.get("blocks") {
-            assert_eq!(blocks(&previous), expected_blocks(want), "{id} initial blocks");
+            assert_eq!(
+                blocks(&previous),
+                expected_blocks(want),
+                "{id} initial blocks"
+            );
         }
         if let Some(rows) = initial.get("resolve") {
             check_resolve(&previous, rows, &format!("{id} initial"));
         }
         if let Some(labels) = initial.get("unresolved") {
-            for label in labels.array() {
+            for label in labels.list() {
                 assert_eq!(previous.resolve(label.str().unwrap()), None, "{id} initial");
             }
         }
     }
-    for (number, step) in case.get("steps").unwrap().array().iter().enumerate() {
+    for (number, step) in case.get("steps").unwrap().list().iter().enumerate() {
         let context = format!("{id} step {}", number + 1);
         let expect = step.get("expect").unwrap();
         let batch = edits(step.get("edits").unwrap());
-        let base = if step.get("staleBase").and_then(Json::bool) == Some(true) {
+        let base = if step.get("staleBase").and_then(Value::bool) == Some(true) {
             Revision(previous.revision().0 + 7)
         } else {
             previous.revision()
         };
         let before_text = previous.text();
-        let result = session.apply_edits(base, &batch);
+        let result = session.edit(base, &batch);
         if let Some(code) = expect.get("error") {
             let error = result.expect_err(&context);
             assert_eq!(error.code(), code.str().unwrap(), "{context}");
             // Nothing changed: the session still answers with the same
             // revision and text.
             let now = session.snapshot();
-            assert_eq!(now.revision(), previous.revision(), "{context}: revision moved");
+            assert_eq!(
+                now.revision(),
+                previous.revision(),
+                "{context}: revision moved"
+            );
             assert_eq!(now.text(), before_text, "{context}: text moved");
             continue;
         }
-        let applied = result.unwrap_or_else(|error| panic!("{context}: {error}"));
+        let applied = result.unwrap_or_else(|error| panic!("{context}: {error:?}"));
         let snapshot = applied.snapshot;
         let text = snapshot.text();
         if let Some(want) = expect.get("text") {
             assert_eq!(text, want.str().unwrap(), "{context}: text");
         }
         if let Some(want) = expect.get("blocks") {
-            assert_eq!(blocks(&snapshot), expected_blocks(want), "{context}: blocks");
+            assert_eq!(
+                blocks(&snapshot),
+                expected_blocks(want),
+                "{context}: blocks"
+            );
         }
         if let Some(want) = expect.get("previousBlocks") {
-            assert_eq!(blocks(&previous), expected_blocks(want), "{context}: old blocks");
+            assert_eq!(
+                blocks(&previous),
+                expected_blocks(want),
+                "{context}: old blocks"
+            );
             assert_eq!(previous.text(), before_text, "{context}: old text moved");
         }
         if let Some(want) = expect.get("dump") {
-            assert_eq!(dump(&snapshot.document(), &text), want.str().unwrap(), "{context}: dump");
+            assert_eq!(
+                dump(&snapshot.document(), &text),
+                want.str().unwrap(),
+                "{context}: dump"
+            );
         }
         if let Some(pairs) = expect.get("shared") {
             let new_blocks = snapshot.blocks();
             let old_blocks = previous.blocks();
-            for pair in pairs.array() {
-                let pair = pair.array();
+            for pair in pairs.list() {
+                let pair = pair.list();
                 let (new, old) = (pair[0].usize().unwrap(), pair[1].usize().unwrap());
                 assert!(
                     new_blocks[new].shares(&old_blocks[old]),
@@ -180,54 +210,77 @@ fn run(id: &str) {
             }
         }
         if let Some(work) = expect.get("work") {
-            let got = &applied.work;
-            if work.get("zero").and_then(Json::bool) == Some(true) {
-                assert!(got.is_zero(), "{context}: work {got:?}");
+            let have = &applied.work;
+            if work.get("zero").and_then(Value::bool) == Some(true) {
+                assert!(have.is_zero(), "{context}: work {have:?}");
             }
-            if let Some(n) = work.get("fullParses").and_then(Json::usize) {
-                assert_eq!(got.full_parses, n, "{context}: full parses {got:?}");
+            if let Some(n) = work.get("fullParses").and_then(Value::usize) {
+                assert_eq!(have.full_parses, n, "{context}: full parses {have:?}");
             }
-            if let Some(n) = work.get("fullFallbacks").and_then(Json::usize) {
-                assert_eq!(got.fallbacks.len(), n, "{context}: fallbacks {got:?}");
+            if let Some(n) = work.get("fullFallbacks").and_then(Value::usize) {
+                assert_eq!(have.fallbacks.len(), n, "{context}: fallbacks {have:?}");
             }
-            if let Some(n) = work.get("inlineRegionsMax").and_then(Json::usize) {
-                assert!(got.inline_regions <= n, "{context}: inline regions {got:?}");
+            if let Some(n) = work.get("inlineRegionsMax").and_then(Value::usize) {
+                assert!(have.inline_hosts <= n, "{context}: inline regions {have:?}");
             }
-            if let Some(n) = work.get("blockLinesMax").and_then(Json::usize) {
-                assert!(got.block_lines <= n, "{context}: block lines {got:?}");
+            if let Some(n) = work.get("blockLinesMax").and_then(Value::usize) {
+                assert!(have.block_lines <= n, "{context}: block lines {have:?}");
             }
         }
         if let Some(within) = expect.get("syntaxChangeWithin") {
-            let (old, new) = (range(within.get("old").unwrap()), range(within.get("new").unwrap()));
-            assert!(!applied.changes.syntax.is_empty(), "{context}: no syntax change");
-            for change in &applied.changes.syntax {
+            let (old, new) = (
+                range(within.get("old").unwrap()),
+                range(within.get("new").unwrap()),
+            );
+            assert!(
+                !applied.delta.blocks.is_empty(),
+                "{context}: no syntax change"
+            );
+            for item in &applied.delta.blocks {
                 assert!(
-                    old.start <= change.old.start && change.old.end <= old.end,
-                    "{context}: old change {change:?} outside {old:?}"
+                    old.start <= item.old.start && item.old.end <= old.end,
+                    "{context}: old change {item:?} outside {old:?}"
                 );
                 assert!(
-                    new.start <= change.new.start && change.new.end <= new.end,
-                    "{context}: new change {change:?} outside {new:?}"
+                    new.start <= item.new.start && item.new.end <= new.end,
+                    "{context}: new change {item:?} outside {new:?}"
                 );
             }
         }
         if let Some(want) = expect.get("syntaxChangeCovers") {
-            let olds: Vec<_> = applied.changes.syntax.iter().map(|c| c.old.clone()).collect();
-            let news: Vec<_> = applied.changes.syntax.iter().map(|c| c.new.clone()).collect();
-            assert!(covers(&olds, &range(want.get("old").unwrap())), "{context}: {:?}", applied.changes);
-            assert!(covers(&news, &range(want.get("new").unwrap())), "{context}: {:?}", applied.changes);
+            let olds: Vec<_> = applied.delta.blocks.iter().map(|c| c.old.clone()).collect();
+            let news: Vec<_> = applied.delta.blocks.iter().map(|c| c.new.clone()).collect();
+            assert!(
+                covers(&olds, &range(want.get("old").unwrap())),
+                "{context}: {:?}",
+                applied.delta
+            );
+            assert!(
+                covers(&news, &range(want.get("new").unwrap())),
+                "{context}: {:?}",
+                applied.delta
+            );
         }
         if let Some(rows) = expect.get("resolve") {
             check_resolve(&snapshot, rows, &context);
         }
         if let Some(owners) = expect.get("remoteOwners") {
-            let news: Vec<_> = applied.changes.semantic.iter().map(|c| c.new.clone()).collect();
-            for owner in owners.array() {
-                assert!(covers(&news, &range(owner)), "{context}: {:?}", applied.changes);
+            let news: Vec<_> = applied
+                .delta
+                .semantic
+                .iter()
+                .map(|c| c.new.clone())
+                .collect();
+            for owner in owners.list() {
+                assert!(
+                    covers(&news, &range(owner)),
+                    "{context}: {:?}",
+                    applied.delta
+                );
             }
         }
         if let Some(hosts) = expect.get("notReinlined") {
-            for host in hosts.array() {
+            for host in hosts.list() {
                 let host = range(host);
                 assert!(
                     applied
@@ -241,26 +294,34 @@ fn run(id: &str) {
             }
         }
         if let Some(rows) = expect.get("nodeAt") {
-            for row in rows.array() {
-                let row = row.array();
+            for row in rows.list() {
+                let row = row.list();
                 let (kind, span) = snapshot.node_at(row[0].usize().unwrap()).expect("a node");
                 assert_eq!(kind, row[1].str().unwrap(), "{context}: node kind");
-                assert_eq!(span, row[2].usize().unwrap()..row[3].usize().unwrap(), "{context}");
+                assert_eq!(
+                    span,
+                    row[2].usize().unwrap()..row[3].usize().unwrap(),
+                    "{context}"
+                );
             }
         }
-        if let Some(fragments) = expect.get("hostFragments") {
-            let want: Vec<_> = fragments.array().iter().map(range).collect();
+        if let Some(parts) = expect.get("hostFragments") {
+            let want: Vec<_> = parts.list().iter().map(range).collect();
             let at = want.last().unwrap().start;
-            assert_eq!(snapshot.host_fragments(at), want, "{context}: host fragments");
+            assert_eq!(snapshot.host_parts(at), want, "{context}: host fragments");
         }
-        if expect.get("sameRevision").and_then(Json::bool) == Some(true) {
+        if expect.get("sameRevision").and_then(Value::bool) == Some(true) {
             assert_eq!(snapshot.revision(), previous.revision(), "{context}");
         }
-        if expect.get("emptyChanges").and_then(Json::bool) == Some(true) {
-            assert!(applied.changes.is_empty(), "{context}: {:?}", applied.changes);
+        if expect.get("emptyChanges").and_then(Value::bool) == Some(true) {
+            assert!(applied.delta.is_empty(), "{context}: {:?}", applied.delta);
         }
-        if let Some(n) = expect.get("revisionAdvancesBy").and_then(Json::usize) {
-            assert_eq!(snapshot.revision().0, previous.revision().0 + n as u64, "{context}");
+        if let Some(n) = expect.get("revisionAdvancesBy").and_then(Value::usize) {
+            assert_eq!(
+                snapshot.revision().0,
+                previous.revision().0 + n as u64,
+                "{context}"
+            );
         }
         check_fresh(&snapshot, &profile, &context);
         previous = snapshot;
@@ -330,24 +391,33 @@ fn e07() {
         Edit::new(starts[2] + 7..starts[2] + 8, "X"),
         Edit::new(starts[count - 3] + 7..starts[count - 3] + 8, "X"),
     ];
-    let applied = session.apply_edits(before.revision(), &edits).unwrap();
+    let applied = session.edit(before.revision(), &edits).unwrap();
     let work = &applied.work;
     assert_eq!(work.full_parses, 0, "{work:?}");
     assert!(work.fallbacks.is_empty(), "{work:?}");
-    assert!(work.inline_regions <= 2, "{work:?}");
+    assert!(work.inline_hosts <= 2, "{work:?}");
     assert!(work.block_lines <= 32, "{work:?}");
     let after = applied.snapshot;
     assert_eq!(before.text(), text, "the old snapshot keeps its text");
     let new_text = after.text();
     assert_eq!(&new_text[starts[2]..starts[2] + 9], "p000002Xw");
-    assert_eq!(&new_text[starts[count - 3]..starts[count - 3] + 9], "p099997Xw");
+    assert_eq!(
+        &new_text[starts[count - 3]..starts[count - 3] + 9],
+        "p099997Xw"
+    );
     let (old_blocks, new_blocks) = (before.blocks(), after.blocks());
     assert_eq!(old_blocks.len(), new_blocks.len());
     for index in [0, 1, 3, 50_000, count - 4, count - 1] {
-        assert!(new_blocks[index].shares(&old_blocks[index]), "block {index} is not shared");
+        assert!(
+            new_blocks[index].shares(&old_blocks[index]),
+            "block {index} is not shared"
+        );
     }
     for index in [2, count - 3] {
-        assert!(!new_blocks[index].shares(&old_blocks[index]), "block {index} kept stale");
+        assert!(
+            !new_blocks[index].shares(&old_blocks[index]),
+            "block {index} kept stale"
+        );
     }
 }
 
@@ -357,20 +427,29 @@ fn e07() {
 #[test]
 fn p01() {
     let case = case("P01");
-    let source = case.get("source").and_then(Json::str).unwrap();
+    let source = case.get("source").and_then(Value::str).unwrap();
     let profiles = case.get("profiles").unwrap();
     let on = Profile::dialect();
     let off = Profile::dialect().without(Feature::CrossLinks);
-    let want_on = profiles.get("default").and_then(Json::str).unwrap();
-    let want_off = profiles.get("without:cross-links").and_then(Json::str).unwrap();
-    assert_eq!(dump(&Session::open(source, &on).snapshot().document(), source), want_on);
-    assert_eq!(dump(&Session::open(source, &off).snapshot().document(), source), want_off);
+    let want_on = profiles.get("default").and_then(Value::str).unwrap();
+    let want_off = profiles
+        .get("without:cross-links")
+        .and_then(Value::str)
+        .unwrap();
+    assert_eq!(
+        dump(&Session::open(source, &on).snapshot().document(), source),
+        want_on
+    );
+    assert_eq!(
+        dump(&Session::open(source, &off).snapshot().document(), source),
+        want_off
+    );
     let mut session = Session::open(source, &on);
-    let applied = session.reconfigure(&off);
+    let applied = session.reprofile(&off);
     assert_eq!(dump(&applied.snapshot.document(), source), want_off);
     assert_eq!(applied.work.full_parses, 1);
     check_fresh(&applied.snapshot, &off, "P01 off");
-    let applied = session.reconfigure(&on);
+    let applied = session.reprofile(&on);
     assert_eq!(dump(&applied.snapshot.document(), source), want_on);
     check_fresh(&applied.snapshot, &on, "P01 on");
 }

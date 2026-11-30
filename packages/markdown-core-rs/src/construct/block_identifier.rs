@@ -288,7 +288,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     // table’s, and one a body marker is near may be a term.
     if tokenizer.interrupt
         || table::open(tokenizer)
-        || definition_term::near(tokenizer.parse_state.bytes, tokenizer.point.index)
+        || definition_term::near(tokenizer.parse_state, tokenizer.point.index)
     {
         return State::Nok;
     }
@@ -420,6 +420,7 @@ fn follow(tokenizer: &mut Tokenizer) -> State {
 /// blank line after an identifier line, rather than at the end of its
 /// container.
 fn end(tokenizer: &Tokenizer) -> bool {
+    tokenizer.parse_state.read(tokenizer.point.index);
     tokenizer.point.index >= tokenizer.parse_state.bytes.len()
 }
 

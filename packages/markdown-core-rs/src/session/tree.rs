@@ -14,15 +14,16 @@
 use std::sync::Arc;
 
 /// An associative summary of a run of items.
-pub trait Summary: Clone + Default {
+pub trait Measure: Clone + Default {
     /// The summary of `self` followed by `right`.
+    #[must_use]
     fn combine(&self, right: &Self) -> Self;
 }
 
 /// An item of a tree.
 pub trait Item: Clone {
-    type Summary: Summary;
-    fn summary(&self) -> Self::Summary;
+    type Measure: Measure;
+    fn measure(&self) -> Self::Measure;
 }
 
 /// A persistent sequence of items.
@@ -34,7 +35,7 @@ struct Node<T: Item> {
     left: Tree<T>,
     item: T,
     right: Tree<T>,
-    summary: T::Summary,
+    measure: T::Measure,
     height: u8,
     count: usize,
 }
@@ -55,7 +56,7 @@ impl<T: Item> Default for Tree<T> {
 
 impl<T: Item + core::fmt::Debug> core::fmt::Debug for Tree<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        write!(f, "Tree({} items)", self.len())
     }
 }
 
@@ -67,7 +68,7 @@ impl<T: Item> Drop for Tree<T> {
             stack.push(root);
         }
         while let Some(node) = stack.pop() {
-            if let Ok(mut node) = Arc::try_unwrap(node) {
+            if let Some(mut node) = Arc::into_inner(node) {
                 if let Some(left) = node.left.root.take() {
                     stack.push(left);
                 }
@@ -98,10 +99,10 @@ impl<T: Item> Tree<T> {
     }
 
     /// The summary of all items.
-    pub fn summary(&self) -> T::Summary {
+    pub fn measure(&self) -> T::Measure {
         self.root
             .as_ref()
-            .map_or_else(T::Summary::default, |node| node.summary.clone())
+            .map_or_else(T::Measure::default, |node| node.measure.clone())
     }
 
     /// Whether `self` and `other` are the same tree, shared.
@@ -114,10 +115,10 @@ impl<T: Item> Tree<T> {
     }
 
     fn node(left: Tree<T>, item: T, right: Tree<T>) -> Tree<T> {
-        let summary = left
-            .summary()
-            .combine(&item.summary())
-            .combine(&right.summary());
+        let measure = left
+            .measure()
+            .combine(&item.measure())
+            .combine(&right.measure());
         let height = 1 + left.height().max(right.height());
         let count = left.len() + 1 + right.len();
         Tree {
@@ -125,7 +126,7 @@ impl<T: Item> Tree<T> {
                 left,
                 item,
                 right,
-                summary,
+                measure,
                 height,
                 count,
             })),
@@ -138,13 +139,13 @@ impl<T: Item> Tree<T> {
         (node.left.clone(), node.item.clone(), node.right.clone())
     }
 
-    fn rotate_left(self) -> Tree<T> {
+    fn rotate_left(&self) -> Tree<T> {
         let (left, item, right) = self.expose();
         let (right_left, right_item, right_right) = right.expose();
         Tree::node(Tree::node(left, item, right_left), right_item, right_right)
     }
 
-    fn rotate_right(self) -> Tree<T> {
+    fn rotate_right(&self) -> Tree<T> {
         let (left, item, right) = self.expose();
         let (left_left, left_item, left_right) = left.expose();
         Tree::node(left_left, left_item, Tree::node(left_right, item, right))
@@ -154,27 +155,27 @@ impl<T: Item> Tree<T> {
     pub fn join(left: Tree<T>, item: T, right: Tree<T>) -> Tree<T> {
         let (hl, hr) = (left.height(), right.height());
         if hl > hr + 1 {
-            Tree::join_right(left, item, right)
+            Tree::knit_right(&left, item, right)
         } else if hr > hl + 1 {
-            Tree::join_left(left, item, right)
+            Tree::knit_left(left, item, &right)
         } else {
             Tree::node(left, item, right)
         }
     }
 
-    fn join_right(left: Tree<T>, item: T, right: Tree<T>) -> Tree<T> {
+    fn knit_right(left: &Tree<T>, item: T, right: Tree<T>) -> Tree<T> {
         let (ll, lk, lr) = left.expose();
         if lr.height() <= right.height() + 1 {
-            let joined = Tree::node(lr, item, right);
-            if joined.height() <= ll.height() + 1 {
-                Tree::node(ll, lk, joined)
+            let knitted = Tree::node(lr, item, right);
+            if knitted.height() <= ll.height() + 1 {
+                Tree::node(ll, lk, knitted)
             } else {
-                Tree::node(ll, lk, joined.rotate_right()).rotate_left()
+                Tree::node(ll, lk, knitted.rotate_right()).rotate_left()
             }
         } else {
-            let joined = Tree::join_right(lr, item, right);
-            let height = joined.height();
-            let tree = Tree::node(ll.clone(), lk, joined);
+            let knitted = Tree::knit_right(&lr, item, right);
+            let height = knitted.height();
+            let tree = Tree::node(ll.clone(), lk, knitted);
             if height <= ll.height() + 1 {
                 tree
             } else {
@@ -183,19 +184,19 @@ impl<T: Item> Tree<T> {
         }
     }
 
-    fn join_left(left: Tree<T>, item: T, right: Tree<T>) -> Tree<T> {
+    fn knit_left(left: Tree<T>, item: T, right: &Tree<T>) -> Tree<T> {
         let (rl, rk, rr) = right.expose();
         if rl.height() <= left.height() + 1 {
-            let joined = Tree::node(left, item, rl);
-            if joined.height() <= rr.height() + 1 {
-                Tree::node(joined, rk, rr)
+            let knitted = Tree::node(left, item, rl);
+            if knitted.height() <= rr.height() + 1 {
+                Tree::node(knitted, rk, rr)
             } else {
-                Tree::node(joined.rotate_left(), rk, rr).rotate_right()
+                Tree::node(knitted.rotate_left(), rk, rr).rotate_right()
             }
         } else {
-            let joined = Tree::join_left(left, item, rl);
-            let height = joined.height();
-            let tree = Tree::node(joined, rk, rr.clone());
+            let knitted = Tree::knit_left(left, item, &rl);
+            let height = knitted.height();
+            let tree = Tree::node(knitted, rk, rr.clone());
             if height <= rr.height() + 1 {
                 tree
             } else {
@@ -268,22 +269,23 @@ impl<T: Item> Tree<T> {
     }
 
     /// The item at `index`, with the summary of the items before it.
-    pub fn get(&self, mut index: usize) -> Option<(&T, T::Summary)> {
+    pub fn get(&self, mut index: usize) -> Option<(&T, T::Measure)> {
         let mut tree = self;
-        let mut acc = T::Summary::default();
+        let mut acc = T::Measure::default();
         while let Some(node) = &tree.root {
             let size = node.left.len();
             if index < size {
                 tree = &node.left;
-            } else if index == size {
-                return Some((&node.item, acc.combine(&node.left.summary())));
-            } else {
-                acc = acc
-                    .combine(&node.left.summary())
-                    .combine(&node.item.summary());
-                index -= size + 1;
-                tree = &node.right;
+                continue;
             }
+            if index == size {
+                return Some((&node.item, acc.combine(&node.left.measure())));
+            }
+            acc = acc
+                .combine(&node.left.measure())
+                .combine(&node.item.measure());
+            index -= size + 1;
+            tree = &node.right;
         }
         None
     }
@@ -292,17 +294,17 @@ impl<T: Item> Tree<T> {
     /// and including it, holds; with its index and the summary of the items
     /// before it. `done` must be monotone: once true, true for every longer
     /// prefix.
-    pub fn seek(&self, done: impl Fn(&T::Summary) -> bool) -> Option<(usize, &T, T::Summary)> {
+    pub fn seek(&self, done: impl Fn(&T::Measure) -> bool) -> Option<(usize, &T, T::Measure)> {
         let mut tree = self;
-        let mut acc = T::Summary::default();
+        let mut acc = T::Measure::default();
         let mut base = 0;
         while let Some(node) = &tree.root {
-            let with_left = acc.combine(&node.left.summary());
+            let with_left = acc.combine(&node.left.measure());
             if done(&with_left) && !node.left.is_empty() {
                 tree = &node.left;
                 continue;
             }
-            let with_item = with_left.combine(&node.item.summary());
+            let with_item = with_left.combine(&node.item.measure());
             if done(&with_item) {
                 return Some((base + node.left.len(), &node.item, with_left));
             }
@@ -314,6 +316,7 @@ impl<T: Item> Tree<T> {
     }
 
     /// The items in order.
+    #[allow(clippy::iter_without_into_iter)]
     pub fn iter(&self) -> Iter<'_, T> {
         let mut iter = Iter { stack: vec![] };
         iter.descend(self);
@@ -329,13 +332,14 @@ impl<T: Item> Tree<T> {
             if index < size {
                 iter.stack.push(node);
                 tree = &node.left;
-            } else if index == size {
+                continue;
+            }
+            if index == size {
                 iter.stack.push(node);
                 break;
-            } else {
-                index -= size + 1;
-                tree = &node.right;
             }
+            index -= size + 1;
+            tree = &node.right;
         }
         iter
     }
@@ -392,7 +396,7 @@ mod tests {
         count: usize,
     }
 
-    impl Summary for S {
+    impl Measure for S {
         fn combine(&self, right: &S) -> S {
             S {
                 sum: self.sum + right.sum,
@@ -402,9 +406,12 @@ mod tests {
     }
 
     impl Item for N {
-        type Summary = S;
-        fn summary(&self) -> S {
-            S { sum: self.0, count: 1 }
+        type Measure = S;
+        fn measure(&self) -> S {
+            S {
+                sum: self.0,
+                count: 1,
+            }
         }
     }
 
@@ -426,13 +433,13 @@ mod tests {
     }
 
     #[test]
-    fn split_join_replace() {
+    fn split_knit_replace() {
         let mut seed = 7u64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            (seed % n as u64) as usize
+            usize::try_from(seed).unwrap() % n
         };
         let mut model: Vec<usize> = (0..300).collect();
         let mut tree = Tree::from_vec(model.iter().map(|v| N(*v)).collect());
@@ -444,20 +451,24 @@ mod tests {
             let new: Vec<usize> = (0..count).map(|i| 1000 * round + i).collect();
             let old = tree.clone();
             let old_items = items(&old);
-            tree = tree.replace(from, to, Tree::from_vec(new.iter().map(|v| N(*v)).collect()));
+            tree = tree.replace(
+                from,
+                to,
+                Tree::from_vec(new.iter().map(|v| N(*v)).collect()),
+            );
             model.splice(from..to, new);
             check(&tree);
             assert_eq!(items(&tree), model);
             assert_eq!(items(&old), old_items, "the old tree changed");
-            assert_eq!(tree.summary().sum, model.iter().sum::<usize>());
+            assert_eq!(tree.measure().sum, model.iter().sum::<usize>());
             if !model.is_empty() {
                 let at = next(model.len());
                 let (item, before) = tree.get(at).unwrap();
                 assert_eq!(item.0, model[at]);
                 assert_eq!(before.sum, model[..at].iter().sum::<usize>());
-                let target = model[..=at].iter().sum::<usize>();
-                let (index, _, _) = tree.seek(|s| s.sum >= target).unwrap();
-                assert!(model[..=index].iter().sum::<usize>() >= target);
+                let want = model[..=at].iter().sum::<usize>();
+                let (index, _, _) = tree.seek(|s| s.sum >= want).unwrap();
+                assert!(model[..=index].iter().sum::<usize>() >= want);
                 assert_eq!(items(&Tree::from_vec(vec![])), Vec::<usize>::new());
                 assert_eq!(
                     tree.iter_from(at).map(|n| n.0).collect::<Vec<_>>(),
@@ -470,10 +481,10 @@ mod tests {
     #[test]
     fn deep_drop() {
         let tree = Tree::from_vec((0..200_000).map(N).collect());
-        let mut joined = tree.clone();
+        let mut knitted = tree.clone();
         for _ in 0..10 {
-            joined = Tree::concat(joined.clone(), tree.clone());
+            knitted = Tree::concat(knitted.clone(), tree.clone());
         }
-        assert_eq!(joined.len(), 2_200_000);
+        assert_eq!(knitted.len(), 2_200_000);
     }
 }

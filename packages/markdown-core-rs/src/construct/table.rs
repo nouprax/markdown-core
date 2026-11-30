@@ -690,7 +690,13 @@ fn body_row_start(tokenizer: &mut Tokenizer) -> State {
 /// Whether the line from here is a pipe alone between spaces and tabs: a
 /// row of no cells, which is no row (as cmark-gfm reads it).
 fn celless(tokenizer: &Tokenizer) -> bool {
-    let mut rest = tokenizer.parse_state.bytes[tokenizer.point.index..]
+    let all = &tokenizer.parse_state.bytes[tokenizer.point.index..];
+    let line = all
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .unwrap_or(all.len());
+    tokenizer.parse_state.read(tokenizer.point.index + line);
+    let mut rest = all
         .iter()
         .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
         .filter(|byte| !matches!(byte, b'\t' | b' '));

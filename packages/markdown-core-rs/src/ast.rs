@@ -21,7 +21,7 @@ impl Bounds {
 }
 
 /// One canonical AST node.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Node {
     /// The node's range of the source.
     pub span: Bounds,
@@ -41,6 +41,46 @@ impl Drop for Node {
         while let Some(mut kind) = left.pop() {
             kind.each_mut(|child| child.shed(&mut left));
         }
+    }
+}
+
+std::thread_local! {
+    /// Whether a clone in progress copies one level only.
+    static SHALLOW: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// A tree clones without recursion, whatever its depth: each node is first
+/// copied one level deep (the nodes it owns copied as thematic breaks),
+/// then each owned copy takes the kind of its original the same way.
+impl Clone for Node {
+    fn clone(&self) -> Node {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SHALLOW.with(|flag| flag.set(false));
+            }
+        }
+        let shallow = || Node {
+            span: self.span,
+            anchor: self.anchor.clone(),
+            attributes: self.attributes.clone(),
+            kind: Kind::ThematicBreak,
+        };
+        if SHALLOW.with(core::cell::Cell::get) {
+            return shallow();
+        }
+        SHALLOW.with(|flag| flag.set(true));
+        let _reset = Reset;
+        let mut root = shallow();
+        let mut stack: Vec<(&Node, &mut Node)> = vec![(self, &mut root)];
+        while let Some((from, to)) = stack.pop() {
+            to.kind = from.kind.clone();
+            let sources = from.owned();
+            let copies = Node::owned_mut(to);
+            debug_assert_eq!(sources.len(), copies.len());
+            stack.extend(sources.into_iter().zip(copies));
+        }
+        root
     }
 }
 

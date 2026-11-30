@@ -6,7 +6,7 @@
 //! offset is found in O(log n); an edit rebuilds the chunks it touches and
 //! shares every other one with the revision before it.
 
-use super::tree::{Item, Summary, Tree};
+use super::tree::{Item, Measure, Tree};
 use std::sync::Arc;
 
 /// The size a chunk is cut at.
@@ -24,7 +24,7 @@ pub struct Counts {
     pub utf16: usize,
 }
 
-impl Summary for Counts {
+impl Measure for Counts {
     fn combine(&self, right: &Counts) -> Counts {
         Counts {
             bytes: self.bytes + right.bytes,
@@ -52,8 +52,8 @@ fn counts(text: &str) -> Counts {
 }
 
 impl Item for Chunk {
-    type Summary = Counts;
-    fn summary(&self) -> Counts {
+    type Measure = Counts;
+    fn measure(&self) -> Counts {
         counts(&self.0)
     }
 }
@@ -64,17 +64,28 @@ pub struct Text {
     tree: Tree<Chunk>,
 }
 
+/// Whether `at` is the start of a character of the UTF-8 `bytes`, or
+/// their end.
+pub fn char_start(bytes: &[u8], at: usize) -> bool {
+    at == 0 || at >= bytes.len() || bytes[at] & 0xC0 != 0x80
+}
+
 /// Where `text` may be cut near `at`: a character boundary, not between a
 /// CR and a LF, at or before `at` (or after it when nothing before is).
 fn cut_point(text: &str, at: usize) -> usize {
     let bytes = text.as_bytes();
     let mut cut = at.min(text.len());
-    while cut > 0 && cut < text.len() && (!text.is_char_boundary(cut) || (bytes[cut - 1] == b'\r' && bytes[cut] == b'\n')) {
+    while cut > 0
+        && cut < text.len()
+        && (!char_start(bytes, cut) || (bytes[cut - 1] == b'\r' && bytes[cut] == b'\n'))
+    {
         cut -= 1;
     }
     if cut == 0 && !text.is_empty() {
         cut = at.min(text.len());
-        while cut < text.len() && (!text.is_char_boundary(cut) || (bytes[cut - 1] == b'\r' && bytes[cut] == b'\n')) {
+        while cut < text.len()
+            && (!char_start(bytes, cut) || (bytes[cut - 1] == b'\r' && bytes[cut] == b'\n'))
+        {
             cut += 1;
         }
     }
@@ -85,7 +96,11 @@ fn chunks(text: &str) -> Vec<Chunk> {
     let mut list = vec![];
     let mut rest = text;
     while !rest.is_empty() {
-        let cut = if rest.len() <= CHUNK { rest.len() } else { cut_point(rest, CHUNK) };
+        let cut = if rest.len() <= CHUNK {
+            rest.len()
+        } else {
+            cut_point(rest, CHUNK)
+        };
         list.push(Chunk(Arc::from(&rest[..cut])));
         rest = &rest[cut..];
     }
@@ -100,7 +115,7 @@ impl Text {
     }
 
     pub fn len(&self) -> usize {
-        self.tree.summary().bytes
+        self.tree.measure().bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -108,23 +123,21 @@ impl Text {
     }
 
     pub fn counts(&self) -> Counts {
-        self.tree.summary()
+        self.tree.measure()
     }
 
     /// The chunk holding `offset` (the last one at the end): its index and
     /// the counts before it.
     fn locate(&self, offset: usize) -> Option<(usize, &Chunk, Counts)> {
-        self.tree
-            .seek(|counts| counts.bytes > offset)
-            .or_else(|| {
-                let last = self.tree.len().checked_sub(1)?;
-                let (chunk, before) = self.tree.get(last)?;
-                Some((last, chunk, before))
-            })
+        self.tree.seek(|counts| counts.bytes > offset).or_else(|| {
+            let last = self.tree.len().checked_sub(1)?;
+            let (chunk, before) = self.tree.get(last)?;
+            Some((last, chunk, before))
+        })
     }
 
     /// Whether `offset` is on a character boundary.
-    pub fn is_char_boundary(&self, offset: usize) -> bool {
+    pub fn on_char(&self, offset: usize) -> bool {
         if offset == 0 || offset == self.len() {
             return true;
         }
@@ -132,7 +145,7 @@ impl Text {
             return false;
         }
         let (_, chunk, before) = self.locate(offset).expect("expected a chunk");
-        chunk.0.is_char_boundary(offset - before.bytes)
+        char_start(chunk.0.as_bytes(), offset - before.bytes)
     }
 
     /// The bytes `from..to`, copied out.
@@ -150,6 +163,30 @@ impl Text {
             let start = from.saturating_sub(at).min(text.len());
             let end = (to - at).min(text.len());
             out.push_str(&text[start..end]);
+            at += text.len();
+            if at >= to {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The bytes `from..to`, copied out; the ends need not be character
+    /// boundaries.
+    pub fn bytes(&self, from: usize, to: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(to.saturating_sub(from));
+        if from >= to {
+            return out;
+        }
+        let Some((index, _, before)) = self.locate(from) else {
+            return out;
+        };
+        let mut at = before.bytes;
+        for chunk in self.tree.iter_from(index) {
+            let text = chunk.0.as_bytes();
+            let start = from.saturating_sub(at).min(text.len());
+            let end = (to - at).min(text.len());
+            out.extend_from_slice(&text[start..end]);
             at += text.len();
             if at >= to {
                 break;
@@ -257,7 +294,9 @@ impl Text {
             }
             // The chunks that hold `from..to`, widened by one on each side
             // so that a line ending split by the edit is joined again.
-            let first = tree.seek(|counts| counts.bytes > from).map_or(tree.len() - 1, |(i, _, _)| i);
+            let first = tree
+                .seek(|counts| counts.bytes > from)
+                .map_or(tree.len() - 1, |(i, _, _)| i);
             let first = first.saturating_sub(1);
             let last = tree
                 .seek(|counts| counts.bytes >= to)
@@ -283,6 +322,22 @@ impl Text {
         self.tree.ptr_eq(&other.tree)
     }
 
+    /// How many nodes of this text's tree are not shared with `older`.
+    pub fn unshared_nodes(&self, older: &Text) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        older.tree.visit_nodes(&mut |at| seen.insert(at));
+        let mut fresh = 0;
+        self.tree.visit_nodes(&mut |at| {
+            if seen.contains(&at) {
+                false
+            } else {
+                fresh += 1;
+                true
+            }
+        });
+        fresh
+    }
+
     /// The number of chunks.
     pub fn chunk_count(&self) -> usize {
         self.tree.len()
@@ -297,7 +352,8 @@ mod tests {
     fn edits_lines_and_units() {
         let mut model = String::new();
         for index in 0..3000 {
-            model.push_str(&format!("line {index} 猫😀\r\n"));
+            use core::fmt::Write;
+            write!(model, "line {index} 猫😀\r\n").unwrap();
         }
         let mut text = Text::new(&model);
         let mut seed = 11u64;
@@ -305,16 +361,16 @@ mod tests {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            (seed % n.max(1) as u64) as usize
+            usize::try_from(seed).unwrap() % n.max(1)
         };
         for _ in 0..500 {
             let mut from = next(model.len() + 1);
-            while !model.is_char_boundary(from) {
+            while !char_start(model.as_bytes(), from) {
                 from -= 1;
             }
             let mut to = from + next(40);
             to = to.min(model.len());
-            while !model.is_char_boundary(to) {
+            while !char_start(model.as_bytes(), to) {
                 to -= 1;
             }
             let insert = ["", "\n", "\r", "a", "猫", "\r\n", "x\ny"][next(7)];
@@ -327,16 +383,20 @@ mod tests {
             assert_eq!(text.len(), model.len());
             let at = next(model.len());
             let mut end = (at + 50).min(model.len());
-            while !model.is_char_boundary(end) {
+            while !char_start(model.as_bytes(), end) {
                 end -= 1;
             }
-            if model.is_char_boundary(at) && at <= end {
+            if char_start(model.as_bytes(), at) && at <= end {
                 assert_eq!(text.slice(at, end), &model[at..end]);
                 let utf16 = model[..at].encode_utf16().count();
                 assert_eq!(text.utf16_of(at), utf16);
                 assert_eq!(text.offset_of_utf16(utf16), Some(at));
             }
-            let lines = model.replace("\r\n", "\n").replace('\r', "\n").matches('\n').count();
+            let lines = model
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .matches('\n')
+                .count();
             assert_eq!(text.counts().lines, lines);
         }
     }

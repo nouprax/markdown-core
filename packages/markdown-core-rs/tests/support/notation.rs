@@ -6,17 +6,17 @@
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Json {
+pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
     String(String),
-    Array(Vec<Json>),
-    Object(BTreeMap<String, Json>),
+    List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
 }
 
-impl Json {
-    pub fn parse(text: &str) -> Json {
+impl Value {
+    pub fn parse(text: &str) -> Value {
         let mut reader = Reader {
             bytes: text.as_bytes(),
             at: 0,
@@ -27,44 +27,43 @@ impl Json {
         value
     }
 
-    pub fn get(&self, key: &str) -> Option<&Json> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
-            Json::Object(map) => map.get(key),
+            Value::Map(map) => map.get(key),
             _ => None,
         }
     }
 
     pub fn str(&self) -> Option<&str> {
         match self {
-            Json::String(text) => Some(text),
+            Value::String(text) => Some(text),
             _ => None,
         }
     }
 
     pub fn usize(&self) -> Option<usize> {
         match self {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Json::Number(value) => Some(*value as usize),
+            Value::Number(value) => format!("{value}").parse().ok(),
             _ => None,
         }
     }
 
     pub fn bool(&self) -> Option<bool> {
         match self {
-            Json::Bool(value) => Some(*value),
+            Value::Bool(value) => Some(*value),
             _ => None,
         }
     }
 
-    pub fn array(&self) -> &[Json] {
+    pub fn list(&self) -> &[Value] {
         match self {
-            Json::Array(list) => list,
+            Value::List(list) => list,
             _ => &[],
         }
     }
 
     pub fn is_null(&self) -> bool {
-        matches!(self, Json::Null)
+        matches!(self, Value::Null)
     }
 }
 
@@ -86,7 +85,7 @@ impl Reader<'_> {
         self.at += 1;
     }
 
-    fn value(&mut self) -> Json {
+    fn value(&mut self) -> Value {
         self.space();
         match self.bytes[self.at] {
             b'{' => {
@@ -95,7 +94,7 @@ impl Reader<'_> {
                 self.space();
                 if self.bytes[self.at] == b'}' {
                     self.at += 1;
-                    return Json::Object(map);
+                    return Value::Map(map);
                 }
                 loop {
                     self.space();
@@ -108,7 +107,7 @@ impl Reader<'_> {
                         self.at += 1;
                     } else {
                         self.eat(b'}');
-                        return Json::Object(map);
+                        return Value::Map(map);
                     }
                 }
             }
@@ -118,7 +117,7 @@ impl Reader<'_> {
                 self.space();
                 if self.bytes[self.at] == b']' {
                     self.at += 1;
-                    return Json::Array(list);
+                    return Value::List(list);
                 }
                 loop {
                     list.push(self.value());
@@ -127,32 +126,35 @@ impl Reader<'_> {
                         self.at += 1;
                     } else {
                         self.eat(b']');
-                        return Json::Array(list);
+                        return Value::List(list);
                     }
                 }
             }
-            b'"' => Json::String(self.string()),
+            b'"' => Value::String(self.string()),
             b't' => {
                 self.at += 4;
-                Json::Bool(true)
+                Value::Bool(true)
             }
             b'f' => {
                 self.at += 5;
-                Json::Bool(false)
+                Value::Bool(false)
             }
             b'n' => {
                 self.at += 4;
-                Json::Null
+                Value::Null
             }
             _ => {
                 let start = self.at;
                 while self.at < self.bytes.len()
-                    && matches!(self.bytes[self.at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    && matches!(
+                        self.bytes[self.at],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
                 {
                     self.at += 1;
                 }
                 let text = core::str::from_utf8(&self.bytes[start..self.at]).unwrap();
-                Json::Number(text.parse().expect("JSON number"))
+                Value::Number(text.parse().expect("JSON number"))
             }
         }
     }
@@ -176,7 +178,8 @@ impl Reader<'_> {
                         b'\\' => out.push(b'\\'),
                         b'/' => out.push(b'/'),
                         b'u' => {
-                            let hex = core::str::from_utf8(&self.bytes[self.at..self.at + 4]).unwrap();
+                            let hex =
+                                core::str::from_utf8(&self.bytes[self.at..self.at + 4]).unwrap();
                             self.at += 4;
                             let code = u32::from_str_radix(hex, 16).unwrap();
                             let ch = char::from_u32(code).expect("JSON: no surrogates here");
