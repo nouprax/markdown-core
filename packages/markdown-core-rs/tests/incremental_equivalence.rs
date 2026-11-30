@@ -93,7 +93,11 @@ fn equivalence() {
             total += 1;
             // 1. Oracle, one-shot, open.
             let oracle = dump(&markdown_core::oracle::parse(&source), &source);
-            assert_eq!(dump(&markdown_core::parse(&source), &source), oracle, "{context}: parse");
+            assert_eq!(
+                dump(&markdown_core::parse(&source), &source),
+                oracle,
+                "{context}: parse"
+            );
             let opened = Session::open(&source, &profile).snapshot();
             assert_eq!(dump(&opened.document(), &source), oracle, "{context}: open");
             // 2. Line by line.
@@ -103,22 +107,45 @@ fn equivalence() {
                 let end = starts.get(at + 1).copied().unwrap_or(source.len());
                 let base = session.snapshot();
                 let applied = session
-                    .edit(base.revision(), &[Edit::new(start..start, &source[start..end])])
+                    .edit(
+                        base.revision(),
+                        &[Edit::new(start..start, &source[start..end])],
+                    )
                     .unwrap_or_else(|error| panic!("{context}: {error:?}"));
                 edits += 1;
-                check(&applied.snapshot, &profile, &format!("{context}, line {at} added"));
+                check(
+                    &applied.snapshot,
+                    &profile,
+                    &format!("{context}, line {at} added"),
+                );
             }
             assert_eq!(session.snapshot().text(), source, "{context}");
             for (at, &start) in starts.iter().enumerate().take(6) {
                 let end = starts.get(at + 1).copied().unwrap_or(source.len());
                 let base = session.snapshot();
                 let line = source[start..end].to_string();
-                let applied = session.edit(base.revision(), &[Edit::new(start..end, "")]).unwrap();
-                check(&applied.snapshot, &profile, &format!("{context}, line {at} taken"));
+                let applied = session
+                    .edit(base.revision(), &[Edit::new(start..end, "")])
+                    .unwrap();
+                check(
+                    &applied.snapshot,
+                    &profile,
+                    &format!("{context}, line {at} taken"),
+                );
                 let base = applied.snapshot;
-                let applied = session.edit(base.revision(), &[Edit::new(start..start, line)]).unwrap();
-                check(&applied.snapshot, &profile, &format!("{context}, line {at} back"));
-                assert_eq!(dump(&applied.snapshot.document(), &source), oracle, "{context}");
+                let applied = session
+                    .edit(base.revision(), &[Edit::new(start..start, line)])
+                    .unwrap();
+                check(
+                    &applied.snapshot,
+                    &profile,
+                    &format!("{context}, line {at} back"),
+                );
+                assert_eq!(
+                    dump(&applied.snapshot.document(), &source),
+                    oracle,
+                    "{context}"
+                );
                 edits += 2;
             }
         }
