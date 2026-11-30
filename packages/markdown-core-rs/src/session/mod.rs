@@ -1411,7 +1411,17 @@ impl Snapshot {
             if mine.events != other.events {
                 return Err(format!("{at}: events differ"));
             }
-            if mine.nodes != other.nodes || mine.metadata != other.metadata {
+            // Nodes compare by their dump, which walks a tree without
+            // recursion; derived equality recurses as deep as the tree.
+            let dumped = |nodes: &[Node]| {
+                nodes
+                    .iter()
+                    .map(|node| crate::dump::dump(node, ""))
+                    .collect::<Vec<_>>()
+            };
+            if dumped(&mine.nodes) != dumped(&other.nodes)
+                || dumped(mine.metadata.as_slice()) != dumped(other.metadata.as_slice())
+            {
                 return Err(format!("{at}: nodes differ"));
             }
             if mine.links != other.links || mine.notes != other.notes || mine.defs != other.defs {

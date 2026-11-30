@@ -57,6 +57,63 @@
             "status": "bounded",
             "why": "The standard library's sorts recurse to a depth logarithmic in the length.",
             "functions": ["core::slice::sort::"]
+        },
+        {
+            "id": "session-tree",
+            "status": "bounded",
+            "why": "Joining and splitting a session tree (text chunks, pieces, index entries) walks one path of an AVL tree, whose height is at most 1.44 log2 of its size: under 64 levels for any size that fits in memory.",
+            "functions": [
+                "<markdown_core::session::tree::Tree<markdown_core::session::Piece>>::knit_left",
+                "<markdown_core::session::tree::Tree<markdown_core::session::Piece>>::knit_right",
+                "<markdown_core::session::tree::Tree<markdown_core::session::Piece>>::split_at",
+                "<markdown_core::session::tree::Tree<markdown_core::session::Piece>>::split_last",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<(markdown_core::parser::LabelKind, alloc::sync::Arc<str>), markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::knit_left",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<(markdown_core::parser::LabelKind, alloc::sync::Arc<str>), markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::knit_right",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<(markdown_core::parser::LabelKind, alloc::sync::Arc<str>), markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::split_at",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<(markdown_core::parser::LabelKind, alloc::sync::Arc<str>), markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::split_last",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<alloc::sync::Arc<str>, markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::knit_left",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<alloc::sync::Arc<str>, markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::knit_right",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<alloc::sync::Arc<str>, markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::split_at",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<alloc::sync::Arc<str>, markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>>>::split_last",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<markdown_core::session::index::Key, ()>>>::knit_left",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<markdown_core::session::index::Key, ()>>>::knit_right",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<markdown_core::session::index::Key, ()>>>::split_at",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<markdown_core::session::index::Key, ()>>>::split_last",
+                "<markdown_core::session::tree::Tree<markdown_core::session::text::Chunk>>::knit_left",
+                "<markdown_core::session::tree::Tree<markdown_core::session::text::Chunk>>::knit_right",
+                "<markdown_core::session::tree::Tree<markdown_core::session::text::Chunk>>::split_at",
+                "<markdown_core::session::tree::Tree<markdown_core::session::text::Chunk>>::split_last"
+            ]
+        },
+        {
+            "id": "session-tree-build",
+            "status": "bounded",
+            "why": "from_vec builds a balanced tree by halves: log2 of the item count levels.",
+            "functions": ["<markdown_core::session::tree::Tree<_>>::from_vec::build::"]
+        },
+        {
+            "id": "session-tree-drop",
+            "status": "bounded",
+            "why": "Tree's Drop moves each uniquely held node's subtrees onto a heap list before the node drops, so a node's drop glue meets only empty trees; an item may hold a tree of its own (an index entry holds a set), dropped the same way: two levels.",
+            "functions": [
+                "<markdown_core::session::tree::Tree<markdown_core::session::Piece> as core::ops::drop::Drop>::drop",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<(markdown_core::parser::LabelKind, alloc::sync::Arc<str>), markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>> as core::ops::drop::Drop>::drop",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<alloc::sync::Arc<str>, markdown_core::session::index::Map<markdown_core::session::index::Key, ()>>> as core::ops::drop::Drop>::drop",
+                "<markdown_core::session::tree::Tree<markdown_core::session::index::Entry<markdown_core::session::index::Key, ()>> as core::ops::drop::Drop>::drop",
+                "<markdown_core::session::tree::Tree<markdown_core::session::text::Chunk> as core::ops::drop::Drop>::drop"
+            ]
+        },
+        {
+            "id": "session-keys",
+            "status": "bounded",
+            "why": "fill spreads keys by halves: log2 of the key count levels.",
+            "functions": ["markdown_core::session::index::fill"]
+        },
+        {
+            "id": "ast-clone",
+            "status": "bounded",
+            "why": "Node's Clone copies a tree from a heap stack; while it runs, a thread-local flag makes each nested Node clone copy one level, its children left as thematic breaks the loop then fills: one level, whatever the tree's depth.",
+            "functions": ["<markdown_core::ast::Node as core::clone::Clone>::clone"]
         }
     ]
 }
