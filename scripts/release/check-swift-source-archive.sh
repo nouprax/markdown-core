@@ -11,11 +11,11 @@ package="$unpacked/markdown-core"
 consumer="$temporary/consumer"
 
 cd "$root"
-scripts/build/create-swift-parser.sh "$temporary/MarkdownCoreWire.xcframework"
+scripts/build/create-swift-parser.sh --check
 mkdir -p "$package/packages/swift-markdown-core/Sources"
 cp packages/swift-markdown-core/Package.release.swift "$package/Package.swift"
 cp LICENSE README.md VERSION "$package/"
-cp -R "$temporary/MarkdownCoreWire.xcframework" "$package/MarkdownCoreWire.xcframework"
+cp -R packages/swift-markdown-core/MarkdownCoreWire.xcframework "$package/MarkdownCoreWire.xcframework"
 cp -R packages/swift-markdown-core/Sources/MarkdownCore \
     "$package/packages/swift-markdown-core/Sources/MarkdownCore"
 

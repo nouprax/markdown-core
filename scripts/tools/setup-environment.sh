@@ -318,18 +318,16 @@ check_rust() {
 }
 
 # Every target a binding builds the parser for: WebAssembly for ES, the
-# Android ABIs and the Kotlin/Native hosts, and on macOS the Apple platforms
-# of the Swift XCFramework.
+# Android ABIs and the Kotlin/Native hosts, and the Apple platforms of the
+# Swift XCFramework, which any host cross-compiles.
 RUST_TARGETS="wasm32-unknown-unknown,aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android"
 RUST_TARGETS="$RUST_TARGETS,i686-linux-android,x86_64-unknown-linux-gnu"
-if [ "$(uname -s)" = Darwin ]; then
-    RUST_TARGETS="$RUST_TARGETS,aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios"
-    RUST_TARGETS="$RUST_TARGETS,aarch64-apple-ios-sim,x86_64-apple-ios"
-fi
+RUST_TARGETS="$RUST_TARGETS,aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios"
+RUST_TARGETS="$RUST_TARGETS,aarch64-apple-ios-sim,x86_64-apple-ios"
 
 install_rust() {
     require_command rustup || return
-    rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt \
+    rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,llvm-tools,rustfmt \
         --target "$RUST_TARGETS"
 }
 

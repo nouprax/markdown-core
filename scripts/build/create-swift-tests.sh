@@ -37,7 +37,6 @@ fi
 rm -rf "$output"
 mkdir -p "$output"
 tar -czf "$output/swift-test-products.tar.gz" \
-    build/swift/MarkdownCoreWire.xcframework \
     build/ci-swift-tests/root \
     build/ci-swift-tests/consumer \
     build/xcode-tests

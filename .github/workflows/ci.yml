@@ -817,6 +817,9 @@ jobs:
               run: scripts/tools/setup-environment.sh --install rust
             - name: Test the Rust core
               run: cargo test --locked
+            - name: Check the tracked Swift parser is the build of the Rust core
+              working-directory: .
+              run: scripts/build/create-swift-parser.sh --check
 
     tests-ready:
         name: Tests - Ready

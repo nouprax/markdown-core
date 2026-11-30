@@ -9,9 +9,13 @@ let package = Package(
     ],
     products: [.library(name: "MarkdownCore", targets: ["MarkdownCore"])],
     targets: [
-        // The Rust parser behind its C ABI, which
-        // scripts/build/create-swift-parser.sh builds before any Swift build.
-        .binaryTarget(name: "MarkdownCoreWire", path: "build/swift/MarkdownCoreWire.xcframework"),
+        // The Rust parser behind its C ABI: the tracked build of
+        // scripts/build/create-swift-parser.sh, which CI checks is the build
+        // of the Rust sources at every commit.
+        .binaryTarget(
+            name: "MarkdownCoreWire",
+            path: "packages/swift-markdown-core/MarkdownCoreWire.xcframework"
+        ),
         .target(
             name: "MarkdownCore",
             dependencies: ["MarkdownCoreWire"],

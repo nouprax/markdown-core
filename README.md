@@ -102,6 +102,10 @@ scripts/tools/run-gradle.sh :packages:kotlin-markdown-core:jvmJar
 pnpm --dir packages/es-markdown-core build
 ```
 
+After changing the Rust parser, rebuild the Swift package's tracked parser
+framework with `pnpm build:swift-parser` and commit it; CI checks that it is
+the build of the parser's sources.
+
 Run the parser's tests with `pnpm test:rust` and a binding's with its own
 entry point, such as `pnpm test:es-node`. See [testing](docs/architecture/testing.md)
 for all platform targets and conformance checks. `pnpm verify`

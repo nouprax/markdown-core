@@ -23,8 +23,9 @@ let package = Package(
     ],
     products: [.library(name: "MarkdownCore", targets: ["MarkdownCore"])],
     targets: [
-        // The Rust parser behind its C ABI, built by
-        // scripts/build/create-swift-parser.sh and copied into the archive.
+        // The Rust parser behind its C ABI: the tracked
+        // packages/swift-markdown-core/MarkdownCoreWire.xcframework, copied
+        // into the archive.
         .binaryTarget(name: "MarkdownCoreWire", path: "MarkdownCoreWire.xcframework"),
         .target(
             name: "MarkdownCore",

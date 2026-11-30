@@ -94,8 +94,15 @@ distinguishes package goldens from external oracle inputs and policies.
 ## Platform and IDE execution
 
 Cargo owns the parser's builds and tests. SwiftPM links the parser as the
-`MarkdownCoreWire` binary target that `scripts/build/create-swift-parser.sh`
-builds, and indexes only the binding's sources. Gradle imports actual
+`MarkdownCoreWire` binary target, the tracked
+`packages/swift-markdown-core/MarkdownCoreWire.xcframework`, so a SwiftPM
+consumer of the Git repository resolves it with no Rust toolchain. Its build is
+reproducible: `scripts/build/create-swift-parser.sh` cross-compiles the Apple
+targets with the pinned toolchain from any host, and `Test - Rust` runs it with
+`--check`, which fails unless the tracked framework is byte for byte the build
+of the commit's Rust sources. A change to the parser therefore commits the
+rebuilt framework with it (`pnpm build:swift-parser`). SwiftPM indexes only the
+binding's sources. Gradle imports actual
 Kotlin/KMP and Android runtime modules.
 
 Kotlin/Native IDE import can generate cinterop declarations from the wire header

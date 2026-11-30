@@ -1,0 +1,4 @@
+module MarkdownCoreWire {
+    header "markdown_core_wire.h"
+    export *
+}
