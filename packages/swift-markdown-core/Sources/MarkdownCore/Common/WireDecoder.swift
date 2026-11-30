@@ -264,10 +264,13 @@ struct WireDecoder {
         }
     }
 
-    // MARK: Nodes
-
     // swiftlint:enable cyclomatic_complexity function_body_length
+}
 
+// MARK: Nodes
+
+// The node-valued fields of the record in hand.
+extension WireDecoder {
     /// Claims the nodes of every node-valued field of the record in hand,
     /// whose counts sum to the nodes it takes off the top of the stack.
     private mutating func claim(_ counts: Int...) {
@@ -296,9 +299,12 @@ struct WireDecoder {
         claim(size)
         return take(size)
     }
+}
 
-    // MARK: Values
+// MARK: Values
 
+// The message's compound values: attributes, destinations and metadata.
+extension WireDecoder {
     private mutating func attributes() -> Attributes {
         let classes = list { $0.text() }
         let records = list { Record(name: $0.text(), value: $0.text()) }
