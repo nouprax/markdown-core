@@ -8,11 +8,17 @@
 //!   the end of its last (inline constructs look at the bytes next to a
 //!   chunk, never past a line ending; a line ending and the end of the
 //!   input are alike to them);
+//! * the bytes after those lines that the parse examined, and whether it
+//!   examined the end of the input: only the scan for a link label after
+//!   a shortcut reference reads past the host's lines, at most one label
+//!   long and never past a blank line;
 //! * where its chunks are, relative to its first chunk, and their columns;
 //! * the answers to the label questions it asked.
 //!
-//! So a host whose key is unchanged and whose recorded answers still hold
-//! takes its old result, moved to its new place, and is not parsed.
+//! So a host whose key is unchanged, whose following bytes match those it
+//! examined, and whose recorded answers still hold takes its old result,
+//! moved to its new place, and is not parsed. The key holds the host's own
+//! lines only, so all keys together hold about as many bytes as the text.
 
 use crate::event::{Content, Event, Kind, Link, Point};
 use crate::parser::{self, Asked, Known, LabelKind};
@@ -46,6 +52,10 @@ pub struct Host {
     pub base: (usize, usize),
     /// Its chunks, line endings excluded, in window coordinates.
     pub parts: Vec<(usize, usize)>,
+    /// The bytes after its lines that its parse examined.
+    pub tail: Arc<[u8]>,
+    /// Whether its parse examined the end of the input, right after `tail`.
+    pub ends: bool,
 }
 
 impl Host {
@@ -58,6 +68,18 @@ impl Host {
             };
             answer == asked.answer
         })
+    }
+
+    /// Whether the bytes after its lines, from `from` in `window`, are those
+    /// its parse examined.
+    fn follows(&self, window: &[u8], from: usize) -> bool {
+        let end = from + self.tail.len();
+        window.get(from..end) == Some(&self.tail[..]) && (!self.ends || end == window.len())
+    }
+
+    /// The bytes its key and tail hold.
+    pub fn key_bytes(&self) -> usize {
+        self.key.bytes.len() + self.tail.len()
     }
 
     /// The window range from its first chunk to its last.
@@ -93,6 +115,15 @@ fn line_end(byte: u8) -> bool {
     matches!(byte, b'\n' | b'\r')
 }
 
+/// Where the last line of a host ends, its line ending excluded.
+fn lines_end(events: &[Event], chain: &[usize], window: &[u8]) -> usize {
+    let mut end = events[chain[chain.len() - 1] + 1].point.index;
+    while end < window.len() && !line_end(window[end]) {
+        end += 1;
+    }
+    end
+}
+
 fn key(events: &[Event], chain: &[usize], window: &[u8]) -> HostKey {
     let base = &events[chain[0]].point;
     let mut points = Vec::with_capacity(chain.len() * 2);
@@ -110,32 +141,7 @@ fn key(events: &[Event], chain: &[usize], window: &[u8]) -> HostKey {
     while start > 0 && !line_end(window[start - 1]) {
         start -= 1;
     }
-    // On to the next blank line: inline constructs look ahead on the lines
-    // after the text up to there (a link label may close on them), never
-    // past it; the line endings before it are left out, so the end of the
-    // input and a blank line are alike.
-    let mut end = events[chain[chain.len() - 1] + 1].point.index;
-    loop {
-        while end < window.len() && !line_end(window[end]) {
-            end += 1;
-        }
-        let mut next = end;
-        if next < window.len() {
-            next += if window[next] == b'\r' && window.get(next + 1) == Some(&b'\n') {
-                2
-            } else {
-                1
-            };
-        }
-        let mut probe = next;
-        while probe < window.len() && matches!(window[probe], b'\t' | b' ') {
-            probe += 1;
-        }
-        if probe >= window.len() || line_end(window[probe]) {
-            break;
-        }
-        end = next;
-    }
+    let end = lines_end(events, chain, window);
     HostKey {
         content: events[chain[0]].link.as_ref().expect("a link").content,
         points,
@@ -154,7 +160,7 @@ fn parse(
     window: &[u8],
     definitions: Known<'_>,
     profile: Profile,
-) -> (Vec<Vec<Event>>, Vec<Asked>) {
+) -> (Vec<Vec<Event>>, Vec<Asked>, usize) {
     let content = events[chain[0]].link.as_ref().expect("a link").content;
     let mut alone = Vec::with_capacity(chain.len() * 2);
     for (number, &at) in chain.iter().enumerate() {
@@ -168,7 +174,7 @@ fn parse(
         alone.push(enter);
         alone.push(events[at + 1].clone());
     }
-    let asked = parser::inline(&mut alone, window, definitions, profile);
+    let (asked, reach) = parser::inline_read(&mut alone, window, definitions, profile);
     let ends: Vec<&Point> = chain.iter().map(|&at| &events[at + 1].point).collect();
     let mut slots = vec![vec![]; chain.len()];
     let mut slot = 0;
@@ -178,7 +184,7 @@ fn parse(
         }
         slots[slot].push(event);
     }
-    (slots, asked)
+    (slots, asked, reach)
 }
 
 /// Whether `point` is past `end`.
@@ -239,9 +245,12 @@ pub fn run(
                 (start, end)
             })
             .collect::<Vec<_>>();
+        let after = lines_end(block, chain, window);
         let hit = memo.get(&key).and_then(|list| {
             list.iter().find(|host| {
-                super::fault::get() == super::fault::Fault::StaleAnswers || host.holds(definitions)
+                host.follows(window, after)
+                    && (super::fault::get() == super::fault::Fault::StaleAnswers
+                        || host.holds(definitions))
             })
         });
         let host = if let Some(old) = hit {
@@ -264,15 +273,25 @@ pub fn run(
                 asked: old.asked.clone(),
                 base,
                 parts,
+                tail: old.tail.clone(),
+                ends: old.ends,
             }
         } else {
-            let (slots, asked) = parse(block, chain, window, definitions, profile);
+            let (slots, asked, reach) = parse(block, chain, window, definitions, profile);
             let host = Host {
                 key,
                 slots: Arc::new(slots),
                 asked: Arc::new(asked),
                 base,
                 parts,
+                // The line ending (or end) right after its lines is alike
+                // either way; only reads past it are dependencies.
+                tail: if reach > after + 1 {
+                    Arc::from(&window[after..reach.min(window.len())])
+                } else {
+                    Arc::from(&[][..])
+                },
+                ends: reach > after + 1 && reach > window.len(),
             };
             parsed.push(host.range());
             host

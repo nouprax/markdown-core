@@ -216,14 +216,20 @@ impl Text {
             return self.counts();
         }
         let (_, chunk, before) = self.locate(offset).expect("expected a chunk");
-        before.combine(&counts(&chunk.0[..offset - before.bytes]))
+        let at = offset - before.bytes;
+        let mut part = counts(&chunk.0[..at]);
+        // A CR whose LF is at `offset` ends no line yet: the counts count a
+        // CRLF at its LF (a chunk never splits one).
+        let bytes = chunk.0.as_bytes();
+        if at > 0 && bytes[at - 1] == b'\r' && bytes[at] == b'\n' {
+            part.lines -= 1;
+        }
+        before.combine(&part)
     }
 
     /// The line (from 0) and byte column of `offset`.
     pub fn line_column(&self, offset: usize) -> (usize, usize) {
         let line = self.counts_to(offset).lines;
-        // A CR right before `offset` whose LF is at `offset` ended no line
-        // yet; the counts count CRLF at its LF.
         let start = self.line_start(line);
         (line, offset - start)
     }
@@ -347,6 +353,16 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inside_crlf() {
+        let text = Text::new("a\r\nb");
+        assert_eq!(text.line_column(1), (0, 1));
+        assert_eq!(text.line_column(2), (0, 2));
+        assert_eq!(text.line_column(3), (1, 0));
+        assert_eq!(text.counts_to(2).lines, 0);
+        assert_eq!(text.counts_to(3).lines, 1);
+    }
 
     #[test]
     fn edits_lines_and_units() {

@@ -237,11 +237,22 @@ pub fn inline(
     definitions: Known<'_>,
     profile: Profile,
 ) -> Vec<Asked> {
+    inline_read(events, bytes, definitions, profile).0
+}
+
+/// [`inline`], also returning one past the furthest byte examined (the end
+/// of the input counts as the byte at `bytes.len()`).
+pub fn inline_read(
+    events: &mut Vec<Event>,
+    bytes: &[u8],
+    definitions: Known<'_>,
+    profile: Profile,
+) -> (Vec<Asked>, usize) {
     let parse_state = ParseState::new(bytes, definitions, false, profile);
     loop {
         let result = subtokenize(events, &parse_state, None);
         if result.done {
-            return parse_state.take_asked();
+            return (parse_state.take_asked(), parse_state.reach());
         }
     }
 }

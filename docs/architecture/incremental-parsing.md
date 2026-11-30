@@ -134,10 +134,13 @@ snapshot is published at the end, or nothing is.
    labels. The replaced pieces' contributions are withdrawn and the new ones
    added, under fresh order keys between the neighbours'.
 4. **Inline.** Each new piece parses its hosts with the new answers; a host
-   whose key (bytes from its first line start to the blank line after it,
-   chunk positions relative to its first chunk, columns) matches a host of a
-   replaced piece, and whose recorded answers still hold, takes that result
-   moved to its place.
+   whose key (bytes from its first line start to its last line end, chunk
+   positions relative to its first chunk, columns) matches a host of a
+   replaced piece, whose following bytes equal those that host's parse
+   examined past its lines (only `label_end::label_follows` reads there, at
+   most one label, recorded), and whose recorded answers still hold, takes
+   that result moved to its place. Keys hold each host's own lines, so all
+   keys together are about the text's size.
 5. **Remote owners.** For every label whose membership flipped, the retained
    pieces that asked it are inlined again (their own hosts as the memo, so
    only hosts whose answers changed are parsed). For every link label whose

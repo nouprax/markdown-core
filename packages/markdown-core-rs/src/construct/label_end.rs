@@ -558,7 +558,10 @@ fn reference_not_full(tokenizer: &mut Tokenizer, end: usize) -> State {
     // A shortcut reference is not followed by `[]` or a link label
     // (CommonMark 6.3): a `[` that opens no label leaves it one.
     let bytes = tokenizer.parse_state.bytes;
-    let after = if label_follows(bytes, tokenizer.point.index) {
+    let (follows, seen) = label_follows(bytes, tokenizer.point.index);
+    // The scan reads past the text's own lines: record how far.
+    tokenizer.parse_state.read(seen);
+    let after = if follows {
         StateName::LabelEnd(Step::Nok)
     } else {
         StateName::LabelEnd(Step::Ok { end })
@@ -575,13 +578,20 @@ fn reference_not_full(tokenizer: &mut Tokenizer, end: usize) -> State {
 ///
 /// A label is inline content: it never holds a blank line, which ends the
 /// text it would be in (and the segment, `construct::document`, so the scan
-/// reads nothing past the text's own segment).
-fn label_follows(bytes: &[u8], at: usize) -> bool {
+/// reads nothing past the text's own segment). Also returns the furthest
+/// byte examined, `bytes.len()` for the end.
+fn label_follows(bytes: &[u8], at: usize) -> (bool, usize) {
     let mut index = at + 1;
     let mut filled = false;
     // Characters before `index`: continuation bytes add none.
     let mut size = 0;
-    while index < bytes.len() && size <= LINK_REFERENCE_SIZE_MAX {
+    // The furthest byte examined; `bytes.len()` is the end.
+    let mut seen = at;
+    while size <= LINK_REFERENCE_SIZE_MAX {
+        if index >= bytes.len() {
+            return (false, seen.max(bytes.len()));
+        }
+        seen = seen.max(index);
         if bytes[index] & 0xC0 != 0x80 {
             size += 1;
         }
@@ -590,9 +600,12 @@ fn label_follows(bytes: &[u8], at: usize) -> bool {
                 filled = true;
                 index += 2;
             }
-            b'[' => return false,
-            b']' => return filled,
+            b'[' => return (false, seen),
+            b']' => return (filled, seen),
             b'\n' | b'\r' => {
+                if bytes[index] == b'\r' {
+                    seen = seen.max(index + 1);
+                }
                 index += if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
                     2
                 } else {
@@ -602,8 +615,9 @@ fn label_follows(bytes: &[u8], at: usize) -> bool {
                 while matches!(bytes.get(next), Some(b'\t' | b' ')) {
                     next += 1;
                 }
+                seen = seen.max(next);
                 if matches!(bytes.get(next), None | Some(b'\n' | b'\r')) {
-                    return false;
+                    return (false, seen);
                 }
             }
             b'\t' | b' ' => index += 1,
@@ -613,7 +627,7 @@ fn label_follows(bytes: &[u8], at: usize) -> bool {
             }
         }
     }
-    false
+    (false, seen)
 }
 
 /// Done, we found something.

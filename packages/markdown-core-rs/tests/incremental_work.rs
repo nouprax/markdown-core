@@ -67,3 +67,48 @@ fn ten_thousand() {
 fn hundred_thousand() {
     limits(100_000);
 }
+
+/// Headings on consecutive lines, no blank line between them: each one's
+/// inline memo key holds its own line, so all keys together hold about the
+/// text, not its square, and an edit parses one heading.
+#[test]
+fn close_headings() {
+    let count = 4_000;
+    let text = "# a [b]\n".repeat(count);
+    let profile = Profile::dialect();
+    let mut session = Session::open(&text, &profile);
+    let held = session.snapshot().host_key_bytes();
+    assert!(
+        held <= 2 * text.len(),
+        "{held} key bytes for {} bytes",
+        text.len()
+    );
+    let before = session.snapshot();
+    let at = text.len() / 2;
+    let applied = session
+        .edit(before.revision(), &[Edit::new(at..at, "# c\n")])
+        .unwrap();
+    assert!(applied.work.inline_hosts <= 2, "{:?}", applied.work);
+    assert!(applied.snapshot.host_key_bytes() <= 2 * (text.len() + 4));
+}
+
+/// A batch that moves a reference owner and changes its definition reports
+/// the owner at its old place and its new one, whatever key the reused
+/// segment now has.
+#[test]
+fn moved_owner() {
+    let source = "intro\n\n[x]\n\n[x]: /a\n\nend\n";
+    let profile = Profile::dialect();
+    let mut session = Session::open(source, &profile);
+    let before = session.snapshot();
+    let applied = session
+        .edit(
+            before.revision(),
+            &[Edit::new(0..1, "INTRO"), Edit::new(12..19, "[x]: /b")],
+        )
+        .unwrap();
+    let semantic = &applied.delta.semantic;
+    assert_eq!(semantic.len(), 1, "{semantic:?}");
+    assert_eq!(semantic[0].old, 7..12, "{semantic:?}");
+    assert_eq!(semantic[0].new, 11..16, "{semantic:?}");
+}

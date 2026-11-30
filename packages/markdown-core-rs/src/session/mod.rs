@@ -665,6 +665,15 @@ struct Mapped {
     new_end: usize,
 }
 
+/// The old offset of `at`, an offset of the new text outside every edit.
+fn mapped_back(mapped: &[Mapped], at: usize) -> usize {
+    let mut old = at;
+    for edit in mapped.iter().take_while(|edit| edit.new_end <= at) {
+        old = old + (edit.to - edit.from) - (edit.new_end - edit.new_start);
+    }
+    old
+}
+
 /// A run of old segments replaced by new ones.
 struct Replacement {
     /// Old segment indices.
@@ -1168,7 +1177,11 @@ fn transact(old: &State, edits: &[Edit], order: &[usize]) -> Applied {
         .filter_map(|(key, mut labels)| {
             let (_, new_start, piece) = state.piece_of(&key)?;
             let len = piece.body.len;
-            let old_start = old.piece_of(&key).map_or(new_start, |(_, start, _)| start);
+            // A reused body may have a new key (its neighbours changed); it
+            // lies outside every edit, so its old place maps back.
+            let old_start = old
+                .piece_of(&key)
+                .map_or_else(|| mapped_back(&mapped, new_start), |(_, start, _)| start);
             labels.sort();
             labels.dedup();
             Some(SemanticDelta {
@@ -1291,6 +1304,18 @@ impl Snapshot {
                 row
             })
             .collect()
+    }
+
+    /// How many bytes the inline memo keys of this snapshot hold, examined
+    /// tails included: about the text's length, never its square.
+    #[doc(hidden)]
+    pub fn host_key_bytes(&self) -> usize {
+        self.state
+            .pieces
+            .iter()
+            .flat_map(|piece| piece.body.hosts.iter())
+            .map(Host::key_bytes)
+            .sum()
     }
 
     /// How many nodes of this snapshot's segment tree and text rope are not

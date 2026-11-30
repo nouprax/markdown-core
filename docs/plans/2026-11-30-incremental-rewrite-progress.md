@@ -104,3 +104,25 @@ what is unfinished, and the next command. The newest stage is last.
 - Unfinished: the two open work items above.
 - Next: `cargo test --release` on the merged head; then bind `Session` in
   the C ABI if an editor consumer needs it.
+
+## Review follow-up (PR #531)
+
+- CI: rustfmt and prettier formatting; the recursion audit
+  (`scripts/tools/check-rust-recursion.mjs`) found new call cycles. Node
+  equality in `same_structure` now compares dumps; the session's bounded
+  cycles (AVL join and split, balanced build, key spreading, Tree drop,
+  Node clone) are recorded in `scripts/tools/rust-recursion.json`.
+- Review: an inline memo key copied the bytes to the next blank line, so
+  4 000 headings on consecutive lines held Θ(n²) key bytes. A key now holds
+  the host's own lines; `label_follows` records what it reads past them,
+  and a memo hit checks those bytes (`Host::tail`, `Host::ends`).
+  `tests/incremental_work.rs` `close_headings`: key bytes ≤ 2 × text.
+- Review: `Text::counts_to` at the LF of a CRLF counted the CR as a line
+  ending (`line_column` underflowed); fixed, unit test `inside_crlf`.
+- Review: a semantic delta for a reused body under a fresh key reported its
+  new range as the old one; the old start now maps back through the edits
+  (`mapped_back`); test `moved_owner` (failed before the fix).
+- Ran: `cargo test --release` → ok; `incremental_random -- --ignored` 100 ×
+  500 → ok, `HISTORY_SEEDS=5000..5400` → ok; `differential -- 11 30000` →
+  0 differ; clippy, fmt, recursion audit, linear cost, test topology, Swift
+  framework `--check` → ok.

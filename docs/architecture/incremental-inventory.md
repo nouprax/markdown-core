@@ -41,9 +41,12 @@ raw bytes past the cursor and record the furthest byte they examine (stage
 
 Inline helpers that read raw bytes (`attention::near`, `autolink_literal`,
 `citation::escaped`, `label_end::label_follows`, `topic`, `cross_link`) look
-back at most to the line start and ahead at most to the next blank line. The
-inline memo key covers exactly that span (`session/inline.rs`, `key`), and a
-line ending and the end of the input are alike to them.
+back at most to the line start and ahead at most to the next blank line; all
+but `label_follows` stop at the end of the host's own lines. The inline memo
+key covers the host's lines (`session/inline.rs`, `key`); `label_follows`
+records the bytes it examines past them, and a memo hit requires those bytes
+(and the end of the input, when examined) to be the same. A line ending and
+the end of the input right after the host's lines are alike to them.
 
 ## 3. Oracles and corpora
 
