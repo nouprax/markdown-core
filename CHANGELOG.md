@@ -23,6 +23,15 @@ Versioning for source packages and public API behavior.
   hit-test queries are unchanged. The incremental correctness set, the
   stream and completion benchmarks and their CI jobs go with them.
 
+- The Rust core has an editing session again (`markdown_core::session`,
+  Rust only): `Session::edit` takes a batch of edits to a revision and
+  answers with an immutable snapshot equal to a fresh parse of the new text,
+  a delta (text, blocks, remote owners) and work counters; a local edit
+  reparses its own blocks and shares the rest. The whole-document parse runs
+  the same segmented core. A shortcut reference followed by `[` whose `]`
+  comes only after a blank line is now a link
+  (`specs/incremental/ledger.md`, L2).
+
 - Parse fixes found by the random differential against the Rust parser: a
   callout right after a reference definition has its title; a backslash
   formula opener with no closer, `\\(` or `\\[`, is escaped as written (`\(`);
