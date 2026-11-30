@@ -528,7 +528,6 @@ internal object WireDecoder {
 
         private fun u32(): Long = little(take(Int.SIZE_BYTES), Int.SIZE_BYTES)
 
-
         private fun little(
             start: Int,
             size: Int,
