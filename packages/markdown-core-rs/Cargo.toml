@@ -15,9 +15,6 @@ version = "1.0.0"
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
-[dependencies]
-stacker = "0.1.25"
-
 [features]
 # Record which state machine steps run on which scalars, for the coverage
 # tools in scripts/correctness.

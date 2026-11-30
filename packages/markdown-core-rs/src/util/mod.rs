@@ -8,7 +8,6 @@ pub mod infer;
 pub mod properties;
 pub mod skip;
 pub mod slice;
-pub mod stack;
 #[rustfmt::skip]
 pub mod tables;
 pub mod classes;

@@ -4,7 +4,6 @@ use crate::ast::{
     Attributes, Bounds, Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode,
     Node, Note, Placement, Referent, Scalar, Status, Value,
 };
-use crate::util::stack::room;
 use core::fmt::Write;
 
 /// Dump `document`, parsed from `source`, as the canonical file tree.
@@ -92,34 +91,40 @@ impl Out {
         self.text.push('\n');
     }
 
-    fn entries(&mut self, connector: Option<bool>, entries: &[Row]) {
-        let saved = self.prefix.len();
-        match connector {
-            None => {}
-            Some(true) => self.prefix.push_str("    "),
-            Some(false) => self.prefix.push_str("│   "),
-        }
-        let count = entries.len();
-        for (index, entry) in entries.iter().enumerate() {
-            let last = Some(index + 1 == count);
-            match entry {
-                Row::Node(node) | Row::Note(node) => self.node(node, last),
-                Row::Group(name, nodes) => {
-                    self.line(last, &format!("{} children={}", name, nodes.len()));
-                    let inner: Vec<Row> = nodes.iter().map(Row::Node).collect();
-                    self.entries(last, &inner);
+    /// Print `node` and the tree under it, from a work list on the heap,
+    /// so no depth of the tree is depth of the call stack.
+    fn node(&mut self, node: &Node, connector: Option<bool>) {
+        let mut work = vec![Task::Row(Row::Node(node), connector)];
+        while let Some(task) = work.pop() {
+            let (row, connector) = match task {
+                Task::Cut(size) => {
+                    self.prefix.truncate(size);
+                    continue;
                 }
+                Task::Row(row, connector) => (row, connector),
+            };
+            let entries = match row {
+                Row::Node(node) | Row::Note(node) => self.node_line(node, connector),
+                Row::Group(name, nodes) => {
+                    self.line(connector, &format!("{} children={}", name, nodes.len()));
+                    nodes.iter().map(Row::Node).collect()
+                }
+            };
+            work.push(Task::Cut(self.prefix.len()));
+            match connector {
+                None => {}
+                Some(true) => self.prefix.push_str("    "),
+                Some(false) => self.prefix.push_str("│   "),
+            }
+            let count = entries.len();
+            for (index, entry) in entries.into_iter().enumerate().rev() {
+                work.push(Task::Row(entry, Some(index + 1 == count)));
             }
         }
-        self.prefix.truncate(saved);
     }
 
-    /// Print `node`, with room on the stack for its children.
-    fn node(&mut self, node: &Node, connector: Option<bool>) {
-        room(|| self.node_lines(node, connector));
-    }
-
-    fn node_lines(&mut self, node: &Node, connector: Option<bool>) {
+    /// Write the line of `node`; answer its child lines.
+    fn node_line<'a>(&mut self, node: &'a Node, connector: Option<bool>) -> Vec<Row<'a>> {
         let mut line = String::new();
         line.push_str(name(&node.kind));
         line.push_str(" scope=");
@@ -131,8 +136,15 @@ impl Out {
         let (count, entries) = fields(&mut line, &node.kind);
         let _ = write!(line, " children={count}");
         self.line(connector, &line);
-        self.entries(connector, &entries);
+        entries
     }
+}
+
+/// What the dump does next: print a row and the rows under it, or cut the
+/// prefix back to the size it had before a row's children.
+enum Task<'a> {
+    Row(Row<'a>, Option<bool>),
+    Cut(usize),
 }
 
 fn name(kind: &Kind) -> &'static str {

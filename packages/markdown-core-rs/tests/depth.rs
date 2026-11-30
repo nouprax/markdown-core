@@ -1,5 +1,6 @@
-//! No nesting depth overflows the stack: inputs nested 10 000 levels deep
-//! parse and drop on a thread with a 256 KiB stack, the default of a
+//! No nesting depth overflows the stack, which nothing grows (WebAssembly
+//! cannot): inputs nested 10 000 levels deep parse and drop on a thread with
+//! a 256 KiB stack, the default of a
 //! secondary thread on iOS being 512 KiB. The dump, whose lines indent with
 //! their depth, so that its size is square in it, prints a tree of 2 000.
 

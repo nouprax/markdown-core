@@ -1,7 +1,10 @@
 //! Turn events into the canonical AST.
 //!
-//! The walk is recursive over the event tree: a handler takes the index of an
-//! enter event and builds that token's node from the events up to its exit.
+//! A handler takes the index of an enter event and builds that token's node
+//! from the events up to its exit. No handler recurses: the nodes are built
+//! in the order their tokens exit, children before parents, and a handler
+//! takes each node it holds from those already built, so no depth of the
+//! input is depth of the call stack.
 //! Positions come from the events alone: a node's span is its token's, from
 //! its first byte that is no prefix of the containers around it.
 
@@ -10,7 +13,6 @@ use crate::ast::{
     Referent, Status,
 };
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
-use crate::util::stack::room;
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -19,10 +21,12 @@ use crate::util::{
     slice::{label, Position, Slice},
 };
 use core::str;
+use std::collections::HashMap;
 
 /// Build the document of `bytes` from its `events`.
 pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     let mut compiler = Compiler::new(events, bytes);
+    compiler.build();
     let content = compiler.block_range(0, events.len());
     let metadata = compiler.metadata().map(Box::new);
     Node::new(
@@ -52,6 +56,15 @@ struct Compiler<'a> {
     source: &'a str,
     /// The index of the exit of each enter event.
     exits: Vec<usize>,
+    /// The enter of the token around each enter event, `usize::MAX` for
+    /// none.
+    parents: Vec<usize>,
+    /// The nodes built and not yet taken by the node that holds them, by
+    /// the index of their enter event.
+    built: HashMap<usize, Node>,
+    /// The anchors list items take from their first paragraphs, by the
+    /// index of the item.
+    named: HashMap<usize, String>,
     /// Per event, back through the exits right before it and it: the
     /// first exit of a line ending, `usize::MAX` when an enter comes first.
     breaks: Vec<usize>,
@@ -101,11 +114,15 @@ fn between(name: Name) -> bool {
 impl<'a> Compiler<'a> {
     fn new(events: &'a [Event], bytes: &'a [u8]) -> Compiler<'a> {
         let mut exits = vec![0; events.len()];
-        let mut stack = vec![];
+        let mut parents = vec![usize::MAX; events.len()];
+        let mut stack: Vec<usize> = vec![];
         let mut holes = vec![];
         for (index, event) in events.iter().enumerate() {
             match event.kind {
-                EventKind::Enter => stack.push(index),
+                EventKind::Enter => {
+                    parents[index] = stack.last().copied().unwrap_or(usize::MAX);
+                    stack.push(index);
+                }
                 EventKind::Exit => {
                     let enter = stack.pop().expect("expected an enter for each exit");
                     exits[enter] = index;
@@ -170,6 +187,9 @@ impl<'a> Compiler<'a> {
             bytes,
             source: str::from_utf8(bytes).expect("expected text"),
             exits,
+            parents,
+            built: HashMap::new(),
+            named: HashMap::new(),
             breaks,
             ahead,
             holes,
@@ -178,6 +198,39 @@ impl<'a> Compiler<'a> {
             item_anchor: None,
             script: 0,
         }
+    }
+
+    /// Build every block and inline node in the order its token exits,
+    /// children before parents, each with the context the tokens around it
+    /// give: whether it is in a table cell's content, and in how many
+    /// superscripts and subscripts, in none past a note.
+    fn build(&mut self) {
+        let mut stack: Vec<(usize, bool, usize)> = vec![];
+        let (mut cell, mut script) = (false, 0);
+        for index in 0..self.events.len() {
+            if self.events[index].kind == EventKind::Enter {
+                stack.push((index, cell, script));
+                match self.name(index) {
+                    Name::TableCellText => cell = true,
+                    Name::SuperscriptText | Name::SubscriptText => script += 1,
+                    Name::Note => script = 0,
+                    _ => {}
+                }
+                continue;
+            }
+            let (enter, outer, scripts) = stack.pop().expect("expected an enter for each exit");
+            (cell, script) = (outer, scripts);
+            (self.cell, self.script) = (cell, script);
+            let node = match self.name(enter).role() {
+                Role::Block(_) => self.block_node(enter),
+                Role::Inline(_) => self.inline_node(enter),
+                Role::Space(_) | Role::Part => None,
+            };
+            if let Some(node) = node {
+                self.built.insert(enter, node);
+            }
+        }
+        (self.cell, self.script) = (false, 0);
     }
 
     fn name(&self, index: usize) -> Name {
@@ -447,9 +500,12 @@ impl<'a> Compiler<'a> {
         self.block_range(index + 1, self.exits[index])
     }
 
-    /// The block at `index`, with room on the stack for the blocks it holds.
+    /// The block at `index`: the node built for it.
     fn block(&mut self, index: usize) -> Option<Node> {
-        room(|| self.block_node(index))
+        match self.built.remove(&index) {
+            Some(node) => Some(node),
+            None => self.block_node(index),
+        }
     }
 
     fn block_node(&mut self, index: usize) -> Option<Node> {
@@ -701,9 +757,12 @@ impl<'a> Compiler<'a> {
         if let Some(identifier) = self.child(index, Name::BlockIdentifier) {
             let text = self.text(identifier);
             let id = text[1..text.len() - 1].to_string();
-            if self.item_paragraph == Some(index) {
-                self.item_paragraph = None;
-                self.item_anchor = Some(id);
+            let item = self.parents[index];
+            if item != usize::MAX
+                && self.name(item) == Name::ListItem
+                && self.item_first(item) == Some(index)
+            {
+                self.named.insert(item, id);
             } else if self.children(from, self.exits[index]).iter().all(|child| {
                 matches!(
                     self.name(*child),
@@ -1041,8 +1100,25 @@ impl<'a> Compiler<'a> {
         };
         let runs = Self::whole(self.lead(index), end);
         let status = self.status(index);
-        // The block identifier on the first line of its first paragraph names
-        // the item.
+        if let Some(first) = self.item_first(index) {
+            self.item_paragraph = Some(first);
+        }
+        // The anchor of an item around this one, which its first paragraph
+        // named before this item started, is that item's.
+        let held = self.item_anchor.take();
+        let content = self.block_content(index);
+        let mut node = Node::new(Kind::ListItem { status, content }, runs);
+        node.anchor = self
+            .item_anchor
+            .take()
+            .or_else(|| self.named.remove(&index));
+        self.item_anchor = held;
+        node
+    }
+
+    /// The first block of the list item at `index` when the block identifier
+    /// on the item's first line, in that block, names the item.
+    fn item_first(&self, index: usize) -> Option<usize> {
         let first = self
             .inside(index)
             .into_iter()
@@ -1056,17 +1132,10 @@ impl<'a> Compiler<'a> {
                 .child(first, Name::BlockIdentifier)
                 .is_some_and(|identifier| self.events[identifier].point.line == line);
             if named {
-                self.item_paragraph = Some(first);
+                return Some(first);
             }
         }
-        // The anchor of an item around this one, which its first paragraph
-        // named before this item started, is that item's.
-        let held = self.item_anchor.take();
-        let content = self.block_content(index);
-        let mut node = Node::new(Kind::ListItem { status, content }, runs);
-        node.anchor = self.item_anchor.take();
-        self.item_anchor = held;
-        node
+        None
     }
 
     /// Where the whitespace-only lines after the empty list item at `index`
@@ -1486,10 +1555,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The inline at `index`, with room on the stack for the inlines it
-    /// holds.
+    /// The inline at `index`: the node built for it.
     fn inline(&mut self, index: usize) -> Option<Node> {
-        room(|| self.inline_node(index))
+        match self.built.remove(&index) {
+            Some(node) => Some(node),
+            None => self.inline_node(index),
+        }
     }
 
     fn inline_node(&mut self, index: usize) -> Option<Node> {

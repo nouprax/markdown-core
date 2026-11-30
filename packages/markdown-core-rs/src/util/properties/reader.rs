@@ -19,9 +19,8 @@
 //! a name deeper than its collection opens a nested one, and a token
 //! shallower closes it; a value left out reads as an empty plain scalar.
 
-use crate::util::stack::room;
-
-/// The deepest nesting of collections, block and flow together.
+/// The deepest nesting of collections, block and flow together: a reader
+/// recurses once a level, so this also bounds its depth on the call stack.
 const DEPTH_MAX: usize = 1000;
 /// The most characters a simple name and the spaces after it may hold.
 const NAME_LIMIT: usize = 1024;
@@ -675,11 +674,6 @@ impl Reader<'_> {
     /// pair; in a mapping a node no `:` follows is a name whose value is
     /// left out.
     fn flow(&mut self) -> bool {
-        room(|| self.flow_node())
-    }
-
-    /// A flow node, as [`Self::flow`][], on the stack [`room`][] made.
-    fn flow_node(&mut self) -> bool {
         let map = is(self.peek(0), b'{');
         let close = if map {
             Token::MapClose
@@ -892,11 +886,6 @@ impl Reader<'_> {
     /// A block node at `at`, a token a pass reached, inside a block
     /// collection at column `indent` (`None` for a document’s root).
     fn block(&mut self, indent: Option<usize>, indentless: bool, index: &mut usize) -> Found {
-        room(|| self.block_node(indent, indentless, index))
-    }
-
-    /// A block node, as [`Self::block`][], on the stack [`room`][] made.
-    fn block_node(&mut self, indent: Option<usize>, indentless: bool, index: &mut usize) -> Found {
         let token = self.look();
         let at = self.column();
         *index = self.events.len();
