@@ -42,26 +42,28 @@ fixtures, then compatible defaults (marked as such in the difference ledger
 - **spec_expected**: `specs/incremental/targets.json`, the dialect fixtures;
   written by hand, never generated.
 - **legacy_observed**: the continuous parse of revision `120ddeb`
-  (`markdown_core::legacy`, test-only), the differential baseline.
+  (`markdown_core::oracle`, test-only; it shares the construct code, so a
+  ledger entry that changes a construct changes it too), the differential baseline.
 - **new_full_actual**: `Session::open(text).snapshot()`.
-- **incremental_actual**: the snapshot after `apply_edits`.
+- **incremental_actual**: the snapshot after `Session::edit`.
 
 ## 3. Components and ownership
 
 | Component | Where | Owns (sole writer) | Operations |
 | --- | --- | --- | --- |
-| `Session` / transaction | `session/mod.rs` | current `Snapshot`; the only publisher | `open`, `snapshot`, `apply_edits`, `reconfigure`; a failed batch publishes nothing |
-| `Text` (TextStore/PositionMap) | `session/text.rs` over `session/tree.rs` | persistent chunk tree with byte, line and UTF-16 summaries | O(log n) offset/line/UTF-16 lookup, slice, edit; unchanged chunks shared |
-| `Profile` (GrammarProfile) | `session/profile.rs` | compiled rule table, feature set, identity | built and validated once, read-only in a revision |
-| Driver (ParseDriver) | `session/driver.rs` | the private transaction: dirty intervals, replay queue, inline queue, counters | choose restart, replay, splice, schedule inline and semantic work, commit |
-| Block layer | `session/segment.rs`, `parser.rs` | the persistent sequence of segments: block events, read ranges, hosts | parse a segment from a clean boundary, cut at the next one |
-| Inline layer | `session/segment.rs` (`inline`) | per host: chunks, events, definition queries | parse the hosts of a segment, reuse identical hosts |
-| Dependency index | `session/index.rs` | label → defining segments; label → segments that asked | withdraw/add contributions, report labels whose answer changed |
-| Projection / change set | `session/mod.rs` | the AST of each segment (relative spans), `ChangeSet`, `Work` | blocks, node lookup, explicit `document()` materialization |
+| `Session` / transaction | `session/mod.rs` | the current `Snapshot`; the only publisher | `open`, `snapshot`, `edit`, `reprofile`; a refused batch publishes nothing |
+| `Text` | `session/text.rs` over `session/tree.rs` | persistent chunk tree (1 KiB chunks) with byte, line and UTF-16 measures | O(log n) offset, line and UTF-16 lookup, slice, edit; unchanged chunks shared |
+| `Profile` | `profile.rs`, `choice.rs` | the features that are off | `Profile::dialect()`, `without(feature)`; the choice driver skips the entries of a feature that is off |
+| Block phase | `session/phase.rs`, `parser.rs`, `construct/document.rs` | per piece: block events, length, reach, labels defined | parse a piece from a clean boundary to the next one, in a window |
+| Inline phase | `session/inline.rs` | per host: key, events per chunk, questions asked | parse the hosts of a piece; take a host from the memo when its key and answers hold |
+| Dependency index | `session/index.rs` (persistent maps, order keys), `session/mod.rs` | label → keys of defining pieces; (kind, label) → keys of asking pieces | withdraw and add contributions; membership flips and winner changes |
+| Projection | `session/mod.rs` | each piece's nodes (spans relative to it), `Delta`, `Work` | `blocks`, `node_at`, `host_parts`, `resolve`, `document()` on request |
 
-A segment is the unit of block replay, sharing and ownership. Each segment
-holds `Arc` bodies; a snapshot is a persistent tree of segments, so an old
-snapshot keeps its text, events, nodes and index after later edits.
+A piece (the code's name for a segment) is the unit of block replay, sharing
+and ownership. A snapshot is a persistent tree of pieces, each holding its
+body in an `Arc`, so an old snapshot keeps its text, events, nodes and index
+after later edits, and a new revision copies O(log n) tree nodes
+(`tests/incremental_work.rs` measures it).
 
 ## 4. Segments and the clean boundary
 
@@ -92,10 +94,15 @@ structural: both produce the same sequence of segments.
 Each segment records the bytes it **read**, `[lo, hi)`: from the line ending
 before its start (one byte of look-behind, which constructs that check the
 previous character see as they would in the whole text) to one past the last
-byte any step examined, the end of the input counting as a byte. Reads go
-through one accessor (`parser::Source`), so lookahead (the `ahead` scratch
-tokenizers, fence and comment scans, the boundary checks themselves) is
-recorded by construction. A segment's result is a function of those bytes:
+byte any step examined, the end of the input counting as a byte. Every byte
+the tokenizer is fed is recorded (`ParseState::read`, from
+`tokenizer::byte_action`), which covers the `ahead` scratch tokenizers and
+the boundary checks; the block constructs that look at raw bytes past the
+cursor (`definition_term::near` and its line end, `heading_atx`,
+`heading_setext::shaped`, `raw_flow::ticked`, `table::celless`,
+`block_identifier::end`) record the furthest byte they examine
+([inventory](incremental-inventory.md)). A segment's result is a function of
+those bytes:
 
 ```
 segment(text) = f(text[lo..hi])           (given a fresh start at its first byte)
@@ -103,108 +110,100 @@ segment(text) = f(text[lo..hi])           (given a fresh start at its first byte
 
 ## 5. The transaction
 
-`apply_edits(base, edits)` runs, in this order, on private state:
+`Session::edit(base, edits)` runs, in this order, on private state; the new
+snapshot is published at the end, or nothing is.
 
-1. **Validate and map.** `base` must be the current revision. Every range is
-   in the base text, on character boundaries; replacements may not overlap;
-   two insertions at one point, or an insertion on the boundary or inside of a
-   replacement of the same batch, are refused (merge them into one
-   replacement). The batch may be in any order. An empty batch, or one whose
-   every replacement equals the old bytes, returns the same revision, an
-   empty change set and zero work. Otherwise the text tree is edited (O(k log
-   n)), and an edit map old ↔ new is built (left affinity at a replacement's
-   start, right at its end).
-2. **Find the restart.** A segment is *touched* when an edit changes the
-   bytes it read: a replacement `[a, b)` with `a < hi && b > lo`, an insertion
-   at `a` with `lo < a < hi`. The tree keeps, per subtree, the furthest read
-   end, so the first touched segment is found in O(log n). Replay starts at
-   the first touched segment of each dirty interval; the segment before it is
-   untouched, so its cut, and thus the clean state at the restart, still
-   holds.
-3. **Replay.** Segments are parsed on the new text from the restart, each in
-   a window materialized from the text tree (doubling when a segment reads to
-   the window's end before it is cut). After each new segment ending at `t'`,
-   the driver checks the **splice condition**: an old segment starts at `t`
-   with `map(t) = t'`, and it and the segments after it up to the next touched
-   one are untouched. Then they are reused as they are (shared `Arc`), and
-   replay resumes at the next touched segment, so scattered edits keep their
-   own intervals and the untouched middle is never visited. A replayed
-   segment whose bytes and block events equal an old touched segment's takes
-   that segment's body (the previous paragraph whose read range reached the
-   edited line's first byte is the common case). Without a splice the replay
-   runs to the end of the input, with the reason recorded.
-4. **Definitions.** The block phase of a segment includes its content pass,
-   so its link and footnote definitions are known when it is cut. The index
-   withdraws the contributions of every removed segment and adds those of
-   every new one, and reports each label whose answer (defined or not, and
-   which definition wins) changed.
-5. **Remote owners.** Every retained segment whose hosts asked about a label
-   whose *membership* changed is queued for its inline phase again; one whose
-   label only changed its winner is reported as a semantic change (its tree
-   holds the label, `dest=reference(...)`, not the destination). This runs
-   once: inline parsing defines nothing, so no label changes again.
-6. **Inline.** Each new or queued segment parses its hosts with the new
-   definitions. A host whose chunks, columns and bytes equal those of a host
-   of the segment it replaces, and whose recorded questions get the same
-   answers, takes that host's events instead of being parsed.
-7. **Project and commit.** Each parsed segment compiles its nodes (spans
-   relative to the segment). The change set lists the text edits, the
-   replaced block ranges (old and new) and the semantic changes; positions
-   that only moved are not listed, the edit map describes them. The new
-   snapshot is published once.
+1. **Validate and map.** `base` must be the current revision; every range
+   must be in bounds and on character starts; sorted, two edits may not
+   overlap or meet at a point where one is an insertion. Replacements that
+   change nothing are dropped; a batch left empty returns the current
+   snapshot with an empty delta and zero work (E09).
+2. **Replay.** A piece is *touched* when an edit changes a byte of its read
+   range `[start - 1, start + reach)`. The tree's measure keeps the furthest
+   reach of every subtree, so the first touched piece is found in O(log n).
+   From its start, pieces are parsed in the new text, each in a window of the
+   rope (1 KiB past its start to a line end, doubled while the piece reads to
+   the window's end). After each new piece ending at `t'`, if `t'` lies
+   outside inserted text and its old position `t` starts an old piece that no
+   edit touches, the run splices: the old pieces from there on are kept.
+   Later edits start their own run, so scattered edits stay local. A new
+   piece whose bytes and block events equal those of the old piece at the
+   same place takes that piece's body (its own reach is kept on the piece:
+   bodies are shared, look-ahead is not).
+3. **Definitions.** The block phase reports each piece's link and footnote
+   labels. The replaced pieces' contributions are withdrawn and the new ones
+   added, under fresh order keys between the neighbours'.
+4. **Inline.** Each new piece parses its hosts with the new answers; a host
+   whose key (bytes from its first line start to the blank line after it,
+   chunk positions relative to its first chunk, columns) matches a host of a
+   replaced piece, and whose recorded answers still hold, takes that result
+   moved to its place.
+5. **Remote owners.** For every label whose membership flipped, the retained
+   pieces that asked it are inlined again (their own hosts as the memo, so
+   only hosts whose answers changed are parsed). For every link label whose
+   winning definition changed (destination or title), the retained pieces
+   that asked it are reported. Both are `Delta::semantic` entries.
+6. **Commit.** The pieces are spliced right to left; the block deltas leave
+   out reused ends; the revision advances by one.
 
-Every step is counted (`Work`): bytes read by block and inline steps, lines
-replayed, segments replayed/reused/taken, hosts parsed/reused, index updates,
-remote owners, windows materialized, full parses and fallback reasons.
+`Work` counts what ran: full parses and their reasons, block lines parsed
+(window retries included), inline hosts parsed and their ranges.
 
-## 6. Rules and the profile
+## 6. The profile
 
-A rule is a construct of the existing tokenizer: its states, its `Starts`
-bytes, its position in the flow, text or string choice list. The profile
-owns those lists: each entry carries a `RuleId`, its family and the feature
-that contributes it, and the profile compiles the enabled entries in their
-frozen order into the dispatch tables, together with the data stops of text
-and string. A feature that is off removes all of its entries at once, in
-every list. Building a profile rejects duplicate ids, a missing feature and an
-order that disagrees with the precedence written in
-`docs/specs/dialect/conflicts.md`. A rule can be registered with its own step
-function (`StateName::Rule`) and needs no change to the driver, the segment
-cut or the invalidation (`tests/incremental_rules.rs`).
+A feature is a set of entries in the choice lists of flow, text and string
+(`choice.rs`). `choice::feature(step)` names the feature of an entry, and the
+driver skips the entries of a feature the parse's profile has off, so the
+bytes they would start fall to the next entries and to data: the base
+grammar, with no other change. Only cross links are a feature today
+(`Feature::CrossLinks`, P01). `Session::reprofile` parses the text again
+with the new profile, a full parse counted with the reason `ProfileChanged`.
 
-Rules that look back across blank lines declare a line predicate in the
-profile; it is the only rule-specific input of the block driver.
+Not built, against the plan of stage 0: a `RuleId` per entry with families,
+a validated registration step and `StateName::Rule` for rules registered from
+outside. The gating above is the whole profile mechanism
+([progress record](../plans/2026-11-30-incremental-rewrite-progress.md)).
 
 ## 7. Positions
 
 Internal coordinates are UTF-8 byte offsets, half-open. Lines end at LF, CR
-or CRLF. Nodes inside a segment store spans relative to the segment start;
-`Snapshot::blocks` and `node_at` add the segment's start, which the segment
-tree yields in O(log n). `document()` builds the canonical AST with absolute
-spans in O(n), on request only. UTF-16 offsets convert through the text
-tree's summary in O(log n).
+or CRLF, and a chunk of the rope never splits a character or a CRLF. Nodes
+inside a piece store spans relative to the piece start; `Snapshot::blocks`
+and `node_at` add the piece's start, which the tree yields in O(log n).
+`document()` builds the canonical AST with absolute spans in O(n), once per
+snapshot, on request. UTF-16 offsets convert through the rope's measure in
+O(log n) (`Text::utf16_of`, `offset_of_utf16`).
 
 ## 8. API and errors
 
 ```rust
+use markdown_core::session::{Edit, Profile, Session};
 let mut session = Session::open(text, &Profile::dialect());
-let snapshot: Snapshot = session.snapshot();          // cheap, immutable, Send + Sync
-let applied = session.apply_edits(snapshot.revision(), &[Edit::new(3..6, "猫咪")])?;
-applied.snapshot; applied.changes; applied.work;
+let snapshot = session.snapshot();               // cheap, immutable, Send + Sync
+let applied = session.edit(snapshot.revision(), &[Edit::new(3..6, "猫咪")])?;
+applied.snapshot; applied.delta; applied.work;
 ```
 
-`EditError` is `StaleRevision`, `OutOfBounds`, `NotCharBoundary` or
-`Overlap`, each naming the offending edit. A refused batch leaves the
-session, its revision and every snapshot as they were. `parse(source)` and
-`wire::parse` run `Session::open` and materialize the document.
+`EditError` is `StaleRevision`, `OutOfBounds`, `InsideChar` (code
+`NotCharBoundary`) or `Overlap`, each naming the offending edit. A refused
+batch leaves the session, its revision and every snapshot as they were.
+
+`markdown_core::parse` and `wire::parse` (and through it the C ABI the
+Swift, Kotlin and ES bindings call) run the segmented parse of a session's
+open with nothing kept for later edits (`session::parse`). The continuous
+parse is `markdown_core::oracle::parse`, which only tests and examples call.
+The names follow the crate's rule that identifiers hold no `g`, `j` or `y`
+(`tests/names.rs`): `edit`, `reprofile`, `host_parts`, `Delta`, pieces.
 
 ## 9. Evidence
 
-| Gate | Test |
+| Gate | Test or tool |
 | --- | --- |
-| Target cases E01–E09, P01 | `tests/incremental_targets.rs` over `specs/incremental/targets.json` |
-| Three-way equality on fixtures | `tests/incremental_equivalence.rs` (legacy ↔ new full on every fixture; new full ↔ incremental after every edit of scripted histories) |
-| Random histories | `tests/incremental_random.rs` (20 seeds × 100 steps in CI; `INCREMENTAL_SEEDS` / `INCREMENTAL_STEPS` for long runs) |
-| Work gates | `tests/incremental_work.rs` (1k/10k/100k paragraphs, first/middle/last, two far edits) |
-| Rule registration | `tests/incremental_rules.rs` |
-| Timing | `examples/incremental_bench.rs` |
-| Fault injection | `scripts/correctness/incremental-faults.sh` |
+| Target cases E01–E09, P01 | `tests/incremental_cases.rs` over `specs/incremental/targets.json` |
+| Three-way equality on the fixtures | `tests/incremental_equivalence.rs`: oracle ↔ `parse` ↔ open on 4199 examples; open ↔ incremental after 35 441 scripted edits |
+| Random histories | `tests/incremental_random.rs`: 20 seeds × 100 steps; `--ignored` 100 × 500 (`HISTORY_SEEDS=a..b` for others), each step checked against a fresh open and the oracle |
+| Random differential of the one-shot parse | `examples/differential.rs` |
+| Work gates (D) | `tests/incremental_work.rs`: 1k, 10k, 100k paragraphs |
+| Timing (E) | `examples/bench.rs` |
+| Fault injection (G) | `tests/incremental_faults.rs` |
+| Reproduce one edit | `examples/rerun.rs` |
