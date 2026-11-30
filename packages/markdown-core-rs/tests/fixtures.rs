@@ -1,10 +1,10 @@
-//! Every example of the C package's correctness fixtures
-//! (`packages/markdown-core/tests/fixtures/*.txt`) must dump exactly as its
+//! Every example of the shared correctness fixtures
+//! (`specs/fixtures/*.txt`) must dump exactly as its
 //! reviewed expected block.
 //!
 //! An example listed in `tests/departures.txt`, where this parser follows
-//! the letter of the CommonMark spec and C does not, dumps as the entry
-//! there says instead.
+//! the letter of the CommonMark spec and the C-era expectation does not,
+//! dumps as the entry there says instead.
 //!
 //! `FIXTURES_SHOW=N` prints the first N differences; `FIXTURES_ONLY=name`
 //! runs one fixture file; `FIXTURES_EXAMPLE=N` runs one example of it.
@@ -26,7 +26,7 @@ fn ended(markdown: &str) -> &str {
     markdown.strip_suffix("\u{2403}\n").unwrap_or(markdown)
 }
 
-/// The examples of a fixture file, as the C loader reads them.
+/// The examples of a fixture file.
 fn load(text: &str) -> Vec<Example> {
     let mut examples = vec![];
     let mut state = 0;
@@ -102,7 +102,7 @@ fn departures() -> BTreeMap<(String, usize), String> {
 
 #[test]
 fn fixtures() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../markdown-core/tests/fixtures");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/fixtures");
     let show: usize = env::var("FIXTURES_SHOW")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -112,7 +112,7 @@ fn fixtures() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok());
     let mut names: Vec<String> = fs::read_dir(&directory)
-        .expect("expected the C fixtures")
+        .expect("expected the fixtures")
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().into_string().ok()?;
             name.ends_with(".txt").then_some(name)
@@ -176,9 +176,9 @@ fn fixtures() {
 /// left out).
 #[test]
 fn returns() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../markdown-core/tests/fixtures");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/fixtures");
     let mut names: Vec<String> = fs::read_dir(&directory)
-        .expect("expected the C fixtures")
+        .expect("expected the fixtures")
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().into_string().ok()?;
             name.ends_with(".txt").then_some(name)

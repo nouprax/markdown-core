@@ -63,6 +63,6 @@ where available.
 
 These are external oracle policies, not copies of Markdown Core's expected
 output. Product-owned golden AST dumps remain solely in
-`packages/markdown-core/tests/fixtures/`, and cross-binding contract fixtures
+`specs/fixtures/`, and cross-binding contract fixtures
 remain solely in `specs/canonical-ast/`. Root-level `.txt` golden mirrors are
 forbidden here by `scripts/audit/check-test-topology.sh`.

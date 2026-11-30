@@ -1,10 +1,16 @@
 # Changelog
 
 All notable release changes are recorded here. Markdown Core follows Semantic
-Versioning for source packages and public API behavior; the C binary ABI is not
-promised to remain compatible between releases.
+Versioning for source packages and public API behavior.
 
 ## 3.0.0 - unreleased
+
+- One Rust parser (`packages/markdown-core-rs`) replaces the C engine. Swift,
+  Kotlin and ES decode the one message it produces; the C library, its CMake
+  package, CLI, header and pkg-config files are no longer published. Each node
+  has one `span` (absolute UTF-8 byte offsets) in place of `extent` and
+  `runs`, and `scope(of:in:)` answers one scope. Parsing has no depth limit on
+  any platform.
 
 - Only the whole-document parse remains. The incremental session is removed
   from C and all three bindings, with its streaming steps (new, append,

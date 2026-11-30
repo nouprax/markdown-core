@@ -178,7 +178,7 @@
         {
             "id": "image-dimensions",
             "input": "![img\f|20x30](/x)\n",
-            "note": "packages/markdown-core/tests/fixtures/regression.txt: a form feed before the pipe is no space, tab or line ending, so `20x30` is the image's dimensions; cmark keeps it in the alt text."
+            "note": "specs/fixtures/regression.txt: a form feed before the pipe is no space, tab or line ending, so `20x30` is the image's dimensions; cmark keeps it in the alt text."
         },
         {
             "id": "spec-text-whitespace",
@@ -298,21 +298,21 @@
             "note": "The corpus comes from the same immutable cmark commit as the reference binary."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/regression.txt",
+            "file": "specs/fixtures/regression.txt",
             "selection": "untagged",
             "note": "Only regressions with no extension tag belong to the CommonMark language."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/punctuation.txt",
+            "file": "specs/fixtures/punctuation.txt",
             "note": "The inputs of cmark's smart_punct.txt, compared without `--smart` on either side: the dialect has no smart punctuation, so quotation marks, hyphen runs, and periods are stored as written and the two parsers agree byte for byte."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/dialect-comments.txt",
+            "file": "specs/fixtures/dialect-comments.txt",
             "selection": "untagged",
             "note": "The comments module's HTML-comment examples: cmark owns the token and block boundaries, and the `html-comment-node` projection states the one model difference. The module's `%%` examples carry the `comment` tag; that syntax is Obsidian's, judged by remark-obsidian and the product fixtures, and cmark has no opinion on it."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/dialect-links-and-images.txt",
+            "file": "specs/fixtures/dialect-links-and-images.txt",
             "selection": "commonmark-sections",
             "note": "The links-and-images module: cmark owns inherited link and image grammar; O9 dimension suffixes are registered exact-input differences. The GFM autolink section is judged by cmark-gfm."
         }

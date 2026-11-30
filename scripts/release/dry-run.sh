@@ -14,7 +14,6 @@ mkdir -p "$output/artifacts"
 cd "$root"
 
 node scripts/release/check-version.mjs
-scripts/release/stage-c.sh "$output/c"
 scripts/release/check-swift-source-archive.sh "$output/swift"
 scripts/release/stage-npm.sh "$output/npm"
 scripts/release/stage-maven-publications.sh "$output/maven" host
@@ -22,7 +21,7 @@ scripts/release/sign-maven-publications.sh "$output/maven/repository" --ephemera
 scripts/conformance/check-kotlin-consumers.sh --repository "$output/maven/repository"
 node scripts/audit/check-maven-publications.mjs "$output/maven/repository" --signed
 
-find "$output/c" "$output/swift" "$output/npm" -maxdepth 1 -type f \
+find "$output/swift" "$output/npm" -maxdepth 1 -type f \
     -exec cp {} "$output/artifacts" \;
 scripts/release/create-checksums.sh "$output/artifacts"
 

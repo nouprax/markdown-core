@@ -1587,7 +1587,7 @@ test("api: every node's span lies in the source, and its scope is computed from 
     const source =
         "# Heading\n\n> Quote *a\n> b*\n\n- [x] task ^[note]\n\n| a | b |\n| - | - |\n| c | d |\n\n" +
         ":::container[Title]{kind=demo}\nBody\n:::\n\n> [!note] T *u*\n> body\n\nTerm\n: body\n";
-    const length = new TextEncoder().encode(source).length;
+    const length = Buffer.byteLength(source, "utf8");
     for (const unit of ["utf8", "utf16"]) {
         const document = Document.parse(source, { unit });
         let count = 0;

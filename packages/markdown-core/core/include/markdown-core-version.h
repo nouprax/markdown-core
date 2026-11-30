@@ -1,7 +1,0 @@
-#ifndef MARKDOWN_CORE_VERSION_H
-#define MARKDOWN_CORE_VERSION_H
-
-#define MARKDOWN_CORE_VERSION ((3 << 16) | (0 << 8) | 0)
-#define MARKDOWN_CORE_VERSION_STRING "3.0.0"
-
-#endif

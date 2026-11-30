@@ -14,21 +14,19 @@ that source of truth. The versions below were reviewed on 2026-11-22.
 | Kotlin Gradle plugin | 2.4.21 | Stable bug-fix release |
 | Kotlin source/API and stdlib | 2.2 / 2.2.21 | Deliberate consumer compatibility floor; independent of the build plugin |
 | Gradle daemon JDK / JVM bytecode | 26 / 17 | JDK 26 runs the build; published JVM code remains Java 17 compatible |
-| Android NDK / CMake | 28.2.13676358 / 3.22.1 | AGP-tested NDK and reproducible Android native build tool |
+| Android NDK / CMake | 28.2.13676358 / 3.22.1 | AGP-tested NDK and the build tool for the Kotlin JNI adapters |
 | Xcode / Swift | 26.6 / 6.3.3 | Xcode is selected exactly in Apple CI jobs |
 | Swift tools / deployment | 6.3 / iOS 26, macOS 26 | Applies to root, release, and consumer manifests |
 | Node.js / pnpm | 26.12.1 / 11.28.7 | Exact local, CI, and cloud-image versions |
-| Emscripten | 6.0.9 | emsdk release tag and immutable emsdk commit are paired |
 | Maven | 3.9.16 | Maven 3 GA line; Maven 4 remains prerelease |
-| clang-format / cmake-format | 23.1.3 / 0.6.13 | Repository-managed, hash-locked formatting tools |
 | SwiftLint | 0.65.1 | Release assets are selected per host and verified by SHA-256 |
-| Rust (rustc, rustfmt, clippy) | 1.97.0 | `packages/markdown-core-rs/rust-toolchain.toml` pins the toolchain that builds, formats and lints the Rust core; the crate itself supports Rust 1.88 (`rust-version`) |
+| Rust (rustc, rustfmt, clippy) | 1.97.0 | `packages/markdown-core-rs/rust-toolchain.toml` pins the toolchain that builds, formats and lints the parser for every target (wasm32 for ES, Android ABIs, Apple and Linux hosts); the crate itself supports Rust 1.88 (`rust-version`) |
 
 Android API 37 is still a preview SDK, so the production contract remains API
 36. Preview SDKs and release candidates are not adopted merely because they
-have a higher version number. The Android CMake pin is intentionally the
-reproducible SDK package used by the JNI build; the host CMake requirement
-remains the lower compatibility floor declared by the CMake project.
+have a higher version number. The Android CMake pin is the reproducible SDK
+package that builds the JNI adapters; on the host, those adapters need CMake 3.21
+or later.
 
 Kotlin 2.4.21's published compatibility table does not yet classify Gradle
 9.7.1 and AGP 9.5.2 as fully supported. This repository treats that as an

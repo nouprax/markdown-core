@@ -5,5 +5,5 @@
         "dockerfile": "Dockerfile",
         "context": ".."
     },
-    "install": "scripts/tools/setup-environment.sh --install emscripten dependencies tools && scripts/tools/setup-environment.sh --check core node java wrappers android emscripten dependencies tools"
+    "install": "scripts/tools/setup-environment.sh --install rust dependencies tools && scripts/tools/setup-environment.sh --check core node java wrappers android rust dependencies tools"
 }

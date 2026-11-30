@@ -4,7 +4,7 @@
  *
  * `docs/specs/canonical-ast.json` is THE contract: kind, fields in canonical
  * order, types, nullability. Platforms then declare the same definition again
- * in their own language, because a Swift `Heading` cannot be produced by a C
+ * in their own language, because a Swift `Heading` cannot be produced by a Rust
  * function and neither can a Kotlin one or a TypeScript one. Those
  * declarations are not duplication to be removed; they are the projection
  * layer, and the layer's whole job is to DEFINE the shape and INITIALIZE it.
@@ -22,7 +22,7 @@
  * so the two cannot drift apart.
  *
  * KIND LISTS ARE NOT CHECKED HERE. Every table that enumerates the kinds -- the
- * C enums, dispatch and name tables, the Kotlin and ES wire kinds -- is generated
+ * Swift, Kotlin and ES kind enums -- is generated
  * from the contract by scripts/tools/generate-node-kinds.mjs, whose --check
  * gates staleness. The consumers written by hand over those generated lists
  * (the Kotlin wire decoder's `when`, the ES decoder's switch, the ES walker and
@@ -158,13 +158,6 @@ function projection({ label, directories, declaration, field, optional }) {
     return { label, fieldsOf };
 }
 
-/** SCREAMING_SNAKE for a PascalCase kind: `HTMLBlock` -> `HTML_BLOCK`. */
-const snake = (kind) =>
-    kind
-        .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-        .toUpperCase();
-
 /** Every kind named by one file, in the order it names them. */
 function namedKinds(relative, pattern, transform = (m) => m[1]) {
     const text = read(relative);
@@ -222,17 +215,6 @@ const dumpedInherited = contract.inheritedFields
 
 let failed = false;
 
-{
-    const source = read("packages/markdown-core/elements/ast.c");
-    const start = source.lastIndexOf("static void dump_node(");
-    const prefix = source.slice(start, source.indexOf("dump_fields(buffer, node, kind)", start));
-    const fields = [...prefix.matchAll(/buffer_cstr\(buffer, " ([A-Za-z]+)=/g)].map((match) => match[1]);
-    if (fields.join(",") !== dumpedInherited.join(",")) {
-        console.error("C dump inherited field order differs from the contract");
-        failed = true;
-    }
-}
-
 // The prose's table is a second copy of the contract, in order.
 {
     const prose = proseDefinition();
@@ -265,18 +247,6 @@ const kindSurfaces = [
             .filter((name) => kinds.has(name))
     },
     {
-        label: "MCB3 wire encoder",
-        expect: [...kinds.keys()].map(snake),
-        actual: [
-            ...new Set(
-                namedKinds(
-                    "packages/markdown-core/wire/markdown_core_wire.c",
-                    /^\s{4}case MARKDOWN_CORE_KIND_([A-Z_]+):/gm
-                )
-            )
-        ].filter((name) => name !== "NONE")
-    },
-    {
         label: "Swift markup walker",
         expect: [...kinds.keys()],
         actual: namedKinds(
@@ -301,53 +271,6 @@ for (const { label, expect, actual } of kindSurfaces) {
     if (extra.length) {
         console.error(`${label}: names ${extra.join(", ")}, which the contract does not`);
         failed = true;
-    }
-}
-
-/* The C dump prints every scalar field the contract gives a kind. Its
- * per-kind dump dispatch nests structural children and any explicitly chosen
- * node-valued fields as graphical descendants. `children=` still counts only
- * structural children; in particular, a directive may visually nest its
- * `label` field without counting or exposing that field as a child. */
-{
-    const source = read("packages/markdown-core/elements/ast.c");
-    const body = source.slice(source.indexOf("static void dump_fields"));
-    const arms = new Map();
-    let pending = [];
-    for (const line of body.slice(0, body.indexOf("\n}\n")).split("\n")) {
-        const label = /case MARKDOWN_CORE_KIND_([A-Z_]+):/.exec(line);
-        if (label) {
-            pending.push(label[1]);
-            continue;
-        }
-        for (const literal of line.matchAll(/"([^"]*)"/g)) {
-            for (const field of literal[1].matchAll(/([a-zA-Z_]+)=/g)) {
-                for (const kind of pending) arms.set(kind, [...(arms.get(kind) ?? []), field[1]]);
-            }
-        }
-        if (/^\s+break;/.test(line)) pending = [];
-    }
-    for (const [kind, fields] of kinds) {
-        const expected = contract.kinds
-            .find((entry) => entry.name === kind)
-            .fields.filter((field) => !structural(field))
-            .map((field) => field.name);
-        const printed = arms.get(snake(kind)) ?? [];
-        const missing = expected.filter((field) => !printed.includes(field));
-        if (missing.length) {
-            console.error(`C dump: ${kind} never prints ${missing.join(", ")}`);
-            failed = true;
-        }
-        // BOTH WAYS. The models may carry members the contract does not name --
-        // `dump`, an initializer -- so their check is one-directional.
-        // The dump's line has no such slack: every `name=` on it is a contract
-        // field or it is a field the contract deleted and nobody removed.
-        const extra = printed.filter((field) => !expected.includes(field));
-        if (extra.length) {
-            console.error(`C dump: ${kind} prints ${extra.join(", ")}, which the contract does not give it`);
-            failed = true;
-        }
-        void fields;
     }
 }
 
@@ -439,6 +362,6 @@ if (failed) {
 }
 console.log(
     `AST-projection audit passed: ${String(kinds.size)} kinds over ` +
-        `${String(kindSurfaces.length)} surfaces, the C dump's fields, the prose tables, the dump grammar, and ` +
+        `${String(kindSurfaces.length)} surfaces, the prose tables, the dump grammar, and ` +
         `${String(modelProjections.length)} models.`
 );

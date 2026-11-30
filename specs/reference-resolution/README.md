@@ -32,5 +32,4 @@ values from that node alone.
 Headings declare reference labels too. Explicit definitions take priority, so
 a label resolves to a heading only when no `Reference` states it. Forward
 references, references inside headings, and references in owned fields all
-use the same lookup. See the
-[lifecycle and complexity argument](../../docs/architecture/heading-resolution.md).
+use the same lookup.

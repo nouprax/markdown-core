@@ -38,7 +38,7 @@ duplicate/stale exceptions, changed digests, and exceptions that now agree.
 
 The complete input list has a reviewed SHA-256 digest in `deltas.json`.
 Product AST expectations live separately in
-`packages/markdown-core/tests/fixtures/dialect-insertion.txt`; shared binding
+`specs/fixtures/dialect-insertion.txt`; shared binding
 expectations live in `specs/canonical-ast/insertion.ast`.
 
 ## Upgrade evidence

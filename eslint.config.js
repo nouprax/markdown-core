@@ -14,7 +14,8 @@ export default defineConfig(
         "**/coverage/**",
         "**/dist/**",
         "**/generated/**",
-        "**/node_modules/**"
+        "**/node_modules/**",
+        "**/target/**"
     ]),
     eslint.configs.recommended,
     tseslint.configs.recommendedTypeChecked,

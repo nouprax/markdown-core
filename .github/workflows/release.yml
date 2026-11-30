@@ -53,30 +53,6 @@ jobs:
             contents: read
         uses: ./.github/workflows/ci.yml
 
-    c-artifacts:
-        name: Build Release - C / ${{ matrix.label }}
-        needs: quality
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      label: Linux
-                      artifact-label: ubuntu-latest
-                    - os: macos-26
-                      label: macOS
-                      artifact-label: macos-26
-        runs-on: ${{ matrix.os }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build and audit C release artifact
-              run: scripts/release/stage-c.sh build/release-c
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: release-c-${{ matrix.artifact-label }}
-                  path: build/release-c/*.tar.gz
-                  if-no-files-found: error
-
     swift-source:
         name: Build Release - Swift / Product Source
         needs: quality
@@ -111,12 +87,11 @@ jobs:
               with:
                   run_install: false
                   version: 11.28.7
-            - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
-              with:
-                  version: 6.0.9
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - run: pnpm install --frozen-lockfile
             - name: Check prepared npm release environment
-              run: scripts/tools/setup-environment.sh --check node emscripten dependencies
+              run: scripts/tools/setup-environment.sh --check node rust dependencies
             - name: Build, pack, and run the npm artifact consumer
               run: scripts/release/stage-npm.sh build/release-npm
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -133,6 +108,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   distribution: temurin
@@ -167,6 +144,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   distribution: temurin
@@ -192,6 +171,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
               with:
                   node-version: 26.12.1
@@ -239,17 +220,16 @@ jobs:
     release-artifacts-ready:
         name: Release Artifacts - Ready
         if: ${{ github.event_name == 'push' && always() }}
-        needs: [c-artifacts, swift-source, npm-package, maven-assemble]
+        needs: [swift-source, npm-package, maven-assemble]
         runs-on: ubuntu-latest
         steps:
             - name: Require every audited release artifact
               env:
-                  C: ${{ needs['c-artifacts'].result }}
                   SWIFT: ${{ needs['swift-source'].result }}
                   NPM: ${{ needs['npm-package'].result }}
                   MAVEN: ${{ needs['maven-assemble'].result }}
               run: |
-                  for result in "$C" "$SWIFT" "$NPM" "$MAVEN"; do
+                  for result in "$SWIFT" "$NPM" "$MAVEN"; do
                       test "$result" = success
                   done
 
@@ -334,7 +314,7 @@ jobs:
 
     github-release:
         name: Publish Release - GitHub
-        needs: [c-artifacts, swift-source, npm-publish, maven-publish]
+        needs: [swift-source, npm-publish, maven-publish]
         runs-on: ubuntu-latest
         environment: release
         permissions:
@@ -343,11 +323,6 @@ jobs:
             attestations: write
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              with:
-                  pattern: release-c-*
-                  path: release-files
-                  merge-multiple: true
             - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-swift-source
@@ -436,8 +411,6 @@ jobs:
               run: |
                   mkdir -p release-npm release-files
                   gh run download "$SOURCE_RUN_ID" --name release-npm-package --dir release-npm
-                  gh run download "$SOURCE_RUN_ID" --name release-c-ubuntu-latest --dir release-files
-                  gh run download "$SOURCE_RUN_ID" --name release-c-macos-26 --dir release-files
                   gh run download "$SOURCE_RUN_ID" --name release-swift-source --dir release-files
                   gh run download "$SOURCE_RUN_ID" --name release-maven-central --dir release-files
                   cp release-npm/*.tgz release-files/

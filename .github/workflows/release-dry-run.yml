@@ -40,30 +40,6 @@ jobs:
                   test -z "${MAVEN_SIGNING_KEY:-}"
                   test -z "${MAVEN_SIGNING_PASSWORD:-}"
 
-    c-artifacts:
-        name: Build Release - C / ${{ matrix.label }} · Dry Run
-        needs: validate
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      label: Linux
-                      artifact-label: ubuntu-latest
-                    - os: macos-26
-                      label: macOS
-                      artifact-label: macos-26
-        runs-on: ${{ matrix.os }}
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Build and audit C release artifact
-              run: scripts/release/stage-c.sh build/release-c
-            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              with:
-                  name: release-c-${{ matrix.artifact-label }}
-                  path: build/release-c/*.tar.gz
-                  if-no-files-found: error
-
     swift-source:
         name: Build Release - Swift / Product Source · Dry Run
         needs: validate
@@ -98,12 +74,11 @@ jobs:
               with:
                   run_install: false
                   version: 11.28.7
-            - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
-              with:
-                  version: 6.0.9
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - run: pnpm install --frozen-lockfile
             - name: Check prepared npm release environment
-              run: scripts/tools/setup-environment.sh --check node emscripten dependencies
+              run: scripts/tools/setup-environment.sh --check node rust dependencies
             - name: Build, pack, and run the npm artifact consumer
               run: scripts/release/stage-npm.sh build/release-npm
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -120,6 +95,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   distribution: temurin
@@ -155,6 +132,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
               with:
                   distribution: temurin
@@ -177,6 +156,8 @@ jobs:
             GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
             - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
               with:
                   node-version: 26.12.1
@@ -226,7 +207,7 @@ jobs:
     dry-run-gate:
         name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Release Dry Run - Ready' || 'Manual Release Dry Run - Ready' }}
         if: ${{ always() }}
-        needs: [changes, validate, c-artifacts, swift-source, npm-package, maven-linux, maven-macos, maven-aggregate]
+        needs: [changes, validate, swift-source, npm-package, maven-linux, maven-macos, maven-aggregate]
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

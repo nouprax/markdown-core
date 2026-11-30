@@ -29,9 +29,9 @@ jobs:
             fail-fast: false
             matrix:
                 include:
-                    - language: c-cpp
-                      label: C and C++
-                      build-mode: manual
+                    - language: rust
+                      label: Rust
+                      build-mode: none
                       os: ubuntu-latest
                     - language: java-kotlin
                       label: Java and Kotlin
@@ -60,18 +60,13 @@ jobs:
               with:
                   xcode-version: "26.6"
             - name: Install the pinned Rust toolchain
-              if: matrix.language == 'swift'
+              if: matrix.language == 'swift' || matrix.language == 'java-kotlin'
               run: scripts/tools/setup-environment.sh --install rust
             - name: Initialize CodeQL
               uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
               with:
                   build-mode: ${{ matrix.build-mode }}
                   languages: ${{ matrix.language }}
-            - name: Build C/C++ product
-              if: matrix.language == 'c-cpp'
-              run: |
-                  cmake -S . -B build/codeql -DMARKDOWN_CORE_TESTS=OFF
-                  cmake --build build/codeql --parallel
             - name: Build Kotlin product
               if: matrix.language == 'java-kotlin'
               run: scripts/tools/run-gradle.sh --no-build-cache --rerun-tasks :packages:kotlin-markdown-core:compileKotlinJvm

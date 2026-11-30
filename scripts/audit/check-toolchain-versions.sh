@@ -76,9 +76,7 @@ java_version=$(shell_value JAVA_VERSION)
 xcode_version=$(shell_value XCODE_VERSION)
 swift_version=$(shell_value SWIFT_VERSION)
 rust_version=$(shell_value RUST_VERSION)
-emscripten_version=$(shell_value EMSCRIPTEN_VERSION)
 swiftlint_version=$(shell_value SWIFTLINT_VERSION)
-clang_format_version=$(shell_value CLANG_FORMAT_VERSION)
 android_platform=$(shell_value ANDROID_PLATFORM)
 android_cmake_version=$(shell_value ANDROID_CMAKE_VERSION)
 android_ndk_version=$(shell_value ANDROID_NDK_VERSION)
@@ -102,14 +100,11 @@ expect_equal "cloud image Node" "$node_version" \
     "$(sed -n 's/^ARG NODE_VERSION=//p' .cursor/Dockerfile)"
 expect_equal "cloud image pnpm" "$pnpm_version" \
     "$(sed -n 's/^ARG PNPM_VERSION=//p' .cursor/Dockerfile)"
-grep -Fq "/emsdk/$emscripten_version/upstream/emscripten" .cursor/Dockerfile || \
-    fail "cloud image Emscripten path does not select $emscripten_version"
 
 workflow_files=(
     .github/workflows/ci.yml
     .github/workflows/release.yml
     .github/workflows/release-dry-run.yml
-    .github/workflows/benchmark.yml
 )
 expect_workflow_value Node "$node_version" actions/setup-node node-version "${workflow_files[@]}"
 expect_workflow_value pnpm "$pnpm_version" pnpm/action-setup version "${workflow_files[@]}"
@@ -117,7 +112,6 @@ java_workflow_versions=$(workflow_values actions/setup-java java-version "${work
 expect_equal "Java workflow declarations" "17
 $java_version" "$java_workflow_versions"
 expect_workflow_value Xcode "$xcode_version" maxim-lobanov/setup-xcode xcode-version "${workflow_files[@]}"
-expect_workflow_value Emscripten "$emscripten_version" emscripten-core/setup-emsdk version "${workflow_files[@]}"
 
 android_packages="sdkmanager \"platforms;$android_platform\" \"cmake;$android_cmake_version\" \"ndk;$android_ndk_version\""
 while IFS= read -r declaration; do
@@ -183,10 +177,6 @@ expect_equal "SwiftLint installer" "$swiftlint_version" \
     "$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' scripts/tools/install-swiftlint.sh)"
 expect_equal "SwiftLint runner" "$swiftlint_version" \
     "$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' scripts/tools/lint-swift.sh)"
-expect_equal "clang-format installer" "$clang_format_version" \
-    "$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' scripts/tools/install-clang-format.sh)"
-expect_equal "clang-format runner" "$clang_format_version" \
-    "$(sed -n 's/^EXPECTED_VERSION="\([^"]*\)"/\1/p' scripts/tools/format-c.sh)"
 
 expect_equal "Rust toolchain" "$rust_version" \
     "$(sed -n 's/^channel = "\([^"]*\)"/\1/p' packages/markdown-core-rs/rust-toolchain.toml)"

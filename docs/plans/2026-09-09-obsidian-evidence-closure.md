@@ -15,7 +15,7 @@ This table is the OFM fixture manifest. Every example in each listed C fixture
 belongs to the linked normative module, including its malformed and composition
 cases. A composition also exercises the participating modules' shared ownership
 rules. Paths in the C column are relative to
-[`packages/markdown-core/tests/fixtures`](../../packages/markdown-core/tests/fixtures/README.md).
+[`specs/fixtures`](../../specs/fixtures/README.md).
 Canonical cases are enumerated by the existing
 [`specs/canonical-ast/manifest.json`](../../specs/canonical-ast/manifest.json),
 which all four public surfaces consume; no second case list drives execution.

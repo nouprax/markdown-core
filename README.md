@@ -1,7 +1,7 @@
 # Markdown Core
 
 Markdown Core is a cross-platform Markdown parser with a shared immutable
-abstract syntax tree (AST) for C, Swift, Kotlin, and ECMAScript. One C engine
+abstract syntax tree (AST) for Swift, Kotlin, and ECMAScript. One Rust parser
 provides consistent parsing behavior and source locations across all bindings.
 
 The library provides synchronous parsing and read-only AST traversal. It has
@@ -35,7 +35,7 @@ The AST is an immutable, `Sendable` value tree with typed visitors and
 stack-safe walking. Child relations use read-only `MarkupCollection` and
 `MarkupGroups` values with constant-time random access; use `Array(...)` when
 an array is required. Retaining a subtree keeps its immutable Swift store alive.
-The native C document is freed before `parse` returns. See
+The parser's message is freed before `parse` returns. See
 [Swift storage](docs/architecture/swift-storage.md) for ownership and lifecycle
 details.
 
@@ -84,25 +84,6 @@ The ESM package supports Node.js 20 or later and browsers that can load its
 WebAssembly asset. Parsing is synchronous once the import resolves. TypeScript
 values are recursively readonly; JavaScript objects are not runtime-frozen.
 
-### C and C++
-
-Link the installed CMake target:
-
-```cmake
-find_package(markdown-core CONFIG REQUIRED)
-target_link_libraries(my-app PRIVATE markdown-core::markdown-core)
-```
-
-Include `<markdown_core.h>` and call `markdown_core_document_parse`. Every
-call that can fail returns a `markdown_core_status` and writes its result
-through an out-parameter only on `MARKDOWN_CORE_OK`. Release a parsed document
-with `markdown_core_document_free`; node and string views borrow from that
-document. Release an allocated dump with `markdown_core_dump_free`.
-
-Independent parses may run concurrently. Read-only access to a document is
-safe while it remains alive. See the [public C header](packages/markdown-core/include/markdown_core.h)
-for the complete API and ownership rules.
-
 ## Development
 
 Start with the [toolchain and environment guide](docs/toolchains.md), validate
@@ -115,25 +96,18 @@ pnpm install --frozen-lockfile
 Build the package you are working on:
 
 ```sh
-pnpm build:c
+pnpm build:rust
 pnpm build:swift
 scripts/tools/run-gradle.sh :packages:kotlin-markdown-core:jvmJar
 pnpm --dir packages/es-markdown-core build
 ```
 
-The C CLI at `build/cmake/packages/markdown-core/core/markdown-core` reads files
-or standard input and prints a debug AST dump. To install the C library:
-
-```sh
-cmake --install build/cmake --prefix /path/to/prefix
-```
-
-Run the tests for your host, such as `pnpm test:c-host` and
-`pnpm conformance:c-host`. See [testing](docs/architecture/testing.md) for all
-platform targets, sanitizers, conformance checks, and benchmarks. `pnpm verify`
+Run the parser's tests with `pnpm test:rust` and a binding's with its own
+entry point, such as `pnpm test:es-node`. See [testing](docs/architecture/testing.md)
+for all platform targets and conformance checks. `pnpm verify`
 runs the repository's formatting, lint, contract, and audit checks.
 
-The four bindings live in `packages/`; shared executable fixtures live in
+The parser and the three bindings live in `packages/`; shared executable fixtures live in
 `specs/`. Reader documentation lives in `docs/specs/`, implementation design in
 `docs/architecture/`, and consumer examples in `samples/`.
 

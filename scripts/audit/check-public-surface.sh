@@ -9,107 +9,17 @@ fail() {
     exit 1
 }
 
-public_headers=$(find packages/markdown-core/include -maxdepth 1 -type f -print | sort)
-if [ "$public_headers" != "packages/markdown-core/include/markdown_core.h" ]; then
-    printf '%s\n' "$public_headers" >&2
-    fail "the C package must install exactly one facade header"
-fi
-
-test -f packages/markdown-core/core/element.h \
-    || fail "the internal parser-element descriptor header is missing"
-for retired_header in syntax_extension.h extension.h markdown-core-extension-api.h markdown-core.h \
-    include/markdown-core-export.h; do
-    test ! -e "packages/markdown-core/core/$retired_header" \
-        || fail "the retired $retired_header header still exists"
-done
-# One mechanism decides what the library exports: MARKDOWN_CORE_API in the
-# installed header, bounded by the export maps. An internal header that marks
-# a symbol for export is a second, unreviewed public surface.
-if grep -R -n -E '__declspec|visibility\("default"\)|MARKDOWN_CORE_(API|EXPORT)\b' \
-    packages/markdown-core/core packages/markdown-core/elements --include='*.h' --exclude-dir=build; then
-    fail "an internal header marks a symbol for export"
-fi
-test ! -e packages/markdown-core/extensions \
-    || fail "the retired extensions directory still exists"
-if grep -R -n -E \
-    'markdown_core_[a-z0-9_]*extension|MARKDOWN_CORE_[A-Z0-9_]*EXTENSION|syntax_extension\.h' \
-    packages/markdown-core scripts --exclude-dir=build --exclude=check-public-surface.sh; then
-    fail "the retired extension identifier family still exists"
-fi
-grep -q 'typedef struct markdown_core_element markdown_core_element;' \
-    packages/markdown-core/core/markdown-core-element-api.h \
-    || fail "the parser-element descriptor does not use markdown_core_element"
-grep -q 'markdown_core_dialect_builder_attach' \
-    packages/markdown-core/core/markdown-core-element-api.h \
-    || fail "the parser-element attachment API was not renamed coherently"
-if grep -R -n -E 'markdown_core_parser_attach_element|markdown_core_parser_set_backslash_ispunct_func' \
-    packages/markdown-core --exclude-dir=build; then
-    fail "an element registers through the dialect builder, never through a parser"
-fi
-if grep -R -n 'markdown_core_map_entry' packages/markdown-core --exclude-dir=build; then
-    fail "the retired map-entry type still exists"
-fi
-grep -q 'typedef struct markdown_core_roster_record {' \
-    packages/markdown-core/core/roster.h \
-    || fail "the label roster record does not use markdown_core_roster_record"
-
-temp_dir=$(mktemp -d)
-trap 'rm -rf "$temp_dir"' EXIT
-
-node - packages/markdown-core/include/markdown_core.h \
-    packages/markdown-core/core/exports/markdown_core.map \
-    packages/markdown-core/core/exports/markdown_core.exports "$temp_dir" <<'NODE'
-import fs from "node:fs";
-import path from "node:path";
-
-const [, , headerPath, mapPath, machOPath, outputDirectory] = process.argv;
-const header = fs.readFileSync(headerPath, "utf8");
-const map = fs.readFileSync(mapPath, "utf8");
-// THE MACH-O LIST IS THE ONE THAT LINKS ON macOS, and until Step 13 nothing
-// compared it with anything: a symbol added to the header and the ELF version
-// script and forgotten here left this audit green and the macOS shared library
-// short one symbol, which surfaces as a link error in a binding build.
-const machO = fs.readFileSync(machOPath, "utf8");
-const declared = [
-    ...header.matchAll(/MARKDOWN_CORE_API[\s\S]*?\b(markdown_core_[a-z0-9_]+)\s*\(/g)
-].map((match) => match[1]).sort();
-const exported = [...map.matchAll(/^\s+(markdown_core_[a-z0-9_]+);$/gm)]
-    .map((match) => match[1])
-    .sort();
-const machOExported = [...machO.matchAll(/^_(markdown_core_[a-z0-9_]+)$/gm)]
-    .map((match) => match[1])
-    .sort();
-fs.writeFileSync(path.join(outputDirectory, "declared.txt"), `${declared.join("\n")}\n`);
-fs.writeFileSync(path.join(outputDirectory, "exported.txt"), `${exported.join("\n")}\n`);
-if (declared.join("\n") !== exported.join("\n")) {
-    throw new Error("C header declarations and export allowlist differ");
-}
-if (declared.join("\n") !== machOExported.join("\n")) {
-    throw new Error("C header declarations and the Mach-O export list differ");
-}
-for (const symbol of declared) {
-    if (
-        /_(?:set|insert|append|prepend|replace|unlink|edit|new|render)(?:_|$)/.test(symbol) ||
-        /_(?:feed|stream|snapshot|delta|diagnostic)(?:_|$)/.test(symbol) ||
-        /_parser_(?:new|new_with_mem|feed|finish|free)$/.test(symbol) ||
-        /_parse_file$/.test(symbol)
-    ) {
-        throw new Error(`Retired or mutable C symbol is public: ${symbol}`);
-    }
-}
-NODE
-
-# THE DIALECT HAS NO SWITCHES. No surface names a parse option and the
-# installed CLI takes no flag that would select a language: not the facade
-# header, not the export lists, not a binding.
-if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' \
-    packages/markdown-core/include/markdown_core.h \
-    packages/markdown-core/core/exports/markdown_core.map \
-    packages/markdown-core/core/exports/markdown_core.exports; then
-    fail "the C facade still publishes a parse option"
-fi
-if grep -n -E '"--profile"|"--smart"|"--extension"|"-e"' packages/markdown-core/core/main.c; then
-    fail "the installed CLI still exposes a language switch"
+# THE PARSER'S C ABI IS FOUR FUNCTIONS. The header every binding links and the
+# Rust exports name the same set; a fifth is a second, unreviewed surface.
+abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
+abi_source=packages/markdown-core-rs/src/ffi.rs
+declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
+exported=$(sed -n -E 's/^pub (unsafe )?extern "C" fn (markdown_core_[a-z_0-9]+)\(.*/\2/p' "$abi_source" | sort)
+expected=$(printf '%s\n' markdown_core_alloc markdown_core_release markdown_core_wire_free markdown_core_wire_parse)
+test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"
+test "$exported" = "$expected" || fail "the Rust parser exports: $(echo $exported)"
+if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' "$abi_header" "$abi_source"; then
+    fail "the C ABI publishes a parse option"
 fi
 if grep -R -n -E 'ParseOptions|parseOptions|smartPunctuation|stripHTMLComments' \
     packages/swift-markdown-core/Sources packages/kotlin-markdown-core/src/commonMain \
@@ -120,19 +30,15 @@ fi
 if grep -n 'parseOptions' specs/canonical-ast/manifest.json; then
     fail "the canonical manifest still names a parse option"
 fi
-# ONE LANGUAGE. The library builds every parser the same way: no entry point
-# takes a feature set, no registry names one, and no test parses a part of the
-# dialect that nothing ships.
-if grep -R -n -E 'markdown_core_document_parse_features|feature-registry|markdown_core_feature_' \
-    packages/markdown-core --include='*.c' --include='*.h' --include='CMakeLists.txt'; then
-    fail "a second parse entry or a feature registry has returned; the dialect is one language"
-fi
 
 # These are API identifier checks, not prose checks.
 retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;
 # a noun sharing a lowercase prefix does not name a mutation operation.
 mutation_surface_terms='set[A-Z]|(insert|append|prepend|replace|unlink|edit)([A-Z_]|\b)'
+
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT
 
 CLANG_MODULE_CACHE_PATH="$temp_dir/swift-module-cache" \
     swift package --disable-sandbox dump-package >"$temp_dir/swift-package.json"

@@ -50,6 +50,4 @@ the definition states, and a reference occurrence has the ones written on it.
 Two explicit declarations may keep the same anchor, without diagnostics.
 
 Cross-link anchors remain raw; the application chooses how to match them to
-these declarations. See [cross links](cross-links.md#headings-and-blocks) and
-the [heading-resolution architecture](../../architecture/heading-resolution.md)
-for the syntax and implementation boundaries.
+these declarations. See [cross links](cross-links.md#headings-and-blocks) for the syntax.

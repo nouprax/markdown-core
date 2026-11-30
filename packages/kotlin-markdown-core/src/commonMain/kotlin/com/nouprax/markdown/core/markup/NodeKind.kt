@@ -3,7 +3,7 @@ package com.nouprax.markdown.core
 
 /**
  * A node's kind, as the canonical AST contract names it. Its ordinal there is
- * the MCB3 kind ordinal and the value of C's `markdown_core_node_kind`.
+ * the kind ordinal the MCB4 wire writes.
  */
 public enum class NodeKind(
     internal val rawValue: Int,
@@ -54,7 +54,7 @@ public enum class NodeKind(
     TOPIC(43, "Topic"),
     ;
 
-    /** The kind's name in the canonical AST, as C's `markdown_core_node_kind_name` answers it. */
+    /** The kind's name in the canonical AST. */
     override fun toString(): String = label
 
     internal companion object {

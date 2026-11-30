@@ -76,13 +76,11 @@ test("only explicit prose paths are documentation", () => {
     ])
         assert.equal(isDocumentation(file), true, file);
     for (const file of [
-        "packages/markdown-core/core/node.c",
+        "packages/markdown-core-rs/src/lib.rs",
         "specs/canonical-ast/example.md",
         "specs/oracles/remark/corpus.md",
-        "packages/markdown-core/tests/fixtures/input.md",
+        "specs/fixtures/input.md",
         "docs/specs/canonical-ast.md",
-        "docs/architecture/benchmark-grammar-corpus.md",
-        "docs/architecture/benchmark-grammar-coverage.md",
         "docs/specs/canonical-ast.json",
         "docs/diagram.js",
         ".github/workflows/ci.yml",
@@ -408,12 +406,11 @@ const gates = [
         "required-gates",
         [
             "health-check-repository",
-            "health-check-c",
             "health-check-es",
             "health-check-kotlin",
             "health-check-swift",
             "health-check-rust",
-            "benchmark"
+            "rust-test"
         ]
     ],
     ["codeql", "codeql-gate", ["analyze"]],
@@ -497,26 +494,6 @@ test("the complete test layer rejects failed, missing and skipped dependencies",
         for (const result of ["failure", "cancelled", "skipped", ""]) {
             assert.notEqual(execute({ ...success, [key]: result }), 0, `${key}/${result}`);
         }
-    }
-});
-
-test("Benchmark is a required reusable workflow with a single shared preflight", () => {
-    const ci = workflow("ci");
-    assert.ok(ci.jobs["required-gates"].needs.includes("benchmark"));
-    assert.equal(ci.jobs.benchmark.name, "Benchmark");
-    assert.equal(ci.jobs.benchmark.uses, "./.github/workflows/benchmark.yml");
-    assert.equal(ci.jobs.benchmark.needs, "changes");
-    assert.equal(ci.jobs.benchmark.if, "${{ needs.changes.outputs.required == 'true' }}");
-    const benchmark = workflow("benchmark");
-    assert.equal(benchmark.name, "Benchmark");
-    assert.deepEqual(Object.keys(benchmark.on).sort(), ["workflow_call", "workflow_dispatch"]);
-    assert.deepEqual(Object.keys(benchmark.jobs).sort(), ["attributes", "stages"]);
-    for (const [id, script] of [
-        ["stages", "run.mjs"],
-        ["attributes", "measure-attributes.mjs"]
-    ]) {
-        assert.equal(benchmark.jobs[id].if, undefined);
-        assert.ok(benchmark.jobs[id].steps.some((step) => step.run?.includes(script)));
     }
 });
 

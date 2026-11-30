@@ -262,26 +262,26 @@
     "notDeltas": [],
     "corpus": [
         {
-            "file": "packages/markdown-core/tests/fixtures/spec.txt",
+            "file": "specs/fixtures/spec.txt",
             "selection": "gfm-extension-sections",
             "note": "Only headings explicitly marked `(extension)` are in cmark-gfm's authority scope."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/regression.txt",
+            "file": "specs/fixtures/regression.txt",
             "selection": "tagged",
             "note": "Only regressions tagged with one or more GFM extensions are selected."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/elements.txt",
+            "file": "specs/fixtures/elements.txt",
             "note": "Repository-owned tests for table, strikethrough, autolink, task-list, and footnote extensions."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/dialect-links-and-images.txt",
+            "file": "specs/fixtures/dialect-links-and-images.txt",
             "selection": "gfm-extension-sections",
             "note": "The links-and-images module's bare autolink examples: cmark-gfm's autolink extension owns the URL, `www.`, and email forms and where each run ends. The module's CommonMark section is cmark's to judge."
         },
         {
-            "file": "packages/markdown-core/tests/fixtures/dialect-task-lists.txt",
+            "file": "specs/fixtures/dialect-task-lists.txt",
             "note": "Inherited task states and authored uppercase markers; comparison checks shared completion states."
         }
     ],

@@ -10,28 +10,6 @@ JAVA_VERSION=26
 XCODE_VERSION=26.6
 SWIFT_VERSION=6.3.3
 RUST_VERSION=1.97.0
-EMSCRIPTEN_VERSION=6.0.9
-# The emsdk repository commit of the 6.0.9 release tag; keep the pair in
-# lockstep when bumping the version.
-EMSCRIPTEN_COMMIT=5eb0bde7585670252e8ba05e9d361627bffd08b5
-# The newest tag upstream cmark-gfm has published, with its immutable commit.
-# This pin defines what "parity with upstream" means, so moving it is a
-# reviewed change, not a routine bump (see specs/oracles/cmark-gfm/deltas.json).
-CMARK_GFM_VERSION=0.29.0.gfm.13
-CMARK_GFM_COMMIT=587a12bb54d95ac37241377e6ddc93ea0e45439b
-# The newest stable CommonMark reference implementation. CommonMark parity is
-# intentionally judged by cmark itself, not by GitHub's dormant fork.
-CMARK_VERSION=0.31.2
-CMARK_COMMIT=eec0eeba6d31189fd828314576494566d539b1e3
-# The attribute baseline. `{#id .class k=v}` and an HTML start tag's attribute
-# list are the same job -- scan a bracketed run into name/value pairs -- and
-# lexbor is a C implementation of the second that is built for speed. It is a
-# performance reference only: nothing about this parser's behaviour is judged
-# against it, so moving the pin is a routine bump rather than a reviewed one.
-LEXBOR_VERSION=3.0.1
-LEXBOR_COMMIT=7e278c0188489bfce6b71ced0cc900cbb31e6244
-CLANG_FORMAT_VERSION=23.1.3
-CMAKE_FORMAT_VERSION=0.6.13
 SWIFTLINT_VERSION=0.65.1
 ANDROID_PLATFORM=android-36
 ANDROID_CMAKE_VERSION=3.22.1
@@ -47,15 +25,14 @@ usage() {
 Usage: scripts/tools/setup-environment.sh --check [component ...]
        scripts/tools/setup-environment.sh --install [component ...]
 
-Components: core node java wrappers android android-emulator swift rust emscripten
-            oracle-cmark oracle-cmark-gfm oracle-lexbor oracle-pandoc callgrind dependencies
+Components: core node java wrappers android android-emulator swift rust dependencies
             tools
 
 With no components, the command checks or installs the complete environment
 supported by the current host. --check never installs or downloads anything.
 --install bootstraps repository-managed tools, JavaScript dependencies,
-Android SDK packages, and Emscripten; it never installs Xcode or reads release
-credentials.
+Android SDK packages, and the Rust toolchain with every target a binding
+builds; it never installs Xcode or reads release credentials.
 EOF
 }
 
@@ -73,7 +50,7 @@ case "$mode" in
 esac
 
 if [ "$#" -eq 0 ]; then
-    set -- core node java wrappers android android-emulator rust emscripten dependencies tools
+    set -- core node java wrappers android android-emulator rust dependencies tools
     if [ "$(uname -s)" = Darwin ]; then
         set -- "$@" swift
     fi
@@ -81,7 +58,7 @@ fi
 
 for component do
     case "$component" in
-        core | node | java | wrappers | android | android-emulator | swift | rust | emscripten | oracle-cmark | oracle-cmark-gfm | oracle-lexbor | oracle-pandoc | callgrind | dependencies | tools) ;;
+        core | node | java | wrappers | android | android-emulator | swift | rust | dependencies | tools) ;;
         *)
             echo "Unknown environment component: $component" >&2
             usage >&2
@@ -209,16 +186,6 @@ sdkmanager_path() {
     command -v sdkmanager 2>/dev/null || true
 }
 
-emcc_path() {
-    if [ -n "${EMSDK:-}" ] && [ -x "$EMSDK/upstream/emscripten/emcc" ]; then
-        printf '%s\n' "$EMSDK/upstream/emscripten/emcc"
-    elif [ -x "$root/.tools/emsdk/$EMSCRIPTEN_VERSION/upstream/emscripten/emcc" ]; then
-        printf '%s\n' "$root/.tools/emsdk/$EMSCRIPTEN_VERSION/upstream/emscripten/emcc"
-    else
-        command -v emcc 2>/dev/null || true
-    fi
-}
-
 check_core() {
     before=$failures
     require_command git || true
@@ -229,11 +196,10 @@ check_core() {
     require_command unzip || true
     if command -v cmake >/dev/null 2>&1; then
         actual=$(cmake --version | sed -n '1s/.* //p')
-        # The floor matches cmakeMinimumRequired in CMakePresets.json: every
-        # documented entry point configures through `cmake --preset`.
+        # The Kotlin binding's JNI libraries configure with CMake 3.21 or later.
         version_at_least "$actual" 3.21 || fail "CMake 3.21 or later is required; found $actual"
     fi
-    [ "$failures" -ne "$before" ] || ok "C/C++ build tools"
+    [ "$failures" -ne "$before" ] || ok "C build tools for the JNI adapters"
     return 0
 }
 
@@ -351,99 +317,20 @@ check_rust() {
     return 0
 }
 
+# Every target a binding builds the parser for: WebAssembly for ES, the
+# Android ABIs and the Kotlin/Native hosts, and on macOS the Apple platforms
+# of the Swift XCFramework.
+RUST_TARGETS="wasm32-unknown-unknown,aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android"
+RUST_TARGETS="$RUST_TARGETS,i686-linux-android,x86_64-unknown-linux-gnu"
+if [ "$(uname -s)" = Darwin ]; then
+    RUST_TARGETS="$RUST_TARGETS,aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios"
+    RUST_TARGETS="$RUST_TARGETS,aarch64-apple-ios-sim,x86_64-apple-ios"
+fi
+
 install_rust() {
     require_command rustup || return
-    rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
-}
-
-check_emscripten() {
-    emcc=$(emcc_path)
-    if [ -z "$emcc" ]; then
-        fail "Emscripten $EMSCRIPTEN_VERSION is not available"
-        return
-    fi
-    actual=$("$emcc" --version | sed -n '1s/.* \([0-9][0-9.]*\).*/\1/p')
-    [ "$actual" = "$EMSCRIPTEN_VERSION" ] || fail "Emscripten $EMSCRIPTEN_VERSION is required; found ${actual:-unknown}"
-    [ "$actual" != "$EMSCRIPTEN_VERSION" ] || ok "Emscripten $EMSCRIPTEN_VERSION"
-    return 0
-}
-
-cmark_path() {
-    printf '%s\n' "$root/.tools/cmark/$CMARK_VERSION/build/src/cmark"
-}
-
-cmark_gfm_path() {
-    printf '%s\n' "$root/.tools/cmark-gfm/$CMARK_GFM_VERSION/build/src/cmark-gfm"
-}
-
-# NOT BUILT HERE, unlike the cmark oracles. Nothing in this repository runs a
-# lexbor binary: the attribute benchmark compiles the pinned source itself, with
-# the benchmark preset's compiler and flags, because a ratio between two
-# grammars is only about the grammars if one compiler with one set of options
-# produced both. An archive built here would carry whatever this host defaults
-# to. So "installed" means the pinned source is present and at its commit.
-#
-# Nothing is written into the checkout either. lexbor ships no .gitignore at
-# all, so a build tree inside the source directory is several hundred untracked
-# files, and the benchmark refuses a checkout with local changes for the reason
-# the cmark oracles do -- the source directory is on the include path, so a
-# stray file there is built as the reference while HEAD still reads as the pin.
-lexbor_path() {
-    printf '%s\n' "$root/.tools/lexbor/$LEXBOR_VERSION/source/lexbor/html/tokenizer.h"
-}
-
-check_oracle_cmark() {
-    binary=$(cmark_path)
-    if [ ! -x "$binary" ]; then
-        fail "cmark oracle $CMARK_VERSION is not built"
-        return
-    fi
-    actual=$(git -C "$root/.tools/cmark/$CMARK_VERSION" rev-parse HEAD 2>/dev/null || true)
-    [ "$actual" = "$CMARK_COMMIT" ] || fail "cmark oracle is ${actual:-missing}, expected $CMARK_COMMIT"
-    [ "$actual" != "$CMARK_COMMIT" ] || ok "cmark oracle $CMARK_VERSION"
-    return 0
-}
-
-check_oracle_cmark_gfm() {
-    binary=$(cmark_gfm_path)
-    if [ ! -x "$binary" ]; then
-        fail "cmark-gfm oracle $CMARK_GFM_VERSION is not built"
-        return
-    fi
-    actual=$(git -C "$root/.tools/cmark-gfm/$CMARK_GFM_VERSION" rev-parse HEAD 2>/dev/null || true)
-    [ "$actual" = "$CMARK_GFM_COMMIT" ] || fail "cmark-gfm oracle is ${actual:-missing}, expected $CMARK_GFM_COMMIT"
-    [ "$actual" != "$CMARK_GFM_COMMIT" ] || ok "cmark-gfm oracle $CMARK_GFM_VERSION"
-    return 0
-}
-
-check_oracle_lexbor() {
-    header=$(lexbor_path)
-    if [ ! -f "$header" ]; then
-        fail "lexbor baseline $LEXBOR_VERSION is not present"
-        return
-    fi
-    actual=$(git -C "$root/.tools/lexbor/$LEXBOR_VERSION" rev-parse HEAD 2>/dev/null || true)
-    [ "$actual" = "$LEXBOR_COMMIT" ] || fail "lexbor baseline is ${actual:-missing}, expected $LEXBOR_COMMIT"
-    [ "$actual" != "$LEXBOR_COMMIT" ] || ok "lexbor baseline $LEXBOR_VERSION"
-    return 0
-}
-
-# The stage benchmark's measurement tool. There is no installer: valgrind comes
-# from the host package manager, and this script does not choose one on a
-# machine's behalf. It is not part of the default component set because nothing
-# except that benchmark needs it.
-check_callgrind() {
-    if ! command -v valgrind >/dev/null 2>&1; then
-        fail "valgrind is not installed; the stage benchmark needs it (apt: valgrind, brew: valgrind)"
-        return 0
-    fi
-    actual=$(valgrind --version 2>/dev/null)
-    if ! command -v callgrind_annotate >/dev/null 2>&1; then
-        fail "callgrind is not installed alongside ${actual:-valgrind}"
-        return 0
-    fi
-    ok "${actual:-valgrind} with callgrind"
-    return 0
+    rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt \
+        --target "$RUST_TARGETS"
 }
 
 check_dependencies() {
@@ -457,24 +344,9 @@ check_dependencies() {
 
 check_tools() {
     before=$failures
-    clang_format=${CLANG_FORMAT:-}
-    if [ -z "$clang_format" ] && [ -x "$root/.tools/clang-format/$CLANG_FORMAT_VERSION/venv/bin/clang-format" ]; then
-        clang_format="$root/.tools/clang-format/$CLANG_FORMAT_VERSION/venv/bin/clang-format"
-    fi
-    if [ -z "$clang_format" ]; then
-        clang_format=$(command -v clang-format 2>/dev/null || true)
-    fi
-    if [ -z "$clang_format" ]; then
-        fail "clang-format $CLANG_FORMAT_VERSION is not available"
-    else
-        actual=$("$clang_format" --version | sed -E 's/.*version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
-        [ "$actual" = "$CLANG_FORMAT_VERSION" ] || fail "clang-format $CLANG_FORMAT_VERSION is required; found $actual"
-    fi
-    [ -x "$root/.tools/cmakelang/$CMAKE_FORMAT_VERSION/venv/bin/cmake-format" ] \
-        || fail "repo-managed cmake-format $CMAKE_FORMAT_VERSION is not installed"
     [ -x "$root/.tools/swiftlint/$SWIFTLINT_VERSION/swiftlint" ] \
         || fail "repo-managed SwiftLint $SWIFTLINT_VERSION is not installed"
-    [ "$failures" -ne "$before" ] || ok "repository-managed formatter and lint tools"
+    [ "$failures" -ne "$before" ] || ok "repository-managed lint tools"
     return 0
 }
 
@@ -569,103 +441,7 @@ install_android_emulator() {
         "system-images;$ANDROID_PLATFORM;google_apis_ps16k;$abi"
 }
 
-install_emscripten() {
-    directory="$root/.tools/emsdk/$EMSCRIPTEN_VERSION"
-    if [ ! -d "$directory/.git" ]; then
-        mkdir -p "$(dirname "$directory")"
-        git clone --filter=blob:none https://github.com/emscripten-core/emsdk.git "$directory"
-    fi
-    # Pin the emsdk manager itself to the immutable commit of the release
-    # tag matching EMSCRIPTEN_VERSION: a moved tag or new default-branch
-    # commit must never change the bytes this installer executes. The
-    # fetch runs only when the commit is absent so a re-run stays
-    # idempotent without network access.
-    git -C "$directory" rev-parse --quiet --verify "$EMSCRIPTEN_COMMIT^{commit}" >/dev/null \
-        || git -C "$directory" fetch --filter=blob:none origin "$EMSCRIPTEN_COMMIT"
-    git -C "$directory" checkout --quiet "$EMSCRIPTEN_COMMIT"
-    actual_commit=$(git -C "$directory" rev-parse HEAD)
-    [ "$actual_commit" = "$EMSCRIPTEN_COMMIT" ] || {
-        fail "emsdk checkout is $actual_commit, expected $EMSCRIPTEN_COMMIT"
-        return
-    }
-    "$directory/emsdk" install "$EMSCRIPTEN_VERSION"
-    "$directory/emsdk" activate "$EMSCRIPTEN_VERSION"
-}
-
-# The two upstream parsers have disjoint authority: cmark for CommonMark and
-# cmark-gfm for its extension layer. Both pins are immutable because a moved
-# tag must never change what the parity gates compare against.
-install_oracle_cmark() {
-    directory="$root/.tools/cmark/$CMARK_VERSION"
-    if [ ! -d "$directory/.git" ]; then
-        mkdir -p "$(dirname "$directory")"
-        git clone --filter=blob:none https://github.com/commonmark/cmark.git "$directory"
-    fi
-    git -C "$directory" rev-parse --quiet --verify "$CMARK_COMMIT^{commit}" >/dev/null \
-        || git -C "$directory" fetch --filter=blob:none origin "$CMARK_COMMIT"
-    git -C "$directory" checkout --quiet "$CMARK_COMMIT"
-    actual_commit=$(git -C "$directory" rev-parse HEAD)
-    [ "$actual_commit" = "$CMARK_COMMIT" ] || {
-        fail "cmark checkout is $actual_commit, expected $CMARK_COMMIT"
-        return
-    }
-    cmake -S "$directory" -B "$directory/build" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DBUILD_TESTING=OFF \
-        -DBUILD_SHARED_LIBS=OFF >/dev/null
-    cmake --build "$directory/build" --parallel >/dev/null
-    [ -x "$(cmark_path)" ] || fail "cmark build produced no binary"
-}
-
-install_oracle_cmark_gfm() {
-    directory="$root/.tools/cmark-gfm/$CMARK_GFM_VERSION"
-    if [ ! -d "$directory/.git" ]; then
-        mkdir -p "$(dirname "$directory")"
-        git clone --filter=blob:none https://github.com/github/cmark-gfm.git "$directory"
-    fi
-    git -C "$directory" rev-parse --quiet --verify "$CMARK_GFM_COMMIT^{commit}" >/dev/null \
-        || git -C "$directory" fetch --filter=blob:none origin "$CMARK_GFM_COMMIT"
-    git -C "$directory" checkout --quiet "$CMARK_GFM_COMMIT"
-    actual_commit=$(git -C "$directory" rev-parse HEAD)
-    [ "$actual_commit" = "$CMARK_GFM_COMMIT" ] || {
-        fail "cmark-gfm checkout is $actual_commit, expected $CMARK_GFM_COMMIT"
-        return
-    }
-    # Upstream's CMakeLists still declares a pre-3.5 minimum, which current
-    # CMake refuses outright; the policy override is what lets a dormant
-    # project keep building without patching its tree.
-    cmake -S "$directory" -B "$directory/build" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMARK_TESTS=OFF \
-        -DCMARK_SHARED=OFF \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 >/dev/null
-    cmake --build "$directory/build" --parallel >/dev/null
-    [ -x "$(cmark_gfm_path)" ] || fail "cmark-gfm build produced no binary"
-}
-
-install_oracle_lexbor() {
-    directory="$root/.tools/lexbor/$LEXBOR_VERSION"
-    if [ ! -d "$directory/.git" ]; then
-        mkdir -p "$(dirname "$directory")"
-        git clone --filter=blob:none https://github.com/lexbor/lexbor.git "$directory"
-    fi
-    git -C "$directory" rev-parse --quiet --verify "$LEXBOR_COMMIT^{commit}" >/dev/null \
-        || git -C "$directory" fetch --filter=blob:none origin "$LEXBOR_COMMIT"
-    git -C "$directory" checkout --quiet "$LEXBOR_COMMIT"
-    actual_commit=$(git -C "$directory" rev-parse HEAD)
-    [ "$actual_commit" = "$LEXBOR_COMMIT" ] || {
-        fail "lexbor checkout is $actual_commit, expected $LEXBOR_COMMIT"
-        return
-    }
-    [ -f "$(lexbor_path)" ] || fail "the lexbor checkout holds no HTML tokenizer source"
-}
-
 install_tools() {
-    require_command python3 || return
-    CLANG_FORMAT_INSTALL_DIR="$root/.tools/clang-format/$CLANG_FORMAT_VERSION" \
-        scripts/tools/install-clang-format.sh
-    CMAKE_FORMAT_TOOL_DIR="$root/.tools/cmakelang/$CMAKE_FORMAT_VERSION" \
-        scripts/tools/format-cmake.sh --check
     scripts/tools/install-swiftlint.sh
 }
 
@@ -679,11 +455,6 @@ if [ "$mode" = --install ]; then
     has_component android-emulator "$@" && install_android_emulator
     has_component swift "$@" && check_swift
     has_component rust "$@" && install_rust
-    has_component emscripten "$@" && install_emscripten
-    has_component oracle-pandoc "$@" && node scripts/tools/install-pandoc-oracle.mjs --install
-    has_component oracle-cmark "$@" && install_oracle_cmark
-    has_component oracle-cmark-gfm "$@" && install_oracle_cmark_gfm
-    has_component oracle-lexbor "$@" && install_oracle_lexbor
     has_component dependencies "$@" \
         && npx --yes "pnpm@$PNPM_VERSION" install --frozen-lockfile
     has_component tools "$@" && install_tools
@@ -699,12 +470,6 @@ has_component android "$@" && check_android
 has_component android-emulator "$@" && check_android_emulator
 has_component swift "$@" && check_swift
 has_component rust "$@" && check_rust
-has_component emscripten "$@" && check_emscripten
-has_component oracle-pandoc "$@" && { node scripts/tools/install-pandoc-oracle.mjs --check || fail "Pandoc oracle check failed"; }
-has_component oracle-cmark "$@" && check_oracle_cmark
-has_component oracle-cmark-gfm "$@" && check_oracle_cmark_gfm
-has_component oracle-lexbor "$@" && check_oracle_lexbor
-has_component callgrind "$@" && check_callgrind
 has_component dependencies "$@" && check_dependencies
 has_component tools "$@" && check_tools
 

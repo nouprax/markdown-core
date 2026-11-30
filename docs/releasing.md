@@ -15,14 +15,14 @@ Changing `VERSION` prepares a new coordinated release. Before a tag can build,
 `pnpm release:check-version` verifies all required projections:
 
 - the tag is exactly `v<VERSION>`;
-- CMake and Gradle derive their publication versions from `VERSION`;
-- the npm manifest, checked-in C version header, consumer fixtures, README
+- Gradle derives its publication versions from `VERSION`;
+- the npm manifest, the Rust crate manifest, consumer fixtures, README
   examples, and changelog agree with it;
 - `docs/releases/<VERSION>.md` exists and has the matching heading; and
 - no existing release tag collides with or succeeds the prepared version.
 
 SwiftPM has no version field in `Package.swift`; its package version is the Git
-tag. The same exact tag therefore identifies the Swift package while C, Maven,
+tag. The same exact tag therefore identifies the Swift package while Maven,
 npm, and archive filenames carry the value read from `VERSION`.
 
 Do not add another version manifest or make CI extract a number from prose. An
@@ -37,7 +37,7 @@ become an independent source of truth.
 4. Write `docs/releases/<VERSION>.md` for consumers. Keep internal migration
    bookkeeping and validation transcripts out of the release notes.
 5. Run `pnpm release:check-version`, `pnpm verify`, and the release dry run.
-6. Review the produced C archives, Swift source archive, npm package, Maven
+6. Review the produced Swift source archive, npm package, Maven
    repository, checksums, and their staged consumers.
 
 The local dry run is:
@@ -49,7 +49,7 @@ pnpm release:dry-run
 Release readiness is a merge invariant. Every pull request and merge-queue
 candidate must pass the credential-free `Release Dry Run` workflow before its
 commit can enter `main`. Its stable `Release Dry Run - Ready` check fails closed
-unless coordinated-version validation, the C archives, Swift source/product
+unless coordinated-version validation, the Swift source/product
 archive, npm package and consumer, Linux and macOS Maven publications,
 disposable signing, assembled Central bundle, and staged consumers all pass.
 Manual dispatch uses a distinct check name and cannot satisfy branch

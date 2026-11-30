@@ -8,54 +8,19 @@ release_version=$(tr -d '\r\n' <VERSION)
 
 legacy_ms_pattern='MS_''COPILOT|MS_''FORMULA|ms_''copilot|ms-''copilot|ms-''formula'
 if grep -R -I -n -E "$legacy_ms_pattern" \
-    packages/markdown-core packages/swift-markdown-core \
+    packages/markdown-core-rs/src packages/swift-markdown-core \
     packages/kotlin-markdown-core packages/es-markdown-core scripts; then
     echo "MS-specific surface remains in repository source" >&2
     exit 1
 fi
 
-renderer_api_pattern='markdown_core_(markdown_to_html|render_)|markdown_core_(syntax_)?extension_set_(commonmark_render|plaintext_render|latex_render|xml_attr|man_render|html_render|html_filter|commonmark_escape)'
-if grep -R -I -n -E "$renderer_api_pattern" \
-    packages/markdown-core/core packages/markdown-core/elements \
-    packages/markdown-core/include Package.swift Makefile scripts; then
-    echo "Renderer API remains in repository source" >&2
-    exit 1
-fi
-
 retired_parser_api_pattern='markdown_core_parser_(new|new_with_mem|feed|feed_reentrant|finish|free|retain_concrete)|markdown_core_parse_file|markdown_core_document_(source|line_count|line_start|diagnostic_(count|at))|markdown_core_concrete|markdown_core_diagnostic_code_name'
 if grep -R -I -n -E "$retired_parser_api_pattern" \
-    packages/markdown-core/core packages/markdown-core/elements \
-    packages/markdown-core/include packages/swift-markdown-core/Sources \
+    packages/markdown-core-rs/src packages/markdown-core-rs/include packages/swift-markdown-core/Sources \
     packages/kotlin-markdown-core/src/commonMain packages/es-markdown-core/src; then
     echo "Retired parser, feed, or diagnostic API remains in active source" >&2
     exit 1
 fi
-
-for removed_component in \
-    packages/markdown-core/tests/runners/fallback_runner.c \
-    scripts/audit-diagnostics.mjs \
-    specs/diagnostics/census.json; do
-    if [ -e "$removed_component" ]; then
-        echo "Removed fallback or diagnostic component still exists: $removed_component" >&2
-        exit 1
-    fi
-done
-
-for removed_renderer in \
-    packages/markdown-core/core/render.c \
-    packages/markdown-core/core/render.h \
-    packages/markdown-core/core/html.c \
-    packages/markdown-core/core/html.h \
-    packages/markdown-core/core/xml.c \
-    packages/markdown-core/core/commonmark.c \
-    packages/markdown-core/core/latex.c \
-    packages/markdown-core/core/man.c \
-    packages/markdown-core/core/plaintext.c; do
-    if [ -e "$removed_renderer" ]; then
-        echo "Removed renderer source still exists: $removed_renderer" >&2
-        exit 1
-    fi
-done
 
 cmp LICENSE packages/es-markdown-core/LICENSE
 node packages/es-markdown-core/scripts/build.mjs >/dev/null
@@ -120,16 +85,9 @@ if (!target || target.path !== "packages/swift-markdown-core/Sources/MarkdownCor
 if (target.resources.length !== 0) {
     throw new Error("SwiftPM public product must not package canonical AST spec data");
 }
-const cTarget = manifest.targets.find((candidate) => candidate.name === "MarkdownCoreC");
-if (!cTarget || cTarget.path !== "packages/markdown-core") {
-    throw new Error("SwiftPM internal C target path changed unexpectedly");
-}
-const allowedPrefixes = ["core/", "elements/"];
-const unexpected = cTarget.sources.filter(
-    (source) => !allowedPrefixes.some((prefix) => source.startsWith(prefix))
-);
-if (unexpected.length > 0) {
-    throw new Error(`Unexpected SwiftPM sources: ${unexpected.join(", ")}`);
+const wireTarget = manifest.targets.find((candidate) => candidate.name === "MarkdownCoreWire");
+if (!wireTarget || wireTarget.type !== "binary") {
+    throw new Error("SwiftPM MarkdownCoreWire must be the Rust parser's binary target");
 }
 const conformanceTarget = manifest.targets.find(
     (candidate) => candidate.name === "MarkdownCoreConformanceTests"
@@ -165,125 +123,6 @@ if (
 }
 NODE
 
-if ! command -v pkg-config >/dev/null 2>&1; then
-    echo "pkg-config is required for installed C consumer validation" >&2
-    exit 1
-fi
-
-cmake -S . -B "$temp_dir/cmake-build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DMARKDOWN_CORE_TESTS=OFF \
-    -DMARKDOWN_CORE_STATIC=OFF \
-    -DMARKDOWN_CORE_SHARED=ON \
-    -DCMAKE_INSTALL_PREFIX="$temp_dir/cmake-prefix" >/dev/null
-cmake --build "$temp_dir/cmake-build" --parallel 2 >/dev/null
-cmake --install "$temp_dir/cmake-build" >/dev/null
-
-cmake -S . -B "$temp_dir/cmake-build-static" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DMARKDOWN_CORE_TESTS=OFF \
-    -DMARKDOWN_CORE_STATIC=ON \
-    -DMARKDOWN_CORE_SHARED=OFF \
-    -DCMAKE_INSTALL_PREFIX="$temp_dir/cmake-prefix-static" >/dev/null
-cmake --build "$temp_dir/cmake-build-static" --parallel 2 >/dev/null
-cmake --install "$temp_dir/cmake-build-static" >/dev/null
-
-cli="$temp_dir/cmake-build/packages/markdown-core/core/markdown-core"
-for removed_option in --to --width --unsafe --hardbreaks --nobreaks --diagnostics --feed --stream; do
-    if "$cli" "$removed_option" </dev/null >/dev/null 2>&1; then
-        echo "CLI still accepts removed option $removed_option" >&2
-        exit 1
-    fi
-done
-if "$cli" --help | grep -E -- '--to|--width|--unsafe|--hardbreaks|--nobreaks|--diagnostics|--feed|--stream'; then
-    echo "CLI help still advertises removed renderer, feed, or diagnostic options" >&2
-    exit 1
-fi
-
-if grep -R -I -n -E "$legacy_ms_pattern" "$temp_dir/cmake-prefix"; then
-    echo "MS-specific surface remains in installed C artifacts" >&2
-    exit 1
-fi
-
-find "$temp_dir/cmake-prefix" \( -type f -o -type l \) | while IFS= read -r artifact; do
-    relative_path=${artifact#"$temp_dir/cmake-prefix/"}
-    case "$relative_path" in
-        bin/markdown-core | \
-        include/markdown_core.h | \
-        lib/cmake/markdown-core/markdown-core-config.cmake | \
-        lib/cmake/markdown-core/markdown-core-config-version.cmake | \
-        lib/cmake/markdown-core/markdown-core-targets.cmake | \
-        lib/cmake/markdown-core/markdown-core-targets-release.cmake | \
-        lib/libmarkdown-core* | \
-        lib/pkgconfig/markdown-core.pc)
-            ;;
-        *)
-            echo "Unexpected C install artifact: $relative_path" >&2
-            exit 1
-            ;;
-    esac
-done
-
-find "$temp_dir/cmake-prefix-static" \( -type f -o -type l \) | while IFS= read -r artifact; do
-    relative_path=${artifact#"$temp_dir/cmake-prefix-static/"}
-    case "$relative_path" in
-        bin/markdown-core | \
-        include/markdown_core.h | \
-        lib/cmake/markdown-core/markdown-core-config.cmake | \
-        lib/cmake/markdown-core/markdown-core-config-version.cmake | \
-        lib/cmake/markdown-core/markdown-core-targets.cmake | \
-        lib/cmake/markdown-core/markdown-core-targets-release.cmake | \
-        lib/libmarkdown-core.a | \
-        lib/pkgconfig/markdown-core.pc)
-            ;;
-        *)
-            echo "Unexpected static C install artifact: $relative_path" >&2
-            exit 1
-            ;;
-    esac
-done
-
-for prefix in "$temp_dir/cmake-prefix" "$temp_dir/cmake-prefix-static"; do
-    if grep -R -I -n -E 'markdown-core-(elements|extensions)' "$prefix"; then
-        echo "Installed C metadata exposes the private elements target" >&2
-        exit 1
-    fi
-done
-
-# pkg-config intentionally returns separate compiler/linker arguments.
-# shellcheck disable=SC2046
-PKG_CONFIG_PATH="$temp_dir/cmake-prefix/lib/pkgconfig" \
-    cc packages/markdown-core/tests/consumers/c/main.c \
-    -o "$temp_dir/pkg-config-consumer-shared" \
-    $(PKG_CONFIG_PATH="$temp_dir/cmake-prefix/lib/pkgconfig" \
-        pkg-config --cflags --libs markdown-core)
-DYLD_LIBRARY_PATH="$temp_dir/cmake-prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
-    LD_LIBRARY_PATH="$temp_dir/cmake-prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$temp_dir/pkg-config-consumer-shared"
-
-# pkg-config intentionally returns separate compiler/linker arguments.
-# shellcheck disable=SC2046
-PKG_CONFIG_PATH="$temp_dir/cmake-prefix-static/lib/pkgconfig" \
-    cc packages/markdown-core/tests/consumers/c/main.c \
-    -o "$temp_dir/pkg-config-consumer-static" \
-    $(PKG_CONFIG_PATH="$temp_dir/cmake-prefix-static/lib/pkgconfig" \
-        pkg-config --static --cflags --libs markdown-core)
-"$temp_dir/pkg-config-consumer-static"
-
-cmake -S packages/markdown-core/tests/consumers/cmake \
-    -B "$temp_dir/cmake-consumer-shared" \
-    -DCMAKE_PREFIX_PATH="$temp_dir/cmake-prefix" >/dev/null
-cmake --build "$temp_dir/cmake-consumer-shared" --parallel 2 >/dev/null
-DYLD_LIBRARY_PATH="$temp_dir/cmake-prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
-    LD_LIBRARY_PATH="$temp_dir/cmake-prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$temp_dir/cmake-consumer-shared/markdown-core-installed-consumer"
-
-cmake -S packages/markdown-core/tests/consumers/cmake \
-    -B "$temp_dir/cmake-consumer-static" \
-    -DCMAKE_PREFIX_PATH="$temp_dir/cmake-prefix-static" >/dev/null
-cmake --build "$temp_dir/cmake-consumer-static" --parallel 2 >/dev/null
-"$temp_dir/cmake-consumer-static/markdown-core-installed-consumer"
-
 nm_tool=$(command -v llvm-nm || true)
 if [ -z "$nm_tool" ] && command -v xcrun >/dev/null 2>&1; then
     nm_tool=$(xcrun -f llvm-nm 2>/dev/null || true)
@@ -292,86 +131,9 @@ if [ -z "$nm_tool" ]; then
     nm_tool=$(command -v nm || true)
 fi
 if [ -z "$nm_tool" ]; then
-    echo "No nm implementation is available for the C export audit" >&2
+    echo "No nm implementation is available for the JNI export audit" >&2
     exit 1
 fi
-facade_library=$(find "$temp_dir/cmake-prefix/lib" -type f \
-    \( -name 'libmarkdown-core.so*' -o -name 'libmarkdown-core.*.dylib' \) | head -n 1)
-if [ -z "$facade_library" ]; then
-    echo "Installed C facade shared library was not found" >&2
-    exit 1
-fi
-case "$facade_library" in
-    *.dylib)
-        "$nm_tool" -gU "$facade_library" | awk '{ print $NF }' | sed 's/^_//' ;;
-    *)
-        "$nm_tool" -D --defined-only "$facade_library" | awk '{ print $NF }' | sed 's/@.*//' ;;
-esac | grep '^markdown_core_' | sort -u >"$temp_dir/c-actual-exports.txt"
-awk '
-    /global:/ { global_symbols = 1; next }
-    /local:/ { global_symbols = 0 }
-    global_symbols {
-        gsub(/[;[:space:]]/, "")
-        if (length > 0) print
-    }
-' packages/markdown-core/core/exports/markdown_core.map \
-    | sort -u >"$temp_dir/c-expected-exports.txt"
-if ! cmp "$temp_dir/c-expected-exports.txt" "$temp_dir/c-actual-exports.txt"; then
-    echo "C facade exports differ from the read-only allowlist" >&2
-    diff -u "$temp_dir/c-expected-exports.txt" "$temp_dir/c-actual-exports.txt" >&2 || true
-    exit 1
-fi
-
-# The engine holds no process-level mutable state by contract: every object
-# in the installed static archives must be free of writable data/bss/common/
-# TLS definitions. Classification prefers the SysV section column: ELF const
-# data that contains relocations (function-pointer tables, string-pointer
-# arrays) is emitted into .data.rel.ro, which the loader write-protects
-# right after relocation — immutable by contract and therefore allowed.
-# Mach-O nm leaves the SysV section column empty, but its class letters
-# already separate const data ('s'/'S') from writable data, so the letters
-# decide there; the plain-format letter scan remains as the fallback for nm
-# implementations without SysV support.
-find "$temp_dir/cmake-prefix-static/lib" -type f -name '*.a' >"$temp_dir/c-static-archives.txt"
-if ! [ -s "$temp_dir/c-static-archives.txt" ]; then
-    echo "Installed C static archives were not found for the global-state audit" >&2
-    exit 1
-fi
-while IFS= read -r archive; do
-    sysv_output=$("$nm_tool" --format=sysv "$archive" 2>/dev/null || true)
-    case "$sysv_output" in
-    *'|'*)
-        writable_symbols=$(printf '%s\n' "$sysv_output" | awk -F'|' '
-            NF >= 6 {
-                name = $1
-                gsub(/^[ \t]+|[ \t]+$/, "", name)
-                class = $3
-                gsub(/^[ \t]+|[ \t]+$/, "", class)
-                section = (NF >= 7) ? $7 : ""
-                gsub(/^[ \t]+|[ \t]+$/, "", section)
-                if (name == "")
-                    next
-                if (section != "") {
-                    if (section ~ /^\.data\.rel\.ro/)
-                        next
-                    if (section ~ /^(\.data|\.bss|\.tdata|\.tbss)/ || section ~ /COM/)
-                        print name " [" section "]"
-                } else if (class ~ /^[dDbBC]$/) {
-                    print name " [" class "]"
-                }
-            }' | sort -u)
-        ;;
-    *)
-        writable_symbols=$("$nm_tool" "$archive" 2>/dev/null | awk '$2 ~ /^[dDbBC]$/ { print $NF }' | sort -u)
-        ;;
-    esac
-    if [ -n "$writable_symbols" ]; then
-        echo "Writable global state found in $archive:" >&2
-        echo "$writable_symbols" >&2
-        exit 1
-    fi
-done <"$temp_dir/c-static-archives.txt"
-
 scripts/tools/run-gradle.sh \
     :packages:kotlin-markdown-core:verifyKotlinJniPackaging \
     :packages:kotlin-markdown-core:jvmSourcesJar >/dev/null

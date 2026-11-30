@@ -3,9 +3,7 @@
 //! `markdown-core FILE` prints the dump; `markdown-core --events FILE`
 //! prints the event stream; `markdown-core --batch FILE` reads records, each
 //! a byte count, a line ending, and that many bytes of Markdown, and prints
-//! the dump of each as a record too. Built with the `cover` feature, each
-//! dump record is followed by a record of the transitions the parse ran, as
-//! `markdown_core::cover::take` writes it.
+//! the dump of each as a record too.
 
 use std::io::Write;
 use std::{env, fs, io, process};
@@ -51,8 +49,6 @@ fn batch(input: &[u8]) {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut at = 0;
-    #[cfg(feature = "cover")]
-    let mut hits = String::new();
     while at < input.len() {
         let line = input[at..]
             .iter()
@@ -79,12 +75,6 @@ fn batch(input: &[u8]) {
         };
         let dump = markdown_core::dump::dump(&markdown_core::parse(source), source);
         record(&mut out, &dump);
-        #[cfg(feature = "cover")]
-        {
-            hits.clear();
-            markdown_core::cover::take(&mut hits);
-            record(&mut out, &hits);
-        }
         at = end;
     }
 }
