@@ -180,7 +180,7 @@ impl<'a> Html<'a> {
     }
 
     /// A destination and title, resolving a reference.
-    fn target(&self, dest: &'a Destination, title: Option<&'a str>) -> (String, Option<&'a str>) {
+    fn resolve(&self, dest: &'a Destination, title: Option<&'a str>) -> (String, Option<&'a str>) {
         match dest {
             Destination::Url(url) => (encode(url), title),
             Destination::Cross { path, anchor } => (
@@ -191,7 +191,7 @@ impl<'a> Html<'a> {
                 title,
             ),
             Destination::Reference(label) => match self.references.get(label.as_str()) {
-                Some((dest, title)) => self.target(dest, *title),
+                Some((dest, title)) => self.resolve(dest, *title),
                 None => (String::new(), None),
             },
         }
@@ -353,7 +353,7 @@ impl<'a> Html<'a> {
                 title,
                 content,
             } => {
-                let (href, title) = self.target(dest, title.as_deref());
+                let (href, title) = self.resolve(dest, title.as_deref());
                 self.out.push_str(&format!("<a href=\"{href}\""));
                 if let Some(title) = title {
                     self.out.push_str(&format!(" title=\"{}\"", escape(title)));
@@ -368,7 +368,7 @@ impl<'a> Html<'a> {
                 content,
                 ..
             } => {
-                let (src, title) = self.target(dest, title.as_deref());
+                let (src, title) = self.resolve(dest, title.as_deref());
                 let mut alt = String::new();
                 plain(content, &mut alt);
                 self.out
@@ -379,7 +379,7 @@ impl<'a> Html<'a> {
                 self.out.push_str(" />");
             }
             Kind::CrossLink { dest, label } | Kind::CrossEmbed { dest, label, .. } => {
-                let (href, _) = self.target(dest, None);
+                let (href, _) = self.resolve(dest, None);
                 self.out.push_str(&format!(
                     "<a href=\"{href}\">{}</a>",
                     escape(label.as_deref().unwrap_or_default())
@@ -496,8 +496,8 @@ fn named(root: &Path) -> BTreeSet<(String, usize)> {
             }
             // "CommonMark example 12", "CommonMark examples 12, 13 and 14".
             for word in &words[at + 2..] {
-                let digits = word.trim_end_matches([',', '.', ';', ':']);
-                if let Ok(number) = digits.parse::<usize>() {
+                let token = word.trim_end_matches([',', '.', ';', ':']);
+                if let Ok(number) = token.parse::<usize>() {
                     named.insert((suite.to_string(), number));
                 } else if *word != "and" {
                     break;
