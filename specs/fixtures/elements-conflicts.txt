@@ -223,15 +223,23 @@ Document scope=1:1..1:24 anchor=null attributes={} children=1
     └── Text scope=1:21..1:24 anchor=null attributes={} literal=" now" children=0
 ````````````````````````````````
 
+An opening quote is matched by the next unescaped quote of its kind before a
+blank line (attributes.md), here the last byte, so the value is quoted, no `}`
+closes the container after it, and the braces are text.
+
 ```````````````````````````````` example
 `A`{k="&}`x`{k="
 .
 Document scope=1:1..1:16 anchor=null attributes={} children=1
-└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=3
-    ├── Code scope=1:1..1:9 anchor=null attributes={k="\"&"} literal="A" children=0
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=4
+    ├── Code scope=1:1..1:3 anchor=null attributes={} literal="A" children=0
+    ├── Text scope=1:4..1:9 anchor=null attributes={} literal="{k=\"&}" children=0
     ├── Code scope=1:10..1:12 anchor=null attributes={} literal="x" children=0
     └── Text scope=1:13..1:16 anchor=null attributes={} literal="{k=\"" children=0
 ````````````````````````````````
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
 
 ```````````````````````````````` example
 ␀> :n{k="x
@@ -242,7 +250,7 @@ Document scope=1:1..1:16 anchor=null attributes={} children=1
 .
 Document scope=1:1..5:6 anchor=null attributes={} children=3
 ├── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
-│   └── Text scope=1:1..1:10 anchor=null attributes={} literal="�> :n{k=\"x" children=0
+│   └── Text scope=1:1..1:10 anchor=null attributes={} literal="\u0000> :n{k=\"x" children=0
 ├── Callout scope=2:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
 │   └── Paragraph scope=2:3..2:5 anchor=null attributes={} children=1
 │       └── Text scope=2:3..2:5 anchor=null attributes={} literal="y\"}" children=0
@@ -265,7 +273,7 @@ x
 :::
 .
 Document scope=1:1..10:3 anchor=null attributes={} children=2
-├── DirectiveBlock scope=1:1..8:3 anchor=null attributes={} name="�note" children=1
+├── DirectiveBlock scope=1:1..8:3 anchor=null attributes={} name="\u0000note" children=1
 │   └── Comment scope=2:1..7:2 anchor=null attributes={} literal="x\n%%:::\n\n:::note\n" children=0
 └── Paragraph scope=9:1..10:3 anchor=null attributes={} children=3
     ├── Text scope=9:1..9:2 anchor=null attributes={} literal="%%" children=0
@@ -281,7 +289,7 @@ body
 :::
 .
 Document scope=1:1..5:3 anchor=null attributes={} children=2
-├── DirectiveBlock scope=1:1..1:29 anchor="leaf" attributes={.c k="" 1="true" k="2"} name="�n" children=0
+├── DirectiveBlock scope=1:1..1:29 anchor="leaf" attributes={.c k="" 1="true" k="2"} name="\u0000n" children=0
 │   └── DirectiveLabel scope=1:5..1:10 anchor=null attributes={} children=1
 │       └── Text scope=1:6..1:9 anchor=null attributes={} literal="leaf" children=0
 └── Paragraph scope=3:1..5:3 anchor=null attributes={} children=6
@@ -294,19 +302,27 @@ Document scope=1:1..5:3 anchor=null attributes={} children=2
     └── Text scope=5:1..5:3 anchor=null attributes={} literal=":::" children=0
 ````````````````````````````````
 
+The language is the first space/tab-delimited token of the decoded info string
+(code.md); a decoded line feed is neither, so the language begins with the
+line feed. A NUL byte is an ordinary character of the input, which the AST
+keeps as written; only an HTML renderer writes U+FFFD for it.
+
 ```````````````````````````````` example
 ```␀&#10;
 .
 Document scope=1:1..1:9 anchor=null attributes={} children=1
-└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="�\n" language="�" literal="" fenced=true closed=false children=0
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\u0000\n" language="\u0000\n" literal="" fenced=true closed=false children=0
 ````````````````````````````````
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
 
 ```````````````````````````````` example
 <textar␀ea␃
 .
 Document scope=1:1..1:10 anchor=null attributes={} children=1
 └── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
-    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textar�ea" children=0
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textar\u0000ea" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -314,7 +330,7 @@ Document scope=1:1..1:10 anchor=null attributes={} children=1
 .
 Document scope=1:1..1:10 anchor=null attributes={} children=1
 └── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
-    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textare�a" children=0
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textare\u0000a" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -387,7 +403,7 @@ o
 .
 Document scope=1:1..66:0 anchor=null attributes={} children=3
 ├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
-│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="�" children=0
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="\u0000" children=0
 ├── Paragraph scope=6:1..6:2 anchor=null attributes={} children=1
 │   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
 └── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
@@ -464,12 +480,16 @@ o
 .
 Document scope=1:1..66:0 anchor=null attributes={} children=2
 ├── Paragraph scope=5:1..6:2 anchor=null attributes={} children=3
-│   ├── Text scope=5:1..5:1 anchor=null attributes={} literal="�" children=0
+│   ├── Text scope=5:1..5:1 anchor=null attributes={} literal="\u0000" children=0
 │   ├── SoftBreak scope=5:2..6:0 anchor=null attributes={} children=0
 │   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
 └── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
     └── Text scope=65:1..65:1 anchor=null attributes={} literal="o" children=0
 ````````````````````````````````
+
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0.
 
 ```````````````````````````````` example
 # x
@@ -484,6 +504,6 @@ Document scope=1:1..4:16 anchor=null attributes={} children=2
     ├── Text scope=3:1..3:1 anchor=null attributes={} literal="<" children=0
     ├── Link scope=3:2..3:10 anchor=null attributes={} dest=url("https://e") title=null children=1
     │   └── Text scope=3:2..3:10 anchor=null attributes={} literal="https://e" children=0
-    ├── SoftBreak scope=3:11..3:11 anchor=null attributes={} children=0
+    ├── SoftBreak scope=3:11..4:0 anchor=null attributes={} children=0
     └── Text scope=4:1..4:16 anchor=null attributes={} literal="xample.com>{#\tx}" children=0
 ````````````````````````````````

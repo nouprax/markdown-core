@@ -1101,6 +1101,9 @@ Document scope=1:1..2:11 anchor=null attributes={} children=2
         └── Text scope=2:11..2:11 anchor=null attributes={} literal="t" children=0
 ````````````````````````````````
 
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
 ```````````````````````````````` example
 > [!Mixed]- **bold** *em* ~␀~strike~~ ==mark== `code` $x$ [[Note|label]] ![[Pic]] [ref] ![alt](/img) :tag[==marked==] ^[inline] [^n]
 > body [ref]
@@ -1118,7 +1121,7 @@ Document scope=1:1..5:16 anchor=null attributes={} children=3
 │   │   │   └── Text scope=1:23..1:24 anchor=null attributes={} literal="em" children=0
 │   │   ├── Text scope=1:26..1:26 anchor=null attributes={} literal=" " children=0
 │   │   ├── Subscript scope=1:27..1:29 anchor=null attributes={} children=1
-│   │   │   └── Text scope=1:28..1:28 anchor=null attributes={} literal="�" children=0
+│   │   │   └── Text scope=1:28..1:28 anchor=null attributes={} literal="\u0000" children=0
 │   │   ├── Text scope=1:30..1:38 anchor=null attributes={} literal="strike~~ " children=0
 │   │   ├── Mark scope=1:39..1:46 anchor=null attributes={} children=1
 │   │   │   └── Text scope=1:41..1:44 anchor=null attributes={} literal="mark" children=0
@@ -1203,7 +1206,7 @@ Document scope=1:1..1:14 anchor=null attributes={} children=1
 Document scope=1:1..13:12 anchor=null attributes={} children=6
 ├── Callout scope=1:1..2:6 anchor="n" attributes={.c k="1"} variant="note" collapsed=null children=1
 │   ├── Title children=2
-│   │   ├── Text scope=1:11..1:16 anchor=null attributes={} literal="�Read " children=0
+│   │   ├── Text scope=1:11..1:16 anchor=null attributes={} literal="\u0000Read " children=0
 │   │   └── Strong scope=1:17..1:24 anchor=null attributes={} children=1
 │   │       └── Text scope=1:19..1:22 anchor=null attributes={} literal="this" children=0
 │   └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1

@@ -134,12 +134,16 @@ Document scope=1:1..1:35 anchor=null attributes={} children=1
     └── Text scope=1:35..1:35 anchor=null attributes={} literal="." children=0
 ````````````````````````````````
 
+A `$` body that begins with a backtick must end with one, and an unmatched
+opener releases its source (formulas.md), so the second `$` can open `$d$`.
+
 ```````````````````````````````` example
 $`$d$
 .
 Document scope=1:1..1:5 anchor=null attributes={} children=1
-└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
-    └── Text scope=1:1..1:5 anchor=null attributes={} literal="$`$d$" children=0
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="$`" children=0
+    └── Formula scope=1:3..1:5 anchor=null attributes={} mode=embedded literal="d" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -150,30 +154,47 @@ Document scope=1:1..1:7 anchor=null attributes={} children=1
     └── Text scope=1:1..1:7 anchor=null attributes={} literal="$``a$`$" children=0
 ````````````````````````````````
 
+The body of a `$` formula runs to its first closer (formulas.md); a body that
+starts with a backtick and has none before that closer is no formula and
+releases its opener, so the code span after it stands.
+
 ```````````````````````````````` example
 <b$`$`$
 .
 Document scope=1:1..1:7 anchor=null attributes={} children=1
-└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
-    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="<b" children=0
-    └── Formula scope=1:3..1:7 anchor=null attributes={} mode=embedded literal="$" children=0
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="<b$" children=0
+    ├── Code scope=1:4..1:6 anchor=null attributes={} literal="$" children=0
+    └── Text scope=1:7..1:7 anchor=null attributes={} literal="$" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
 $`$`:/[[]]`$
 .
 Document scope=1:1..1:12 anchor=null attributes={} children=1
-└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
-    └── Formula scope=1:1..1:12 anchor=null attributes={} mode=embedded literal="$`:/[[]]" children=0
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="$" children=0
+    ├── Code scope=1:2..1:4 anchor=null attributes={} literal="$" children=0
+    ├── Directive scope=1:5..1:10 anchor=null attributes={} name="/" children=0
+    │   └── DirectiveLabel scope=1:7..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:8..1:9 anchor=null attributes={} literal="[]" children=0
+    └── Text scope=1:11..1:12 anchor=null attributes={} literal="`$" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
 $`$`</@t>`$␃
 .
 Document scope=1:1..1:11 anchor=null attributes={} children=1
-└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
-    └── Formula scope=1:1..1:11 anchor=null attributes={} mode=embedded literal="$`</@t>" children=0
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="$" children=0
+    ├── Code scope=1:2..1:4 anchor=null attributes={} literal="$" children=0
+    ├── Link scope=1:5..1:9 anchor=null attributes={} dest=url("mailto:/@t") title=null children=1
+    │   └── Text scope=1:6..1:8 anchor=null attributes={} literal="/@t" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal="`$" children=0
 ````````````````````````````````
+
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
 
 ```````````````````````````````` example
 ␀b
@@ -243,7 +264,7 @@ $$
 .
 Document scope=1:1..64:1 anchor=null attributes={} children=2
 ├── Paragraph scope=1:1..3:1 anchor=null attributes={} children=5
-│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal="�b" children=0
+│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal="\u0000b" children=0
 │   ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
 │   ├── Text scope=2:1..2:1 anchor=null attributes={} literal="*" children=0
 │   ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
@@ -324,5 +345,5 @@ Document scope=1:1..64:1 anchor=null attributes={} children=2
 │   ├── Text scope=2:1..2:1 anchor=null attributes={} literal="*" children=0
 │   ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
 │   └── Text scope=3:1..3:1 anchor=null attributes={} literal="x" children=0
-└── FormulaBlock scope=4:1..64:1 anchor=null attributes={} literal="�\n0" children=0
+└── FormulaBlock scope=4:1..64:1 anchor=null attributes={} literal="\u0000\n0" children=0
 ````````````````````````````````

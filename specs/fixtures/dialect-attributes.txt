@@ -741,13 +741,16 @@ Document scope=1:1..10:3 anchor=null attributes={} children=3
         └── Text scope=8:3..8:3 anchor=null attributes={} literal="b" children=0
 ````````````````````````````````
 
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
 ```````````````````````````````` example
 ```␀ python {.x} y
 z
 ```
 .
 Document scope=1:1..3:3 anchor=null attributes={} children=1
-└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info="� python {.x} y" language="�" literal="z\n" fenced=true closed=true children=0
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info="\u0000 python {.x} y" language="\u0000" literal="z\n" fenced=true closed=true children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -770,7 +773,7 @@ y
 Document scope=1:1..15:3 anchor=null attributes={} children=4
 ├── CodeBlock scope=1:1..3:3 anchor="code" attributes={.c} info=null language=null literal="x\n" fenced=true closed=true children=0
 ├── CodeBlock scope=5:1..7:3 anchor=null attributes={.numberLines startFrom="10"} info="C++" language="C++" literal="x\n" fenced=true closed=true children=0
-├── CodeBlock scope=9:1..11:3 anchor=null attributes={} info="� Python {.}" language="�" literal="y\n" fenced=true closed=true children=0
+├── CodeBlock scope=9:1..11:3 anchor=null attributes={} info="\u0000 Python {.}" language="\u0000" literal="y\n" fenced=true closed=true children=0
 └── CodeBlock scope=13:1..15:3 anchor=null attributes={} info="lang {#unclosed" language="lang" literal="y\n" fenced=true closed=true children=0
 ````````````````````````````````
 
@@ -791,7 +794,7 @@ okay
 .
 Document scope=1:1..13:4 anchor=null attributes={} children=4
 ├── Paragraph scope=1:1..5:13 anchor=null attributes={} children=9
-│   ├── Text scope=1:1..1:10 anchor=null attributes={} literal="�<![CDATA[" children=0
+│   ├── Text scope=1:1..1:10 anchor=null attributes={} literal="\u0000<![CDATA[" children=0
 │   ├── SoftBreak scope=1:11..2:0 anchor=null attributes={} children=0
 │   ├── Text scope=2:1..2:21 anchor=null attributes={} literal="function matchwo(a,b)" children=0
 │   ├── SoftBreak scope=2:22..3:0 anchor=null attributes={} children=0

@@ -1606,6 +1606,9 @@ Document scope=1:1..3:1 anchor=null attributes={} children=2
 └── Callout scope=3:1..3:1 anchor=null attributes={} variant=null collapsed=null children=0
 ````````````````````````````````
 
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
 ```````````````````````````````` example
 ␀---
 "1": first
@@ -1627,7 +1630,7 @@ body
 .
 Document scope=1:1..17:4 anchor=null attributes={} children=2
 ├── Heading scope=1:1..16:3 anchor=null attributes={} level=2 children=29
-│   ├── Text scope=1:1..1:4 anchor=null attributes={} literal="�---" children=0
+│   ├── Text scope=1:1..1:4 anchor=null attributes={} literal="\u0000---" children=0
 │   ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
 │   ├── Text scope=2:1..2:10 anchor=null attributes={} literal="\"1\": first" children=0
 │   ├── SoftBreak scope=2:11..3:0 anchor=null attributes={} children=0
@@ -1641,7 +1644,7 @@ Document scope=1:1..17:4 anchor=null attributes={} children=2
 │   ├── SoftBreak scope=6:14..7:0 anchor=null attributes={} children=0
 │   ├── Text scope=7:1..7:14 anchor=null attributes={} literal="\"\": empty name" children=0
 │   ├── SoftBreak scope=7:15..8:0 anchor=null attributes={} children=0
-│   ├── Text scope=8:1..8:24 anchor=null attributes={} literal="\"�multi\\nline\": bad name" children=0
+│   ├── Text scope=8:1..8:24 anchor=null attributes={} literal="\"\u0000multi\\nline\": bad name" children=0
 │   ├── SoftBreak scope=8:25..9:0 anchor=null attributes={} children=0
 │   ├── Text scope=9:1..9:21 anchor=null attributes={} literal="[complex, key]: value" children=0
 │   ├── SoftBreak scope=9:22..10:0 anchor=null attributes={} children=0

@@ -176,6 +176,9 @@ Document scope=1:1..8:4 anchor=null attributes={} children=4
 
 ## Ownership and boundary regressions
 
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it.
+
 ```````````````````````````````` example
 :::box
 - item
@@ -191,15 +194,20 @@ Document scope=1:1..5:4 anchor=null attributes={} children=1
     │       │   └── Text scope=2:3..2:6 anchor=null attributes={} literal="item" children=0
     │       └── Paragraph scope=4:2..4:7 anchor=null attributes={} children=1
     │           └── Text scope=4:2..4:7 anchor=null attributes={} literal="#list#" children=0
-    └── DirectiveBlock scope=5:1..5:4 anchor=null attributes={} name="�" children=0
+    └── DirectiveBlock scope=5:1..5:4 anchor=null attributes={} name="\u0000" children=0
 ````````````````````````````````
+
+A task list item marker begins the first paragraph of its item (GFM 5.3). Here
+two tabs after the marker leave six columns, so the item holds indented code
+(CommonMark 5.2), no paragraph and no task, as cmark-gfm reads it.
 
 ```````````````````````````````` example
 +→→[ ]→␃
 .
 Document scope=1:1..1:7 anchor=null attributes={} children=1
 └── List scope=1:1..1:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
-    └── ListItem scope=1:1..1:7 anchor=null attributes={} status=open children=0
+    └── ListItem scope=1:1..1:7 anchor=null attributes={} status=null children=1
+        └── CodeBlock scope=1:3..1:7 anchor=null attributes={} info=null language=null literal="  [ ]\t\n" fenced=false closed=true children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -215,6 +223,10 @@ Document scope=1:1..2:1 anchor=null attributes={} children=1
     └── ListItem scope=2:1..2:1 anchor=null attributes={} status=null children=0
 ````````````````````````````````
 
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0.
+
 ```````````````````````````````` example
 - [␍
    t␃
@@ -224,9 +236,13 @@ Document scope=1:1..2:4 anchor=null attributes={} children=1
     └── ListItem scope=1:1..2:4 anchor=null attributes={} status=null children=1
         └── Paragraph scope=1:3..2:4 anchor=null attributes={} children=3
             ├── Text scope=1:3..1:3 anchor=null attributes={} literal="[" children=0
-            ├── SoftBreak scope=1:4..1:4 anchor=null attributes={} children=0
+            ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
             └── Text scope=2:4..2:4 anchor=null attributes={} literal="t" children=0
 ````````````````````````````````
+
+A list item can begin with at most one blank line (CommonMark 5.2): the item
+of `-` is empty when the next line is blank, and the line after is no part of
+it, as in `-\n\n  foo`.
 
 ```````````````````````````````` example
 -
@@ -234,9 +250,9 @@ Document scope=1:1..2:4 anchor=null attributes={} children=1
 
   *
 .
-Document scope=1:1..4:3 anchor=null attributes={} children=1
-└── List scope=1:1..4:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
-    └── ListItem scope=1:1..4:3 anchor=null attributes={} status=null children=1
-        └── List scope=4:3..4:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
-            └── ListItem scope=4:3..4:3 anchor=null attributes={} status=null children=0
+Document scope=1:1..4:3 anchor=null attributes={} children=2
+├── List scope=1:1..3:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=1:1..3:0 anchor=null attributes={} status=null children=0
+└── List scope=4:3..4:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=4:3..4:3 anchor=null attributes={} status=null children=0
 ````````````````````````````````
