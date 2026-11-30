@@ -17,4 +17,3 @@ public enum Destination: Sendable, Hashable {
     /// to.
     case reference(label: String)
 }
-

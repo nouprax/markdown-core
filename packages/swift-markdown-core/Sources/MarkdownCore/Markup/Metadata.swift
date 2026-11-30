@@ -109,4 +109,3 @@ public enum MetadataListItem: Sendable, Hashable {
     /// Text, including an explicitly empty string.
     case text(String)
 }
-
