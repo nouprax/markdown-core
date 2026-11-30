@@ -125,7 +125,11 @@ The opening and closing lines must be exactly `---` at column one, without
 trailing spaces, starting at the document's first byte. The opener needs
 a line ending; the closer can end the file. The first later exact closer wins.
 Only one envelope is recognized, at the document's start. Without a closer,
-the input follows normal Markdown parsing.
+the input follows normal Markdown parsing. So `---` lines that open a document
+are an envelope where CommonMark reads thematic breaks and setext underlines:
+`---` then `---` is an empty envelope, and in `---`, `Foo`, `---`, `Bar`,
+`---` the envelope holds the unnamed line `Foo` and `Bar` is a setext heading
+(CommonMark examples 96 and 98).
 
 A complete envelope is accepted even when some or all members are unsupported.
 Unknown names, unnamed lines, comments, `...`, invalid values, and later valid

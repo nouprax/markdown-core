@@ -66,6 +66,12 @@ links do not start inside an open link or image label. Inline footnotes have
 their own inline body, where these forms can start and end at the footnote's
 closing bracket. Email recognition applies to remaining text.
 
+Bare URLs, `www.` and email addresses are the GFM autolink extension, which
+CommonMark does not have: they link in text CommonMark keeps literal, such as
+a bare `https://example.com`, and inside angle brackets that do not make an
+angle autolink, as in `<https://foo.bar/baz bim>` and `< https://foo.bar >`
+(CommonMark examples 602, 608, 611 and 612).
+
 ## Images
 
 Add `!` before a link or reference image:

@@ -39,6 +39,14 @@ from them. Where an upstream document is silent or ambiguous, the dialect
 module states the rule and an example pins it. A reference implementation's
 output is evidence to review, never a gate that decides a case by agreement.
 
+The CommonMark and GFM texts are vendored under `specs/upstream` and their
+examples run as the upstream spec tests (`tests/upstream.rs` in the Rust
+crate): each example's parse, rendered to HTML as the reference renderers
+render it, must equal the example's HTML. An example the dialect reads
+otherwise is named in the dialect rule that reads it, as "CommonMark example
+N" or "GFM example N"; a difference no rule names fails, and so does a named
+example that no longer differs.
+
 ## Reviewing a language change
 
 1. Update the owning syntax page with normal usage, parsed results, and boundary

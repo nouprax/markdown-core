@@ -16,6 +16,11 @@ Labels are raw strings, not inline Markdown. `[[Note|**bold**]]` keeps the
 asterisks in the label. A missing label is null; an authored empty label in
 `[[Note|]]` is `""`. Paths and labels are not trimmed, decoded, or case-folded.
 
+Double brackets are read as a cross link before they are read as brackets
+around a link or as a reference label, so `[[foo]]`, `[[*foo* bar]]` and
+`![[foo]]` are a cross link and an embed where CommonMark reads bracket text
+and links (CommonMark examples 548, 559 and 590).
+
 ## Headings and blocks
 
 ```markdown
