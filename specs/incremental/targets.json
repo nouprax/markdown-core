@@ -1,0 +1,222 @@
+{
+  "schemaVersion": 1,
+  "frozen": "2026-11-30",
+  "authority": "Written by hand from docs/specs/dialect/*.md, docs/specs/canonical-ast*.md and the incremental contract (docs/architecture/incremental-parsing.md) BEFORE the session engine existed. No implementation generated these values (spec_expected). A change needs its own evidence and a row in specs/incremental/changes.md.",
+  "coordinates": "UTF-8 half-open byte ranges [start, end); dumps use the canonical debug dump (docs/specs/canonical-ast-dump.md).",
+  "steps": "Each step applies one edit batch to the snapshot the previous step produced; every edit range is in the coordinates of that previous snapshot. After every step the runner also checks incremental == a fresh open of the same text (structure and dump), independently of the expectations listed here.",
+  "cases": [
+    {
+      "id": "E01",
+      "title": "Replace one Han character inside the middle of three short paragraphs",
+      "source": "a\n\n猫\n\nz",
+      "steps": [
+        {
+          "edits": [[3, 6, "猫咪"]],
+          "expect": {
+            "text": "a\n\n猫咪\n\nz",
+            "blocks": [["Paragraph", 0, 1], ["Paragraph", 3, 9], ["Paragraph", 11, 12]],
+            "previousBlocks": [["Paragraph", 0, 1], ["Paragraph", 3, 6], ["Paragraph", 8, 9]],
+            "dump": "Document scope=1:1..5:1 anchor=null attributes={} children=3\n├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1\n│   └── Text scope=1:1..1:1 anchor=null attributes={} literal=\"a\" children=0\n├── Paragraph scope=3:1..3:6 anchor=null attributes={} children=1\n│   └── Text scope=3:1..3:6 anchor=null attributes={} literal=\"猫咪\" children=0\n└── Paragraph scope=5:1..5:1 anchor=null attributes={} children=1\n    └── Text scope=5:1..5:1 anchor=null attributes={} literal=\"z\" children=0\n",
+            "shared": [[0, 0], [2, 2]],
+            "work": { "fullParses": 0, "fullFallbacks": 0, "inlineRegionsMax": 1, "blockLinesMax": 16 },
+            "syntaxChangeWithin": { "old": [3, 8], "new": [3, 11] }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E02",
+      "title": "Type a setext underline under a paragraph, then undo it",
+      "source": "Title\n\nend",
+      "steps": [
+        {
+          "edits": [[6, 6, "---\n"]],
+          "expect": {
+            "text": "Title\n---\n\nend",
+            "blocks": [["Heading", 0, 9], ["Paragraph", 11, 14]],
+            "dump": "Document scope=1:1..4:3 anchor=null attributes={} children=2\n├── Heading scope=1:1..2:3 anchor=null attributes={} level=2 children=1\n│   └── Text scope=1:1..1:5 anchor=null attributes={} literal=\"Title\" children=0\n└── Paragraph scope=4:1..4:3 anchor=null attributes={} children=1\n    └── Text scope=4:1..4:3 anchor=null attributes={} literal=\"end\" children=0\n",
+            "shared": [[1, 1]],
+            "work": { "fullParses": 0, "fullFallbacks": 0, "inlineRegionsMax": 1, "blockLinesMax": 16 },
+            "syntaxChangeCovers": { "old": [0, 5], "new": [0, 9] }
+          }
+        },
+        {
+          "edits": [[6, 10, ""]],
+          "expect": {
+            "text": "Title\n\nend",
+            "blocks": [["Paragraph", 0, 5], ["Paragraph", 7, 10]],
+            "dump": "Document scope=1:1..3:3 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1\n│   └── Text scope=1:1..1:5 anchor=null attributes={} literal=\"Title\" children=0\n└── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1\n    └── Text scope=3:1..3:3 anchor=null attributes={} literal=\"end\" children=0\n",
+            "shared": [[1, 1]],
+            "work": { "fullParses": 0, "fullFallbacks": 0, "inlineRegionsMax": 1, "blockLinesMax": 16 },
+            "syntaxChangeCovers": { "old": [0, 9], "new": [0, 5] }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E02b",
+      "title": "Type the setext underline one byte at a time, then delete it one byte at a time",
+      "source": "Title\n\nend",
+      "steps": [
+        { "edits": [[6, 6, "-"]], "expect": { "text": "Title\n-\nend", "blocks": [["Heading", 0, 7], ["Paragraph", 8, 11]] } },
+        { "edits": [[7, 7, "-"]], "expect": { "text": "Title\n--\nend", "blocks": [["Heading", 0, 8], ["Paragraph", 9, 12]] } },
+        { "edits": [[8, 8, "\n"]], "expect": { "text": "Title\n--\n\nend", "blocks": [["Heading", 0, 8], ["Paragraph", 10, 13]] } },
+        { "edits": [[7, 8, ""]], "expect": { "text": "Title\n-\n\nend", "blocks": [["Heading", 0, 7], ["Paragraph", 9, 12]] } },
+        { "edits": [[6, 8, ""]], "expect": { "text": "Title\n\nend", "blocks": [["Paragraph", 0, 5], ["Paragraph", 7, 10]] } }
+      ]
+    },
+    {
+      "id": "E03",
+      "title": "Append a definition that makes an earlier shortcut reference resolve, then undo it",
+      "source": "A [id].\n\nend",
+      "initial": {
+        "dump": "Document scope=1:1..3:3 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1\n│   └── Text scope=1:1..1:7 anchor=null attributes={} literal=\"A [id].\" children=0\n└── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1\n    └── Text scope=3:1..3:3 anchor=null attributes={} literal=\"end\" children=0\n",
+        "unresolved": ["id"]
+      },
+      "steps": [
+        {
+          "edits": [[12, 12, "\n\n[id]: /x"]],
+          "expect": {
+            "text": "A [id].\n\nend\n\n[id]: /x",
+            "dump": "Document scope=1:1..5:8 anchor=null attributes={} children=3\n├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3\n│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal=\"A \" children=0\n│   ├── Link scope=1:3..1:6 anchor=null attributes={} dest=reference(\"id\") title=null children=1\n│   │   └── Text scope=1:4..1:5 anchor=null attributes={} literal=\"id\" children=0\n│   └── Text scope=1:7..1:7 anchor=null attributes={} literal=\".\" children=0\n├── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1\n│   └── Text scope=3:1..3:3 anchor=null attributes={} literal=\"end\" children=0\n└── Reference scope=5:1..5:8 anchor=null attributes={} label=\"id\" dest=url(\"/x\") title=null children=0\n",
+            "resolve": [["id", "/x", 14, 22]],
+            "remoteOwners": [[0, 7]],
+            "notReinlined": [[9, 12]],
+            "work": { "fullParses": 0, "fullFallbacks": 0 }
+          }
+        },
+        {
+          "edits": [[12, 22, ""]],
+          "expect": {
+            "text": "A [id].\n\nend",
+            "dump": "Document scope=1:1..3:3 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1\n│   └── Text scope=1:1..1:7 anchor=null attributes={} literal=\"A [id].\" children=0\n└── Paragraph scope=3:1..3:3 anchor=null attributes={} children=1\n    └── Text scope=3:1..3:3 anchor=null attributes={} literal=\"end\" children=0\n",
+            "resolve": [["id", null, 0, 0]],
+            "remoteOwners": [[0, 7]],
+            "notReinlined": [[9, 12]],
+            "work": { "fullParses": 0, "fullFallbacks": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E04",
+      "title": "Delete the closing fence of a fenced code block at the start of the document",
+      "source": "~~~\nx\n~~~\n\nafter\n",
+      "initial": {
+        "blocks": [["CodeBlock", 0, 9], ["Paragraph", 11, 16]]
+      },
+      "steps": [
+        {
+          "edits": [[6, 9, ""]],
+          "expect": {
+            "text": "~~~\nx\n\n\nafter\n",
+            "blocks": [["CodeBlock", 0, 13]],
+            "dump": "Document scope=1:1..5:5 anchor=null attributes={} children=1\n└── CodeBlock scope=1:1..5:5 anchor=null attributes={} info=null language=null literal=\"x\\n\\n\\nafter\\n\" fenced=true closed=false children=0\n",
+            "shared": [],
+            "work": { "fullParses": 0, "fullFallbacks": 0 },
+            "syntaxChangeCovers": { "old": [0, 16], "new": [0, 13] }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E05",
+      "title": "Edit the second physical line of a cross-line emphasis inside a quote",
+      "source": "> *a\n> b*",
+      "steps": [
+        {
+          "edits": [[7, 8, "c"]],
+          "expect": {
+            "text": "> *a\n> c*",
+            "dump": "Document scope=1:1..2:4 anchor=null attributes={} children=1\n└── Callout scope=1:1..2:4 anchor=null attributes={} variant=null collapsed=null children=1\n    └── Paragraph scope=1:3..2:4 anchor=null attributes={} children=1\n        └── Emphasis scope=1:3..2:4 anchor=null attributes={} children=3\n            ├── Text scope=1:4..1:4 anchor=null attributes={} literal=\"a\" children=0\n            ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0\n            └── Text scope=2:3..2:3 anchor=null attributes={} literal=\"c\" children=0\n",
+            "nodeAt": [[7, "Text", 7, 8]],
+            "hostFragments": [[3, 5], [7, 9]],
+            "work": { "fullParses": 0, "fullFallbacks": 0, "inlineRegionsMax": 1 }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E06",
+      "title": "Delete the winning one of two definitions of one label, then restore it",
+      "source": "[id]\n\n[id]: /a\n\n[id]: /b\n",
+      "initial": { "resolve": [["id", "/a", 6, 14]] },
+      "steps": [
+        {
+          "edits": [[6, 16, ""]],
+          "expect": {
+            "text": "[id]\n\n[id]: /b\n",
+            "dump": "Document scope=1:1..3:8 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1\n│   └── Link scope=1:1..1:4 anchor=null attributes={} dest=reference(\"id\") title=null children=1\n│       └── Text scope=1:2..1:3 anchor=null attributes={} literal=\"id\" children=0\n└── Reference scope=3:1..3:8 anchor=null attributes={} label=\"id\" dest=url(\"/b\") title=null children=0\n",
+            "resolve": [["id", "/b", 6, 14]],
+            "remoteOwners": [[0, 4]],
+            "work": { "fullParses": 0, "fullFallbacks": 0 }
+          }
+        },
+        {
+          "edits": [[6, 6, "[id]: /a\n\n"]],
+          "expect": {
+            "text": "[id]\n\n[id]: /a\n\n[id]: /b\n",
+            "resolve": [["id", "/a", 6, 14]],
+            "remoteOwners": [[0, 4]],
+            "work": { "fullParses": 0, "fullFallbacks": 0 }
+          }
+        }
+      ]
+    },
+    {
+      "id": "E07",
+      "title": "100k independent short paragraphs: one batch edits the third and the third-from-last",
+      "generated": { "paragraphs": 100000, "pattern": "p{index:06} words words words" },
+      "steps": [
+        {
+          "edits": "replace the byte after the six digits of paragraph 2 and of paragraph 99997 with 'X'",
+          "expect": {
+            "work": { "fullParses": 0, "fullFallbacks": 0, "inlineRegionsMax": 2, "blockLinesMax": 32 },
+            "sharedMiddle": true,
+            "previousTextUnchanged": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "E08",
+      "title": "Rejected batches are atomic",
+      "source": "😀a\n\nb\n",
+      "steps": [
+        { "edits": [[1, 2, "x"]], "expect": { "error": "NotCharBoundary" } },
+        { "staleBase": true, "edits": [[4, 5, "x"]], "expect": { "error": "StaleRevision" } },
+        { "edits": [[4, 5, "x"], [9, 10, "y"]], "expect": { "error": "OutOfBounds" } },
+        { "edits": [[4, 5, "x"], [4, 5, "y"]], "expect": { "error": "Overlap" } },
+        { "edits": [[4, 4, "x"], [4, 4, "y"]], "expect": { "error": "Overlap" } },
+        { "edits": [[4, 5, "x"], [5, 5, "y"]], "expect": { "error": "Overlap" } },
+        {
+          "edits": [[4, 5, "x"]],
+          "expect": {
+            "text": "😀x\n\nb\n",
+            "dump": "Document scope=1:1..3:1 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1\n│   └── Text scope=1:1..1:5 anchor=null attributes={} literal=\"😀x\" children=0\n└── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1\n    └── Text scope=3:1..3:1 anchor=null attributes={} literal=\"b\" children=0\n",
+            "revisionAdvancesBy": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "E09",
+      "title": "An empty batch and a byte-identical replacement change nothing",
+      "source": "same\n\ntext\n",
+      "steps": [
+        { "edits": [], "expect": { "sameRevision": true, "emptyChanges": true, "work": { "zero": true } } },
+        { "edits": [[0, 4, "same"]], "expect": { "sameRevision": true, "emptyChanges": true, "work": { "zero": true } } }
+      ]
+    },
+    {
+      "id": "P01",
+      "title": "Profile: cross links on (frozen dialect) and off (base bracket grammar), including a code span",
+      "source": "[[page]] and `[[page]]`\n\n[page]: /p\n",
+      "profiles": {
+        "default": "Document scope=1:1..3:10 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:23 anchor=null attributes={} children=3\n│   ├── CrossLink scope=1:1..1:8 anchor=null attributes={} dest=cross(path=\"page\",anchor=null) label=null children=0\n│   ├── Text scope=1:9..1:13 anchor=null attributes={} literal=\" and \" children=0\n│   └── Code scope=1:14..1:23 anchor=null attributes={} literal=\"[[page]]\" children=0\n└── Reference scope=3:1..3:10 anchor=null attributes={} label=\"page\" dest=url(\"/p\") title=null children=0\n",
+        "without:cross-links": "Document scope=1:1..3:10 anchor=null attributes={} children=2\n├── Paragraph scope=1:1..1:23 anchor=null attributes={} children=4\n│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal=\"[\" children=0\n│   ├── Link scope=1:2..1:7 anchor=null attributes={} dest=reference(\"page\") title=null children=1\n│   │   └── Text scope=1:3..1:6 anchor=null attributes={} literal=\"page\" children=0\n│   ├── Text scope=1:8..1:13 anchor=null attributes={} literal=\"] and \" children=0\n│   └── Code scope=1:14..1:23 anchor=null attributes={} literal=\"[[page]]\" children=0\n└── Reference scope=3:1..3:10 anchor=null attributes={} label=\"page\" dest=url(\"/p\") title=null children=0\n"
+      },
+      "switch": "open with default, reconfigure to without:cross-links, then back: each result equals a fresh open with that profile; a reconfiguration is a counted full parse with reason ProfileChanged"
+    }
+  ]
+}

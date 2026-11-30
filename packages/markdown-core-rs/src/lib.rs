@@ -24,6 +24,7 @@ mod subtokenize;
 mod to_ast;
 mod tokenizer;
 mod util;
+pub mod session;
 pub mod wire;
 
 /// Parse `source` into the canonical AST.
