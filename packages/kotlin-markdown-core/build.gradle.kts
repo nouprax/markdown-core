@@ -346,7 +346,7 @@ val configureDesktopJni =
             commandLine(
                 "cmake",
                 "-S",
-                layout.projectDirectory.dir("src/native").asFile.absolutePath,
+                file("src/native").absolutePath,
                 "-B",
                 jvmNativeBuildDirectory.get().asFile.absolutePath,
                 "-DCMAKE_BUILD_TYPE=Release",

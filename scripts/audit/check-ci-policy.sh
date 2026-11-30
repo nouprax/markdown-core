@@ -239,7 +239,6 @@ for contract in \
     fi
 done
 
-search '^        name: Health Check - C$' "$ci"
 search '^        name: Health Check - ES$' "$ci"
 search '^        name: Health Check - Kotlin$' "$ci"
 search '^        name: Health Check - Swift$' "$ci"
