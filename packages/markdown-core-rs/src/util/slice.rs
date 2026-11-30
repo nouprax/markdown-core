@@ -4,6 +4,7 @@ use crate::event::{Event, Kind, Name, Point};
 use crate::tokenizer::continues;
 use crate::util::constant::TAB_SIZE;
 use core::str;
+use std::borrow::Cow;
 
 /// The label the events `from..to` hold, as written: the bytes from the
 /// first to the last, less the prefixes of the containers on its lines after
@@ -14,6 +15,26 @@ use core::str;
 /// While tokenizing, those prefixes are the gaps after line endings; once the
 /// document is whole, they are its prefix events.
 pub fn label(bytes: &[u8], events: &[Event], from: usize, to: usize) -> String {
+    String::from_utf8_lossy(&label_within(bytes, events, from, to, usize::MAX).0).into_owned()
+}
+
+/// The bytes of the label the events `from..to` hold, as [`label`] writes
+/// them, no more than `most` of them, and whether that is all: a label end
+/// checks the length of what it closes, so each `]` of nested brackets
+/// costs at most `most` bytes, and nothing past the bytes of the source when
+/// the label is on one line, as it then is.
+pub fn label_within<'a>(
+    bytes: &'a [u8],
+    events: &[Event],
+    from: usize,
+    to: usize,
+    most: usize,
+) -> (Cow<'a, [u8]>, bool) {
+    let (start, end) = (&events[from].point, &events[to].point);
+    if start.line == end.line {
+        let stop = start.index + (end.index - start.index).min(most);
+        return (Cow::Borrowed(&bytes[start.index..stop]), stop == end.index);
+    }
     let mut written = vec![];
     let mut depth = 0usize;
     for index in from..to {
@@ -30,9 +51,13 @@ pub fn label(bytes: &[u8], events: &[Event], from: usize, to: usize) -> String {
         let next = events[index + 1].point.index;
         if depth == 0 && !hole && next > event.point.index {
             written.extend_from_slice(&bytes[event.point.index..next]);
+            if written.len() > most {
+                written.truncate(most);
+                return (Cow::Owned(written), false);
+            }
         }
     }
-    String::from_utf8_lossy(&written).into_owned()
+    (Cow::Owned(written), true)
 }
 
 /// The index of the enter of the exit at `index`.

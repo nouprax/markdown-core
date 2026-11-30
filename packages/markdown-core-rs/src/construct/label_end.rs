@@ -190,7 +190,7 @@ use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
     skip,
-    slice::{enter_of, label},
+    slice::{enter_of, label, label_within},
 };
 use std::collections::BTreeSet;
 
@@ -322,29 +322,43 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     let start_index = tokenizer.labels.starts.len() - 1;
     let start = &tokenizer.labels.starts[start_index];
 
-    let written = label(
+    // A label holds at most 999 characters (CommonMark 6.3), which are at
+    // most four bytes each.
+    let (written, whole) = label_within(
         tokenizer.parse_state.bytes,
         &tokenizer.events,
         start.start.1,
         end,
+        LINK_REFERENCE_SIZE_MAX * 4,
     );
-    let body = written.as_bytes();
+    let body = &*written;
+    let blank = |body: &[u8]| body.iter().all(|byte| matches!(byte, b'\t' | b' '));
 
     // An inline note holds more than spaces and tabs, and takes nothing
     // after it.
     if start.kind == LabelKind::Note {
-        return State::Redo(if body.iter().all(|byte| matches!(byte, b'\t' | b' ')) {
+        let hollow = blank(body)
+            && (whole
+                || blank(
+                    label(
+                        tokenizer.parse_state.bytes,
+                        &tokenizer.events,
+                        start.start.1,
+                        end,
+                    )
+                    .as_bytes(),
+                ));
+        return State::Redo(if hollow {
             StateName::LabelEnd(Step::Nok)
         } else {
             StateName::LabelEnd(Step::Ok { end })
         });
     }
 
-    // A label holds at most 999 characters (CommonMark 6.3), so a longer one
-    // matches no definition.
-    let over = body.len() > LINK_REFERENCE_SIZE_MAX * 4
-        || body.iter().filter(|byte| *byte & 0xC0 != 0x80).count() > LINK_REFERENCE_SIZE_MAX;
-    let mut id = (!over).then(|| normalize_label(&written));
+    // A longer label matches no definition.
+    let over =
+        !whole || body.iter().filter(|byte| *byte & 0xC0 != 0x80).count() > LINK_REFERENCE_SIZE_MAX;
+    let mut id = (!over).then(|| normalize_label(&String::from_utf8_lossy(body)));
 
     // See if this matches a footnote definition.
     if start.kind == LabelKind::Footnote {
