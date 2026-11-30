@@ -1310,11 +1310,14 @@ impl Snapshot {
     /// tails included: about the text's length, never its square.
     #[doc(hidden)]
     pub fn host_key_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
         self.state
             .pieces
             .iter()
             .flat_map(|piece| piece.body.hosts.iter())
-            .map(Host::key_bytes)
+            .flat_map(Host::held)
+            .filter(|shared| seen.insert(shared.place()))
+            .map(inline::Shared::len)
             .sum()
     }
 

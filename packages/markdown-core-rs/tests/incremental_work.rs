@@ -124,3 +124,28 @@ fn frontmatter_at() {
     assert!(span.end >= 17, "{name} {span:?}");
     assert!(snapshot.node_at(source.len() - 2).is_some());
 }
+
+/// A wide table: every cell is a host on the row's line, and the cells of a
+/// row share one copy of it, so the keys hold about the text however many
+/// columns there are; an edit in one cell parses that row's cells alone.
+#[test]
+fn wide_table() {
+    let columns = 800;
+    let row = |cell: &str| format!("|{}\n", format!(" {cell} |").repeat(columns));
+    let rule = format!("|{}\n", " - |".repeat(columns));
+    let text = format!("{}{rule}{}{}", row("a"), row("b"), row("c"));
+    let profile = Profile::dialect();
+    let mut session = Session::open(&text, &profile);
+    let held = session.snapshot().host_key_bytes();
+    assert!(
+        held <= 2 * text.len(),
+        "{held} key bytes for {} bytes",
+        text.len()
+    );
+    let before = session.snapshot();
+    let at = text.len() - 3;
+    let applied = session
+        .edit(before.revision(), &[Edit::new(at..at + 1, "d")])
+        .unwrap();
+    assert!(applied.snapshot.host_key_bytes() <= 2 * text.len());
+}

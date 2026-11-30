@@ -139,7 +139,8 @@ snapshot is published at the end, or nothing is.
    replaced piece, whose following bytes equal those that host's parse
    examined past its lines (only `label_end::label_follows` reads there, at
    most one label, recorded), and whose recorded answers still hold, takes
-   that result moved to its place. Keys hold each host's own lines, so all
+   that result moved to its place. Keys hold each host's own lines, one
+   shared copy for all hosts on the same lines (the cells of a row), so all
    keys together are about the text's size.
 5. **Remote owners.** For every label whose membership flipped, the retained
    pieces that asked it are inlined again (their own hosts as the memo, so

@@ -126,3 +126,9 @@ what is unfinished, and the next command. The newest stage is last.
   500 → ok, `HISTORY_SEEDS=5000..5400` → ok; `differential -- 11 30000` →
   0 differ; clippy, fmt, recursion audit, linear cost, test topology, Swift
   framework `--check` → ok.
+- Review: the cells of a wide table each copied their whole row into a key
+  (Θ(columns²) bytes). Key bytes are now `Shared`: one copy per line range,
+  hashed once, the hosts on those lines holding it, and a memo hit reusing
+  the old copy; lines are scanned once for all hosts on them. Test
+  `wide_table` (800 columns): key bytes ≤ 2 × text. `node_at` now finds
+  frontmatter (test `frontmatter_at`). Gate E after: ratio 0.0005.

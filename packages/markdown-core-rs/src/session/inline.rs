@@ -17,14 +17,67 @@
 //!
 //! So a host whose key is unchanged, whose following bytes match those it
 //! examined, and whose recorded answers still hold takes its old result,
-//! moved to its new place, and is not parsed. The key holds the host's own
-//! lines only, so all keys together hold about as many bytes as the text.
+//! moved to its new place, and is not parsed.
+//!
+//! The bytes of a key are [`Shared`]: the hosts on the same lines (the
+//! cells of a table row, say) hold one copy, scanned and hashed once, and
+//! one taken from the memo is the old copy itself, so all keys together
+//! hold about as many bytes as the text and compare in time to match.
 
 use crate::event::{Content, Event, Kind, Link, Point};
 use crate::parser::{self, Asked, Known, LabelKind};
 use crate::profile::Profile;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
+
+/// Bytes held once and shared, hashed once.
+#[derive(Clone, Debug)]
+pub struct Shared {
+    bytes: Arc<[u8]>,
+    hash: u64,
+}
+
+impl Shared {
+    fn new(bytes: &[u8]) -> Shared {
+        // A fixed hasher: equal bytes hash alike in every revision.
+        let hash =
+            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                .hash_one(bytes);
+        Shared {
+            bytes: Arc::from(bytes),
+            hash,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Where its bytes are: one place for every holder of a copy.
+    pub fn place(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+}
+
+impl PartialEq for Shared {
+    fn eq(&self, other: &Shared) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+            || (self.hash == other.hash && self.bytes == other.bytes)
+    }
+}
+
+impl Eq for Shared {}
+
+impl Hash for Shared {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
 
 /// What a host's result depends on, positions relative to its first chunk.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,7 +88,7 @@ pub struct HostKey {
     points: Vec<[usize; 4]>,
     /// The bytes from the start of the first line to the end of the last,
     /// line endings around them excluded.
-    bytes: Vec<u8>,
+    bytes: Shared,
     /// Bytes on the first line before the first chunk.
     lead: usize,
 }
@@ -53,7 +106,7 @@ pub struct Host {
     /// Its chunks, line endings excluded, in window coordinates.
     pub parts: Vec<(usize, usize)>,
     /// The bytes after its lines that its parse examined.
-    pub tail: Arc<[u8]>,
+    pub tail: Shared,
     /// Whether its parse examined the end of the input, right after `tail`.
     pub ends: bool,
 }
@@ -74,12 +127,12 @@ impl Host {
     /// its parse examined.
     fn follows(&self, window: &[u8], from: usize) -> bool {
         let end = from + self.tail.len();
-        window.get(from..end) == Some(&self.tail[..]) && (!self.ends || end == window.len())
+        window.get(from..end) == Some(&self.tail.bytes[..]) && (!self.ends || end == window.len())
     }
 
-    /// The bytes its key and tail hold.
-    pub fn key_bytes(&self) -> usize {
-        self.key.bytes.len() + self.tail.len()
+    /// The shared bytes its key and tail hold.
+    pub fn held(&self) -> [&Shared; 2] {
+        [&self.key.bytes, &self.tail]
     }
 
     /// The window range from its first chunk to its last.
@@ -115,16 +168,66 @@ fn line_end(byte: u8) -> bool {
     matches!(byte, b'\n' | b'\r')
 }
 
-/// Where the last line of a host ends, its line ending excluded.
-fn lines_end(events: &[Event], chain: &[usize], window: &[u8]) -> usize {
-    let mut end = events[chain[chain.len() - 1] + 1].point.index;
-    while end < window.len() && !line_end(window[end]) {
-        end += 1;
-    }
-    end
+/// The lines of a window and the shared bytes made of them, for the hosts
+/// of one segment, which come in order: a line is scanned once for all the
+/// hosts on it, and a run of bytes is copied once.
+struct Spans<'a> {
+    window: &'a [u8],
+    /// The last line found: its start and end, line ending excluded.
+    last: Option<(usize, usize)>,
+    made: HashMap<(usize, usize), Shared>,
+    /// The bytes of the memo's keys and tails, to share again.
+    old: HashSet<&'a Shared>,
 }
 
-fn key(events: &[Event], chain: &[usize], window: &[u8]) -> HostKey {
+impl<'a> Spans<'a> {
+    fn new(window: &'a [u8], memo: &Memo<'a>) -> Spans<'a> {
+        let old = memo
+            .values()
+            .flatten()
+            .flat_map(|host| host.held())
+            .collect();
+        Spans {
+            window,
+            last: None,
+            made: HashMap::new(),
+            old,
+        }
+    }
+
+    /// The line that holds `index` (or ends at it).
+    fn line(&mut self, index: usize) -> (usize, usize) {
+        if let Some((start, end)) = self.last {
+            if start <= index && index <= end {
+                return (start, end);
+            }
+        }
+        let window = self.window;
+        let mut start = index.min(window.len());
+        while start > 0 && !line_end(window[start - 1]) {
+            start -= 1;
+        }
+        let mut end = index;
+        while end < window.len() && !line_end(window[end]) {
+            end += 1;
+        }
+        self.last = Some((start, end));
+        (start, end)
+    }
+
+    /// The bytes `start..end`, shared.
+    fn shared(&mut self, start: usize, end: usize) -> Shared {
+        if let Some(found) = self.made.get(&(start, end)) {
+            return found.clone();
+        }
+        let fresh = Shared::new(&self.window[start..end]);
+        let out = self.old.get(&fresh).map_or(fresh, |old| (*old).clone());
+        self.made.insert((start, end), out.clone());
+        out
+    }
+}
+
+fn key(events: &[Event], chain: &[usize], spans: &mut Spans<'_>) -> HostKey {
     let base = &events[chain[0]].point;
     let mut points = Vec::with_capacity(chain.len() * 2);
     for &at in chain {
@@ -137,15 +240,12 @@ fn key(events: &[Event], chain: &[usize], window: &[u8]) -> HostKey {
             ]);
         }
     }
-    let mut start = base.index;
-    while start > 0 && !line_end(window[start - 1]) {
-        start -= 1;
-    }
-    let end = lines_end(events, chain, window);
+    let start = spans.line(base.index).0;
+    let end = spans.line(events[chain[chain.len() - 1] + 1].point.index).1;
     HostKey {
         content: events[chain[0]].link.as_ref().expect("a link").content,
         points,
-        bytes: window[start..end].to_vec(),
+        bytes: spans.shared(start, end),
         lead: base.index - start,
     }
 }
@@ -226,6 +326,7 @@ pub fn run(
     memo: &Memo<'_>,
 ) -> Inlined {
     let chains = hosts(block);
+    let mut spans = Spans::new(window, memo);
     let mut owner = vec![None; block.len()];
     let mut out_hosts = Vec::with_capacity(chains.len());
     let mut parsed = vec![];
@@ -233,7 +334,7 @@ pub fn run(
         for (slot, &at) in chain.iter().enumerate() {
             owner[at] = Some((number, slot));
         }
-        let key = key(block, chain, window);
+        let key = key(block, chain, &mut spans);
         let base = (block[chain[0]].point.index, block[chain[0]].point.line);
         let parts = chain
             .iter()
@@ -245,7 +346,7 @@ pub fn run(
                 (start, end)
             })
             .collect::<Vec<_>>();
-        let after = lines_end(block, chain, window);
+        let after = spans.line(block[chain[chain.len() - 1] + 1].point.index).1;
         let hit = memo.get(&key).and_then(|list| {
             list.iter().find(|host| {
                 host.follows(window, after)
@@ -287,9 +388,9 @@ pub fn run(
                 // The line ending (or end) right after its lines is alike
                 // either way; only reads past it are dependencies.
                 tail: if reach > after + 1 {
-                    Arc::from(&window[after..reach.min(window.len())])
+                    spans.shared(after, reach.min(window.len()))
                 } else {
-                    Arc::from(&[][..])
+                    spans.shared(after, after)
                 },
                 ends: reach > after + 1 && reach > window.len(),
             };
