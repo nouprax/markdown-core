@@ -6,17 +6,17 @@
 //! A node's source is its [`Node::span`]: a byte range of the document
 //! source.
 
-/// A byte span of the document source.
+/// A node's range of the UTF-8 source, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
+pub struct Bounds {
     pub start: usize,
     pub end: usize,
 }
 
-impl Span {
-    pub fn new(start: usize, end: usize) -> Span {
+impl Bounds {
+    pub fn new(start: usize, end: usize) -> Bounds {
         debug_assert!(start <= end, "expected a forward span");
-        Span { start, end }
+        Bounds { start, end }
     }
 }
 
@@ -24,7 +24,7 @@ impl Span {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     /// The node's range of the source.
-    pub span: Span,
+    pub span: Bounds,
     pub anchor: Option<String>,
     pub attributes: Attributes,
     pub kind: Kind,
@@ -45,7 +45,7 @@ impl Drop for Node {
 }
 
 impl Node {
-    pub fn new(kind: Kind, span: Span) -> Node {
+    pub fn new(kind: Kind, span: Bounds) -> Node {
         Node {
             span,
             anchor: None,

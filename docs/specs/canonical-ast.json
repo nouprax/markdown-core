@@ -738,7 +738,7 @@
     ],
     "values": {
         "Destination": {
-            "purpose": "A tagged value, not a node: it has no id, extent, children, anchor, or attributes, and a branch's fields exist only in that branch. A direct Link or Embed and every Reference own the url branch; a reference Link or Embed owns the reference branch, the normalized label it names: the first Reference in document source order whose label is equal; the cross branch is the workspace address CrossLink and CrossEmbed produce.",
+            "purpose": "A tagged value, not a node: it has no id, span, children, anchor, or attributes, and a branch's fields exist only in that branch. A direct Link or Embed and every Reference own the url branch; a reference Link or Embed owns the reference branch, the normalized label it names: the first Reference in document source order whose label is equal; the cross branch is the workspace address CrossLink and CrossEmbed produce.",
             "branches": {
                 "url": [
                     {
@@ -770,7 +770,7 @@
             "dump": "url(\"...\"), cross(path=\"...\",anchor=null) or reference(\"...\")"
         },
         "CitationReferent": {
-            "purpose": "A tagged value, not a node: it has no id or extent, and a branch's fields exist only in that branch. The bib branch is produced by bibliography citations; every referenced or inline footnote call produces the footnote branch. Its label target names the first Footnote in document source order whose label is equal, and its note target owns an inline note's Footnote.",
+            "purpose": "A tagged value, not a node: it has no id or span, and a branch's fields exist only in that branch. The bib branch is produced by bibliography citations; every referenced or inline footnote call produces the footnote branch. Its label target names the first Footnote in document source order whose label is equal, and its note target owns an inline note's Footnote.",
             "branches": {
                 "bib": [
                     {
@@ -966,37 +966,21 @@
             ],
             "dump": "(width=100,height=null) or (width=100,height=145); an optional absent value prints null"
         },
-        "Extent": {
-            "purpose": "The range a node covers, in bytes of the input of the parser that produced it: a block's in the UTF-8 source, an inline node's in its inline root's content, which starts at 0. lead is signed, from the end of the previous node in the same relation (or the owner's start, for the first node) to this node's start; span is the length of the node's range. A table's rows, in head then content order, are one relation. Scopes are computed on request from the node's runs and the source; extents take no part.",
+        "Bounds": {
+            "purpose": "The range of the UTF-8 source a node covers, in bytes from the start of the source: start is the node's first byte that is no prefix of a container around it, end the byte after its last. Scopes are computed on request from the span and the source.",
             "fields": [
                 {
-                    "name": "lead",
-                    "type": "Int32",
+                    "name": "start",
+                    "type": "UInt32",
                     "optional": false
                 },
                 {
-                    "name": "span",
+                    "name": "end",
                     "type": "UInt32",
                     "optional": false
                 }
             ],
             "dump": "never printed; the dump prints the scope computed from it"
-        },
-        "Run": {
-            "purpose": "A run of a node's own source, a source range: lead is signed, from the end of the run before, or, for the first run, from the end of the source of the previous node in the same relation (or the start of the owner's source, for a relation's first node); span is the run's length. Every node has at least one run. Between the first run and the last, the runs cover exactly the node's own source, so the source between two runs is not the node's, and runs that touch are one run. A block's runs run from its start to its end; an inline node's runs are its window of the source less the gaps between its root's runs.",
-            "fields": [
-                {
-                    "name": "lead",
-                    "type": "Int32",
-                    "optional": false
-                },
-                {
-                    "name": "span",
-                    "type": "UInt32",
-                    "optional": false
-                }
-            ],
-            "dump": "never printed; the dump prints a scope per source range"
         }
     },
     "inheritedFields": [
@@ -1007,16 +991,10 @@
             "dumpAs": null
         },
         {
-            "name": "extent",
-            "type": "Extent",
+            "name": "span",
+            "type": "Bounds",
             "optional": false,
             "dumpAs": "scope"
-        },
-        {
-            "name": "runs",
-            "type": "[Run]",
-            "optional": false,
-            "dumpAs": null
         },
         {
             "name": "anchor",

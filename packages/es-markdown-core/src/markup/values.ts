@@ -13,11 +13,11 @@ export interface Position {
 }
 
 /**
- * Editor coordinates of one run of a node, computed on request from its runs
- * and the source (`Document.scope`). `start` is the position of the run's
+ * Editor coordinates of a node's span, computed on request from it and the
+ * source (`Document.scope`). `start` is the position of the span's
  * first byte, where a line terminator is the column after its line's last
  * character. `end` is the line holding the byte just past the run's last byte
- * and the column count from that line's start to it, so a run that ends right
+ * and the column count from that line's start to it, so a span that ends right
  * after a line terminator ends at `L:0` of the next line, and a zero-byte
  * document is `1:1..1:0`. Not a substring or half-open range.
  */
@@ -27,36 +27,14 @@ export interface Scope {
 }
 
 /**
- * Where a node is, in bytes of the input of the parser that produced it: the
- * UTF-8 source for a block, and its inline root's content, which starts at 0,
- * for an inline node. `lead` is the signed distance from the end of the
- * previous node in the same relation -- or from the owner's start, for the
- * first node of a relation -- to this node's start, and `span` the length of
- * its range. A table's rows, in head then content order, are one
- * relation. Neither changes when text before the node shifts; scopes are
- * computed on request from the runs and the source, and extents take no part.
+ * A node's range of the source, in bytes of the UTF-8 source from its start:
+ * `start` is the node's first byte that is no prefix of a container around
+ * it, `end` the byte after its last. Scopes are computed on request from it
+ * and the source.
  */
-export interface Extent {
-    readonly lead: number;
-    readonly span: number;
-}
-
-/**
- * A run of a node's own source, in bytes of the UTF-8 source: `lead` is the
- * signed distance from the end of the run before, or, for the first run, from
- * the end of the source of the previous node in the same relation -- or from
- * the start of the owner's source, for a relation's first node -- to the
- * run's start, and `span` its length. Every node has at least one run. A
- * node's source starts where its first run starts and ends where its last
- * ends; between them the runs cover exactly the node's own source, so the
- * source between two runs is not the node's, and runs that touch are one run.
- * A block's runs run from its start to its end; an inline node's are the
- * source from where its root read its first content byte to where it read its
- * last, less the gaps between its root's runs.
- */
-export interface Run {
-    readonly lead: number;
-    readonly span: number;
+export interface Bounds {
+    readonly start: number;
+    readonly end: number;
 }
 
 export type ListFlavor = "bullet" | "ordered";
@@ -66,7 +44,7 @@ export type TaskStatus = "open" | "done" | "question" | "cancelled";
 export type OrderedListDelimiter = "period" | "parenthesis";
 /**
  * The target of a `Link`, `Embed` or `Reference`: a tagged value, not a
- * node, so it has no id, no extent and no children, and a branch's fields
+ * node, so it has no id, no span and no children, and a branch's fields
  * exist only in that branch. A direct link or image and every `Reference` own
  * the `url` branch, the complete semantic destination the inherited grammar
  * produced -- decoded, not percent-encoded, normalized, or resolved, and
@@ -87,7 +65,7 @@ export type Placement = "embedded" | "standalone";
 export type BibMode = "normal" | "authorInText" | "suppressAuthor";
 /**
  * What a `Citation` names: a tagged value, not a node, so it has no id or
- * extent, and a branch's fields exist only in that branch. The `bib` branch is
+ * span, and a branch's fields exist only in that branch. The `bib` branch is
  * produced by bibliography citations; every referenced or inline footnote call
  * produces the `footnote` branch.
  */

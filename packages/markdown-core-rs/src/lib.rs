@@ -19,6 +19,7 @@ mod construct;
 pub mod cover;
 pub mod dump;
 mod event;
+pub mod ffi;
 mod parser;
 mod resolve;
 mod state;
@@ -26,6 +27,7 @@ mod subtokenize;
 mod to_ast;
 mod tokenizer;
 mod util;
+pub mod wire;
 
 /// Parse `source` into the canonical AST.
 pub fn parse(source: &str) -> ast::Node {

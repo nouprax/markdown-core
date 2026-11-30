@@ -28,7 +28,7 @@ test("ast: dimensions belong to each image occurrence while each one names its R
     assert.equal(reference.title, "title");
     assert.equal(images[0].content[0].kind, "emphasis");
     assert.equal(images[0].content[0].content[0].literal, "alt");
-    assert.equal(document.scope(images[0].content[0], source)[0].end.column, 7);
+    assert.equal(document.scope(images[0].content[0], source).end.column, 7);
     assert.deepEqual(images[1].content, []);
     assert.equal(images[2].content[0].literal, "bad|01");
     const events = [];
@@ -129,7 +129,7 @@ test("api: walking dispatch is typed and preserves owned-field semantics", () =>
         table,
         walkingVisitor((node, phase) => {
             if (phase === "enter" && node.kind === "tableRow")
-                tableRowKinds.push(document.scope(node, source)[0].start.line);
+                tableRowKinds.push(document.scope(node, source).start.line);
         })
     );
     assert.deepEqual(tableRowKinds, [1, 3]);
@@ -162,9 +162,7 @@ test("ast: marks retain typed content and walk both phases after native release"
         "exit:mark"
     ]);
     assert.equal(mark.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(mark, "==a *b*=="), [
-        { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } }
-    ]);
+    assert.deepEqual(document.scope(mark, "==a *b*=="), { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } });
 });
 
 test("ast: insertions retain typed content and walk both phases after native release", () => {
@@ -194,12 +192,10 @@ test("ast: insertions retain typed content and walk both phases after native rel
         "exit:insertion"
     ]);
     assert.equal(insertion.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(insertion, "++a *b*++"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 9 }
-        }
-    ]);
+    assert.deepEqual(document.scope(insertion, "++a *b*++"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 9 }
+    });
 });
 
 test("ast: spans retain typed content and walk both phases after native release", () => {
@@ -229,9 +225,7 @@ test("ast: spans retain typed content and walk both phases after native release"
         "exit:span"
     ]);
     assert.equal(span.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(span, "[a *b*]{}"), [
-        { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } }
-    ]);
+    assert.deepEqual(document.scope(span, "[a *b*]{}"), { start: { line: 1, column: 1 }, end: { line: 1, column: 9 } });
 });
 
 test("ast: superscripts retain typed content and walk both phases after native release", () => {
@@ -261,12 +255,10 @@ test("ast: superscripts retain typed content and walk both phases after native r
         "exit:superscript"
     ]);
     assert.equal(superscript.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(superscript, "^a*b*^"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 6 }
-        }
-    ]);
+    assert.deepEqual(document.scope(superscript, "^a*b*^"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("ast: subscripts retain typed content and walk both phases after native release", () => {
@@ -296,12 +288,10 @@ test("ast: subscripts retain typed content and walk both phases after native rel
         "exit:subscript"
     ]);
     assert.equal(subscript.content[1].content[0].literal, "b");
-    assert.deepEqual(document.scope(subscript, "~a*b*~"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 6 }
-        }
-    ]);
+    assert.deepEqual(document.scope(subscript, "~a*b*~"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("api: the dialect has no switches, so a plain parse recognizes every feature", () => {
@@ -339,21 +329,11 @@ test("ast: the document dumps itself and any of its nodes from the source", () =
     assert.equal(document.dump(document.content[0], source), MarkupDumper.dump(document, document.content[0], source));
     // Only the contract's fields are enumerable; the unit, the tables and the
     // queries are the document's.
-    assert.deepEqual(Object.keys(document), [
-        "kind",
-        "id",
-        "extent",
-        "runs",
-        "anchor",
-        "attributes",
-        "content",
-        "metadata"
-    ]);
+    assert.deepEqual(Object.keys(document), ["kind", "id", "span", "anchor", "attributes", "content", "metadata"]);
     assert.deepEqual(Object.keys(document.content[0]), [
         "kind",
         "id",
-        "extent",
-        "runs",
+        "span",
         "anchor",
         "attributes",
         "level",
@@ -371,17 +351,17 @@ test("unicode: UTF-8 survives native document release", () => {
 test("errors: empty input is valid", () => {
     assert.deepEqual(Document.parse("").content, []);
     const empty = Document.parse("");
-    assert.deepEqual(empty.scope(empty, ""), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 0 } }]);
+    assert.deepEqual(empty.scope(empty, ""), { start: { line: 1, column: 1 }, end: { line: 1, column: 0 } });
     const accent = Document.parse("é", { unit: "utf8" });
-    assert.deepEqual(accent.scope(accent, "é"), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 2 } }]);
+    assert.deepEqual(accent.scope(accent, "é"), { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } });
 });
 
 test("errors: allocation failure is terminal across the WASM boundary", () => {
     let parseCalled = false;
     const allocationFailure = {
         memory: new globalThis.WebAssembly.Memory({ initial: 1 }),
-        malloc: () => 0,
-        free: () => {},
+        markdown_core_alloc: () => 0,
+        markdown_core_release: () => {},
         markdown_core_wire_parse: () => {
             parseCalled = true;
             return 0;
@@ -401,8 +381,8 @@ test("errors: allocation failure is terminal across the WASM boundary", () => {
     const freedResults = [];
     const nativeFailure = {
         memory,
-        malloc: () => 8,
-        free: (pointer) => frees.push(pointer),
+        markdown_core_alloc: () => 8,
+        markdown_core_release: (pointer) => frees.push(pointer),
         markdown_core_wire_parse: () => 64,
         markdown_core_wire_free: (pointer) => freedResults.push(pointer)
     };
@@ -537,17 +517,16 @@ test("ast: a title is decoded before the content and dumped as a group", () => {
     // The title is a node-valued field written before the content, whose
     // count is present exactly when a title was authored. This message is
     // written by hand: a document holding one collapsed `note` callout whose
-    // title is the text `T` and whose content is empty. The title is an
-    // inline root's content: its first node's extent leads from 0, and its
-    // run is its own source, 11 bytes past the start of the callout's.
+    // title is the text `T` and whose content is empty. Spans are bytes of
+    // the source: the title's is its own byte, 11 past the callout's start.
     const bytes = new MessageWriter()
-        .text("T", { extent: [0, 1], runs: [[11, 1]] })
-        .record("callout", { extent: [0, 12] })
+        .text("T", { span: [11, 12] })
+        .record("callout", { span: [0, 12] })
         .optional("note", MessageWriter.prototype.string)
         .optional(true, MessageWriter.prototype.bool)
         .optional(1, MessageWriter.prototype.u32)
         .u32(0)
-        .root(1, { extent: [0, 12] })
+        .root(1, { span: [0, 12] })
         .document();
 
     const document = decoder(bytes).decode();
@@ -568,11 +547,12 @@ test("ast: a title is decoded before the content and dumped as a group", () => {
             "    └── Title children=1\n" +
             '        └── Text scope=1:12..1:12 anchor=null attributes={} literal="T" children=0\n'
     );
-    assert.deepEqual(callout.runs, [{ lead: 0, span: 12 }]);
-    assert.deepEqual(callout.title[0].runs, [{ lead: 11, span: 1 }]);
-    assert.deepEqual(document.scope(callout.title[0], source), [
-        { start: { line: 1, column: 12 }, end: { line: 1, column: 12 } }
-    ]);
+    assert.deepEqual(callout.span, { start: 0, end: 12 });
+    assert.deepEqual(callout.title[0].span, { start: 11, end: 12 });
+    assert.deepEqual(document.scope(callout.title[0], source), {
+        start: { line: 1, column: 12 },
+        end: { line: 1, column: 12 }
+    });
     const events = [];
     walk(
         callout,
@@ -587,8 +567,8 @@ test("robustness: a large document crosses the WASM boundary in one AST result",
     let resultFrees = 0;
     const countedNative = {
         memory: native.memory,
-        malloc: native.malloc,
-        free: native.free,
+        markdown_core_alloc: native.markdown_core_alloc,
+        markdown_core_release: native.markdown_core_release,
         markdown_core_wire_parse: (...arguments_) => {
             parseCalls += 1;
             return native.markdown_core_wire_parse(...arguments_);
@@ -699,13 +679,13 @@ test("ast: inline notes are owned by their referents and definitions stay where 
         "exit:Footnote",
         "exit:Document"
     ]);
-    // A note covers `^[...]` while its citation covers only the content, so
-    // its lead from the citation's start is negative.
-    assert.deepEqual(outer.extent, { lead: -2, span: 7 });
-    assert.deepEqual(document.scope(outer, source), [{ start: { line: 1, column: 1 }, end: { line: 1, column: 7 } }]);
-    assert.deepEqual(document.scope(citation, source), [
-        { start: { line: 1, column: 3 }, end: { line: 1, column: 6 } }
-    ]);
+    // A note covers `^[...]` while its citation covers only the content.
+    assert.deepEqual(outer.span, { start: 0, end: 7 });
+    assert.deepEqual(document.scope(outer, source), { start: { line: 1, column: 1 }, end: { line: 1, column: 7 } });
+    assert.deepEqual(document.scope(citation, source), {
+        start: { line: 1, column: 3 },
+        end: { line: 1, column: 6 }
+    });
 });
 
 test("ast: repeated calls name one definition by label, and definitions are content", () => {
@@ -720,12 +700,10 @@ test("ast: repeated calls name one definition by label, and definitions are cont
     assert.deepEqual(cite.citations[0].referent, { kind: "footnote", target: { kind: "label", value: "a" } });
     assert.deepEqual(cite.citations[0].prefix, []);
     assert.deepEqual(cite.citations[0].suffix, []);
-    assert.deepEqual(document.scope(cite.citations[0], source), [
-        {
-            start: { line: 1, column: 2 },
-            end: { line: 1, column: 3 }
-        }
-    ]);
+    assert.deepEqual(document.scope(cite.citations[0], source), {
+        start: { line: 1, column: 2 },
+        end: { line: 1, column: 3 }
+    });
     assert.deepEqual([once.kind, once.label, twice.kind, twice.label], ["footnote", "a", "footnote", "a"]);
     assert.deepEqual(document.footnotes, [once, twice]);
     assert.equal(document.footnote("a"), once);
@@ -889,17 +867,13 @@ test("errors: scope and dump reject a source that ends before the node", () => {
     assert.throws(() => MarkupDumper.dump(document, heading, short), outOfBounds);
     assert.throws(() => document.scope(heading, ""), outOfBounds);
     const covering = source.slice(0, 6);
-    assert.deepEqual(document.scope(heading, covering), [
-        { start: { line: 3, column: 1 }, end: { line: 3, column: 3 } }
-    ]);
+    assert.deepEqual(document.scope(heading, covering), { start: { line: 3, column: 1 }, end: { line: 3, column: 3 } });
     assert.match(document.dump(heading, covering), /^Heading scope=3:1..3:3 /);
     // A node that ends where the short source does is still covered.
-    assert.deepEqual(document.scope(document.content[0], "a"), [
-        {
-            start: { line: 1, column: 1 },
-            end: { line: 1, column: 1 }
-        }
-    ]);
+    assert.deepEqual(document.scope(document.content[0], "a"), {
+        start: { line: 1, column: 1 },
+        end: { line: 1, column: 1 }
+    });
 });
 
 test("errors: nodeAt rejects a line or column that is not an integer of at least 1", () => {
@@ -1280,8 +1254,8 @@ test("ast: Properties keep recognized fields and literal prose after native rele
         ],
         ["9007199254740993", "first\n\nsecond\n", "# prose\n"]
     );
-    assert.equal(document.scope(document.content[0], source)[0].start.line, 15);
-    assert.equal(document.scope(document.metadata, source)[0].end.line, 14);
+    assert.equal(document.scope(document.content[0], source).start.line, 15);
+    assert.equal(document.scope(document.metadata, source).end.line, 14);
     const events = [];
     walk(
         document,
@@ -1294,7 +1268,7 @@ test("ast: Properties keep recognized fields and literal prose after native rele
     assert.ok(empty);
     assert.ok(
         Object.entries(empty).every(
-            ([key, value]) => ["kind", "id", "extent", "runs", "anchor", "attributes"].includes(key) || value === null
+            ([key, value]) => ["kind", "id", "span", "anchor", "attributes"].includes(key) || value === null
         )
     );
     assert.equal(Document.parse("---\nname: 1\n").metadata, null);
@@ -1318,7 +1292,7 @@ test("ast: P2 attributes preserve native arrays, ownership, dimensions and occur
     const [code, link, image] = document.content[1].content.filter((value) => value.kind !== "text");
     assert.deepEqual(code.attributes.classes, ["code"]);
     assert.equal(code.literal, "x");
-    assert.equal(document.scope(code, source)[0].end.column, 10);
+    assert.equal(document.scope(code, source).end.column, 10);
     // Each occurrence holds only the attributes it wrote; the definition's
     // stay on its Reference.
     assert.equal(link.anchor, "own");
@@ -1342,9 +1316,9 @@ test("ast: P2 attributes preserve native arrays, ownership, dimensions and occur
             { name: "k", value: "1" }
         ]
     });
-    assert.equal(document.scope(link, source)[0].end.line, 3);
-    assert.equal(document.scope(image, source)[0].end.line, 3);
-    assert.equal(document.scope(reference, source)[0].start.line, 5);
+    assert.equal(document.scope(link, source).end.line, 3);
+    assert.equal(document.scope(image, source).end.line, 3);
+    assert.equal(document.scope(reference, source).start.line, 5);
     assert.ok(Array.isArray(link.attributes.classes));
     assert.ok(document.dump(source).includes('Reference scope=5:1..5:35 anchor="definition"'));
 });
@@ -1463,10 +1437,11 @@ test("api: owned elements are Markup with finite walks and preserved labels", ()
     assert.equal(inline.referent.target.footnote.content[0].literal, "x");
 });
 
-test("api: scope queries count columns in the document's unit from the runs and the source", () => {
-    const scope = (startLine, startColumn, endLine, endColumn) => [
-        { start: { line: startLine, column: startColumn }, end: { line: endLine, column: endColumn } }
-    ];
+test("api: scope queries count columns in the document's unit from the span and the source", () => {
+    const scope = (startLine, startColumn, endLine, endColumn) => ({
+        start: { line: startLine, column: startColumn },
+        end: { line: endLine, column: endColumn }
+    });
     const scopes = (source, unit) => {
         const document = Document.parse(source, { unit });
         assert.equal(document.unit, unit);
@@ -1503,7 +1478,7 @@ test("api: scope queries count columns in the document's unit from the runs and 
         ["document", scope(1, 1, 4, 4)],
         ["paragraph", scope(1, 1, 2, 7)],
         ["text", scope(1, 1, 1, 1)],
-        ["softBreak", scope(1, 2, 1, 2)],
+        ["softBreak", scope(1, 2, 2, 0)],
         ["text", scope(2, 1, 2, 7)],
         ["list", scope(4, 1, 4, 4)],
         ["listItem", scope(4, 1, 4, 4)],
@@ -1514,7 +1489,7 @@ test("api: scope queries count columns in the document's unit from the runs and 
         ["document", scope(1, 1, 4, 3)],
         ["paragraph", scope(1, 1, 2, 5)],
         ["text", scope(1, 1, 1, 1)],
-        ["softBreak", scope(1, 2, 1, 2)],
+        ["softBreak", scope(1, 2, 2, 0)],
         ["text", scope(2, 1, 2, 5)],
         ["list", scope(4, 1, 4, 3)],
         ["listItem", scope(4, 1, 4, 3)],
@@ -1525,97 +1500,77 @@ test("api: scope queries count columns in the document's unit from the runs and 
     assert.equal(Document.parse("é🚀x\n").unit, "utf16");
 });
 
-test("api: a node's scopes are its own runs, one per run in source order", () => {
+test("api: a node's scope is its span: from its first own byte to its end", () => {
     const scope = (startLine, startColumn, endLine, endColumn) => ({
         start: { line: startLine, column: startColumn },
         end: { line: endLine, column: endColumn }
     });
-    // A paragraph inside a block quote owns its lines past the `> ` prefixes:
-    // it has one run per line, and the prefix between them is not its own.
-    // A block whose own source is its range has one run, its range.
+    // A paragraph inside a block quote starts past the first `> ` prefix and
+    // ends after its last byte; the prefixes inside it are the quote's.
     const source = "> a *b\n> c* d\n";
     const document = Document.parse(source, { unit: "utf8" });
     const [quote] = document.content;
     const [paragraph] = quote.content;
     const [, emphasis] = paragraph.content;
     const c = emphasis.content[2];
-    assert.deepEqual(document.runs, [{ lead: 0, span: 13 }]);
-    assert.deepEqual(quote.runs, [{ lead: 0, span: 13 }]);
-    assert.deepEqual(paragraph.runs, [
-        { lead: 2, span: 5 },
-        { lead: 2, span: 4 }
-    ]);
-    assert.deepEqual(document.scope(paragraph, source), [scope(1, 3, 2, 0), scope(2, 3, 2, 6)]);
-    // Inline extents are offsets in the content, which starts at 0, and
-    // inline runs are source: `c` leads 0 from the end of the soft break
-    // before it in the content, and its run 2 from the end of the soft
-    // break's source, past the `> ` that is not its own.
-    assert.deepEqual(emphasis.extent, { lead: 0, span: 5 });
-    assert.deepEqual(emphasis.runs, [
-        { lead: 0, span: 3 },
-        { lead: 2, span: 2 }
-    ]);
-    assert.deepEqual(c.extent, { lead: 0, span: 1 });
-    assert.deepEqual(c.runs, [{ lead: 2, span: 1 }]);
-    assert.deepEqual(document.scope(emphasis, source), [scope(1, 5, 2, 0), scope(2, 3, 2, 4)]);
-    assert.deepEqual(document.scope(c, source), [scope(2, 3, 2, 3)]);
-    // A prefix byte belongs to the quote alone; a byte of a run to the last
-    // node in walk order whose runs hold it.
-    assert.equal(document.nodeAt({ line: 2, column: 1 }, source), quote);
+    assert.deepEqual(document.span, { start: 0, end: 13 });
+    assert.deepEqual(quote.span, { start: 0, end: 13 });
+    assert.deepEqual(paragraph.span, { start: 2, end: 13 });
+    assert.deepEqual(document.scope(paragraph, source), scope(1, 3, 2, 6));
+    assert.deepEqual(emphasis.span, { start: 4, end: 11 });
+    assert.deepEqual(c.span, { start: 9, end: 10 });
+    assert.deepEqual(document.scope(emphasis, source), scope(1, 5, 2, 4));
+    assert.deepEqual(document.scope(c, source), scope(2, 3, 2, 3));
+    // A prefix byte inside the paragraph is held by the paragraph's span too;
+    // a byte goes to the last node in walk order whose span holds it.
     assert.equal(document.nodeAt({ line: 2, column: 3 }, source), c);
     assert.equal(document.nodeAt({ line: 2, column: 4 }, source), emphasis);
-    // A subtree's dump places its nodes in the source by the document's walk,
-    // and its levels count from the node.
+    // A subtree's dump computes each node's scope from its own span, and its
+    // levels count from the node.
     assert.equal(
         document.dump(emphasis, source),
-        "Emphasis scope=1:5..2:0,2:3..2:4 anchor=null attributes={} children=3\n" +
+        "Emphasis scope=1:5..2:4 anchor=null attributes={} children=3\n" +
             '├── Text scope=1:6..1:6 anchor=null attributes={} literal="b" children=0\n' +
             "├── SoftBreak scope=1:7..2:0 anchor=null attributes={} children=0\n" +
             '└── Text scope=2:3..2:3 anchor=null attributes={} literal="c" children=0\n'
     );
-    assert.ok(document.dump(source).includes("Paragraph scope=1:3..2:0,2:3..2:6 "));
+    assert.ok(document.dump(source).includes("Paragraph scope=1:3..2:6 "));
     assert.throws(
         () => document.scope(c, source.slice(0, 9)),
         (error) => error.code === "outOfBounds"
     );
 
-    // A callout's title is an inline root's content whose nodes have runs of
-    // their own, leading from the start of the callout's source. Its content
-    // is a relation of its own, so its first block leads from there too.
+    // A callout's title and content are spans of the source like any other.
     const titled = "> [!note] T *u*\n> body\n";
     const callout = Document.parse(titled, { unit: "utf8" });
     const [note] = callout.content;
-    assert.deepEqual(note.runs, [{ lead: 0, span: 22 }]);
-    assert.deepEqual(note.title[0].runs, [{ lead: 10, span: 2 }]);
-    assert.deepEqual(callout.scope(note.title[1].content[0], titled), [scope(1, 14, 1, 14)]);
-    assert.deepEqual(note.content[0].extent, { lead: 18, span: 4 });
-    assert.deepEqual(note.content[0].runs, [{ lead: 18, span: 4 }]);
-    assert.deepEqual(callout.scope(note.content[0], titled), [scope(2, 3, 2, 6)]);
+    assert.deepEqual(note.span, { start: 0, end: 22 });
+    assert.deepEqual(note.title[0].span, { start: 10, end: 12 });
+    assert.deepEqual(callout.scope(note.title[1].content[0], titled), scope(1, 14, 1, 14));
+    assert.deepEqual(note.content[0].span, { start: 18, end: 22 });
+    assert.deepEqual(callout.scope(note.content[0], titled), scope(2, 3, 2, 6));
 
-    // A block's first run leads from where the source of the block before it
-    // ends: the fence's source ends before its line terminator.
+    // A fence's source ends before its line terminator.
     const fenced = "```\nx\n```\n---\n";
     const blocks = Document.parse(fenced, { unit: "utf8" });
     const [code, rule] = blocks.content;
-    assert.deepEqual(code.runs, [{ lead: 0, span: 9 }]);
-    assert.deepEqual(rule.runs, [{ lead: 1, span: 3 }]);
-    assert.deepEqual(blocks.scope(rule, fenced), [scope(4, 1, 4, 3)]);
+    assert.deepEqual(code.span, { start: 0, end: 9 });
+    assert.deepEqual(rule.span, { start: 10, end: 13 });
+    assert.deepEqual(blocks.scope(rule, fenced), scope(4, 1, 4, 3));
 });
 
-test("api: a table's rows, in head then content order, are one relation", () => {
-    const scope = (line, end) => [{ start: { line, column: 1 }, end: { line, column: end } }];
-    // The head row leads from the table's start; the first body row leads
-    // from the end of the head row, past the delimiter row.
+test("api: a table's rows have the spans of their lines", () => {
+    const scope = (line, end) => ({ start: { line, column: 1 }, end: { line, column: end } });
     const source = "| h |\n| - |\n| a |\n| b |\n";
     const document = Document.parse(source, { unit: "utf8" });
     const [table] = document.content;
     const rows = [...table.head, ...table.content];
     assert.deepEqual(
-        rows.map((row) => [row.extent, row.runs]),
+        rows.map((row) => row.span),
         [
-            [{ lead: 0, span: 5 }, [{ lead: 0, span: 5 }]],
-            [{ lead: 7, span: 5 }, [{ lead: 7, span: 5 }]],
-            [{ lead: 1, span: 5 }, [{ lead: 1, span: 5 }]]
+            { start: 0, end: 5 },
+            { start: 12, end: 17 },
+            { start: 18, end: 23 }
         ]
     );
     assert.deepEqual(
@@ -1623,15 +1578,16 @@ test("api: a table's rows, in head then content order, are one relation", () => 
         [scope(1, 5), scope(3, 5), scope(4, 5)]
     );
     const [last] = table.content[1].cells[0].content;
-    assert.deepEqual(document.scope(last, source), [{ start: { line: 4, column: 3 }, end: { line: 4, column: 3 } }]);
+    assert.deepEqual(document.scope(last, source), { start: { line: 4, column: 3 }, end: { line: 4, column: 3 } });
     assert.equal(document.nodeAt({ line: 4, column: 3 }, source), last);
     assert.ok(document.dump(source).includes("TableBody children=2\n        ├── TableRow scope=3:1..3:5 "));
 });
 
-test("api: every node has runs, and its scopes are one per run in source order", () => {
+test("api: every node's span lies in the source, and its scope is computed from it", () => {
     const source =
         "# Heading\n\n> Quote *a\n> b*\n\n- [x] task ^[note]\n\n| a | b |\n| - | - |\n| c | d |\n\n" +
         ":::container[Title]{kind=demo}\nBody\n:::\n\n> [!note] T *u*\n> body\n\nTerm\n: body\n";
+    const length = new TextEncoder().encode(source).length;
     for (const unit of ["utf8", "utf16"]) {
         const document = Document.parse(source, { unit });
         let count = 0;
@@ -1640,49 +1596,29 @@ test("api: every node has runs, and its scopes are one per run in source order",
             walkingVisitor((node, phase) => {
                 if (phase !== "enter") return;
                 count += 1;
-                assert.ok(node.runs.length >= 1, node.kind);
-                const scopes = document.scope(node, source);
-                assert.equal(scopes.length, node.runs.length, node.kind);
-                for (let index = 1; index < scopes.length; index += 1) {
-                    const before = scopes[index - 1].end;
-                    const after = scopes[index].start;
-                    assert.ok(
-                        after.line > before.line || (after.line === before.line && after.column > before.column),
-                        node.kind
-                    );
-                }
+                assert.ok(node.span.start <= node.span.end && node.span.end <= length, node.kind);
+                const { start, end } = document.scope(node, source);
+                assert.ok(end.line > start.line || end.column >= start.column - 1, node.kind);
             })
         );
         assert.ok(count > 40);
     }
 });
 
-test("api: runs take part in value equality", () => {
-    const message = (inherited) =>
+test("api: spans take part in value equality", () => {
+    const message = (span) =>
         decoder(
             new MessageWriter()
-                .text("a", { id: 2, extent: [0, 1] })
-                .record("paragraph", { id: 3, extent: [0, 1], ...inherited })
+                .text("a", { id: 2, span: [0, 1] })
+                .record("paragraph", { id: 3, span })
                 .u32(1)
-                .root(1, { id: 1, extent: [0, 1] })
+                .root(1, { id: 1, span: [0, 1] })
                 .document()
         ).decode();
-    const plain = message({ runs: [[0, 1]] });
-    assert.ok(markupEquals(plain, message({ runs: [[0, 1]] })));
-    assert.equal(markupEquals(plain, message({ runs: [[0, 2]] })), false);
-    assert.equal(markupEquals(plain, message({ runs: [[1, 1]] })), false);
-    assert.equal(
-        markupEquals(
-            plain,
-            message({
-                runs: [
-                    [0, 1],
-                    [1, 1]
-                ]
-            })
-        ),
-        false
-    );
+    const plain = message([0, 1]);
+    assert.ok(markupEquals(plain, message([0, 1])));
+    assert.equal(markupEquals(plain, message([0, 2])), false);
+    assert.equal(markupEquals(plain, message([1, 1])), false);
 });
 
 test("api: nodeAt finds the last node in walk order holding the byte at a position", () => {
@@ -1711,7 +1647,7 @@ test("api: nodeAt finds the last node in walk order holding the byte at a positi
     const document = Document.parse(crlf);
     const [paragraph, list] = document.content;
     assert.equal(at(document, crlf, 1, 2), paragraph.content[1]);
-    assert.equal(at(document, crlf, 1, 3), paragraph);
+    assert.equal(at(document, crlf, 1, 3), paragraph.content[1]);
     assert.equal(at(document, crlf, 2, 5), paragraph.content[2]);
     assert.equal(at(document, crlf, 4, 3), list.items[0].content[0].content[0]);
     assert.equal(at(document, crlf, 4, 4), null);
@@ -1731,7 +1667,7 @@ test("api: markupEquals is deep value equality including ids, keyed by id", () =
     assert.ok(markupEquals(left, left));
     assert.ok(markupEquals(left.content[1], right.content[1]));
     assert.equal(markupEquals(left.content[0], right.content[1]), false);
-    // A difference at the deepest leaf, in an extent alone, or in the unit's
+    // A difference at the deepest leaf, in a span alone, or in the unit's
     // absence from the contract.
     assert.equal(markupEquals(left, Document.parse(source.replace("*b*", "*c*"))), false);
     assert.equal(markupEquals(Document.parse("# a\n"), Document.parse("#  a\n")), false);
@@ -1818,7 +1754,7 @@ test("robustness: deep trees are released, compared, walked and queried with a s
             const leaf = deepest(left).items[0].content[0].content[0];
             const column = depth * 2 + 1;
             const scope = { start: { line: 1, column }, end: { line: 1, column: column + 3 } };
-            assert.deepEqual(left.scope(leaf, source), [scope]);
+            assert.deepEqual(left.scope(leaf, source), scope);
             assert.equal(left.nodeAt({ line: 1, column }, source), leaf);
             assert.equal(
                 left.dump(leaf, source),

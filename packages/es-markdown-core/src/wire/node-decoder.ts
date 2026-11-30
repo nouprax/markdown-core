@@ -19,19 +19,17 @@ import type {
     BibMode,
     CitationReferent,
     Destination,
-    Extent,
     ListFlavor,
     TaskStatus,
     OrderedListDelimiter,
     Placement,
     Position,
-    Run,
     TextUnit
 } from "../markup/values.js";
 import { kinds, type NativeKind } from "./kinds.js";
 
 /*
- * The MCB3 reader (docs/architecture/wire-format.md). Records arrive in
+ * The MCB4 reader (docs/architecture/wire-format.md). Records arrive in
  * post-order, so each node is built bottom-up from the nodes already on the
  * stack, without recursion and without another call into WebAssembly. The
  * document's definition tables and its reference label table follow its
@@ -107,11 +105,10 @@ export class Decoder {
     private record(): Markup {
         const kind = kinds[this.u8()] as NativeKind;
         const id = this.id();
-        const extent = this.extent();
-        const runs = this.list((): Run => ({ lead: this.i32(), span: this.u32() }));
+        const span = { start: this.u32(), end: this.u32() };
         const anchor = this.optional(() => this.string());
         const attributes = this.attributes();
-        const node = this.fields(kind, { kind, id, extent, runs, anchor, attributes }) as Markup;
+        const node = this.fields(kind, { kind, id, span, anchor, attributes }) as Markup;
         if (node.kind === "footnote" || node.kind === "reference") {
             this.definitions.set(id, node);
         }
@@ -124,12 +121,10 @@ export class Decoder {
             case "document": {
                 const content = this.count();
                 const metadata = this.presence();
+                // The metadata walks first, so its record comes first.
                 const nodes = this.nodes(content + metadata);
-                return {
-                    ...(base as Base<"document">),
-                    content: nodes.take(content),
-                    metadata: nodes.optional(metadata) as Metadata | null
-                };
+                const meta = nodes.optional(metadata) as Metadata | null;
+                return { ...(base as Base<"document">), content: nodes.take(content), metadata: meta };
             }
             case "callout": {
                 const variant = this.optional(() => this.string());
@@ -411,10 +406,6 @@ export class Decoder {
 
     // ---- Values ------------------------------------------------------------
 
-    private extent(): Extent {
-        return { lead: this.i32(), span: this.u32() };
-    }
-
     private attributes(): Attributes {
         const classes = this.list(() => this.string());
         const records = this.list((): AttributeRecord => ({ name: this.string(), value: this.string() }));
@@ -531,10 +522,6 @@ export class Decoder {
 
     private u32(): number {
         return this.view.getUint32(this.take(4), true);
-    }
-
-    private i32(): number {
-        return this.view.getInt32(this.take(4), true);
     }
 
     /** Advances past `length` bytes and returns where they start. */

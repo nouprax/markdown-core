@@ -1,0 +1,684 @@
+//! The MCB4 wire message of a document (`docs/architecture/wire-format.md`).
+//!
+//! A binding that holds no Rust values (Kotlin over JNI, ES over
+//! WebAssembly, Swift over the C ABI) receives a parse as one byte message
+//! and builds its own immutable tree from it. Records are written in
+//! post-order: a node's node-valued fields, field after field in the
+//! contract's order, then the node's own record carrying their counts. The
+//! walk is an explicit stack, so neither the encoder nor a reader recurses.
+
+use crate::ast::{
+    Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode, Node, Note,
+    Placement, Referent, Scalar, Status, Value,
+};
+use crate::util::classes::normalize_label;
+
+/// The magic of a message.
+pub const MARK: &[u8; 4] = b"MCB4";
+/// The status of a message that holds a document.
+const DOCUMENT: u8 = 0;
+/// The status of a failure message.
+const FAILURE: u8 = 1;
+/// The failure a message reports when the document is too large for it.
+const BOUNDS: u32 = 2;
+
+/// The message of `source`: its document, or a failure.
+pub fn parse(source: &str) -> Vec<u8> {
+    let document = crate::parse(source);
+    encode(&document).unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// A failure message with `status`.
+fn failure(status: u32) -> Vec<u8> {
+    let mut out = Out::new(FAILURE);
+    out.u32(status);
+    out.seal().expect("a failure message fits")
+}
+
+/// The message of `document`, or none when it outgrows a `u32` length.
+pub fn encode(document: &Node) -> Option<Vec<u8>> {
+    let mut out = Out::new(DOCUMENT);
+    let mut tables = Tables::default();
+    let mut stack = vec![Step::Visit(document)];
+    // Ids number the nodes from 1 in canonical walk order, as they enter.
+    let mut next = 0;
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(node) => {
+                next += 1;
+                stack.push(Step::Record(node, next));
+                let mut fields = vec![];
+                node_fields(node, &mut fields);
+                for field in fields.into_iter().rev() {
+                    match field {
+                        Field::One(Some(node)) => stack.push(Step::Visit(node)),
+                        Field::Nodes(nodes) if !nodes.is_empty() => {
+                            stack.push(Step::Nodes(nodes, 0));
+                        }
+                        Field::Bodies(bodies) if !bodies.is_empty() => {
+                            stack.push(Step::Bodies(bodies, 0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Step::Nodes(nodes, index) => {
+                if index + 1 < nodes.len() {
+                    stack.push(Step::Nodes(nodes, index + 1));
+                }
+                stack.push(Step::Visit(&nodes[index]));
+            }
+            Step::Bodies(bodies, index) => {
+                if index + 1 < bodies.len() {
+                    stack.push(Step::Bodies(bodies, index + 1));
+                }
+                if !bodies[index].is_empty() {
+                    stack.push(Step::Nodes(&bodies[index], 0));
+                }
+            }
+            Step::Record(node, id) => {
+                tables.record(node, id);
+                out.record(node, id);
+            }
+        }
+    }
+    tables.write(&mut out);
+    out.seal()
+}
+
+/// What the walk does next.
+enum Step<'a> {
+    /// Schedule a node's fields, then its record.
+    Visit(&'a Node),
+    /// Write a node's record, with its id; its fields are written.
+    Record(&'a Node, u64),
+    /// Visit the node of a sequence at the index, then the ones after it.
+    Nodes(&'a [Node], usize),
+    /// Visit the nodes of a definition's body at the index, then the bodies
+    /// after it.
+    Bodies(&'a [Vec<Node>], usize),
+}
+
+/// A node-valued field.
+enum Field<'a> {
+    One(Option<&'a Node>),
+    Nodes(&'a [Node]),
+    Bodies(&'a [Vec<Node>]),
+}
+
+/// The node-valued fields of `node`, in the contract's order.
+fn node_fields<'a>(node: &'a Node, fields: &mut Vec<Field<'a>>) {
+    match &node.kind {
+        Kind::Document { metadata, content } => {
+            fields.push(Field::One(metadata.as_deref()));
+            fields.push(Field::Nodes(content));
+        }
+        Kind::Callout { title, content, .. } => {
+            fields.push(Field::Nodes(title.as_deref().unwrap_or(&[])));
+            fields.push(Field::Nodes(content));
+        }
+        // The head and content rows are one sequence the record
+        // partitions.
+        Kind::Table { head, content, .. } => {
+            fields.push(Field::Nodes(head));
+            fields.push(Field::Nodes(content));
+        }
+        Kind::DirectiveBlock { label, content, .. } => {
+            fields.push(Field::One(label.as_deref()));
+            fields.push(Field::Nodes(content));
+        }
+        Kind::Directive { label, .. } => fields.push(Field::One(label.as_deref())),
+        Kind::Definition { term, bodies, .. } => {
+            fields.push(Field::Nodes(term));
+            fields.push(Field::Bodies(bodies));
+        }
+        Kind::Citation {
+            referent,
+            prefix,
+            suffix,
+        } => {
+            // The referent's inline note, when it owns one, then the
+            // affixes.
+            fields.push(Field::One(match referent {
+                Referent::Footnote(Note::Inline(inline)) => Some(inline),
+                _ => None,
+            }));
+            fields.push(Field::Nodes(prefix));
+            fields.push(Field::Nodes(suffix));
+        }
+        Kind::Paragraph { content }
+        | Kind::Heading { content, .. }
+        | Kind::ListItem { content, .. }
+        | Kind::TableCell { content }
+        | Kind::DirectiveLabel { content }
+        | Kind::Emphasis { content }
+        | Kind::Strong { content }
+        | Kind::Strikethrough { content }
+        | Kind::Mark { content }
+        | Kind::Insertion { content }
+        | Kind::Span { content }
+        | Kind::Superscript { content }
+        | Kind::Subscript { content }
+        | Kind::Link { content, .. }
+        | Kind::Embed { content, .. }
+        | Kind::Footnote { content, .. } => fields.push(Field::Nodes(content)),
+        Kind::List { items, .. } => fields.push(Field::Nodes(items)),
+        Kind::TableRow { cells } => fields.push(Field::Nodes(cells)),
+        Kind::Cite { citations } => fields.push(Field::Nodes(citations)),
+        Kind::DefinitionList { definitions } => fields.push(Field::Nodes(definitions)),
+        Kind::ThematicBreak
+        | Kind::CodeBlock { .. }
+        | Kind::HtmlBlock { .. }
+        | Kind::FormulaBlock { .. }
+        | Kind::Text { .. }
+        | Kind::SoftBreak
+        | Kind::LineBreak
+        | Kind::Code { .. }
+        | Kind::Html { .. }
+        | Kind::Formula { .. }
+        | Kind::Comment { .. }
+        | Kind::Topic { .. }
+        | Kind::CrossLink { .. }
+        | Kind::CrossEmbed { .. }
+        | Kind::Metadata { .. }
+        | Kind::Reference { .. } => {}
+    }
+}
+
+/// The wire ordinal of a kind: its place in the contract's kinds, from 1.
+fn ordinal(kind: &Kind) -> u8 {
+    match kind {
+        Kind::Document { .. } => 1,
+        Kind::Callout { .. } => 2,
+        Kind::Paragraph { .. } => 3,
+        Kind::Heading { .. } => 4,
+        Kind::ThematicBreak => 5,
+        Kind::List { .. } => 6,
+        Kind::ListItem { .. } => 7,
+        Kind::CodeBlock { .. } => 8,
+        Kind::HtmlBlock { .. } => 9,
+        Kind::FormulaBlock { .. } => 10,
+        Kind::Table { .. } => 11,
+        Kind::DirectiveBlock { .. } => 12,
+        Kind::Text { .. } => 13,
+        Kind::SoftBreak => 14,
+        Kind::LineBreak => 15,
+        Kind::Code { .. } => 16,
+        Kind::Html { .. } => 17,
+        Kind::Formula { .. } => 18,
+        Kind::Emphasis { .. } => 19,
+        Kind::Strong { .. } => 20,
+        Kind::Strikethrough { .. } => 21,
+        Kind::Link { .. } => 22,
+        Kind::Embed { .. } => 23,
+        Kind::Directive { .. } => 24,
+        Kind::Cite { .. } => 25,
+        Kind::TableRow { .. } => 26,
+        Kind::TableCell { .. } => 27,
+        Kind::DirectiveLabel { .. } => 28,
+        Kind::Comment { .. } => 29,
+        Kind::CrossLink { .. } => 30,
+        Kind::Mark { .. } => 31,
+        Kind::CrossEmbed { .. } => 32,
+        Kind::Insertion { .. } => 33,
+        Kind::Span { .. } => 34,
+        Kind::Superscript { .. } => 35,
+        Kind::Subscript { .. } => 36,
+        Kind::DefinitionList { .. } => 37,
+        Kind::Definition { .. } => 38,
+        Kind::Citation { .. } => 39,
+        Kind::Footnote { .. } => 40,
+        Kind::Metadata { .. } => 41,
+        Kind::Reference { .. } => 42,
+        Kind::Topic { .. } => 43,
+    }
+}
+
+/// The document's footnotes and References, by id and source start.
+#[derive(Default)]
+struct Tables {
+    footnotes: Vec<(usize, u64)>,
+    references: Vec<(usize, u64, String)>,
+}
+
+impl Tables {
+    fn record(&mut self, node: &Node, id: u64) {
+        match &node.kind {
+            Kind::Footnote { .. } => self.footnotes.push((node.start(), id)),
+            Kind::Reference { label, .. } => {
+                self.references
+                    .push((node.start(), id, normalize_label(label)));
+            }
+            _ => {}
+        }
+    }
+
+    /// The footnote table and the Reference table, each the ids in source
+    /// order, then the reference label table: each normalized label of a
+    /// Reference, in byte order, with the first Reference in source order
+    /// that declares it.
+    fn write(mut self, out: &mut Out) {
+        self.footnotes.sort_by_key(|&(start, _)| start);
+        self.references.sort_by_key(|&(start, _, _)| start);
+        out.count(self.footnotes.len());
+        for (_, id) in &self.footnotes {
+            out.u64(*id);
+        }
+        out.count(self.references.len());
+        for (_, id, _) in &self.references {
+            out.u64(*id);
+        }
+        let mut labels: Vec<(&str, u64)> = vec![];
+        for (_, id, label) in &self.references {
+            if !labels.iter().any(|(known, _)| *known == label.as_str()) {
+                labels.push((label, *id));
+            }
+        }
+        labels.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        out.count(labels.len());
+        for (label, id) in labels {
+            out.text(label);
+            out.u64(id);
+        }
+    }
+}
+
+/// A message being written.
+struct Out {
+    bytes: Vec<u8>,
+    /// A count or a length outgrew a `u32`.
+    over: bool,
+}
+
+impl Out {
+    fn new(status: u8) -> Out {
+        let mut out = Out {
+            bytes: Vec::with_capacity(1024),
+            over: false,
+        };
+        out.bytes.extend_from_slice(MARK);
+        out.u32(0);
+        out.u8(status);
+        out
+    }
+
+    /// The message, its length written, or none when it outgrew a `u32`.
+    fn seal(mut self) -> Option<Vec<u8>> {
+        let size = u32::try_from(self.bytes.len())
+            .ok()
+            .filter(|_| !self.over)?;
+        self.bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        Some(self.bytes)
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.bytes.push(value);
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn int(&mut self, value: i64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    /// A `u32` count.
+    fn count(&mut self, count: usize) {
+        match u32::try_from(count) {
+            Ok(count) => self.u32(count),
+            Err(_) => self.over = true,
+        }
+    }
+
+    fn text(&mut self, value: &str) {
+        self.count(value.len());
+        self.bytes.extend_from_slice(value.as_bytes());
+    }
+
+    fn opt_text(&mut self, value: Option<&str>) {
+        self.bool(value.is_some());
+        if let Some(value) = value {
+            self.text(value);
+        }
+    }
+
+    fn opt_int(&mut self, value: Option<i64>) {
+        self.bool(value.is_some());
+        if let Some(value) = value {
+            self.int(value);
+        }
+    }
+
+    /// A byte offset of the source.
+    fn offset(&mut self, value: usize) {
+        self.count(value);
+    }
+
+    fn destination(&mut self, dest: &Destination) {
+        match dest {
+            Destination::Url(url) => {
+                self.u8(0);
+                self.text(url);
+            }
+            Destination::Cross { path, anchor } => {
+                self.u8(1);
+                self.text(path);
+                self.opt_text(anchor.as_deref());
+            }
+            Destination::Reference(label) => {
+                self.u8(2);
+                self.text(label);
+            }
+        }
+    }
+
+    fn dimensions(&mut self, dimensions: Option<&Dimensions>) {
+        self.bool(dimensions.is_some());
+        if let Some(dimensions) = dimensions {
+            self.int(i64::from(dimensions.width));
+            self.opt_int(dimensions.height.map(i64::from));
+        }
+    }
+
+    fn metadata(&mut self, fields: &Fields) {
+        for value in [
+            &fields.name,
+            &fields.title,
+            &fields.subtitle,
+            &fields.time,
+            &fields.date,
+            &fields.authors,
+            &fields.keywords,
+            &fields.abstract_,
+            &fields.state,
+            &fields.comment,
+        ] {
+            self.bool(value.is_some());
+            match value {
+                None => {}
+                Some(Value::Scalar(scalar)) => {
+                    self.u8(0);
+                    match scalar {
+                        Scalar::Null => self.u8(0),
+                        Scalar::Bool(value) => {
+                            self.u8(1);
+                            self.bool(*value);
+                        }
+                        Scalar::Number(value) => {
+                            self.u8(2);
+                            self.text(value);
+                        }
+                        Scalar::Text(value) => {
+                            self.u8(3);
+                            self.text(value);
+                        }
+                    }
+                }
+                Some(Value::List(items)) => {
+                    self.u8(1);
+                    self.count(items.len());
+                    for item in items {
+                        match item {
+                            Item::Number(value) => {
+                                self.u8(0);
+                                self.text(value);
+                            }
+                            Item::Text(value) => {
+                                self.u8(1);
+                                self.text(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A node's record: its kind, its inherited fields, then its own fields
+    /// in the contract's order, node-valued fields written as counts.
+    fn record(&mut self, node: &Node, id: u64) {
+        self.u8(ordinal(&node.kind));
+        self.u64(id);
+        self.offset(node.span.start);
+        self.offset(node.span.end);
+        self.opt_text(node.anchor.as_deref());
+        self.count(node.attributes.classes.len());
+        for class in &node.attributes.classes {
+            self.text(class);
+        }
+        self.count(node.attributes.records.len());
+        for record in &node.attributes.records {
+            self.text(&record.name);
+            self.text(&record.value);
+        }
+        match &node.kind {
+            Kind::Document { metadata, content } => {
+                self.count(content.len());
+                self.bool(metadata.is_some());
+            }
+            Kind::Callout {
+                variant,
+                collapsed,
+                title,
+                content,
+            } => {
+                self.opt_text(variant.as_deref());
+                self.bool(collapsed.is_some());
+                if let Some(collapsed) = collapsed {
+                    self.bool(*collapsed);
+                }
+                // A present title holds at least one node.
+                let title = title.as_deref().filter(|title| !title.is_empty());
+                self.bool(title.is_some());
+                if let Some(title) = title {
+                    self.count(title.len());
+                }
+                self.count(content.len());
+            }
+            Kind::Heading { level, content } => {
+                self.int(i64::from(*level));
+                self.count(content.len());
+            }
+            Kind::List {
+                flavor,
+                start,
+                delimiter,
+                tight,
+                items,
+            } => {
+                self.u8(match flavor {
+                    Flavor::Bullet => 0,
+                    Flavor::Ordered => 1,
+                });
+                self.opt_int(start.map(|start| i64::try_from(start).unwrap_or(i64::MAX)));
+                self.bool(delimiter.is_some());
+                if let Some(delimiter) = delimiter {
+                    self.u8(match delimiter {
+                        Delimiter::Period => 0,
+                        Delimiter::Parenthesis => 1,
+                    });
+                }
+                self.bool(*tight);
+                self.count(items.len());
+            }
+            Kind::ListItem { status, content } => {
+                self.bool(status.is_some());
+                if let Some(status) = status {
+                    self.u8(match status {
+                        Status::Open => 0,
+                        Status::Done => 1,
+                        Status::Question => 2,
+                        Status::Cancelled => 3,
+                    });
+                }
+                self.count(content.len());
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced,
+                closed,
+            } => {
+                self.opt_text(info.as_deref());
+                self.opt_text(language.as_deref());
+                self.text(literal);
+                self.bool(*fenced);
+                self.bool(*closed);
+            }
+            Kind::HtmlBlock { literal }
+            | Kind::FormulaBlock { literal }
+            | Kind::Text { literal }
+            | Kind::Code { literal }
+            | Kind::Html { literal }
+            | Kind::Comment { literal } => self.text(literal),
+            Kind::Topic { name } => self.text(name),
+            Kind::Formula { mode, literal } => {
+                self.u8(match mode {
+                    Placement::Embedded => 0,
+                    Placement::Standalone => 1,
+                });
+                self.text(literal);
+            }
+            Kind::Table {
+                columns,
+                head,
+                content,
+            } => {
+                self.count(columns.len());
+                for column in columns {
+                    self.u8(match column {
+                        Flow::None => 0,
+                        Flow::Left => 1,
+                        Flow::Center => 2,
+                        Flow::Right => 3,
+                    });
+                }
+                self.count(head.len());
+                self.count(content.len());
+            }
+            Kind::DirectiveBlock {
+                name,
+                label,
+                content,
+            } => {
+                self.text(name);
+                self.bool(label.is_some());
+                self.count(content.len());
+            }
+            Kind::Directive { name, label } => {
+                self.text(name);
+                self.bool(label.is_some());
+            }
+            Kind::CrossLink { dest, label } => {
+                self.destination(dest);
+                self.opt_text(label.as_deref());
+            }
+            Kind::CrossEmbed {
+                dest,
+                label,
+                dimensions,
+            } => {
+                self.destination(dest);
+                self.opt_text(label.as_deref());
+                self.dimensions(dimensions.as_ref());
+            }
+            Kind::Link {
+                dest,
+                title,
+                content,
+            } => {
+                self.destination(dest);
+                self.opt_text(title.as_deref());
+                self.count(content.len());
+            }
+            Kind::Embed {
+                dest,
+                title,
+                dimensions,
+                content,
+            } => {
+                self.destination(dest);
+                self.opt_text(title.as_deref());
+                self.dimensions(dimensions.as_ref());
+                self.count(content.len());
+            }
+            Kind::Reference { label, dest, title } => {
+                self.text(label);
+                self.destination(dest);
+                self.opt_text(title.as_deref());
+            }
+            Kind::Definition {
+                term,
+                bodies,
+                compact,
+            } => {
+                self.count(term.len());
+                self.count(bodies.len());
+                for body in bodies {
+                    self.count(body.len());
+                }
+                self.bool(*compact);
+            }
+            Kind::Citation {
+                referent,
+                prefix,
+                suffix,
+            } => {
+                match referent {
+                    Referent::Bib { key, mode } => {
+                        self.u8(0);
+                        self.text(key);
+                        self.u8(match mode {
+                            Mode::Normal => 0,
+                            Mode::AuthorInText => 1,
+                            Mode::SuppressAuthor => 2,
+                        });
+                    }
+                    // The note is a node-valued field: its record is
+                    // before this one.
+                    Referent::Footnote(Note::Inline(_)) => {
+                        self.u8(1);
+                        self.u8(1);
+                    }
+                    Referent::Footnote(Note::Label(label)) => {
+                        self.u8(1);
+                        self.u8(0);
+                        self.text(label);
+                    }
+                }
+                self.count(prefix.len());
+                self.count(suffix.len());
+            }
+            Kind::Footnote { label, content } => {
+                self.opt_text(label.as_deref());
+                self.count(content.len());
+            }
+            Kind::Metadata { fields } => self.metadata(fields),
+            Kind::Paragraph { content }
+            | Kind::TableCell { content }
+            | Kind::DirectiveLabel { content }
+            | Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content } => self.count(content.len()),
+            Kind::TableRow { cells } => self.count(cells.len()),
+            Kind::Cite { citations } => self.count(citations.len()),
+            Kind::DefinitionList { definitions } => self.count(definitions.len()),
+            Kind::ThematicBreak | Kind::SoftBreak | Kind::LineBreak => {}
+        }
+    }
+}

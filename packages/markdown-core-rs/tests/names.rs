@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 /// Names defined outside this crate.
 const OUTSIDE: &[&str] = &[
+    "copy_from_slice",
+    "sort_by",
     "Copy",
     "Ordering",
     "__sanitizer_cov_trace_pc_guard",

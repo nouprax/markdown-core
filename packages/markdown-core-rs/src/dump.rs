@@ -1,8 +1,8 @@
 //! The canonical AST debug dump (`docs/specs/canonical-ast-dump.md`).
 
 use crate::ast::{
-    Attributes, Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode, Node,
-    Note, Placement, Referent, Scalar, Span, Status, Value,
+    Attributes, Bounds, Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode,
+    Node, Note, Placement, Referent, Scalar, Status, Value,
 };
 use crate::util::stack::room;
 use core::fmt::Write;
@@ -52,7 +52,7 @@ impl Lines {
         (line + 1, self.starts[line])
     }
 
-    fn scope(&self, span: Span) -> String {
+    fn scope(&self, span: Bounds) -> String {
         let (start_line, start_base) = self.line(span.start);
         let (end_line, end_base) = self.line(span.end);
         format!(

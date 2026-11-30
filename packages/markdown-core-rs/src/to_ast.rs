@@ -6,8 +6,8 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note, Placement, Record,
-    Referent, Span, Status,
+    Bounds, Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note, Placement, Record,
+    Referent, Status,
 };
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::util::stack::room;
@@ -27,7 +27,7 @@ pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     let metadata = compiler.metadata().map(Box::new);
     Node::new(
         Kind::Document { metadata, content },
-        Span::new(0, line_start_before_end(bytes)),
+        Bounds::new(0, line_start_before_end(bytes)),
     )
 }
 
@@ -63,7 +63,7 @@ struct Compiler<'a> {
     /// them: gaps between the runs of the leaves they interrupt. Prefixes
     /// that touch or overlap are one hole, so the holes are apart and in
     /// order.
-    holes: Vec<Span>,
+    holes: Vec<Bounds>,
     /// Whether a table cell's content is being compiled, where `\|` in
     /// code is a pipe.
     cell: bool,
@@ -110,7 +110,7 @@ impl<'a> Compiler<'a> {
                     let enter = stack.pop().expect("expected an enter for each exit");
                     exits[enter] = index;
                     if prefix(event.name) {
-                        holes.push(Span::new(events[enter].point.index, event.point.index));
+                        holes.push(Bounds::new(events[enter].point.index, event.point.index));
                     }
                 }
             }
@@ -133,8 +133,8 @@ impl<'a> Compiler<'a> {
             known = (start, end);
             hole.start = start;
         }
-        holes.sort_by_key(|hole: &Span| hole.start);
-        let mut merged: Vec<Span> = Vec::with_capacity(holes.len());
+        holes.sort_by_key(|hole: &Bounds| hole.start);
+        let mut merged: Vec<Bounds> = Vec::with_capacity(holes.len());
         for hole in holes {
             match merged.last_mut() {
                 Some(last) if hole.start <= last.end => last.end = last.end.max(hole.end),
@@ -254,7 +254,7 @@ impl<'a> Compiler<'a> {
 
     /// The span of the leaf `start..end`: from its first byte that is no
     /// prefix of the containers around it.
-    fn span(&self, start: usize, end: usize) -> Span {
+    fn span(&self, start: usize, end: usize) -> Bounds {
         let end = end.max(start);
         let mut from = start;
         let first = self.holes.partition_point(|hole| hole.end <= from);
@@ -264,13 +264,13 @@ impl<'a> Compiler<'a> {
             }
             from = hole.end.min(end);
         }
-        Span::new(from, end)
+        Bounds::new(from, end)
     }
 
     /// The span of the container `start..end`, which holds the prefixes of
     /// its lines.
-    fn whole(start: usize, end: usize) -> Span {
-        Span::new(start, end.max(start))
+    fn whole(start: usize, end: usize) -> Bounds {
+        Bounds::new(start, end.max(start))
     }
 
     /// The enter indices of the tokens directly in `from..to`.
@@ -438,7 +438,7 @@ impl<'a> Compiler<'a> {
             Kind::Metadata {
                 fields: Box::new(fields),
             },
-            Span::new(self.start(index), self.end(index)),
+            Bounds::new(self.start(index), self.end(index)),
         ))
     }
 
@@ -1271,7 +1271,7 @@ impl<'a> Compiler<'a> {
         while cells.len() < columns {
             cells.push(Node::new(
                 Kind::TableCell { content: vec![] },
-                Span::new(start, end),
+                Bounds::new(start, end),
             ));
         }
         cells.truncate(columns);

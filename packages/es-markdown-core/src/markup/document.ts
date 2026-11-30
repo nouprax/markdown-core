@@ -30,15 +30,15 @@ export interface Document extends MarkupBase<"document"> {
      */
     readonly reference: (label: string) => Reference | null;
     /**
-     * The scopes of `node`, one per run in source order, computed from its
-     * runs and `source`, the text the document was parsed from, with columns
-     * in the document's unit; extents take no part. `node` is a node of this
+     * The scope of `node`, computed from its span and `source`, the text the
+     * document was parsed from, with columns in the document's unit. `node`
+     * is a node of this
      * document. Throws `MarkdownCoreError` `outOfBounds` when `source` ends
      * before the node does.
      */
-    readonly scope: (node: Markup, source: string) => readonly Scope[];
+    readonly scope: (node: Markup, source: string) => Scope;
     /**
-     * The last node in canonical walk order one of whose runs holds the byte
+     * The last node in canonical walk order whose span holds the byte
      * at `position` of `source`, the text the document was parsed from, or
      * null when no node holds it or the position names no byte of `source` or
      * does not fall on a scalar boundary. Throws `MarkdownCoreError`

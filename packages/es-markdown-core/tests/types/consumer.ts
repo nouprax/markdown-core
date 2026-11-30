@@ -10,10 +10,9 @@ import {
     type CrossEmbed,
     type Destination,
     type Dimensions,
-    type Extent,
+    type Bounds,
     type FootnoteTarget,
     type Position,
-    type Run,
     type Scope,
     type TextUnit,
     type ErrorCode,
@@ -49,9 +48,8 @@ const explicitNodeDump: string = MarkupDumper.dump(document, document.content[0]
 document.dump();
 void [unit, dump, explicitDump, nodeDump, explicitNodeDump];
 const id: number = document.id;
-const extent: Extent = document.extent;
-const runs: readonly Run[] = document.content[0]!.runs;
-const scope: readonly Scope[] = document.scope(document.content[0]!, "# typed");
+const span: Bounds = document.content[0]!.span;
+const scope: Scope = document.scope(document.content[0]!, "# typed");
 const position: Position = { line: 1, column: 3 };
 const hit: Markup | null = document.nodeAt(position, "# typed");
 try {
@@ -76,8 +74,7 @@ const references: readonly Reference[] = document.references;
 const target: Reference | null = document.reference("label");
 // @ts-expect-error a label names a Reference, nothing else
 const footnoteTarget: Footnote | null = document.reference("label");
-void [id, extent, scope, hit, equal, footnotes, footnote, references, target, footnoteTarget];
-void [runs];
+void [id, span, scope, hit, equal, footnotes, footnote, references, target, footnoteTarget];
 const visitor: MarkupVisitor = {
     citation: (node) => {
         void node.kind;
@@ -333,16 +330,14 @@ const missingCitation: MarkupVisitor = remainingWalking;
 void [omittedCitation, missingCitation];
 // @ts-expect-error recursively readonly content cannot be replaced
 document.content[0] = document;
-// @ts-expect-error readonly extent values cannot be mutated
-document.extent.lead = 2;
-// @ts-expect-error runs are recursively readonly
-document.runs[0] = { lead: 2, span: 1 };
-// @ts-expect-error runs are recursively readonly
-document.runs[0]!.lead = 2;
-const run: Run = { lead: 2, span: 1 };
-// @ts-expect-error a run is its lead and span alone
-const extraRun: Run = { lead: 2, span: 1, length: 1 };
-void [run, extraRun];
+// @ts-expect-error a span is readonly
+document.span = { start: 0, end: 1 };
+// @ts-expect-error span values cannot be mutated
+document.span.start = 2;
+const bounds: Bounds = { start: 2, end: 3 };
+// @ts-expect-error a span is its start and end alone
+const extraBounds: Bounds = { start: 2, end: 3, length: 1 };
+void [bounds, extraBounds];
 // @ts-expect-error ids are readonly
 document.id = 2;
 // @ts-expect-error dump methods cannot be replaced
@@ -384,8 +379,7 @@ const metadataValue: MetadataValue = { kind: "scalar", value: scalar };
 const metadata: Metadata = {
     kind: "metadata",
     id: 2,
-    extent: { lead: 0, span: 0 },
-    runs: [{ lead: 0, span: 0 }],
+    span: { start: 0, end: 0 },
     anchor: null,
     attributes: empty,
     name: metadataValue,

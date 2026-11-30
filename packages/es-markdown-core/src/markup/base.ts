@@ -1,5 +1,5 @@
 import type { Attributes } from "./attributes.js";
-import type { Extent, Run } from "./values.js";
+import type { Bounds } from "./values.js";
 
 export interface MarkupBase<Kind extends string> {
     readonly kind: Kind;
@@ -7,10 +7,8 @@ export interface MarkupBase<Kind extends string> {
      * from 1 in canonical walk order by a parse. Always below 2^53, so it is
      * an exact number, usable directly as a list key. */
     readonly id: number;
-    readonly extent: Extent;
-    /** Its own source, in source order, at least one run; the source between
-     * two runs is not its own. Scopes are computed from them. */
-    readonly runs: readonly Run[];
+    /** Its range of the UTF-8 source; scopes are computed from it. */
+    readonly span: Bounds;
     readonly anchor: string | null;
     readonly attributes: Attributes;
 }

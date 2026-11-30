@@ -1,12 +1,11 @@
-# MCB3: the native AST wire format
+# MCB4: the native AST wire format
 
-Every binding that cannot hold C node handles receives a parse as one byte
-message, **MCB3**, and builds its immutable value tree from it without calling
-back into native code. ES (WebAssembly) and Kotlin (JVM, Android and Native)
-use it; Swift walks the C facade directly.
+Every binding receives a parse as one byte message, **MCB4**, and builds its
+immutable value tree from it without calling back into native code: ES
+(WebAssembly), Kotlin (JVM, Android and Native) and Swift.
 
-There is one encoder, `packages/markdown-core/wire/`, a pure consumer of
-`include/markdown_core.h`, and one message shape. The message is a projection
+There is one encoder, `packages/markdown-core-rs/src/wire.rs`, behind the C
+ABI of `src/ffi.rs`, and one message shape. The message is a projection
 of the [canonical AST contract](../specs/canonical-ast.json): record layouts
 are not listed here because they *are* the contract's kinds, values and
 fields, in the contract's order. Adding a field to a kind changes the wire the
@@ -15,15 +14,17 @@ same way it changes every binding's model.
 ## Ownership and lifetime
 
 ```c
-uint8_t *markdown_core_wire_parse(const uint8_t *source, size_t length);
+uint8_t *markdown_core_wire_parse(const uint8_t *source, size_t size);
 void markdown_core_wire_free(uint8_t *message);
+uint8_t *markdown_core_alloc(size_t size);
+void markdown_core_release(uint8_t *area, size_t size);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
-message. It returns NULL only when not even an error message can be
-allocated; every other failure, including a result too large to encode, is an
-error message. The message borrows nothing: the document is freed before the
-call returns.
+message. A result too large to encode is a failure message. The message
+borrows nothing: the document is freed before the call returns. A
+WebAssembly host copies the source into an area `markdown_core_alloc` gives
+it and releases it with the same size.
 
 ## Primitives
 
@@ -40,17 +41,16 @@ All integers are little-endian and unaligned.
 ## Message
 
 ```
-"MCB3"  u32 message length  u8 status  body
+"MCB4"  u32 message length  u8 status  body
 ```
 
 The message length counts every byte of the message, the header included, so
 a reader that received only a pointer knows where the message ends.
 
-- Status 1 is a failure. The body is one `u32`, the facade's
-  `markdown_core_status` (`ALLOCATION_FAILED` 1, `OUT_OF_BOUNDS` 2,
-  `KIND_MISMATCH` 3), and the message ends. A parse fails only with
-  `ALLOCATION_FAILED`, which also reports a document too large for the
-  message length.
+- Status 1 is a failure. The body is one `u32` status (`ALLOCATION_FAILED`
+  1, `OUT_OF_BOUNDS` 2, `KIND_MISMATCH` 3), and the message ends. A parse
+  fails only with `OUT_OF_BOUNDS`, for a document too large for the message
+  length.
 - Status 0 is a document. The body is a sequence of node records in
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
@@ -62,8 +62,8 @@ A value type of the contract encodes structurally from its declaration:
 - A value with `fields` writes each field in order.
 - A value with `branches` writes a `u8` branch index -- the branch's position
   in the declaration, from 0 -- and then that branch's fields.
-- `Extent` and `Run` are each `i32` lead and `u32` span, in bytes as the
-  contract measures them.
+- `Bounds`, a node's span, is `u32` start and `u32` end, in bytes of the
+  UTF-8 source.
 
 A field of type `T` writes `T`. `T?` writes a `u8` presence, 0 or 1, and `T`
 when present. `[T]` writes a `u32` count and that many `T`.
@@ -73,10 +73,11 @@ when present. `[T]` writes a `u32` count and that many `T`.
 A record is:
 
 ```
-u8 kind ordinal   u64 id   Extent   runs: [Run]   anchor: String?   attributes: Attributes   fields
+u8 kind ordinal   u64 id   span: Bounds   anchor: String?   attributes: Attributes   fields
 ```
 
-followed by the kind's fields in the contract's order. A **node-valued**
+followed by the kind's fields in the contract's order. Ids number the nodes
+from 1 in canonical walk order. A **node-valued**
 field -- one whose type names a kind, or `Markup` -- writes counts instead of
 nodes:
 
@@ -87,7 +88,8 @@ nodes:
 | `[[Markup]]` | `u32` collection count, then a `u32` count per collection |
 
 The nodes themselves are the records immediately before this one: every
-node-valued field's nodes, field after field in the contract's order, each
+node-valued field's nodes, field after field in canonical walk order (a
+`Document`'s metadata before its content), each
 field's nodes in stored order, each node's own subtree before it. A reader
 keeps a stack of built nodes; a record's counts sum to the number it takes
 off the top of that stack, which it hands out to its fields in order before
@@ -123,8 +125,8 @@ destination resolves, in byte order of the label. The id names the
 names no `Reference` is invalid. A reader answers
 a document's reference lookup from this table.
 
-Scopes are not on the wire. A binding computes them from the node's runs and
-the source, as the facade's scope query does; extents take no part.
+Scopes are not on the wire. A binding computes them from the node's span and
+the source.
 
 ## What a reader checks
 
@@ -132,5 +134,5 @@ A reader validates the *encoding*: the header, lengths, counts against the
 bytes and the stack, kinds against the fields that take them, `Bool` and enum
 and branch ranges, definition table ids, reference label ids, and integers that
 its own model cannot represent. The semantic invariants of the AST (heading levels, table
-widths, list facts) are the parser's to keep and the C suites' to test; a reader does
+widths, list facts) are the parser's to keep and its suites' to test; a reader does
 not re-derive them.

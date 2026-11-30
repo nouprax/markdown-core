@@ -100,7 +100,7 @@ fn indented_lists() {
 /// owns nodes, in a chain 200 000 deep, on the small stack.
 #[test]
 fn drops() {
-    use markdown_core::ast::{Kind, Node, Span};
+    use markdown_core::ast::{Bounds, Kind, Node};
     let shapes: [fn(Vec<Node>) -> Kind; 6] = [
         |content| Kind::Emphasis { content },
         |content| Kind::Paragraph { content },
@@ -119,9 +119,9 @@ fn drops() {
         thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                let mut node = Node::new(Kind::SoftBreak, Span::new(0, 1));
+                let mut node = Node::new(Kind::SoftBreak, Bounds::new(0, 1));
                 for _ in 0..200_000 {
-                    node = Node::new(shape(vec![node]), Span::new(0, 1));
+                    node = Node::new(shape(vec![node]), Bounds::new(0, 1));
                 }
                 drop(node);
             })

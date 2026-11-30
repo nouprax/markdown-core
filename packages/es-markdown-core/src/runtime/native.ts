@@ -1,10 +1,10 @@
 export interface NativeExports extends WebAssembly.Exports {
     readonly memory: WebAssembly.Memory;
-    malloc(size: number): number;
-    free(pointer: number): void;
-    /** Parses the one dialect and returns one owned MCB3 message, or zero only
-     * when not even a failure message can be allocated. A failed parse is a
-     * failure message carrying its status. */
+    /** A region of `size` bytes for a source, released with the same size. */
+    markdown_core_alloc(size: number): number;
+    markdown_core_release(region: number, size: number): void;
+    /** Parses the one dialect and returns one owned MCB4 message. A failed
+     * parse is a failure message carrying its status. */
     markdown_core_wire_parse(source: number, length: number): number;
     markdown_core_wire_free(message: number): void;
 }
@@ -24,21 +24,10 @@ async function loadWasm(): Promise<WebAssembly.Instance> {
         if (!response.ok) throw new Error(`failed to load Markdown Core WASM: ${response.status}`);
         bytes = await response.arrayBuffer();
     }
-    const wasi = {
-        fd_close: (): number => 0,
-        fd_seek: (): number => 0,
-        fd_write: (): number => 0,
-        proc_exit: (code: number): never => {
-            throw new Error(`Markdown Core WASM exited with status ${code}`);
-        }
-    };
-    // A standalone module with a growing heap does not instantiate without this
-    // import. It is where a host would refresh cached views of `memory.buffer`,
-    // which growing DETACHES -- this runtime caches none, so it has nothing to
-    // do. Anything that comes to hold a view across a call into WASM breaks
-    // under growth and passes without it.
-    const env = { emscripten_notify_memory_growth: (): void => {} };
-    return (await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: wasi, env })).instance;
+    // The module imports nothing: its heap grows inside its own memory, and a
+    // grown memory detaches every view of `memory.buffer`, so no view is held
+    // across a call into WebAssembly.
+    return (await WebAssembly.instantiate(bytes, {})).instance;
 }
 
 // Top-level initialization keeps Document.parse synchronous in Node and browsers.
