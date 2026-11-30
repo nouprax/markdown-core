@@ -35,6 +35,7 @@ use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::{definition_term, table};
 use crate::event::{Content, Event, Kind, Link, Name, Point};
+use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::{constant::TAB_SIZE, slice::advance};
@@ -108,6 +109,9 @@ fn scan(text: &[u8]) -> Option<Found> {
 /// At the end of a paragraph: cut the identifier its text ends with from
 /// its data, as a block identifier after it.
 pub fn tail(tokenizer: &mut Tokenizer) {
+    if !tokenizer.has_feature(Feature::BlockIdentifiers) {
+        return;
+    }
     let bytes = tokenizer.parse_state.bytes;
     // The data chunks of the paragraph, one per line: their enter indices.
     let mut chunks = Vec::new();
@@ -420,7 +424,13 @@ fn follow(tokenizer: &mut Tokenizer) -> State {
 /// blank line after an identifier line, rather than at the end of its
 /// container.
 fn end(tokenizer: &Tokenizer) -> bool {
-    tokenizer.point.index >= tokenizer.parse_state.bytes.len()
+    let at_end = tokenizer.point.index >= tokenizer.parse_state.bytes.len();
+    if at_end {
+        tokenizer
+            .parse_state
+            .note_seen(tokenizer.parse_state.bytes.len());
+    }
+    at_end
 }
 
 /// In the check, after whitespace on the line after.

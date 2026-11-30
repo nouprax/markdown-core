@@ -168,7 +168,9 @@ fn before_data(tokenizer: &mut Tokenizer) -> State {
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     resolve_whitespace(tokenizer, true, true);
 
-    resolve_autolink_literal(tokenizer);
+    if tokenizer.has_feature(crate::session::profile::Feature::AutolinkLiteral) {
+        resolve_autolink_literal(tokenizer);
+    }
 
     tokenizer.map.consume(&mut tokenizer.events);
     None

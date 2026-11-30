@@ -23,9 +23,16 @@ use crate::tokenizer::Tokenizer;
 pub fn ahead(tokenizer: &Tokenizer, test: StateName, lines: usize) -> bool {
     let source = tokenizer.parse_state.bytes;
     let index = tokenizer.point.index + 1;
-    if tokenizer.current != Some(b'\n') || index >= source.len() {
+    if tokenizer.current != Some(b'\n') {
         return false;
     }
+    if index >= source.len() {
+        tokenizer.parse_state.note_seen(source.len());
+        return false;
+    }
+    tokenizer
+        .parse_state
+        .note_seen((index + 1).min(source.len()));
     let point = Point {
         line: tokenizer.point.line + 1,
         column: 1,
@@ -46,11 +53,18 @@ pub fn ahead(tokenizer: &Tokenizer, test: StateName, lines: usize) -> bool {
         (source.len(), 0),
         State::Next(StateName::Ahead(Step::Line)),
     );
+    tokenizer
+        .parse_state
+        .note_seen((scratch.point.index + 1).min(source.len()));
     scratch.ahead.found
 }
 
 /// At the start of a line.
 fn line(tokenizer: &mut Tokenizer) -> State {
+    let len = tokenizer.parse_state.bytes.len();
+    tokenizer
+        .parse_state
+        .note_seen((tokenizer.point.index + 1).min(len));
     if tokenizer.ahead.lines == 0 {
         return State::Nok;
     }
@@ -62,6 +76,10 @@ fn line(tokenizer: &mut Tokenizer) -> State {
 
 /// Before the next container, or the test after the last.
 fn cont(tokenizer: &mut Tokenizer) -> State {
+    let len = tokenizer.parse_state.bytes.len();
+    tokenizer
+        .parse_state
+        .note_seen((tokenizer.point.index + 1).min(len));
     let continued = tokenizer.document.continued;
     if continued < tokenizer.document.stack.len() {
         let name = tokenizer.document.stack[continued].kind.cont();
@@ -88,6 +106,10 @@ fn kept(tokenizer: &mut Tokenizer) -> State {
 
 /// After a line that passed the test.
 fn found(tokenizer: &mut Tokenizer) -> State {
+    let len = tokenizer.parse_state.bytes.len();
+    tokenizer
+        .parse_state
+        .note_seen((tokenizer.point.index + 1).min(len));
     tokenizer.ahead.found = true;
     State::Ok
 }
@@ -95,13 +117,20 @@ fn found(tokenizer: &mut Tokenizer) -> State {
 /// In a line that failed the test, to its end.
 fn skip(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => {
+            tokenizer
+                .parse_state
+                .note_seen(tokenizer.parse_state.bytes.len());
+            State::Nok
+        }
         Some(b'\n') => {
             tokenizer.consume();
+            tokenizer.parse_state.note_seen(tokenizer.point.index);
             State::Next(StateName::Ahead(Step::Line))
         }
         Some(_) => {
             tokenizer.consume();
+            tokenizer.parse_state.note_seen(tokenizer.point.index);
             State::Next(StateName::Ahead(Step::Skip))
         }
     }

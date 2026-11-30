@@ -12,6 +12,15 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::Tokenizer;
 
+fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
+    list.choice().marks(byte)
+        || (list == List::Text
+            && tokenizer
+                .parse_state
+                .profile
+                .is_some_and(|p| p.marks_custom_inline(byte)))
+}
+
 /// At beginning of data.
 ///
 /// ```markdown
@@ -21,7 +30,7 @@ use crate::tokenizer::Tokenizer;
 fn start(tokenizer: &mut Tokenizer, list: List) -> State {
     // At a byte that can start a construct, none did: eat it as data.
     if let Some(byte) = tokenizer.current {
-        if list.choice().marks(byte) {
+        if marks_token(tokenizer, list, byte) {
             tokenizer.enter(Name::Data);
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));
@@ -39,7 +48,7 @@ fn start(tokenizer: &mut Tokenizer, list: List) -> State {
 /// ```
 fn at_break(tokenizer: &mut Tokenizer, list: List) -> State {
     if let Some(byte) = tokenizer.current {
-        if !list.choice().marks(byte) {
+        if !marks_token(tokenizer, list, byte) {
             if byte == b'\n' {
                 tokenizer.enter(Name::LineEnding);
                 tokenizer.consume();
@@ -62,7 +71,7 @@ fn at_break(tokenizer: &mut Tokenizer, list: List) -> State {
 /// ```
 fn inside(tokenizer: &mut Tokenizer, list: List) -> State {
     if let Some(byte) = tokenizer.current {
-        if byte != b'\n' && !list.choice().marks(byte) {
+        if byte != b'\n' && !marks_token(tokenizer, list, byte) {
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));
         }

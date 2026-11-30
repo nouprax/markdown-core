@@ -1,0 +1,119 @@
+{
+    "schemaVersion": 1,
+    "frozenAtStage": 1,
+    "machineAndBenchmarkProtocol": {
+        "os": "Linux 6.18.57 x86_64 (Ubuntu 24.04)",
+        "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz (2 cores, 1 thread/core)",
+        "memory": "7.8 GiB RAM",
+        "rustToolchain": "rustc 1.97.0 (2d8144b78 2026-07-07)",
+        "buildProfile": "cargo --release --locked",
+        "coldVsWarmPolicy": "Cold one-shot runs allocate a fresh session/state per parse with zero shared cache; incremental runs warm up session on initial document outside edit timing window and time each submit_edits -> Snapshot + EditDiff availability.",
+        "timingBoundaries": [
+            "1. open(source, profile) -> initial Snapshot ready",
+            "2. submit_edits(base_revision, edits) -> (new Snapshot, EditDiff) ready (hot path; no implicit full AST/wire export)",
+            "3. consumer query (block_bounds_at / resolve_reference / diff read)",
+            "4. explicit full export (materialize_ast / wire::encode)"
+        ],
+        "hardTarget10kShortParagraphs": "incremental submit_edits p95 <= 20% of new_full open p95"
+    },
+    "publicSurfaceAndConsumerMigration": [
+        {
+            "surface": "markdown_core::parse(source: &str) -> ast::Node",
+            "location": "packages/markdown-core-rs/src/lib.rs",
+            "consumer": "Rust callers, CLI markdown-core, fixture & upstream conformance suites",
+            "action": "Retain exact signature and output; route production implementation through DocumentSession::open(source, DialectProfile::core()) + Snapshot::materialize_ast(); isolate former monolithic parser::parse in oracle::baseline_parse for test verification only."
+        },
+        {
+            "surface": "markdown_core::session::{DocumentSession, Snapshot, Edit, EditDiff, DialectProfile, Revision, Unit, Scope, Position, SessionError, Counters}",
+            "location": "packages/markdown-core-rs/src/session/mod.rs",
+            "consumer": "Editor / LSP / incremental Rust callers and consumer-contract integration tests",
+            "action": "New versioned incremental editing entry point sharing the same block, index, inline, and relative-to-canonical AST lowering engine as markdown_core::parse."
+        },
+        {
+            "surface": "markdown_core::wire::{parse, encode} & C ABI markdown_core_wire_{parse,free} + markdown_core_{alloc,release}",
+            "location": "packages/markdown-core-rs/src/{wire.rs,ffi.rs} & include/markdown_core_wire.h",
+            "consumer": "es-markdown-core (WASM), kotlin-markdown-core (JNI & Linux/macOS cinterop + 4 Maven/Gradle/KMP consumers), swift-markdown-core (MarkdownCoreWire.xcframework)",
+            "action": "Preserve exact 4-function C ABI and MCB4 post-order binary wire schema enforced by scripts/audit/check-public-surface.sh; rebuild WASM, JNI, and MarkdownCoreWire.xcframework from the new Rust core."
+        }
+    ],
+    "priorDivergenceLedger": {
+        "coreFixturesMismatches": [],
+        "repositoryFixturesTotal": 4199,
+        "repositoryFixturesPriorFailures": 0,
+        "upstreamCommonMarkTotal": 652,
+        "upstreamGfmExtensionTotal": 24,
+        "documentedDialectOverridesOverCommonMark": [
+            {
+                "id": "D01",
+                "upstreamRef": "CommonMark NUL replacement examples",
+                "minimalInput": "a\u0000b",
+                "upstreamResult": "U+FFFD replacement character",
+                "targetResult": "Preserves literal U+0000 in text/code (&#0; still decodes to U+FFFD)",
+                "adjudication": "Explicit product dialect specification (docs/specs/dialect/base.md)",
+                "impactedConsumers": "All bindings; verified by specs/fixtures/spec.txt",
+                "status": "closed-by-spec"
+            },
+            {
+                "id": "D02",
+                "upstreamRef": "CommonMark HTML comment block examples",
+                "minimalInput": "<!-- secret -->",
+                "upstreamResult": "HtmlBlock('<!-- secret -->')",
+                "targetResult": "Comment(literal=' secret ') when closing line has only whitespace after -->",
+                "adjudication": "Explicit product dialect specification (docs/specs/dialect/comments.md & html.md)",
+                "impactedConsumers": "All bindings; canonical AST Comment kind",
+                "status": "closed-by-spec"
+            },
+            {
+                "id": "D03",
+                "upstreamRef": "CommonMark fenced code info=formula",
+                "minimalInput": "```formula\nx^2\n```",
+                "upstreamResult": "CodeBlock(language='formula')",
+                "targetResult": "FormulaBlock(literal='x^2')",
+                "adjudication": "Explicit product dialect specification (docs/specs/dialect/code.md & formulas.md)",
+                "impactedConsumers": "All bindings; canonical AST FormulaBlock kind",
+                "status": "closed-by-spec"
+            },
+            {
+                "id": "D04",
+                "upstreamRef": "CommonMark link reference definitions",
+                "minimalInput": "[id]: /url \"Title\"",
+                "upstreamResult": "Omitted from rendered output / no AST node",
+                "targetResult": "Retained in-place as Reference leaf block + document reference table",
+                "adjudication": "Explicit product dialect specification (docs/specs/dialect/links-and-images.md & canonical-ast.md)",
+                "impactedConsumers": "All bindings; MCB4 reference table",
+                "status": "closed-by-spec"
+            },
+            {
+                "id": "D05",
+                "upstreamRef": "CommonMark blockquote",
+                "minimalInput": "> quote",
+                "upstreamResult": "BlockQuote",
+                "targetResult": "Callout(variant=None, collapsed=None, title=None)",
+                "adjudication": "Explicit product dialect specification (docs/specs/dialect/callouts.md)",
+                "impactedConsumers": "All bindings; unified Callout node kind",
+                "status": "closed-by-spec"
+            }
+        ],
+        "profileToggleDifferencesFromLegacy": [
+            {
+                "id": "P01",
+                "description": "Prior batch parser hardcoded all extensions on with zero profile parameters; new DialectProfile allows disabling any Feature (e.g. Feature::CrossLinks in E10) or registering custom rules (E11).",
+                "minimalInput": "[[Page]]\n\n[Page]: /fallback",
+                "priorResult": "Always CrossLink(path='Page')",
+                "targetResult": "CrossLink when Feature::CrossLinks enabled; '[' + Link(Reference('page')) + ']' when disabled",
+                "adjudication": "Explicit task requirement (§2, §3.2, §7.1)",
+                "status": "verified-by-contract-e10"
+            }
+        ],
+        "targetSpecChangeLog": [
+            {
+                "id": "TC-01",
+                "fixture": "E04",
+                "field": "CodeBlock.literal",
+                "previousHandWrittenValue": "x\\n\\n\\nafter",
+                "correctedNormativeValue": "x\\n\\n\\nafter\\n",
+                "independentAuthority": "CommonMark 0.31.2 §4.5 Example 108 & cmark-gfm 0.29.0.gfm.14 §4.5 & specs/fixtures/spec.txt:1908-1916 (every content line of a non-empty fenced code block terminates with '\\n', including an unclosed final line at EOF)"
+            }
+        ]
+    }
+}

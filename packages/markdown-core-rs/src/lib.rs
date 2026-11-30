@@ -17,8 +17,11 @@ mod construct;
 pub mod dump;
 mod event;
 pub mod ffi;
+#[doc(hidden)]
+pub mod oracle;
 mod parser;
 mod resolve;
+pub mod session;
 mod state;
 mod subtokenize;
 mod to_ast;
@@ -28,8 +31,7 @@ pub mod wire;
 
 /// Parse `source` into the canonical AST.
 pub fn parse(source: &str) -> ast::Node {
-    let (events, bytes) = parser::parse(source);
-    to_ast::compile(&events, bytes)
+    session::parse_oneshot(source)
 }
 
 /// The event stream of `source`, one line per event, for debugging.

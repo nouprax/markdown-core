@@ -1,0 +1,1036 @@
+//! Stage 2, Stage 3, and Stage 4 comprehensive verification suite:
+//! - Stage 2: `Send + Sync` snapshot concurrency, `UTF-8` & `UTF-16` `scope_of`,
+//!   `PositionMap` `Side::Left` / `Side::Right` mapping, and `W01`/`W02` wire round-trips.
+//! - Stage 3: Three-path equivalence (`oracle::baseline_parse` vs `session::parse_oneshot`
+//!   vs multi-step `DocumentSession`) across all 4,199 shared fixtures, all 676 upstream
+//!   CommonMark/GFM examples, and all 15 conflict pairs `C01`..`C15`.
+//! - Stage 4: Deterministic local-edit bounds on `1k`/`10k`/`100k` short paragraphs,
+//!   Spec §7.2.G fault-switch failure proofs, and seeded random edit traces with shrinker.
+
+use markdown_core::ast::{Bounds, Kind};
+use markdown_core::dump::dump;
+use markdown_core::oracle::baseline_parse;
+use markdown_core::session::driver::FaultSwitch;
+use markdown_core::session::text::TextStore;
+use markdown_core::session::{
+    parse_oneshot, DialectProfile, DocumentSession, Edit, Feature, Position, ProfileBuilder,
+    Revision, Scope, SessionError, Side, Snapshot, Unit,
+};
+use markdown_core::wire;
+use std::{env, fs, path::Path, thread};
+
+const FENCE: &str = "````````````````````````````````";
+
+struct CaseItem {
+    file: String,
+    number: usize,
+    markdown: String,
+    expected: Option<String>,
+}
+
+fn trim_end_marker(markdown: &str) -> &str {
+    markdown.strip_suffix("\u{2403}\n").unwrap_or(markdown)
+}
+
+fn load_fixture_file(file: &str, text: &str) -> Vec<CaseItem> {
+    let mut list = Vec::new();
+    let mut state = 0usize;
+    let mut disabled = false;
+    let mut number = 0usize;
+    let mut markdown = String::new();
+    let mut expected = String::new();
+
+    for raw in text.split('\n') {
+        let line = raw.trim_end_matches(['\r', ' ', '\t']);
+        if line.len() >= 40 && line.starts_with(FENCE) && line[32..].starts_with(" example") {
+            state = 1;
+            disabled = line[40..].split(' ').any(|w| w == "disabled");
+        } else if line == FENCE && state != 0 {
+            number += 1;
+            if !disabled {
+                list.push(CaseItem {
+                    file: file.to_string(),
+                    number,
+                    markdown: trim_end_marker(&markdown)
+                        .replace('\u{2192}', "\t")
+                        .replace('\u{2400}', "\0")
+                        .replace('\u{240D}', "\r"),
+                    expected: Some(expected.replace('\u{2192}', "\t")),
+                });
+            }
+            markdown.clear();
+            expected.clear();
+            state = 0;
+        } else if state != 0 && line == "." {
+            state = 2;
+        } else if state == 1 {
+            markdown.push_str(raw);
+            markdown.push('\n');
+        } else if state == 2 {
+            expected.push_str(raw);
+            expected.push('\n');
+        }
+    }
+    list
+}
+
+fn load_upstream_file(file: &str, text: &str) -> Vec<CaseItem> {
+    let mut list = Vec::new();
+    let mut state = 0usize;
+    let mut number = 0usize;
+    let mut markdown = String::new();
+
+    for line in text.split('\n') {
+        if line
+            .strip_prefix(FENCE)
+            .and_then(|r| r.strip_prefix(" example"))
+            .is_some()
+        {
+            state = 1;
+        } else if line == FENCE && state != 0 {
+            number += 1;
+            list.push(CaseItem {
+                file: file.to_string(),
+                number,
+                markdown: markdown.replace('\u{2192}', "\t"),
+                expected: None,
+            });
+            markdown.clear();
+            state = 0;
+        } else if state != 0 && line == "." {
+            state = 2;
+        } else if state == 1 {
+            markdown.push_str(line);
+            markdown.push('\n');
+        }
+    }
+    list
+}
+
+fn char_borders(text: &str) -> Vec<usize> {
+    let raw = text.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() + 1);
+    for (idx, &b) in raw.iter().enumerate() {
+        if (b & 0b1100_0000) != 0b1000_0000 {
+            out.push(idx);
+        }
+    }
+    out.push(raw.len());
+    out
+}
+
+fn mid_char_split(text: &str) -> usize {
+    let borders = char_borders(text);
+    borders[borders.len() / 2]
+}
+
+#[test]
+fn snapshot_threads_and_utf16_scope_and_position_map() {
+    // Cross-thread snapshot readers (borrowing `&snap1` proves `Sync`; moving `moved_snap` proves `Send`)
+    // while writer continues mutating session.
+    let mut session =
+        DocumentSession::open("a\r\n猫🦀b\n\nlast", DialectProfile::core()).expect("open session");
+    let snap1 = session.snapshot();
+    let moved_snap = snap1.clone();
+
+    let (snap2, _) = session
+        .submit_edits(Revision(1), &[Edit::insert(0, "head\n\n")])
+        .expect("insert head");
+
+    thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            // Line 2 is `猫🦀b`:
+            // UTF-8: `a\r\n` = 3 bytes; `猫` = [3..6] (cols 1..3), `🦀` = [6..10] (cols 4..7), `b` = [10..11] (col 8).
+            // UTF-16: `猫` = 1 unit (col 1..1), `🦀` = 2 units (cols 2..3), `b` = 1 unit (col 4..4).
+            let u8_crab = snap1.scope_of(Bounds::new(6, 10), Unit::Utf8).expect("u8");
+            assert_eq!(
+                u8_crab,
+                Scope {
+                    start: Position { line: 2, column: 4 },
+                    end: Position { line: 2, column: 7 },
+                }
+            );
+            let u16_crab = snap1
+                .scope_of(Bounds::new(6, 10), Unit::Utf16)
+                .expect("u16");
+            assert_eq!(
+                u16_crab,
+                Scope {
+                    start: Position { line: 2, column: 2 },
+                    end: Position { line: 2, column: 3 },
+                }
+            );
+            let u16_b = snap1
+                .scope_of(Bounds::new(10, 11), Unit::Utf16)
+                .expect("u16 b");
+            assert_eq!(
+                u16_b,
+                Scope {
+                    start: Position { line: 2, column: 4 },
+                    end: Position { line: 2, column: 4 },
+                }
+            );
+            assert_eq!(snap1.text(), "a\r\n猫🦀b\n\nlast");
+        });
+        let snap2_ref = &snap2;
+        let h2 = s.spawn(move || {
+            let owned: Snapshot = moved_snap;
+            assert_eq!(owned.revision(), Revision(1));
+            // Shifted by `"head\n\n"` (6 bytes, 2 lines): `🦀` is now at [12..16] on line 4!
+            let u16_crab = snap2_ref
+                .scope_of(Bounds::new(12, 16), Unit::Utf16)
+                .expect("u16 shifted");
+            assert_eq!(
+                u16_crab,
+                Scope {
+                    start: Position { line: 4, column: 2 },
+                    end: Position { line: 4, column: 3 },
+                }
+            );
+        });
+        h1.join().expect("reader 1");
+        h2.join().expect("reader 2");
+    });
+
+    // PositionMap Left/Right bias across disjoint insertion + replacement.
+    let store = TextStore::from_text("0123456789");
+    let (next_store, pos_map) = store
+        .commit_batch(
+            Revision(1),
+            &[Edit::insert(2, "AB"), Edit::replace(5, 8, "WXYZ")],
+        )
+        .expect("valid batch")
+        .expect("non-vacant");
+    assert_eq!(next_store.full_text(), "01AB234WXYZ89");
+    assert_eq!(pos_map.old_to_new(2, Side::Left), 2);
+    assert_eq!(pos_map.old_to_new(2, Side::Right), 4);
+    assert_eq!(pos_map.old_to_new(6, Side::Left), 7);
+    assert_eq!(pos_map.old_to_new(6, Side::Right), 11);
+    assert_eq!(pos_map.new_to_old(3, Side::Left), 2);
+    assert_eq!(pos_map.new_to_old(3, Side::Right), 2);
+    assert_eq!(pos_map.new_to_old(9, Side::Left), 5);
+    assert_eq!(pos_map.new_to_old(9, Side::Right), 8);
+}
+
+#[test]
+fn wire_equivalence_w01_and_w02() {
+    let initial = "---\ntitle: Spec\n---\n\n# Head {#h1}\n\n> [!note] Info\n> Text with [[Page]] and [ref].\n\n[ref]: /a\n";
+    let session = DocumentSession::open(initial, DialectProfile::core()).expect("open");
+    let snap = session.snapshot();
+
+    // W01: open snapshot AST, parse_oneshot AST, and wire decode round-trip match identically.
+    let ast_open = snap.materialize_ast();
+    let ast_oneshot = parse_oneshot(initial);
+    let ast_oracle = baseline_parse(initial);
+    assert_eq!(ast_open, ast_oneshot);
+    assert_eq!(ast_open, ast_oracle);
+
+    let encoded_open = wire::encode(&ast_open).expect("valid MCB4 wire");
+    assert_eq!(&encoded_open[..4], wire::MARK);
+    assert_eq!(encoded_open, wire::parse(initial));
+
+    // W02: incremental edit session wire bytes match fresh wire::encode(&parse_oneshot(new_doc)) byte-for-byte.
+    let mut ed_session = session;
+    let pos = initial.find("/a").expect("find /a");
+    let (snap2, diff2) = ed_session
+        .submit_edits(
+            Revision(1),
+            &[
+                Edit::insert(initial.find("Text").expect("Text"), "**bold** "),
+                Edit::replace(pos, pos + 2, "/updated"),
+            ],
+        )
+        .expect("submit W02 edits");
+    assert!(!diff2.is_vacant());
+    let final_src = snap2.text();
+    let wire_inc = wire::encode(&snap2.materialize_ast()).expect("encode inc");
+    let wire_fresh = wire::encode(&parse_oneshot(&final_src)).expect("encode fresh");
+    let wire_oracle = wire::encode(&baseline_parse(&final_src)).expect("encode oracle");
+    assert_eq!(
+        wire_inc, wire_fresh,
+        "W02 wire bytes must match fresh oneshot"
+    );
+    assert_eq!(
+        wire_inc, wire_oracle,
+        "W02 wire bytes must match baseline oracle"
+    );
+    assert_eq!(wire_inc, wire::parse(&final_src));
+}
+
+#[test]
+fn three_path_equivalence_across_all_fixtures_and_upstream() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture_dir = root.join("specs/fixtures");
+    let mut fixture_files: Vec<String> = fs::read_dir(&fixture_dir)
+        .expect("read specs/fixtures")
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.ends_with(".txt").then_some(name)
+        })
+        .collect();
+    fixture_files.sort();
+
+    let mut all_cases = Vec::new();
+    for file in &fixture_files {
+        let text = fs::read_to_string(fixture_dir.join(file)).expect("read fixture file");
+        all_cases.extend(load_fixture_file(file, &text));
+    }
+    assert!(
+        all_cases.len() >= 4_199,
+        "expected >= 4199 shared fixtures, loaded {}",
+        all_cases.len()
+    );
+
+    let upstream_commonmark = fs::read_to_string(root.join("specs/upstream/commonmark/spec.txt"))
+        .expect("commonmark spec");
+    let upstream_table_ext =
+        fs::read_to_string(root.join("specs/upstream/gfm/spec.txt")).expect("cmark-gfm spec");
+    let cm_cases = load_upstream_file("commonmark-0.31.2", &upstream_commonmark);
+    let ext_cases: Vec<CaseItem> = load_upstream_file("cmark-gfm", &upstream_table_ext)
+        .into_iter()
+        .skip(cm_cases.len())
+        .collect();
+    assert!(cm_cases.len() >= 652);
+    all_cases.extend(cm_cases);
+    all_cases.extend(ext_cases);
+
+    for case in &all_cases {
+        let src = &case.markdown;
+        let oracle_ast = baseline_parse(src);
+        let full_ast = parse_oneshot(src);
+        let full_dump = dump(&full_ast, src);
+
+        if let Some(ref exp) = case.expected {
+            assert_eq!(
+                &full_dump, exp,
+                "{} example {}: new_full dump differs from fixture expected",
+                case.file, case.number
+            );
+        }
+        assert_eq!(
+            full_ast, oracle_ast,
+            "{} example {}: new_full AST differs from baseline oracle\nsrc: {:?}",
+            case.file, case.number, src
+        );
+
+        // Incremental build & edit-restore check on the same fixture!
+        let split = mid_char_split(src);
+        let mut session =
+            DocumentSession::open(&src[..split], DialectProfile::core()).expect("open half");
+        let mut rev = session.snapshot().revision();
+        if split < src.len() {
+            let (s1, _) = session
+                .submit_edits(rev, &[Edit::insert(split, &src[split..])])
+                .expect("append second half");
+            rev = s1.revision();
+        }
+        let inc_ast = session.snapshot().materialize_ast();
+        assert_eq!(
+            inc_ast, full_ast,
+            "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
+            case.file, case.number, src
+        );
+
+        // Perturb at `split` and undo back to `src`, verifying exact convergence!
+        let (s_mut, _) = session
+            .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
+            .expect("insert perturbation");
+        let mut_text = s_mut.text();
+        assert_eq!(
+            s_mut.materialize_ast(),
+            parse_oneshot(&mut_text),
+            "{} example {}: perturbed incremental AST differs from oneshot",
+            case.file,
+            case.number
+        );
+        let (s_restored, _) = session
+            .submit_edits(
+                s_mut.revision(),
+                &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
+            )
+            .expect("undo perturbation");
+        assert_eq!(
+            s_restored.materialize_ast(),
+            full_ast,
+            "{} example {}: restored incremental AST differs from new_full\nsrc: {:?}",
+            case.file,
+            case.number,
+            src
+        );
+    }
+}
+
+#[test]
+fn conflict_pairs_incremental_forward_and_undo() {
+    let pairs: &[(&str, &str, &str, usize, usize, &str)] = &[
+        (
+            "C01",
+            "> line 1\n# lazy line 2",
+            "> line 1\nlazy line 2",
+            9,
+            9,
+            "# ",
+        ),
+        ("C02", "Heading\n---", "Heading\n\n---", 7, 8, ""),
+        ("C03", "a | b\n--- | ---", "a | b\n---", 9, 9, " | ---"),
+        (
+            "C04",
+            "| a | b |\n| - | - |",
+            "| a | b |\n| - |",
+            15,
+            15,
+            " - |",
+        ),
+        (
+            "C05",
+            "---\ntitle: A\n---\n\nbody",
+            "---\ntitle: A\n\nbody",
+            13,
+            13,
+            "---\n",
+        ),
+        (
+            "C06",
+            "`*em* [[Page]] [id]`\n\n[id]: /u",
+            "`*em* [[Page]] [id]\n\n[id]: /u",
+            19,
+            19,
+            "`",
+        ),
+        (
+            "C07",
+            "[[Page]]\n\n[Page]: /u",
+            "[Page]\n\n[Page]: /u",
+            0,
+            6,
+            "[[Page]]",
+        ),
+        (
+            "C08",
+            "[txt](/direct){.btn}",
+            "[txt]{.btn}",
+            5,
+            5,
+            "(/direct)",
+        ),
+        ("C09", "a^[sup]^", "a^[sup^", 6, 6, "]"),
+        ("C10", "~~sub~~", "~sub~", 0, 5, "~~sub~~"),
+        (
+            "C11",
+            "\\\\(x + 1\\\\)",
+            "\\(x + 1\\)",
+            0,
+            9,
+            "\\\\(x + 1\\\\)",
+        ),
+        ("C12", "%%\nvisible\n%%", "%%\nvisible", 10, 10, "\n%%"),
+        ("C13", "Term\n:   Meaning", "Term\n:Meaning", 6, 6, "   "),
+        ("C14", "> quote\n\n# qid#", "> quote\n\n#qid#", 10, 10, " "),
+        ("C15", "#team@example.com", "team@example.com", 0, 0, "#"),
+    ];
+
+    for &(cid, first_in, second_in, start, end, ins) in pairs {
+        let mut session =
+            DocumentSession::open(second_in, DialectProfile::core()).expect("open second_in");
+        assert_eq!(
+            session.snapshot().materialize_ast(),
+            baseline_parse(second_in),
+            "{cid} init"
+        );
+        assert_eq!(
+            session.snapshot().materialize_ast(),
+            parse_oneshot(second_in),
+            "{cid} oneshot"
+        );
+
+        let (s_fwd, _) = session
+            .submit_edits(Revision(1), &[Edit::replace(start, end, ins)])
+            .expect("forward edit");
+        assert_eq!(s_fwd.text(), first_in, "{cid} forward text");
+        assert_eq!(
+            s_fwd.materialize_ast(),
+            baseline_parse(first_in),
+            "{cid} forward oracle"
+        );
+        assert_eq!(
+            s_fwd.materialize_ast(),
+            parse_oneshot(first_in),
+            "{cid} forward oneshot"
+        );
+
+        let (s_undo, _) = session
+            .submit_edits(
+                Revision(2),
+                &[Edit::replace(
+                    start,
+                    start + ins.len(),
+                    &second_in[start..end],
+                )],
+            )
+            .expect("undo edit");
+        assert_eq!(s_undo.text(), second_in, "{cid} undo text");
+        assert_eq!(
+            s_undo.materialize_ast(),
+            baseline_parse(second_in),
+            "{cid} undo oracle"
+        );
+    }
+}
+
+#[test]
+fn local_workloads_1k_10k_100k_short_paragraphs() {
+    for &count in &[1_000usize, 10_000, 100_000] {
+        let mut doc = String::with_capacity(count * 32);
+        for i in 0..count {
+            if i > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!("Paragraph {i:06} holds words."));
+        }
+
+        let mut session =
+            DocumentSession::open(&doc, DialectProfile::core()).expect("open short paras");
+        let s1 = session.snapshot();
+
+        // 1. Edit first paragraph
+        let first_b = s1.block_bounds_at(0).expect("first bounds");
+        let mid_keep_addr = s1.shared_block_addr(count / 2).expect("mid addr");
+        let mid_keep_inl = s1.shared_inline_addr(count / 2).expect("mid inl");
+        let (s2, _) = session
+            .submit_edits(
+                s1.revision(),
+                &[Edit::replace(
+                    first_b.start,
+                    first_b.end,
+                    "Paragraph 000000 edited.",
+                )],
+            )
+            .expect("edit first");
+        let c2 = s2.counters();
+        assert_eq!(c2.full_fallbacks, 0);
+        assert_eq!(c2.flattened_bytes, 0);
+        assert!(
+            c2.inline_hosts <= 1,
+            "count={count} first inline_hosts={}",
+            c2.inline_hosts
+        );
+        assert!(
+            c2.block_lines <= 16,
+            "count={count} first block_lines={}",
+            c2.block_lines
+        );
+        assert!(c2.reused_blocks >= count - 2);
+        assert_eq!(s2.shared_block_addr(count / 2), Some(mid_keep_addr));
+        assert_eq!(s2.shared_inline_addr(count / 2), Some(mid_keep_inl));
+
+        // 2. Edit middle paragraph
+        let mid_idx = count / 2;
+        let mid_b = s2.block_bounds_at(mid_idx).expect("mid bounds");
+        let tail_addr = s2.shared_block_addr(count - 1).expect("tail addr");
+        let (s3, _) = session
+            .submit_edits(
+                s2.revision(),
+                &[Edit::replace(
+                    mid_b.start,
+                    mid_b.end,
+                    "Middle paragraph edited.",
+                )],
+            )
+            .expect("edit middle");
+        let c3 = s3.counters();
+        assert_eq!(c3.full_fallbacks, 0);
+        assert_eq!(c3.flattened_bytes, 0);
+        assert!(c3.inline_hosts <= 1);
+        assert!(c3.block_lines <= 16);
+        assert!(c3.reused_blocks >= count - 2);
+        assert_eq!(s3.shared_block_addr(count - 1), Some(tail_addr));
+
+        // 3. Edit last paragraph
+        let last_b = s3.block_bounds_at(count - 1).expect("last bounds");
+        let (s4, _) = session
+            .submit_edits(
+                s3.revision(),
+                &[Edit::replace(
+                    last_b.start,
+                    last_b.end,
+                    "Last paragraph edited.",
+                )],
+            )
+            .expect("edit last");
+        let c4 = s4.counters();
+        assert_eq!(c4.full_fallbacks, 0);
+        assert_eq!(c4.flattened_bytes, 0);
+        assert!(c4.inline_hosts <= 1);
+        assert!(c4.block_lines <= 16);
+        assert!(c4.reused_blocks >= count - 2);
+
+        // 4. Dual-end batch edit (`10%` and `90%`)
+        let idx_lo = count / 10;
+        let idx_hi = (count * 9) / 10;
+        let b_lo = s4.block_bounds_at(idx_lo).expect("lo bounds");
+        let b_hi = s4.block_bounds_at(idx_hi).expect("hi bounds");
+        let (s5, _) = session
+            .submit_edits(
+                s4.revision(),
+                &[
+                    Edit::replace(b_lo.start, b_lo.end, "Ten percent edited."),
+                    Edit::replace(b_hi.start, b_hi.end, "Ninety percent edited."),
+                ],
+            )
+            .expect("dual edit");
+        let c5 = s5.counters();
+        assert_eq!(c5.full_fallbacks, 0);
+        assert_eq!(c5.flattened_bytes, 0);
+        assert!(c5.inline_hosts <= 2);
+        assert!(c5.block_lines <= 32);
+        assert!(c5.reused_blocks >= count - 4);
+
+        if count <= 10_000 {
+            let text5 = s5.text();
+            assert_eq!(s5.materialize_ast(), parse_oneshot(&text5));
+        }
+    }
+}
+
+#[test]
+fn fault_switches_break_invariants_when_active() {
+    // Fault 1 (`no_reuse: true`): breaks suffix reuse so local edit blows past `block_lines <= 16`.
+    let mut doc = String::new();
+    for i in 0..200usize {
+        if i > 0 {
+            doc.push_str("\n\n");
+        }
+        doc.push_str(&format!("Para {i:03}"));
+    }
+    let mut s_broken_reuse = DocumentSession::open(&doc, DialectProfile::core()).expect("open");
+    s_broken_reuse.set_fault_switches(FaultSwitch {
+        no_reuse: true,
+        drop_miss_deps: false,
+        weak_fence_check: false,
+    });
+    let b10 = s_broken_reuse.snapshot().block_bounds_at(10).expect("b10");
+    let (snap_no_reuse, _) = s_broken_reuse
+        .submit_edits(
+            Revision(1),
+            &[Edit::replace(b10.start, b10.end, "Changed 10")],
+        )
+        .expect("edit");
+    assert!(
+        snap_no_reuse.counters().block_lines > 16
+            && snap_no_reuse.counters().reused_blocks <= 10
+            && snap_no_reuse.counters().ran_to_eof,
+        "Fault 1 must cause suffix reuse gate to fail when enabled: {:?}",
+        snap_no_reuse.counters()
+    );
+
+    // Fault 2 (`drop_miss_deps: true`): drops unresolved reverse edge so remote `[id]: /x` fails to update `[id]`.
+    let mut s_broken_miss =
+        DocumentSession::open("[id]\n\nmid\n\ntail", DialectProfile::core()).expect("open");
+    s_broken_miss.set_fault_switches(FaultSwitch {
+        no_reuse: false,
+        drop_miss_deps: true,
+        weak_fence_check: false,
+    });
+    // Replace `[id]` with `[id2]` while `drop_miss_deps` is active so its miss edge is dropped!
+    let (s_re, _) = s_broken_miss
+        .submit_edits(Revision(1), &[Edit::replace(0, 4, "[id2]")])
+        .expect("record [id2] with drop_miss_deps");
+    let end_off = s_re.len_bytes();
+    let (s_def, _) = s_broken_miss
+        .submit_edits(s_re.revision(), &[Edit::insert(end_off, "\n\n[id2]: /x")])
+        .expect("append remote def");
+    assert_ne!(
+        s_def.materialize_ast(),
+        parse_oneshot(&s_def.text()),
+        "Fault 2 must cause remote unresolved reference activation to diverge when miss edges are dropped"
+    );
+
+    // Fault 3 (`weak_fence_check: true`): cuts unclosed `~~~` fence at blank line, breaking AST equivalence!
+    let mut s_broken_fence =
+        DocumentSession::open("~~~\ncode\n\nafter", DialectProfile::core()).expect("open");
+    s_broken_fence.set_fault_switches(FaultSwitch {
+        no_reuse: false,
+        drop_miss_deps: false,
+        weak_fence_check: true,
+    });
+    let (s_f, _) = s_broken_fence
+        .submit_edits(Revision(1), &[Edit::replace(0, 3, "~~~~")])
+        .expect("rescan with weak_fence_check");
+    assert_ne!(
+        s_f.materialize_ast(),
+        parse_oneshot(&s_f.text()),
+        "Fault 3 must cause unclosed fence across blank line to diverge when checkpoint ignores fence state"
+    );
+}
+
+#[derive(Clone, Debug)]
+enum FuzzStep {
+    Lone(Edit),
+    Dual(Edit, Edit),
+    SwitchProfile(bool),
+}
+
+struct XorState(u64);
+
+impl XorState {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn pick(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+}
+
+const PIECES: &[&str] = &[
+    "a",
+    " ",
+    "\n",
+    "\r",
+    "\r\n",
+    "\n\n",
+    "# ",
+    "## Head {#id}\n",
+    "---\n",
+    "===",
+    "```rust\n",
+    "```\n",
+    "~~~\n",
+    "> ",
+    "> [!note] Callout\n",
+    "- ",
+    "1. ",
+    "[x] ",
+    "*",
+    "**",
+    "~~",
+    "==",
+    "++",
+    "^",
+    "~",
+    "`",
+    "[id]",
+    "\n\n[id]: /url \"title\"\n\n",
+    "[[Wiki|Alias]]",
+    "![[embed.png]]",
+    "[^fn]",
+    "\n\n[^fn]: note text\n\n",
+    "$x+1$",
+    "$$\na=b\n$$\n",
+    "%%comment%%",
+    "{.cls # anchor}",
+    "Term\n:   Def\n",
+    "::: box\ninner\n:::\n",
+    "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+    "猫",
+    "🦀",
+    "e\u{0301}",
+    "👨‍👩‍👧‍👦",
+];
+
+fn profile_for_mode(minimal: bool) -> DialectProfile {
+    if minimal {
+        let mut fset = markdown_core::session::FeatureSet::core();
+        fset.remove(Feature::CrossLinks);
+        fset.remove(Feature::Formulas);
+        fset.remove(Feature::Marks);
+        ProfileBuilder::with_features(fset)
+            .build()
+            .expect("minimal profile")
+    } else {
+        DialectProfile::core()
+    }
+}
+
+fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
+    let mut session =
+        DocumentSession::open(initial, DialectProfile::core()).expect("open fuzz session");
+    let mut mode_minimal = false;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let rev = session.snapshot().revision();
+        match step {
+            FuzzStep::Lone(ed) => {
+                session
+                    .submit_edits(rev, std::slice::from_ref(ed))
+                    .expect("valid lone fuzz edit");
+            }
+            FuzzStep::Dual(e1, e2) => {
+                session
+                    .submit_edits(rev, &[e1.clone(), e2.clone()])
+                    .expect("valid dual fuzz edit");
+            }
+            FuzzStep::SwitchProfile(min) => {
+                mode_minimal = *min;
+                session
+                    .set_profile(rev, profile_for_mode(mode_minimal))
+                    .expect("valid profile switch");
+            }
+        }
+
+        let snap = session.snapshot();
+        let cur_text = snap.text();
+        let fresh_session = DocumentSession::open(&cur_text, profile_for_mode(mode_minimal))
+            .expect("fresh session");
+        let inc_ast = snap.materialize_ast();
+        let fresh_ast = fresh_session.snapshot().materialize_ast();
+        if inc_ast != fresh_ast {
+            return Err((
+                idx,
+                format!(
+                    "step {idx} AST mismatch on {:?}\ninc:\n{}\nfresh:\n{}",
+                    cur_text,
+                    dump(&inc_ast, &cur_text),
+                    dump(&fresh_ast, &cur_text)
+                ),
+            ));
+        }
+        if !mode_minimal {
+            let oracle_ast = baseline_parse(&cur_text);
+            if inc_ast != oracle_ast {
+                return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
+    let mut cur = bad_trace.to_vec();
+    // Truncate suffix past first broken step.
+    if let Err((fail_at, _)) = check_trace(initial, &cur) {
+        cur.truncate(fail_at + 1);
+    }
+    // Delta-remove unneeded intermediate steps whenever remaining trace remains valid and still fails!
+    let mut idx = 0usize;
+    while idx + 1 < cur.len() {
+        let mut candidate = cur.clone();
+        candidate.remove(idx);
+        if valid_step_sequence(initial, &candidate) && check_trace(initial, &candidate).is_err() {
+            cur = candidate;
+        } else {
+            idx += 1;
+        }
+    }
+    cur
+}
+
+fn valid_step_sequence(initial: &str, steps: &[FuzzStep]) -> bool {
+    let mut store = TextStore::from_text(initial);
+    for step in steps {
+        match step {
+            FuzzStep::Lone(ed) => match store.commit_batch(Revision(1), std::slice::from_ref(ed)) {
+                Ok(Some((next, _))) => store = next,
+                Ok(None) => {}
+                Err(_) => return false,
+            },
+            FuzzStep::Dual(e1, e2) => {
+                match store.commit_batch(Revision(1), &[e1.clone(), e2.clone()]) {
+                    Ok(Some((next, _))) => store = next,
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
+            }
+            FuzzStep::SwitchProfile(_) => {}
+        }
+    }
+    true
+}
+
+#[test]
+fn seeded_random_edit_sessions_with_shrinker() {
+    let seed_count: u64 = env::var("FUZZ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let step_count: usize = env::var("FUZZ_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+
+    let starters = [
+        "",
+        "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n",
+        "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
+        "Line 1\r\nLine 2\r\n\r\n猫🦀 text",
+        &"word ".repeat(300),
+    ];
+
+    for seed in 1..=seed_count {
+        let mut rand_state = XorState::new((seed << 17) ^ 0x517C_C1B7_2722_0A95);
+        let init = starters[(seed as usize) % starters.len()];
+        let mut shadow = String::from(init);
+        let mut undo_stack: Vec<String> = Vec::new();
+        let mut steps: Vec<FuzzStep> = Vec::with_capacity(step_count);
+
+        for step_idx in 0..step_count {
+            let roll = rand_state.pick(20);
+            if roll == 0 && !shadow.is_empty() {
+                // Clear whole document to vacant
+                undo_stack.push(shadow.clone());
+                let ed = Edit::delete(0, shadow.len());
+                shadow.clear();
+                steps.push(FuzzStep::Lone(ed));
+            } else if roll == 1 && !undo_stack.is_empty() {
+                // Undo to prior state via exact replacement
+                let prev = undo_stack.pop().expect("undo state");
+                let ed = Edit::replace(0, shadow.len(), prev.clone());
+                shadow = prev;
+                steps.push(FuzzStep::Lone(ed));
+            } else if roll == 2 && step_idx % 7 == 0 {
+                let min_flag = rand_state.pick(2) == 1;
+                steps.push(FuzzStep::SwitchProfile(min_flag));
+            } else if roll <= 5 && shadow.len() >= 8 {
+                // Disjoint dual edit
+                let borders = char_borders(&shadow);
+                if borders.len() >= 5 {
+                    let i1 = rand_state.pick(borders.len() / 2);
+                    let i2 = i1 + rand_state.pick((borders.len() / 2) - i1).min(3);
+                    let rest_start = (borders.len() / 2) + 1;
+                    let i3 = rest_start + rand_state.pick(borders.len() - rest_start);
+                    let i4 = i3 + rand_state.pick(borders.len() - i3).min(3);
+                    let b1 = Bounds::new(borders[i1], borders[i2]);
+                    let b2 = Bounds::new(borders[i3], borders[i4]);
+                    if b1.end < b2.start {
+                        let t1 = PIECES[rand_state.pick(PIECES.len())];
+                        let t2 = PIECES[rand_state.pick(PIECES.len())];
+                        undo_stack.push(shadow.clone());
+                        let mut next_s = String::from(&shadow[..b1.start]);
+                        next_s.push_str(t1);
+                        next_s.push_str(&shadow[b1.end..b2.start]);
+                        next_s.push_str(t2);
+                        next_s.push_str(&shadow[b2.end..]);
+                        shadow = next_s;
+                        steps.push(FuzzStep::Dual(
+                            Edit::replace(b1.start, b1.end, t1),
+                            Edit::replace(b2.start, b2.end, t2),
+                        ));
+                        continue;
+                    }
+                }
+                let ed = Edit::insert(shadow.len(), "\n");
+                shadow.push('\n');
+                steps.push(FuzzStep::Lone(ed));
+            } else {
+                let borders = char_borders(&shadow);
+                let s_idx = rand_state.pick(borders.len());
+                let max_span = (borders.len() - s_idx).min(6);
+                let e_idx = s_idx + rand_state.pick(max_span.max(1));
+                let start = borders[s_idx];
+                let end = borders[e_idx];
+                let ins = PIECES[rand_state.pick(PIECES.len())];
+                undo_stack.push(shadow.clone());
+                let mut next_s = String::from(&shadow[..start]);
+                next_s.push_str(ins);
+                next_s.push_str(&shadow[end..]);
+                shadow = next_s;
+                steps.push(FuzzStep::Lone(Edit::replace(start, end, ins)));
+            }
+        }
+
+        if let Err((_, detail)) = check_trace(init, &steps) {
+            let minimal_steps = shrink_steps(init, &steps);
+            let (_, shrunk_detail) =
+                check_trace(init, &minimal_steps).expect_err("shrunk trace must still fail");
+            panic!(
+                "Seed {seed} failed!\nOriginal failure: {detail}\nShrunk ({} -> {} steps): {shrunk_detail}\nMinimal replay init={init:?}\nsteps={minimal_steps:#?}",
+                steps.len(),
+                minimal_steps.len()
+            );
+        }
+
+        // Also inject invalid edits against a live session on every seed and verify zero state corruption!
+        let mut err_session =
+            DocumentSession::open("猫\n\nworld", DialectProfile::core()).expect("open err session");
+        let before_snap = err_session.snapshot();
+        assert!(matches!(
+            err_session.submit_edits(Revision(99), &[Edit::insert(0, "x")]),
+            Err(SessionError::StaleRevision { .. })
+        ));
+        assert!(matches!(
+            err_session.submit_edits(Revision(1), &[Edit::insert(1, "x")]),
+            Err(SessionError::NotCharBorder { offset: 1 })
+        ));
+        assert!(matches!(
+            err_session.submit_edits(Revision(1), &[Edit::replace(0, 999, "x")]),
+            Err(SessionError::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            err_session.submit_edits(
+                Revision(1),
+                &[Edit::replace(0, 3, "a"), Edit::insert(3, "b")]
+            ),
+            Err(SessionError::BorderInsert { .. })
+        ));
+        assert_eq!(err_session.snapshot().revision(), before_snap.revision());
+        assert_eq!(err_session.snapshot().text(), before_snap.text());
+    }
+
+    // Verify long delimiter run linear resilience in incremental session.
+    let stars = "*".repeat(5_000) + " tail";
+    let mut star_session = DocumentSession::open(&stars, DialectProfile::core()).expect("stars");
+    let (s_star, _) = star_session
+        .submit_edits(Revision(1), &[Edit::insert(stars.len(), "!")])
+        .expect("append !");
+    assert!(matches!(
+        s_star.materialize_ast().kind,
+        Kind::Document { .. }
+    ));
+}
+
+#[test]
+fn editor_consumer_contract_flow() {
+    let doc = "# 🦀 Title\n\nParagraph with [ref].\n\n[ref]: /v1\n";
+    let mut session = DocumentSession::open(doc, DialectProfile::core()).expect("open editor");
+    let s1 = session.snapshot();
+    assert_eq!(s1.revision(), Revision(1));
+    assert_eq!(
+        s1.resolve_reference("ref").expect("winner v1").destination,
+        "/v1"
+    );
+
+    let v1_pos = doc.find("/v1").expect("find /v1");
+    let (s2, diff) = session
+        .submit_edits(s1.revision(), &[Edit::replace(v1_pos, v1_pos + 3, "/v2")])
+        .expect("update ref url");
+    assert_eq!(diff.base_revision, Revision(1));
+    assert_eq!(diff.new_revision, Revision(2));
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(diff.semantic_owners.len(), 1);
+    assert_eq!(
+        s2.resolve_reference("ref").expect("winner v2").destination,
+        "/v2"
+    );
+
+    // UTF-16 scope query on `# 🦀 Title` (`# ` = 2 UTF-16 units, `🦀` = 2 UTF-16 units, ` Title` = 6 UTF-16 units -> cols 1..10).
+    let head_bounds = s2.block_bounds_at(0).expect("head bounds");
+    let head_u16 = s2
+        .scope_of(head_bounds, Unit::Utf16)
+        .expect("head u16 scope");
+    assert_eq!(
+        head_u16,
+        Scope {
+            start: Position { line: 1, column: 1 },
+            end: Position {
+                line: 1,
+                column: 10
+            },
+        }
+    );
+
+    let wire_bytes = wire::encode(&s2.materialize_ast()).expect("encode MCB4");
+    assert_eq!(wire_bytes, wire::parse(&s2.text()));
+}

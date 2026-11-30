@@ -417,10 +417,16 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 /// Classify the character next to a run, past transparent bytes; the
 /// edges of the text, `bounds`, are whitespace, as for a directive label
 /// or a table cell, whose text is its own.
-fn near(bytes: &[u8], bounds: (usize, usize), index: usize, after: bool) -> CharacterKind {
+fn near(
+    bytes: &[u8],
+    bounds: (usize, usize),
+    index: usize,
+    after: bool,
+    skip_tilde: bool,
+) -> CharacterKind {
     let mut index = index;
     if after {
-        while index < bytes.len() && bytes[index] == TRANSPARENT {
+        while skip_tilde && index < bytes.len() && bytes[index] == TRANSPARENT {
             index += 1;
         }
         if index >= bounds.1 {
@@ -428,7 +434,7 @@ fn near(bytes: &[u8], bounds: (usize, usize), index: usize, after: bool) -> Char
         }
         class_opt(char_after_index(bytes, index))
     } else {
-        while index > 0 && bytes[index - 1] == TRANSPARENT {
+        while skip_tilde && index > 0 && bytes[index - 1] == TRANSPARENT {
             index -= 1;
         }
         if index <= bounds.0 {
@@ -468,6 +474,7 @@ fn hides(name: Name) -> bool {
             | Name::Comment
             | Name::CrossLink
             | Name::Attributes
+            | Name::CustomToken
     )
 }
 
@@ -527,8 +534,23 @@ fn text_spaces(parse_state: &ParseState, events: &[Event]) -> usize {
     seen
 }
 
+fn rule_enabled(tokenizer: &Tokenizer, rule: Rule) -> bool {
+    use crate::session::profile::Feature;
+    match rule {
+        Rule::Asterisk | Rule::Underscore => true,
+        Rule::Strikethrough => tokenizer.has_feature(Feature::Strikethrough),
+        Rule::Subscript => tokenizer.has_feature(Feature::Subscripts),
+        Rule::Superscript => tokenizer.has_feature(Feature::Superscripts),
+        Rule::Insertion => tokenizer.has_feature(Feature::Insertions),
+        Rule::Mark => tokenizer.has_feature(Feature::Marks),
+    }
+}
+
 /// Get sequences.
 fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
+    use crate::session::profile::Feature;
+    let skip_tilde =
+        tokenizer.has_feature(Feature::Strikethrough) || tokenizer.has_feature(Feature::Subscripts);
     let bytes = tokenizer.parse_state.bytes;
     let bounds = match (tokenizer.events.first(), tokenizer.events.last()) {
         (Some(first), Some(last)) => (first.point.index, last.point.index),
@@ -552,7 +574,9 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                 let size = exit.point.index - enter.point.index;
                 let rule = Rule::of(marker, size);
                 let spec = rule.spec();
-                let (open, close) = if spec.inner == Inner::Word {
+                let (open, close) = if !rule_enabled(tokenizer, rule) {
+                    (false, false)
+                } else if spec.inner == Inner::Word {
                     (true, true)
                 } else if size < spec.min || (spec.exact && size != spec.min) {
                     (false, false)
@@ -562,8 +586,8 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                     let start = index.checked_sub(1).map_or(enter.point.index, |prior| {
                         tokenizer.events[prior].point.index
                     });
-                    let before = near(bytes, bounds, start, false);
-                    let after = near(bytes, bounds, exit.point.index, true);
+                    let before = near(bytes, bounds, start, false, skip_tilde);
+                    let after = near(bytes, bounds, exit.point.index, true, skip_tilde);
                     flanks(spec.flank, &before, &after)
                 };
 
