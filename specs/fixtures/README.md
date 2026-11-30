@@ -18,8 +18,13 @@ one.
 reached when it was written; its examples are reviewed like any other.
 
 Do not mirror these files under `specs/` or another package. Cross-platform AST
-contract cases belong in `specs/canonical-ast/`; external authority pins and
-upstream evidence belongs under `specs/oracles/`.
+contract cases belong in `specs/canonical-ast/`; the upstream specification
+texts belong under `specs/upstream/`.
+
+`upstream-pandoc.txt` and `upstream-obsidian.txt` are the upstream spec tests
+of the Pandoc User's Guide and the Obsidian Help: their inputs are the
+documents' own examples, copied verbatim, plus examples completed from the
+documents' prose, and each note cites its source.
 
 Every dump change must be reviewed together with the parser or AST contract
 change that caused it.

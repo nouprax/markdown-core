@@ -15,7 +15,7 @@ export function isDocumentation(file) {
         /^(?:README|CHANGELOG|CONTRIBUTING|UPSTREAM|AGENTS)\.md$/.test(file) ||
         (/^docs\/.+\.md$/s.test(file) && !file.startsWith("docs/specs/")) ||
         /^packages\/[^/]+\/README\.md$/.test(file) ||
-        /^specs\/oracles\/[^/]+\/(?:README|IMPORTS|differences)\.md$/.test(file)
+        /^specs\/upstream\/README\.md$/.test(file)
     );
 }
 

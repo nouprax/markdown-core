@@ -15,7 +15,7 @@ silently replace either one.
 | Machine kind/field inventory | `docs/specs/canonical-ast.json` | Check all public projections and documentation tables. |
 | Shared input/AST pairs | `specs/canonical-ast/` | Verify the same contract independently on every platform. |
 | Element correctness fixtures | `specs/fixtures/` | Assert exact source-to-AST behavior, including malformed and composed cases. |
-| Upstream specification evidence | `specs/oracles/` | Pinned upstream inputs that the spec examples are reviewed against. |
+| Upstream specifications | `specs/upstream/`, `specs/fixtures/upstream-*.txt` | The CommonMark and GFM texts, and the Pandoc and Obsidian examples, that the upstream spec tests run. |
 | Design and implementation decisions | `docs/architecture/` and `docs/plans/` | Explain implementation invariants and historical decisions. |
 
 Wiki examples use ordinary fenced Markdown followed by a prose result. Full
@@ -45,7 +45,11 @@ crate): each example's parse, rendered to HTML as the reference renderers
 render it, must equal the example's HTML. An example the dialect reads
 otherwise is named in the dialect rule that reads it, as "CommonMark example
 N" or "GFM example N"; a difference no rule names fails, and so does a named
-example that no longer differs.
+example that no longer differs. The Pandoc User's Guide and the Obsidian Help
+publish no expected output; their examples, and examples completed from their
+prose, are the fixtures `upstream-pandoc.txt` and `upstream-obsidian.txt`,
+whose notes cite the source and name the dialect rule where the dialect reads
+an example otherwise.
 
 ## Reviewing a language change
 

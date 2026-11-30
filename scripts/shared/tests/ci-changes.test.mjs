@@ -72,13 +72,13 @@ test("only explicit prose paths are documentation", () => {
         "docs/reviews/report.md",
         "docs/deprecated/specs/old.md",
         "packages/swift-markdown-core/README.md",
-        "specs/oracles/pandoc/differences.md"
+        "specs/upstream/README.md"
     ])
         assert.equal(isDocumentation(file), true, file);
     for (const file of [
         "packages/markdown-core-rs/src/lib.rs",
         "specs/canonical-ast/example.md",
-        "specs/oracles/remark/corpus.md",
+        "specs/upstream/commonmark/spec.txt",
         "specs/fixtures/input.md",
         "docs/specs/canonical-ast.md",
         "docs/specs/canonical-ast.json",

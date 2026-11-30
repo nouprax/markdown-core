@@ -1,0 +1,1406 @@
+# Obsidian Help examples
+
+The Markdown examples of the Obsidian Help
+([`obsidianmd/obsidian-help`](https://github.com/obsidianmd/obsidian-help/tree/dfcde45808a911f65e64de4337eb9d479a8d51bc/en),
+commit `dfcde45808a911f65e64de4337eb9d479a8d51bc`): every fenced `md` example
+of its formatting, linking, embedding and callout pages, each input copied
+verbatim, and examples completed from the pages' prose where they state a
+rule without a block example. Obsidian publishes no reference output, so each
+expected dump is the dialect's reading, reviewed against the page; where the
+dialect reads an example otherwise, its note names the dialect rule.
+
+Obsidian Help, `Basic formatting syntax.md` § Paragraphs (line 17). Two paragraphs.
+
+```````````````````````````````` example
+This is a paragraph.
+
+This is another paragraph.
+.
+Document scope=1:1..3:26 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:20 anchor=null attributes={} literal="This is a paragraph." children=0
+└── Paragraph scope=3:1..3:26 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:26 anchor=null attributes={} literal="This is another paragraph." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Paragraphs (line 32). Adjacent spaces stay in the text, and several blank lines separate two paragraphs; showing one space is a rendering choice.
+
+```````````````````````````````` example
+Multiple          adjacent          spaces
+
+
+
+and multiple newlines between paragraphs.
+.
+Document scope=1:1..5:41 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:42 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:42 anchor=null attributes={} literal="Multiple          adjacent          spaces" children=0
+└── Paragraph scope=5:1..5:41 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:41 anchor=null attributes={} literal="and multiple newlines between paragraphs." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Line breaks (line 70). A single line ending is a soft break. Obsidian shows it as a line break unless its strict line breaks setting is on; that is a rendering choice.
+
+```````````````````````````````` example
+line one
+line two
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:8 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:8 anchor=null attributes={} literal="line one" children=0
+    ├── SoftBreak scope=1:9..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:8 anchor=null attributes={} literal="line two" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Line breaks (line 81). Two trailing spaces make a hard line break.
+
+```````````````````````````````` example
+line three__  
+line four
+.
+Document scope=1:1..2:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:14 anchor=null attributes={} literal="line three__" children=0
+    ├── LineBreak scope=1:15..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:9 anchor=null attributes={} literal="line four" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Line breaks (line 93). A blank line separates paragraphs.
+
+```````````````````````````````` example
+line five
+
+line six
+.
+Document scope=1:1..3:8 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:9 anchor=null attributes={} literal="line five" children=0
+└── Paragraph scope=3:1..3:8 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:8 anchor=null attributes={} literal="line six" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Headings (line 108). Six heading levels.
+
+```````````````````````````````` example
+# This is a heading 1
+## This is a heading 2
+### This is a heading 3
+#### This is a heading 4
+##### This is a heading 5
+###### This is a heading 6
+.
+Document scope=1:1..6:26 anchor=null attributes={} children=6
+├── Heading scope=1:1..1:21 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:3..1:21 anchor=null attributes={} literal="This is a heading 1" children=0
+├── Heading scope=2:1..2:22 anchor=null attributes={} level=2 children=1
+│   └── Text scope=2:4..2:22 anchor=null attributes={} literal="This is a heading 2" children=0
+├── Heading scope=3:1..3:23 anchor=null attributes={} level=3 children=1
+│   └── Text scope=3:5..3:23 anchor=null attributes={} literal="This is a heading 3" children=0
+├── Heading scope=4:1..4:24 anchor=null attributes={} level=4 children=1
+│   └── Text scope=4:6..4:24 anchor=null attributes={} literal="This is a heading 4" children=0
+├── Heading scope=5:1..5:25 anchor=null attributes={} level=5 children=1
+│   └── Text scope=5:7..5:25 anchor=null attributes={} literal="This is a heading 5" children=0
+└── Heading scope=6:1..6:26 anchor=null attributes={} level=6 children=1
+    └── Text scope=6:8..6:26 anchor=null attributes={} literal="This is a heading 6" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Bold, italics, highlights (line 142). Escaped asterisks are text.
+
+```````````````````````````````` example
+\*\*This line will not be bold\*\*
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:34 anchor=null attributes={} literal="**This line will not be bold**" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Bold, italics, highlights (line 148). An escaped asterisk on each side of an emphasis.
+
+```````````````````````````````` example
+\**This line will be italic and show the asterisks*\*
+.
+Document scope=1:1..1:53 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:53 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="*" children=0
+    ├── Emphasis scope=1:3..1:51 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:50 anchor=null attributes={} literal="This line will be italic and show the asterisks" children=0
+    └── Text scope=1:52..1:53 anchor=null attributes={} literal="*" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § External links (line 180). A link.
+
+```````````````````````````````` example
+[Obsidian Help](https://help.obsidian.md)
+.
+Document scope=1:1..1:41 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:41 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:41 anchor=null attributes={} dest=url("https://help.obsidian.md") title=null children=1
+        └── Text scope=1:2..1:14 anchor=null attributes={} literal="Obsidian Help" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § External links (line 188). A link with an application URI.
+
+```````````````````````````````` example
+[Note](obsidian://open?vault=MainVault&file=Note.md)
+.
+Document scope=1:1..1:52 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:52 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:52 anchor=null attributes={} dest=url("obsidian://open?vault=MainVault&file=Note.md") title=null children=1
+        └── Text scope=1:2..1:5 anchor=null attributes={} literal="Note" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Escape blank spaces in links (line 196). A percent-encoded space stays encoded in the destination.
+
+```````````````````````````````` example
+[My Note](obsidian://open?vault=MainVault&file=My%20Note.md)
+.
+Document scope=1:1..1:60 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:60 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:60 anchor=null attributes={} dest=url("obsidian://open?vault=MainVault&file=My%20Note.md") title=null children=1
+        └── Text scope=1:2..1:8 anchor=null attributes={} literal="My Note" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Escape blank spaces in links (line 202). An angle-bracketed destination may hold spaces.
+
+```````````````````````````````` example
+[My Note](<obsidian://open?vault=MainVault&file=My Note.md>)
+.
+Document scope=1:1..1:60 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:60 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:60 anchor=null attributes={} dest=url("obsidian://open?vault=MainVault&file=My Note.md") title=null children=1
+        └── Text scope=1:2..1:8 anchor=null attributes={} literal="My Note" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § External images (line 210). An image.
+
+```````````````````````````````` example
+![Engelbart](https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg)
+.
+Document scope=1:1..1:84 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:84 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:84 anchor=null attributes={} dest=url("https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg") title=null dimensions=null children=1
+        └── Text scope=1:3..1:11 anchor=null attributes={} literal="Engelbart" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § External images (line 218). `|WxH` at the end of an image description sets its dimensions and leaves the description.
+
+```````````````````````````````` example dimensions
+![Engelbart|100x145](https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg)
+.
+Document scope=1:1..1:92 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:92 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:92 anchor=null attributes={} dest=url("https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg") title=null dimensions=(width=100,height=145) children=1
+        └── Text scope=1:3..1:11 anchor=null attributes={} literal="Engelbart" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § External images (line 224). `|W` sets the width alone.
+
+```````````````````````````````` example dimensions
+![Engelbart|100](https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg)
+.
+Document scope=1:1..1:88 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:88 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:88 anchor=null attributes={} dest=url("https://history-computer.com/ModernComputer/Basis/images/Engelbart.jpg") title=null dimensions=(width=100,height=null) children=1
+        └── Text scope=1:3..1:11 anchor=null attributes={} literal="Engelbart" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Quotes (line 235). A quote, and an escaped hyphen that keeps the next line from being a list item.
+
+```````````````````````````````` example
+> Human beings face ever more complex and urgent problems, and their effectiveness in dealing with these problems is a matter that is critical to the stability and continued progress of society.
+
+\- Doug Engelbart, 1961
+.
+Document scope=1:1..3:23 anchor=null attributes={} children=2
+├── Callout scope=1:1..1:194 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..1:194 anchor=null attributes={} children=1
+│       └── Text scope=1:3..1:194 anchor=null attributes={} literal="Human beings face ever more complex and urgent problems, and their effectiveness in dealing with these problems is a matter that is critical to the stability and continued progress of society." children=0
+└── Paragraph scope=3:1..3:23 anchor=null attributes={} children=1
+    └── Text scope=3:1..3:23 anchor=null attributes={} literal="- Doug Engelbart, 1961" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Lists (line 252). A bullet list.
+
+```````````````````````````````` example
+- First list item
+- Second list item
+- Third list item
+.
+Document scope=1:1..3:17 anchor=null attributes={} children=1
+└── List scope=1:1..3:17 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=3
+    ├── ListItem scope=1:1..1:17 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:3..1:17 anchor=null attributes={} children=1
+    │       └── Text scope=1:3..1:17 anchor=null attributes={} literal="First list item" children=0
+    ├── ListItem scope=2:1..2:18 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=2:3..2:18 anchor=null attributes={} children=1
+    │       └── Text scope=2:3..2:18 anchor=null attributes={} literal="Second list item" children=0
+    └── ListItem scope=3:1..3:17 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:3..3:17 anchor=null attributes={} children=1
+            └── Text scope=3:3..3:17 anchor=null attributes={} literal="Third list item" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Lists (line 264). An ordered list with periods.
+
+```````````````````````````````` example
+1. First list item
+2. Second list item
+3. Third list item
+.
+Document scope=1:1..3:18 anchor=null attributes={} children=1
+└── List scope=1:1..3:18 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=3
+    ├── ListItem scope=1:1..1:18 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:4..1:18 anchor=null attributes={} children=1
+    │       └── Text scope=1:4..1:18 anchor=null attributes={} literal="First list item" children=0
+    ├── ListItem scope=2:1..2:19 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=2:4..2:19 anchor=null attributes={} children=1
+    │       └── Text scope=2:4..2:19 anchor=null attributes={} literal="Second list item" children=0
+    └── ListItem scope=3:1..3:18 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:4..3:18 anchor=null attributes={} children=1
+            └── Text scope=3:4..3:18 anchor=null attributes={} literal="Third list item" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Lists (line 274). An ordered list with parentheses.
+
+```````````````````````````````` example
+1) First list item
+2) Second list item
+3) Third list item
+.
+Document scope=1:1..3:18 anchor=null attributes={} children=1
+└── List scope=1:1..3:18 anchor=null attributes={} flavor=ordered start=1 delimiter=parenthesis tight=true children=3
+    ├── ListItem scope=1:1..1:18 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:4..1:18 anchor=null attributes={} children=1
+    │       └── Text scope=1:4..1:18 anchor=null attributes={} literal="First list item" children=0
+    ├── ListItem scope=2:1..2:19 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=2:4..2:19 anchor=null attributes={} children=1
+    │       └── Text scope=2:4..2:19 anchor=null attributes={} literal="Second list item" children=0
+    └── ListItem scope=3:1..3:18 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:4..3:18 anchor=null attributes={} children=1
+            └── Text scope=3:4..3:18 anchor=null attributes={} literal="Third list item" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Lists (line 286). A line of spaces between items makes the list loose.
+
+```````````````````````````````` example
+1. First list item
+   
+2. Second list item
+3. Third list item
+   
+4. Fourth list item
+5. Fifth list item
+6. Sixth list item
+.
+Document scope=1:1..8:18 anchor=null attributes={} children=1
+└── List scope=1:1..8:18 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=false children=6
+    ├── ListItem scope=1:1..2:3 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:4..1:18 anchor=null attributes={} children=1
+    │       └── Text scope=1:4..1:18 anchor=null attributes={} literal="First list item" children=0
+    ├── ListItem scope=3:1..3:19 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=3:4..3:19 anchor=null attributes={} children=1
+    │       └── Text scope=3:4..3:19 anchor=null attributes={} literal="Second list item" children=0
+    ├── ListItem scope=4:1..5:3 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=4:4..4:18 anchor=null attributes={} children=1
+    │       └── Text scope=4:4..4:18 anchor=null attributes={} literal="Third list item" children=0
+    ├── ListItem scope=6:1..6:19 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=6:4..6:19 anchor=null attributes={} children=1
+    │       └── Text scope=6:4..6:19 anchor=null attributes={} literal="Fourth list item" children=0
+    ├── ListItem scope=7:1..7:18 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=7:4..7:18 anchor=null attributes={} children=1
+    │       └── Text scope=7:4..7:18 anchor=null attributes={} literal="Fifth list item" children=0
+    └── ListItem scope=8:1..8:18 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=8:4..8:18 anchor=null attributes={} children=1
+            └── Text scope=8:4..8:18 anchor=null attributes={} literal="Sixth list item" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Task lists (line 301). A completed and an incomplete task.
+
+```````````````````````````````` example task
+- [x] This is a completed task.
+- [ ] This is an incomplete task.
+.
+Document scope=1:1..2:33 anchor=null attributes={} children=1
+└── List scope=1:1..2:33 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:31 anchor=null attributes={} status=done children=1
+    │   └── Paragraph scope=1:7..1:31 anchor=null attributes={} children=1
+    │       └── Text scope=1:7..1:31 anchor=null attributes={} literal="This is a completed task." children=0
+    └── ListItem scope=2:1..2:33 anchor=null attributes={} status=open children=1
+        └── Paragraph scope=2:7..2:33 anchor=null attributes={} children=1
+            └── Text scope=2:7..2:33 anchor=null attributes={} literal="This is an incomplete task." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Task lists (line 314). Any character in the brackets marks a task in Obsidian; the dialect takes `[x]`, `[X]`, `[?]` and `[-]` as its statuses (task-lists.md).
+
+```````````````````````````````` example task
+- [x] Milk
+- [?] Eggs
+- [-] Eggs
+.
+Document scope=1:1..3:10 anchor=null attributes={} children=1
+└── List scope=1:1..3:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=3
+    ├── ListItem scope=1:1..1:10 anchor=null attributes={} status=done children=1
+    │   └── Paragraph scope=1:7..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:7..1:10 anchor=null attributes={} literal="Milk" children=0
+    ├── ListItem scope=2:1..2:10 anchor=null attributes={} status=question children=1
+    │   └── Paragraph scope=2:7..2:10 anchor=null attributes={} children=1
+    │       └── Text scope=2:7..2:10 anchor=null attributes={} literal="Eggs" children=0
+    └── ListItem scope=3:1..3:10 anchor=null attributes={} status=cancelled children=1
+        └── Paragraph scope=3:7..3:10 anchor=null attributes={} children=1
+            └── Text scope=3:7..3:10 anchor=null attributes={} literal="Eggs" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Nesting lists (line 330). Nested ordered and bullet lists.
+
+```````````````````````````````` example
+1. First list item
+   1. Ordered nested list item
+2. Second list item
+   - Unordered nested list item
+.
+Document scope=1:1..4:31 anchor=null attributes={} children=1
+└── List scope=1:1..4:31 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=2
+    ├── ListItem scope=1:1..2:30 anchor=null attributes={} status=null children=2
+    │   ├── Paragraph scope=1:4..1:18 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:4..1:18 anchor=null attributes={} literal="First list item" children=0
+    │   └── List scope=2:4..2:30 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=1
+    │       └── ListItem scope=2:4..2:30 anchor=null attributes={} status=null children=1
+    │           └── Paragraph scope=2:7..2:30 anchor=null attributes={} children=1
+    │               └── Text scope=2:7..2:30 anchor=null attributes={} literal="Ordered nested list item" children=0
+    └── ListItem scope=3:1..4:31 anchor=null attributes={} status=null children=2
+        ├── Paragraph scope=3:4..3:19 anchor=null attributes={} children=1
+        │   └── Text scope=3:4..3:19 anchor=null attributes={} literal="Second list item" children=0
+        └── List scope=4:4..4:31 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+            └── ListItem scope=4:4..4:31 anchor=null attributes={} status=null children=1
+                └── Paragraph scope=4:6..4:31 anchor=null attributes={} children=1
+                    └── Text scope=4:6..4:31 anchor=null attributes={} literal="Unordered nested list item" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Nesting lists (line 344). Tasks nested with a tab.
+
+```````````````````````````````` example task
+- [ ] Task item 1
+→- [ ] Subtask 1
+- [ ] Task item 2
+→- [ ] Subtask 1
+.
+Document scope=1:1..4:16 anchor=null attributes={} children=1
+└── List scope=1:1..4:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..2:16 anchor=null attributes={} status=open children=2
+    │   ├── Paragraph scope=1:7..1:17 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:7..1:17 anchor=null attributes={} literal="Task item 1" children=0
+    │   └── List scope=2:2..2:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │       └── ListItem scope=2:2..2:16 anchor=null attributes={} status=open children=1
+    │           └── Paragraph scope=2:8..2:16 anchor=null attributes={} children=1
+    │               └── Text scope=2:8..2:16 anchor=null attributes={} literal="Subtask 1" children=0
+    └── ListItem scope=3:1..4:16 anchor=null attributes={} status=open children=2
+        ├── Paragraph scope=3:7..3:17 anchor=null attributes={} children=1
+        │   └── Text scope=3:7..3:17 anchor=null attributes={} literal="Task item 2" children=0
+        └── List scope=4:2..4:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+            └── ListItem scope=4:2..4:16 anchor=null attributes={} status=open children=1
+                └── Paragraph scope=4:8..4:16 anchor=null attributes={} children=1
+                    └── Text scope=4:8..4:16 anchor=null attributes={} literal="Subtask 1" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Horizontal rule (line 362). Nine thematic breaks.
+
+```````````````````````````````` example
+***
+****
+* * *
+---
+----
+- - -
+___
+____
+_ _ _
+.
+Document scope=1:1..9:5 anchor=null attributes={} children=9
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+├── ThematicBreak scope=2:1..2:4 anchor=null attributes={} children=0
+├── ThematicBreak scope=3:1..3:5 anchor=null attributes={} children=0
+├── ThematicBreak scope=4:1..4:3 anchor=null attributes={} children=0
+├── ThematicBreak scope=5:1..5:4 anchor=null attributes={} children=0
+├── ThematicBreak scope=6:1..6:5 anchor=null attributes={} children=0
+├── ThematicBreak scope=7:1..7:3 anchor=null attributes={} children=0
+├── ThematicBreak scope=8:1..8:4 anchor=null attributes={} children=0
+└── ThematicBreak scope=9:1..9:5 anchor=null attributes={} children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Inline code (line 384). A code span.
+
+```````````````````````````````` example
+Text inside `backticks` on a line will be formatted like code.
+.
+Document scope=1:1..1:62 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:62 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:12 anchor=null attributes={} literal="Text inside " children=0
+    ├── Code scope=1:13..1:23 anchor=null attributes={} literal="backticks" children=0
+    └── Text scope=1:24..1:62 anchor=null attributes={} literal=" on a line will be formatted like code." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Code blocks (line 406). Obsidian shows this line inside a code fence; on its own it is a paragraph.
+
+```````````````````````````````` example
+cd ~/Desktop
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="cd ~/Desktop" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Code blocks (line 411). Four spaces of indentation make a code block.
+
+```````````````````````````````` example
+    cd ~/Desktop
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── CodeBlock scope=1:5..1:16 anchor=null attributes={} info=null language=null literal="cd ~/Desktop\n" fenced=false closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Code blocks (line 417). A five-backtick fence with a language.
+
+```````````````````````````````` example
+`````js
+function fancyAlert(arg) {
+  if(arg) {
+    $.facebox({div:'#foo'})
+  }
+}
+`````
+.
+Document scope=1:1..7:5 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..7:5 anchor=null attributes={} info="js" language="js" literal="function fancyAlert(arg) {\n  if(arg) {\n    $.facebox({div:'#foo'})\n  }\n}\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Nesting code blocks (line 444). A longer fence holds a shorter one.
+
+```````````````````````````````` example
+````md
+Here's how to create a code block:
+```js
+console.log("Hello world")
+```
+````
+.
+Document scope=1:1..6:4 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..6:4 anchor=null attributes={} info="md" language="md" literal="Here's how to create a code block:\n```js\nconsole.log(\"Hello world\")\n```\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Nesting code blocks (line 454). Fences of other characters and lengths inside a fence are literal.
+
+```````````````````````````````` example
+````md
+```dataviewjs
+dv.paragraph(`
+~~~mermaid
+graph TD
+    A --> B
+~~~
+`)
+```
+````
+.
+Document scope=1:1..10:4 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..10:4 anchor=null attributes={} info="md" language="md" literal="```dataviewjs\ndv.paragraph(`\n~~~mermaid\ngraph TD\n    A --> B\n~~~\n`)\n```\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Footnotes (line 475). A footnote reference and three definitions; an indented line continues the second.
+
+```````````````````````````````` example footnotes
+This is a simple footnote[^1].
+
+[^1]: This is the referenced text.
+[^2]: Add 2 spaces at the start of each new line.
+  This lets you write footnotes that span multiple lines.
+[^note]: Named footnotes still appear as numbers, but can make it easier to identify and link references.
+.
+Document scope=1:1..6:105 anchor=null attributes={} children=4
+├── Paragraph scope=1:1..1:30 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:25 anchor=null attributes={} literal="This is a simple footnote" children=0
+│   ├── Cite scope=1:26..1:29 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:27..1:28 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:30..1:30 anchor=null attributes={} literal="." children=0
+├── Footnote scope=3:1..3:34 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=3:7..3:34 anchor=null attributes={} children=1
+│       └── Text scope=3:7..3:34 anchor=null attributes={} literal="This is the referenced text." children=0
+├── Footnote scope=4:1..5:57 anchor=null attributes={} label="2" children=1
+│   └── Paragraph scope=4:7..5:57 anchor=null attributes={} children=3
+│       ├── Text scope=4:7..4:49 anchor=null attributes={} literal="Add 2 spaces at the start of each new line." children=0
+│       ├── SoftBreak scope=4:50..5:0 anchor=null attributes={} children=0
+│       └── Text scope=5:3..5:57 anchor=null attributes={} literal="This lets you write footnotes that span multiple lines." children=0
+└── Footnote scope=6:1..6:105 anchor=null attributes={} label="note" children=1
+    └── Paragraph scope=6:10..6:105 anchor=null attributes={} children=1
+        └── Text scope=6:10..6:105 anchor=null attributes={} literal="Named footnotes still appear as numbers, but can make it easier to identify and link references." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Footnotes (line 486). An inline footnote.
+
+```````````````````````````````` example footnotes
+You can also use inline footnotes. ^[This is an inline footnote.]
+.
+Document scope=1:1..1:65 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:65 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:35 anchor=null attributes={} literal="You can also use inline footnotes. " children=0
+    └── Cite scope=1:36..1:65 anchor=null attributes={} children=1
+        └── Citation scope=1:38..1:64 anchor=null attributes={} referent=footnote(note) children=0
+            ├── Footnote scope=1:36..1:65 anchor=null attributes={} label=null children=1
+            │   └── Text scope=1:38..1:64 anchor=null attributes={} literal="This is an inline footnote." children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Comments (line 501). An inline and a block comment.
+
+```````````````````````````````` example comments
+This is an %%inline%% comment.
+
+%%
+This is a block comment.
+
+Block comments can span multiple lines.
+%%
+.
+Document scope=1:1..7:2 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:30 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:11 anchor=null attributes={} literal="This is an " children=0
+│   ├── Comment scope=1:12..1:21 anchor=null attributes={} literal="inline" children=0
+│   └── Text scope=1:22..1:30 anchor=null attributes={} literal=" comment." children=0
+└── Comment scope=3:1..7:2 anchor=null attributes={} literal="This is a block comment.\n\nBlock comments can span multiple lines.\n" children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Escaping Markdown Syntax (line 538). Escaped asterisks.
+
+```````````````````````````````` example
+\*This text will not be italicized\*.
+.
+Document scope=1:1..1:37 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:37 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:37 anchor=null attributes={} literal="*This text will not be italicized*." children=0
+````````````````````````````````
+
+Obsidian Help, `Basic formatting syntax.md` § Escaping Markdown Syntax (line 546). An escaped period keeps a line from being a list item.
+
+```````````````````````````````` example
+1\. This won't be a list item.
+.
+Document scope=1:1..1:30 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:30 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:30 anchor=null attributes={} literal="1. This won't be a list item." children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Tables (line 12). A table.
+
+```````````````````````````````` example table
+| First name | Last name |
+| ---------- | --------- |
+| Max        | Planck    |
+| Marie      | Curie     |
+.
+Document scope=1:1..4:26 anchor=null attributes={} children=1
+└── Table scope=1:1..4:26 anchor=null attributes={} columns=[none,none] children=3
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:26 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:13 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:3..1:12 anchor=null attributes={} literal="First name" children=0
+    │       └── TableCell scope=1:15..1:25 anchor=null attributes={} children=1
+    │           └── Text scope=1:16..1:24 anchor=null attributes={} literal="Last name" children=0
+    └── TableBody children=2
+        ├── TableRow scope=3:1..3:26 anchor=null attributes={} children=2
+        │   ├── TableCell scope=3:2..3:13 anchor=null attributes={} children=1
+        │   │   └── Text scope=3:3..3:5 anchor=null attributes={} literal="Max" children=0
+        │   └── TableCell scope=3:15..3:25 anchor=null attributes={} children=1
+        │       └── Text scope=3:16..3:21 anchor=null attributes={} literal="Planck" children=0
+        └── TableRow scope=4:1..4:26 anchor=null attributes={} children=2
+            ├── TableCell scope=4:2..4:13 anchor=null attributes={} children=1
+            │   └── Text scope=4:3..4:7 anchor=null attributes={} literal="Marie" children=0
+            └── TableCell scope=4:15..4:25 anchor=null attributes={} children=1
+                └── Text scope=4:16..4:20 anchor=null attributes={} literal="Curie" children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Tables (line 30). A table of empty cells.
+
+```````````````````````````````` example table
+|     |     |
+| --- | --- |
+|     |     |
+.
+Document scope=1:1..3:13 anchor=null attributes={} children=1
+└── Table scope=1:1..3:13 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:13 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:6 anchor=null attributes={} children=0
+    │       └── TableCell scope=1:8..1:12 anchor=null attributes={} children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:13 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:6 anchor=null attributes={} children=0
+            └── TableCell scope=3:8..3:12 anchor=null attributes={} children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Tables (line 38). A table without outer pipes and with two-hyphen delimiters.
+
+```````````````````````````````` example table
+First name | Last name
+-- | --
+Max | Planck
+Marie | Curie
+.
+Document scope=1:1..4:13 anchor=null attributes={} children=1
+└── Table scope=1:1..4:13 anchor=null attributes={} columns=[none,none] children=3
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:22 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:1..1:11 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:10 anchor=null attributes={} literal="First name" children=0
+    │       └── TableCell scope=1:13..1:22 anchor=null attributes={} children=1
+    │           └── Text scope=1:14..1:22 anchor=null attributes={} literal="Last name" children=0
+    └── TableBody children=2
+        ├── TableRow scope=3:1..3:12 anchor=null attributes={} children=2
+        │   ├── TableCell scope=3:1..3:4 anchor=null attributes={} children=1
+        │   │   └── Text scope=3:1..3:3 anchor=null attributes={} literal="Max" children=0
+        │   └── TableCell scope=3:6..3:12 anchor=null attributes={} children=1
+        │       └── Text scope=3:7..3:12 anchor=null attributes={} literal="Planck" children=0
+        └── TableRow scope=4:1..4:13 anchor=null attributes={} children=2
+            ├── TableCell scope=4:1..4:6 anchor=null attributes={} children=1
+            │   └── Text scope=4:1..4:5 anchor=null attributes={} literal="Marie" children=0
+            └── TableCell scope=4:8..4:13 anchor=null attributes={} children=1
+                └── Text scope=4:9..4:13 anchor=null attributes={} literal="Curie" children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Format content within a table (line 58). In a table, `\|` keeps a cross link's and an embed's label separator in the cell; the embed's label is a size alone, so it becomes empty (cross-links.md).
+
+```````````````````````````````` example table
+First column | Second column
+-- | --
+[[Basic formatting syntax\|Markdown syntax]] | ![[Engelbart.jpg\|200]]
+.
+Document scope=1:1..3:70 anchor=null attributes={} children=1
+└── Table scope=1:1..3:70 anchor=null attributes={} columns=[none,none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:28 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:1..1:13 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:12 anchor=null attributes={} literal="First column" children=0
+    │       └── TableCell scope=1:15..1:28 anchor=null attributes={} children=1
+    │           └── Text scope=1:16..1:28 anchor=null attributes={} literal="Second column" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:70 anchor=null attributes={} children=2
+            ├── TableCell scope=3:1..3:45 anchor=null attributes={} children=1
+            │   └── CrossLink scope=3:1..3:44 anchor=null attributes={} dest=cross(path="Basic formatting syntax",anchor=null) label="Markdown syntax" children=0
+            └── TableCell scope=3:47..3:70 anchor=null attributes={} children=1
+                └── CrossEmbed scope=3:48..3:70 anchor=null attributes={} dest=cross(path="Engelbart.jpg",anchor=null) label="" dimensions=(width=200,height=null) children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Format content within a table (line 70). Column alignments.
+
+```````````````````````````````` example table
+Left-aligned text | Center-aligned text | Right-aligned text
+:-- | :--: | --:
+Content | Content | Content
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=1
+└── Table scope=1:1..3:27 anchor=null attributes={} columns=[left,center,right] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:60 anchor=null attributes={} children=3
+    │       ├── TableCell scope=1:1..1:18 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:1..1:17 anchor=null attributes={} literal="Left-aligned text" children=0
+    │       ├── TableCell scope=1:20..1:40 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:21..1:39 anchor=null attributes={} literal="Center-aligned text" children=0
+    │       └── TableCell scope=1:42..1:60 anchor=null attributes={} children=1
+    │           └── Text scope=1:43..1:60 anchor=null attributes={} literal="Right-aligned text" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:27 anchor=null attributes={} children=3
+            ├── TableCell scope=3:1..3:8 anchor=null attributes={} children=1
+            │   └── Text scope=3:1..3:7 anchor=null attributes={} literal="Content" children=0
+            ├── TableCell scope=3:10..3:18 anchor=null attributes={} children=1
+            │   └── Text scope=3:11..3:17 anchor=null attributes={} literal="Content" children=0
+            └── TableCell scope=3:20..3:27 anchor=null attributes={} children=1
+                └── Text scope=3:21..3:27 anchor=null attributes={} literal="Content" children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Diagram (line 89). A diagram is a code block with the language `mermaid`.
+
+```````````````````````````````` example
+```mermaid
+sequenceDiagram
+    Alice->>+John: Hello John, how are you?
+    Alice->>+John: John, can you hear me?
+    John-->>-Alice: Hi Alice, I can hear you!
+    John-->>-Alice: I feel great!
+```
+.
+Document scope=1:1..7:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..7:3 anchor=null attributes={} info="mermaid" language="mermaid" literal="sequenceDiagram\n    Alice->>+John: Hello John, how are you?\n    Alice->>+John: John, can you hear me?\n    John-->>-Alice: Hi Alice, I can hear you!\n    John-->>-Alice: I feel great!\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Diagram (line 107). A blank line inside a fence is code.
+
+```````````````````````````````` example
+```mermaid
+graph TD
+
+Biology --> Chemistry
+```
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..5:3 anchor=null attributes={} info="mermaid" language="mermaid" literal="graph TD\n\nBiology --> Chemistry\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Linking files in a diagram (line 125). Code.
+
+```````````````````````````````` example
+```mermaid
+graph TD
+
+Biology --> Chemistry
+
+class Biology,Chemistry internal-link;
+```
+.
+Document scope=1:1..7:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..7:3 anchor=null attributes={} info="mermaid" language="mermaid" literal="graph TD\n\nBiology --> Chemistry\n\nclass Biology,Chemistry internal-link;\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Linking files in a diagram (line 148). Brackets inside a fence are code.
+
+```````````````````````````````` example
+```mermaid
+graph TD
+
+A[Biology]
+B[Chemistry]
+
+A --> B
+
+class A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z internal-link;
+```
+.
+Document scope=1:1..10:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..10:3 anchor=null attributes={} info="mermaid" language="mermaid" literal="graph TD\n\nA[Biology]\nB[Chemistry]\n\nA --> B\n\nclass A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T,U,V,W,X,Y,Z internal-link;\n" fenced=true closed=true children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Math (line 180). A formula block between `$$` lines.
+
+```````````````````````````````` example formula
+$$
+\begin{vmatrix}a & b\\
+c & d
+\end{vmatrix}=ad-bc
+$$
+.
+Document scope=1:1..5:2 anchor=null attributes={} children=1
+└── FormulaBlock scope=1:1..5:2 anchor=null attributes={} literal="\\begin{vmatrix}a & b\\\\\nc & d\n\\end{vmatrix}=ad-bc" children=0
+````````````````````````````````
+
+Obsidian Help, `Advanced formatting syntax.md` § Math (line 196). An inline formula.
+
+```````````````````````````````` example formula
+This is an inline math expression $e^{2i\pi} = 1$.
+.
+Document scope=1:1..1:50 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:50 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:34 anchor=null attributes={} literal="This is an inline math expression " children=0
+    ├── Formula scope=1:35..1:49 anchor=null attributes={} mode=embedded literal="e^{2i\\pi} = 1" children=0
+    └── Text scope=1:50..1:50 anchor=null attributes={} literal="." children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` (line 14). A callout with a title, Markdown, cross links and an embed in its body.
+
+```````````````````````````````` example callout
+> [!info] Here's a callout title
+> Here's a callout block.
+> It supports **Markdown**, [[Internal link|Wikilinks]], and [[Embed files|embeds]]!
+> ![[Engelbart.jpg]]
+.
+Document scope=1:1..4:20 anchor=null attributes={} children=1
+└── Callout scope=1:1..4:20 anchor=null attributes={} variant="info" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:32 anchor=null attributes={} literal="Here's a callout title" children=0
+    └── Paragraph scope=2:3..4:20 anchor=null attributes={} children=11
+        ├── Text scope=2:3..2:25 anchor=null attributes={} literal="Here's a callout block." children=0
+        ├── SoftBreak scope=2:26..3:0 anchor=null attributes={} children=0
+        ├── Text scope=3:3..3:14 anchor=null attributes={} literal="It supports " children=0
+        ├── Strong scope=3:15..3:26 anchor=null attributes={} children=1
+        │   └── Text scope=3:17..3:24 anchor=null attributes={} literal="Markdown" children=0
+        ├── Text scope=3:27..3:28 anchor=null attributes={} literal=", " children=0
+        ├── CrossLink scope=3:29..3:55 anchor=null attributes={} dest=cross(path="Internal link",anchor=null) label="Wikilinks" children=0
+        ├── Text scope=3:56..3:61 anchor=null attributes={} literal=", and " children=0
+        ├── CrossLink scope=3:62..3:83 anchor=null attributes={} dest=cross(path="Embed files",anchor=null) label="embeds" children=0
+        ├── Text scope=3:84..3:84 anchor=null attributes={} literal="!" children=0
+        ├── SoftBreak scope=3:85..4:0 anchor=null attributes={} children=0
+        └── CrossEmbed scope=4:3..4:20 anchor=null attributes={} dest=cross(path="Engelbart.jpg",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Change the title (line 37). A custom title.
+
+```````````````````````````````` example callout
+> [!tip] Callouts can have custom titles
+> Like this one.
+.
+Document scope=1:1..2:16 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:16 anchor=null attributes={} variant="tip" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:10..1:40 anchor=null attributes={} literal="Callouts can have custom titles" children=0
+    └── Paragraph scope=2:3..2:16 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:16 anchor=null attributes={} literal="Like this one." children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Change the title (line 47). A callout with only a title.
+
+```````````````````````````````` example callout
+> [!tip] Title-only callout
+.
+Document scope=1:1..1:27 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:27 anchor=null attributes={} variant="tip" collapsed=null children=0
+    └── Title children=1
+        └── Text scope=1:10..1:27 anchor=null attributes={} literal="Title-only callout" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Foldable callouts (line 59). `-` after the type makes a collapsed foldable callout.
+
+```````````````````````````````` example callout
+> [!faq]- Are callouts foldable?
+> Yes! In a foldable callout, the contents are hidden when the callout is collapsed.
+.
+Document scope=1:1..2:84 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:84 anchor=null attributes={} variant="faq" collapsed=true children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:32 anchor=null attributes={} literal="Are callouts foldable?" children=0
+    └── Paragraph scope=2:3..2:84 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:84 anchor=null attributes={} literal="Yes! In a foldable callout, the contents are hidden when the callout is collapsed." children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Nested callouts (line 71). Nested callouts; spaces after the type are not part of the title.
+
+```````````````````````````````` example callout
+> [!question] Can callouts be nested?
+> > [!todo] Yes!, they can.
+> > > [!example]  You can even use multiple layers of nesting.
+.
+Document scope=1:1..3:62 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:62 anchor=null attributes={} variant="question" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:15..1:37 anchor=null attributes={} literal="Can callouts be nested?" children=0
+    └── Callout scope=2:3..3:62 anchor=null attributes={} variant="todo" collapsed=null children=1
+        ├── Title children=1
+        │   └── Text scope=2:13..2:27 anchor=null attributes={} literal="Yes!, they can." children=0
+        └── Callout scope=3:5..3:62 anchor=null attributes={} variant="example" collapsed=null children=0
+            └── Title children=1
+                └── Text scope=3:19..3:62 anchor=null attributes={} literal="You can even use multiple layers of nesting." children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 141). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!note]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="note" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 149). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!abstract]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="abstract" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 159). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!info]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="info" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 167). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!todo]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="todo" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 175). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!tip]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="tip" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 185). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!success]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="success" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 195). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!question]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="question" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 215). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!failure]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="failure" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 225). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!danger]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="danger" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 235). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!bug]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="bug" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 243). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!example]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="example" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Callouts.md` § Supported types (line 251). A supported type; the type is kept as written.
+
+```````````````````````````````` example callout
+> [!quote]
+> Lorem ipsum dolor sit amet
+.
+Document scope=1:1..2:28 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:28 anchor=null attributes={} variant="quote" collapsed=null children=1
+    └── Paragraph scope=2:3..2:28 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:28 anchor=null attributes={} literal="Lorem ipsum dolor sit amet" children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a note in another note (line 22). A note embed.
+
+```````````````````````````````` example embed
+![[Internal links]]
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:19 anchor=null attributes={} dest=cross(path="Internal links",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a note in another note (line 28). An embed of a block.
+
+```````````````````````````````` example embed
+![[Internal links#^b15695]]
+.
+Document scope=1:1..1:27 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:27 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:27 anchor=null attributes={} dest=cross(path="Internal links",anchor="b15695") label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed an image in a note (line 40). An image embed.
+
+```````````````````````````````` example embed
+![[Engelbart.jpg]]
+.
+Document scope=1:1..1:18 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:18 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:18 anchor=null attributes={} dest=cross(path="Engelbart.jpg",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed an image in a note (line 48). A size alone after the separator: the dimensions, and an empty label (cross-links.md).
+
+```````````````````````````````` example embed
+![[Engelbart.jpg|100x145]]
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:26 anchor=null attributes={} dest=cross(path="Engelbart.jpg",anchor=null) label="" dimensions=(width=100,height=145) children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed an image in a note (line 58). A width as an image description.
+
+```````````````````````````````` example dimensions
+![250](https://publish-01.obsidian.md/access/f786db9fac45774fa4f0d8112e232d67/Attachments/Engelbart.jpg)
+.
+Document scope=1:1..1:104 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:104 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:104 anchor=null attributes={} dest=url("https://publish-01.obsidian.md/access/f786db9fac45774fa4f0d8112e232d67/Attachments/Engelbart.jpg") title=null dimensions=(width=250,height=null) children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed an audio file in a note (line 68). Parentheses in an embed path.
+
+```````````````````````````````` example embed
+![[Excerpt from Mother of All Demos (1968).ogg]]
+.
+Document scope=1:1..1:48 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:48 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:48 anchor=null attributes={} dest=cross(path="Excerpt from Mother of All Demos (1968).ogg",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a PDF in a note (line 78). A PDF embed.
+
+```````````````````````````````` example embed
+![[Document.pdf]]
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:17 anchor=null attributes={} dest=cross(path="Document.pdf",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a PDF in a note (line 84). A PDF page; the anchor is kept as written.
+
+```````````````````````````````` example embed
+![[Document.pdf#page=3]]
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:24 anchor=null attributes={} dest=cross(path="Document.pdf",anchor="page=3") label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a PDF in a note (line 90). A PDF height.
+
+```````````````````````````````` example embed
+![[Document.pdf#height=400]]
+.
+Document scope=1:1..1:28 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:28 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:28 anchor=null attributes={} dest=cross(path="Document.pdf",anchor="height=400") label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a PDF in a note (line 96). Two PDF parameters.
+
+```````````````````````````````` example embed
+![[Document.pdf#page=3&height=400]]
+.
+Document scope=1:1..1:35 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:35 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:35 anchor=null attributes={} dest=cross(path="Document.pdf",anchor="page=3&height=400") label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a canvas in a note (line 106). A canvas embed.
+
+```````````````````````````````` example embed
+![[My canvas.canvas]]
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:21 anchor=null attributes={} dest=cross(path="My canvas.canvas",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a list in a note (line 117). Obsidian declares a block with `^id` on its own line; the dialect declares one with `#id#`, so this line is text (block-identifiers.md).
+
+```````````````````````````````` example blocks
+
+- list item 1
+- list item 2
+
+^my-list-id
+.
+Document scope=1:1..5:11 anchor=null attributes={} children=2
+├── List scope=2:1..4:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+│   ├── ListItem scope=2:1..2:13 anchor=null attributes={} status=null children=1
+│   │   └── Paragraph scope=2:3..2:13 anchor=null attributes={} children=1
+│   │       └── Text scope=2:3..2:13 anchor=null attributes={} literal="list item 1" children=0
+│   └── ListItem scope=3:1..4:0 anchor=null attributes={} status=null children=1
+│       └── Paragraph scope=3:3..3:13 anchor=null attributes={} children=1
+│           └── Text scope=3:3..3:13 anchor=null attributes={} literal="list item 2" children=0
+└── Paragraph scope=5:1..5:11 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:11 anchor=null attributes={} literal="^my-list-id" children=0
+````````````````````````````````
+
+Obsidian Help, `Embed files.md` § Embed a list in a note (line 127). An embed of a list block.
+
+```````````````````````````````` example embed
+![[My note#^my-list-id]]
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:24 anchor=null attributes={} dest=cross(path="My note",anchor="my-list-id") label=null dimensions=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md` § Link to a block in a note (line 104). A `^id` declaration at the end of a paragraph is text here (block-identifiers.md).
+
+```````````````````````````````` example blocks
+The quick purple gem dashes through the paragraph with blazing speed. Pen in hand and a paperclip in the other, Gemmy works toward her goal of making the world of note-taking a happier place. ^37066d
+.
+Document scope=1:1..1:199 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:199 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:199 anchor=null attributes={} literal="The quick purple gem dashes through the paragraph with blazing speed. Pen in hand and a paperclip in the other, Gemmy works toward her goal of making the world of note-taking a happier place. ^37066d" children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md` § Link to a block in a note (line 110). A `^id` line after a quote is text here (block-identifiers.md).
+
+```````````````````````````````` example blocks
+> The quick purple gem dashes through the paragraph with blazing speed. Pen in hand and a paperclip in the other, Gemmy works toward her goal of making the world of note-taking a happier place.
+
+^37066f
+
+This is the tale of Gemmy, the Unhelpful assistant.  
+.
+Document scope=1:1..5:53 anchor=null attributes={} children=3
+├── Callout scope=1:1..1:193 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..1:193 anchor=null attributes={} children=1
+│       └── Text scope=1:3..1:193 anchor=null attributes={} literal="The quick purple gem dashes through the paragraph with blazing speed. Pen in hand and a paperclip in the other, Gemmy works toward her goal of making the world of note-taking a happier place." children=0
+├── Paragraph scope=3:1..3:7 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:7 anchor=null attributes={} literal="^37066f" children=0
+└── Paragraph scope=5:1..5:53 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:51 anchor=null attributes={} literal="This is the tale of Gemmy, the Unhelpful assistant." children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md` § Link to a block in a note (line 140). A `^id` declaration at the end of a paragraph is text here (block-identifiers.md).
+
+```````````````````````````````` example blocks
+"You do not rise to the level of your goals. You fall to the level of your systems." by James Clear ^quote-of-the-day
+.
+Document scope=1:1..1:117 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:117 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:117 anchor=null attributes={} literal="\"You do not rise to the level of your goals. You fall to the level of your systems.\" by James Clear ^quote-of-the-day" children=0
+````````````````````````````````
+
+Obsidian Help, `Obsidian Flavored Markdown.md` (line 19). Markdown inside an HTML block is not parsed.
+
+```````````````````````````````` example html
+<div>
+This **will not** be bold.
+</div>
+.
+Document scope=1:1..3:6 anchor=null attributes={} children=1
+└── HTMLBlock scope=1:1..3:6 anchor=null attributes={} literal="<div>\nThis **will not** be bold.\n</div>\n" children=0
+````````````````````````````````
+
+Obsidian Help, `Tags.md`, completed from its prose: a hash and a keyword make a tag.
+
+```````````````````````````````` example topic
+#meeting
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Topic scope=1:1..1:8 anchor=null attributes={} name="meeting" children=0
+````````````````````````````````
+
+Obsidian Help, `Tags.md`, completed from its prose: slashes nest tags.
+
+```````````````````````````````` example topic
+#inbox/to-read and #inbox/processing
+.
+Document scope=1:1..1:36 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:36 anchor=null attributes={} children=3
+    ├── Topic scope=1:1..1:14 anchor=null attributes={} name="inbox/to-read" children=0
+    ├── Text scope=1:15..1:19 anchor=null attributes={} literal=" and " children=0
+    └── Topic scope=1:20..1:36 anchor=null attributes={} name="inbox/processing" children=0
+````````````````````````````````
+
+Obsidian Help, `Tags.md`, completed from its prose: a tag needs a character that is not a digit.
+
+```````````````````````````````` example topic
+#1984 is not a tag, #y1984 is
+.
+Document scope=1:1..1:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:29 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:20 anchor=null attributes={} literal="#1984 is not a tag, " children=0
+    ├── Topic scope=1:21..1:26 anchor=null attributes={} name="y1984" children=0
+    └── Text scope=1:27..1:29 anchor=null attributes={} literal=" is" children=0
+````````````````````````````````
+
+Obsidian Help, `Tags.md`, completed from its prose: underscores and hyphens join words in a tag.
+
+```````````````````````````````` example topic
+#camelCase #PascalCase #snake_case #kebab-case
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=7
+    ├── Topic scope=1:1..1:10 anchor=null attributes={} name="camelCase" children=0
+    ├── Text scope=1:11..1:11 anchor=null attributes={} literal=" " children=0
+    ├── Topic scope=1:12..1:22 anchor=null attributes={} name="PascalCase" children=0
+    ├── Text scope=1:23..1:23 anchor=null attributes={} literal=" " children=0
+    ├── Topic scope=1:24..1:34 anchor=null attributes={} name="snake_case" children=0
+    ├── Text scope=1:35..1:35 anchor=null attributes={} literal=" " children=0
+    └── Topic scope=1:36..1:46 anchor=null attributes={} name="kebab-case" children=0
+````````````````````````````````
+
+Obsidian Help, `Tags.md`, completed from its prose: Obsidian treats these as one tag; the names keep their case, and matching them is the application's (topics.md).
+
+```````````````````````````````` example topic
+#tag and #TAG
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=3
+    ├── Topic scope=1:1..1:4 anchor=null attributes={} name="tag" children=0
+    ├── Text scope=1:5..1:9 anchor=null attributes={} literal=" and " children=0
+    └── Topic scope=1:10..1:13 anchor=null attributes={} name="TAG" children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a note named with or without its extension.
+
+```````````````````````````````` example cross
+[[Three laws of motion]] or [[Three laws of motion.md]]
+.
+Document scope=1:1..1:55 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:55 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:24 anchor=null attributes={} dest=cross(path="Three laws of motion",anchor=null) label=null children=0
+    ├── Text scope=1:25..1:28 anchor=null attributes={} literal=" or " children=0
+    └── CrossLink scope=1:29..1:55 anchor=null attributes={} dest=cross(path="Three laws of motion.md",anchor=null) label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a folder path.
+
+```````````````````````````````` example cross
+[[Projects/Three laws of motion]]
+.
+Document scope=1:1..1:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:33 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:33 anchor=null attributes={} dest=cross(path="Projects/Three laws of motion",anchor=null) label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a file with its extension.
+
+```````````````````````````````` example cross
+[[Figure 1.png]]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:16 anchor=null attributes={} dest=cross(path="Figure 1.png",anchor=null) label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a heading in the same note: the path is empty.
+
+```````````````````````````````` example cross
+[[#Preview a linked file]]
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:26 anchor=null attributes={} dest=cross(path="",anchor="Preview a linked file") label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a heading in another note.
+
+```````````````````````````````` example cross
+[[About Obsidian#Links are first-class citizens]]
+.
+Document scope=1:1..1:49 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:49 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:49 anchor=null attributes={} dest=cross(path="About Obsidian",anchor="Links are first-class citizens") label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a subheading: the anchor keeps its inner `#`.
+
+```````````````````````````````` example cross
+[[Help and support#Questions and advice#Report bugs and request features]]
+.
+Document scope=1:1..1:74 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:74 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:74 anchor=null attributes={} dest=cross(path="Help and support",anchor="Questions and advice#Report bugs and request features") label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: a block in another note: the anchor is the identifier without `^`.
+
+```````````````````````````````` example cross
+[[2023-01-01#^37066d]]
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:22 anchor=null attributes={} dest=cross(path="2023-01-01",anchor="37066d") label=null children=0
+````````````````````````````````
+
+Obsidian Help, `Internal links.md`, completed from its prose: display text after a pipe.
+
+```````````````````````````````` example cross
+[[Example|Custom name]] and [[Example#Details|Section name]]
+.
+Document scope=1:1..1:60 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:60 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:23 anchor=null attributes={} dest=cross(path="Example",anchor=null) label="Custom name" children=0
+    ├── Text scope=1:24..1:28 anchor=null attributes={} literal=" and " children=0
+    └── CrossLink scope=1:29..1:60 anchor=null attributes={} dest=cross(path="Example",anchor="Details") label="Section name" children=0
+````````````````````````````````
+
+Obsidian Help, `Properties.md`, completed from its prose: a property is a name and a value between `---` lines.
+
+```````````````````````````````` example properties
+---
+name: value
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=0
+└── Metadata scope=1:1..3:3 anchor=null attributes={} name=scalar(text("value")) title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+````````````````````````````````
+
+Obsidian Help, `Properties.md`, completed from its prose: Obsidian takes any name; the dialect reads its ten fields and ignores other names (properties.md).
+
+```````````````````````````````` example properties
+---
+title: A New Hope
+link: "[[Episode IV]]"
+url: https://www.example.com
+---
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=0
+└── Metadata scope=1:1..5:3 anchor=null attributes={} name=null title=scalar(text("A New Hope")) subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+````````````````````````````````
+
+Obsidian Help, `Properties.md`, completed from its prose: number properties under names the dialect does not read are ignored (properties.md).
+
+```````````````````````````````` example properties
+---
+year: 1977
+pie: 3.14
+---
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=0
+└── Metadata scope=1:1..4:3 anchor=null attributes={} name=null title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+````````````````````````````````

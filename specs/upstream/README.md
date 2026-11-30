@@ -24,3 +24,17 @@ such example is named by the dialect rule that reads it otherwise, as
 "CommonMark example N" or "GFM example N" in `docs/specs/dialect/*.md`. The
 test fails on a difference no rule names and on a named example that no
 longer differs.
+
+## Pandoc and Obsidian
+
+The Pandoc User's Guide and the Obsidian Help give examples without expected
+output, so their spec tests are fixtures:
+[`upstream-pandoc.txt`](../fixtures/upstream-pandoc.txt) holds the guide's
+examples for the extensions the dialect takes from Pandoc, and
+[`upstream-obsidian.txt`](../fixtures/upstream-obsidian.txt) the Help's
+Markdown examples. Each input is copied verbatim from the pinned document
+(Pandoc 3.11 `MANUAL.txt`, blob `79568ea93fd6ff8e95203ca89527a7ede008dbb3`;
+`obsidianmd/obsidian-help` commit `dfcde45808a911f65e64de4337eb9d479a8d51bc`)
+or completed from a rule its prose states, and each note cites its source.
+Every binding runs them with the other fixtures. The documents are not copied
+here.

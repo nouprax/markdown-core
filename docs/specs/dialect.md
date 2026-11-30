@@ -91,8 +91,8 @@ For full diagnostic output, see the [debug dump guide](canonical-ast-dump.md).
 
 ## Unicode and text
 
-Input to the C API must be valid UTF-8; the other bindings provide valid UTF-8
-to the engine. Line endings may be LF, CR, or CRLF. Indentation uses tab stops
+Input to the parser must be valid UTF-8; the bindings provide valid UTF-8 to
+it. Line endings may be LF, CR, or CRLF. Indentation uses tab stops
 four columns apart. Syntax matching uses bundled Unicode 17 tables, rather than
 the host operating system's Unicode version.
 
@@ -162,4 +162,4 @@ The presentation of this guide follows the example-first approach of
 and [Obsidian's syntax help](https://help.obsidian.md/syntax).
 Those sites describe their own products; the pages here describe Markdown Core.
 The [conformance guide](../architecture/syntax-conformance.md) records how this
-language is checked against pinned external parsers and shared fixtures.
+language is checked against the upstream specifications and shared fixtures.
