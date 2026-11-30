@@ -1351,7 +1351,13 @@ impl Snapshot {
     pub fn node_at(&self, offset: usize) -> Option<(&'static str, Range<usize>)> {
         let (_, start, piece) = self.state.piece_at(offset)?;
         let relative = offset - start;
-        let mut list: Vec<&Node> = piece.body.nodes.iter().collect();
+        // Frontmatter is kept apart from the other nodes: search it too.
+        let mut list: Vec<&Node> = piece
+            .body
+            .metadata
+            .iter()
+            .chain(piece.body.nodes.iter())
+            .collect();
         let mut found = None;
         while let Some(node) = list
             .iter()

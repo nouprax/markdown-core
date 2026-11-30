@@ -112,3 +112,15 @@ fn moved_owner() {
     assert_eq!(semantic[0].old, 7..12, "{semantic:?}");
     assert_eq!(semantic[0].new, 11..16, "{semantic:?}");
 }
+
+/// Frontmatter is a node at its offsets, like the others.
+#[test]
+fn frontmatter_at() {
+    let source = "---\ntitle: hi\n---\n\ntext\n";
+    let session = Session::open(source, &Profile::dialect());
+    let snapshot = session.snapshot();
+    let (name, span) = snapshot.node_at(5).expect("a node at 5");
+    assert_eq!(span.start, 0, "{name} {span:?}");
+    assert!(span.end >= 17, "{name} {span:?}");
+    assert!(snapshot.node_at(source.len() - 2).is_some());
+}
