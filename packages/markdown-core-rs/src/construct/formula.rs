@@ -149,25 +149,27 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 fn dollars(tokenizer: &Tokenizer) -> usize {
     let events = &tokenizer.events;
     let bytes = tokenizer.parse_state.bytes;
-    // The dollars right before, of text or not.
-    let mut run = tokenizer.point.index;
-    while run > 0 && bytes[run - 1] == b'$' {
-        run -= 1;
-    }
-    // Where the text right before starts, back to the dollars only.
-    let mut floor = tokenizer.point.index;
+    // Back through the data events that end right here, counting their
+    // dollars, until a byte that is not a dollar or an event that is not
+    // text: the dollars an earlier formula took are never rescanned.
+    let mut start = tokenizer.point.index;
     let mut index = events.len();
-    while floor > run
-        && index >= 2
+    while index >= 2
         && events[index - 1].kind == Kind::Exit
         && events[index - 1].name == Name::Data
-        && events[index - 1].point.index == floor
+        && events[index - 1].point.index == start
         && events[index - 2].kind == Kind::Enter
     {
-        floor = events[index - 2].point.index;
+        let enter = events[index - 2].point.index;
+        while start > enter && bytes[start - 1] == b'$' {
+            start -= 1;
+        }
+        if start > enter {
+            break;
+        }
         index -= 2;
     }
-    tokenizer.point.index - run.max(floor)
+    tokenizer.point.index - start
 }
 
 /// After the first `$`.
