@@ -364,7 +364,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     if start.kind == LabelKind::Footnote {
         if id
             .as_ref()
-            .is_some_and(|id| tokenizer.parse_state.definitions.notes.contains(id))
+            .is_some_and(|id| tokenizer.parse_state.note_defined(id))
         {
             // A resource or a full reference makes it a link all the same.
             if matches!(tokenizer.current, Some(b'(' | b'[')) {
@@ -394,7 +394,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
 
     let defined = id
         .as_ref()
-        .is_some_and(|id| tokenizer.parse_state.definitions.links.contains(id));
+        .is_some_and(|id| tokenizer.parse_state.link_defined(id));
 
     match tokenizer.current {
         // Resource (`[asd](fgh)`)?
@@ -880,10 +880,8 @@ fn reference_full(tokenizer: &mut Tokenizer) -> State {
 fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
     if tokenizer
         .parse_state
-        .definitions
-        .links
         // We don’t care about virtual spaces, so `as_str` is fine.
-        .contains(&normalize_label(&{
+        .link_defined(&normalize_label(&{
             let end = skip::to_back(
                 &tokenizer.events,
                 tokenizer.events.len() - 1,

@@ -310,6 +310,9 @@ fn container_new_after(tokenizer: &mut Tokenizer) -> State {
 
     tokenizer.document.stack.push(container);
     tokenizer.document.continued += 1;
+    if tokenizer.document.stack.len() == 1 {
+        tokenizer.document.root = Some(container.kind);
+    }
     tokenizer.interrupt = false;
     State::Redo(StateName::Document(Step::ContainerNewBefore))
 }
@@ -529,8 +532,110 @@ fn flow_end(tokenizer: &mut Tokenizer) -> State {
         tokenizer.document.open = document_lazy_continuation_current;
         // Containers would only be interrupting if we’ve continued.
         tokenizer.interrupt = false;
+        // A line that is not blank at the root ends the group a container
+        // at the root could have joined.
+        if tokenizer.document.stack.is_empty() && !blank_line(tokenizer) {
+            tokenizer.document.root = None;
+        }
+        if tokenizer.parse_state.cuts && clean(tokenizer) && opens(tokenizer) {
+            return cut(tokenizer);
+        }
         State::Redo(StateName::Document(Step::ContainerOldBefore))
     }
+}
+
+/// Whether the line just fed to the flow was blank: its flow ended with a
+/// blank line ending.
+fn blank_line(tokenizer: &Tokenizer) -> bool {
+    let child = tokenizer.document.child.as_ref().unwrap();
+    matches!(
+        child.events.last(),
+        Some(event) if event.kind == Kind::Exit && event.name == Name::BlankLineEnding
+    )
+}
+
+/// Whether the tokenizer, at the start of a line, is in the state of a
+/// fresh one: no container is open and none at the root waits for a
+/// sibling to join it, the flow is at its start with nothing pending after
+/// a blank line, and nothing could continue lazily.
+fn clean(tokenizer: &Tokenizer) -> bool {
+    let document = &tokenizer.document;
+    let child = document.child.as_ref().unwrap();
+    document.stack.is_empty()
+        && !document.open
+        && document.closer.is_none()
+        && !matches!(
+            document.root,
+            Some(Container::ListItem | Container::DefinitionBody)
+        )
+        && tokenizer.idle()
+        && matches!(
+            document.state,
+            Some(State::Next(StateName::Flow(flow::Step::Start)))
+        )
+        && child.idle()
+        && !child.concrete
+        && child.term.is_none()
+        && blank_line(tokenizer)
+}
+
+/// Whether the line at the tokenizer can start a segment: it is not blank
+/// and no rule that looks back across blank lines starts on it (an
+/// identifier line, `#id#`, names the list, callout or table before it).
+/// The bytes it reads are recorded: the segment before depends on them.
+fn opens(tokenizer: &Tokenizer) -> bool {
+    let parse_state = tokenizer.parse_state;
+    let bytes = parse_state.bytes;
+    let mut index = tokenizer.point.index;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        parse_state.read(index);
+        index += 1;
+    }
+    parse_state.read(index);
+    let Some(&first) = bytes.get(index) else {
+        return false;
+    };
+    if matches!(first, b'\n' | b'\r') {
+        return false;
+    }
+    if first == b'#' {
+        // The last byte of the line that is not whitespace.
+        let mut end = index;
+        let mut last = first;
+        while end < bytes.len() && !matches!(bytes[end], b'\n' | b'\r') {
+            if !matches!(bytes[end], b' ' | b'\t') {
+                last = bytes[end];
+            }
+            end += 1;
+        }
+        parse_state.read(end);
+        if last == b'#' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Stop at a clean boundary: close the flow and the containers as at the
+/// end of the input, which, in a clean state, closes nothing that is open.
+/// The flush examines the end of the input it pretends: not a read.
+fn cut(tokenizer: &mut Tokenizer) -> State {
+    let at = tokenizer.point.index;
+    tokenizer.parse_state.quiet(true);
+    let child = tokenizer.document.child.as_mut().unwrap();
+    let state = tokenizer
+        .document
+        .state
+        .take()
+        .unwrap_or(State::Next(StateName::Flow(flow::Step::Start)));
+    let mut result = child.flush(state, false);
+    child.definitions.append(&mut result.definitions);
+    tokenizer.document.state = Some(State::Ok);
+    exit_containers(tokenizer, &Phase::Eof);
+    resolve(tokenizer);
+    tokenizer.parse_state.quiet(false);
+    tokenizer.document.cut = Some(at);
+    State::Ok
 }
 
 /// Whether the setext underline that exits at `exit` follows content, which

@@ -35,8 +35,36 @@ pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     )
 }
 
+/// Build the blocks of one segment from its `events`, in the coordinates of
+/// `bytes`, the window the segment was parsed in; and the document's
+/// metadata, when the segment starts the document with properties.
+pub fn compile_blocks(events: &[Event], bytes: &[u8]) -> (Vec<Node>, Option<Node>) {
+    let mut compiler = Compiler::new(events, bytes);
+    compiler.build();
+    let content = compiler.block_range(0, events.len());
+    let metadata = compiler.metadata();
+    (content, metadata)
+}
+
+/// Move every span of `node` and its descendants by `by` bytes, forward
+/// when `forward`; without recursion.
+pub fn shift(node: &mut Node, by: usize, forward: bool) {
+    if by == 0 {
+        return;
+    }
+    let mut stack: Vec<&mut Node> = vec![node];
+    while let Some(node) = stack.pop() {
+        if forward {
+            node.span = Bounds::new(node.span.start + by, node.span.end + by);
+        } else {
+            node.span = Bounds::new(node.span.start - by, node.span.end - by);
+        }
+        stack.extend(node.owned_mut());
+    }
+}
+
 /// Where the document's span ends: before one final line ending.
-fn line_start_before_end(bytes: &[u8]) -> usize {
+pub fn line_start_before_end(bytes: &[u8]) -> usize {
     let mut end = bytes.len();
     if end > 0 && bytes[end - 1] == b'\n' {
         end -= 1;

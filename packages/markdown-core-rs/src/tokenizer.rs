@@ -259,6 +259,13 @@ pub struct Document<'a> {
     /// Whether the previous flow was a paragraph or a definition, so a lazy
     /// line can continue it.
     pub open: bool,
+    /// The kind of the last container opened at the root, until a line
+    /// that is not blank goes on at the root: a later sibling at the root
+    /// can join it across blank lines (list items into a list, definitions
+    /// into a definition list).
+    pub root: Option<Container>,
+    /// The clean boundary the tokenizer stopped at.
+    pub cut: Option<usize>,
 }
 
 /// State of a lookahead over later lines ([`ahead`][crate::ahead]).
@@ -477,12 +484,19 @@ impl<'a> Tokenizer<'a> {
             }
         };
         if end < fed {
+            self.parse_state.read(end);
             Some(matches!(bytes[end], b'\n' | b'\r'))
         } else if last {
+            self.parse_state.read(end);
             Some(true)
         } else {
             None
         }
+    }
+
+    /// Whether no attempt is open and no token is: nothing is pending.
+    pub fn idle(&self) -> bool {
+        self.attempts.is_empty() && self.stack.is_empty()
     }
 
     /// Whether a check is open, so that what is read now is undone.
@@ -602,7 +616,7 @@ impl<'a> Tokenizer<'a> {
 
     /// Move to the next (virtual) byte.
     fn move_one(&mut self) {
-        match byte_action(self.parse_state.bytes, &self.point) {
+        match byte_action(self.parse_state, &self.point) {
             ByteAction::Ignore => {
                 self.point.index += 1;
             }
@@ -805,7 +819,7 @@ impl<'a> Tokenizer<'a> {
 fn move_point_back(tokenizer: &mut Tokenizer, point: &mut Point) {
     while point.index > 0 {
         point.index -= 1;
-        let action = byte_action(tokenizer.parse_state.bytes, point);
+        let action = byte_action(tokenizer.parse_state, point);
         if !matches!(action, ByteAction::Ignore) {
             point.index += 1;
             break;
@@ -890,8 +904,9 @@ fn push_steps(
                 let action = if tokenizer.point.index < to.0
                     || (tokenizer.point.index == to.0 && tokenizer.point.vs < to.1)
                 {
-                    Some(byte_action(tokenizer.parse_state.bytes, &tokenizer.point))
+                    Some(byte_action(tokenizer.parse_state, &tokenizer.point))
                 } else if flush {
+                    tokenizer.parse_state.read(to.0);
                     None
                 } else {
                     break;
@@ -922,7 +937,11 @@ fn push_steps(
     if flush {
         debug_assert!(matches!(state, State::Ok | State::Nok), "must be done");
     } else {
-        debug_assert!(matches!(state, State::Next(_)), "must have a next state");
+        debug_assert!(
+            matches!(state, State::Next(_))
+                || (state == State::Ok && tokenizer.document.cut.is_some()),
+            "must have a next state"
+        );
     }
 
     state
@@ -934,12 +953,15 @@ pub fn continues(byte: u8) -> bool {
     (0x80..0xC0).contains(&byte)
 }
 
-/// Figure out how to handle a byte.
-fn byte_action(bytes: &[u8], point: &Point) -> ByteAction {
+/// Figure out how to handle a byte, recording that it was examined.
+fn byte_action(parse_state: &ParseState, point: &Point) -> ByteAction {
+    let bytes = parse_state.bytes;
     if point.index < bytes.len() {
         let byte = bytes[point.index];
+        parse_state.read(point.index);
 
         if byte == b'\r' {
+            parse_state.read(point.index + 1);
             // CRLF.
             if point.index < bytes.len() - 1 && bytes[point.index + 1] == b'\n' {
                 ByteAction::Ignore

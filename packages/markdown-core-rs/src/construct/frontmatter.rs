@@ -52,8 +52,8 @@ use crate::util::constant::FRONTMATTER_SEQUENCE_SIZE;
 ///   | ---
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
-    // Indent not allowed.
-    if tokenizer.current == Some(b'-') {
+    // Indent not allowed, and only at the start of the document.
+    if tokenizer.point.index == 0 && tokenizer.current == Some(b'-') {
         let marker = tokenizer.current.unwrap();
         tokenizer.enter(Name::Frontmatter);
         tokenizer.enter(Name::FrontmatterFence);

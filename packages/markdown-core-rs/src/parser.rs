@@ -1,58 +1,241 @@
 //! Turn bytes of markdown into events.
+//!
+//! A parse runs in two phases. The block phase tokenizes the document's
+//! containers and flow, its content (paragraphs and the link definitions in
+//! them) and settles heading tails; it needs nothing from elsewhere in the
+//! document. The inline phase tokenizes text and strings; it asks whether
+//! labels are defined, anywhere in the document.
+//!
+//! The block phase can run as *segments* ([`block`]): a tokenizer that
+//! starts at a line start and stops at the first clean boundary after it
+//! (`construct::document`), where its state equals that of a fresh
+//! tokenizer. Every byte a segment's steps examine, the end of the input
+//! included, is recorded ([`ParseState::reach`]), so the segment's result
+//! is known to depend on those bytes alone.
 
 use crate::construct::{document, heading};
 use crate::event::{Event, Point};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Definitions, Tokenizer};
+use core::cell::{Cell, RefCell};
+use std::collections::HashSet;
+
+/// Whether labels are defined: what the inline phase asks the document.
+pub trait Defined {
+    /// Whether the normalized link label `id` has a definition.
+    fn link(&self, id: &str) -> bool;
+    /// Whether the normalized footnote label `id` has a definition.
+    fn note(&self, id: &str) -> bool;
+}
+
+/// No label is defined: the block phase, which asks nothing.
+pub struct Undefined;
+
+impl Defined for Undefined {
+    fn link(&self, _id: &str) -> bool {
+        false
+    }
+    fn note(&self, _id: &str) -> bool {
+        false
+    }
+}
+
+/// The labels of one document, as sets.
+#[derive(Default)]
+pub struct LabelSet {
+    pub links: HashSet<String>,
+    pub notes: HashSet<String>,
+}
+
+impl Defined for LabelSet {
+    fn link(&self, id: &str) -> bool {
+        self.links.contains(id)
+    }
+    fn note(&self, id: &str) -> bool {
+        self.notes.contains(id)
+    }
+}
+
+/// The kind of a label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LabelKind {
+    Link,
+    Note,
+}
+
+/// One question the inline phase asked, with its answer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Asked {
+    pub kind: LabelKind,
+    pub id: String,
+    pub answer: bool,
+}
 
 /// Info needed, in all content types, when parsing markdown.
-///
-/// Importantly, this contains a set of known definitions.
-/// It also references the input value as bytes (`u8`).
-#[derive(Debug)]
 pub struct ParseState<'a> {
-    /// List of chars.
+    /// The bytes of the window being parsed.
     pub bytes: &'a [u8],
-    /// Identifiers defined in the whole document.
+    /// Which labels are defined.
+    definitions: &'a dyn Defined,
+    /// Whether the document tokenizer stops at the first clean boundary.
+    pub cuts: bool,
+    /// One past the furthest byte examined; the end of the input counts as
+    /// the byte at `bytes.len()`.
+    reach: Cell<usize>,
+    /// Whether examined bytes are not recorded: while a segment is closed
+    /// at a boundary as if the input ended there.
+    quiet: Cell<bool>,
+    /// The questions asked, in order.
+    asked: RefCell<Vec<Asked>>,
+}
+
+impl core::fmt::Debug for ParseState<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ParseState")
+            .field("len", &self.bytes.len())
+            .field("reach", &self.reach.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ParseState<'a> {
+    pub fn new(bytes: &'a [u8], definitions: &'a dyn Defined, cuts: bool) -> ParseState<'a> {
+        ParseState {
+            bytes,
+            definitions,
+            cuts,
+            reach: Cell::new(0),
+            quiet: Cell::new(false),
+            asked: RefCell::new(vec![]),
+        }
+    }
+
+    /// Record that the byte at `index` (or the end, at `bytes.len()`) was
+    /// examined.
+    #[inline]
+    pub fn read(&self, index: usize) {
+        if !self.quiet.get() && index >= self.reach.get() {
+            self.reach.set(index + 1);
+        }
+    }
+
+    /// One past the furthest examined byte.
+    pub fn reach(&self) -> usize {
+        self.reach.get()
+    }
+
+    /// Stop or resume recording examined bytes.
+    pub fn quiet(&self, quiet: bool) {
+        self.quiet.set(quiet);
+    }
+
+    /// Whether the link label `id` is defined; the question is recorded.
+    pub fn link_defined(&self, id: &str) -> bool {
+        let answer = self.definitions.link(id);
+        self.asked.borrow_mut().push(Asked {
+            kind: LabelKind::Link,
+            id: id.to_string(),
+            answer,
+        });
+        answer
+    }
+
+    /// Whether the footnote label `id` is defined; the question is
+    /// recorded.
+    pub fn note_defined(&self, id: &str) -> bool {
+        let answer = self.definitions.note(id);
+        self.asked.borrow_mut().push(Asked {
+            kind: LabelKind::Note,
+            id: id.to_string(),
+            answer,
+        });
+        answer
+    }
+
+    /// The questions asked since the last call.
+    pub fn take_asked(&self) -> Vec<Asked> {
+        core::mem::take(&mut *self.asked.borrow_mut())
+    }
+}
+
+/// The block phase of a segment: what [`block`] returns.
+#[derive(Debug)]
+pub struct Blocks {
+    /// The events, with content tokenized and heading tails settled; text
+    /// and strings are linked chunks still.
+    pub events: Vec<Event>,
+    /// Where the segment ends: at its clean boundary, or the end of the
+    /// bytes.
+    pub end: usize,
+    /// Whether it ends at a clean boundary.
+    pub cut: bool,
+    /// One past the furthest byte examined.
+    pub reach: usize,
+    /// The labels it defines.
     pub definitions: Definitions,
 }
 
-/// Turn a string of markdown into events.
+/// Run the block phase from the line start `start` of `bytes`: to the first
+/// clean boundary when `cuts`, or else to the end.
 ///
-/// Passes the bytes back so the compiler can read the source.
-pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
-    let bytes = value.as_bytes();
-
-    let mut parse_state = ParseState {
-        bytes,
-        definitions: Definitions::default(),
-    };
-
-    let start = Point {
+/// `start` is the start of the document, or a clean boundary; one byte
+/// before it is the line ending before it.
+pub fn block(bytes: &[u8], start: usize, cuts: bool) -> Blocks {
+    let parse_state = ParseState::new(bytes, &Undefined, cuts);
+    let point = Point {
         line: 1,
         column: 1,
-        index: 0,
+        index: start,
         vs: 0,
     };
-    let mut tokenizer = Tokenizer::new(start, &parse_state);
-
+    let mut tokenizer = Tokenizer::new(point, &parse_state);
     let state = tokenizer.push(
-        (0, 0),
-        (parse_state.bytes.len(), 0),
+        (start, 0),
+        (bytes.len(), 0),
         State::Next(StateName::Document(document::Step::Start)),
     );
-    let mut result = tokenizer.flush(state, true);
+    let result = tokenizer.flush(state, true);
+    let end = tokenizer.document.cut.unwrap_or(bytes.len());
+    let cut = tokenizer.document.cut.is_some();
     let mut events = tokenizer.events;
+    let mut definitions = result.definitions;
     heading::settle(&mut events, &parse_state);
-
-    loop {
-        parse_state.definitions.append(&mut result.definitions);
-
-        if result.done {
-            return (events, parse_state.bytes);
-        }
-
-        result = subtokenize(&mut events, &parse_state, None);
+    drop(tokenizer.document.child.take());
+    let reach = parse_state.reach();
+    let mut definitions_all = Definitions::default();
+    definitions_all.append(&mut definitions);
+    Blocks {
+        events,
+        end,
+        cut,
+        reach,
+        definitions: definitions_all,
     }
+}
+
+/// Run the inline phase on the events of a block phase: tokenize every text
+/// and string they link, asking `definitions`. Returns the questions asked.
+pub fn inline(events: &mut Vec<Event>, bytes: &[u8], definitions: &dyn Defined) -> Vec<Asked> {
+    let parse_state = ParseState::new(bytes, definitions, false);
+    loop {
+        let result = subtokenize(events, &parse_state, None);
+        if result.done {
+            return parse_state.take_asked();
+        }
+    }
+}
+
+/// Turn a string of markdown into events, in one tokenizer that never
+/// stops at a boundary: the continuous parse of revision `120ddeb`, kept as
+/// the oracle the segmented parse is checked against.
+pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
+    let bytes = value.as_bytes();
+    let blocks = block(bytes, 0, false);
+    let mut events = blocks.events;
+    let mut set = LabelSet::default();
+    set.links.extend(blocks.definitions.links);
+    set.notes.extend(blocks.definitions.notes);
+    inline(&mut events, bytes, &set);
+    (events, bytes)
 }
