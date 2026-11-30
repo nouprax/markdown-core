@@ -64,8 +64,15 @@ export ANDROID_AVD_HOME="$diagnostic_dir/avd"
 mkdir -p "$ANDROID_AVD_HOME"
 
 cleanup() {
+    status=$?
     set +e
     timeout 10s "$adb" -s "$serial" logcat -d >"$diagnostic_dir/logcat.txt" 2>&1
+    if [ "$status" != 0 ]; then
+        # The crash buffer names a crashed process's signal or exception
+        # in the job log itself, without the evidence download.
+        echo "Android crash log:" >&2
+        timeout 10s "$adb" -s "$serial" logcat -d -b crash >&2
+    fi
     timeout 10s "$adb" -s "$serial" shell getprop >"$diagnostic_dir/getprop.txt" 2>&1
     timeout 10s "$adb" -s "$serial" emu kill >/dev/null 2>&1
     if [ -n "${emulator_pid:-}" ]; then
