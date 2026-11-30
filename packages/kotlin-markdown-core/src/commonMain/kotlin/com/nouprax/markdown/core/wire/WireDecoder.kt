@@ -1,7 +1,7 @@
 package com.nouprax.markdown.core
 
 /**
- * The MCB3 reader (docs/architecture/wire-format.md), shared by every Kotlin
+ * The MCB4 reader (docs/architecture/wire-format.md), shared by every Kotlin
  * target. Records arrive in post-order, so each node is built bottom-up from
  * the nodes already on the stack, without recursion and without another call
  * into native code. The reader retains nothing of the message after [decode]
@@ -67,12 +67,11 @@ internal object WireDecoder {
         private fun record() {
             val kind = NodeKind.from(u8())
             val id = MarkupID(int())
-            val extent = Extent(i32(), u32().toUInt())
-            val runs = list { Run(i32(), u32().toUInt()) }
+            val span = Bounds(u32(), u32())
             val anchor = optional { string() }
             val attributes = attributes()
             val children = Children(nodes.size)
-            val node = children.fields(kind, id, extent, runs, anchor, attributes)
+            val node = children.fields(kind, id, span, anchor, attributes)
             if (node is Footnote) footnotes[id.value] = node
             if (node is Reference) references[id.value] = node
             nodes.subList(children.start, nodes.size).clear()
@@ -83,8 +82,7 @@ internal object WireDecoder {
         private fun Children.fields(
             kind: NodeKind,
             id: MarkupID,
-            extent: Extent,
-            runs: kotlin.collections.List<Run>,
+            span: Bounds,
             anchor: String?,
             attributes: Attributes,
         ): Markup =
@@ -92,18 +90,19 @@ internal object WireDecoder {
                 NodeKind.DOCUMENT -> {
                     val content = count()
                     val metadata = presence()
-                    take(content, metadata)
+                    take(metadata, content)
+                    // The metadata walks first, so its record comes first.
+                    val meta = optional<Metadata>(metadata)
                     // The document's record is the last; its definition tables follow it.
                     Document(
                         content(content),
-                        optional(metadata),
+                        meta,
                         unit,
                         table(footnotes),
                         table(references),
                         labels(),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -121,24 +120,23 @@ internal object WireDecoder {
                         title?.let { content(it) },
                         content(content),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
                 }
 
                 NodeKind.PARAGRAPH -> {
-                    Paragraph(content(), id, extent, runs, anchor, attributes)
+                    Paragraph(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.HEADING -> {
                     val level = int().toInt()
-                    Heading(level, content(), id, extent, runs, anchor, attributes)
+                    Heading(level, content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.THEMATIC_BREAK -> {
-                    ThematicBreak(id, extent, runs, anchor, attributes)
+                    ThematicBreak(id, span, anchor, attributes)
                 }
 
                 NodeKind.LIST -> {
@@ -155,8 +153,7 @@ internal object WireDecoder {
                         tight,
                         typed(items),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -164,7 +161,7 @@ internal object WireDecoder {
 
                 NodeKind.LIST_ITEM -> {
                     val status = optional { index(statuses) }
-                    ListItem(status, content(), id, extent, runs, anchor, attributes)
+                    ListItem(status, content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.CODE_BLOCK -> {
@@ -175,19 +172,18 @@ internal object WireDecoder {
                         bool(),
                         bool(),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
                 }
 
                 NodeKind.HTML_BLOCK -> {
-                    HTMLBlock(string(), id, extent, runs, anchor, attributes)
+                    HTMLBlock(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.FORMULA_BLOCK -> {
-                    FormulaBlock(string(), id, extent, runs, anchor, attributes)
+                    FormulaBlock(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.TABLE -> {
@@ -200,8 +196,7 @@ internal object WireDecoder {
                         typed(head),
                         typed(content),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -217,51 +212,50 @@ internal object WireDecoder {
                         optional(label),
                         content(content),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
                 }
 
                 NodeKind.TEXT -> {
-                    Text(string(), id, extent, runs, anchor, attributes)
+                    Text(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.SOFT_BREAK -> {
-                    SoftBreak(id, extent, runs, anchor, attributes)
+                    SoftBreak(id, span, anchor, attributes)
                 }
 
                 NodeKind.LINE_BREAK -> {
-                    LineBreak(id, extent, runs, anchor, attributes)
+                    LineBreak(id, span, anchor, attributes)
                 }
 
                 NodeKind.CODE -> {
-                    Code(string(), id, extent, runs, anchor, attributes)
+                    Code(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.HTML -> {
-                    HTML(string(), id, extent, runs, anchor, attributes)
+                    HTML(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.FORMULA -> {
-                    Formula(index(placements), string(), id, extent, runs, anchor, attributes)
+                    Formula(index(placements), string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.EMPHASIS -> {
-                    Emphasis(content(), id, extent, runs, anchor, attributes)
+                    Emphasis(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.STRONG -> {
-                    Strong(content(), id, extent, runs, anchor, attributes)
+                    Strong(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.STRIKETHROUGH -> {
-                    Strikethrough(content(), id, extent, runs, anchor, attributes)
+                    Strikethrough(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.LINK -> {
-                    Link(destination(), optional { string() }, content(), id, extent, runs, anchor, attributes)
+                    Link(destination(), optional { string() }, content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.EMBED -> {
@@ -271,8 +265,7 @@ internal object WireDecoder {
                         optional { dimensions() },
                         content(),
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -282,43 +275,43 @@ internal object WireDecoder {
                     val name = string()
                     val label = presence()
                     take(label)
-                    Directive(name, optional(label), id, extent, runs, anchor, attributes)
+                    Directive(name, optional(label), id, span, anchor, attributes)
                 }
 
                 NodeKind.TOPIC -> {
-                    Topic(string(), id, extent, runs, anchor, attributes)
+                    Topic(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.CITE -> {
                     val citations = count()
                     take(citations)
-                    Cite(typed(citations), id, extent, runs, anchor, attributes)
+                    Cite(typed(citations), id, span, anchor, attributes)
                 }
 
                 NodeKind.TABLE_ROW -> {
                     val cells = count()
                     take(cells)
-                    TableRow(typed(cells), id, extent, runs, anchor, attributes)
+                    TableRow(typed(cells), id, span, anchor, attributes)
                 }
 
                 NodeKind.TABLE_CELL -> {
-                    TableCell(content(), id, extent, runs, anchor, attributes)
+                    TableCell(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.DIRECTIVE_LABEL -> {
-                    DirectiveLabel(content(), id, extent, runs, anchor, attributes)
+                    DirectiveLabel(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.COMMENT -> {
-                    Comment(string(), id, extent, runs, anchor, attributes)
+                    Comment(string(), id, span, anchor, attributes)
                 }
 
                 NodeKind.CROSS_LINK -> {
-                    CrossLink(cross(), optional { string() }, id, extent, runs, anchor, attributes)
+                    CrossLink(cross(), optional { string() }, id, span, anchor, attributes)
                 }
 
                 NodeKind.MARK -> {
-                    Mark(content(), id, extent, runs, anchor, attributes)
+                    Mark(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.CROSS_EMBED -> {
@@ -327,33 +320,32 @@ internal object WireDecoder {
                         optional { string() },
                         optional { dimensions() },
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
                 }
 
                 NodeKind.INSERTION -> {
-                    Insertion(content(), id, extent, runs, anchor, attributes)
+                    Insertion(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.SPAN -> {
-                    Span(content(), id, extent, runs, anchor, attributes)
+                    Span(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.SUPERSCRIPT -> {
-                    Superscript(content(), id, extent, runs, anchor, attributes)
+                    Superscript(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.SUBSCRIPT -> {
-                    Subscript(content(), id, extent, runs, anchor, attributes)
+                    Subscript(content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.DEFINITION_LIST -> {
                     val definitions = count()
                     take(definitions)
-                    DefinitionList(typed(definitions), id, extent, runs, anchor, attributes)
+                    DefinitionList(typed(definitions), id, span, anchor, attributes)
                 }
 
                 NodeKind.DEFINITION -> {
@@ -366,8 +358,7 @@ internal object WireDecoder {
                         bodies.map { content(it) },
                         compact,
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -381,12 +372,12 @@ internal object WireDecoder {
                     val suffix = count()
                     take(if (written == null) 1 else 0, prefix, suffix)
                     val referent = written ?: CitationReferent.Footnote(FootnoteTarget.Note(typed<Footnote>(1)[0]))
-                    Citation(referent, content(prefix), content(suffix), id, extent, runs, anchor, attributes)
+                    Citation(referent, content(prefix), content(suffix), id, span, anchor, attributes)
                 }
 
                 NodeKind.FOOTNOTE -> {
                     val label = optional { string() }
-                    Footnote(label, content(), id, extent, runs, anchor, attributes)
+                    Footnote(label, content(), id, span, anchor, attributes)
                 }
 
                 NodeKind.METADATA -> {
@@ -402,8 +393,7 @@ internal object WireDecoder {
                         state = optional { metadataValue() },
                         comment = optional { metadataValue() },
                         id = id,
-                        extent = extent,
-                        runs = runs,
+                        span = span,
                         anchor = anchor,
                         attributes = attributes,
                     )
@@ -415,8 +405,7 @@ internal object WireDecoder {
                         destination(),
                         optional { string() },
                         id,
-                        extent,
-                        runs,
+                        span,
                         anchor,
                         attributes,
                     )
@@ -539,7 +528,6 @@ internal object WireDecoder {
 
         private fun u32(): Long = little(take(Int.SIZE_BYTES), Int.SIZE_BYTES)
 
-        private fun i32(): Int = u32().toInt()
 
         private fun little(
             start: Int,

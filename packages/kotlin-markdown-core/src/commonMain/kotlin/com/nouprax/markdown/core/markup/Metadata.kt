@@ -13,8 +13,7 @@ public class Metadata internal constructor(
     public val state: MetadataValue?,
     public val comment: MetadataValue?,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

@@ -2,7 +2,7 @@ package com.nouprax.markdown.core
 
 /**
  * Every node of the AST. A node is a value: two nodes are equal when they
- * have the same kind, [id], scalar fields, [extent], [runs] and pairwise
+ * have the same kind, [id], scalar fields, [span] and pairwise
  * equal children in every relation, and a hash reads the [id] alone, so it is
  * consistent with that equality in O(1).
  */
@@ -10,15 +10,8 @@ public sealed class Markup {
     /** Unique within its document, and numbered from 1 in canonical walk order by a parse. */
     public abstract val id: MarkupID
 
-    /** Where the node is, relative to the node before it in its relation; see [Extent]. */
-    public abstract val extent: Extent
-
-    /**
-     * The node's own source, in source order, at least one run; [Document.scope]
-     * turns each run into editor coordinates. The source between two runs is
-     * not the node's.
-     */
-    public abstract val runs: kotlin.collections.List<Run>
+    /** The node's range of the source; [Document.scope] turns it into editor coordinates. */
+    public abstract val span: Bounds
     public abstract val anchor: String?
     public abstract val attributes: Attributes
 
@@ -80,7 +73,7 @@ public sealed class Markup {
                 listOf(
                     // A table's rows, in head then content order, are one relation.
                     Relation("TableHead", head),
-                    Relation("TableBody", content, continues = true),
+                    Relation("TableBody", content),
                 )
             }
 
@@ -106,9 +99,7 @@ public sealed class Markup {
             }
 
             is Definition -> {
-                // Each body after the first continues the bodies before it.
-                listOf(Relation("DefinitionTerm", term)) +
-                    content.mapIndexed { index, body -> Relation("DefinitionBody", body, continues = index > 0) }
+                listOf(Relation("DefinitionTerm", term)) + content.map { Relation("DefinitionBody", it) }
             }
 
             is List -> {
@@ -196,7 +187,7 @@ public sealed class Markup {
 
     /** The inherited fields and the kind's scalar fields; relations are compared by [equals]. */
     private fun sameFields(other: Markup): Boolean {
-        if (id != other.id || extent != other.extent || runs != other.runs) return false
+        if (id != other.id || span != other.span) return false
         if (anchor != other.anchor || attributes != other.attributes) return false
         return when (this) {
             // The unit only chooses how scopes are counted; it is not a field of the contract.

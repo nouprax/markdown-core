@@ -13,31 +13,14 @@ public value class MarkupID(
 )
 
 /**
- * The range a node covers, in bytes of the input of the parser that produced
- * it: a block's in the UTF-8 source, an inline node's in its inline root's
- * content, which starts at 0. [lead] is the signed distance from the end of
- * the previous node in the same relation, or from the owner's start for the
- * first node, to this node's start, and [span] is the length of its range. A
- * table's rows, in head then content order, are one relation.
+ * A node's range of the source, in bytes of the UTF-8 source from its start:
+ * [start] is the node's first byte that is no prefix of a container around
+ * it, [end] the byte after its last. Scopes are computed on request from it
+ * and the source.
  */
-public data class Extent(
-    public val lead: Int,
-    public val span: UInt,
-)
-
-/**
- * A run of a node's own source, a source range in bytes: [lead] is signed
- * from the end of the run before, or, for the first run, from the end of the
- * source of the previous node in the same relation (or from the start of the
- * owner's source, for a relation's first node), and [span] is the run's
- * length. Every node has at least one run. A node's source starts where its
- * first run starts and ends where its last ends; between them its runs cover
- * exactly its own source, so the source between two runs is not the node's,
- * and runs that touch are one run.
- */
-public data class Run(
-    public val lead: Int,
-    public val span: UInt,
+public data class Bounds(
+    public val start: Long,
+    public val end: Long,
 )
 
 /** How a document counts the columns of its scope queries: UTF-8 bytes or UTF-16 code units. */
@@ -50,8 +33,8 @@ public data class Position(
 )
 
 /**
- * The editor coordinates of one of a node's source ranges, computed on
- * request by [Document.scope]: [start] is the position of the range's first
+ * The editor coordinates of a node's span, computed on request by
+ * [Document.scope]: [start] is the position of the range's first
  * byte, and [end] the line holding the byte just past its last byte with the
  * column count from that line's start to it, so a range that ends right after
  * a line terminator ends at `L:0`, and a zero-byte document is `1:1..1:0`.

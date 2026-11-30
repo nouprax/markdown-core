@@ -7,8 +7,7 @@ public class CodeBlock internal constructor(
     public val fenced: Boolean,
     public val closed: Boolean,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

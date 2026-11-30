@@ -9,7 +9,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
- * Writes MCB3 messages the parser never produces (docs/architecture/wire-format.md),
+ * Writes MCB4 messages the parser never produces (docs/architecture/wire-format.md),
  * so decoder tests state records instead of patching byte offsets.
  */
 private class MessageWriter {
@@ -68,17 +68,13 @@ private class MessageWriter {
         anchor: String? = null,
         classes: kotlin.collections.List<String> = emptyList(),
         id: Long = next,
-        lead: Int = 0,
-        span: Long = 0,
-        // Every node has a run; by default the one its extent places.
-        runs: kotlin.collections.List<Run> = listOf(Run(lead, span.toUInt())),
+        start: Long = 0,
+        end: Long = 0,
     ) = apply {
         next = id + 1
         u8(ordinal)
         int(id)
-        u32(lead).u32(span)
-        u32(runs.size)
-        runs.forEach { u32(it.lead).u32(it.span.toLong()) }
+        u32(start).u32(end)
         optional(anchor) { string(it) }
         attributes(classes)
     }
@@ -117,7 +113,7 @@ private class MessageWriter {
                 .u8(0x4d)
                 .u8(0x43)
                 .u8(0x42)
-                .u8(0x33)
+                .u8(0x34)
                 .u32(9 + bytes.size)
                 .u8(status)
         return (header.bytes + bytes).toByteArray()
@@ -279,28 +275,21 @@ class WireDecoderTest {
     }
 
     @Test
-    fun recordsCarryTheirIdAndTheirSignedExtentAndRunsVerbatim() {
-        val runs =
-            listOf(
-                Run(Int.MIN_VALUE, 0u),
-                Run(3, 2u),
-                Run(Int.MAX_VALUE, UInt.MAX_VALUE),
-            )
+    fun recordsCarryTheirIdAndTheirSpanVerbatim() {
         val document =
             decode(
                 MessageWriter()
-                    .record(NodeKind.TEXT.rawValue, id = 7, lead = -2, span = 0xffff_ffffL)
+                    .record(NodeKind.TEXT.rawValue, id = 7, start = 2, end = 0xffff_ffffL)
                     .string("t")
-                    .record(NodeKind.PARAGRAPH.rawValue, runs = runs)
+                    .record(NodeKind.PARAGRAPH.rawValue, end = 3)
                     .u32(1)
                     .root(1),
             )
         val paragraph = assertIs<Paragraph>(document.content.single())
         val text = paragraph.content.single()
         assertEquals(MarkupID(7), text.id)
-        assertEquals(Extent(-2, UInt.MAX_VALUE), text.extent)
-        assertEquals(listOf(Run(-2, UInt.MAX_VALUE)), text.runs)
-        assertEquals(runs, paragraph.runs)
+        assertEquals(Bounds(2, 0xffff_ffffL), text.span)
+        assertEquals(Bounds(0, 3), paragraph.span)
         assertEquals(MarkupID(9), document.id)
     }
 

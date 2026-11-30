@@ -20,14 +20,26 @@ public final class com/nouprax/markdown/core/BibMode : java/lang/Enum {
 	public static fun values ()[Lcom/nouprax/markdown/core/BibMode;
 }
 
+public final class com/nouprax/markdown/core/Bounds {
+	public fun <init> (JJ)V
+	public final fun component1 ()J
+	public final fun component2 ()J
+	public final fun copy (JJ)Lcom/nouprax/markdown/core/Bounds;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/Bounds;JJILjava/lang/Object;)Lcom/nouprax/markdown/core/Bounds;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEnd ()J
+	public final fun getStart ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class com/nouprax/markdown/core/Callout : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getCollapsed ()Ljava/lang/Boolean;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getTitle ()Ljava/util/List;
 	public final fun getVariant ()Ljava/lang/String;
 }
@@ -35,11 +47,10 @@ public final class com/nouprax/markdown/core/Callout : com/nouprax/markdown/core
 public final class com/nouprax/markdown/core/Citation : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getPrefix ()Ljava/util/List;
 	public final fun getReferent ()Lcom/nouprax/markdown/core/CitationReferent;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getSuffix ()Ljava/util/List;
 }
 
@@ -68,40 +79,36 @@ public final class com/nouprax/markdown/core/Cite : com/nouprax/markdown/core/Ma
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getCitations ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Code : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/CodeBlock : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getClosed ()Z
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public final fun getFenced ()Z
 	public fun getId-cjMMCNQ ()J
 	public final fun getInfo ()Ljava/lang/String;
 	public final fun getLanguage ()Ljava/lang/String;
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Comment : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/CrossEmbed : com/nouprax/markdown/core/Markup {
@@ -109,20 +116,18 @@ public final class com/nouprax/markdown/core/CrossEmbed : com/nouprax/markdown/c
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getDest ()Lcom/nouprax/markdown/core/Destination;
 	public final fun getDimensions ()Lcom/nouprax/markdown/core/Dimensions;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/CrossLink : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getDest ()Lcom/nouprax/markdown/core/Destination;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Definition : com/nouprax/markdown/core/Markup {
@@ -130,9 +135,8 @@ public final class com/nouprax/markdown/core/Definition : com/nouprax/markdown/c
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getCompact ()Z
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getTerm ()Ljava/util/List;
 }
 
@@ -140,9 +144,8 @@ public final class com/nouprax/markdown/core/DefinitionList : com/nouprax/markdo
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getDefinitions ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public abstract interface class com/nouprax/markdown/core/Destination {
@@ -191,31 +194,28 @@ public final class com/nouprax/markdown/core/Dimensions {
 public final class com/nouprax/markdown/core/Directive : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Lcom/nouprax/markdown/core/DirectiveLabel;
 	public final fun getName ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/DirectiveBlock : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Lcom/nouprax/markdown/core/DirectiveLabel;
 	public final fun getName ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/DirectiveLabel : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Document : com/nouprax/markdown/core/Markup {
@@ -226,16 +226,15 @@ public final class com/nouprax/markdown/core/Document : com/nouprax/markdown/cor
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public final fun getFootnotes ()Ljava/util/List;
 	public fun getId-cjMMCNQ ()J
 	public final fun getMetadata ()Lcom/nouprax/markdown/core/Metadata;
 	public final fun getReferences ()Ljava/util/List;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getUnit ()Lcom/nouprax/markdown/core/TextUnit;
 	public final fun node (Lcom/nouprax/markdown/core/Position;Ljava/lang/String;)Lcom/nouprax/markdown/core/Markup;
 	public final fun reference (Ljava/lang/String;)Lcom/nouprax/markdown/core/Reference;
-	public final fun scope (Lcom/nouprax/markdown/core/Markup;Ljava/lang/String;)Ljava/util/List;
+	public final fun scope (Lcom/nouprax/markdown/core/Markup;Ljava/lang/String;)Lcom/nouprax/markdown/core/Scope;
 }
 
 public final class com/nouprax/markdown/core/Document$Companion {
@@ -250,9 +249,8 @@ public final class com/nouprax/markdown/core/Embed : com/nouprax/markdown/core/M
 	public final fun getContent ()Ljava/util/List;
 	public final fun getDest ()Lcom/nouprax/markdown/core/Destination;
 	public final fun getDimensions ()Lcom/nouprax/markdown/core/Dimensions;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getTitle ()Ljava/lang/String;
 }
 
@@ -260,9 +258,8 @@ public final class com/nouprax/markdown/core/Emphasis : com/nouprax/markdown/cor
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/ErrorCode : java/lang/Enum {
@@ -272,19 +269,6 @@ public final class com/nouprax/markdown/core/ErrorCode : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Lcom/nouprax/markdown/core/ErrorCode;
 	public static fun values ()[Lcom/nouprax/markdown/core/ErrorCode;
-}
-
-public final class com/nouprax/markdown/core/Extent {
-	public synthetic fun <init> (IILkotlin/jvm/internal/DefaultConstructorMarker;)V
-	public final fun component1 ()I
-	public final fun component2-pVg5ArA ()I
-	public final fun copy-Qn1smSk (II)Lcom/nouprax/markdown/core/Extent;
-	public static synthetic fun copy-Qn1smSk$default (Lcom/nouprax/markdown/core/Extent;IIILjava/lang/Object;)Lcom/nouprax/markdown/core/Extent;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getLead ()I
-	public final fun getSpan-pVg5ArA ()I
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
 }
 
 public final class com/nouprax/markdown/core/Flow : java/lang/Enum {
@@ -301,10 +285,9 @@ public final class com/nouprax/markdown/core/Footnote : com/nouprax/markdown/cor
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public abstract interface class com/nouprax/markdown/core/FootnoteTarget {
@@ -329,65 +312,58 @@ public final class com/nouprax/markdown/core/FootnoteTarget$Note : com/nouprax/m
 public final class com/nouprax/markdown/core/Formula : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
 	public final fun getMode ()Lcom/nouprax/markdown/core/Placement;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/FormulaBlock : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/HTML : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/HTMLBlock : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Heading : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLevel ()I
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Insertion : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/LineBreak : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Link : com/nouprax/markdown/core/Markup {
@@ -395,9 +371,8 @@ public final class com/nouprax/markdown/core/Link : com/nouprax/markdown/core/Ma
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
 	public final fun getDest ()Lcom/nouprax/markdown/core/Destination;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getTitle ()Ljava/lang/String;
 }
 
@@ -405,11 +380,10 @@ public final class com/nouprax/markdown/core/List : com/nouprax/markdown/core/Ma
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getDelimiter ()Lcom/nouprax/markdown/core/OrderedListDelimiter;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public final fun getFlavor ()Lcom/nouprax/markdown/core/ListFlavor;
 	public fun getId-cjMMCNQ ()J
 	public final fun getItems ()Ljava/util/List;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getStart ()Ljava/lang/Long;
 	public final fun getTight ()Z
 }
@@ -426,9 +400,8 @@ public final class com/nouprax/markdown/core/ListItem : com/nouprax/markdown/cor
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getStatus ()Lcom/nouprax/markdown/core/TaskStatus;
 }
 
@@ -436,9 +409,8 @@ public final class com/nouprax/markdown/core/Mark : com/nouprax/markdown/core/Ma
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/MarkdownCoreException : java/lang/RuntimeException {
@@ -450,9 +422,8 @@ public abstract class com/nouprax/markdown/core/Markup {
 	public final fun equals (Ljava/lang/Object;)Z
 	public abstract fun getAnchor ()Ljava/lang/String;
 	public abstract fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public abstract fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public abstract fun getId-cjMMCNQ ()J
-	public abstract fun getRuns ()Ljava/util/List;
+	public abstract fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun hashCode ()I
 	public final fun toString ()Ljava/lang/String;
 }
@@ -542,11 +513,10 @@ public final class com/nouprax/markdown/core/Metadata : com/nouprax/markdown/cor
 	public final fun getAuthors ()Lcom/nouprax/markdown/core/MetadataValue;
 	public final fun getComment ()Lcom/nouprax/markdown/core/MetadataValue;
 	public final fun getDate ()Lcom/nouprax/markdown/core/MetadataValue;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getKeywords ()Lcom/nouprax/markdown/core/MetadataValue;
 	public final fun getName ()Lcom/nouprax/markdown/core/MetadataValue;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getState ()Lcom/nouprax/markdown/core/MetadataValue;
 	public final fun getSubtitle ()Lcom/nouprax/markdown/core/MetadataValue;
 	public final fun getTime ()Lcom/nouprax/markdown/core/MetadataValue;
@@ -704,9 +674,8 @@ public final class com/nouprax/markdown/core/Paragraph : com/nouprax/markdown/co
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Placement : java/lang/Enum {
@@ -747,24 +716,10 @@ public final class com/nouprax/markdown/core/Reference : com/nouprax/markdown/co
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getDest ()Lcom/nouprax/markdown/core/Destination;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLabel ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getTitle ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/Run {
-	public synthetic fun <init> (IILkotlin/jvm/internal/DefaultConstructorMarker;)V
-	public final fun component1 ()I
-	public final fun component2-pVg5ArA ()I
-	public final fun copy-Qn1smSk (II)Lcom/nouprax/markdown/core/Run;
-	public static synthetic fun copy-Qn1smSk$default (Lcom/nouprax/markdown/core/Run;IIILjava/lang/Object;)Lcom/nouprax/markdown/core/Run;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getLead ()I
-	public final fun getSpan-pVg5ArA ()I
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
 }
 
 public final class com/nouprax/markdown/core/Scope {
@@ -783,54 +738,48 @@ public final class com/nouprax/markdown/core/Scope {
 public final class com/nouprax/markdown/core/SoftBreak : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Span : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Strikethrough : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Strong : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Subscript : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Superscript : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Table : com/nouprax/markdown/core/Markup {
@@ -838,19 +787,17 @@ public final class com/nouprax/markdown/core/Table : com/nouprax/markdown/core/M
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getColumns ()Ljava/util/List;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public final fun getHead ()Ljava/util/List;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/TableCell : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getContent ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/TableColumn {
@@ -865,9 +812,8 @@ public final class com/nouprax/markdown/core/TableRow : com/nouprax/markdown/cor
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
 	public final fun getCells ()Ljava/util/List;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/TaskStatus : java/lang/Enum {
@@ -883,10 +829,9 @@ public final class com/nouprax/markdown/core/TaskStatus : java/lang/Enum {
 public final class com/nouprax/markdown/core/Text : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getLiteral ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/TextUnit : java/lang/Enum {
@@ -900,17 +845,15 @@ public final class com/nouprax/markdown/core/TextUnit : java/lang/Enum {
 public final class com/nouprax/markdown/core/ThematicBreak : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 
 public final class com/nouprax/markdown/core/Topic : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public fun getExtent ()Lcom/nouprax/markdown/core/Extent;
 	public fun getId-cjMMCNQ ()J
 	public final fun getName ()Ljava/lang/String;
-	public fun getRuns ()Ljava/util/List;
+	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
 }
 

@@ -4,12 +4,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-/* The MCB3 message's u32 length, which counts the whole message. */
+/* The MCB4 message's u32 length, which counts the whole message. */
 static uint32_t message_length(const uint8_t *message) {
     return (uint32_t)message[4] | (uint32_t)message[5] << 8 | (uint32_t)message[6] << 16 | (uint32_t)message[7] << 24;
 }
 
-/* Every entry point below returns an MCB3 message (docs/architecture/
+/* Every entry point below returns an MCB4 message (docs/architecture/
  * wire-format.md) this way. NULL with no exception pending means
  * ALLOCATION_FAILED: the engine could not allocate the message, or it is longer
  * than a JVM array can hold. NULL with an exception pending is the JVM's own

@@ -1,6 +1,6 @@
 headers = markdown_core_wire.h
-headerFilter = markdown_core_wire.h markdown_core.h
-nonStrictEnums = markdown_core_text_unit
+headerFilter = markdown_core_wire.h
 package = com.nouprax.markdown.core.internal.capi
-staticLibraries = libmarkdown-core-wire.a libmarkdown-core.a
+staticLibraries = libmarkdown_core.a
 libraryPaths = @LIBRARY_PATH@
+linkerOpts.linux = -lpthread -ldl -lm

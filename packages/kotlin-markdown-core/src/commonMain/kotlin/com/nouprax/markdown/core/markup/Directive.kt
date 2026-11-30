@@ -5,8 +5,7 @@ public class Directive internal constructor(
     /** Markup owned by the label field, not a generic child/content element. */
     public val label: DirectiveLabel?,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

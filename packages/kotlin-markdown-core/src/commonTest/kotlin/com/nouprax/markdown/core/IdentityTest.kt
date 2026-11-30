@@ -52,15 +52,15 @@ class IdentityTest {
     }
 
     @Test
-    fun equalityComparesKindFieldsExtentsAndEveryRelation() {
+    fun equalityComparesKindFieldsSpansAndEveryRelation() {
         val base = Document.parse("a\n\nb\n")
-        // An equal subtree of another document is equal: same id, extent and text.
+        // An equal subtree of another document is equal: same id, span and text.
         assertEquals(base.content[0], Document.parse("a\n\nc\n").content[0])
         assertNotEquals(base, Document.parse("a\n\nc\n"))
-        // The same text one line lower keeps its id and changes its lead.
+        // The same text one line lower keeps its id and changes its span.
         val moved = Document.parse("a\n\n\nb\n")
         assertEquals(base.content[1].id, moved.content[1].id)
-        assertNotEquals(base.content[1].extent, moved.content[1].extent)
+        assertNotEquals(base.content[1].span, moved.content[1].span)
         assertNotEquals(base.content[1], moved.content[1])
         // A different id is a different node, whatever else it holds.
         assertNotEquals<Markup>(base.content[0], Document.parse("*x*\n\na\n").content[1])
@@ -73,24 +73,19 @@ class IdentityTest {
         assertEquals(utf8, utf16)
         assertEquals(utf8.hashCode(), utf16.hashCode())
 
-        // Runs are values too. Inline extents are offsets in the root's
-        // content, but every inline node's runs are its own source, so content
-        // read from other source bytes differs in its runs alone.
-        fun paragraph(runs: kotlin.collections.List<Run>) =
-            Paragraph(emptyList(), MarkupID(1), Extent(0, 3u), runs, null, Attributes.empty)
-        val runs = listOf(Run(0, 1u), Run(1, 1u))
-        assertEquals(paragraph(runs), paragraph(runs))
-        assertNotEquals(paragraph(runs), paragraph(runs.take(1)))
-        assertNotEquals(paragraph(runs), paragraph(listOf(Run(0, 1u), Run(1, 2u))))
-        assertNotEquals(paragraph(runs), paragraph(runs + Run(0, 1u)))
+        // Spans are values too.
+        fun paragraph(span: Bounds) = Paragraph(emptyList(), MarkupID(1), span, null, Attributes.empty)
+        assertEquals(paragraph(Bounds(0, 3)), paragraph(Bounds(0, 3)))
+        assertNotEquals(paragraph(Bounds(0, 3)), paragraph(Bounds(0, 4)))
+        assertNotEquals(paragraph(Bounds(0, 3)), paragraph(Bounds(1, 3)))
 
         fun quoted(source: String) =
             assertIs<Paragraph>(assertIs<Callout>(Document.parse(source).content.single()).content.single())
         val near = quoted("> a\n> b\n")
         val far = quoted("> a\n>  b\n")
-        assertNotEquals(near.runs, far.runs)
-        assertEquals(near.content.map { it.extent }, far.content.map { it.extent })
-        assertNotEquals(near.content.last().runs, far.content.last().runs)
+        assertNotEquals(near.span, far.span)
+        assertEquals(near.content.first().span, far.content.first().span)
+        assertNotEquals(near.content.last().span, far.content.last().span)
         assertNotEquals(near.content, far.content)
         // Inline notes compare through their citation's relation.
         assertEquals(Document.parse("x^[*n*]\n"), Document.parse("x^[*n*]\n"))
@@ -143,10 +138,10 @@ class ScopeTest {
             assertEquals(unit, document.unit)
             val paragraph = assertIs<Paragraph>(document.content.single())
             val (first, _, second) = paragraph.content
-            assertEquals(listOf(Scope(Position(1, 1), Position(1, end))), document.scope(first, source))
+            assertEquals(Scope(Position(1, 1), Position(1, end)), document.scope(first, source))
             // A CRLF is one line terminator.
-            assertEquals(listOf(Scope(Position(2, 1), Position(2, 1))), document.scope(second, source))
-            assertEquals(listOf(Scope(Position(1, 1), Position(2, 1))), document.scope(paragraph, source))
+            assertEquals(Scope(Position(2, 1), Position(2, 1)), document.scope(second, source))
+            assertEquals(Scope(Position(1, 1), Position(2, 1)), document.scope(paragraph, source))
         }
     }
 
@@ -154,14 +149,14 @@ class ScopeTest {
     fun scopesFollowTheBytesAtTheEdgesOfTheSource() {
         for (source in listOf("", "\n")) {
             val document = Document.parse(source)
-            assertEquals(listOf(Scope(Position(1, 1), Position(1, 0))), document.scope(document, source))
+            assertEquals(Scope(Position(1, 1), Position(1, 0)), document.scope(document, source))
         }
         // A node that ends right after a line terminator ends at `L:0`, in either unit.
         val source = "[^é]\n\n[^é]: 🚀\n\n[^é]: twice\n"
         for (unit in TextUnit.entries) {
             val document = Document.parse(source, unit)
             assertEquals(
-                listOf(Scope(Position(3, 1), Position(4, 0))),
+                Scope(Position(3, 1), Position(4, 0)),
                 document.scope(document.footnotes.first(), source),
             )
         }
@@ -173,149 +168,106 @@ class ScopeTest {
         val document = Document.parse(source)
         val citation = assertIs<Cite>(assertIs<Paragraph>(document.content.single()).content[1]).citations.single()
         val note = assertIs<FootnoteTarget.Note>(assertIs<CitationReferent.Footnote>(citation.referent).target)
-        assertEquals(-2, note.footnote.extent.lead)
-        assertEquals(listOf(Scope(Position(1, 2), Position(1, 8))), document.scope(note.footnote, source))
-        assertEquals(listOf(Scope(Position(1, 4), Position(1, 7))), document.scope(citation, source))
+        assertEquals(Bounds(1, 8), note.footnote.span)
+        assertEquals(Scope(Position(1, 2), Position(1, 8)), document.scope(note.footnote, source))
+        assertEquals(Scope(Position(1, 4), Position(1, 7)), document.scope(citation, source))
     }
 
     @Test
-    fun aNodeHasAScopeForEachOfItsSourceRanges() {
+    fun aNodeScopeRunsFromItsFirstOwnByteToItsEnd() {
         val source = "- a\n  *b\n  c*\n"
         val document = Document.parse(source)
         val item = assertIs<List>(document.content.single()).items.single()
         val paragraph = assertIs<Paragraph>(item.content.single())
         val emphasis = assertIs<Emphasis>(paragraph.content[2])
-        // A leaf block inside a container owns each line from where the
-        // container's prefix ends: one run per line, and the source between
-        // them is not its own.
-        assertEquals(listOf(Run(2, 2u), Run(2, 3u), Run(2, 2u)), paragraph.runs)
-        // A container owns its whole range, one run.
-        assertEquals(listOf(Run(0, 13u)), item.runs)
-        // An inline node's runs are its own source: the emphasis's first
-        // leads from where the soft break's source ends.
-        assertEquals(listOf(Run(2, 3u), Run(2, 2u)), emphasis.runs)
-        assertEquals(
-            listOf(
-                Scope(Position(1, 3), Position(2, 0)),
-                Scope(Position(2, 3), Position(3, 0)),
-                Scope(Position(3, 3), Position(3, 4)),
-            ),
-            document.scope(paragraph, source),
-        )
-        // An inline node's scopes are its runs: the indentation between its
-        // lines is not its own.
-        assertEquals(
-            listOf(Scope(Position(2, 3), Position(3, 0)), Scope(Position(3, 3), Position(3, 4))),
-            document.scope(emphasis, source),
-        )
-        // A byte between a node's ranges is not the node's: the indentation is the item's.
-        assertSame(item, document.node(Position(3, 1), source))
+        // A leaf block inside a container starts past the container's
+        // prefix; the prefixes of its later lines are inside its span.
+        assertEquals(Bounds(2, 13), paragraph.span)
+        assertEquals(Bounds(0, 13), item.span)
+        assertEquals(Bounds(6, 13), emphasis.span)
+        assertEquals(Scope(Position(1, 3), Position(3, 4)), document.scope(paragraph, source))
+        assertEquals(Scope(Position(2, 3), Position(3, 4)), document.scope(emphasis, source))
+        // A byte goes to the last node in walk order whose span holds it.
+        assertSame(emphasis, document.node(Position(3, 1), source))
         assertSame(emphasis, document.node(Position(3, 4), source))
         assertSame(emphasis.content.last(), document.node(Position(3, 3), source))
-        // A subtree dump places a node by the document's walk.
         assertEquals(
-            "Emphasis scope=2:3..3:0,3:3..3:4 anchor=null attributes={} children=3\n" +
+            "Emphasis scope=2:3..3:4 anchor=null attributes={} children=3\n" +
                 "├── Text scope=2:4..2:4 anchor=null attributes={} literal=\"b\" children=0\n" +
                 "├── SoftBreak scope=2:5..3:0 anchor=null attributes={} children=0\n" +
                 "└── Text scope=3:3..3:3 anchor=null attributes={} literal=\"c\" children=0\n",
             document.dump(emphasis, source),
         )
-        // The source must cover the last range.
+        // The source must cover the span.
         val failure = assertFailsWith<MarkdownCoreException> { document.scope(emphasis, source.dropLast(2)) }
         assertEquals(ErrorCode.OUT_OF_BOUNDS, failure.code)
     }
 
     @Test
-    fun theSourceBetweenRunsIsNotTheNodes() {
+    fun aQuoteMarkerBeforeTheFirstLineIsTheQuotes() {
         val source = "> a *b\n> c* d\n"
         val document = Document.parse(source)
         val callout = assertIs<Callout>(document.content.single())
         val paragraph = assertIs<Paragraph>(callout.content.single())
         val emphasis = assertIs<Emphasis>(paragraph.content[1])
-        // One run per line; the quote marker between them is the callout's.
-        assertEquals(listOf(Run(2, 5u), Run(2, 4u)), paragraph.runs)
-        assertEquals(
-            listOf(Scope(Position(1, 3), Position(2, 0)), Scope(Position(2, 3), Position(2, 6))),
-            document.scope(paragraph, source),
-        )
-        assertEquals(
-            listOf(Scope(Position(1, 5), Position(2, 0)), Scope(Position(2, 3), Position(2, 4))),
-            document.scope(emphasis, source),
-        )
-        assertSame(callout, document.node(Position(2, 1), source))
+        assertEquals(Bounds(2, 13), paragraph.span)
+        assertEquals(Scope(Position(1, 3), Position(2, 6)), document.scope(paragraph, source))
+        assertEquals(Scope(Position(1, 5), Position(2, 4)), document.scope(emphasis, source))
+        assertSame(callout, document.node(Position(1, 1), source))
     }
 
     @Test
-    fun everyNodeHasRunsAndTheFirstLeadsFromTheSourceBefore() {
+    fun spansAreAbsoluteInTheSource() {
         val titled = "> [!NOTE] Ti*t*le\n> x\n"
         val document = Document.parse(titled)
         val callout = assertIs<Callout>(document.content.single())
-        // A block whose own source is its range has one run, its range.
-        assertEquals(listOf(Run(0, 21u)), document.runs)
-        assertEquals(listOf(Run(0, 21u)), callout.runs)
-        // The title's first node leads from the start of the callout's
-        // source, and each later one from where the source before it ends.
+        assertEquals(Bounds(0, 21), document.span)
+        assertEquals(Bounds(0, 21), callout.span)
         val title = callout.title!!
-        assertEquals(listOf(Run(10, 2u)), title[0].runs)
+        assertEquals(Bounds(10, 12), title[0].span)
         val emphasis = assertIs<Emphasis>(title[1])
-        assertEquals(listOf(Run(0, 3u)), emphasis.runs)
-        assertEquals(listOf(Run(1, 1u)), emphasis.content.single().runs)
-        assertEquals(listOf(Run(0, 2u)), title[2].runs)
-        // The content is a relation of its own, so its first node leads from
-        // the start of the callout's source too.
+        assertEquals(Bounds(12, 15), emphasis.span)
+        assertEquals(Bounds(13, 14), emphasis.content.single().span)
+        assertEquals(Bounds(15, 17), title[2].span)
         val paragraph = assertIs<Paragraph>(callout.content.single())
-        assertEquals(listOf(Run(20, 1u)), paragraph.runs)
-        assertEquals(listOf(Run(0, 1u)), paragraph.content.single().runs)
-        assertEquals(listOf(Scope(Position(1, 13), Position(1, 15))), document.scope(emphasis, titled))
+        assertEquals(Bounds(20, 21), paragraph.span)
+        assertEquals(Bounds(20, 21), paragraph.content.single().span)
+        assertEquals(Scope(Position(1, 13), Position(1, 15)), document.scope(emphasis, titled))
 
         val fenced = "```\nx\n```\n---\n"
         val blocks = Document.parse(fenced)
         val code = assertIs<CodeBlock>(blocks.content[0])
         val rule = assertIs<ThematicBreak>(blocks.content[1])
-        assertEquals(listOf(Run(0, 9u)), code.runs)
+        assertEquals(Bounds(0, 9), code.span)
         // A block's source ends before its line terminator.
-        assertEquals(listOf(Run(1, 3u)), rule.runs)
-        assertEquals(listOf(Scope(Position(4, 1), Position(4, 3))), blocks.scope(rule, fenced))
+        assertEquals(Bounds(10, 13), rule.span)
+        assertEquals(Scope(Position(4, 1), Position(4, 3)), blocks.scope(rule, fenced))
     }
 
     @Test
-    fun aBlockInAContainerHasItsOwnLinesAsRuns() {
+    fun aBlockInAContainerStartsPastItsPrefix() {
         val source = "> ```\n> x\n> ```\n"
         val document = Document.parse(source)
         val callout = assertIs<Callout>(document.content.single())
         val code = assertIs<CodeBlock>(callout.content.single())
-        // A code block's runs say which source is its own, so the quote
-        // markers are the callout's.
-        assertEquals(listOf(Run(2, 4u), Run(2, 2u), Run(2, 3u)), code.runs)
-        assertEquals(
-            listOf(
-                Scope(Position(1, 3), Position(2, 0)),
-                Scope(Position(2, 3), Position(3, 0)),
-                Scope(Position(3, 3), Position(3, 5)),
-            ),
-            document.scope(code, source),
-        )
-        assertSame(callout, document.node(Position(2, 1), source))
+        assertEquals(Bounds(2, 15), code.span)
+        assertEquals(Scope(Position(1, 3), Position(3, 5)), document.scope(code, source))
+        assertSame(callout, document.node(Position(1, 1), source))
         assertSame(code, document.node(Position(2, 3), source))
     }
 
     @Test
-    fun tableRowsAreOneRelationInHeadThenContentOrder() {
+    fun tableRowsHaveTheSpansOfTheirLines() {
         val source = "| h |\n| - |\n| a |\n| b |\n"
         val document = Document.parse(source)
         val table = assertIs<Table>(document.content.single())
         val head = table.head.single()
         val (body, last) = table.content
-        // The first content row leads from the end of the head row, past the
-        // delimiter row, never from the table's start: its extent and its
-        // first run alike.
-        assertEquals(listOf(Run(0, 5u)), head.runs)
-        assertEquals(Extent(7, 5u), body.extent)
-        assertEquals(listOf(Run(7, 5u)), body.runs)
-        assertEquals(Extent(1, 5u), last.extent)
-        assertEquals(listOf(Run(1, 5u)), last.runs)
-        assertEquals(listOf(Scope(Position(3, 1), Position(3, 5))), document.scope(body, source))
-        assertEquals(listOf(Scope(Position(4, 1), Position(4, 5))), document.scope(last, source))
+        assertEquals(Bounds(0, 5), head.span)
+        assertEquals(Bounds(12, 17), body.span)
+        assertEquals(Bounds(18, 23), last.span)
+        assertEquals(Scope(Position(3, 1), Position(3, 5)), document.scope(body, source))
+        assertEquals(Scope(Position(4, 1), Position(4, 5)), document.scope(last, source))
         val cell = last.cells.single()
         val text = cell.content.single()
         assertSame(text, document.node(Position(4, 3), source))
@@ -339,9 +291,9 @@ class ScopeTest {
         val emphasis = assertIs<Emphasis>(assertIs<Paragraph>(utf16.content.single()).content[1])
         assertSame(emphasis.content.single(), utf16.node(Position(1, 6), source))
         assertSame(emphasis, utf16.node(Position(1, 5), source))
-        // A line terminator is a byte of its line; past it there is none.
+        // A line terminator is a byte of its line, the soft break's; past it there is none.
         assertIs<SoftBreak>(utf16.node(Position(1, 8), source))
-        assertSame(utf16.content.single(), utf16.node(Position(1, 9), source))
+        assertIs<SoftBreak>(utf16.node(Position(1, 9), source))
         assertNull(utf16.node(Position(1, 10), source))
         assertSame(assertIs<Paragraph>(utf16.content.single()).content.last(), utf16.node(Position(2, 1), source))
         // Past the last line there is none.
@@ -365,7 +317,7 @@ class ScopeTest {
             outOfBounds { MarkupDumper.dump(document, short) }
             outOfBounds { MarkupDumper.dump(document, paragraph, short) }
             // A source that covers the node's end is enough, and the node's end is exclusive.
-            assertEquals(listOf(Scope(Position(1, 1), Position(1, end))), document.scope(paragraph, source.dropLast(1)))
+            assertEquals(Scope(Position(1, 1), Position(1, end)), document.scope(paragraph, source.dropLast(1)))
         }
     }
 

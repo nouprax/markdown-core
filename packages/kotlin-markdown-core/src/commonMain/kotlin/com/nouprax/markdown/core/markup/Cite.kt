@@ -5,8 +5,7 @@ public class Cite internal constructor(
     /** Never empty: every cite is authored with at least one item. */
     public val citations: kotlin.collections.List<Citation>,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()
@@ -22,8 +21,7 @@ public class Citation internal constructor(
     /** The inline content after the referent, owned by the citation; empty for an inherited call. */
     public val suffix: kotlin.collections.List<Markup>,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

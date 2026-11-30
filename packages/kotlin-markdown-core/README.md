@@ -84,30 +84,19 @@ inspection, not rendering.
 Every node has an `id: MarkupID`, unique within its document across every
 owned relation and numbered from 1 in walk order by a parse, so two parses of
 one text are equal, ids included. Ids suit Compose `key` in lazy lists.
-`equals` is deep value equality: the same kind, id, scalar fields, extent,
-runs and pairwise equal children in every relation, compared with an explicit work
+`equals` is deep value equality: the same kind, id, scalar fields, span and
+pairwise equal children in every relation, compared with an explicit work
 stack after a reference check. `hashCode` reads the id alone.
 
-A node stores no line or column. Its `extent: Extent(lead, span)` is the raw
-byte range the engine keeps, a block's in the UTF-8 source and an inline
-node's in its inline root's content, which starts at 0: `lead` is signed, from
-the end of the previous node in the same relation (or the owner's start) to
-the node's start, and `span` is its length. A table's rows, in head then content order, are one relation. A node's `runs` are its own source ranges in
-source order, each `Run(lead, span)` in bytes, and every node has at least
-one. The first run's lead is from the end of the source of the previous node
-in the same relation, or from the start of the owner's source for a
-relation's first node; every other run's lead is from the end of the run
-before. A node's source starts where its first run starts and ends where its
-last ends, and the source between two runs is not the node's, such as a
-container's prefix between the lines of a block inside it; runs that touch
-are one run. Scopes, one per run in source order, are computed on request
-from the runs and the source the document was parsed from; extents take no
-part:
+A node stores no line or column. Its `span: Bounds(start, end)` is its range
+of the UTF-8 source in bytes: `start` is its first byte that is no prefix of a
+container around it, `end` the byte after its last. Scopes are computed on
+request from the span and the source the document was parsed from:
 
 ```kotlin
 val document = Document.parse(source)            // TextUnit.UTF16 by default
-val scopes = document.scope(node, source)        // [Scope], columns in document.unit
-val hit = document.node(Position(3, 7), source)  // the last node in walk order one of whose ranges holds that scalar
+val scope = document.scope(node, source)         // Scope, columns in document.unit
+val hit = document.node(Position(3, 7), source)  // the last node in walk order whose span holds that scalar
 ```
 
 `Document.parse(source, unit)` chooses how those queries count columns:

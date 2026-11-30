@@ -8,8 +8,7 @@ public class CrossEmbed internal constructor(
     /** Authored dimensions, absent for an invalid or missing suffix. */
     public val dimensions: Dimensions?,
     override val id: MarkupID,
-    override val extent: Extent,
-    override val runs: kotlin.collections.List<Run>,
+    override val span: Bounds,
     override val anchor: String?,
     override val attributes: Attributes,
 ) : Markup()

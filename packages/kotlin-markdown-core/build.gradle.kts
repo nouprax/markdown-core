@@ -12,6 +12,7 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.TaskProvider
 import org.gradle.jvm.tasks.Jar
 import org.gradle.language.jvm.tasks.ProcessResources
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -245,60 +246,43 @@ val generateCanonicalAstCommonTest =
         outputFile.set(generatedCanonicalAstSource)
     }
 
-fun KotlinNativeTarget.configureNativeFacade() {
+val rustCrate = repositoryRoot.dir("packages/markdown-core-rs")
+val rustTargetDirectory = layout.buildDirectory.dir("rust")
+
+/**
+ * Builds the parser crate as a static library for the Rust target [triple],
+ * at `build/rust/<triple>/release/libmarkdown_core.a`. Only the static
+ * library is built, so no linker for the target is needed.
+ */
+fun rustStaticLibrary(
+    taskName: String,
+    triple: String,
+): TaskProvider<Exec> =
+    tasks.register<Exec>(taskName) {
+        inputs.files(rustCrate.files("Cargo.toml", "Cargo.lock"))
+        inputs.dir(rustCrate.dir("src"))
+        outputs.file(rustTargetDirectory.map { it.file("$triple/release/libmarkdown_core.a") })
+        workingDir(rustCrate.asFile)
+        commandLine(
+            "cargo",
+            "rustc",
+            "--release",
+            "--lib",
+            "--crate-type",
+            "staticlib",
+            "--target",
+            triple,
+            "--target-dir",
+            rustTargetDirectory.get().asFile.absolutePath,
+        )
+    }
+
+fun KotlinNativeTarget.configureNativeFacade(triple: String) {
     val capitalizedTarget = name.replaceFirstChar { it.uppercase() }
-    val buildDirectory = layout.buildDirectory.dir("native/$name")
-    val archiveDirectory = layout.buildDirectory.dir("native/$name/archives")
-    val coreArchive = archiveDirectory.map { it.file("libmarkdown-core.a") }
-    val wireArchive = archiveDirectory.map { it.file("libmarkdown-core-wire.a") }
+    val archiveDirectory = rustTargetDirectory.map { it.dir("$triple/release") }
     val generatedDefinitionDirectory = layout.buildDirectory.dir("generated/cinterop/$name")
     val embedNativeLibraries = !isIdeModelImport
-    val configureTask =
-        tasks.register<Exec>("configure${capitalizedTarget}NativeFacade") {
-            inputs.files(
-                repositoryRoot.files("CMakeLists.txt"),
-                repositoryRoot.dir("packages/markdown-core/core"),
-                repositoryRoot.dir("packages/markdown-core/elements"),
-                repositoryRoot.dir("packages/markdown-core/include"),
-                repositoryRoot.dir("packages/markdown-core/wire"),
-                layout.projectDirectory.dir("src/native"),
-            )
-            outputs.file(buildDirectory.map { it.file("CMakeCache.txt") })
-            commandLine(
-                "cmake",
-                "-S",
-                repositoryRoot.asFile.absolutePath,
-                "-B",
-                buildDirectory.get().asFile.absolutePath,
-                "-DMARKDOWN_CORE_TESTS=OFF",
-                "-DMARKDOWN_CORE_SHARED=OFF",
-                "-DMARKDOWN_CORE_STATIC=ON",
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=${archiveDirectory.get().asFile.absolutePath}",
-            )
-        }
-    val buildTask =
-        tasks.register<Exec>("build${capitalizedTarget}NativeFacade") {
-            dependsOn(configureTask)
-            inputs.files(
-                repositoryRoot.dir("packages/markdown-core/core"),
-                repositoryRoot.dir("packages/markdown-core/elements"),
-                repositoryRoot.dir("packages/markdown-core/include"),
-                repositoryRoot.dir("packages/markdown-core/wire"),
-                layout.projectDirectory.dir("src/native"),
-            )
-            outputs.files(coreArchive, wireArchive)
-            commandLine(
-                "cmake",
-                "--build",
-                buildDirectory.get().asFile.absolutePath,
-                "--config",
-                "Release",
-                "--target",
-                "libmarkdown-core-wire",
-                "--parallel",
-            )
-        }
+    val buildTask = rustStaticLibrary("build${capitalizedTarget}NativeFacade", triple)
     val generateDefinition =
         tasks.register<Copy>("generate${capitalizedTarget}NativeDefinition") {
             from(layout.projectDirectory.file("src/nativeInterop/cinterop/markdown_core_kotlin.def"))
@@ -317,10 +301,7 @@ fun KotlinNativeTarget.configureNativeFacade() {
 
     compilations.getByName("main").cinterops.create("markdownCoreKotlin") {
         definitionFile.set(generatedDefinitionDirectory.map { it.file("markdown_core_kotlin.def") })
-        compilerOpts(
-            "-I${repositoryRoot.dir("packages/markdown-core/wire").asFile.absolutePath}",
-            "-I${repositoryRoot.dir("packages/markdown-core/include").asFile.absolutePath}",
-        )
+        compilerOpts("-I${rustCrate.dir("include").asFile.absolutePath}")
         tasks.named(interopProcessingTaskName).configure {
             dependsOn(generateDefinition)
             if (embedNativeLibraries) {
@@ -344,33 +325,33 @@ val hostNativeConformanceTest =
         else -> null
     }
 
+val desktopTriple =
+    when (desktopPlatform) {
+        "macos-arm64" -> "aarch64-apple-darwin"
+        "linux-x64" -> "x86_64-unknown-linux-gnu"
+        else -> null
+    }
+val buildDesktopParser = rustStaticLibrary("buildDesktopParser", desktopTriple ?: "unsupported")
+
 val configureDesktopJni =
     tasks.register<Exec>("configureDesktopJni") {
-        inputs.files(
-            repositoryRoot.files("CMakeLists.txt"),
-            repositoryRoot.dir("packages/markdown-core/core"),
-            repositoryRoot.dir("packages/markdown-core/elements"),
-            repositoryRoot.dir("packages/markdown-core/include"),
-            repositoryRoot.dir("packages/markdown-core/wire"),
-            layout.projectDirectory.dir("src/native"),
-        )
+        dependsOn(buildDesktopParser)
+        inputs.dir(layout.projectDirectory.dir("src/native"))
         inputs.property("desktopPlatform", desktopPlatform ?: "unsupported")
         outputs.file(jvmNativeBuildDirectory.map { it.file("CMakeCache.txt") })
-        if (desktopPlatform == null) {
+        if (desktopTriple == null) {
             description = "Unsupported JVM native host: $hostOs/$hostArchitecture"
             commandLine("cmake", "-E", "false")
         } else {
             commandLine(
                 "cmake",
                 "-S",
-                repositoryRoot.asFile.absolutePath,
+                layout.projectDirectory.dir("src/native").asFile.absolutePath,
                 "-B",
                 jvmNativeBuildDirectory.get().asFile.absolutePath,
-                "-DMARKDOWN_CORE_TESTS=OFF",
-                "-DMARKDOWN_CORE_SHARED=OFF",
-                "-DMARKDOWN_CORE_STATIC=ON",
-                "-DMARKDOWN_CORE_KOTLIN_JNI=ON",
                 "-DCMAKE_BUILD_TYPE=Release",
+                "-DMARKDOWN_CORE_PARSER=${rustTargetDirectory.get().asFile.absolutePath}/$desktopTriple/release/libmarkdown_core.a",
+                "-DMARKDOWN_CORE_INCLUDE=${rustCrate.dir("include").asFile.absolutePath}",
                 "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${nativeOutputDirectory.get().asFile.absolutePath}",
                 "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${nativeOutputDirectory.get().asFile.absolutePath}",
             )
@@ -379,14 +360,9 @@ val configureDesktopJni =
 
 val buildDesktopJni =
     tasks.register<Exec>("buildDesktopJni") {
-        dependsOn(configureDesktopJni)
-        inputs.files(
-            repositoryRoot.dir("packages/markdown-core/core"),
-            repositoryRoot.dir("packages/markdown-core/elements"),
-            repositoryRoot.dir("packages/markdown-core/include"),
-            repositoryRoot.dir("packages/markdown-core/wire"),
-            layout.projectDirectory.dir("src/native"),
-        )
+        dependsOn(configureDesktopJni, buildDesktopParser)
+        inputs.dir(layout.projectDirectory.dir("src/native"))
+        inputs.files(buildDesktopParser)
         val libraryName =
             if (desktopPlatform?.startsWith("macos") ==
                 true
@@ -504,11 +480,11 @@ kotlin {
     }
 
     macosArm64 {
-        configureNativeFacade()
+        configureNativeFacade("aarch64-apple-darwin")
         testRuns.create("conformance")
     }
     linuxX64 {
-        configureNativeFacade()
+        configureNativeFacade("x86_64-unknown-linux-gnu")
         testRuns.create("conformance")
     }
 

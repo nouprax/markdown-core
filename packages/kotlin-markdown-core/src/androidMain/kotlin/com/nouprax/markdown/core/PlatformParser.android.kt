@@ -16,7 +16,7 @@ private fun decode(
 
 private object JniParser {
     /**
-     * The MCB3 message for [source], or null when the engine could not
+     * The MCB4 message for [source], or null when the engine could not
      * allocate it or it exceeds a byte array's capacity.
      */
     @JvmSynthetic

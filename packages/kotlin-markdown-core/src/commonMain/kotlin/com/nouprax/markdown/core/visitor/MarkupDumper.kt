@@ -29,9 +29,7 @@ public object MarkupDumper {
 /**
  * Draws one line per item of the canonical walk: a node's line, or a group
  * line naming a node-valued list. The walk's stack is the tree's depth, never
- * the call stack's. A node's first run leads from where the source of the
- * node before it ends, so the walk starts at the document even for a node
- * below it.
+ * the call stack's.
  */
 private class Tree(
     private val lines: SourceLines,
@@ -68,7 +66,7 @@ private class Tree(
                     .append(traversal.count)
                     .append('\n')
             } else {
-                node(node, traversal.places())
+                node(node)
             }
         }
         return output.toString()
@@ -94,18 +92,12 @@ private class Tree(
         ends[depth] = prefix.length
     }
 
-    /** A node's line, with a scope for each of its source ranges, which [lines] must cover. */
-    private fun node(
-        node: Markup,
-        places: SourcePlaces,
-    ) {
-        if (places.end(places.count - 1) > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
+    /** A node's line, with the scope of its span, which [lines] must cover. */
+    private fun node(node: Markup) {
+        if (node.span.end > lines.bytes.size) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
         val line = describe(node)
         output.append(line.kind).append(" scope=")
-        for (index in 0 until places.count) {
-            if (index > 0) output.append(',')
-            output.append(scope(lines.scope(places.start(index).toInt(), places.end(index).toInt(), TextUnit.UTF8)))
-        }
+        output.append(scope(lines.scope(node.span.start.toInt(), node.span.end.toInt(), TextUnit.UTF8)))
         output
             .append(" anchor=")
             .append(optional(node.anchor))

@@ -14,11 +14,11 @@ import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 
-/** The byte offset of the MCB3 message length (docs/architecture/wire-format.md). */
+/** The byte offset of the MCB4 message length (docs/architecture/wire-format.md). */
 private const val LENGTH_OFFSET = 4
 
 /**
- * Parses through the core's MCB3 encoder and copies its one message into the
+ * Parses through the core's MCB4 encoder and copies its one message into the
  * Kotlin heap; the shared [WireDecoder] builds the tree, as on the JVM. A
  * message the engine could not allocate, or one longer than a byte array can
  * hold, is [ErrorCode.ALLOCATION_FAILED].

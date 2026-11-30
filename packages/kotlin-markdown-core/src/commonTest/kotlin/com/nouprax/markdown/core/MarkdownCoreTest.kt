@@ -132,7 +132,6 @@ class ApiTest {
             7,
             document
                 .scope(alt, source)
-                .single()
                 .end.column,
         )
         assertTrue(images[1].content.isEmpty())
@@ -172,14 +171,12 @@ class ApiTest {
             14,
             document
                 .scope(metadata, source)
-                .single()
                 .end.line,
         )
         assertEquals(
             15,
             document
                 .scope(document.content[0], source)
-                .single()
                 .start.line,
         )
         val empty = assertNotNull(Document.parse("---\nunknown: 1\nfree text\n---").metadata)
@@ -284,7 +281,7 @@ class ApiTest {
         )
         assertEquals(2, mark.content.size)
         assertEquals("b", ((mark.content[1] as Emphasis).content.first() as Text).literal)
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 9))), document.scope(mark, "==a *b*=="))
+        assertEquals(Scope(Position(1, 1), Position(1, 9)), document.scope(mark, "==a *b*=="))
     }
 
     @Test
@@ -309,7 +306,7 @@ class ApiTest {
         )
         assertEquals(2, insertion.content.size)
         assertEquals("b", ((insertion.content[1] as Emphasis).content.first() as Text).literal)
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 9))), document.scope(insertion, "++a *b*++"))
+        assertEquals(Scope(Position(1, 1), Position(1, 9)), document.scope(insertion, "++a *b*++"))
     }
 
     @Test
@@ -334,7 +331,7 @@ class ApiTest {
         )
         assertEquals(2, span.content.size)
         assertEquals("b", ((span.content[1] as Emphasis).content.first() as Text).literal)
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 9))), document.scope(span, "[a *b*]{}"))
+        assertEquals(Scope(Position(1, 1), Position(1, 9)), document.scope(span, "[a *b*]{}"))
     }
 
     @Test
@@ -359,7 +356,7 @@ class ApiTest {
         )
         assertEquals(2, superscript.content.size)
         assertEquals("b", ((superscript.content[1] as Emphasis).content.first() as Text).literal)
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 6))), document.scope(superscript, "^a*b*^"))
+        assertEquals(Scope(Position(1, 1), Position(1, 6)), document.scope(superscript, "^a*b*^"))
     }
 
     @Test
@@ -384,7 +381,7 @@ class ApiTest {
         )
         assertEquals(2, subscript.content.size)
         assertEquals("b", ((subscript.content[1] as Emphasis).content.first() as Text).literal)
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 6))), document.scope(subscript, "~a*b*~"))
+        assertEquals(Scope(Position(1, 1), Position(1, 6)), document.scope(subscript, "~a*b*~"))
     }
 
     @Test
@@ -435,9 +432,9 @@ class ErrorsTest {
     @Test
     fun emptyInputIsAValidDocument() {
         val empty = Document.parse("")
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 0))), empty.scope(empty, ""))
+        assertEquals(Scope(Position(1, 1), Position(1, 0)), empty.scope(empty, ""))
         val accented = Document.parse("é")
-        assertEquals(listOf(Scope(Position(1, 1), Position(1, 1))), accented.scope(accented, "é"))
+        assertEquals(Scope(Position(1, 1), Position(1, 1)), accented.scope(accented, "é"))
         assertTrue(
             Document
                 .parse("")
@@ -654,10 +651,10 @@ class BindingMappingTest {
         assertEquals(listOf("a", "a"), document.footnotes.map { it.label })
         val footnote = document.footnotes.first()
         assertSame(footnote, document.footnote("a"))
-        assertEquals(listOf(Scope(Position(3, 1), Position(4, 0))), document.scope(footnote, source))
+        assertEquals(Scope(Position(3, 1), Position(4, 0)), document.scope(footnote, source))
         assertEquals("once", assertIs<Text>(assertIs<Paragraph>(footnote.content.single()).content.single()).literal)
         val later = document.footnotes.last()
-        assertEquals(listOf(Scope(Position(5, 1), Position(5, 11))), document.scope(later, source))
+        assertEquals(Scope(Position(5, 1), Position(5, 11)), document.scope(later, source))
         assertEquals("twice", assertIs<Text>(assertIs<Paragraph>(later.content.single()).content.single()).literal)
         assertTrue(
             document.dump(source).endsWith(
@@ -887,7 +884,6 @@ class RobustnessTest {
             10,
             document
                 .scope(code, source)
-                .single()
                 .end.column,
         )
         assertEquals("own", link.anchor)
@@ -904,14 +900,12 @@ class RobustnessTest {
             3,
             document
                 .scope(link, source)
-                .single()
                 .end.line,
         )
         assertEquals(
             3,
             document
                 .scope(image, source)
-                .single()
                 .end.line,
         )
     }

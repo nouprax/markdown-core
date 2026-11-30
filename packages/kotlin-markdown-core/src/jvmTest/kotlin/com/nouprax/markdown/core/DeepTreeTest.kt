@@ -42,7 +42,7 @@ class DeepTreeTest {
 
         // Scope queries and hit testing walk the whole document.
         val column = depth * 2 + 1
-        assertEquals(listOf(Scope(Position(1, column), Position(1, column + 3))), document.scope(leaf, source))
+        assertEquals(Scope(Position(1, column), Position(1, column + 3)), document.scope(leaf, source))
         assertSame(leaf, document.node(Position(1, column), source))
         assertNull(document.node(Position(2, 1), source))
 

@@ -74,15 +74,13 @@ class AstTest {
                         TableCell(
                             assertIs<Paragraph>(it.content.single()).content,
                             MarkupID(4),
-                            Extent(0, 0u),
-                            listOf(Run(0, 0u)),
+                            Bounds(0, 0),
                             null,
                             Attributes.empty,
                         ),
                     ),
                     MarkupID(3),
-                    Extent(0, 0u),
-                    listOf(Run(0, 0u)),
+                    Bounds(0, 0),
                     null,
                     Attributes.empty,
                 )
@@ -93,8 +91,7 @@ class AstTest {
                 listOf(rows[0]),
                 listOf(rows[1], rows[2]),
                 MarkupID(2),
-                Extent(0, 6u),
-                listOf(Run(0, 6u)),
+                Bounds(0, 6),
                 null,
                 Attributes.empty,
             )
@@ -173,7 +170,7 @@ class AstTest {
         )
         assertTrue(
             documents.zip(sources).all { (document, source) ->
-                document.scope(document, source).single().start == Position(1, 1)
+                document.scope(document, source).start == Position(1, 1)
             },
         )
     }
@@ -199,8 +196,7 @@ class AstTest {
                         .cells
                         .single(),
                     source,
-                ).single()
-                .start
+                ).start
                 .line,
         )
         val paragraph = document.content[3] as Paragraph
