@@ -1605,3 +1605,57 @@ Document scope=1:1..3:1 anchor=null attributes={} children=2
 ├── ThematicBreak scope=1:1..2:0 anchor=null attributes={} children=0
 └── Callout scope=3:1..3:1 anchor=null attributes={} variant=null collapsed=null children=0
 ````````````````````````````````
+
+```````````````````````````````` example
+␀---
+"1": first
+1: second
+1.0: distinct
+true: bool name
+~: tilde name
+"": empty name
+"␀multi\nline": bad name
+[complex, key]: value
+? explicit
+: value
+!tag key: value
+&a key: value
+*alias: value
+last: present
+---
+body
+.
+Document scope=1:1..17:4 anchor=null attributes={} children=2
+├── Heading scope=1:1..16:3 anchor=null attributes={} level=2 children=29
+│   ├── Text scope=1:1..1:4 anchor=null attributes={} literal="�---" children=0
+│   ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+│   ├── Text scope=2:1..2:10 anchor=null attributes={} literal="\"1\": first" children=0
+│   ├── SoftBreak scope=2:11..3:0 anchor=null attributes={} children=0
+│   ├── Text scope=3:1..3:9 anchor=null attributes={} literal="1: second" children=0
+│   ├── SoftBreak scope=3:10..4:0 anchor=null attributes={} children=0
+│   ├── Text scope=4:1..4:13 anchor=null attributes={} literal="1.0: distinct" children=0
+│   ├── SoftBreak scope=4:14..5:0 anchor=null attributes={} children=0
+│   ├── Text scope=5:1..5:15 anchor=null attributes={} literal="true: bool name" children=0
+│   ├── SoftBreak scope=5:16..6:0 anchor=null attributes={} children=0
+│   ├── Text scope=6:1..6:13 anchor=null attributes={} literal="~: tilde name" children=0
+│   ├── SoftBreak scope=6:14..7:0 anchor=null attributes={} children=0
+│   ├── Text scope=7:1..7:14 anchor=null attributes={} literal="\"\": empty name" children=0
+│   ├── SoftBreak scope=7:15..8:0 anchor=null attributes={} children=0
+│   ├── Text scope=8:1..8:24 anchor=null attributes={} literal="\"�multi\\nline\": bad name" children=0
+│   ├── SoftBreak scope=8:25..9:0 anchor=null attributes={} children=0
+│   ├── Text scope=9:1..9:21 anchor=null attributes={} literal="[complex, key]: value" children=0
+│   ├── SoftBreak scope=9:22..10:0 anchor=null attributes={} children=0
+│   ├── Text scope=10:1..10:10 anchor=null attributes={} literal="? explicit" children=0
+│   ├── SoftBreak scope=10:11..11:0 anchor=null attributes={} children=0
+│   ├── Text scope=11:1..11:7 anchor=null attributes={} literal=": value" children=0
+│   ├── SoftBreak scope=11:8..12:0 anchor=null attributes={} children=0
+│   ├── Text scope=12:1..12:15 anchor=null attributes={} literal="!tag key: value" children=0
+│   ├── SoftBreak scope=12:16..13:0 anchor=null attributes={} children=0
+│   ├── Text scope=13:1..13:13 anchor=null attributes={} literal="&a key: value" children=0
+│   ├── SoftBreak scope=13:14..14:0 anchor=null attributes={} children=0
+│   ├── Text scope=14:1..14:13 anchor=null attributes={} literal="*alias: value" children=0
+│   ├── SoftBreak scope=14:14..15:0 anchor=null attributes={} children=0
+│   └── Text scope=15:1..15:13 anchor=null attributes={} literal="last: present" children=0
+└── Paragraph scope=17:1..17:4 anchor=null attributes={} children=1
+    └── Text scope=17:1..17:4 anchor=null attributes={} literal="body" children=0
+````````````````````````````````

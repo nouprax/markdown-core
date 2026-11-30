@@ -14,7 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readExamples } from "../shared/fixture-corpus.mjs";
-import { build, buildC, fixtures, record, runBoth, transitions } from "./cover.mjs";
+import { build, buildC, fixtures, record, runBoth, transitions, writable } from "./cover.mjs";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const flag = (name, fallback) => {
@@ -33,10 +33,13 @@ const results = runBoth(
 // Greedy set cover: take the input that reaches the most transitions not yet
 // reached, the first such in pool order on a tie, until none is left. Its
 // size is within a factor ln(n) + 1 of the smallest cover.
-const left = new Set(results.flatMap(({ edges }) => [...edges]));
+// An input without a fixture form is no candidate.
+const left = new Set(results.flatMap(({ input, edges }) => (writable(input) ? [...edges] : [])));
 const total = left.size;
+const lost = new Set(results.flatMap(({ edges }) => [...edges])).size - total;
+if (lost) console.log(`${lost} transitions only inputs without a fixture form reach`);
 const chosen = [];
-const unused = new Set(results.keys());
+const unused = new Set([...results.keys()].filter((index) => writable(results[index].input)));
 while (left.size) {
     let best = -1;
     let gain = 0;
@@ -103,7 +106,7 @@ if (process.argv.includes("--write") && !differ.length) {
             blocks.join("\n")
     );
     // The guards of C choose the set; the crate's record is of Rust alone.
-    const edges = [...new Set(results.flatMap(({ edges }) => [...edges]))]
+    const edges = [...new Set(chosen.flatMap((index) => [...results[index].edges]))]
         .map((edge) => transitions[edge])
         .filter((edge) => !edge.startsWith("c "));
     writeFileSync(record, `${edges.sort().join("\n")}\n`);

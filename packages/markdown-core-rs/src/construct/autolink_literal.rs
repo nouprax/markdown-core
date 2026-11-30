@@ -448,9 +448,15 @@ fn escape(tokenizer: &mut Tokenizer, start: usize, end: usize) -> State {
     }
 }
 
-/// At the end of the extent: the literal ends before its trail.
+/// At the end of the extent: the literal ends before its trail. At a CRLF
+/// the tokenizer is at its LF, and the extent ends before the CR.
 fn close(tokenizer: &mut Tokenizer, start: usize) -> State {
-    tokenizer.mark = trail(tokenizer.parse_state.bytes, start, tokenizer.point.index);
+    let bytes = tokenizer.parse_state.bytes;
+    let mut end = tokenizer.point.index;
+    if end > start && bytes[end - 1] == b'\r' && bytes.get(end) == Some(&b'\n') {
+        end -= 1;
+    }
+    tokenizer.mark = trail(bytes, start, end);
     State::Ok
 }
 

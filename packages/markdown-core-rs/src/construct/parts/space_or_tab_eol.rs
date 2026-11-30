@@ -168,13 +168,13 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
             }
         }
         Step::AfterMore => {
+            // Content holds no blank line, but the label of a directive is
+            // content that can end right after a line ending, as in
+            // `:d[[](␊]`: what follows then fails at its end.
             debug_assert!(
-                !matches!(tokenizer.current, None | Some(b'\n')),
+                tokenizer.current != Some(b'\n'),
                 "did not expect blank line"
             );
-            // If the above ever starts erroring, gracefully `State::Nok` on it.
-            // Currently it doesn’t happen, as we only use this in content, which does
-            // not allow blank lines.
             State::Ok
         }
     }

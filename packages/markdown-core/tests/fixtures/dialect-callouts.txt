@@ -1184,3 +1184,45 @@ Document scope=1:1..1:14 anchor=null attributes={} children=1
                 ├── CitationPrefix children=0
                 └── CitationSuffix children=0
 ````````````````````````````````
+
+```````````````````````````````` example
+> [!note] ␀Read **this** {#n .c k=1}
+> body
+
+> [!tip]- {.→only}
+> body
+
+> [!tip] `a {.x}`
+
+> [!tip] T\{.x}
+
+> [!tip] T {.x} more
+
+> plain {.x}
+.
+Document scope=1:1..13:12 anchor=null attributes={} children=6
+├── Callout scope=1:1..2:6 anchor="n" attributes={.c k="1"} variant="note" collapsed=null children=1
+│   ├── Title children=2
+│   │   ├── Text scope=1:11..1:16 anchor=null attributes={} literal="�Read " children=0
+│   │   └── Strong scope=1:17..1:24 anchor=null attributes={} children=1
+│   │       └── Text scope=1:19..1:22 anchor=null attributes={} literal="this" children=0
+│   └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+│       └── Text scope=2:3..2:6 anchor=null attributes={} literal="body" children=0
+├── Callout scope=4:1..5:6 anchor=null attributes={} variant="tip" collapsed=true children=1
+│   ├── Title children=1
+│   │   └── Text scope=4:11..4:18 anchor=null attributes={} literal="{.\tonly}" children=0
+│   └── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+│       └── Text scope=5:3..5:6 anchor=null attributes={} literal="body" children=0
+├── Callout scope=7:1..7:17 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Code scope=7:10..7:17 anchor=null attributes={} literal="a {.x}" children=0
+├── Callout scope=9:1..9:15 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Text scope=9:10..9:15 anchor=null attributes={} literal="T{.x}" children=0
+├── Callout scope=11:1..11:20 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Text scope=11:10..11:20 anchor=null attributes={} literal="T {.x} more" children=0
+└── Callout scope=13:1..13:12 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=13:3..13:12 anchor=null attributes={} children=1
+        └── Text scope=13:3..13:12 anchor=null attributes={} literal="plain {.x}" children=0
+````````````````````````````````

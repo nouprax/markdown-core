@@ -1126,3 +1126,767 @@ Document scope=1:1..1:16 anchor=null attributes={} children=1
     ├── Code scope=1:10..1:12 anchor=null attributes={} literal="x" children=0
     └── Text scope=1:13..1:16 anchor=null attributes={} literal="{k=\"" children=0
 ````````````````````````````````
+
+```````````````````````````````` departure dialect-lists.txt 10
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0. C's break holds the CR alone.
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── List scope=1:1..2:4 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..2:4 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..2:0,2:3..2:4 anchor=null attributes={} children=3
+            ├── Text scope=1:3..1:3 anchor=null attributes={} literal="[" children=0
+            ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
+            └── Text scope=2:4..2:4 anchor=null attributes={} literal="t" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-formula-conflicts.txt 15
+The body of a `$` formula runs to its first closer (formulas.md); a body
+that starts with a backtick and has none before that closer is no formula and
+releases its opener, so the code span after it stands. C pairs the opener
+with a later closer when a code span hides the first.
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="$" children=0
+    ├── Code scope=1:2..1:4 anchor=null attributes={} literal="$" children=0
+    ├── Link scope=1:5..1:9 anchor=null attributes={} dest=url("mailto:/@t") title=null children=1
+    │   └── Text scope=1:6..1:8 anchor=null attributes={} literal="/@t" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal="`$" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 12
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:10 anchor=null attributes={} literal="\u0000> :n{k=\"x" children=0
+├── Callout scope=2:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=2:3..2:5 anchor=null attributes={} children=1
+│       └── Text scope=2:3..2:5 anchor=null attributes={} literal="y\"}" children=0
+└── List scope=4:1..5:6 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=4:1..5:6 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=4:3..5:6 anchor=null attributes={} children=1
+            └── Directive scope=4:3..5:6 anchor=null attributes={.a .: .b} name="n" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-callouts.txt 41
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..13:12 anchor=null attributes={} children=6
+├── Callout scope=1:1..2:6 anchor="n" attributes={.c k="1"} variant="note" collapsed=null children=1
+│   ├── Title children=2
+│   │   ├── Text scope=1:11..1:16 anchor=null attributes={} literal="\u0000Read " children=0
+│   │   └── Strong scope=1:17..1:24 anchor=null attributes={} children=1
+│   │       └── Text scope=1:19..1:22 anchor=null attributes={} literal="this" children=0
+│   └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+│       └── Text scope=2:3..2:6 anchor=null attributes={} literal="body" children=0
+├── Callout scope=4:1..5:6 anchor=null attributes={} variant="tip" collapsed=true children=1
+│   ├── Title children=1
+│   │   └── Text scope=4:11..4:18 anchor=null attributes={} literal="{.\tonly}" children=0
+│   └── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+│       └── Text scope=5:3..5:6 anchor=null attributes={} literal="body" children=0
+├── Callout scope=7:1..7:17 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Code scope=7:10..7:17 anchor=null attributes={} literal="a {.x}" children=0
+├── Callout scope=9:1..9:15 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Text scope=9:10..9:15 anchor=null attributes={} literal="T{.x}" children=0
+├── Callout scope=11:1..11:20 anchor=null attributes={} variant="tip" collapsed=null children=0
+│   └── Title children=1
+│       └── Text scope=11:10..11:20 anchor=null attributes={} literal="T {.x} more" children=0
+└── Callout scope=13:1..13:12 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=13:3..13:12 anchor=null attributes={} children=1
+        └── Text scope=13:3..13:12 anchor=null attributes={} literal="plain {.x}" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 13
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..10:3 anchor=null attributes={} children=2
+├── DirectiveBlock scope=1:1..8:3 anchor=null attributes={} name="\u0000note" children=1
+│   └── Comment scope=2:1..7:2 anchor=null attributes={} literal="x\n%%:::\n\n:::note\n" children=0
+└── Paragraph scope=9:1..10:3 anchor=null attributes={} children=3
+    ├── Text scope=9:1..9:2 anchor=null attributes={} literal="%%" children=0
+    ├── SoftBreak scope=9:3..10:0 anchor=null attributes={} children=0
+    └── Text scope=10:1..10:3 anchor=null attributes={} literal=":::" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-anchors.txt 42
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..4:2 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:11 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:3..1:11 anchor=null attributes={} literal="My Header" children=0
+└── Table scope=3:1..4:2 anchor=null attributes={} columns=[right] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=3:1..3:15 anchor=null attributes={} children=1
+    │       └── TableCell scope=3:1..3:15 anchor=null attributes={} children=2
+    │           ├── CrossLink scope=3:1..3:14 anchor=null attributes={} dest=cross(path="",anchor="My Header") label=null children=0
+    │           └── Text scope=3:15..3:15 anchor=null attributes={} literal="\u0000" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 14
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── DirectiveBlock scope=1:1..1:29 anchor="leaf" attributes={.c k="" 1="true" k="2"} name="\u0000n" children=0
+│   └── DirectiveLabel scope=1:5..1:10 anchor=null attributes={} children=1
+│       └── Text scope=1:6..1:9 anchor=null attributes={} literal="leaf" children=0
+└── Paragraph scope=3:1..5:3 anchor=null attributes={} children=6
+    ├── Text scope=3:1..3:5 anchor=null attributes={} literal=":::n{" children=0
+    ├── Span scope=3:6..3:28 anchor="box" attributes={.c .c} children=1
+    │   └── Text scope=3:7..3:15 anchor=null attributes={} literal="container" children=0
+    ├── SoftBreak scope=3:29..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:4 anchor=null attributes={} literal="body" children=0
+    ├── SoftBreak scope=4:5..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:3 anchor=null attributes={} literal=":::" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-block-identifiers.txt 79
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..9:5 anchor=null attributes={} children=2
+├── Callout scope=1:1..3:3 anchor="q" attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..1:7 anchor=null attributes={} children=1
+│       └── Text scope=1:3..1:7 anchor=null attributes={} literal="quote" children=0
+└── Table scope=5:1..9:5 anchor="tbl" attributes={} columns=[none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=5:1..5:7 anchor=null attributes={} children=1
+    │       └── TableCell scope=5:1..5:6 anchor=null attributes={} children=1
+    │           └── Text scope=5:1..5:5 anchor=null attributes={} literal="\u0000| h" children=0
+    └── TableBody children=1
+        └── TableRow scope=7:1..7:5 anchor=null attributes={} children=1
+            └── TableCell scope=7:2..7:4 anchor=null attributes={} children=1
+                └── Text scope=7:3..7:3 anchor=null attributes={} literal="c" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-tables.txt 45
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..3:34 anchor=null attributes={} children=1
+└── Table scope=1:1..3:34 anchor=null attributes={} columns=[none,left] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:16 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:8 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:2..1:7 anchor=null attributes={} literal="\u0000 Code" children=0
+    │       └── TableCell scope=1:10..1:15 anchor=null attributes={} children=1
+    │           └── Text scope=1:11..1:14 anchor=null attributes={} literal="Link" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:34 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:16 anchor=null attributes={} children=1
+            │   └── Code scope=3:3..3:15 anchor="c" attributes={.cell} literal="x" children=0
+            └── TableCell scope=3:18..3:33 anchor=null attributes={} children=1
+                └── Link scope=3:19..3:32 anchor=null attributes={.link} dest=url("/u") title=null children=1
+                    └── Text scope=3:20..3:20 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-definition-lists.txt 31
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..27:0 anchor=null attributes={} children=3
+├── DefinitionList scope=1:1..11:7 anchor=null attributes={} children=4
+│   ├── Definition scope=1:1..2:3 anchor=null attributes={} compact=true children=1
+│   │   ├── DefinitionTerm children=1
+│   │   │   └── Text scope=1:1..1:2 anchor=null attributes={} literal="T1" children=0
+│   │   └── DefinitionBody children=1
+│   │       └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+│   │           └── Text scope=2:3..2:3 anchor=null attributes={} literal="x" children=0
+│   ├── Definition scope=4:1..5:4 anchor=null attributes={} compact=true children=1
+│   │   ├── DefinitionTerm children=1
+│   │   │   └── Text scope=4:1..4:2 anchor=null attributes={} literal="T2" children=0
+│   │   └── DefinitionBody children=1
+│   │       └── Paragraph scope=5:4..5:4 anchor=null attributes={} children=1
+│   │           └── Text scope=5:4..5:4 anchor=null attributes={} literal="x" children=0
+│   ├── Definition scope=7:1..8:5 anchor=null attributes={} compact=true children=1
+│   │   ├── DefinitionTerm children=1
+│   │   │   └── Text scope=7:1..7:2 anchor=null attributes={} literal="T3" children=0
+│   │   └── DefinitionBody children=1
+│   │       └── Paragraph scope=8:5..8:5 anchor=null attributes={} children=1
+│   │           └── Text scope=8:5..8:5 anchor=null attributes={} literal="x" children=0
+│   └── Definition scope=10:1..11:7 anchor=null attributes={} compact=true children=1
+│       ├── DefinitionTerm children=1
+│       │   └── Text scope=10:1..10:2 anchor=null attributes={} literal="T4" children=0
+│       └── DefinitionBody children=1
+│           └── CodeBlock scope=11:6..11:7 anchor=null attributes={} info=null language=null literal="  x\n" fenced=false closed=true children=0
+├── Paragraph scope=13:1..14:8 anchor=null attributes={} children=3
+│   ├── Text scope=13:1..13:2 anchor=null attributes={} literal="T5" children=0
+│   ├── SoftBreak scope=13:3..14:0 anchor=null attributes={} children=0
+│   └── Text scope=14:1..14:8 anchor=null attributes={} literal="\u0000:     x" children=0
+└── DefinitionList scope=16:1..26:11 anchor=null attributes={} children=4
+    ├── Definition scope=16:1..17:8 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=16:1..16:2 anchor=null attributes={} literal="T6" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=17:7..17:8 anchor=null attributes={} info=null language=null literal=" x\n" fenced=false closed=true children=0
+    ├── Definition scope=19:1..20:9 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=19:1..19:2 anchor=null attributes={} literal="T7" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=20:7..20:9 anchor=null attributes={} info=null language=null literal="  x\n" fenced=false closed=true children=0
+    ├── Definition scope=22:1..23:10 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=22:1..22:2 anchor=null attributes={} literal="T8" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=23:7..23:10 anchor=null attributes={} info=null language=null literal="   x\n" fenced=false closed=true children=0
+    └── Definition scope=25:1..26:11 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=25:1..25:2 anchor=null attributes={} literal="T9" children=0
+        └── DefinitionBody children=1
+            └── CodeBlock scope=26:7..26:11 anchor=null attributes={} info=null language=null literal="    x\n" fenced=false closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-definition-lists.txt 32
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..27:0 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..26:11 anchor=null attributes={} children=9
+    ├── Definition scope=1:1..2:3 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=1:1..1:2 anchor=null attributes={} literal="T1" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+    │           └── Text scope=2:3..2:3 anchor=null attributes={} literal="x" children=0
+    ├── Definition scope=4:1..5:4 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=4:1..4:2 anchor=null attributes={} literal="T2" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=5:4..5:4 anchor=null attributes={} children=1
+    │           └── Text scope=5:4..5:4 anchor=null attributes={} literal="x" children=0
+    ├── Definition scope=7:1..8:5 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=7:1..7:2 anchor=null attributes={} literal="T3" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=8:5..8:5 anchor=null attributes={} children=1
+    │           └── Text scope=8:5..8:5 anchor=null attributes={} literal="x" children=0
+    ├── Definition scope=10:1..11:7 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=10:1..10:2 anchor=null attributes={} literal="T4" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=11:6..11:7 anchor=null attributes={} info=null language=null literal="  x\n" fenced=false closed=true children=0
+    ├── Definition scope=13:1..14:8 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=13:1..13:2 anchor=null attributes={} literal="T5" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=14:3..14:8 anchor=null attributes={} children=1
+    │           └── Text scope=14:3..14:8 anchor=null attributes={} literal="\u0000    x" children=0
+    ├── Definition scope=16:1..17:8 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=16:1..16:2 anchor=null attributes={} literal="T6" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=17:7..17:8 anchor=null attributes={} info=null language=null literal=" x\n" fenced=false closed=true children=0
+    ├── Definition scope=19:1..20:9 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=19:1..19:2 anchor=null attributes={} literal="T7" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=20:7..20:9 anchor=null attributes={} info=null language=null literal="  x\n" fenced=false closed=true children=0
+    ├── Definition scope=22:1..23:10 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=22:1..22:2 anchor=null attributes={} literal="T8" children=0
+    │   └── DefinitionBody children=1
+    │       └── CodeBlock scope=23:7..23:10 anchor=null attributes={} info=null language=null literal="   x\n" fenced=false closed=true children=0
+    └── Definition scope=25:1..26:11 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=25:1..25:2 anchor=null attributes={} literal="T9" children=0
+        └── DefinitionBody children=1
+            └── CodeBlock scope=26:7..26:11 anchor=null attributes={} info=null language=null literal="    x\n" fenced=false closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-properties.txt 90
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..17:4 anchor=null attributes={} children=2
+├── Heading scope=1:1..16:3 anchor=null attributes={} level=2 children=29
+│   ├── Text scope=1:1..1:4 anchor=null attributes={} literal="\u0000---" children=0
+│   ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+│   ├── Text scope=2:1..2:10 anchor=null attributes={} literal="\"1\": first" children=0
+│   ├── SoftBreak scope=2:11..3:0 anchor=null attributes={} children=0
+│   ├── Text scope=3:1..3:9 anchor=null attributes={} literal="1: second" children=0
+│   ├── SoftBreak scope=3:10..4:0 anchor=null attributes={} children=0
+│   ├── Text scope=4:1..4:13 anchor=null attributes={} literal="1.0: distinct" children=0
+│   ├── SoftBreak scope=4:14..5:0 anchor=null attributes={} children=0
+│   ├── Text scope=5:1..5:15 anchor=null attributes={} literal="true: bool name" children=0
+│   ├── SoftBreak scope=5:16..6:0 anchor=null attributes={} children=0
+│   ├── Text scope=6:1..6:13 anchor=null attributes={} literal="~: tilde name" children=0
+│   ├── SoftBreak scope=6:14..7:0 anchor=null attributes={} children=0
+│   ├── Text scope=7:1..7:14 anchor=null attributes={} literal="\"\": empty name" children=0
+│   ├── SoftBreak scope=7:15..8:0 anchor=null attributes={} children=0
+│   ├── Text scope=8:1..8:24 anchor=null attributes={} literal="\"\u0000multi\\nline\": bad name" children=0
+│   ├── SoftBreak scope=8:25..9:0 anchor=null attributes={} children=0
+│   ├── Text scope=9:1..9:21 anchor=null attributes={} literal="[complex, key]: value" children=0
+│   ├── SoftBreak scope=9:22..10:0 anchor=null attributes={} children=0
+│   ├── Text scope=10:1..10:10 anchor=null attributes={} literal="? explicit" children=0
+│   ├── SoftBreak scope=10:11..11:0 anchor=null attributes={} children=0
+│   ├── Text scope=11:1..11:7 anchor=null attributes={} literal=": value" children=0
+│   ├── SoftBreak scope=11:8..12:0 anchor=null attributes={} children=0
+│   ├── Text scope=12:1..12:15 anchor=null attributes={} literal="!tag key: value" children=0
+│   ├── SoftBreak scope=12:16..13:0 anchor=null attributes={} children=0
+│   ├── Text scope=13:1..13:13 anchor=null attributes={} literal="&a key: value" children=0
+│   ├── SoftBreak scope=13:14..14:0 anchor=null attributes={} children=0
+│   ├── Text scope=14:1..14:13 anchor=null attributes={} literal="*alias: value" children=0
+│   ├── SoftBreak scope=14:14..15:0 anchor=null attributes={} children=0
+│   └── Text scope=15:1..15:13 anchor=null attributes={} literal="last: present" children=0
+└── Paragraph scope=17:1..17:4 anchor=null attributes={} children=1
+    └── Text scope=17:1..17:4 anchor=null attributes={} literal="body" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-tables.txt 46
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..6:26 anchor=null attributes={} children=1
+└── Table scope=1:1..6:26 anchor=null attributes={} columns=[none] children=5
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:6 anchor=null attributes={} children=1
+    │       └── TableCell scope=1:2..1:5 anchor=null attributes={} children=1
+    │           └── Text scope=1:2..1:4 anchor=null attributes={} literal="\u0000 a" children=0
+    └── TableBody children=4
+        ├── TableRow scope=3:1..3:45 anchor=null attributes={} children=1
+        │   └── TableCell scope=3:2..3:44 anchor=null attributes={} children=4
+        │       ├── Text scope=3:2..3:10 anchor=null attributes={} literal="& | " children=0
+        │       ├── Link scope=3:11..3:26 anchor=null attributes={} dest=url("mailto:user@example.com") title=null children=1
+        │       │   └── Text scope=3:11..3:26 anchor=null attributes={} literal="user@example.com" children=0
+        │       ├── Text scope=3:27..3:27 anchor=null attributes={} literal=" " children=0
+        │       └── Link scope=3:28..3:43 anchor=null attributes={} dest=url("mailto:tail@example.org") title=null children=1
+        │           └── Text scope=3:28..3:43 anchor=null attributes={} literal="tail@example.org" children=0
+        ├── TableRow scope=4:1..4:28 anchor=null attributes={} children=1
+        │   └── TableCell scope=4:2..4:27 anchor=null attributes={} children=2
+        │       ├── Text scope=4:3..4:10 anchor=null attributes={} literal="x|&" children=0
+        │       └── Link scope=4:11..4:26 anchor=null attributes={} dest=url("mailto:user@example.com") title=null children=1
+        │           └── Text scope=4:11..4:26 anchor=null attributes={} literal="user@example.com" children=0
+        ├── TableRow scope=5:1..5:26 anchor=null attributes={} children=1
+        │   └── TableCell scope=5:2..5:25 anchor=null attributes={} children=2
+        │       ├── Text scope=5:3..5:5 anchor=null attributes={} literal="| " children=0
+        │       └── Link scope=5:6..5:24 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+        │           └── Text scope=5:6..5:24 anchor=null attributes={} literal="https://example.com" children=0
+        └── TableRow scope=6:1..6:26 anchor=null attributes={} children=1
+            └── TableCell scope=6:2..6:25 anchor=null attributes={} children=5
+                ├── Strong scope=6:3..6:8 anchor=null attributes={} children=1
+                │   └── Text scope=6:5..6:6 anchor=null attributes={} literal="|" children=0
+                ├── Text scope=6:9..6:9 anchor=null attributes={} literal=" " children=0
+                ├── Strikethrough scope=6:10..6:15 anchor=null attributes={} children=1
+                │   └── Text scope=6:12..6:13 anchor=null attributes={} literal="|" children=0
+                ├── Text scope=6:16..6:16 anchor=null attributes={} literal=" " children=0
+                └── Directive scope=6:17..6:24 anchor=null attributes={} name="tag" children=0
+                    └── DirectiveLabel scope=6:21..6:24 anchor=null attributes={} children=1
+                        └── Text scope=6:22..6:23 anchor=null attributes={} literal="|" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 15
+The language is the first space/tab-delimited token of the decoded info string
+(code.md); a decoded line feed is neither, so the language begins with the line
+feed. C trims it as whitespace.
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="\u0000\n" language="\u0000\n" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-lists.txt 11
+A list item can begin with at most one blank line (CommonMark 5.2): the
+item of `-` is empty when the next line is blank, and the line after is no
+part of it, as in `-\n\n  foo`. cmark takes it into the item.
+.
+Document scope=1:1..4:3 anchor=null attributes={} children=2
+├── List scope=1:1..3:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+│   └── ListItem scope=1:1..3:0 anchor=null attributes={} status=null children=0
+└── List scope=4:3..4:3 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=4:3..4:3 anchor=null attributes={} status=null children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 16
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textar\u0000ea" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 17
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textare\u0000a" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-formula-conflicts.txt 16
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..64:1 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..3:1 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:2 anchor=null attributes={} literal="\u0000b" children=0
+│   ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+│   ├── Text scope=2:1..2:1 anchor=null attributes={} literal="*" children=0
+│   ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
+│   └── Text scope=3:1..3:1 anchor=null attributes={} literal="x" children=0
+└── FormulaBlock scope=4:1..64:1 anchor=null attributes={} literal="0" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-formula-conflicts.txt 17
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..64:1 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..3:1 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal="b" children=0
+│   ├── SoftBreak scope=1:2..2:0 anchor=null attributes={} children=0
+│   ├── Text scope=2:1..2:1 anchor=null attributes={} literal="*" children=0
+│   ├── SoftBreak scope=2:2..3:0 anchor=null attributes={} children=0
+│   └── Text scope=3:1..3:1 anchor=null attributes={} literal="x" children=0
+└── FormulaBlock scope=4:1..64:1 anchor=null attributes={} literal="\u0000\n0" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 18
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..66:0 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="\u0000" children=0
+├── Paragraph scope=6:1..6:2 anchor=null attributes={} children=1
+│   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
+└── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
+    └── Text scope=65:1..65:1 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 19
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..66:0 anchor=null attributes={} children=2
+├── Paragraph scope=5:1..6:2 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:1 anchor=null attributes={} literal="\u0000" children=0
+│   ├── SoftBreak scope=5:2..6:0 anchor=null attributes={} children=0
+│   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
+└── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
+    └── Text scope=65:1..65:1 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-block-identifiers.txt 80
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..9:5 anchor=null attributes={} children=2
+├── Callout scope=1:1..3:3 anchor="q" attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..1:7 anchor=null attributes={} children=1
+│       └── Text scope=1:3..1:7 anchor=null attributes={} literal="quote" children=0
+└── Table scope=5:1..9:5 anchor="tbl" attributes={} columns=[none] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=5:1..5:8 anchor=null attributes={} children=1
+    │       └── TableCell scope=5:1..5:7 anchor=null attributes={} children=1
+    │           └── Text scope=5:1..5:6 anchor=null attributes={} literal="\u0000|\u0000 h" children=0
+    └── TableBody children=1
+        └── TableRow scope=7:1..7:5 anchor=null attributes={} children=1
+            └── TableCell scope=7:2..7:4 anchor=null attributes={} children=1
+                └── Text scope=7:3..7:3 anchor=null attributes={} literal="c" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-tables.txt 47
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..3:34 anchor=null attributes={} children=1
+└── Table scope=1:1..3:34 anchor=null attributes={} columns=[none,left] children=2
+    ├── TableHead children=1
+    │   └── TableRow scope=1:1..1:17 anchor=null attributes={} children=2
+    │       ├── TableCell scope=1:2..1:9 anchor=null attributes={} children=1
+    │       │   └── Text scope=1:2..1:8 anchor=null attributes={} literal="\u0000 \u0000Code" children=0
+    │       └── TableCell scope=1:11..1:16 anchor=null attributes={} children=1
+    │           └── Text scope=1:12..1:15 anchor=null attributes={} literal="Link" children=0
+    └── TableBody children=1
+        └── TableRow scope=3:1..3:34 anchor=null attributes={} children=2
+            ├── TableCell scope=3:2..3:16 anchor=null attributes={} children=1
+            │   └── Code scope=3:3..3:15 anchor="c" attributes={.cell} literal="x" children=0
+            └── TableCell scope=3:18..3:33 anchor=null attributes={} children=1
+                └── Link scope=3:19..3:32 anchor=null attributes={.link} dest=url("/u") title=null children=1
+                    └── Text scope=3:20..3:20 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-footnotes.txt 44
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..26:26 anchor=null attributes={} children=10
+├── Paragraph scope=1:1..1:47 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:18 anchor=null attributes={} literal="This is some text!" children=0
+│   ├── Cite scope=1:19..1:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:23..1:35 anchor=null attributes={} literal=". Other text." children=0
+│   ├── Cite scope=1:36..1:46 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:37..1:45 anchor=null attributes={} referent=footnote(label="footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:47..1:47 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:28 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:14 anchor=null attributes={} literal="Here's a thing" children=0
+│   ├── Cite scope=3:15..3:27 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:16..3:26 anchor=null attributes={} referent=footnote(label="other-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:28..3:28 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=5:1..5:35 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:17 anchor=null attributes={} literal="And another thing" children=0
+│   ├── Cite scope=5:18..5:34 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:19..5:33 anchor=null attributes={} referent=footnote(label="codeblock-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=5:35..5:35 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:36 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:36 anchor=null attributes={} literal="This doesn't have a referent[^nope]." children=0
+├── Footnote scope=10:1..11:0 anchor=null attributes={} label="other-note" children=1
+│   └── Paragraph scope=10:22..10:66 anchor=null attributes={} children=1
+│       └── Text scope=10:22..10:66 anchor=null attributes={} literal="no code block here (spaces are stripped away)" children=0
+├── Footnote scope=12:1..14:0 anchor=null attributes={} label="codeblock-note" children=1
+│   └── CodeBlock scope=13:9..14:0 anchor=null attributes={} info=null language=null literal="this is now a code block (8 spaces indentation)\n" fenced=false closed=true children=0
+├── Footnote scope=15:1..16:0 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=15:7..15:40 anchor=null attributes={} children=3
+│       ├── Text scope=15:7..15:11 anchor=null attributes={} literal="Some " children=0
+│       ├── Emphasis scope=15:12..15:19 anchor=null attributes={} children=1
+│       │   └── Text scope=15:13..15:18 anchor=null attributes={} literal="bolded" children=0
+│       └── Text scope=15:20..15:40 anchor=null attributes={} literal=" footnote definition." children=0
+├── Paragraph scope=17:1..17:3 anchor=null attributes={} children=1
+│   └── Text scope=17:1..17:3 anchor=null attributes={} literal="Hi!" children=0
+├── Footnote scope=19:1..25:0 anchor=null attributes={} label="footnote" children=3
+│   ├── Callout scope=20:5..20:41 anchor=null attributes={} variant=null collapsed=null children=1
+│   │   └── Paragraph scope=20:7..20:41 anchor=null attributes={} children=1
+│   │       └── Text scope=20:7..20:41 anchor=null attributes={} literal="<Block\u0000quotes can be in a footnote." children=0
+│   ├── CodeBlock scope=22:9..23:0 anchor=null attributes={} info=null language=null literal="as well as code blocks\n" fenced=false closed=true children=0
+│   └── Paragraph scope=24:5..24:37 anchor=null attributes={} children=1
+│       └── Text scope=24:5..24:37 anchor=null attributes={} literal="or, naturally, simple paragraphs." children=0
+└── Footnote scope=26:1..26:26 anchor=null attributes={} label="unused" children=1
+    └── Paragraph scope=26:12..26:26 anchor=null attributes={} children=1
+        └── Text scope=26:12..26:26 anchor=null attributes={} literal="This is unused." children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-footnotes.txt 45
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..26:26 anchor=null attributes={} children=10
+├── Paragraph scope=1:1..1:47 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:18 anchor=null attributes={} literal="This is some text!" children=0
+│   ├── Cite scope=1:19..1:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:23..1:35 anchor=null attributes={} literal=". Other text." children=0
+│   ├── Cite scope=1:36..1:46 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:37..1:45 anchor=null attributes={} referent=footnote(label="footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:47..1:47 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:28 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:14 anchor=null attributes={} literal="Here's a thing" children=0
+│   ├── Cite scope=3:15..3:27 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:16..3:26 anchor=null attributes={} referent=footnote(label="other-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:28..3:28 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=5:1..5:35 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:17 anchor=null attributes={} literal="And another thing" children=0
+│   ├── Cite scope=5:18..5:34 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:19..5:33 anchor=null attributes={} referent=footnote(label="codeblock-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=5:35..5:35 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:36 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:36 anchor=null attributes={} literal="This doesn't have a referent[^nope]." children=0
+├── Footnote scope=10:1..11:0 anchor=null attributes={} label="other-note" children=1
+│   └── Paragraph scope=10:22..10:66 anchor=null attributes={} children=1
+│       └── Text scope=10:22..10:66 anchor=null attributes={} literal="no code block here (spaces are stripped away)" children=0
+├── Footnote scope=12:1..14:0 anchor=null attributes={} label="codeblock-note" children=1
+│   └── CodeBlock scope=13:9..14:0 anchor=null attributes={} info=null language=null literal="this is now a code block (8 spaces indentation)\n" fenced=false closed=true children=0
+├── Footnote scope=15:1..16:0 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=15:7..15:40 anchor=null attributes={} children=3
+│       ├── Text scope=15:7..15:11 anchor=null attributes={} literal="Some " children=0
+│       ├── Emphasis scope=15:12..15:19 anchor=null attributes={} children=1
+│       │   └── Text scope=15:13..15:18 anchor=null attributes={} literal="bolded" children=0
+│       └── Text scope=15:20..15:40 anchor=null attributes={} literal=" footnote definition." children=0
+├── Paragraph scope=17:1..17:3 anchor=null attributes={} children=1
+│   └── Text scope=17:1..17:3 anchor=null attributes={} literal="Hi!" children=0
+├── Footnote scope=19:1..25:0 anchor=null attributes={} label="footnote" children=3
+│   ├── Callout scope=20:5..20:41 anchor=null attributes={} variant=null collapsed=null children=1
+│   │   └── Paragraph scope=20:7..20:41 anchor=null attributes={} children=1
+│   │       └── Text scope=20:7..20:41 anchor=null attributes={} literal="<Blockq\u0000uotes can be in a footnote." children=0
+│   ├── CodeBlock scope=22:9..23:0 anchor=null attributes={} info=null language=null literal="as well as code blocks\n" fenced=false closed=true children=0
+│   └── Paragraph scope=24:5..24:37 anchor=null attributes={} children=1
+│       └── Text scope=24:5..24:37 anchor=null attributes={} literal="or, naturally, simple paragraphs." children=0
+└── Footnote scope=26:1..26:26 anchor=null attributes={} label="unused" children=1
+    └── Paragraph scope=26:12..26:26 anchor=null attributes={} children=1
+        └── Text scope=26:12..26:26 anchor=null attributes={} literal="This is unused." children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-footnotes.txt 46
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..26:26 anchor=null attributes={} children=10
+├── Paragraph scope=1:1..1:47 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:18 anchor=null attributes={} literal="This is some text!" children=0
+│   ├── Cite scope=1:19..1:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:23..1:35 anchor=null attributes={} literal=". Other text." children=0
+│   ├── Cite scope=1:36..1:46 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:37..1:45 anchor=null attributes={} referent=footnote(label="footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:47..1:47 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:28 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:14 anchor=null attributes={} literal="Here's a thing" children=0
+│   ├── Cite scope=3:15..3:27 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:16..3:26 anchor=null attributes={} referent=footnote(label="other-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:28..3:28 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=5:1..5:35 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:17 anchor=null attributes={} literal="And another thing" children=0
+│   ├── Cite scope=5:18..5:34 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:19..5:33 anchor=null attributes={} referent=footnote(label="codeblock-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=5:35..5:35 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:36 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:36 anchor=null attributes={} literal="This doesn't have a referent[^nope]." children=0
+├── Footnote scope=10:1..11:0 anchor=null attributes={} label="other-note" children=1
+│   └── Paragraph scope=10:22..10:66 anchor=null attributes={} children=1
+│       └── Text scope=10:22..10:66 anchor=null attributes={} literal="no code block here (spaces are stripped away)" children=0
+├── Footnote scope=12:1..14:0 anchor=null attributes={} label="codeblock-note" children=1
+│   └── CodeBlock scope=13:9..14:0 anchor=null attributes={} info=null language=null literal="this is now a code block (8 spaces indentation)\n" fenced=false closed=true children=0
+├── Footnote scope=15:1..16:0 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=15:7..15:40 anchor=null attributes={} children=3
+│       ├── Text scope=15:7..15:11 anchor=null attributes={} literal="Some " children=0
+│       ├── Emphasis scope=15:12..15:19 anchor=null attributes={} children=1
+│       │   └── Text scope=15:13..15:18 anchor=null attributes={} literal="bolded" children=0
+│       └── Text scope=15:20..15:40 anchor=null attributes={} literal=" footnote definition." children=0
+├── Paragraph scope=17:1..17:3 anchor=null attributes={} children=1
+│   └── Text scope=17:1..17:3 anchor=null attributes={} literal="Hi!" children=0
+├── Footnote scope=19:1..25:0 anchor=null attributes={} label="footnote" children=3
+│   ├── Callout scope=20:5..20:41 anchor=null attributes={} variant=null collapsed=null children=1
+│   │   └── Paragraph scope=20:7..20:41 anchor=null attributes={} children=1
+│   │       └── Text scope=20:7..20:41 anchor=null attributes={} literal="<Blockqu\u0000otes can be in a footnote." children=0
+│   ├── CodeBlock scope=22:9..23:0 anchor=null attributes={} info=null language=null literal="as well as code blocks\n" fenced=false closed=true children=0
+│   └── Paragraph scope=24:5..24:37 anchor=null attributes={} children=1
+│       └── Text scope=24:5..24:37 anchor=null attributes={} literal="or, naturally, simple paragraphs." children=0
+└── Footnote scope=26:1..26:26 anchor=null attributes={} label="unused" children=1
+    └── Paragraph scope=26:12..26:26 anchor=null attributes={} children=1
+        └── Text scope=26:12..26:26 anchor=null attributes={} literal="This is unused." children=0
+````````````````````````````````
+
+```````````````````````````````` departure dialect-footnotes.txt 47
+A NUL byte is an ordinary character of the input, which the AST keeps as
+written; only an HTML renderer writes U+FFFD for it (owner ruling 2026-11-24).
+C replaces it with U+FFFD while parsing, as cmark does (CommonMark 2.3).
+.
+Document scope=1:1..26:26 anchor=null attributes={} children=10
+├── Paragraph scope=1:1..1:47 anchor=null attributes={} children=5
+│   ├── Text scope=1:1..1:18 anchor=null attributes={} literal="This is some text!" children=0
+│   ├── Cite scope=1:19..1:22 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:20..1:21 anchor=null attributes={} referent=footnote(label="1") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   ├── Text scope=1:23..1:35 anchor=null attributes={} literal=". Other text." children=0
+│   ├── Cite scope=1:36..1:46 anchor=null attributes={} children=1
+│   │   └── Citation scope=1:37..1:45 anchor=null attributes={} referent=footnote(label="footnote") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=1:47..1:47 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=3:1..3:28 anchor=null attributes={} children=3
+│   ├── Text scope=3:1..3:14 anchor=null attributes={} literal="Here's a thing" children=0
+│   ├── Cite scope=3:15..3:27 anchor=null attributes={} children=1
+│   │   └── Citation scope=3:16..3:26 anchor=null attributes={} referent=footnote(label="other-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=3:28..3:28 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=5:1..5:35 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:17 anchor=null attributes={} literal="And another thing" children=0
+│   ├── Cite scope=5:18..5:34 anchor=null attributes={} children=1
+│   │   └── Citation scope=5:19..5:33 anchor=null attributes={} referent=footnote(label="codeblock-note") children=0
+│   │       ├── CitationPrefix children=0
+│   │       └── CitationSuffix children=0
+│   └── Text scope=5:35..5:35 anchor=null attributes={} literal="." children=0
+├── Paragraph scope=7:1..7:36 anchor=null attributes={} children=1
+│   └── Text scope=7:1..7:36 anchor=null attributes={} literal="This doesn't have a referent[^nope]." children=0
+├── Footnote scope=10:1..11:0 anchor=null attributes={} label="other-note" children=1
+│   └── Paragraph scope=10:22..10:66 anchor=null attributes={} children=1
+│       └── Text scope=10:22..10:66 anchor=null attributes={} literal="no code block here (spaces are stripped away)" children=0
+├── Footnote scope=12:1..14:0 anchor=null attributes={} label="codeblock-note" children=1
+│   └── CodeBlock scope=13:9..14:0 anchor=null attributes={} info=null language=null literal="this is now a code block (8 spaces indentation)\n" fenced=false closed=true children=0
+├── Footnote scope=15:1..16:0 anchor=null attributes={} label="1" children=1
+│   └── Paragraph scope=15:7..15:40 anchor=null attributes={} children=3
+│       ├── Text scope=15:7..15:11 anchor=null attributes={} literal="Some " children=0
+│       ├── Emphasis scope=15:12..15:19 anchor=null attributes={} children=1
+│       │   └── Text scope=15:13..15:18 anchor=null attributes={} literal="bolded" children=0
+│       └── Text scope=15:20..15:40 anchor=null attributes={} literal=" footnote definition." children=0
+├── Paragraph scope=17:1..17:3 anchor=null attributes={} children=1
+│   └── Text scope=17:1..17:3 anchor=null attributes={} literal="Hi!" children=0
+├── Footnote scope=19:1..25:0 anchor=null attributes={} label="footnote" children=3
+│   ├── Callout scope=20:5..20:41 anchor=null attributes={} variant=null collapsed=null children=1
+│   │   └── Paragraph scope=20:7..20:41 anchor=null attributes={} children=1
+│   │       └── Text scope=20:7..20:41 anchor=null attributes={} literal="<Blockquo\u0000tes can be in a footnote." children=0
+│   ├── CodeBlock scope=22:9..23:0 anchor=null attributes={} info=null language=null literal="as well as code blocks\n" fenced=false closed=true children=0
+│   └── Paragraph scope=24:5..24:37 anchor=null attributes={} children=1
+│       └── Text scope=24:5..24:37 anchor=null attributes={} literal="or, naturally, simple paragraphs." children=0
+└── Footnote scope=26:1..26:26 anchor=null attributes={} label="unused" children=1
+    └── Paragraph scope=26:12..26:26 anchor=null attributes={} children=1
+        └── Text scope=26:12..26:26 anchor=null attributes={} literal="This is unused." children=0
+````````````````````````````````
+
+```````````````````````````````` departure elements-conflicts.txt 20
+A line ending is LF, CR, or CRLF (CommonMark 2.1), and a soft break's scope is
+its line ending (canonical-ast.md): after a CRLF it ends at the next line's
+column 0. C's break holds the CR alone.
+.
+Document scope=1:1..4:16 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:3 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=3:1..4:16 anchor=null attributes={} children=4
+    ├── Text scope=3:1..3:1 anchor=null attributes={} literal="<" children=0
+    ├── Link scope=3:2..3:10 anchor=null attributes={} dest=url("https://e") title=null children=1
+    │   └── Text scope=3:2..3:10 anchor=null attributes={} literal="https://e" children=0
+    ├── SoftBreak scope=3:11..4:0 anchor=null attributes={} children=0
+    └── Text scope=4:1..4:16 anchor=null attributes={} literal="xample.com>{#\tx}" children=0
+````````````````````````````````

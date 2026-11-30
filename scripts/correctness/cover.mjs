@@ -295,6 +295,11 @@ export const step = (recorded) => /^\w+\(\w+/.exec(recorded)?.[0].concat(")") ??
 /// The transitions of the closure, one `last|step` a line.
 export const record = join(crate, "tests/edges.txt");
 
+/// Whether `input` has a fixture form: no line of it, but for trailing
+/// whitespace, is a lone `.` or starts with a fence, where the example's
+/// markdown would end.
+export const writable = (input) => !/^(\.[ \t\r]*|`{32}.*)$/m.test(input);
+
 /// The inputs of every fixture example, but those of the files `skip` names.
 export function fixtures(skip = []) {
     const dir = "packages/markdown-core/tests/fixtures";

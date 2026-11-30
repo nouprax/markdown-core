@@ -157,7 +157,7 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
         } else if byte == b'\n' {
             tokenizer.attempt(
                 State::Next(StateName::Title(Step::AfterEol(title))),
-                State::Next(StateName::Title(Step::Fail(title))),
+                State::Nok,
             );
             State::Redo(space_or_tab_eol_with_options(Options {
                 content: Some(Content::String),
@@ -257,7 +257,6 @@ pub enum Step {
     Start(Names),
     Rerun(Names),
     Open(Names, usize),
-    Fail(Title),
     Lead(Title),
     AfterEol(Title),
     AtBreak(Title),
@@ -277,7 +276,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Start(names) => start(tokenizer, names),
         Step::Rerun(names) => rerun(tokenizer, names),
         Step::Open(names, last) => open(tokenizer, names, last),
-        Step::Fail(title) => fail(tokenizer, title),
         Step::Lead(title) => lead(tokenizer, title),
         Step::AfterEol(title) => after_eol(title),
         Step::AtBreak(title) => at_break(tokenizer, title),

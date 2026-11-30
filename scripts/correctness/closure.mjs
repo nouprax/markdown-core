@@ -14,13 +14,16 @@
 // writes the pool, each input with the transitions only it reached when taken,
 // and, while the closure runs, where it is: `--resume` goes on from there,
 // with the same binary (a parser change moves the transitions, so a closure
-// of another build starts over).
+// of another build starts over). On a closed pool, `--resume --more FILE`
+// takes the inputs of FILE that reach something new and closes the pool
+// over their edits, and over the edits of all it holds when it is the
+// closure of another build.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { dirname } from "node:path";
 import { representatives, words } from "./alphabet.mjs";
 import { createHash } from "node:crypto";
-import { build, buildC, fixtures, number, startBoth, transitions } from "./cover.mjs";
+import { build, buildC, fixtures, number, startBoth, transitions, writable } from "./cover.mjs";
 
 const flag = (name, fallback) => {
     const at = process.argv.indexOf(name);
@@ -83,7 +86,7 @@ function offer({ input, edges, crash }, parent) {
         console.log(`  crash: ${JSON.stringify(input)}: ${crash.split("\n")[1] ?? crash}`);
         return;
     }
-    if (known.has(input)) return;
+    if (known.has(input) || !writable(input)) return;
     const fresh = [...edges].filter((edge) => !reached.has(edge));
     if (parent !== undefined && fresh.length === 0) return;
     known.add(input);
@@ -99,8 +102,41 @@ function save(closed, place) {
 let frontier;
 let first = 1;
 let from = 0;
-if (process.argv.includes("--resume") && existsSync(out)) {
-    const saved = JSON.parse(readFileSync(out, "utf8"));
+// More inputs, as a JSON list: those a fuzzer found, say. Shortest first,
+// each is taken only when it reaches a transition the pool does not.
+const more = async () => {
+    if (!flag("--more")) return;
+    const found = JSON.parse(readFileSync(flag("--more"), "utf8")).sort((a, b) => a.length - b.length);
+    await each(found, (done) => done.forEach((result) => offer(result, null)));
+};
+const saved = process.argv.includes("--resume") && existsSync(out) ? JSON.parse(readFileSync(out, "utf8")) : null;
+if (saved?.closed) {
+    // A closed pool goes on from the inputs `--more` adds, run again with
+    // this build, as are the inputs it holds: those without a fixture form
+    // are left out.
+    const held = saved.pool.filter((entry) => writable(entry.input));
+    await each(
+        held.map((entry) => entry.input),
+        (done) =>
+            done.forEach((result) => {
+                // What it reaches first, in this build, which `--resume`
+                // reads back.
+                const entry = { ...held[pool.length] };
+                entry.fresh = [...result.edges].filter((edge) => !reached.has(edge)).map((edge) => transitions[edge]);
+                for (const edge of result.edges) reached.add(edge);
+                known.add(entry.input);
+                pool.push(entry);
+            })
+    );
+    crashes.push(...saved.crashes);
+    const before = pool.length;
+    await more();
+    // Of another build, every input is edited again; of this one, only
+    // those added.
+    const from = saved.place?.made === made ? before : 0;
+    frontier = pool.slice(from).map((_, at) => from + at);
+    console.log(`reopened: ${before} inputs held, ${pool.length - before} added, ${reached.size} transitions`);
+} else if (saved) {
     if (!saved.place) throw new Error(`${out} holds no closure to resume`);
     if (saved.place.made !== made) throw new Error(`${out} is the closure of another build: start over`);
     for (const entry of saved.pool) {
@@ -116,13 +152,7 @@ if (process.argv.includes("--resume") && existsSync(out)) {
 } else {
     const seeds = fixtures().slice(0, Number(flag("--seeds", "Infinity")));
     await each(seeds, (done) => done.forEach((result) => offer(result, undefined)));
-    // More inputs, as a JSON list: those a fuzzer found, say. Shortest
-    // first, each is taken only when it reaches a transition the pool does
-    // not.
-    if (flag("--more")) {
-        const more = JSON.parse(readFileSync(flag("--more"), "utf8")).sort((a, b) => a.length - b.length);
-        await each(more, (done) => done.forEach((result) => offer(result, null)));
-    }
+    await more();
     console.log(`seeds: ${pool.length} inputs, ${reached.size} transitions`);
     frontier = pool.map((_, index) => index);
 }
@@ -163,5 +193,5 @@ for (let round = first; round <= rounds && frontier.length; round += 1) {
     console.log(`round ${round}: took ${frontier.length}, ${pool.length} inputs, ${reached.size} transitions`);
 }
 
-save(frontier.length === 0);
+save(frontier.length === 0, { made });
 console.log(frontier.length === 0 ? "closed" : "not closed: rounds ran out");

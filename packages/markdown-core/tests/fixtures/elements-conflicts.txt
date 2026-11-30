@@ -236,3 +236,258 @@ Document scope=1:1..1:16 anchor=null attributes={} children=1
     ├── Code scope=1:10..1:12 anchor=null attributes={} literal="x" children=0
     └── Text scope=1:13..1:16 anchor=null attributes={} literal="{k=\"" children=0
 ````````````````````````````````
+
+```````````````````````````````` example
+␀> :n{k="x
+> y"}
+
+- :n{class="a
+ : b"}
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:10 anchor=null attributes={} literal="�> :n{k=\"x" children=0
+├── Callout scope=2:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=2:3..2:5 anchor=null attributes={} children=1
+│       └── Text scope=2:3..2:5 anchor=null attributes={} literal="y\"}" children=0
+└── List scope=4:1..5:6 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=4:1..5:6 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=4:3..5:6 anchor=null attributes={} children=1
+            └── Directive scope=4:3..5:6 anchor=null attributes={.a .: .b} name="n" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+:::␀note
+%%
+x
+%%:::
+
+:::note
+%%
+:::
+%%
+:::
+.
+Document scope=1:1..10:3 anchor=null attributes={} children=2
+├── DirectiveBlock scope=1:1..8:3 anchor=null attributes={} name="�note" children=1
+│   └── Comment scope=2:1..7:2 anchor=null attributes={} literal="x\n%%:::\n\n:::note\n" children=0
+└── Paragraph scope=9:1..10:3 anchor=null attributes={} children=3
+    ├── Text scope=9:1..9:2 anchor=null attributes={} literal="%%" children=0
+    ├── SoftBreak scope=9:3..10:0 anchor=null attributes={} children=0
+    └── Text scope=10:1..10:3 anchor=null attributes={} literal=":::" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+::␀n[leaf]{#leaf .c k=→1 k=2}
+
+:::n{[container]{#box .c .c}
+body
+:::
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── DirectiveBlock scope=1:1..1:29 anchor="leaf" attributes={.c k="" 1="true" k="2"} name="�n" children=0
+│   └── DirectiveLabel scope=1:5..1:10 anchor=null attributes={} children=1
+│       └── Text scope=1:6..1:9 anchor=null attributes={} literal="leaf" children=0
+└── Paragraph scope=3:1..5:3 anchor=null attributes={} children=6
+    ├── Text scope=3:1..3:5 anchor=null attributes={} literal=":::n{" children=0
+    ├── Span scope=3:6..3:28 anchor="box" attributes={.c .c} children=1
+    │   └── Text scope=3:7..3:15 anchor=null attributes={} literal="container" children=0
+    ├── SoftBreak scope=3:29..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:4 anchor=null attributes={} literal="body" children=0
+    ├── SoftBreak scope=4:5..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:3 anchor=null attributes={} literal=":::" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+```␀&#10;
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..1:9 anchor=null attributes={} info="�\n" language="�" literal="" fenced=true closed=false children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<textar␀ea␃
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textar�ea" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+<textare␀a␃
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="<textare�a" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+␀
+
+
+
+
+%%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+o
+
+.
+Document scope=1:1..66:0 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="�" children=0
+├── Paragraph scope=6:1..6:2 anchor=null attributes={} children=1
+│   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
+└── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
+    └── Text scope=65:1..65:1 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+
+
+
+
+␀
+%%
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+o
+
+.
+Document scope=1:1..66:0 anchor=null attributes={} children=2
+├── Paragraph scope=5:1..6:2 anchor=null attributes={} children=3
+│   ├── Text scope=5:1..5:1 anchor=null attributes={} literal="�" children=0
+│   ├── SoftBreak scope=5:2..6:0 anchor=null attributes={} children=0
+│   └── Text scope=6:1..6:2 anchor=null attributes={} literal="%%" children=0
+└── Paragraph scope=65:1..65:1 anchor=null attributes={} children=1
+    └── Text scope=65:1..65:1 anchor=null attributes={} literal="o" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+# x
+
+<https://e␍
+xample.com>{#→x}
+.
+Document scope=1:1..4:16 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:3 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:3..1:3 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=3:1..4:16 anchor=null attributes={} children=4
+    ├── Text scope=3:1..3:1 anchor=null attributes={} literal="<" children=0
+    ├── Link scope=3:2..3:10 anchor=null attributes={} dest=url("https://e") title=null children=1
+    │   └── Text scope=3:2..3:10 anchor=null attributes={} literal="https://e" children=0
+    ├── SoftBreak scope=3:11..3:11 anchor=null attributes={} children=0
+    └── Text scope=4:1..4:16 anchor=null attributes={} literal="xample.com>{#\tx}" children=0
+````````````````````````````````

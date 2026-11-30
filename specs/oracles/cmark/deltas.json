@@ -271,6 +271,16 @@
             "note": "Spaces at the beginning of the line after a hard line break are ignored (CommonMark 6.7); cmark keeps them on a lazy continuation line of a list item, and the text drops them. Found by fuzz-parity (seed 1)."
         },
         {
+            "id": "spec-text-whitespace",
+            "input": "           hi           bar\n    Foo\n![*foo* bar][]\n> [r]: x\n  \tfoo\tbaz\t\tbim\n> baz\n",
+            "note": "Spaces and tabs at the beginning of a paragraph line are stripped (CommonMark 4.8); cmark keeps them on a lazy continuation line of a paragraph in a block quote."
+        },
+        {
+            "id": "spec-text-whitespace",
+            "input": "> a `x\n    `> [s]: y\n-----\n<div\n",
+            "note": "Spaces and tabs at the beginning of a paragraph line are stripped (CommonMark 4.8); cmark keeps them on a lazy continuation line of a paragraph in a block quote."
+        },
+        {
             "id": "topics",
             "input": "#5 bolt\n\n#hashtag\n",
             "note": "`#hashtag` without a following space is a topic; `#5` has numbers alone and stays text."
