@@ -123,8 +123,7 @@ impl Out {
         let mut line = String::new();
         line.push_str(name(&node.kind));
         line.push_str(" scope=");
-        let scopes: Vec<String> = node.runs.iter().map(|run| self.lines.scope(*run)).collect();
-        line.push_str(&scopes.join(","));
+        line.push_str(&self.lines.scope(node.span));
         line.push_str(" anchor=");
         opt_text(&mut line, node.anchor.as_deref());
         line.push_str(" attributes=");

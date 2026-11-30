@@ -3,8 +3,8 @@
 //! Every node kind is one variant of [`Kind`], carrying exactly the fields
 //! the contract gives that kind, so a consumer that matches on [`Kind`]
 //! handles every kind or does not compile.
-//! A node's source is its [`Node::runs`]: byte ranges of the document source,
-//! in source order.
+//! A node's source is its [`Node::span`]: a byte range of the document
+//! source.
 
 /// A byte span of the document source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,8 +23,8 @@ impl Span {
 /// One canonical AST node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
-    /// The node's own source, in source order; never empty.
-    pub runs: Vec<Span>,
+    /// The node's range of the source.
+    pub span: Span,
     pub anchor: Option<String>,
     pub attributes: Attributes,
     pub kind: Kind,
@@ -45,10 +45,9 @@ impl Drop for Node {
 }
 
 impl Node {
-    pub fn new(kind: Kind, runs: Vec<Span>) -> Node {
-        debug_assert!(!runs.is_empty(), "expected a node to have a run");
+    pub fn new(kind: Kind, span: Span) -> Node {
         Node {
-            runs,
+            span,
             anchor: None,
             attributes: Attributes::default(),
             kind,
@@ -57,12 +56,12 @@ impl Node {
 
     /// Where the node's source starts.
     pub fn start(&self) -> usize {
-        self.runs[0].start
+        self.span.start
     }
 
     /// Where the node's source ends.
     pub fn end(&self) -> usize {
-        self.runs[self.runs.len() - 1].end
+        self.span.end
     }
 
     /// The nodes this node owns, in canonical walk order.

@@ -2,8 +2,8 @@
 //!
 //! The walk is recursive over the event tree: a handler takes the index of an
 //! enter event and builds that token's node from the events up to its exit.
-//! Positions come from the events alone: a node's runs are its token's span
-//! less the prefixes of the containers around it.
+//! Positions come from the events alone: a node's span is its token's, from
+//! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
     Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note, Placement, Record,
@@ -27,7 +27,7 @@ pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     let metadata = compiler.metadata().map(Box::new);
     Node::new(
         Kind::Document { metadata, content },
-        vec![Span::new(0, line_start_before_end(bytes))],
+        Span::new(0, line_start_before_end(bytes)),
     )
 }
 
@@ -252,45 +252,25 @@ impl<'a> Compiler<'a> {
         .serialize()
     }
 
-    /// The runs of the leaf `start..end`: the span less the prefixes of
-    /// the containers around it.
-    fn runs(&self, start: usize, end: usize) -> Vec<Span> {
+    /// The span of the leaf `start..end`: from its first byte that is no
+    /// prefix of the containers around it.
+    fn span(&self, start: usize, end: usize) -> Span {
         let end = end.max(start);
-        let mut runs = vec![];
         let mut from = start;
         let first = self.holes.partition_point(|hole| hole.end <= from);
         for hole in &self.holes[first..] {
-            if hole.end <= from {
-                continue;
-            }
-            if hole.start < from {
-                from = hole.end.min(end);
-                continue;
-            }
-            if hole.start >= end {
-                break;
-            }
             if hole.start > from {
-                runs.push(Span::new(from, hole.start));
+                break;
             }
             from = hole.end.min(end);
         }
-        runs.push(Span::new(from, end));
-        // Runs that touch are one run.
-        let mut merged: Vec<Span> = vec![];
-        for run in runs {
-            match merged.last_mut() {
-                Some(last) if last.end == run.start => last.end = run.end,
-                _ => merged.push(run),
-            }
-        }
-        merged
+        Span::new(from, end)
     }
 
-    /// The one run of the container `start..end`, which holds the prefixes
-    /// of its lines.
-    fn whole(start: usize, end: usize) -> Vec<Span> {
-        vec![Span::new(start, end.max(start))]
+    /// The span of the container `start..end`, which holds the prefixes of
+    /// its lines.
+    fn whole(start: usize, end: usize) -> Span {
+        Span::new(start, end.max(start))
     }
 
     /// The enter indices of the tokens directly in `from..to`.
@@ -458,7 +438,7 @@ impl<'a> Compiler<'a> {
             Kind::Metadata {
                 fields: Box::new(fields),
             },
-            vec![Span::new(self.start(index), self.end(index))],
+            Span::new(self.start(index), self.end(index)),
         ))
     }
 
@@ -492,7 +472,7 @@ impl<'a> Compiler<'a> {
                         level: u8::try_from(level).unwrap_or(6),
                         content,
                     },
-                    self.runs(self.lead(index), self.end(index)),
+                    self.span(self.lead(index), self.end(index)),
                 )
             }
             Block::HeadingSetext => {
@@ -506,14 +486,14 @@ impl<'a> Compiler<'a> {
                 };
                 Node::new(
                     Kind::Heading { level, content },
-                    self.runs(self.lead(index), self.end(index)),
+                    self.span(self.lead(index), self.end(index)),
                 )
             }
             Block::ThematicBreak => {
                 let end = self
                     .blank_tail(self.exits[index])
                     .unwrap_or_else(|| self.end(index));
-                Node::new(Kind::ThematicBreak, self.runs(self.lead(index), end))
+                Node::new(Kind::ThematicBreak, self.span(self.lead(index), end))
             }
             Block::CodeIndented => self.code_block_indented(index),
             Block::CodeFenced => self.code_block_fenced(index),
@@ -521,7 +501,7 @@ impl<'a> Compiler<'a> {
                 Kind::Comment {
                     literal: self.fenced_literal(index, Name::CommentFence, Name::CommentChunk),
                 },
-                self.runs(self.lead(index), self.stop(index)),
+                self.span(self.lead(index), self.stop(index)),
             ),
             Block::HtmlFlow => {
                 let literal = self.literal_lines(index, Name::HtmlFlowData);
@@ -531,7 +511,7 @@ impl<'a> Compiler<'a> {
                     },
                     None => Kind::HtmlBlock { literal },
                 };
-                Node::new(kind, self.runs(self.lead(index), self.stop(index)))
+                Node::new(kind, self.span(self.lead(index), self.stop(index)))
             }
             Block::Quote => {
                 let runs = Self::whole(self.lead(index), self.stop(index));
@@ -570,7 +550,7 @@ impl<'a> Compiler<'a> {
                         label,
                         content: vec![],
                     },
-                    self.runs(self.lead(index), self.end(index)),
+                    self.span(self.lead(index), self.end(index)),
                 )
             }
             Block::DirectiveContainer => {
@@ -625,7 +605,7 @@ impl<'a> Compiler<'a> {
                     Kind::FormulaBlock {
                         literal: literal.trim_matches(WHITESPACE).to_string(),
                     },
-                    self.runs(self.lead(index), self.stop(index)),
+                    self.span(self.lead(index), self.stop(index)),
                 )
             }
             // Frontmatter is the document’s metadata (`metadata`); an
@@ -647,7 +627,7 @@ impl<'a> Compiler<'a> {
         let identifier = self.child(index, Name::BlockIdentifier)?;
         let text = self.text(identifier);
         let (start, end) = (self.start(identifier), self.end(identifier));
-        let runs = self.runs(start, end);
+        let runs = self.span(start, end);
         // The line the item starts on names the item: it is an empty
         // paragraph, over the line.
         if self.item_paragraph == Some(index) {
@@ -655,7 +635,7 @@ impl<'a> Compiler<'a> {
             self.item_anchor = Some(text[1..text.len() - 1].to_string());
             return Some(Node::new(
                 Kind::Paragraph { content: vec![] },
-                self.runs(start, self.end(index)),
+                self.span(start, self.end(index)),
             ));
         }
         if let Some(owner) = owner {
@@ -665,16 +645,8 @@ impl<'a> Compiler<'a> {
             );
             if trailed && owner.anchor.is_none() && self.blank_before(start) {
                 owner.anchor = Some(text[1..text.len() - 1].to_string());
-                // The last run goes on to the end of the identifier: less
-                // the prefixes of the containers on the way for a table,
-                // which is a leaf.
-                if let Some(last) = owner.runs.pop() {
-                    if matches!(owner.kind, Kind::Table { .. }) {
-                        owner.runs.extend(self.runs(last.start, end));
-                    } else {
-                        owner.runs.extend(Self::whole(last.start, end));
-                    }
-                }
+                // The span goes on to the end of the identifier.
+                owner.span.end = end.max(owner.span.start);
                 return None;
             }
         }
@@ -689,7 +661,7 @@ impl<'a> Compiler<'a> {
                     runs,
                 )],
             },
-            self.runs(start, self.end(index)),
+            self.span(start, self.end(index)),
         ))
     }
 
@@ -743,7 +715,7 @@ impl<'a> Compiler<'a> {
                     Kind::Text {
                         literal: text.to_string(),
                     },
-                    self.runs(self.start(identifier), self.end(identifier)),
+                    self.span(self.start(identifier), self.end(identifier)),
                 ));
             } else {
                 anchor = Some(id);
@@ -751,7 +723,7 @@ impl<'a> Compiler<'a> {
         }
         let mut node = Node::new(
             Kind::Paragraph { content },
-            self.runs(self.skip(start, self.end(index)), self.end(index)),
+            self.span(self.skip(start, self.end(index)), self.end(index)),
         );
         node.anchor = anchor;
         node
@@ -827,7 +799,7 @@ impl<'a> Compiler<'a> {
             },
             // The code starts in the byte holding its first column past
             // the indent.
-            self.runs(
+            self.span(
                 self.inside(index)
                     .first()
                     .filter(|first| self.name(**first) == Name::SpaceOrTab)
@@ -879,7 +851,7 @@ impl<'a> Compiler<'a> {
             .count()
             > 1;
         let literal = self.fenced_literal(index, Name::CodeFencedFence, Name::CodeFlowChunk);
-        let runs = self.runs(self.lead(index), self.stop(index));
+        let runs = self.span(self.lead(index), self.stop(index));
         // A fence whose info string is `formula` is a formula block.
         if info.as_deref().map(|info| info.trim_matches(WHITESPACE)) == Some("formula") {
             return Node::new(
@@ -1184,7 +1156,7 @@ impl<'a> Compiler<'a> {
                 dest: Destination::Url(dest),
                 title,
             },
-            self.runs(self.lead(index), self.end(index)),
+            self.span(self.lead(index), self.end(index)),
         )
     }
 
@@ -1290,7 +1262,7 @@ impl<'a> Compiler<'a> {
             }
             cells.push(Node::new(
                 Kind::TableCell { content },
-                self.runs(start, end),
+                self.span(start, end),
             ));
         }
         // A missing cell takes the last byte of its row.
@@ -1299,11 +1271,11 @@ impl<'a> Compiler<'a> {
         while cells.len() < columns {
             cells.push(Node::new(
                 Kind::TableCell { content: vec![] },
-                vec![Span::new(start, end)],
+                Span::new(start, end),
             ));
         }
         cells.truncate(columns);
-        Node::new(Kind::TableRow { cells }, self.runs(self.lead(index), end))
+        Node::new(Kind::TableRow { cells }, self.span(self.lead(index), end))
     }
 
     // Strings.
@@ -1465,7 +1437,7 @@ impl<'a> Compiler<'a> {
                     hard = false;
                     nodes.push(Node::new(
                         kind,
-                        self.runs(self.start(index), self.end(index)),
+                        self.span(self.start(index), self.end(index)),
                     ));
                 }
                 Role::Inline(Inline::HardBreakEscape) => {
@@ -1474,7 +1446,7 @@ impl<'a> Compiler<'a> {
                     let end = line_end(self.bytes, self.end(index));
                     nodes.push(Node::new(
                         Kind::LineBreak,
-                        self.runs(self.start(index), end),
+                        self.span(self.start(index), end),
                     ));
                     skip_ending = true;
                 }
@@ -1508,7 +1480,7 @@ impl<'a> Compiler<'a> {
                     Kind::Text {
                         literal: text.literal,
                     },
-                    self.runs(text.start, text.end),
+                    self.span(text.start, text.end),
                 ));
             }
         }
@@ -1522,7 +1494,7 @@ impl<'a> Compiler<'a> {
 
     fn inline_node(&mut self, index: usize) -> Option<Node> {
         let name = self.name(index);
-        let runs = self.runs(self.start(index), self.end(index));
+        let runs = self.span(self.start(index), self.end(index));
         let inline = match name.role() {
             Role::Inline(inline) => inline,
             Role::Block(_) | Role::Space(_) | Role::Part => return None,
@@ -1593,7 +1565,7 @@ impl<'a> Compiler<'a> {
                             Kind::Text {
                                 literal: references(self.text(child)),
                             },
-                            self.runs(self.start(child), self.end(child)),
+                            self.span(self.start(child), self.end(child)),
                         )
                     })
                     .into_iter()
@@ -1619,7 +1591,7 @@ impl<'a> Compiler<'a> {
                 Kind::Link {
                     dest: Destination::Url(dest),
                     title: None,
-                    content: vec![Node::new(Kind::Text { literal }, runs.clone())],
+                    content: vec![Node::new(Kind::Text { literal }, runs)],
                 }
             }
             Inline::Media => self.link(index),
@@ -1670,7 +1642,7 @@ impl<'a> Compiler<'a> {
                         prefix: vec![],
                         suffix: vec![],
                     },
-                    self.runs(self.start(index) + 1, self.end(index) - 1),
+                    self.span(self.start(index) + 1, self.end(index) - 1),
                 );
                 Kind::Cite {
                     citations: vec![citation],
@@ -1699,9 +1671,9 @@ impl<'a> Compiler<'a> {
                         {
                             end = at;
                         }
-                        (self.label_content(text), self.runs(self.start(text), end))
+                        (self.label_content(text), self.span(self.start(text), end))
                     }
-                    None => (vec![], runs.clone()),
+                    None => (vec![], runs),
                 };
                 self.script = script;
                 let note = Node::new(
@@ -1709,7 +1681,7 @@ impl<'a> Compiler<'a> {
                         label: None,
                         content,
                     },
-                    runs.clone(),
+                    runs,
                 );
                 let citation = Node::new(
                     Kind::Citation {
@@ -1852,7 +1824,7 @@ impl<'a> Compiler<'a> {
                 prefix,
                 suffix,
             },
-            self.runs(self.start(index), self.end(index)),
+            self.span(self.start(index), self.end(index)),
         )
     }
 
@@ -2002,7 +1974,7 @@ impl<'a> Compiler<'a> {
     /// The label of the directive at `index`, from bracket to bracket.
     fn directive_label(&mut self, index: usize) -> Option<Box<Node>> {
         self.child(index, Name::DirectiveLabel).map(|label| {
-            let runs = self.runs(self.start(label), self.end(label));
+            let runs = self.span(self.start(label), self.end(label));
             Box::new(Node::new(
                 Kind::DirectiveLabel {
                     content: self.label_content(label),
@@ -2150,9 +2122,7 @@ impl<'a> Compiler<'a> {
             content.pop();
         } else {
             literal.truncate(literal.len() - size);
-            if let Some(run) = last.runs.last_mut() {
-                run.end = cut;
-            }
+            last.span.end = cut;
         }
         Some(dimensions)
     }

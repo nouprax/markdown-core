@@ -119,9 +119,9 @@ fn drops() {
         thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                let mut node = Node::new(Kind::SoftBreak, vec![Span::new(0, 1)]);
+                let mut node = Node::new(Kind::SoftBreak, Span::new(0, 1));
                 for _ in 0..200_000 {
-                    node = Node::new(shape(vec![node]), vec![Span::new(0, 1)]);
+                    node = Node::new(shape(vec![node]), Span::new(0, 1));
                 }
                 drop(node);
             })

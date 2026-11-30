@@ -773,9 +773,9 @@ this repository stays green, which is why this example exists.
 .
 Document scope=1:1..2:6 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:3..2:0,2:3..2:6 anchor=null attributes={} children=3
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
         ├── Text scope=1:3..1:4 anchor=null attributes={} literal="a " children=0
-        ├── Code scope=1:5..2:0,2:3..2:4 anchor=null attributes={} literal="x y" children=0
+        ├── Code scope=1:5..2:4 anchor=null attributes={} literal="x y" children=0
         └── Text scope=2:5..2:6 anchor=null attributes={} literal=" b" children=0
 ````````````````````````````````
 
@@ -1266,7 +1266,7 @@ a
 .
 Document scope=1:1..3:1 anchor=null attributes={} children=2
 ├── Callout scope=1:1..2:2 anchor=null attributes={} variant=null collapsed=null children=1
-│   └── Heading scope=1:2..2:0,2:2..2:2 anchor=null attributes={} level=1 children=1
+│   └── Heading scope=1:2..2:2 anchor=null attributes={} level=1 children=1
 │       └── Text scope=1:2..1:2 anchor=null attributes={} literal="r" children=0
 └── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
     └── Text scope=3:1..3:1 anchor=null attributes={} literal="a" children=0
@@ -1297,7 +1297,7 @@ Document scope=1:1..6:3 anchor=null attributes={} children=1
     │   └── Paragraph scope=1:3..1:3 anchor=null attributes={} children=1
     │       └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
     ├── ListItem scope=2:1..5:0 anchor=null attributes={} status=null children=1
-    │   └── CodeBlock scope=2:3..3:0,3:3..5:0 anchor=null attributes={} info=null language=null literal="b\n\n\n" fenced=true closed=false children=0
+    │   └── CodeBlock scope=2:3..5:0 anchor=null attributes={} info=null language=null literal="b\n\n\n" fenced=true closed=false children=0
     └── ListItem scope=6:1..6:3 anchor=null attributes={} status=null children=1
         └── Paragraph scope=6:3..6:3 anchor=null attributes={} children=1
             └── Text scope=6:3..6:3 anchor=null attributes={} literal="c" children=0
@@ -1310,7 +1310,7 @@ x
 .
 Document scope=1:1..3:1 anchor=null attributes={} children=2
 ├── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
-│   └── CodeBlock scope=1:3..2:0,2:2..2:1 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+│   └── CodeBlock scope=1:3..2:1 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
 └── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
     └── Text scope=3:1..3:1 anchor=null attributes={} literal="x" children=0
 ````````````````````````````````
@@ -1696,7 +1696,7 @@ Document scope=1:1..2:3 anchor=null attributes={} children=1
 .
 Document scope=1:1..2:1 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:1 anchor=null attributes={} variant=null collapsed=null children=1
-    └── CodeBlock scope=1:7..2:0,2:2..2:1 anchor=null attributes={} info=null language=null literal="m\n" fenced=false closed=true children=0
+    └── CodeBlock scope=1:7..2:1 anchor=null attributes={} info=null language=null literal="m\n" fenced=false closed=true children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -1781,7 +1781,7 @@ Document scope=1:1..1:10 anchor=null attributes={} children=1
 Document scope=1:1..2:8 anchor=null attributes={} children=1
 └── List scope=1:1..2:8 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=1
     └── ListItem scope=1:1..2:8 anchor=null attributes={} status=null children=1
-        └── CodeBlock scope=1:8..2:0,2:4..2:8 anchor=null attributes={} info=null language=null literal="e\nl\n" fenced=false closed=true children=0
+        └── CodeBlock scope=1:8..2:8 anchor=null attributes={} info=null language=null literal="e\nl\n" fenced=false closed=true children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -1850,8 +1850,8 @@ Document scope=1:1..3:7 anchor=null attributes={} children=2
 .
 Document scope=1:1..2:4 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:4 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:2..2:0,2:3..2:4 anchor=null attributes={} children=1
-        └── Code scope=1:2..2:0,2:3..2:4 anchor=null attributes={} literal=" " children=0
+    └── Paragraph scope=1:2..2:4 anchor=null attributes={} children=1
+        └── Code scope=1:2..2:4 anchor=null attributes={} literal=" " children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -1861,8 +1861,8 @@ Document scope=1:1..2:4 anchor=null attributes={} children=1
 Document scope=1:1..2:5 anchor=null attributes={} children=1
 └── List scope=1:1..2:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
     └── ListItem scope=1:1..2:5 anchor=null attributes={} status=null children=1
-        └── Paragraph scope=1:3..2:0,2:3..2:5 anchor=null attributes={} children=1
-            └── Code scope=1:3..2:0,2:3..2:5 anchor=null attributes={} literal=" " children=0
+        └── Paragraph scope=1:3..2:5 anchor=null attributes={} children=1
+            └── Code scope=1:3..2:5 anchor=null attributes={} literal=" " children=0
 ````````````````````````````````
 
 ```````````````````````````````` example autolink
@@ -1958,12 +1958,12 @@ Document scope=1:1..7:1 anchor=null attributes={} children=3
 ├── List scope=1:1..4:0 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
 │   └── ListItem scope=1:1..4:0 anchor=null attributes={} status=null children=2
 │       ├── Callout scope=1:3..2:3 anchor=null attributes={} variant=null collapsed=null children=1
-│       │   └── CodeBlock scope=1:5..2:0,2:4..2:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+│       │   └── CodeBlock scope=1:5..2:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
 │       └── Paragraph scope=3:3..3:3 anchor=null attributes={} children=1
 │           └── Text scope=3:3..3:3 anchor=null attributes={} literal="a" children=0
 ├── Callout scope=5:1..6:3 anchor=null attributes={} variant=null collapsed=null children=1
 │   └── Callout scope=5:3..6:3 anchor=null attributes={} variant=null collapsed=null children=1
-│       └── CodeBlock scope=5:5..6:0,6:4..6:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
+│       └── CodeBlock scope=5:5..6:3 anchor=null attributes={} info=null language=null literal="\n" fenced=true closed=false children=0
 └── Paragraph scope=7:1..7:1 anchor=null attributes={} children=1
     └── Text scope=7:1..7:1 anchor=null attributes={} literal="b" children=0
 ````````````````````````````````
@@ -2039,7 +2039,7 @@ Document scope=1:1..1:12 anchor=null attributes={} children=1
 .
 Document scope=1:1..2:5 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:2..2:0,2:4..2:5 anchor=null attributes={} children=3
+    └── Paragraph scope=1:2..2:5 anchor=null attributes={} children=3
         ├── Text scope=1:2..1:2 anchor=null attributes={} literal="t" children=0
         ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
         └── Text scope=2:5..2:5 anchor=null attributes={} literal="t" children=0
@@ -2093,8 +2093,8 @@ Document scope=1:1..2:3 anchor=null attributes={} children=1
 .
 Document scope=1:1..2:6 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:3..2:0,2:3..2:6 anchor=null attributes={} children=1
-        └── Link scope=1:3..2:0,2:3..2:6 anchor=null attributes={} dest=url("u") title="a\nb" children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=1
+        └── Link scope=1:3..2:6 anchor=null attributes={} dest=url("u") title="a\nb" children=1
             └── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
 ````````````````````````````````
 
@@ -2158,8 +2158,8 @@ Document scope=1:1..1:13 anchor=null attributes={} children=1
 .
 Document scope=1:1..2:5 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:2..2:0,2:4..2:5 anchor=null attributes={} children=1
-        └── Code scope=1:2..2:0,2:4..2:5 anchor=null attributes={} literal=" " children=0
+    └── Paragraph scope=1:2..2:5 anchor=null attributes={} children=1
+        └── Code scope=1:2..2:5 anchor=null attributes={} literal=" " children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -2287,7 +2287,7 @@ Document scope=1:1..3:6 anchor=null attributes={} children=2
 Document scope=1:1..4:3 anchor=null attributes={} children=1
 └── Callout scope=1:1..4:3 anchor=null attributes={} variant=null collapsed=null children=2
     ├── Reference scope=1:3..1:8 anchor=null attributes={} label="r" dest=url("x") title=null children=0
-    └── Paragraph scope=2:3..3:0,3:3..4:3 anchor=null attributes={} children=5
+    └── Paragraph scope=2:3..4:3 anchor=null attributes={} children=5
         ├── Text scope=2:3..2:5 anchor=null attributes={} literal="---" children=0
         ├── SoftBreak scope=2:6..3:0 anchor=null attributes={} children=0
         ├── Text scope=3:3..3:8 anchor=null attributes={} literal="[s]: y" children=0
@@ -2661,7 +2661,7 @@ Document scope=1:1..2:3 anchor=null attributes={} children=1
 .
 Document scope=1:1..2:2 anchor=null attributes={} children=1
 └── Callout scope=1:1..2:2 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Paragraph scope=1:2..2:0,2:2..2:2 anchor=null attributes={} children=3
+    └── Paragraph scope=1:2..2:2 anchor=null attributes={} children=3
         ├── Text scope=1:2..1:3 anchor=null attributes={} literal="*o" children=0
         ├── SoftBreak scope=1:4..2:0 anchor=null attributes={} children=0
         └── Text scope=2:2..2:2 anchor=null attributes={} literal="*" children=0
@@ -2740,8 +2740,8 @@ Document scope=1:1..1:5 anchor=null attributes={} children=1
 .
 Document scope=1:1..4:11 anchor=null attributes={} children=1
 └── Callout scope=1:1..4:11 anchor=null attributes={} variant=null collapsed=null children=2
-    ├── Paragraph scope=1:3..2:0,2:3..2:4 anchor=null attributes={} children=1
-    │   └── Link scope=1:3..2:0,2:3..2:4 anchor=null attributes={} dest=reference("a b") title=null children=3
+    ├── Paragraph scope=1:3..2:4 anchor=null attributes={} children=1
+    │   └── Link scope=1:3..2:4 anchor=null attributes={} dest=reference("a b") title=null children=3
     │       ├── Text scope=1:4..1:4 anchor=null attributes={} literal="a" children=0
     │       ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
     │       └── Text scope=2:3..2:3 anchor=null attributes={} literal="b" children=0
@@ -2757,8 +2757,8 @@ Document scope=1:1..4:11 anchor=null attributes={} children=1
 Document scope=1:1..4:4 anchor=null attributes={} children=1
 └── Callout scope=1:1..4:4 anchor=null attributes={} variant=null collapsed=null children=2
     ├── Reference scope=1:3..1:11 anchor=null attributes={} label="a b" dest=url("/x") title=null children=0
-    └── Paragraph scope=3:3..4:0,4:3..4:4 anchor=null attributes={} children=1
-        └── Link scope=3:3..4:0,4:3..4:4 anchor=null attributes={} dest=reference("a b") title=null children=1
+    └── Paragraph scope=3:3..4:4 anchor=null attributes={} children=1
+        └── Link scope=3:3..4:4 anchor=null attributes={} dest=reference("a b") title=null children=1
             └── Text scope=3:4..3:4 anchor=null attributes={} literal="x" children=0
 ````````````````````````````````
 
@@ -2770,7 +2770,7 @@ Document scope=1:1..4:4 anchor=null attributes={} children=1
 .
 Document scope=1:1..4:3 anchor=null attributes={} children=2
 ├── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
-│   └── Reference scope=1:3..2:0,2:3..2:6 anchor=null attributes={} label="y" dest=url("b") title=null children=0
+│   └── Reference scope=1:3..2:6 anchor=null attributes={} label="y" dest=url("b") title=null children=0
 └── Paragraph scope=4:1..4:3 anchor=null attributes={} children=1
     └── Link scope=4:1..4:3 anchor=null attributes={} dest=reference("y") title=null children=1
         └── Text scope=4:2..4:2 anchor=null attributes={} literal="y" children=0
@@ -2825,7 +2825,7 @@ Document scope=1:1..6:5 anchor=null attributes={} children=3
 │   └── Text scope=3:8..3:14 anchor=null attributes={} literal=" bar][]" children=0
 └── Callout scope=4:1..6:5 anchor=null attributes={} variant=null collapsed=null children=2
     ├── Reference scope=4:3..4:8 anchor=null attributes={} label="r" dest=url("x") title=null children=0
-    └── Paragraph scope=5:4..6:0,6:3..6:5 anchor=null attributes={} children=3
+    └── Paragraph scope=5:4..6:5 anchor=null attributes={} children=3
         ├── Text scope=5:4..5:15 anchor=null attributes={} literal="foo\tbaz\t\tbim" children=0
         ├── SoftBreak scope=5:16..6:0 anchor=null attributes={} children=0
         └── Text scope=6:3..6:5 anchor=null attributes={} literal="baz" children=0

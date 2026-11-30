@@ -197,12 +197,12 @@ Document scope=1:1..1:65 anchor=null attributes={} children=1
 .
 Document scope=1:1..5:5 anchor=null attributes={} children=2
 ├── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
-│   └── Paragraph scope=1:3..2:0,2:3..2:5 anchor=null attributes={} children=1
-│       └── Directive scope=1:3..2:0,2:3..2:5 anchor=null attributes={k="x y"} name="n" children=0
+│   └── Paragraph scope=1:3..2:5 anchor=null attributes={} children=1
+│       └── Directive scope=1:3..2:5 anchor=null attributes={k="x y"} name="n" children=0
 └── List scope=4:1..5:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
     └── ListItem scope=4:1..5:5 anchor=null attributes={} status=null children=1
-        └── Paragraph scope=4:3..5:0,5:3..5:5 anchor=null attributes={} children=1
-            └── Directive scope=4:3..5:0,5:3..5:5 anchor=null attributes={.a .b} name="n" children=0
+        └── Paragraph scope=4:3..5:5 anchor=null attributes={} children=1
+            └── Directive scope=4:3..5:5 anchor=null attributes={.a .b} name="n" children=0
 ````````````````````````````````
 
 ```````````````````````````````` example
@@ -737,7 +737,7 @@ Document scope=1:1..10:3 anchor=null attributes={} children=3
 ├── Heading scope=4:1..6:1 anchor="x" attributes={} level=1 children=1
 │   └── Text scope=4:1..4:1 anchor=null attributes={} literal="a" children=0
 └── Callout scope=8:1..10:3 anchor=null attributes={} variant=null collapsed=null children=1
-    └── Heading scope=8:3..9:0,9:3..10:0,10:3..10:3 anchor=null attributes={.d} level=2 children=1
+    └── Heading scope=8:3..10:3 anchor=null attributes={.d} level=2 children=1
         └── Text scope=8:3..8:3 anchor=null attributes={} literal="b" children=0
 ````````````````````````````````
 
