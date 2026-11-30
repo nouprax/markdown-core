@@ -115,6 +115,9 @@ fn close(tokenizer: &mut Tokenizer, name: Name) -> State {
 pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Point, Vec<Event>)> {
     let bytes = tokenizer.parse_state.bytes;
     let mut at = start.index;
+    // The point at `at`, kept as `at` moves so no candidate rescans the
+    // line before it.
+    let mut point = start.clone();
     while at < end {
         match bytes[at] {
             b'\\' if at + 1 < end && bytes[at + 1].is_ascii_punctuation() => {
@@ -126,7 +129,8 @@ pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Po
                 while cut > start.index && matches!(bytes[cut - 1], b'\t' | b' ') {
                     cut -= 1;
                 }
-                let mut scratch = Tokenizer::new(advance(bytes, start, at), tokenizer.parse_state);
+                point = advance(bytes, &point, at);
+                let mut scratch = Tokenizer::new(point.clone(), tokenizer.parse_state);
                 let state = scratch.run(
                     (at, 0),
                     (end, 0),

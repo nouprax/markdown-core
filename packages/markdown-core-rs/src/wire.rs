@@ -268,9 +268,11 @@ impl Tables {
         for (_, id, _) in &self.references {
             out.u64(*id);
         }
+        // The first Reference in source order wins its label.
+        let mut known = std::collections::HashSet::new();
         let mut labels: Vec<(&str, u64)> = vec![];
         for (_, id, label) in &self.references {
-            if !labels.iter().any(|(known, _)| *known == label.as_str()) {
+            if known.insert(label.as_str()) {
                 labels.push((label, *id));
             }
         }
