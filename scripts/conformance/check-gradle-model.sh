@@ -17,9 +17,9 @@ ide_import_plan=$(scripts/tools/run-gradle.sh \
     --dry-run \
     --no-configuration-cache)
 if printf '%s\n' "$ide_import_plan" | grep -Eq \
-    ':(configure|build)(LinuxX64|MacosArm64)NativeFacade'; then
+    ':buildParser[A-Za-z0-9]+ '; then
     printf '%s\n' "$ide_import_plan" >&2
-    echo "Gradle IDE import depends on a native CMake build" >&2
+    echo "Gradle IDE import depends on a native parser build" >&2
     exit 1
 fi
 

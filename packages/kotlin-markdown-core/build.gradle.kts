@@ -249,32 +249,35 @@ val generateCanonicalAstCommonTest =
 val rustCrate = repositoryRoot.dir("packages/markdown-core-rs")
 val rustTargetDirectory = layout.buildDirectory.dir("rust")
 
+val rustStaticLibraries = mutableMapOf<String, TaskProvider<Exec>>()
+
 /**
  * Builds the parser crate as a static library for the Rust target [triple],
  * at `build/rust/<triple>/release/libmarkdown_core.a`. Only the static
- * library is built, so no linker for the target is needed.
+ * library is built, so no linker for the target is needed. One task builds
+ * each triple, so the JNI and cinterop consumers of a host share it.
  */
-fun rustStaticLibrary(
-    taskName: String,
-    triple: String,
-): TaskProvider<Exec> =
-    tasks.register<Exec>(taskName) {
-        inputs.files(rustCrate.files("Cargo.toml", "Cargo.lock"))
-        inputs.dir(rustCrate.dir("src"))
-        outputs.file(rustTargetDirectory.map { it.file("$triple/release/libmarkdown_core.a") })
-        workingDir(rustCrate.asFile)
-        commandLine(
-            "cargo",
-            "rustc",
-            "--release",
-            "--lib",
-            "--crate-type",
-            "staticlib",
-            "--target",
-            triple,
-            "--target-dir",
-            rustTargetDirectory.get().asFile.absolutePath,
-        )
+fun rustStaticLibrary(triple: String): TaskProvider<Exec> =
+    rustStaticLibraries.getOrPut(triple) {
+        val words = triple.split('-', '_').joinToString("") { it.replaceFirstChar(Char::uppercase) }
+        tasks.register<Exec>("buildParser$words") {
+            inputs.files(rustCrate.files("Cargo.toml", "Cargo.lock"))
+            inputs.dir(rustCrate.dir("src"))
+            outputs.file(rustTargetDirectory.map { it.file("$triple/release/libmarkdown_core.a") })
+            workingDir(rustCrate.asFile)
+            commandLine(
+                "cargo",
+                "rustc",
+                "--release",
+                "--lib",
+                "--crate-type",
+                "staticlib",
+                "--target",
+                triple,
+                "--target-dir",
+                rustTargetDirectory.get().asFile.absolutePath,
+            )
+        }
     }
 
 fun KotlinNativeTarget.configureNativeFacade(triple: String) {
@@ -282,7 +285,7 @@ fun KotlinNativeTarget.configureNativeFacade(triple: String) {
     val archiveDirectory = rustTargetDirectory.map { it.dir("$triple/release") }
     val generatedDefinitionDirectory = layout.buildDirectory.dir("generated/cinterop/$name")
     val embedNativeLibraries = !isIdeModelImport
-    val buildTask = rustStaticLibrary("build${capitalizedTarget}NativeFacade", triple)
+    val buildTask = rustStaticLibrary(triple)
     val generateDefinition =
         tasks.register<Copy>("generate${capitalizedTarget}NativeDefinition") {
             from(layout.projectDirectory.file("src/nativeInterop/cinterop/markdown_core_kotlin.def"))
@@ -331,7 +334,7 @@ val desktopTriple =
         "linux-x64" -> "x86_64-unknown-linux-gnu"
         else -> null
     }
-val buildDesktopParser = rustStaticLibrary("buildDesktopParser", desktopTriple ?: "unsupported")
+val buildDesktopParser = rustStaticLibrary(desktopTriple ?: "unsupported")
 
 val configureDesktopJni =
     tasks.register<Exec>("configureDesktopJni") {
