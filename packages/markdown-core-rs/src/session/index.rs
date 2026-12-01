@@ -6,7 +6,7 @@
 
 use crate::session::{HostId, OwnerId, ResolvedRef};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const ORDER_STEP: u64 = 1 << 24;
 
@@ -351,11 +351,42 @@ impl Default for HostRoot {
 ///
 /// Cloning a [`RelationIndex`] across snapshots is `O(1)` (three `Arc` increments, zero heap allocations),
 /// and mutations copy-on-write only touched `64 x 64` leaf shards in `O(touched)`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RelationIndex {
     defs: Arc<DefRoot>,
     owners: Arc<OwnerRoot>,
     hosts: Arc<HostRoot>,
+}
+
+struct VacantRoots {
+    defs: Arc<DefRoot>,
+    owners: Arc<OwnerRoot>,
+    hosts: Arc<HostRoot>,
+}
+
+impl Default for RelationIndex {
+    fn default() -> Self {
+        static VACANT_INDEX: OnceLock<VacantRoots> = OnceLock::new();
+        if let Some(v) = VACANT_INDEX.get() {
+            return Self {
+                defs: Arc::clone(&v.defs),
+                owners: Arc::clone(&v.owners),
+                hosts: Arc::clone(&v.hosts),
+            };
+        }
+        let v = VacantRoots {
+            defs: Arc::new(DefRoot::default()),
+            owners: Arc::new(OwnerRoot::default()),
+            hosts: Arc::new(HostRoot::default()),
+        };
+        let out = Self {
+            defs: Arc::clone(&v.defs),
+            owners: Arc::clone(&v.owners),
+            hosts: Arc::clone(&v.hosts),
+        };
+        let _ = VACANT_INDEX.set(v);
+        out
+    }
 }
 
 impl Clone for RelationIndex {

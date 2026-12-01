@@ -9,8 +9,8 @@ use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationInde
 use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, OpenHead, TileItem, TileNode,
+    AstAssembler, BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame,
+    InlineData, InlineHostSlot, OpenHead, TileItem, TileNode,
 };
 use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
 use crate::state::{Name as StateName, State};
@@ -109,6 +109,103 @@ pub(crate) fn open_initial(
     let mut relations = RelationIndex::default();
     let doc_span_end = compute_doc_span_end(&text);
     rebuild_all_on_text(text, doc_span_end, profile, &mut relations, ids, switches)
+}
+
+/// Stream a one-shot canonical AST parse through [`AstAssembler`] without retaining persistent
+/// [`BlockTree`] nodes, per-tile [`Event`] buffers, or reverse [`RelationIndex`] host shards.
+pub(crate) fn parse_oneshot_with_profile(source: &str, profile: &DialectProfile) -> Node {
+    let text = TextStore::from_text(source);
+    let doc_span_end = compute_doc_span_end(&text);
+    let doc_len = text.len_bytes();
+    if doc_len == 0 {
+        return AstAssembler::new(0).finish(doc_span_end).0;
+    }
+
+    let mut counters = Counters::default();
+    let switches = FaultSwitch::default();
+    let mut raw_tiles = Vec::new();
+    let mut pos = 0usize;
+    let mut cur_cp = CheckpointState::doc_start(profile.id());
+    let mut has_defs = false;
+    while pos < doc_len {
+        let raw = scan_tile_at(&text, profile, pos, cur_cp, switches, &mut counters);
+        cur_cp = raw.exit_state.clone();
+        cur_cp.at_doc_start = false;
+        pos += raw.tile_bytes;
+        has_defs |= !raw.defs.is_empty();
+        raw_tiles.push(raw);
+    }
+
+    let mut relations = RelationIndex::default();
+    if has_defs {
+        let ord_list = OrderKey::between(None, None, raw_tiles.len());
+        let mut added_defs = Vec::new();
+        for (idx, (raw, ord_key)) in raw_tiles.iter().zip(ord_list).enumerate() {
+            if !raw.defs.is_empty() {
+                added_defs.push((OwnerId((idx as u64) + 1), ord_key, raw.defs.clone()));
+            }
+        }
+        let _ = relations.update_batch(&[], &added_defs);
+    }
+
+    let mut asm = AstAssembler::new(raw_tiles.len());
+    let mut cur_byte = 0usize;
+    let mut tile_buf = Vec::new();
+    let mut next_host = 1u64;
+    for raw in raw_tiles {
+        tile_buf.clear();
+        text.read_into(
+            Bounds::new(cur_byte, cur_byte + raw.tile_bytes),
+            &mut tile_buf,
+        );
+        let at_doc_end = cur_byte + raw.tile_bytes == doc_len;
+
+        let mut hosts = Vec::with_capacity(raw.raw_hosts.len());
+        for rh in raw.raw_hosts {
+            let host_id = HostId(next_host);
+            next_host += 1;
+            let host_env = HostEnv {
+                tile_bytes: &tile_buf,
+                block_events: &raw.block_events,
+                profile,
+                relations: &relations,
+            };
+            let data = run_inline_host(
+                &host_env,
+                rh.head_event_idx,
+                rh.in_table_cell,
+                &rh.rel_pieces,
+                &mut counters,
+            );
+            hosts.push(InlineHostSlot {
+                host_id,
+                head_event_idx: rh.head_event_idx,
+                in_table_cell: rh.in_table_cell,
+                rel_pieces: rh.rel_pieces,
+                data,
+            });
+        }
+
+        let (rel_metadata, rel_items) = compile_block_record(
+            &raw.block_events,
+            &hosts,
+            &tile_buf,
+            at_doc_end,
+            profile,
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+        );
+        asm.feed_tile(
+            raw.tile_bytes,
+            raw.tail_blank_quotes,
+            rel_metadata.as_ref(),
+            &rel_items,
+        );
+        cur_byte += raw.tile_bytes;
+    }
+    drop(tile_buf);
+    drop(relations);
+    drop(text);
+    asm.finish(doc_span_end).0
 }
 
 type ReusableMap = BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>)>;

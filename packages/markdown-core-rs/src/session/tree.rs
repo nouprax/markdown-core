@@ -3206,355 +3206,376 @@ impl BlockTree {
 
     /// Explicitly materialize the full canonical [`Node`] AST (`O(n)` iterative walk, zero recursion).
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn materialize_ast(&self, doc_span_end: usize) -> (Node, usize) {
-        let mut metadata: Option<Box<Node>> = None;
-        let mut node_count = 1usize;
-        let mut byte_pos = 0usize;
-        let mut prev_tile_quotes: Option<u16> = None;
-
-        let mut stack: Vec<ScopeFrame> = Vec::with_capacity(8);
-        stack.push(ScopeFrame::new(FrameKind::Root, self.stats.top_blocks));
-
+        let mut asm = AstAssembler::new(self.stats.top_blocks);
         for n2 in &self.roots {
             for n1 in &n2.items {
                 for leaf in &n1.items {
                     for rec in &leaf.items {
-                        if byte_pos == 0 {
-                            if let Some(meta) = &rec.rel_metadata {
-                                let (shifted, count) = clone_shifted(meta, 0);
-                                node_count += count;
-                                metadata = Some(Box::new(shifted));
-                            }
-                        }
-
-                        for item in rec.rel_items.iter() {
-                            match item {
-                                TileItem::Open(oh) => {
-                                    let parent = stack.last_mut().expect("non-vacant scope stack");
-                                    match oh {
-                                        OpenHead::Callout {
-                                            rel_start,
-                                            variant,
-                                            collapsed,
-                                            rel_title,
-                                            anchor,
-                                            attributes,
-                                        } => {
-                                            parent.flush_active(&mut node_count);
-                                            let title = rel_title.as_ref().map(|nodes| {
-                                                clone_vec_shifted(nodes, byte_pos, &mut node_count)
-                                            });
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Callout {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    variant: variant.clone(),
-                                                    collapsed: *collapsed,
-                                                    title,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::ListItem {
-                                            rel_start,
-                                            marker,
-                                            flavor,
-                                            start_value,
-                                            delimiter,
-                                            status,
-                                            anchor,
-                                        } => {
-                                            parent.flush_non_list(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::ListItem {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    marker: *marker,
-                                                    flavor: *flavor,
-                                                    start_value: *start_value,
-                                                    delimiter: *delimiter,
-                                                    status: *status,
-                                                    anchor: anchor.clone(),
-                                                    seen_blank: false,
-                                                    item_loose: false,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Directive {
-                                            rel_start,
-                                            name,
-                                            rel_label,
-                                            anchor,
-                                            attributes,
-                                        } => {
-                                            parent.flush_active(&mut node_count);
-                                            let label = rel_label.as_ref().map(|lbl| {
-                                                let (s, c) = clone_shifted(lbl, byte_pos);
-                                                node_count += c;
-                                                Box::new(s)
-                                            });
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Directive {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    name: name.clone(),
-                                                    label,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Footnote { rel_start, label } => {
-                                            parent.flush_active(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Footnote {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    label: label.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Definition {
-                                            rel_start,
-                                            rel_min_end,
-                                            rel_term,
-                                            compact,
-                                            prior_items,
-                                        } => {
-                                            parent.flush_non_def_list(&mut node_count);
-                                            let term = clone_vec_shifted(
-                                                rel_term,
-                                                byte_pos,
-                                                &mut node_count,
-                                            );
-                                            let mut p_out = Vec::with_capacity(prior_items.len());
-                                            for body_vec in prior_items {
-                                                p_out.push(clone_vec_shifted(
-                                                    body_vec,
-                                                    byte_pos,
-                                                    &mut node_count,
-                                                ));
-                                            }
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Definition {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    abs_min_end: byte_pos + *rel_min_end,
-                                                    term,
-                                                    compact: *compact,
-                                                    prior_items: p_out,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::PeerDefBody { rel_min_end } => {
-                                            parent.flush_non_def_list(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::PeerDefBody {
-                                                    abs_min_end: byte_pos + *rel_min_end,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                    }
-                                }
-                                TileItem::ItemStep {
-                                    item_depth,
-                                    local_loose,
-                                    has_block,
-                                    has_blank,
-                                } => {
-                                    let slot_idx = *item_depth + 1;
-                                    if slot_idx < stack.len() {
-                                        let aim_frame = &mut stack[slot_idx];
-                                        if let FrameKind::ListItem {
-                                            seen_blank,
-                                            item_loose,
-                                            ..
-                                        } = &mut aim_frame.kind
-                                        {
-                                            if *local_loose || (*seen_blank && *has_block) {
-                                                *item_loose = true;
-                                            }
-                                            if *has_blank {
-                                                *seen_blank = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                TileItem::Close(ct) => {
-                                    if stack.len() > 1 {
-                                        let mut finished = stack.pop().expect("open scope frame");
-                                        finished.flush_active(&mut node_count);
-                                        let parent = stack.last_mut().expect("parent scope frame");
-                                        finalize_closed_frame(
-                                            finished,
-                                            *ct,
-                                            byte_pos,
-                                            parent,
-                                            &mut node_count,
-                                        );
-                                    }
-                                }
-                                TileItem::Node(tn) => {
-                                    let top = stack.last_mut().expect("active scope frame");
-                                    match tn {
-                                        TileNode::Block(rel_n) => {
-                                            let (shifted, count) = clone_shifted(rel_n, byte_pos);
-                                            node_count += count;
-                                            top.push_block(shifted, &mut node_count);
-                                        }
-                                        TileNode::ListItem {
-                                            marker,
-                                            flavor,
-                                            start_value,
-                                            delimiter,
-                                            item_loose,
-                                            tail_blank,
-                                            rel_list_end,
-                                            node,
-                                        } => {
-                                            let (shifted, count) = clone_shifted(node, byte_pos);
-                                            node_count += count;
-                                            top.push_list_item(
-                                                ListItemPush {
-                                                    marker: *marker,
-                                                    flavor: *flavor,
-                                                    start_value: *start_value,
-                                                    delimiter: *delimiter,
-                                                    item_loose: *item_loose,
-                                                    tail_blank: *tail_blank,
-                                                    abs_list_end: byte_pos + *rel_list_end,
-                                                    node: shifted,
-                                                },
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::Definition(rel_def) => {
-                                            let (shifted, count) = clone_shifted(rel_def, byte_pos);
-                                            node_count += count;
-                                            top.push_definition(shifted, &mut node_count);
-                                        }
-                                        TileNode::PeerDefBody { rel_end, content } => {
-                                            let shifted_body = clone_vec_shifted(
-                                                content,
-                                                byte_pos,
-                                                &mut node_count,
-                                            );
-                                            top.push_peer_def_body(
-                                                byte_pos + *rel_end,
-                                                shifted_body,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::TableStart {
-                                            rel_span,
-                                            columns,
-                                            head,
-                                            rows,
-                                        } => {
-                                            let shifted_head =
-                                                clone_vec_shifted(head, byte_pos, &mut node_count);
-                                            let shifted_rows =
-                                                clone_vec_shifted(rows, byte_pos, &mut node_count);
-                                            top.push_table_start(
-                                                Bounds::new(
-                                                    byte_pos + rel_span.start,
-                                                    byte_pos + rel_span.end,
-                                                ),
-                                                columns.clone(),
-                                                shifted_head,
-                                                shifted_rows,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::TableRow { node } => {
-                                            let (shifted, count) = clone_shifted(node, byte_pos);
-                                            node_count += count;
-                                            top.push_table_row(shifted, &mut node_count);
-                                        }
-                                        TileNode::CodeFencedStart {
-                                            rel_span,
-                                            info,
-                                            language,
-                                            is_formula,
-                                            finishes,
-                                            fence_closed,
-                                            anchor,
-                                            attributes,
-                                            literal,
-                                        } => {
-                                            top.push_code_start(
-                                                CodeStartPush {
-                                                    abs_span: Bounds::new(
-                                                        byte_pos + rel_span.start,
-                                                        byte_pos + rel_span.end,
-                                                    ),
-                                                    info: info.clone(),
-                                                    language: language.clone(),
-                                                    is_formula: *is_formula,
-                                                    finishes: *finishes,
-                                                    fence_closed: *fence_closed,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                    literal: literal.clone(),
-                                                },
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::CodeFencedPiece {
-                                            rel_end,
-                                            finishes,
-                                            fence_closed,
-                                            literal,
-                                        } => {
-                                            top.push_code_piece(
-                                                rel_end.map(|re| byte_pos + re),
-                                                *finishes,
-                                                *fence_closed,
-                                                literal,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::AnchorLine {
-                                            rel_id_span,
-                                            rel_line_span,
-                                            id,
-                                            quotes_before,
-                                            local_blank_before,
-                                        } => {
-                                            let blank_ok =
-                                                local_blank_before.unwrap_or_else(|| {
-                                                    byte_pos > 0
-                                                        && prev_tile_quotes
-                                                            .is_some_and(|pq| pq <= *quotes_before)
-                                                });
-                                            top.push_anchor_line(
-                                                Bounds::new(
-                                                    byte_pos + rel_id_span.start,
-                                                    byte_pos + rel_id_span.end,
-                                                ),
-                                                Bounds::new(
-                                                    byte_pos + rel_line_span.start,
-                                                    byte_pos + rel_line_span.end,
-                                                ),
-                                                id,
-                                                blank_ok,
-                                                &mut node_count,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        prev_tile_quotes = rec.tail_blank_quotes;
-                        byte_pos += rec.tile_bytes;
+                        asm.feed_tile(
+                            rec.tile_bytes,
+                            rec.tail_blank_quotes,
+                            rec.rel_metadata.as_deref(),
+                            &rec.rel_items,
+                        );
                     }
                 }
             }
         }
+        asm.finish(doc_span_end)
+    }
+}
+
+/// Streaming iterative canonical AST builder shared by [`BlockTree::materialize_ast`] and one-shot parses.
+pub(crate) struct AstAssembler {
+    metadata: Option<Box<Node>>,
+    node_count: usize,
+    byte_pos: usize,
+    prev_tile_quotes: Option<u16>,
+    stack: Vec<ScopeFrame>,
+}
+
+impl AstAssembler {
+    pub(crate) fn new(root_cap: usize) -> Self {
+        let mut stack = Vec::with_capacity(8);
+        stack.push(ScopeFrame::new(FrameKind::Root, root_cap));
+        Self {
+            metadata: None,
+            node_count: 1,
+            byte_pos: 0,
+            prev_tile_quotes: None,
+            stack,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn feed_tile(
+        &mut self,
+        tile_bytes: usize,
+        tail_blank_quotes: Option<u16>,
+        rel_metadata: Option<&Node>,
+        rel_items: &[TileItem],
+    ) {
+        let byte_pos = self.byte_pos;
+        let prev_tile_quotes = self.prev_tile_quotes;
+        let mut node_count = self.node_count;
+        if byte_pos == 0 {
+            if let Some(meta) = rel_metadata {
+                let (shifted, count) = clone_shifted(meta, 0);
+                node_count += count;
+                self.metadata = Some(Box::new(shifted));
+            }
+        }
+        let stack = &mut self.stack;
+        for item in rel_items {
+            match item {
+                TileItem::Open(oh) => {
+                    let parent = stack.last_mut().expect("non-vacant scope stack");
+                    match oh {
+                        OpenHead::Callout {
+                            rel_start,
+                            variant,
+                            collapsed,
+                            rel_title,
+                            anchor,
+                            attributes,
+                        } => {
+                            parent.flush_active(&mut node_count);
+                            let title = rel_title
+                                .as_ref()
+                                .map(|nodes| clone_vec_shifted(nodes, byte_pos, &mut node_count));
+                            stack.push(ScopeFrame::new(
+                                FrameKind::Callout {
+                                    abs_start: byte_pos + *rel_start,
+                                    variant: variant.clone(),
+                                    collapsed: *collapsed,
+                                    title,
+                                    anchor: anchor.clone(),
+                                    attributes: attributes.clone(),
+                                },
+                                4,
+                            ));
+                        }
+                        OpenHead::ListItem {
+                            rel_start,
+                            marker,
+                            flavor,
+                            start_value,
+                            delimiter,
+                            status,
+                            anchor,
+                        } => {
+                            parent.flush_non_list(&mut node_count);
+                            stack.push(ScopeFrame::new(
+                                FrameKind::ListItem {
+                                    abs_start: byte_pos + *rel_start,
+                                    marker: *marker,
+                                    flavor: *flavor,
+                                    start_value: *start_value,
+                                    delimiter: *delimiter,
+                                    status: *status,
+                                    anchor: anchor.clone(),
+                                    seen_blank: false,
+                                    item_loose: false,
+                                },
+                                4,
+                            ));
+                        }
+                        OpenHead::Directive {
+                            rel_start,
+                            name,
+                            rel_label,
+                            anchor,
+                            attributes,
+                        } => {
+                            parent.flush_active(&mut node_count);
+                            let label = rel_label.as_ref().map(|lbl| {
+                                let (s, c) = clone_shifted(lbl, byte_pos);
+                                node_count += c;
+                                Box::new(s)
+                            });
+                            stack.push(ScopeFrame::new(
+                                FrameKind::Directive {
+                                    abs_start: byte_pos + *rel_start,
+                                    name: name.clone(),
+                                    label,
+                                    anchor: anchor.clone(),
+                                    attributes: attributes.clone(),
+                                },
+                                4,
+                            ));
+                        }
+                        OpenHead::Footnote { rel_start, label } => {
+                            parent.flush_active(&mut node_count);
+                            stack.push(ScopeFrame::new(
+                                FrameKind::Footnote {
+                                    abs_start: byte_pos + *rel_start,
+                                    label: label.clone(),
+                                },
+                                4,
+                            ));
+                        }
+                        OpenHead::Definition {
+                            rel_start,
+                            rel_min_end,
+                            rel_term,
+                            compact,
+                            prior_items,
+                        } => {
+                            parent.flush_non_def_list(&mut node_count);
+                            let term = clone_vec_shifted(rel_term, byte_pos, &mut node_count);
+                            let mut p_out = Vec::with_capacity(prior_items.len());
+                            for body_vec in prior_items {
+                                p_out.push(clone_vec_shifted(body_vec, byte_pos, &mut node_count));
+                            }
+                            stack.push(ScopeFrame::new(
+                                FrameKind::Definition {
+                                    abs_start: byte_pos + *rel_start,
+                                    abs_min_end: byte_pos + *rel_min_end,
+                                    term,
+                                    compact: *compact,
+                                    prior_items: p_out,
+                                },
+                                4,
+                            ));
+                        }
+                        OpenHead::PeerDefBody { rel_min_end } => {
+                            parent.flush_non_def_list(&mut node_count);
+                            stack.push(ScopeFrame::new(
+                                FrameKind::PeerDefBody {
+                                    abs_min_end: byte_pos + *rel_min_end,
+                                },
+                                4,
+                            ));
+                        }
+                    }
+                }
+                TileItem::ItemStep {
+                    item_depth,
+                    local_loose,
+                    has_block,
+                    has_blank,
+                } => {
+                    let slot_idx = *item_depth + 1;
+                    if slot_idx < stack.len() {
+                        let aim_frame = &mut stack[slot_idx];
+                        if let FrameKind::ListItem {
+                            seen_blank,
+                            item_loose,
+                            ..
+                        } = &mut aim_frame.kind
+                        {
+                            if *local_loose || (*seen_blank && *has_block) {
+                                *item_loose = true;
+                            }
+                            if *has_blank {
+                                *seen_blank = true;
+                            }
+                        }
+                    }
+                }
+                TileItem::Close(ct) => {
+                    if stack.len() > 1 {
+                        let mut finished = stack.pop().expect("open scope frame");
+                        finished.flush_active(&mut node_count);
+                        let parent = stack.last_mut().expect("parent scope frame");
+                        finalize_closed_frame(finished, *ct, byte_pos, parent, &mut node_count);
+                    }
+                }
+                TileItem::Node(tn) => {
+                    let top = stack.last_mut().expect("active scope frame");
+                    match tn {
+                        TileNode::Block(rel_n) => {
+                            let (shifted, count) = clone_shifted(rel_n, byte_pos);
+                            node_count += count;
+                            top.push_block(shifted, &mut node_count);
+                        }
+                        TileNode::ListItem {
+                            marker,
+                            flavor,
+                            start_value,
+                            delimiter,
+                            item_loose,
+                            tail_blank,
+                            rel_list_end,
+                            node,
+                        } => {
+                            let (shifted, count) = clone_shifted(node, byte_pos);
+                            node_count += count;
+                            top.push_list_item(
+                                ListItemPush {
+                                    marker: *marker,
+                                    flavor: *flavor,
+                                    start_value: *start_value,
+                                    delimiter: *delimiter,
+                                    item_loose: *item_loose,
+                                    tail_blank: *tail_blank,
+                                    abs_list_end: byte_pos + *rel_list_end,
+                                    node: shifted,
+                                },
+                                &mut node_count,
+                            );
+                        }
+                        TileNode::Definition(rel_def) => {
+                            let (shifted, count) = clone_shifted(rel_def, byte_pos);
+                            node_count += count;
+                            top.push_definition(shifted, &mut node_count);
+                        }
+                        TileNode::PeerDefBody { rel_end, content } => {
+                            let shifted_body =
+                                clone_vec_shifted(content, byte_pos, &mut node_count);
+                            top.push_peer_def_body(
+                                byte_pos + *rel_end,
+                                shifted_body,
+                                &mut node_count,
+                            );
+                        }
+                        TileNode::TableStart {
+                            rel_span,
+                            columns,
+                            head,
+                            rows,
+                        } => {
+                            let shifted_head = clone_vec_shifted(head, byte_pos, &mut node_count);
+                            let shifted_rows = clone_vec_shifted(rows, byte_pos, &mut node_count);
+                            top.push_table_start(
+                                Bounds::new(byte_pos + rel_span.start, byte_pos + rel_span.end),
+                                columns.clone(),
+                                shifted_head,
+                                shifted_rows,
+                                &mut node_count,
+                            );
+                        }
+                        TileNode::TableRow { node } => {
+                            let (shifted, count) = clone_shifted(node, byte_pos);
+                            node_count += count;
+                            top.push_table_row(shifted, &mut node_count);
+                        }
+                        TileNode::CodeFencedStart {
+                            rel_span,
+                            info,
+                            language,
+                            is_formula,
+                            finishes,
+                            fence_closed,
+                            anchor,
+                            attributes,
+                            literal,
+                        } => {
+                            top.push_code_start(
+                                CodeStartPush {
+                                    abs_span: Bounds::new(
+                                        byte_pos + rel_span.start,
+                                        byte_pos + rel_span.end,
+                                    ),
+                                    info: info.clone(),
+                                    language: language.clone(),
+                                    is_formula: *is_formula,
+                                    finishes: *finishes,
+                                    fence_closed: *fence_closed,
+                                    anchor: anchor.clone(),
+                                    attributes: attributes.clone(),
+                                    literal: literal.clone(),
+                                },
+                                &mut node_count,
+                            );
+                        }
+                        TileNode::CodeFencedPiece {
+                            rel_end,
+                            finishes,
+                            fence_closed,
+                            literal,
+                        } => {
+                            top.push_code_piece(
+                                rel_end.map(|re| byte_pos + re),
+                                *finishes,
+                                *fence_closed,
+                                literal,
+                                &mut node_count,
+                            );
+                        }
+                        TileNode::AnchorLine {
+                            rel_id_span,
+                            rel_line_span,
+                            id,
+                            quotes_before,
+                            local_blank_before,
+                        } => {
+                            let blank_ok = local_blank_before.unwrap_or_else(|| {
+                                byte_pos > 0
+                                    && prev_tile_quotes.is_some_and(|pq| pq <= *quotes_before)
+                            });
+                            top.push_anchor_line(
+                                Bounds::new(
+                                    byte_pos + rel_id_span.start,
+                                    byte_pos + rel_id_span.end,
+                                ),
+                                Bounds::new(
+                                    byte_pos + rel_line_span.start,
+                                    byte_pos + rel_line_span.end,
+                                ),
+                                id,
+                                blank_ok,
+                                &mut node_count,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.node_count = node_count;
+        self.prev_tile_quotes = tail_blank_quotes;
+        self.byte_pos = byte_pos + tile_bytes;
+    }
+
+    pub(crate) fn finish(self, doc_span_end: usize) -> (Node, usize) {
+        let Self {
+            metadata,
+            mut node_count,
+            mut stack,
+            ..
+        } = self;
 
         // Defensively close any residual open frames at `doc_span_end`.
         while stack.len() > 1 {
