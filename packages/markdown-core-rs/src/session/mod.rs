@@ -8,10 +8,7 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Node};
-use driver::{
-    commit_transaction, open_initial, parse_oneshot_with_profile, CommitInput, DriverState,
-    FaultSwitch, IdSource,
-};
+use driver::{commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource};
 pub use profile::{
     CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase, ProfileBuilder,
     ProfileError, ProfileId, RuleId, RuleSpec,
@@ -539,5 +536,7 @@ impl Session {
 
 /// One-shot canonical AST parse using the unified incremental engine core.
 pub fn parse_oneshot(source: &str) -> Node {
-    parse_oneshot_with_profile(source, &DialectProfile::core())
+    let session = Session::open(source, DialectProfile::core())
+        .expect("canonical core profile open must succeed");
+    session.snapshot().materialize_ast()
 }

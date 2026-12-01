@@ -3,7 +3,7 @@
 
 use crate::ast::Bounds;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Stable fingerprint of a compiled [`DialectProfile`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -215,20 +215,15 @@ pub enum ProfileError {
     },
 }
 
-#[derive(Debug)]
-struct ProfileData {
+/// Immutable compiled dialect profile shared across revisions.
+#[derive(Clone, Debug)]
+pub struct DialectProfile {
     id: ProfileId,
     features: FeatureSet,
     active_rules: BTreeSet<RuleId>,
     ordered_per_phase: BTreeMap<Phase, Vec<RuleSpec>>,
     custom_inline: Vec<(usize, RuleSpec)>,
     custom_marks: [bool; 256],
-}
-
-/// Immutable compiled dialect profile shared across revisions.
-#[derive(Clone, Debug)]
-pub struct DialectProfile {
-    inner: Arc<ProfileData>,
 }
 
 impl Default for DialectProfile {
@@ -238,17 +233,11 @@ impl Default for DialectProfile {
 }
 
 impl DialectProfile {
-    /// Shared canonical Markdown Core dialect profile compiled once per process.
+    /// Build and validate the canonical Markdown Core dialect profile.
     pub fn core() -> Self {
-        static CORE_PROFILE: OnceLock<DialectProfile> = OnceLock::new();
-        if let Some(p) = CORE_PROFILE.get() {
-            return p.clone();
-        }
-        let built = ProfileBuilder::core()
+        ProfileBuilder::core()
             .build()
-            .expect("canonical core profile must validate");
-        let _ = CORE_PROFILE.set(built.clone());
-        built
+            .expect("canonical core profile must validate")
     }
 
     /// Build and validate the strict `CommonMark` baseline profile.
@@ -260,40 +249,43 @@ impl DialectProfile {
 
     /// Deterministic structural fingerprint of this profile.
     pub fn id(&self) -> ProfileId {
-        self.inner.id
+        self.id
     }
 
     /// Active feature set.
     pub fn features(&self) -> &FeatureSet {
-        &self.inner.features
+        self.features_ref()
+    }
+
+    fn features_ref(&self) -> &FeatureSet {
+        &self.features
     }
 
     /// Whether `feature` is enabled in this profile.
     pub fn has(&self, feature: Feature) -> bool {
-        self.inner.features.contains(feature)
+        self.features.contains(feature)
     }
 
     /// Whether `id` is active in this profile.
     pub fn has_rule(&self, id: RuleId) -> bool {
-        self.inner.active_rules.contains(&id)
+        self.active_rules.contains(&id)
     }
 
     /// Deterministically ordered active rules in `phase`.
     pub fn rules_in(&self, phase: Phase) -> &[RuleSpec] {
-        self.inner
-            .ordered_per_phase
+        self.ordered_per_phase
             .get(&phase)
             .map_or(&[], Vec::as_slice)
     }
 
     /// Whether any active custom inline rule starts at `byte`.
     pub(crate) fn marks_custom_inline(&self, byte: u8) -> bool {
-        self.inner.custom_marks[byte as usize]
+        self.custom_marks[byte as usize]
     }
 
     /// Active custom inline rules paired with their `text::CHOICE` insertion slot.
     pub(crate) fn custom_inline_slots(&self) -> &[(usize, RuleSpec)] {
-        &self.inner.custom_inline
+        &self.custom_inline
     }
 
     /// Shared reference wrapper.
@@ -420,14 +412,12 @@ impl ProfileBuilder {
 
         let id = compute_profile_id(&self.features, &ordered_per_phase);
         Ok(DialectProfile {
-            inner: Arc::new(ProfileData {
-                id,
-                features: self.features,
-                active_rules: active_ids,
-                ordered_per_phase,
-                custom_inline,
-                custom_marks,
-            }),
+            id,
+            features: self.features,
+            active_rules: active_ids,
+            ordered_per_phase,
+            custom_inline,
+            custom_marks,
         })
     }
 }
