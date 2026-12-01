@@ -2379,12 +2379,13 @@ impl BlockTree {
                             cur = r_idx;
                             cur_entry_open = rec.entry_state.containers.len() > list_depth;
                         } else {
-                            if rec.exit_state.containers.len() != list_depth
-                                || rec.kept_depth < list_depth
-                            {
+                            if rec.exit_state.containers.len() != list_depth {
                                 return (cur, 0);
                             }
                             if rec.rel_items.is_empty() {
+                                if rec.kept_depth < list_depth {
+                                    return (cur, 0);
+                                }
                                 cur = r_idx;
                                 cur_entry_open = rec.entry_state.containers.len() > list_depth;
                                 continue;
@@ -2395,7 +2396,10 @@ impl BlockTree {
                             let (r_broken, r_start) =
                                 rec_list_suffix_start(rec, list_depth, marker);
                             if r_broken {
-                                return (r_idx, r_start.unwrap_or(0));
+                                return match r_start {
+                                    Some(idx) => (r_idx, idx),
+                                    None => (cur, 0),
+                                };
                             }
                             cur = r_idx;
                             cur_entry_open = rec.entry_state.containers.len() > list_depth;
@@ -4193,7 +4197,9 @@ fn rec_ends_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool 
             }
             TileItem::Close(ct) => {
                 cur_d = cur_d.saturating_sub(1);
-                if cur_d == depth {
+                if cur_d < depth {
+                    matched = false;
+                } else if cur_d == depth {
                     if matches!(ct, CloseTail::ListItem { .. }) {
                         let m = rec
                             .entry_state

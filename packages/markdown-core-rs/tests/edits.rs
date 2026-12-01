@@ -821,27 +821,24 @@ fn profile_for_mode(minimal: bool) -> DialectProfile {
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
     let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
     let mut mode_minimal = false;
+    let mut prev_ast = session.snapshot().materialize_ast();
 
     for (idx, step) in steps.iter().enumerate() {
         let rev = session.snapshot().revision();
-        match step {
-            FuzzStep::Lone(ed) => {
-                session
-                    .submit_edits(rev, std::slice::from_ref(ed))
-                    .expect("valid lone fuzz edit");
-            }
-            FuzzStep::Dual(e1, e2) => {
-                session
-                    .submit_edits(rev, &[e1.clone(), e2.clone()])
-                    .expect("valid dual fuzz edit");
-            }
+        let (_, diff) = match step {
+            FuzzStep::Lone(ed) => session
+                .submit_edits(rev, std::slice::from_ref(ed))
+                .expect("valid lone fuzz edit"),
+            FuzzStep::Dual(e1, e2) => session
+                .submit_edits(rev, &[e1.clone(), e2.clone()])
+                .expect("valid dual fuzz edit"),
             FuzzStep::SwitchProfile(min) => {
                 mode_minimal = *min;
                 session
                     .set_profile(rev, profile_for_mode(mode_minimal))
-                    .expect("valid profile switch");
+                    .expect("valid profile switch")
             }
-        }
+        };
 
         let snap = session.snapshot();
         let cur_text = snap.text();
@@ -867,11 +864,246 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
             return Err((idx, format!("step {idx} fresh bounds: {detail}")));
         }
+        if let Err(detail) = check_diff_completeness(&prev_ast, &inc_ast, &diff) {
+            return Err((
+                idx,
+                format!("step {idx} diff completeness on {cur_text:?}: {detail}\ndiff={diff:?}"),
+            ));
+        }
         if !mode_minimal {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
                 return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
             }
+        }
+        prev_ast = inc_ast;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CodeStamp {
+    is_formula: bool,
+    info: Option<String>,
+    language: Option<String>,
+    literal: String,
+    closed: bool,
+    anchor: Option<String>,
+    attributes: markdown_core::ast::Attributes,
+    span_len: usize,
+}
+
+struct AstCensus {
+    codes: Vec<CodeStamp>,
+    table_cols: Vec<Vec<markdown_core::ast::Flow>>,
+    list_modes: Vec<bool>,
+}
+
+fn collect_ast_census(root: &markdown_core::ast::Node) -> AstCensus {
+    let mut codes = Vec::new();
+    let mut table_cols = Vec::new();
+    let mut list_modes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            Kind::Document { metadata, content } => {
+                if let Some(meta) = metadata {
+                    stack.push(meta);
+                }
+                stack.extend(content.iter());
+            }
+            Kind::Callout { content, .. }
+            | Kind::ListItem { content, .. }
+            | Kind::DirectiveBlock { content, .. }
+            | Kind::Footnote { content, .. } => {
+                stack.extend(content.iter());
+            }
+            Kind::List { tight, items, .. } => {
+                list_modes.push(*tight);
+                stack.extend(items.iter());
+            }
+            Kind::DefinitionList { definitions } => {
+                stack.extend(definitions.iter());
+            }
+            Kind::Definition { bodies, .. } => {
+                for sub in bodies {
+                    stack.extend(sub.iter());
+                }
+            }
+            Kind::Table { columns, .. } => {
+                table_cols.push(columns.clone());
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced: true,
+                closed,
+            } => {
+                codes.push(CodeStamp {
+                    is_formula: false,
+                    info: info.clone(),
+                    language: language.clone(),
+                    literal: literal.clone(),
+                    closed: *closed,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                });
+            }
+            Kind::FormulaBlock { literal } => {
+                codes.push(CodeStamp {
+                    is_formula: true,
+                    info: None,
+                    language: None,
+                    literal: literal.clone(),
+                    closed: true,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                });
+            }
+            _ => {}
+        }
+    }
+    AstCensus {
+        codes,
+        table_cols,
+        list_modes,
+    }
+}
+
+fn fuse_new_spans(diff: &markdown_core::session::EditDiff) -> Vec<Bounds> {
+    let mut raw = Vec::new();
+    for &(_, _, nb) in &diff.replaced_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in &diff.inserted_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in &diff.semantic_owners {
+        raw.push(nb);
+    }
+    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if let Some(last) = fused.last_mut() {
+            if sp.start <= last.end {
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+        }
+        fused.push(sp);
+    }
+    fused
+}
+
+fn span_in_fused(fused: &[Bounds], aim: Bounds) -> bool {
+    let idx = fused.partition_point(|b| b.start <= aim.start);
+    idx > 0 && fused[idx - 1].end >= aim.end
+}
+
+fn check_diff_completeness(
+    prev_ast: &markdown_core::ast::Node,
+    next_ast: &markdown_core::ast::Node,
+    diff: &markdown_core::session::EditDiff,
+) -> Result<(), String> {
+    if diff.is_vacant() {
+        return Ok(());
+    }
+    let prev_census = collect_ast_census(prev_ast);
+    let fused_new = fuse_new_spans(diff);
+    let mut stack = vec![next_ast];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            Kind::Document { metadata, content } => {
+                if let Some(meta) = metadata {
+                    stack.push(meta);
+                }
+                stack.extend(content.iter());
+            }
+            Kind::Callout { content, .. }
+            | Kind::ListItem { content, .. }
+            | Kind::DirectiveBlock { content, .. }
+            | Kind::Footnote { content, .. } => {
+                stack.extend(content.iter());
+            }
+            Kind::List { tight, items, .. } => {
+                if !span_in_fused(&fused_new, cur.span)
+                    && items.iter().any(|it| !span_in_fused(&fused_new, it.span))
+                    && !prev_census.list_modes.contains(tight)
+                {
+                    return Err(format!(
+                        "List at {:?} flipped tight={tight} without semantic_owners",
+                        cur.span
+                    ));
+                }
+                stack.extend(items.iter());
+            }
+            Kind::DefinitionList { definitions } => {
+                stack.extend(definitions.iter());
+            }
+            Kind::Definition { bodies, .. } => {
+                for sub in bodies {
+                    stack.extend(sub.iter());
+                }
+            }
+            Kind::Table {
+                columns, content, ..
+            } => {
+                if !span_in_fused(&fused_new, cur.span)
+                    && content.iter().any(|r| !span_in_fused(&fused_new, r.span))
+                    && !prev_census.table_cols.contains(columns)
+                {
+                    return Err(format!(
+                        "Table at {:?} modified columns={columns:?} without semantic_owners",
+                        cur.span
+                    ));
+                }
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced: true,
+                closed,
+            } if !span_in_fused(&fused_new, cur.span) => {
+                let stamp = CodeStamp {
+                    is_formula: false,
+                    info: info.clone(),
+                    language: language.clone(),
+                    literal: literal.clone(),
+                    closed: *closed,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                };
+                if !prev_census.codes.contains(&stamp) {
+                    return Err(format!(
+                        "CodeBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
+                        cur.span
+                    ));
+                }
+            }
+            Kind::FormulaBlock { literal } if !span_in_fused(&fused_new, cur.span) => {
+                let stamp = CodeStamp {
+                    is_formula: true,
+                    info: None,
+                    language: None,
+                    literal: literal.clone(),
+                    closed: true,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                };
+                if !prev_census.codes.contains(&stamp) {
+                    return Err(format!(
+                        "FormulaBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
+                        cur.span
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2071,4 +2303,91 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(as2.block_count(), 3);
     assert_eq!(as2.materialize_ast(), baseline_parse(&as2.text()));
     check_snap_block_bounds(&as2, &as2.materialize_ast()).expect("restored unanchored bounds");
+
+    // 7. Deleting complete interior code lines reports the enclosing fence in `semantic_owners`!
+    let mut del_sess =
+        Session::open("```\na\nb\nc\n```\n", DialectProfile::core()).expect("open 3-line code");
+    let del_s0 = del_sess.snapshot();
+    let (del_s1, del_diff) = del_sess
+        .submit_edits(del_s0.revision(), &[Edit::delete(6, 8)])
+        .expect("delete interior code line b");
+    assert_eq!(del_s1.materialize_ast(), baseline_parse(&del_s1.text()));
+    assert_eq!(del_diff.removed_owners.len(), 1);
+    assert!(del_diff.replaced_owners.is_empty());
+    assert_eq!(del_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        del_diff.semantic_owners[0].1,
+        del_s1.block_bounds_at(0).expect("code bounds")
+    );
+    check_diff_completeness(
+        &del_s0.materialize_ast(),
+        &del_s1.materialize_ast(),
+        &del_diff,
+    )
+    .expect("complete diff on line deletion");
+
+    // Deleting ALL remaining interior code lines (`"a\nc\n"`) also reports enclosing fence!
+    let (del_s2, all_diff) = del_sess
+        .submit_edits(del_s1.revision(), &[Edit::delete(4, 8)])
+        .expect("delete all interior code lines");
+    assert_eq!(del_s2.materialize_ast(), baseline_parse(&del_s2.text()));
+    assert_eq!(all_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        all_diff.semantic_owners[0].1,
+        del_s2.block_bounds_at(0).expect("vacant code bounds")
+    );
+
+    // 8. Deleting a second adjacent fenced code block does NOT falsely invalidate the first!
+    let pair_code = "```\na\n```\n```\nb\n```\n\nafter\n";
+    let mut pair_sess = Session::open(pair_code, DialectProfile::core()).expect("open pair code");
+    let pair_s0 = pair_sess.snapshot();
+    let (pair_s1, pair_diff) = pair_sess
+        .submit_edits(pair_s0.revision(), &[Edit::delete(10, 21)])
+        .expect("delete second code block");
+    assert_eq!(pair_s1.materialize_ast(), baseline_parse(&pair_s1.text()));
+    assert!(pair_diff.replaced_owners.is_empty());
+    assert!(pair_diff.inserted_owners.is_empty());
+    assert!(pair_diff.semantic_owners.is_empty());
+
+    // Merging two fenced code blocks by deleting `"```\n```\n"` reports the fused block!
+    let mut fuse_code_sess =
+        Session::open(pair_code, DialectProfile::core()).expect("open pair code for fuse");
+    let fc_s0 = fuse_code_sess.snapshot();
+    let (fc_s1, fc_diff) = fuse_code_sess
+        .submit_edits(fc_s0.revision(), &[Edit::delete(6, 14)])
+        .expect("fuse two fenced code blocks");
+    assert_eq!(fc_s1.materialize_ast(), baseline_parse(&fc_s1.text()));
+    assert_eq!(fc_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        fc_diff.semantic_owners[0].1,
+        fc_s1.block_bounds_at(0).expect("fused code bounds")
+    );
+
+    // 9. Shrinking a 2-tile loose list to 1 reused tile (`false -> true`) and nested container list flips!
+    let mut sl_sess = Session::open("- a\n\n- b\n\nafter\n", DialectProfile::core())
+        .expect("open 2-item loose list");
+    let sl_s0 = sl_sess.snapshot();
+    let (sl_s1, sl_diff) = sl_sess
+        .submit_edits(sl_s0.revision(), &[Edit::delete(5, 10)])
+        .expect("delete second list item");
+    assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
+    assert!(sl_diff.replaced_owners.is_empty());
+    assert!(sl_diff.inserted_owners.is_empty());
+    assert_eq!(sl_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        sl_diff.semantic_owners[0].1,
+        sl_s1.block_bounds_at(0).expect("shrunk list bounds")
+    );
+
+    let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
+    let mut dl_sess = Session::open(deep_lead, DialectProfile::core()).expect("open deep lead");
+    let dl_s0 = dl_sess.snapshot();
+    let (dl_s1, dl_diff) = dl_sess
+        .submit_edits(
+            dl_s0.revision(),
+            &[Edit::replace(0, 14, "b\n\n> - item 1\n>\n")],
+        )
+        .expect("replace lead block and flip nested callout list tight");
+    assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
+    assert_eq!(dl_diff.semantic_owners.len(), 1);
 }

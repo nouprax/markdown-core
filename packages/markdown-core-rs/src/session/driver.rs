@@ -10,7 +10,7 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, TileItem,
+    InlineHostSlot, OpenHead, TileItem, TileNode,
 };
 use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
 use crate::state::{Name as StateName, State};
@@ -297,6 +297,7 @@ pub(crate) fn commit_transaction(
 
     let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 4);
     let mut spliced_tables: Vec<SplicedTableProbe> = Vec::new();
+    let mut code_probe_bytes: Vec<usize> = Vec::new();
 
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -444,60 +445,63 @@ pub(crate) fn commit_transaction(
 
         let tail_size: usize = tail_reused.iter().map(|r| r.tile_bytes).sum();
         let after_new_start = cur_new_pos - tail_size;
+        let scanned_size: usize = raw_scanned_in_win.iter().map(|(_, r)| r.tile_bytes).sum();
+        let delta_new_start = after_new_start - scanned_size;
         let after_old_idx = old_idx - tail_reused.len();
+        let has_delta = !old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty();
 
-        if after_old_idx < old_tile_count {
-            let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
-            if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
-                if let Some((_, old_head_owner, old_cols)) = prior.tree.table_head_at(after_old_idx)
-                {
-                    spliced_tables.push(SplicedTableProbe {
-                        reused_row_start: after_new_start,
-                        old_head_owner,
-                        old_cols: old_cols.to_vec(),
-                    });
-                }
-            }
-        }
-
-        if old_tile_count > 0 && (!old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty())
-        {
-            let old_probe_idx = (win_start + lead_count).min(old_tile_count - 1);
-            let mut min_d = usize::MAX;
-            for (_, o_rec) in &old_removed_in_win {
-                min_d = min_d.min(o_rec.kept_depth);
-            }
-            for (_, raw) in &raw_scanned_in_win {
-                min_d = min_d.min(raw.kept_depth);
-            }
-            if min_d == usize::MAX {
-                min_d = prior
-                    .tree
-                    .tile_at(old_probe_idx)
-                    .map_or(0, |(_, r)| r.kept_depth);
-            }
-            for probe_d in [Some(min_d), min_d.checked_sub(1)].into_iter().flatten() {
-                if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
-                    if let Some((before_start, _)) = prior.tree.tile_at(before_old_idx) {
+        if has_delta {
+            if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
+                let (_, before_rec) = prior.tree.tile_at(before_old_idx).expect("valid before");
+                if delta_new_start > 0 {
+                    if matches!(before_rec.exit_state.flow, FlowState::Fence(_)) {
+                        code_probe_bytes.push(delta_new_start - 1);
+                    }
+                    for probe_d in collect_tile_list_depths(before_rec) {
                         if let Some(old_ls) = prior.tree.list_span_at_depth(before_old_idx, probe_d)
                         {
                             prior_lists.push(PriorListProbe {
-                                mapped_probe_byte: pos_map.old_to_new(before_start, Side::Left),
+                                mapped_probe_byte: delta_new_start - 1,
                                 list_depth: probe_d,
                                 old_tight: old_ls.tight,
                             });
                         }
                     }
                 }
-                if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
-                    let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
-                    prior_lists.push(PriorListProbe {
-                        mapped_probe_byte: mapped,
-                        list_depth: probe_d,
-                        old_tight: old_ls.tight,
-                    });
+            }
+
+            if !old_removed_in_win.is_empty() {
+                let old_probe_idx = win_start + lead_count;
+                let (_, probe_rec) = prior.tree.tile_at(old_probe_idx).expect("valid probe");
+                for probe_d in collect_tile_list_depths(probe_rec) {
+                    if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
+                        let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
+                        prior_lists.push(PriorListProbe {
+                            mapped_probe_byte: mapped,
+                            list_depth: probe_d,
+                            old_tight: old_ls.tight,
+                        });
+                    }
                 }
-                if after_old_idx < old_tile_count {
+            }
+
+            if after_old_idx < old_tile_count {
+                let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
+                if matches!(after_rec.entry_state.flow, FlowState::Fence(_)) {
+                    code_probe_bytes.push(after_new_start);
+                }
+                if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
+                    if let Some((_, old_head_owner, old_cols)) =
+                        prior.tree.table_head_at(after_old_idx)
+                    {
+                        spliced_tables.push(SplicedTableProbe {
+                            reused_row_start: after_new_start,
+                            old_head_owner,
+                            old_cols: old_cols.to_vec(),
+                        });
+                    }
+                }
+                for probe_d in collect_tile_list_depths(after_rec) {
                     if let Some(old_ls) = prior.tree.list_span_at_depth(after_old_idx, probe_d) {
                         prior_lists.push(PriorListProbe {
                             mapped_probe_byte: after_new_start,
@@ -675,11 +679,10 @@ pub(crate) fn commit_transaction(
     // Step 5 & 6: Resolve direct stale hosts and remote presence-invalidated hosts inside held tiles.
     let mut handled_remote: BTreeSet<HostId> = BTreeSet::new();
     let mut tile_buf = Vec::new();
-    let mut code_probe_bytes: Vec<usize> = Vec::new();
 
     for (piece_idx, batch) in held_batches {
         let mut built_recs = Vec::with_capacity(batch.len());
-        for pt in batch {
+        for (batch_idx, pt) in batch.into_iter().enumerate() {
             tile_buf.clear();
             new_text.read_into(
                 Bounds::new(pt.new_start, pt.new_start + pt.raw.tile_bytes),
@@ -771,8 +774,9 @@ pub(crate) fn commit_transaction(
             );
             counters.created_blocks += 1;
 
-            if matches!(pt.raw.entry_state.flow, FlowState::Fence(_))
-                || matches!(pt.raw.exit_state.flow, FlowState::Fence(_))
+            if (batch_idx == 0 && matches!(pt.raw.entry_state.flow, FlowState::Fence(_)))
+                || (!matches!(pt.raw.entry_state.flow, FlowState::Fence(_))
+                    && matches!(pt.raw.exit_state.flow, FlowState::Fence(_)))
             {
                 code_probe_bytes.push(pt.new_start);
             }
@@ -905,12 +909,14 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    // Check if any multi-tile `List` at `min_d` or `min_d - 1` flipped its `tight` property in O(log B)!
+    let emitted_spans = build_emitted_new_spans(&replaced_owners, &inserted_owners);
+
+    // Check if any surviving `List` flipped its `tight` property in O(log B)!
     for pl in &prior_lists {
         if let Some((new_t_idx, _, _)) = tree.tile_at_byte(pl.mapped_probe_byte) {
             if let Some(new_ls) = tree.list_span_at_depth(new_t_idx, pl.list_depth) {
-                if new_ls.end_tile > new_ls.start_tile
-                    && new_ls.tight != pl.old_tight
+                if new_ls.tight != pl.old_tight
+                    && !span_covered(&emitted_spans, new_ls.span)
                     && !semantic_owners
                         .iter()
                         .any(|&(oid, sp)| oid == new_ls.head_owner && sp == new_ls.span)
@@ -921,15 +927,13 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    // Report multi-tile `Table` owners whose column alignments or head owner changed on reused rows!
+    // Report surviving `Table` owners whose column alignments or head owner changed on reused rows!
     for sp in &spliced_tables {
         if let Some((row_idx, _, _)) = tree.tile_at_byte(sp.reused_row_start) {
             if let Some((new_head, new_owner, new_cols)) = tree.table_head_at(row_idx) {
                 if new_cols != sp.old_cols.as_slice() || new_owner != sp.old_head_owner {
-                    if let Some((head_owner, s_tile, e_tile, t_span)) =
-                        tree.outer_table_span(new_head)
-                    {
-                        if e_tile > s_tile
+                    if let Some((head_owner, _, _, t_span)) = tree.outer_table_span(new_head) {
+                        if !span_covered(&emitted_spans, t_span)
                             && !semantic_owners
                                 .iter()
                                 .any(|&(oid, b)| oid == head_owner && b == t_span)
@@ -942,11 +946,11 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    // Report multi-tile `CodeFenced` owners whose interior or boundary lines were rescanned!
+    // Report surviving `CodeFenced` owners whose interior, deleted, or border lines changed!
     for c_byte in code_probe_bytes {
         if let Some((new_t_idx, _, _)) = tree.tile_at_byte(c_byte) {
-            if let Some((head_owner, s_tile, e_tile, c_span)) = tree.outer_code_span(new_t_idx) {
-                if e_tile > s_tile
+            if let Some((head_owner, _, _, c_span)) = tree.outer_code_span(new_t_idx) {
+                if !span_covered(&emitted_spans, c_span)
                     && !semantic_owners
                         .iter()
                         .any(|&(oid, sp)| oid == head_owner && sp == c_span)
@@ -977,6 +981,65 @@ pub(crate) fn commit_transaction(
         diff,
         counters,
     )
+}
+
+fn collect_tile_list_depths(rec: &BlockRecord) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (d, frame) in rec.entry_state.containers.iter().enumerate() {
+        if frame.kind == Container::ListItem {
+            out.push(d);
+        }
+    }
+    let mut cur_d = rec.entry_state.containers.len();
+    for item in rec.rel_items.iter() {
+        match item {
+            TileItem::Open(OpenHead::ListItem { .. }) => {
+                if !out.contains(&cur_d) {
+                    out.push(cur_d);
+                }
+                cur_d += 1;
+            }
+            TileItem::Open(_) => cur_d += 1,
+            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+            TileItem::Node(TileNode::ListItem { .. }) => {
+                if !out.contains(&cur_d) {
+                    out.push(cur_d);
+                }
+            }
+            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+        }
+    }
+    out
+}
+
+fn build_emitted_new_spans(
+    replaced_owners: &[(OwnerId, Bounds, Bounds)],
+    inserted_owners: &[(OwnerId, Bounds)],
+) -> Vec<Bounds> {
+    let mut raw: Vec<Bounds> = Vec::with_capacity(replaced_owners.len() + inserted_owners.len());
+    for &(_, _, nb) in replaced_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in inserted_owners {
+        raw.push(nb);
+    }
+    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if let Some(last) = fused.last_mut() {
+            if sp.start <= last.end {
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+        }
+        fused.push(sp);
+    }
+    fused
+}
+
+fn span_covered(emitted: &[Bounds], aim: Bounds) -> bool {
+    let idx = emitted.partition_point(|b| b.start <= aim.start);
+    idx > 0 && emitted[idx - 1].end >= aim.end
 }
 
 fn is_identical_reused_tile(
