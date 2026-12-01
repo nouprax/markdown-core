@@ -316,6 +316,7 @@ impl Default for OwnerRoot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HostSlot {
     host: HostId,
+    order_key: OrderKey,
     probes: Vec<DefKey>,
 }
 
@@ -502,14 +503,50 @@ impl RelationIndex {
         Some(leaf.slots.remove(pos).probes)
     }
 
-    fn host_put(&mut self, host: HostId, probes: Vec<DefKey>) {
+    fn host_put(&mut self, host: HostId, order_key: OrderKey, probes: Vec<DefKey>) {
         let (b_idx, l_idx) = hash_id(host.0);
         let root = Arc::make_mut(&mut self.hosts);
         let bank = Arc::make_mut(&mut root.banks[b_idx]);
         let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
         match find_slot(&leaf.slots, |s| s.host.cmp(&host)) {
-            Ok(pos) => leaf.slots[pos].probes = probes,
-            Err(ins) => leaf.slots.insert(ins, HostSlot { host, probes }),
+            Ok(pos) => {
+                leaf.slots[pos].order_key = order_key;
+                leaf.slots[pos].probes = probes;
+            }
+            Err(ins) => leaf.slots.insert(
+                ins,
+                HostSlot {
+                    host,
+                    order_key,
+                    probes,
+                },
+            ),
+        }
+    }
+
+    /// Look up the owning tile [`OrderKey`] of `host` in `O(1)`.
+    #[must_use]
+    pub fn host_order_key(&self, host: HostId) -> Option<&OrderKey> {
+        let (b_idx, l_idx) = hash_id(host.0);
+        let leaf = &self.hosts.banks[b_idx].leaves[l_idx];
+        let pos = find_slot(&leaf.slots, |s| s.host.cmp(&host)).ok()?;
+        Some(&leaf.slots[pos].order_key)
+    }
+
+    /// Update the owning tile [`OrderKey`] of an untouched reused `host` when its tile moved.
+    pub fn update_host_order(&mut self, host: HostId, order_key: &OrderKey) {
+        let (b_idx, l_idx) = hash_id(host.0);
+        let needs_update = find_slot(&self.hosts.banks[b_idx].leaves[l_idx].slots, |s| {
+            s.host.cmp(&host)
+        })
+        .is_ok_and(|pos| self.hosts.banks[b_idx].leaves[l_idx].slots[pos].order_key != *order_key);
+        if needs_update {
+            let root = Arc::make_mut(&mut self.hosts);
+            let bank = Arc::make_mut(&mut root.banks[b_idx]);
+            let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+            if let Ok(pos) = find_slot(&leaf.slots, |s| s.host.cmp(&host)) {
+                leaf.slots[pos].order_key = order_key.clone();
+            }
         }
     }
 
@@ -552,7 +589,7 @@ impl RelationIndex {
     }
 
     /// Record all `DefKey`s probed (both hits and misses) during inline parsing of `host`.
-    pub fn record_host_probes(&mut self, host: HostId, probes: Vec<DefKey>) {
+    pub fn record_host_probes(&mut self, host: HostId, order_key: OrderKey, probes: Vec<DefKey>) {
         self.withdraw_host(host);
         if probes.is_empty() {
             return;
@@ -563,7 +600,7 @@ impl RelationIndex {
                 slot.dependents.insert(ins, host);
             }
         }
-        self.host_put(host, probes);
+        self.host_put(host, order_key, probes);
     }
 
     /// Atomically apply owner definition withdrawals and additions, returning affected remote hosts.

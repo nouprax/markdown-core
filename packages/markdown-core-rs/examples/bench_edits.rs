@@ -319,6 +319,55 @@ fn main() {
         )
     });
 
+    // Shape 10: 5,000-item nested list (15,000 tiles with sublists)
+    let mut nested_list_5k = String::with_capacity(5_000 * 76);
+    for i in 0..5_000usize {
+        nested_list_5k.push_str(&format!(
+            "- Outer item {i:05}\n  - Sub a {i:05}\n  - Sub b {i:05}\n"
+        ));
+    }
+    let s10 = run_shape("5k-nested-list", &nested_list_5k, 25, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = (15 + ((step * 53) % 4_900)) * 3;
+        let b = snap.tile_bounds_at(idx).expect("nested list tile bounds");
+        Edit::replace(
+            b.start,
+            b.end,
+            format!("- Outer item {idx:05} step {step:03}\n"),
+        )
+    });
+
+    // Shape 11: 5,000-row GFM pipe table
+    let mut table_5k = String::with_capacity(5_000 * 32 + 48);
+    table_5k.push_str("| Key | Value | Note |\n| :- | -: | :-: |\n");
+    for i in 0..5_000usize {
+        table_5k.push_str(&format!("| k{i:05} | {i:05} | plain |\n"));
+    }
+    let s11 = run_shape("5k-table-rows", &table_5k, 25, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = 5 + ((step * 43) % 4_950);
+        let b = snap.tile_bounds_at(idx).expect("table row bounds");
+        Edit::replace(
+            b.start,
+            b.end,
+            format!("| k{idx:05} | {step:05} | plain |\n"),
+        )
+    });
+
+    // Shape 12: 5,000-line fenced code block
+    let mut code_5k = String::with_capacity(5_000 * 28 + 32);
+    code_5k.push_str("```rust\n");
+    for i in 0..5_000usize {
+        code_5k.push_str(&format!("let slot_{i:05} = {i};\n"));
+    }
+    code_5k.push_str("```\n");
+    let s12 = run_shape("5k-fenced-code", &code_5k, 25, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = 5 + ((step * 47) % 4_950);
+        let b = snap.tile_bounds_at(idx).expect("code line bounds");
+        Edit::replace(b.start, b.end, format!("let slot_{idx:05} = {step};\n"))
+    });
+
     println!(
         "{:<22} {:>9} {:>14} {:>14} {:>14} {:>14} {:>8} {:>6} {:>5} {:>7} {:>6} {:>8}",
         "shape",
@@ -334,7 +383,9 @@ fn main() {
         "rem_h",
         "rss_kB"
     );
-    for st in [&s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8, &s9] {
+    for st in [
+        &s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8, &s9, &s10, &s11, &s12,
+    ] {
         println!(
             "{:<22} {:>9} {:>6.0}/{:<7.0} {:>6.0}/{:<7.0} {:>6.1}/{:<7.1} {:>6.0}/{:<7.0} {:>8} {:>6} {:>5} {:>7} {:>6} {:>8}",
             st.label,
@@ -365,7 +416,7 @@ fn main() {
         mat_ratio,
         mat_ratio * 100.0
     );
-    for st in [&s1, &s7, &s8, &s9] {
+    for st in [&s1, &s7, &s8, &s9, &s10, &s11, &s12] {
         assert!(
             st.inc_p95_us <= st.full_p95_us * 0.20,
             "Hard performance target missed on {}: incremental p95 ({:.1} us) > 20% of new_full p95 ({:.1} us)",

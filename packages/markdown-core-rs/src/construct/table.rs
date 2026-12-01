@@ -242,16 +242,19 @@ pub const STARTS: Starts = Starts::Any;
 pub fn open(tokenizer: &Tokenizer) -> bool {
     !tokenizer.pierce
         && !tokenizer.lazy
-        && !tokenizer.events.is_empty()
-        && matches!(
-            tokenizer.events[skip_opt_back(
-                &tokenizer.events,
-                tokenizer.events.len() - 1,
-                &[Name::LineEnding, Name::SpaceOrTab],
-            )]
-            .name,
-            Name::TableHead | Name::TableRow
-        )
+        && (if tokenizer.events.is_empty() {
+            matches!(tokenizer.flow, crate::tokenizer::FlowState::Table { .. })
+        } else {
+            matches!(
+                tokenizer.events[skip_opt_back(
+                    &tokenizer.events,
+                    tokenizer.events.len() - 1,
+                    &[Name::LineEnding, Name::SpaceOrTab],
+                )]
+                .name,
+                Name::TableHead | Name::TableRow
+            )
+        })
 }
 
 /// Start of a GFM table.
@@ -636,6 +639,9 @@ fn head_delimiter_cell_after(tokenizer: &mut Tokenizer, head: Head) -> State {
             } else {
                 tokenizer.exit(Name::TableDelimiterRow);
                 tokenizer.exit(Name::TableHead);
+                tokenizer.flow = crate::tokenizer::FlowState::Table {
+                    columns: head.count,
+                };
                 tokenizer.register_resolver(ResolveName::Table);
                 State::Ok
             }
@@ -711,6 +717,7 @@ fn body_row_break(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None | Some(b'\n') => {
             tokenizer.exit(Name::TableRow);
+            tokenizer.register_resolver(ResolveName::Table);
             State::Ok
         }
         Some(b'\t' | b' ') => {
@@ -789,6 +796,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut last_cell = (0, 0, 0, 0);
     let mut cell = (0, 0, 0, 0);
     let mut after_head_before_first_body_row = false;
+    let mut in_table = false;
     let mut last_table_end = 0;
     let mut last_table_has_body = false;
 
@@ -801,11 +809,12 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 after_head_before_first_body_row = false;
 
                 // Inject previous (body end and) table end.
-                if last_table_end != 0 {
+                if in_table && last_table_end != 0 {
                     flush_table_end(tokenizer, last_table_end, last_table_has_body);
                     last_table_has_body = false;
                     last_table_end = 0;
                 }
+                in_table = true;
 
                 // Inject table start.
                 let enter = Event {
@@ -873,7 +882,9 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             last_table_end = index;
         } else if matches!(event.name, Name::TableRow | Name::TableDelimiterRow) {
             in_row = false;
-            last_table_end = index;
+            if in_table {
+                last_table_end = index;
+            }
             if last_cell.1 != 0 {
                 cell.0 = cell.1;
                 flush_cell(tokenizer, last_cell, in_delimiter_row, Some(index));
@@ -892,7 +903,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         index += 1;
     }
 
-    if last_table_end != 0 {
+    if in_table && last_table_end != 0 {
         flush_table_end(tokenizer, last_table_end, last_table_has_body);
     }
 

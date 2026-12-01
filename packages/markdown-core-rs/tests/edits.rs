@@ -1632,3 +1632,264 @@ fn container_list_tight_semantic_flip_and_splits() {
     assert_eq!(q_snap2.block_count(), 1);
     assert_eq!(q_ast2, baseline_parse(&q_snap2.text()));
 }
+
+#[test]
+fn nested_list_outer_span_and_tight_flip_are_local() {
+    let mut src = String::with_capacity(5_000 * 76);
+    for idx in 0..5_000usize {
+        src.push_str(&format!(
+            "- Outer item {idx:05}\n  - Sub a {idx:05}\n  - Sub b {idx:05}\n"
+        ));
+    }
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open 5k nested list");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 15_000);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("head tile");
+    let addr_tail = snap0.shared_tile_addr(14_990).expect("tail tile");
+    let mid_bounds = snap0.tile_bounds_at(7_500).expect("middle outer item");
+
+    // 1. Localized edit on an outer item in a 15,000-tile nested list
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "- Outer item 02500 edited\n",
+            )],
+        )
+        .expect("edit nested list outer item");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(14_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Insert a second block inside outer item 2500 -> flips OUTER List.tight true -> false (`min_d - 1`)!
+    let sub_b = snap1.tile_bounds_at(7_502).expect("sub b tile");
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(
+            rev2,
+            &[Edit::insert(sub_b.end, "\n  extra item paragraph\n")],
+        )
+        .expect("insert second block inside outer item");
+    assert!(snap2.counters().block_lines <= 8);
+    assert_eq!(
+        diff2.semantic_owners.len(),
+        1,
+        "outer List tight flip must report head owner in semantic_owners: {diff2:?}"
+    );
+    let outer_bounds = diff2.semantic_owners[0].1;
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 3. Delete that extra block -> flips OUTER List.tight false -> true!
+    let rev3 = snap2.revision();
+    let (snap3, diff3) = session
+        .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
+        .expect("remove extra block inside outer item");
+    assert!(snap3.counters().block_lines <= 8);
+    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
+}
+
+#[test]
+fn table_row_tiles_alignment_flip_and_anchor() {
+    let mut src = String::with_capacity(5_000 * 32 + 64);
+    src.push_str("| Col A | Col B | Col C |\n| :- | -: | :-: |\n");
+    for idx in 0..5_000usize {
+        src.push_str(&format!("| a{idx:05} | b{idx:05} | c{idx:05} |\n"));
+    }
+    src.push_str("\n#tbl-anchor#\n");
+
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open 5k table");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 5_002);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("row 10");
+    let addr_tail = snap0.shared_tile_addr(4_990).expect("row 4990");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("row 2500");
+
+    // 1. Single-row cell edit scans <= 6 lines and 1 row's 3 cells!
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "| aXXXXX | b02499 | c02499 |\n",
+            )],
+        )
+        .expect("edit single table row");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 3);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Delimiter alignment flip reuses all 4,999 body row tiles and reports outer table in semantic_owners!
+    let cur1 = snap1.text();
+    let pos = cur1.find("| :- | -: | :-: |").expect("delimiter row");
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(rev2, &[Edit::replace(pos, pos + 17, "| -: | :- | :-: |")])
+        .expect("flip table alignment");
+    assert!(snap2.counters().block_lines <= 6);
+    assert!(snap2.counters().reused_blocks >= 4_999);
+    assert_eq!(diff2.semantic_owners.len(), 1);
+    assert_eq!(
+        diff2.semantic_owners[0].1,
+        Bounds::new(0, snap2.len_bytes() - 1)
+    );
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 3. `#row2#` without a preceding blank line is parsed as a TableRow, NOT a table anchor!
+    let tight_tbl = "| a | b |\n| - | - |\n| 1 | 2 |\n#row2#\n";
+    let mut t_sess = Session::open(tight_tbl, DialectProfile::core()).expect("open tight tbl");
+    let ts0 = t_sess.snapshot();
+    assert_eq!(ts0.materialize_ast(), baseline_parse(tight_tbl));
+    let r_pos = tight_tbl.find("#row2#").expect("find #row2#");
+    let (ts1, _) = t_sess
+        .submit_edits(ts0.revision(), &[Edit::insert(r_pos, "\n")])
+        .expect("insert blank line before #row2#");
+    assert_eq!(ts1.materialize_ast(), baseline_parse(&ts1.text()));
+}
+
+#[test]
+fn fenced_code_and_formula_line_tiles_and_borders() {
+    let mut code_src = String::with_capacity(5_000 * 28 + 64);
+    code_src.push_str("```rust {. demo #code-id}\n");
+    for idx in 0..5_000usize {
+        code_src.push_str(&format!("let slot_{idx:05} = {idx};\n"));
+    }
+    code_src.push_str("```\n");
+
+    let mut session = Session::open(&code_src, DialectProfile::core()).expect("open 5k code");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 5_002);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, code_src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("code line 10");
+    let addr_tail = snap0.shared_tile_addr(4_990).expect("code line 4990");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("code line 2500");
+
+    // 1. Interior code line edit scans <= 6 lines and 0 inline hosts while reporting outer CodeBlock!
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "let slot_02499 = 999_999;\n",
+            )],
+        )
+        .expect("edit single code line");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 0);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert_eq!(diff1.semantic_owners.len(), 1);
+    assert_eq!(
+        diff1.semantic_owners[0].1,
+        Bounds::new(0, snap1.len_bytes() - 1)
+    );
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Multi-line `formula` fence trims whitespace identically across tiles!
+    let form_src = "```formula\n  \n  x^2 + 1 = 0\n  \n```\n";
+    let mut f_sess = Session::open(form_src, DialectProfile::core()).expect("open formula");
+    let fs0 = f_sess.snapshot();
+    assert_eq!(fs0.materialize_ast(), baseline_parse(form_src));
+    let f_pos = form_src.find("x^2").expect("find x^2");
+    let (fs1, _) = f_sess
+        .submit_edits(fs0.revision(), &[Edit::replace(f_pos, f_pos + 3, "x^3")])
+        .expect("edit formula line");
+    assert_eq!(fs1.counters().inline_hosts, 0);
+    assert_eq!(fs1.materialize_ast(), baseline_parse(&fs1.text()));
+
+    // 3. `:::` inside `CodeFenced` inside `DirectiveContainer` is literal code, not a directive closer!
+    let dir_code = ":::note\n```rust\nlet a = 1;\n:::\nlet b = 2;\n```\n:::\n";
+    let mut d_sess = Session::open(dir_code, DialectProfile::core()).expect("open dir code");
+    let ds0 = d_sess.snapshot();
+    assert_eq!(ds0.materialize_ast(), baseline_parse(dir_code));
+    let b_pos = dir_code.find("let b = 2;").expect("find let b");
+    let (ds1, _) = d_sess
+        .submit_edits(
+            ds0.revision(),
+            &[Edit::replace(b_pos, b_pos + 10, "let b = 3;")],
+        )
+        .expect("edit code after :::");
+    assert_eq!(ds1.materialize_ast(), baseline_parse(&ds1.text()));
+
+    // 4. Container-enclosed unclosed fence with blank quote line before lazy exit + EOF prefix-only line!
+    let quote_code = "> ```rust\n> let a = 1;\n>\nlazy paragraph\n";
+    let mut q_sess = Session::open(quote_code, DialectProfile::core()).expect("open quote code");
+    let qs0 = q_sess.snapshot();
+    assert_eq!(qs0.materialize_ast(), baseline_parse(quote_code));
+    let qa_pos = quote_code.find("let a = 1;").expect("find let a");
+    let (qs1, _) = q_sess
+        .submit_edits(
+            qs0.revision(),
+            &[Edit::replace(qa_pos, qa_pos + 10, "let a = 2;")],
+        )
+        .expect("edit unclosed quote code");
+    assert_eq!(qs1.materialize_ast(), baseline_parse(&qs1.text()));
+
+    let quote_eof = "> ```rust\n> let a = 1;\n>";
+    let mut e_sess = Session::open(quote_eof, DialectProfile::core()).expect("open quote eof");
+    let es0 = e_sess.snapshot();
+    assert_eq!(es0.materialize_ast(), baseline_parse(quote_eof));
+    let ea_pos = quote_eof.find("let a = 1;").expect("find let a eof");
+    let (es1, _) = e_sess
+        .submit_edits(
+            es0.revision(),
+            &[Edit::replace(ea_pos, ea_pos + 10, "let a = 9;")],
+        )
+        .expect("edit quote eof code");
+    assert_eq!(es1.materialize_ast(), baseline_parse(&es1.text()));
+
+    // 5. Blank line inside fenced code inside a list item does NOT make the outer list loose!
+    let list_code = "- ```rust\n  let a = 1;\n\n  let b = 2;\n  ```\n- second item\n";
+    let mut l_sess = Session::open(list_code, DialectProfile::core()).expect("open list code");
+    let ls0 = l_sess.snapshot();
+    assert_eq!(ls0.materialize_ast(), baseline_parse(list_code));
+    let lb_pos = list_code.find("let b = 2;").expect("find let b in list");
+    let (ls1, ldiff) = l_sess
+        .submit_edits(
+            ls0.revision(),
+            &[Edit::replace(lb_pos, lb_pos + 10, "let b = 5;")],
+        )
+        .expect("edit list code");
+    assert_eq!(ldiff.semantic_owners.len(), 1);
+    assert_eq!(ls1.materialize_ast(), baseline_parse(&ls1.text()));
+}

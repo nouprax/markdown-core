@@ -115,6 +115,85 @@ import Testing
         #expect(diff2.semantic[0].end - diff2.semantic[0].start > 2000)
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
     }
+
+    @Test("table row edits emit single-row diffs and alignment edits emit Table semantic spans")
+    func tableRowSessionFlow() throws {
+        var tblLines = ["| Key | Value |", "| :- | -: |"]
+        for idx in 0..<200 {
+            let num = String(idx)
+            let padded = String(repeating: "0", count: max(0, 3 - num.count)) + num
+            tblLines.append("| k\(padded) | \(idx) |")
+        }
+        let tblDoc = tblLines.joined(separator: "\n") + "\n"
+        let tblSession = try Session(tblDoc, unit: .utf8)
+        defer { tblSession.close() }
+
+        let rowTarget = "| k100 | 100 |"
+        let rowStart = utf8IndexOf(haystack: tblDoc, needle: rowTarget)
+        let tblDiff1 = try tblSession.applyEdits([
+            .replace(
+                start: rowStart,
+                end: rowStart + rowTarget.utf8.count,
+                with: "| k100 | 999 |"
+            )
+        ])
+        #expect(tblDiff1.replaced.count == 1)
+        #expect(tblDiff1.replaced[0].newSpan.end - tblDiff1.replaced[0].newSpan.start < 32)
+        #expect(tblDiff1.semantic.isEmpty)
+        #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
+
+        let alignTarget = "| :- | -: |"
+        let alignStart = try utf8IndexOf(haystack: tblSession.text(), needle: alignTarget)
+        let tblDiff2 = try tblSession.applyEdits([
+            .replace(
+                start: alignStart,
+                end: alignStart + alignTarget.utf8.count,
+                with: "| -: | :- |"
+            )
+        ])
+        #expect(tblDiff2.semantic.count == 1)
+        #expect(tblDiff2.semantic[0].end - tblDiff2.semantic[0].start > 2000)
+        #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
+    }
+
+    @Test("fenced code line edits emit single-line diffs and CodeBlock semantic spans")
+    func fencedCodeSessionFlow() throws {
+        var codeLines = ["```rust"]
+        for idx in 0..<200 {
+            let num = String(idx)
+            let padded = String(repeating: "0", count: max(0, 3 - num.count)) + num
+            codeLines.append("let v_\(padded) = \(idx);")
+        }
+        codeLines.append("```")
+        let codeDoc = codeLines.joined(separator: "\n") + "\n"
+        let codeSession = try Session(codeDoc, unit: .utf8)
+        defer { codeSession.close() }
+
+        let codeTarget = "let v_100 = 100;"
+        let codeStart = utf8IndexOf(haystack: codeDoc, needle: codeTarget)
+        let codeDiff = try codeSession.applyEdits([
+            .replace(
+                start: codeStart,
+                end: codeStart + codeTarget.utf8.count,
+                with: "let v_100 = 777;"
+            )
+        ])
+        #expect(codeDiff.replaced.count == 1)
+        #expect(codeDiff.replaced[0].newSpan.end - codeDiff.replaced[0].newSpan.start < 32)
+        #expect(codeDiff.semantic.count == 1)
+        #expect(codeDiff.semantic[0].end - codeDiff.semantic[0].start > 2000)
+        #expect(try codeSession.document() == Document.parse(codeSession.text(), unit: .utf8))
+    }
+}
+
+private func utf8IndexOf(haystack: String, needle: String) -> Int {
+    let hay = Array(haystack.utf8)
+    let sub = Array(needle.utf8)
+    let limit = hay.count - sub.count
+    for pos in 0...limit where Array(hay[pos..<(pos + sub.count)]) == sub {
+        return pos
+    }
+    return 0
 }
 
 /// Whether `call` throws ``MarkdownCoreError`` with `code`.

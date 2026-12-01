@@ -530,7 +530,8 @@ fn e04_delete_closing_fence_extends_paragraph_to_eof() {
     let mut session = Session::open("~~~\nx\n~~~\n\nafter", DialectProfile::core())
         .expect("E04 open must succeed");
     let s0 = session.snapshot();
-    assert_eq!(s0.block_owners().len(), 2);
+    assert_eq!(s0.block_count(), 2);
+    assert_eq!(s0.block_owners().len(), 4);
 
     let (s1, _) = session
         .submit_edits(s0.revision(), &[Edit::delete(6, 9)])

@@ -129,27 +129,31 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     State::Redo(StateName::Document(Step::BeforeFrontmatter))
 }
 
-/// Start of a mid-document tile past byte `0`, where frontmatter cannot occur.
-fn start_past_frontmatter(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.document.child = Some(Box::new(Tokenizer::new(
+/// Prepare a tile tokenizer at `at_doc_start` with optional resumed `flow`.
+pub fn prepare_tile(
+    tokenizer: &mut Tokenizer,
+    at_doc_start: bool,
+    flow: crate::tokenizer::FlowState,
+) -> State {
+    let mut child = Box::new(Tokenizer::new(
         tokenizer.point.clone(),
         tokenizer.parse_state,
-    )));
+    ));
+    child.flow = flow;
+    if let crate::tokenizer::FlowState::Fence(fence) = flow {
+        child.concrete = true;
+        tokenizer.document.state = Some(State::Next(StateName::RawFlow(
+            crate::construct::raw_flow::Step::ResumeLine { fence },
+        )));
+    }
+    tokenizer.document.child = Some(child);
 
-    State::Redo(StateName::Document(Step::ContainerNewBefore))
-}
-
-/// Start of an interior tile resuming existing open containers.
-fn start_with_containers(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.document.child = Some(Box::new(Tokenizer::new(
-        tokenizer.point.clone(),
-        tokenizer.parse_state,
-    )));
-
-    if tokenizer.document.stack.is_empty() {
-        State::Redo(StateName::Document(Step::ContainerNewBefore))
+    if !tokenizer.document.stack.is_empty() {
+        State::Next(StateName::Document(Step::ContainerOldBefore))
+    } else if at_doc_start {
+        State::Next(StateName::Document(Step::BeforeFrontmatter))
     } else {
-        State::Redo(StateName::Document(Step::ContainerOldBefore))
+        State::Next(StateName::Document(Step::ContainerNewBefore))
     }
 }
 
@@ -441,11 +445,17 @@ pub fn settle_line_end(tokenizer: &mut Tokenizer) -> State {
 
 /// Finalize a cut tile, exiting containers past `keep_stack_len` at the last line
 /// and closing remaining `0..keep_stack_len` containers at the tile end boundary.
-pub fn finish_cut_tile(tokenizer: &mut Tokenizer, keep_stack_len: usize) -> Subresult {
+pub fn finish_cut_tile(
+    tokenizer: &mut Tokenizer,
+    keep_stack_len: usize,
+    keep_flow_open: bool,
+) -> Subresult {
     {
         let child = tokenizer.document.child.as_mut().unwrap();
-        child.lazy = true;
-        child.pierce = true;
+        if !keep_flow_open {
+            child.lazy = true;
+            child.pierce = true;
+        }
         let state = tokenizer
             .document
             .state
@@ -836,8 +846,6 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
-    StartPastFrontmatter,
-    StartWithContainers,
     BeforeFrontmatter,
     ContainerOldBefore,
     ContainerOldAfter,
@@ -860,8 +868,6 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
-        Step::StartPastFrontmatter => start_past_frontmatter(tokenizer),
-        Step::StartWithContainers => start_with_containers(tokenizer),
         Step::BeforeFrontmatter => before_frontmatter(tokenizer),
         Step::ContainerOldBefore => container_old_before(tokenizer),
         Step::ContainerOldAfter => container_old_after(tokenizer),

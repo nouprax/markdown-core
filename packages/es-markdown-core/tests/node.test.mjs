@@ -1865,3 +1865,51 @@ test("api: session container-interior edits emit fine-grained diffs and List.tig
 
     session.close();
 });
+
+test("api: session table rows, fenced code lines, and nested lists emit narrow diffs and semantic spans", () => {
+    const tblLines = ["| Key | Value |", "| :- | -: |"];
+    for (let i = 0; i < 200; i++) {
+        tblLines.push(`| k${String(i).padStart(3, "0")} | ${i} |`);
+    }
+    const tblDoc = `${tblLines.join("\n")}\n`;
+    const tblSession = Session.open(tblDoc);
+
+    const rowTarget = "| k100 | 100 |";
+    const rowStart = tblDoc.indexOf(rowTarget);
+    const tblDiff1 = tblSession.applyEdits([
+        { start: rowStart, end: rowStart + rowTarget.length, text: "| k100 | 999 |" }
+    ]);
+    assert.equal(tblDiff1.replaced.length, 1);
+    assert.ok(tblDiff1.replaced[0].newSpan.end - tblDiff1.replaced[0].newSpan.start < 32);
+    assert.equal(tblDiff1.semantic.length, 0);
+    assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
+
+    const alignTarget = "| :- | -: |";
+    const alignStart = tblSession.text().indexOf(alignTarget);
+    const tblDiff2 = tblSession.applyEdits([
+        { start: alignStart, end: alignStart + alignTarget.length, text: "| -: | :- |" }
+    ]);
+    assert.equal(tblDiff2.semantic.length, 1);
+    assert.ok(tblDiff2.semantic[0].end - tblDiff2.semantic[0].start > 2000);
+    assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
+    tblSession.close();
+
+    const codeLines = ["```rust"];
+    for (let i = 0; i < 200; i++) {
+        codeLines.push(`let v_${String(i).padStart(3, "0")} = ${i};`);
+    }
+    codeLines.push("```");
+    const codeDoc = `${codeLines.join("\n")}\n`;
+    const codeSession = Session.open(codeDoc);
+    const codeTarget = "let v_100 = 100;";
+    const codeStart = codeDoc.indexOf(codeTarget);
+    const codeDiff = codeSession.applyEdits([
+        { start: codeStart, end: codeStart + codeTarget.length, text: "let v_100 = 777;" }
+    ]);
+    assert.equal(codeDiff.replaced.length, 1);
+    assert.ok(codeDiff.replaced[0].newSpan.end - codeDiff.replaced[0].newSpan.start < 32);
+    assert.equal(codeDiff.semantic.length, 1);
+    assert.ok(codeDiff.semantic[0].end - codeDiff.semantic[0].start > 2000);
+    assert.ok(markupEquals(codeSession.document(), Document.parse(codeSession.text())));
+    codeSession.close();
+});

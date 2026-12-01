@@ -9,12 +9,12 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    Bounds, Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note, Placement, Record,
-    Referent, Status,
+    Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note,
+    Placement, Record, Referent, Status,
 };
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
-use crate::tokenizer::Container;
+use crate::tokenizer::{Container, FlowState};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -927,7 +927,16 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    fn code_block_fenced(&self, index: usize) -> Node {
+    fn code_fence_head(
+        &self,
+        index: usize,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<String>,
+        Attributes,
+    ) {
         let mut info = None;
         if let Some(open) = self.child(index, Name::CodeFencedFence) {
             let parts: Vec<usize> = self
@@ -962,6 +971,28 @@ impl<'a> Compiler<'a> {
                 .filter(|word| !word.is_empty())
                 .map(str::to_string)
         });
+        let is_formula = self.has_formulas
+            && info.as_deref().map(|info| info.trim_matches(WHITESPACE)) == Some("formula");
+        let mut holder = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+        if !is_formula {
+            if let Some(attributes) = self
+                .child(index, Name::CodeFencedFence)
+                .and_then(|open| self.child(open, Name::Attributes))
+            {
+                self.attributes(attributes, &mut holder);
+            }
+        }
+        (
+            info,
+            language,
+            is_formula,
+            core::mem::take(&mut holder.anchor),
+            core::mem::take(&mut holder.attributes),
+        )
+    }
+
+    fn code_block_fenced(&self, index: usize) -> Node {
+        let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
         let closed = self
             .inside(index)
             .into_iter()
@@ -970,10 +1001,7 @@ impl<'a> Compiler<'a> {
             > 1;
         let literal = self.fenced_literal(index, Name::CodeFencedFence, Name::CodeFlowChunk);
         let runs = self.span(self.lead(index), self.stop(index));
-        // A fence whose info string is `formula` is a formula block.
-        if self.has_formulas
-            && info.as_deref().map(|info| info.trim_matches(WHITESPACE)) == Some("formula")
-        {
+        if is_formula {
             return Node::new(
                 Kind::FormulaBlock {
                     literal: literal.trim_matches(WHITESPACE).to_string(),
@@ -991,23 +1019,29 @@ impl<'a> Compiler<'a> {
             },
             runs,
         );
-        // Attributes end the opening fence’s line.
-        if let Some(attributes) = self
-            .child(index, Name::CodeFencedFence)
-            .and_then(|open| self.child(open, Name::Attributes))
-        {
-            self.attributes(attributes, &mut node);
-        }
+        node.anchor = anchor;
+        node.attributes = attributes;
         node
     }
 
     /// The literal of a fenced block: each line between its fences, with a
     /// line feed.
     fn fenced_literal(&self, index: usize, fence: Name, chunk: Name) -> String {
+        self.fenced_literal_inner(index, fence, chunk, false, true)
+    }
+
+    fn fenced_literal_inner(
+        &self,
+        index: usize,
+        fence: Name,
+        chunk: Name,
+        resumed: bool,
+        finishes: bool,
+    ) -> String {
         let mut literal = String::new();
-        let mut fences = 0;
-        let mut line: Option<String> = None;
-        let mut start = self.end(index);
+        let mut fences = usize::from(resumed);
+        let mut line: Option<String> = resumed.then(String::new);
+        let mut start = if resumed { 0 } else { self.end(index) };
         for child in self.inside(index) {
             let name = self.name(child);
             if name == fence {
@@ -1027,13 +1061,12 @@ impl<'a> Compiler<'a> {
                     .push_str(&self.value(child));
             }
         }
-        // The last line is a line when it holds text, or, in a block no
-        // fence closes, when it is no end of the input: an empty line its
-        // containers go on to.
-        if let Some(text) = line {
-            if !text.is_empty() || (fences < 2 && self.holds_line(index, start)) {
-                literal.push_str(&text);
-                literal.push('\n');
+        if finishes {
+            if let Some(text) = line {
+                if !text.is_empty() || (fences < 2 && self.holds_line(index, start)) {
+                    literal.push_str(&text);
+                    literal.push('\n');
+                }
             }
         }
         literal
@@ -2495,6 +2528,8 @@ pub(crate) struct TileCompileInput<'a> {
     pub profile: Option<&'a crate::session::DialectProfile>,
     pub in_depth: usize,
     pub kept_depth: usize,
+    pub entry_flow: FlowState,
+    pub exit_flow: FlowState,
     pub exit_frames: &'a [ContainerFrame],
 }
 
@@ -2544,14 +2579,12 @@ pub(crate) fn compile_tile_items(
     let kept = input.kept_depth;
     let d_out = input.exit_frames.len();
 
-    // Fast path for ordinary self-contained top-level tiles (`d_in == 0 && d_out == 0`)
-    // that still emit granular `ListItem`, `Definition`, and `AnchorLine` items for cross-tile fusion!
     let mut open_enters = vec![usize::MAX; d_out];
     for (idx, slot) in open_enters.iter_mut().enumerate().take(kept) {
         *slot = idx;
     }
     let mut wrapper_enters: Vec<usize> = Vec::new();
-    let mut open_def_map: Vec<(usize, usize)> = Vec::new(); // (list_or_item_wrapper, open_body_enter)
+    let mut open_def_map: Vec<(usize, usize)> = Vec::new();
 
     let (mut cur_from, mut cur_to) = if kept == 0 {
         (0usize, input.events.len())
@@ -2592,6 +2625,30 @@ pub(crate) fn compile_tile_items(
         cur_to = compiler.exits[chosen];
     }
 
+    let resumed_code_enter = if matches!(input.entry_flow, FlowState::Fence(_)) {
+        let (in_scope_from, in_scope_to) = if d_in == 0 {
+            (0usize, input.events.len())
+        } else {
+            (d_in, compiler.exits[d_in - 1])
+        };
+        compiler
+            .children(in_scope_from, in_scope_to)
+            .into_iter()
+            .find(|&ch| !between(compiler.name(ch)))
+            .filter(|&ch| compiler.name(ch) == Name::CodeFenced)
+    } else {
+        None
+    };
+
+    let open_code_enter = if matches!(input.exit_flow, FlowState::Fence(_)) {
+        compiler
+            .children(cur_from, cur_to)
+            .into_iter()
+            .rfind(|&ch| compiler.name(ch) == Name::CodeFenced)
+    } else {
+        None
+    };
+
     let mut skip_enters = vec![false; input.events.len()];
     for slot in skip_enters.iter_mut().take(d_in.min(input.events.len())) {
         *slot = true;
@@ -2607,8 +2664,8 @@ pub(crate) fn compile_tile_items(
         }
     }
 
-    // Also skip `ListOrdered` / `ListUnordered` / `DefinitionList` directly inside any spine scope
-    // so `ScopeFrame` owns list and definition-list grouping uniformly across tile borders!
+    // Also skip `ListOrdered` / `ListUnordered` / `DefinitionList` / `Table` / `CodeFenced`
+    // directly inside any spine scope so `ScopeFrame` owns cross-tile assembly uniformly!
     let mut spine_spans: Vec<(usize, usize)> =
         Vec::with_capacity((d_in - kept) + (d_out - kept) + 2);
     if kept == 0 {
@@ -2626,8 +2683,9 @@ pub(crate) fn compile_tile_items(
     }
     for &(sr_from, sr_to) in &spine_spans {
         for ch in compiler.children(sr_from, sr_to) {
+            let ch_name = compiler.name(ch);
             if matches!(
-                compiler.name(ch),
+                ch_name,
                 Name::ListOrdered | Name::ListUnordered | Name::DefinitionList
             ) {
                 skip_enters[ch] = true;
@@ -2636,6 +2694,8 @@ pub(crate) fn compile_tile_items(
                         skip_enters[sub] = true;
                     }
                 }
+            } else if matches!(ch_name, Name::Table | Name::CodeFenced) {
+                skip_enters[ch] = true;
             }
         }
     }
@@ -2811,7 +2871,7 @@ pub(crate) fn compile_tile_items(
                         }
                     }
 
-                    // 3. Complete construct inside `(from .. to)`!
+                    // 3. Complete or piecewise construct inside `(from .. to)`!
                     let ch_name = compiler.name(ch);
                     if ch_name == Name::BlockIdentifierLine {
                         if compiler.item_paragraph == Some(ch) {
@@ -2843,6 +2903,26 @@ pub(crate) fn compile_tile_items(
                         }
                     } else if ch_name == Name::DefinitionBody {
                         out.push(TileItem::Node(compiler.build_peer_def_body_node(ch)));
+                    } else if ch_name == Name::Table {
+                        out.push(TileItem::Node(compiler.build_table_start_tile_node(ch)));
+                    } else if ch_name == Name::TableRow {
+                        let cols = match input.entry_flow {
+                            FlowState::Table { columns } => columns,
+                            _ => 0,
+                        };
+                        let row_node = compiler.table_row(ch, cols);
+                        out.push(TileItem::Node(TileNode::TableRow { node: row_node }));
+                    } else if ch_name == Name::CodeFenced {
+                        let finishes = open_code_enter != Some(ch);
+                        if resumed_code_enter == Some(ch) {
+                            out.push(TileItem::Node(
+                                compiler.build_code_piece_tile_node(ch, finishes),
+                            ));
+                        } else {
+                            out.push(TileItem::Node(
+                                compiler.build_code_start_tile_node(ch, finishes),
+                            ));
+                        }
                     } else if let Some(node) = compiler.block(ch) {
                         out.push(TileItem::Node(TileNode::Block(node)));
                     }
@@ -2855,6 +2935,86 @@ pub(crate) fn compile_tile_items(
 }
 
 impl Compiler<'_> {
+    fn build_table_start_tile_node(&mut self, index: usize) -> TileNode {
+        let columns = table_align(self.events, index);
+        let mut head = Vec::new();
+        let mut rows = Vec::new();
+        for child in self.inside(index) {
+            let into = match self.name(child) {
+                Name::TableHead => &mut head,
+                Name::TableBody => &mut rows,
+                _ => continue,
+            };
+            for row in self.inside(child) {
+                if self.name(row) == Name::TableRow {
+                    into.push(self.table_row(row, columns.len()));
+                }
+            }
+        }
+        let rel_span = Self::whole(self.lead(index), self.end(index));
+        TileNode::TableStart {
+            rel_span,
+            columns,
+            head,
+            rows,
+        }
+    }
+
+    fn build_code_start_tile_node(&self, index: usize, finishes: bool) -> TileNode {
+        let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
+        let fence_closed = self
+            .inside(index)
+            .into_iter()
+            .filter(|child| self.name(*child) == Name::CodeFencedFence)
+            .count()
+            > 1;
+        let literal = self.fenced_literal_inner(
+            index,
+            Name::CodeFencedFence,
+            Name::CodeFlowChunk,
+            false,
+            finishes,
+        );
+        let end_off = if finishes {
+            self.stop(index)
+        } else {
+            self.end(index)
+        };
+        let rel_span = self.span(self.lead(index), end_off);
+        TileNode::CodeFencedStart {
+            rel_span,
+            info,
+            language,
+            is_formula,
+            finishes,
+            fence_closed,
+            anchor,
+            attributes,
+            literal,
+        }
+    }
+
+    fn build_code_piece_tile_node(&self, index: usize, finishes: bool) -> TileNode {
+        let fence_closed = self.child(index, Name::CodeFencedFence).is_some();
+        let literal = self.fenced_literal_inner(
+            index,
+            Name::CodeFencedFence,
+            Name::CodeFlowChunk,
+            true,
+            finishes,
+        );
+        let rel_end = Some(if finishes {
+            self.stop(index)
+        } else {
+            self.end(index)
+        });
+        TileNode::CodeFencedPiece {
+            rel_end,
+            finishes,
+            fence_closed,
+            literal,
+        }
+    }
     fn list_item_prefix_meta(
         &self,
         item_enter: usize,
