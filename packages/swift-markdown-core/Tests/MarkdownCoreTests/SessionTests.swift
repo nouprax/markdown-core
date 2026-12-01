@@ -12,18 +12,20 @@ import Testing
         #expect(try session.document() == Document.parse(initial))
 
         // Mid-surrogate offset (offset 3 splits `🦀` at UTF-16 2..4) fails without mutating revision.
-        #expect(throws: MarkdownCoreError(code: .outOfBounds)) {
-            try session.applyEdits([.insert(at: 3, text: "!")])
-        }
-        #expect(throws: MarkdownCoreError(code: .staleRevision)) {
-            try session.applyEdits([.insert(at: 0, text: "x")], baseRevision: 99)
-        }
-        #expect(throws: MarkdownCoreError(code: .invalidEdit)) {
-            try session.applyEdits([
-                .replace(start: 0, end: 2, with: "a"),
-                .replace(start: 1, end: 2, with: "b"),
-            ])
-        }
+        #expect(throwsCode(.outOfBounds) { try session.applyEdits([.insert(at: 3, text: "!")]) })
+        #expect(
+            throwsCode(.staleRevision) {
+                try session.applyEdits([.insert(at: 0, text: "x")], baseRevision: 99)
+            }
+        )
+        #expect(
+            throwsCode(.invalidEdit) {
+                try session.applyEdits([
+                    .replace(start: 0, end: 2, with: "a"),
+                    .replace(start: 1, end: 2, with: "b"),
+                ])
+            }
+        )
         #expect(session.revision == 1)
 
         // Replace `🦀` (UTF-16 2..4) with `Rocket`.
@@ -51,9 +53,7 @@ import Testing
 
         session.close()
         session.close()
-        #expect(throws: MarkdownCoreError(code: .sessionClosed)) {
-            try session.document()
-        }
+        #expect(throwsCode(.sessionClosed) { try session.document() })
 
         // Explicit UTF-8 unit session.
         let utf8Session = try Session("猫\n\ntail", unit: .utf8)
@@ -63,5 +63,15 @@ import Testing
         #expect(try utf8Session.text() == "dog\n\ntail")
         #expect(try utf8Session.document() == Document.parse("dog\n\ntail", unit: .utf8))
         utf8Session.close()
+    }
+}
+
+/// Whether `call` throws ``MarkdownCoreError`` with `code`.
+private func throwsCode(_ code: ErrorCode, _ call: () throws -> Any?) -> Bool {
+    do {
+        _ = try call()
+        return false
+    } catch {
+        return (error as? MarkdownCoreError)?.code == code
     }
 }
