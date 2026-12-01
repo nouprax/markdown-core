@@ -263,7 +263,11 @@ fn after(tokenizer: &mut Tokenizer, end: usize) -> State {
     // Attributes make a bracketed span of a link, image, or footnote start,
     // which wins over a shortcut reference or a footnote call, and is all a
     // start inside a link may be.
-    if tokenizer.current == Some(b'{') && kind != LabelKind::Note {
+    if tokenizer.has_feature(crate::session::profile::Feature::Spans)
+        && tokenizer.has_feature(crate::session::profile::Feature::Attributes)
+        && tokenizer.current == Some(b'{')
+        && kind != LabelKind::Note
+    {
         tokenizer.labels.starts[start_index].kind = LabelKind::Span;
         tokenizer.attempt(
             State::Next(StateName::LabelEnd(Step::Done { end })),
@@ -320,14 +324,15 @@ fn unspan(tokenizer: &mut Tokenizer, end: usize, kind: LabelKind) -> State {
 /// ```
 fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     let start_index = tokenizer.labels.starts.len() - 1;
-    let start = &tokenizer.labels.starts[start_index];
+    let start_kind = tokenizer.labels.starts[start_index].kind;
+    let start_pos = tokenizer.labels.starts[start_index].start;
 
     // A label holds at most 999 characters (CommonMark 6.3), which are at
     // most four bytes each.
     let (written, whole) = label_within(
         tokenizer.parse_state.bytes,
         &tokenizer.events,
-        start.start.1,
+        start_pos.1,
         end,
         LINK_REFERENCE_SIZE_MAX * 4,
     );
@@ -336,14 +341,14 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
 
     // An inline note holds more than spaces and tabs, and takes nothing
     // after it.
-    if start.kind == LabelKind::Note {
+    if start_kind == LabelKind::Note {
         let hollow = blank(body)
             && (whole
                 || blank(
                     label(
                         tokenizer.parse_state.bytes,
                         &tokenizer.events,
-                        start.start.1,
+                        start_pos.1,
                         end,
                     )
                     .as_bytes(),
@@ -361,11 +366,8 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     let mut id = (!over).then(|| normalize_label(&String::from_utf8_lossy(body)));
 
     // See if this matches a footnote definition.
-    if start.kind == LabelKind::Footnote {
-        if id
-            .as_ref()
-            .is_some_and(|id| tokenizer.parse_state.definitions.notes.contains(id))
-        {
+    if start_kind == LabelKind::Footnote {
+        if id.as_deref().is_some_and(|k| tokenizer.probe_note(k)) {
             // A resource or a full reference makes it a link all the same.
             if matches!(tokenizer.current, Some(b'(' | b'[')) {
                 tokenizer.labels.starts[start_index].kind = LabelKind::UndefinedFootnote;
@@ -392,9 +394,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
         });
     }
 
-    let defined = id
-        .as_ref()
-        .is_some_and(|id| tokenizer.parse_state.definitions.links.contains(id));
+    let defined = id.as_deref().is_some_and(|k| tokenizer.probe_link(k));
 
     match tokenizer.current {
         // Resource (`[asd](fgh)`)?
@@ -455,6 +455,13 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
     } else {
         StateName::LabelEnd(Step::Nok)
     };
+    if !tokenizer.has_feature(crate::session::profile::Feature::Citations) {
+        return State::Redo(if start.inactive {
+            StateName::LabelEnd(Step::Nok)
+        } else {
+            link
+        });
+    }
     let image = start.kind == LabelKind::Image;
     if start.kind != LabelKind::Link && !image {
         return State::Redo(link);
@@ -878,25 +885,20 @@ fn reference_full(tokenizer: &mut Tokenizer) -> State {
 ///          ^
 /// ```
 fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer
-        .parse_state
-        .definitions
-        .links
-        // We don’t care about virtual spaces, so `as_str` is fine.
-        .contains(&normalize_label(&{
-            let end = skip::to_back(
-                &tokenizer.events,
-                tokenizer.events.len() - 1,
-                &[Name::ReferenceText],
-            );
-            label(
-                tokenizer.parse_state.bytes,
-                &tokenizer.events,
-                enter_of(&tokenizer.events, end),
-                end,
-            )
-        }))
-    {
+    let ref_id = normalize_label(&{
+        let end = skip::to_back(
+            &tokenizer.events,
+            tokenizer.events.len() - 1,
+            &[Name::ReferenceText],
+        );
+        label(
+            tokenizer.parse_state.bytes,
+            &tokenizer.events,
+            enter_of(&tokenizer.events, end),
+            end,
+        )
+    });
+    if tokenizer.probe_link(&ref_id) {
         State::Ok
     } else {
         State::Nok

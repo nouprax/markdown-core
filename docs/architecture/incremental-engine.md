@@ -1,0 +1,225 @@
+# Incremental Parsing Architecture and Target Contract
+
+This document defines the target incremental parsing architecture, component
+ownership, plugin boundaries, data and coordinate contracts, checkpoint and
+reuse invariants, execution traces, and hand-derived edit scenarios for
+`packages/markdown-core-rs`.
+
+## 1. Reference Baseline, Scope, and Symbol-Level Reuse Policy
+
+### 1.1 Primary Reference Revisions Inspected
+
+| Reference | Inspected Revision / Source | Role in This Architecture |
+| --- | --- | --- |
+| `zed-industries/zed` (`crates/language/src/syntax_map.rs`) | Git commit `e442ac5b7dd64dba7b898dcce325ec5ef79b0d11` (`main`) | Versioned immutable snapshot model (`SyntaxMap` / `SyntaxSnapshot`), anchored edit interpolation (`interpolate`), multi-range invalidation queue (`reparse_with_ranges`), and background-safe tree drop discipline. |
+| Zed language documentation (`zed.dev/docs/languages/markdown`, `zed.dev/docs/extensions/languages`) | Live documentation inspected on 2026-11-30 | Layer separation between block structure and injected inline/code regions; confirms why editor syntax highlighting queries are not a Markdown AST oracle. |
+| Tree-sitter advanced parsing (`docs/src/using-parsers/3-advanced-parsing.md`) | `tree-sitter/tree-sitter` commit `b5c74b4d907e2b9b8fdc88f914d7abe9144486a1` (`master`); note: `tree-sitter.github.io` HTML page was blocked by browse policy, so the upstream Markdown source in `tree-sitter/tree-sitter` was inspected directly via GitHub API | `InputEdit` byte/point range transformation, structural subtree sharing across old/new trees, and multi-segment `included_ranges` feeding for non-contiguous host content (e.g. blockquote/list continuation lines). |
+| `tree-sitter-grammars/tree-sitter-markdown` (`README.md`) | Git commit `41ff24a6c775492c543b09228aeb98d1cd2b3a0f` (`split_parser`) | Split block-pass + inline-pass design over `included_ranges`, and explicit upstream warning that LR/GLR highlight grammars are inaccurate as CommonMark AST oracles. |
+| `wooorm/markdown-rs` | Tag `1.0.0`, commit `1506572f9b406431402928f3a8b3df0b4ae2d8f5` (also recorded in `UPSTREAM.md`) | Base state-machine, event-link, `attempt`/`check` rollback, attention delimiter pairing, and bracket label resolution mechanics inherited by `packages/markdown-core-rs`. |
+| `github/cmark-gfm` & vendored specs | Tag `0.29.0.gfm.14` (`7fe8904ee31fa24b772ae565c4908b1394850de6`), CommonMark `0.31.2` (`specs/upstream/commonmark/spec.txt`), GFM `0.29-gfm` (`specs/upstream/gfm/spec.txt`), Obsidian Help (`dfcde458732a460b5e50bf2ff9ac7f8a8da1d408`), Pandoc `3.11` (`79568ea91fb371333ca2ca86fa1f62aa363d9325`) | Normative baseline for CommonMark, formal GFM extensions, and the selected Obsidian/Pandoc dialect subset under `docs/specs/dialect/*.md`. |
+
+### 1.2 Explicit Non-Goals and Scope Boundaries
+
+- No migration to Tree-sitter, no Zed/GPUI dependency, no dynamic third-party grammar loading, no inner programming-language parsing inside `CodeBlock` literals, and no UI rewrite.
+- No expansion of Obsidian or Pandoc beyond the constructs already specified in `docs/specs/dialect/*.md` and `docs/specs/canonical-ast.json`.
+- Existing batch Rust API (`markdown_core::parse`), C ABI (`markdown_core_wire_parse`, `markdown_core_wire_free`, `markdown_core_alloc`, `markdown_core_release`), `MCB4` wire format, and canonical AST schema (`43` node kinds) remain 100% compatible.
+- Under `packages/markdown-core-rs`, all module filenames and Rust identifiers obey `tests/names.rs` (no `g`, `j`, or `y` outside `STANDARD` and `OUTSIDE`), `scripts/tools/check-rust-recursion.mjs` (zero unbounded call-graph cycles), and `scripts/correctness/check-rust-linear.mjs` (linear instruction scaling under Callgrind).
+
+### 1.3 Symbol-Level Audit of Existing `packages/markdown-core-rs` Modules
+
+| Existing Module / Symbol | Verdict | Architectural Evidence |
+| --- | --- | --- |
+| `parser::parse` (`src/parser.rs`) | **Replace** as production entry | Allocates one flat `Vec<Event>` across `0..bytes.len()`, runs `heading::settle` and `subtokenize` over the entire document, and passes all events to `to_ast::compile`. Kept strictly in an isolated test/oracle path during migration, then superseded in production by `session::parse_oneshot` / `Session`. |
+| `construct::document` (`src/construct/document.rs`) | **Refactor / Scope to Block Replay** | Its container continuation (`ContainerOldBefore`), piercing (`ContainerNewBefore`), directive closer (`CloserAfter`), and lazy continuation logic (`flow_end`) accurately encode the dialect's 5 containers (`BlockQuote`, `ListItem`, `FootnoteDefinition`, `Directive`, `DefinitionBody`), but `resolve` previously merged a whole-document `child.events` stream at EOF. In the incremental engine, block replay runs on bounded block windows between validated checkpoints rather than `0..EOF`. |
+| `construct::{flow, frontmatter, block_quote, callout, list_item, task_list_item_check, footnote_definition, definition_term, definition_body, directive_container, directive_leaf, heading_atx, heading_setext, heading, thematic_break, raw_flow, code_indented, html_flow, comment, table, definition, paragraph, block_identifier, content, blank_line}` | **Reuse & Wrap via Profile Gates** | Each construct already owns a `Copy` typed `Step` state machine with deterministic `Starts` byte masks, linear negative-scan memoization (`Tokenizer::barren`), and zero heap closures. Wrapping their entry points behind `DialectProfile` feature gates and block-windowed cursors preserves 100% of the 4,199 fixture edge cases (tab stops, lazy piercing, `\|` table cells, `#id#` rules) without duplicating lexical scanners. |
+| `construct::{text, string, character_escape, character_reference, hard_break_escape, raw_text, formula, html_text, autolink, autolink_literal, cross_link, directive_text, label_start_*, label_end, citation, attention, topic}` & `resolve::{Label, Attention, Text, String, Data}` | **Reuse & Route via `InlineLevel` + `RelationIndex`** | Inline constructs already operate over linked physical byte slices with `define_skip` holes for continuation prefixes. Replacing `ParseState.definitions` (`Vec<String>` linear `.contains()` scan!) with `RelationIndex` queries (`O(log D)` lookup + automatic hit/miss dependency recording per `HostId`) makes inline resolution both asymptotically faster and incrementally invalidatable. |
+| `to_ast::compile` (`src/to_ast.rs`) | **Adapt to Relative Subtree Lowering** | `Compiler` builds `ast::Node` bottom-up without recursion, handling holes, `\|` unescaping, `\ ` NBSP in scripts, `#id#` attachment, and `\|WxH` dimensions. By lowering each independent block/inline host to **owner-relative** byte offsets (`RelNode` / `BlockRecord`) stored in `Arc`, unchanged blocks never rewrite coordinates when earlier edits shift byte offsets. |
+| `ast`, `dump`, `wire`, `ffi`, `util::{char, character_reference, classes, constant, properties, tables}` | **Retain & Integrate** | Define the public canonical AST, canonical ASCII dump, `MCB4` post-order encoder, 4-function C ABI, Unicode 17 character classes, HTML5 entity tables, and fault-tolerant YAML frontmatter reader. `parse()` and `wire::parse()` project from the new core. |
+
+---
+
+## 2. Component Ownership and Transaction Protocol
+
+### 2.1 Logical Components to Rust Symbols
+
+Because `packages/markdown-core-rs/tests/names.rs` enforces descender-free Rust identifiers (no `g`, `j`, or `y` outside allowlisted standard words), the table below maps each Section 3.1 logical component to its exact Rust symbol in `crate::session`:
+
+| Logical Component (Spec §3.1) | Rust Symbol (`crate::session`) | Owned State & Sole Writer | Public / Internal Operations |
+| --- | --- | --- | --- |
+| `Session` / `EditTransaction` | `Session` / `EditTransaction` | Current `Revision`, committed `Snapshot` (`TextStore`, `BlockTree`, `RelationIndex`, `DialectProfile`), monotonic `OwnerId`/`HostId` allocators; `Session` is the sole publisher. | `Session::open`, `snapshot`, `submit_edits`; failed transactions drop `EditTransaction` with zero mutation to `Session`. |
+| `TextStore` / `PositionMap` | `TextStore` / `PositionMap` | Persistent balanced B-tree rope of `Arc<TextLeaf>` chunks (`512..=1024` UTF-8 bytes) with associative `(bytes, utf16, breaks, starts_lf, ends_cr)` summaries; sorted applied edits. | `O(log n)` byte↔line/UTF-8/UTF-16 lookup, chunk/slice reading without whole-document flattening, shared untouched suffix/prefix subtrees, `old_to_new` / `new_to_old` mapping with `Affinity`. |
+| `GrammarProfile` | `DialectProfile` | Validated phase dispatch tables, 256-byte starter bitmaps, interruption matrix, topological rule order from priority DAG, `FeatureSet`, custom `RuleSpec`s, and `ProfileId`. | Validated once in `DialectProfile::build` / `DialectProfile::core`; immutable (`Arc<DialectProfile>`) across revisions. |
+| `ParseDriver` | `ParseDriver` | Transaction-private block replay cursor, definition/host diff queues, dirty `HostId` worklist, propagation budget, and `Counters`. | Checkpoint selection, block replay, index update, dirty-host union, inline scan/resolve, convergence check, and atomic commit. |
+| `BlockLayer` | `BlockLevel` / `BlockTree` | Persistent B-tree sum-tree of `Arc<BlockRecord>`s with relative `lead_bytes` + `byte_len` strides, `CheckpointState`s, `read_ahead_bytes`, `InlineHost` descriptors, and relative block skeletons. | Replay from checkpoint to validated splice boundary, `O(log B)` prefix/middle/suffix tree slicing and splicing, emit owner/host/definition diffs. |
+| `InlineLayer` | `InlineLevel` | Per-`HostId` immutable `Arc<InlineData>` (owner-relative inline `RelNode` subtrees + recorded `DefKey` probes); transaction-local event/delimiter/bracket stacks during host parse. | Consume ordered physical `RelSlice`s of dirty hosts only, reparse invalidated hosts in full, reuse untouched `Arc<InlineData>` across revisions. |
+| `DependencyIndex` | `RelationIndex` | `DefKey -> BTreeMap<(OwnerId, u32), DefCandidate>` + cached winning `EffectiveDef`; `DefKey -> BTreeSet<HostId>` (hit & miss dependents); reverse maps `OwnerId -> Vec<DefKey>` and `HostId -> Vec<DefKey>`. | Atomic withdrawal of deleted/replaced owner contributions, insertion of new contributions, `O(candidates_of_key)` winner recomputation, remote dirty host emission. |
+| `Projection` / `ChangeSet` | `OutputView` / `EditDiff` | Lazy/on-demand canonical `ast::Node` and `MCB4` materializer over `Snapshot`; old/new coordinate diffs, inserted/removed/replaced `OwnerId`s, and remote semantic dirty `OwnerId`s. | `O(log B)` node/bounds queries on `Snapshot`, incremental `EditDiff` notifications on every `submit_edits`, explicit on-demand `materialize_ast` / `encode_wire` (never implicitly triggered on edit hot path). |
+
+### 2.2 Fixed 8-Step Edit Transaction Order
+
+Every `Session::submit_edits(base_revision, edits)` executes in this strict linear sequence:
+
+1. **Validate & Map Text**: Verify `base_revision == self.current.revision()`; validate every `Edit` in `edits` against the old `TextStore` (in-bounds, UTF-8 scalar boundaries, no overlapping replacements, no duplicate same-offset insertions, no insertion inside or on the boundary of a non-empty replacement in the same batch). If `edits` is empty or every replacement equals the existing slice, return `(self.current.clone(), EditDiff::vacant(base_revision))` with zero parse work. Otherwise build the new `TextStore` rope and `PositionMap` with disjoint dirty intervals.
+2. **Restore Checkpoint & Replay Blocks**: For each dirty interval (merging intervals when block replay reaches or crosses the next dirty interval), locate the earliest affected block boundary via `BlockTree` (`O(log B)`), stepping back across any predecessor whose `read_ahead_end` intersects the edit, whose blank-line separator was touched, or whose merge/anchor guard (`List`, `DefinitionList`, `#id#`, Setext, pipe `Table`) can interact with the edited lines. Replay block rules forward until reaching an aligned old block boundary whose `CheckpointState`, lookahead guard, and post-edit suffix bytes match, then splice untouched `BlockTree` slices in `O(log B)`.
+3. **Summarize Batch Definition & Host Diffs**: Collect removed `OwnerId`s, newly created/replaced `OwnerId`s, their `DefContribution`s, and added/removed/modified `InlineHost`s. Withdraw all forward and reverse edges of removed/replaced `OwnerId`s and `HostId`s.
+4. **Update Effective Definitions**: Apply withdrawn and added `DefContribution`s in `RelationIndex`. For each touched `DefKey` (`LinkRef(normalized)` or `Footnote(normalized)`), select the winning candidate in document order (`earliest (owner_start_byte, local_ord)`). Classify each touched `DefKey` as:
+   - *Presence changed* (`None <-> Some`): changes inline AST topology (brackets/emphasis/footnotes).
+   - *Winner value changed* (`Some(a) -> Some(b)` with `a != b`): updates resolved target metadata (`E06`).
+5. **Merge Direct & Remote Dirty Owners**: Union directly created/modified `HostId`s from Step 2 with remote `HostId`s in `RelationIndex` whose probed `DefKey` changed presence; record remote `OwnerId`s whose winning `DefKey` changed value in the semantic dirty set.
+6. **Inline Scan & Resolve**: For each dirty `HostId` in deterministic order, clear its previous `host -> DefKey` edges, feed its ordered physical `RelSlice`s from `TextStore` through the metered inline cursor (`InlineLevel`), record every probed `DefKey` (hit or miss) in `RelationIndex`, resolve delimiters/brackets/bare tokens under the active `DialectProfile`, and store the new `Arc<InlineData>` (owner-relative spans). Because inline rules in Markdown Core never emit `Reference` or named `Footnote` definitions, one pass reaches the exact fixpoint (and any custom rule with bounded monotone cross-phase feedback is capped by a strict finite lattice state).
+7. **Project `EditDiff`**: Construct `EditDiff` in old and new coordinates: applied `TextEdit`s, `removed_owners` (old `Bounds`), `inserted_owners` (new `Bounds`), `replaced_owners` (old & new `Bounds` — emitted even when text inside a paragraph changed without altering AST kind, so UI consumers update literal text!), and `semantic_owners` (remote owners affected by definition changes). Unchanged shifted suffix blocks are described via `PositionMap`, never marked dirty!
+8. **Single Atomic Publish**: Advance `Revision` by `+1`, construct the immutable `Snapshot`, commit it to `Session`, and return `(snapshot, diff)`.
+
+### 2.3 Rule Plugin Protocol and Concrete Rust Types
+
+```rust
+pub struct RuleCtx<'a> {
+    pub profile: &'a DialectProfile,
+    pub phase: Phase,
+    pub text: &'a TextStore,
+    pub window: Bounds,
+    pub cursor: usize,
+    pub containers: &'a [ContainerMark],
+    pub interrupt: bool,
+    pub in_table_cell: bool,
+    pub index: &'a RelationIndex,
+    pub read_max: &'a mut usize,
+    pub counters: &'a mut Counters,
+}
+
+pub enum StepOutcome {
+    Match {
+        consumed: usize,
+        read_end: usize,
+        recast: Option<Recast>,
+        defs: Vec<DefContribution>,
+        deps: Vec<DefKey>,
+    },
+    NoMatch {
+        failed_read_end: usize,
+    },
+    Defer {
+        phase: Phase,
+        read_end: usize,
+    },
+}
+```
+
+- **Progress & Complexity Guarantee**: Every dispatch step in `ParseDriver` either consumes `consumed > 0` bytes, strictly reduces pending container/recast state at the same cursor (`Close` / `Recast` without byte consumption), or falls through to the terminal `Paragraph` / literal `Data` consumer, guaranteeing termination at `EOF`. Negative lookahead memoization (`barren` ranges per construct key) prevents quadratic re-scanning on unclosed delimiters, backticks, formulas, or comments.
+
+### 2.4 Concrete Execution Traces
+
+#### Trace 1: Competing Block Rules (`Paragraph` + `SetextHeading` vs `ThematicBreak` on Edit & Undo — Fixture `E02`)
+
+- **Initial text (`rev = 1`)**: `"Title\n\nend"` (`10` bytes).
+  - `OwnerId(1)`: `Paragraph("Title")` at `[0, 5)`, `lead = 0, len = 5`, `HostId(1)` segments `[[0, 5)]`.
+  - `OwnerId(2)`: `Paragraph("end")` at `[7, 10)`, `lead = 2` (`"\n\n"` at `[5, 7)`), `len = 3`, `HostId(2)` segments `[[0, 3)]` (relative to `7`).
+- **Edit (`base = 1`)**: Insert `"---\n"` at `[6, 6)` → new text `"Title\n---\n\nend"` (`14` bytes).
+  - `PositionMap`: `AppliedEdit { old: 6..6, new: 6..10, delta: +4 }`. Dirty interval: `[6, 10)`.
+  - **Start-point selection**: Offset `6` falls inside `OwnerId(2).lead_bytes` (`[5, 7)` in old text, immediately after `OwnerId(1)`'s newline at `5`). Because the blank line separating `OwnerId(1)` from `6` was broken (`[5, 6)` is just `"\n"`), driver rewinds to `Checkpoint(0)` before `OwnerId(1)` (`offset = 0`, `containers = []`, `active_leaf = None`).
+  - **Line 1 (`[0, 6)` `"Title\n"`)**:
+    - `BlankLine` -> `NoMatch(failed_read_end = 1)`.
+    - Starter `'T'` skips `'#'`/`'-'`/`'`'`/`'~'`/`'|'`/`':'` rules via 256-byte starter table -> `Paragraph` opens pending `Content` host over `[0, 5)`, consumes `\n` at `5..6`. State: `open_content = true`, `interrupt = true`.
+  - **Line 2 (`[6, 10)` `"---\n"`)**:
+    - Starter `'-'` with `interrupt = true` queries `DialectProfile` ordered candidates for `'-'`:
+      1. `HeadingSetext` (`RuleId::HeadingSetext`, ordered **before** `ThematicBreak` and `ListItem` when `open_content == true`!): scans `---` + `\n`, sees preceding non-empty `Content` (`"Title"`), returns `Match { consumed: 4, read_end: 10, recast: Some(Recast::SetextHeading { level: 2 }), .. }`!
+      2. (`ThematicBreak` and `ListItem` are not even needed because `HeadingSetext` wins by priority DAG!)
+    - Driver commits `Recast::SetextHeading`: `OwnerId(1)` (`Paragraph`) is retired and replaced by `OwnerId(3)` (`Heading(level = 2)` at `[0, 9)`, `HostId(3)` over `[0, 5)`). `open_content` resets to `false`.
+  - **Line 3 (`[10, 11)` `"\n"`)**:
+    - `BlankLine` matches `[10, 11)`. At offset `11` (`old_offset = 7`), driver state is `CheckpointState { containers: [], active_leaf: None, prev_anchorable: None }` == `OwnerId(2).entry_checkpoint`!
+  - **Splice**: `OwnerId(2)` (`Paragraph("end")`, `Arc<BlockRecord>`) is spliced directly! Its `lead_bytes` updates to `2` (`[9, 11)` `"\n\n"` — identical to old `lead_bytes = 2`, so the exact `Arc<BlockRecord>` and `Arc<InlineData>` for `"end"` are shared with zero copy!).
+  - **Inline pass**: Runs ONLY `HostId(3)` (`"Title"`, `5` bytes). `HostId(2)` (`"end"`) is **not** reparsed!
+  - **Published (`rev = 2`)**: `EditDiff` reports `removed_owners = [(OwnerId(1), 0..5)]`, `inserted_owners = [(OwnerId(3), 0..9)]`, while `OwnerId(2)` maps cleanly to `11..14`.
+
+#### Trace 2: Cross-Paragraph Semantic Dependency (`Reference` Insertion, Shadowing, and Deletion — Fixtures `E03` & `E06`)
+
+- **Initial text (`rev = 1`)**: `"A [id].\n\nend"` (`12` bytes).
+  - `OwnerId(1)` (`Paragraph` `[0, 7)`, `HostId(1)`) runs inline scan: at `']'` (`offset 5`), `LabelEnd` probes `RelationIndex::has_link_ref("id")` -> `false`, records `deps = [DefKey::LinkRef("id")]` in `RelationIndex::dependents["id"] = {HostId(1)}`, and emits literal `Text("A [id].")`.
+  - `OwnerId(2)` (`Paragraph` `[9, 12)`, `HostId(2)`) emits `Text("end")`, `deps = []`.
+- **Edit 1 (`base = 1`)**: Append `"\n\n[id]: /a\n\n[id]: /b"` at `[12, 12)`.
+  - Block replay starts at `OwnerId(2)` (`offset 9`, since `12` touches `OwnerId(2)`'s end before any blank line), re-reads `"end\n\n"` -> keeps `OwnerId(2)` (`[9, 12)`) and its unchanged `Arc<InlineData>` for `HostId(2)`! Then parses `OwnerId(3)` (`Reference("id" -> "/a")` at `[14, 22)`) and `OwnerId(4)` (`Reference("id" -> "/b")` at `[24, 32)`).
+  - `RelationIndex` inserts `(OwnerId(3), "/a")` and `(OwnerId(4), "/b")` under `DefKey::LinkRef("id")`. Winner is `OwnerId(3)` (`"/a"`). Presence changed `false -> true`!
+  - `RelationIndex` emits remote dirty `HostId(1)`! (`HostId(2)` `"end"` is NOT in `dependents["id"]`, so `"end"` is NEVER reparsed!)
+  - `InlineLevel` reparses `HostId(1)` (`"A [id]."`): `has_link_ref("id") == true` -> produces `[Text("A "), Link(Reference("id"), [Text("id")]), Text(".")]`, resolved target `"/a"`.
+- **Edit 2 (`base = 2`)**: Delete `"[id]: /a\n\n"` (`[14, 24)`).
+  - Block replay removes `OwnerId(3)` and splices `OwnerId(4)` (`[id]: /b`, now at `[14, 22)`).
+  - `RelationIndex::withdraw_owner(OwnerId(3))` removes `OwnerId(3)` from `candidates["id"]`, inspects remaining candidates of `"id"` ONLY (`{OwnerId(4)}`), and promotes `OwnerId(4)` (`"/b"`) as the new winner!
+  - Presence stayed `true -> true`, while effective winner changed `"/a" -> "/b"`: `OwnerId(1)` is recorded in `EditDiff::semantic_owners` and `Snapshot::resolve_reference("id")` now returns `"/b"`. Deleting `"[id]: /b"` next flips presence `true -> false`, re-dirtying `HostId(1)` back to literal `Text("A [id].")`.
+
+---
+
+## 3. Data, Coordinate, Checkpoint, and Boundary Contracts
+
+### 3.1 Coordinates and Batch Edit Validation
+
+- **Internal Storage & Spans**: UTF-8 bytes with half-open intervals `Bounds { start, end }` (`[start, end)`).
+- **Line Endings**: `LF` (`\n`), `CR` (`\r`), and `CRLF` (`\r\n`, counted as a single line break; edits splitting `\r\n` or joining `\r` + `\n` update the rope's associative `ends_cr`/`starts_lf` summary in `O(log n)`).
+- **External `Unit` Conversion**: `Unit::Utf8` counts bytes on the line (`tab = 1 column` in `Scope` per `docs/specs/canonical-ast.md`); `Unit::Utf16` counts UTF-16 code units (`4-byte UTF-8 scalar = 2 UTF-16 units`, all other valid scalars = `1 UTF-16 unit`).
+- **Batch Edit Rules**:
+  - All `Edit { range, text }` offsets refer to `base_revision`.
+  - Disjoint edits may be supplied in any order; `EditTransaction` sorts by `(range.start, range.end)` and rejects:
+    - `base_revision != session.snapshot().revision()` -> `SessionError::StaleRevision`
+    - `range.start > range.end` or `range.end > old_len` -> `SessionError::OutOfBounds`
+    - `!old_text.is_char_boundary(range.start)` or `!old_text.is_char_boundary(range.end)` -> `SessionError::NotCharBoundary`
+    - Two edits with overlapping non-empty ranges, or two point insertions at the exact same offset -> `SessionError::OverlappingEdits`
+    - A point insertion (`a..a`) at `r.start` or `r.end` (or strictly inside `r`) of another non-empty edit `r` in the same batch -> `SessionError::BoundaryInsertion`
+  - On any error, the transaction aborts before mutating `Session`; `snapshot()`, indices, and `revision()` remain intact.
+  - Empty batch (`&[]`) or pure identity replacements (`edits.iter().all(|e| old_slice(e.range) == e.text)`) return `(current_snapshot, EditDiff::vacant)` with `0` block/inline work.
+  - Pure deletion (`text == ""`) and clearing to empty document (`0..len -> ""`) produce valid snapshots (`Document` at `0..0`, `1:1..1:0`).
+
+### 3.2 Checkpoint State Table
+
+| State Component | Producer | Equality / Splice Check | When Unsavable / Rewind Rule |
+| --- | --- | --- | --- |
+| `profile_id: ProfileId` | `DialectProfile` | Exact `u64` equality; profile switch invalidates incompatible block/inline caches. | Never unsavable; mismatch forces full reparse under new profile. |
+| `at_doc_start: bool` | `BlockLevel` | `true` only at byte `0` (enables `Frontmatter` `---`). | Edits at byte `0` rewind to BOF (`at_doc_start = true`). |
+| `containers: SmallVec<[ContainerMark; 4]>` | `BlockQuote`, `ListItem`, `FootnoteDefinition`, `DirectiveContainer`, `DefinitionBody` | Exact stack equality (kind, marker/delimiter, column indent `size`, `blank_initial`, `closed`). | Top-level `BlockTree` checkpoints always have `containers.is_empty()`, costing 0 heap bytes per checkpoint! |
+| `active_leaf: Option<LeafMark>` | `RawFlow` (fence char, len, indent), `HtmlFlow` (variant 1..7), `FormulaFlow`, `CommentFlow`, `Table` | Exact enum equality (`None` at top-level block boundaries). | Inside an unclosed leaf (e.g. deleted closing `~~~` in `E04`), `Some(Fenced) != None` prevents splicing and replays cleanly to closing fence or EOF. |
+| `prev_guard: PrevBlockGuard` | Closed `List` (marker), `DefinitionList`, or unanchored `List`/`Callout`/`Table` | Verified against the first non-blank line at splice target (`can_merge_list`, `can_merge_deflist`, `can_attach_block_id`). | If new replay ended with e.g. `List('-')` and next old block starts with `- item`, splice is refused so the two lists merge as required by CommonMark! |
+| `read_ahead_bytes: usize` | `CommentFlow` (`%%`), `DefinitionTerm` (`:`), `BlockIdentifierLine`, custom lookahead rules | Edit touching `[block.start, block.end + read_ahead_bytes]` rewinds to before `block`. | Stored directly on each `BlockRecord` (`usize`) and summarized (`max_read_reach`) in `BlockTree` internal nodes for `O(log B)` start-point lookup! |
+
+### 3.3 Why Inline Spans Cannot Cross Chosen `InlineHost` Boundaries
+
+By CommonMark `0.31.2` §3 ("Blocks and inlines") and `docs/specs/dialect/{base,code,emphasis,links-and-images,comments,formulas}.md`:
+- Block structure takes unconditional precedence over inline structure.
+- Backtick code spans (`` ` ``), emphasis/mark/strikethrough/script delimiter runs (`*`, `_`, `~~`, `==`, `++`, `^`, `~`), brackets (`[`, `![`, `[^`, `^[`, `[[`), inline formulas (`$`, `$$`, `\\(`), inline comments (`%%`, `<!--`), and trailing `\` escapes are bounded strictly to the `InlineHost` (`Paragraph`, `Heading`, `Callout.title`, `TableCell`, `Definition.term`, `DirectiveLabel`) produced by `BlockLevel`.
+- An unclosed backtick, bracket, or `*` at the end of a paragraph becomes literal text at that paragraph's end; it can never consume a blank line or join the next paragraph unless a block-level edit deletes the blank line (which `BlockLevel` handles by merging the two paragraphs into a single new `InlineHost` and reparsing that merged host in full).
+
+---
+
+## 4. Hand-Worked Derivations of the 6 Required Scenarios (Spec §5)
+
+1. **10,000 independent short paragraphs, edit 1 kanji in paragraph 5,000**:
+   - *Start point*: `Checkpoint` immediately before paragraph 5,000 (`O(log 10000)` lookup in `BlockTree`; paragraph 4,999's blank line and `read_ahead_bytes == 0` are untouched).
+   - *Replay bound*: Exactly paragraph 5,000 + its trailing blank line (**2 lines**, well below `<= 16`).
+   - *Reused entities*: Paragraphs `0..4,999` and `5,001..9,999` keep pointer-identical `Arc<BlockRecord>` and `Arc<InlineData>` via `BlockTree` prefix/suffix slices.
+   - *Remote invalidation*: `0` owners (`RelationIndex` untouched).
+   - *Equivalence*: Byte-identical AST and canonical dump to fresh `parse()`.
+
+2. **Type then delete Setext underline `---` char-by-char on the line after a paragraph**:
+   - *Initial*: `"Title\n\nend"`. Typing `-` at line 2 (`"Title\n-\n\nend"`):
+     - Rewinds to before `"Title"` (`offset 0`), replays `"Title\n-\n\n"`: single `-` on line 2 after `"Title"` matches `SetextHeading(level = 2)`! Splices `"end"` at `offset 9`.
+   - Typing second `-` (`"--"`), third `-` (`"---"`): each step rewinds to `0`, replays 3 lines, keeps `Heading(level = 2)`, splices `"end"`.
+   - Deleting `-` three times back to `""` (or deleting `---\n`): rewinds to `0`, replays `"Title\n\n"`, restores `Paragraph("Title")`, and splices `"end"` (`Arc::ptr_eq` preserved across every single keystroke!).
+
+3. **Delete closing `~~~` fence of a BOF fenced code block (`E04`)**:
+   - *Initial*: `"~~~\nx\n~~~\n\nafter"`. Delete `[6, 9)` (`"~~~"`).
+   - *Start point*: `offset 0` (edit is inside `OwnerId(1)` `CodeBlock` `[0, 9)`).
+   - *Replay*: Opens `RawFlow(fence = '~', len = 3)` at `0`. At old splice candidate before `"after"`, new state has `active_leaf = Some(RawFlow('~', 3))` while old checkpoint had `active_leaf = None` -> splice rejected! Replays to `EOF` (reason recorded as `UnclosedLeafToEof`, NOT `full_fallback`!).
+   - *Invalidation*: Old `"after"` `Paragraph` owner is deleted along with any definitions/reverse edges it held; result is one unclosed `CodeBlock(closed = false, literal = "x\n\n\nafter")` matching fresh `parse()`.
+
+4. **Insert `[id]: /x` at EOF making unresolved BOF `[id]` valid, then undo (`E03`)**:
+   - *Initial*: `"A [id].\n\nend"` (`HostId(1)` recorded miss `DefKey::LinkRef("id")` in `RelationIndex`).
+   - *Insert `"\n\n[id]: /x"` at EOF*: Block replay starts at `"end"`, keeps `"end"`'s `Arc<InlineData>`, adds `Reference("id" -> "/x")`. `RelationIndex` flips `"id"` `None -> Some("/x")`, marking remote `HostId(1)` dirty! `InlineLevel` reparses ONLY `HostId(1)` (`"A [id]."` -> `Link`), leaving `"end"` untouched!
+   - *Undo (delete `"\n\n[id]: /x"`)*: `RelationIndex::withdraw_owner` flips `"id"` `Some -> None`, marking remote `HostId(1)` dirty; `HostId(1)` reparses back to literal `Text("A [id].")`, `"end"` still untouched.
+
+5. **Insert space in blockquote prefix of a multi-line inline span (`E05`: `> *a\n> b*` -> `> *a\n>  b*` or `b` -> `c`)**:
+   - *Start point*: Top-level `Callout` block at `offset 0`.
+   - *Replay*: Replays the 2-line `Callout` (`[0, 10)`), emitting one `Paragraph` `InlineHost` with two physical `RelSlice`s (`"*a\n"` at `[2, 5)` and `" b*"` at `[7, 10)` or `"c*"` at `[7, 9)`), skipping the line-2 `"> "` container prefix hole `[5, 7)`.
+   - *Inline pass*: Tokenizes the 2-segment logical stream into a single `Emphasis` spanning `[2, 10)` (or `[2, 9)`), mapping every child `Text` node back to its exact physical byte range excluding `"> "`. Any blocks after the blockquote splice cleanly!
+
+6. **Single batch editing both first and last short paragraph (`E07`)**:
+   - *Batch*: `[Edit(para_3), Edit(para_{N-2})]` in 100,000 paragraphs.
+   - *Text & Map*: Validated once; rope updates two `O(log N)` root-to-leaf paths; `PositionMap` records 2 disjoint dirty intervals `I_1` and `I_2`.
+   - *Replay*: Driver replays `para_3` (**2 lines**), splices at `para_4`; slices `para_4 .. para_{N-3}` (`99,994` blocks!) in **`O(log N)`** from old `BlockTree` without visiting them; jumps directly to `checkpoint_before(para_{N-2})`, replays `para_{N-2}` (**2 lines**), and splices `para_{N-1}..para_N`!
+   - *Totals*: `<= 4` block lines replayed, `2` inline hosts reparsed, `0` full fallbacks, `99,998` paragraphs `Arc`-shared!

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 /// Build the document of `bytes` from its `events`.
 pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
-    let mut compiler = Compiler::new(events, bytes);
+    let mut compiler = Compiler::new(events, bytes, true, &[], None);
     compiler.build();
     let content = compiler.block_range(0, events.len());
     let metadata = compiler.metadata().map(Box::new);
@@ -35,8 +35,23 @@ pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     )
 }
 
+/// Build tile-relative metadata and top-level content AST nodes for a tile slice.
+pub(crate) fn compile_tile(
+    events: &[Event],
+    bytes: &[u8],
+    at_doc_end: bool,
+    custom_tokens: &[(usize, usize, String, bool)],
+    profile: Option<&crate::session::DialectProfile>,
+) -> (Option<Node>, Vec<Node>) {
+    let mut compiler = Compiler::new(events, bytes, at_doc_end, custom_tokens, profile);
+    compiler.build();
+    let content = compiler.block_range(0, events.len());
+    let metadata = compiler.metadata();
+    (metadata, content)
+}
+
 /// Where the document's span ends: before one final line ending.
-fn line_start_before_end(bytes: &[u8]) -> usize {
+pub(crate) fn line_start_before_end(bytes: &[u8]) -> usize {
     let mut end = bytes.len();
     if end > 0 && bytes[end - 1] == b'\n' {
         end -= 1;
@@ -49,11 +64,16 @@ fn line_start_before_end(bytes: &[u8]) -> usize {
     end
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Compiler<'a> {
     events: &'a [Event],
     bytes: &'a [u8],
     /// `bytes` as text, checked once.
     source: &'a str,
+    at_doc_end: bool,
+    custom_tokens: &'a [(usize, usize, String, bool)],
+    has_comments: bool,
+    has_formulas: bool,
     /// The index of the exit of each enter event.
     exits: Vec<usize>,
     /// The enter of the token around each enter event, `usize::MAX` for
@@ -112,7 +132,16 @@ fn between(name: Name) -> bool {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(events: &'a [Event], bytes: &'a [u8]) -> Compiler<'a> {
+    fn new(
+        events: &'a [Event],
+        bytes: &'a [u8],
+        at_doc_end: bool,
+        custom_tokens: &'a [(usize, usize, String, bool)],
+        profile: Option<&crate::session::DialectProfile>,
+    ) -> Compiler<'a> {
+        use crate::session::profile::Feature;
+        let has_comments = profile.is_none_or(|p| p.has(Feature::Comments));
+        let has_formulas = profile.is_none_or(|p| p.has(Feature::Formulas));
         let mut exits = vec![0; events.len()];
         let mut parents = vec![usize::MAX; events.len()];
         let mut stack: Vec<usize> = vec![];
@@ -186,6 +215,10 @@ impl<'a> Compiler<'a> {
             events,
             bytes,
             source: str::from_utf8(bytes).expect("expected text"),
+            at_doc_end,
+            custom_tokens,
+            has_comments,
+            has_formulas,
             exits,
             parents,
             built: HashMap::new(),
@@ -257,7 +290,7 @@ impl<'a> Compiler<'a> {
         // the token, in it.
         let at = self.breaks[self.exits[index] - 1];
         if at != usize::MAX && at > index {
-            if end == self.bytes.len() {
+            if self.at_doc_end && end == self.bytes.len() {
                 return self.events[at - 1].point.index;
             }
             if self.events[at].point.index == end {
@@ -279,7 +312,7 @@ impl<'a> Compiler<'a> {
     /// past its start, or the input does.
     fn holds_line(&self, index: usize, start: usize) -> bool {
         let end = self.end(index);
-        end > start || end < self.bytes.len()
+        end > start || !self.at_doc_end || end < self.bytes.len()
     }
 
     fn slice(&self, start: usize, end: usize) -> &'a str {
@@ -417,7 +450,8 @@ impl<'a> Compiler<'a> {
                 // And a last line in a block quote that holds only its
                 // prefix and whitespace: the block goes on to the line's end.
                 Name::BlockQuotePrefix
-                    if line_end(self.bytes, self.end(index)) == self.bytes.len()
+                    if (self.at_doc_end
+                        && line_end(self.bytes, self.end(index)) == self.bytes.len())
                         || self.quote_last(index) =>
                 {
                     found = Some(line_stop(self.bytes, self.end(index)));
@@ -562,10 +596,10 @@ impl<'a> Compiler<'a> {
             Block::HtmlFlow => {
                 let literal = self.literal_lines(index, Name::HtmlFlowData);
                 let kind = match comment_block_literal(&literal) {
-                    Some(inner) => Kind::Comment {
+                    Some(inner) if self.has_comments => Kind::Comment {
                         literal: inner.to_string(),
                     },
-                    None => Kind::HtmlBlock { literal },
+                    _ => Kind::HtmlBlock { literal },
                 };
                 Node::new(kind, self.span(self.lead(index), self.stop(index)))
             }
@@ -912,7 +946,9 @@ impl<'a> Compiler<'a> {
         let literal = self.fenced_literal(index, Name::CodeFencedFence, Name::CodeFlowChunk);
         let runs = self.span(self.lead(index), self.stop(index));
         // A fence whose info string is `formula` is a formula block.
-        if info.as_deref().map(|info| info.trim_matches(WHITESPACE)) == Some("formula") {
+        if self.has_formulas
+            && info.as_deref().map(|info| info.trim_matches(WHITESPACE)) == Some("formula")
+        {
             return Node::new(
                 Kind::FormulaBlock {
                     literal: literal.trim_matches(WHITESPACE).to_string(),
@@ -1519,6 +1555,27 @@ impl<'a> Compiler<'a> {
                     ));
                     skip_ending = true;
                 }
+                Role::Inline(Inline::Custom) => {
+                    let s_idx = self.start(index);
+                    let e_idx = self.end(index);
+                    if let Some((_, _, lit, as_code)) = self
+                        .custom_tokens
+                        .iter()
+                        .find(|(cs, ce, _, _)| *cs == s_idx && *ce == e_idx)
+                    {
+                        if *as_code {
+                            self.flush(&mut nodes, &mut draft);
+                            nodes.push(Node::new(
+                                Kind::Code {
+                                    literal: lit.clone(),
+                                },
+                                self.span(s_idx, e_idx),
+                            ));
+                        } else {
+                            push_text(&mut draft, s_idx, e_idx, lit, false);
+                        }
+                    }
+                }
                 Role::Inline(_)
                 | Role::Space(Space::BlankLineEnding)
                 | Role::Part
@@ -1599,10 +1656,10 @@ impl<'a> Compiler<'a> {
             Inline::HtmlText => {
                 let literal = self.merged_literal(index, Name::HtmlTextData);
                 match comment_literal(&literal) {
-                    Some(inner) => Kind::Comment {
+                    Some(inner) if self.has_comments => Kind::Comment {
                         literal: inner.to_string(),
                     },
-                    None => Kind::Html { literal },
+                    _ => Kind::Html { literal },
                 }
             }
             Inline::Comment => {
@@ -1766,12 +1823,13 @@ impl<'a> Compiler<'a> {
                     citations: vec![citation],
                 }
             }
-            // Text, compiled by `content_range`.
+            // Text and custom tokens, compiled by `content_range`.
             Inline::Data
             | Inline::CharacterEscape
             | Inline::CharacterReference
             | Inline::HardBreakTail
-            | Inline::HardBreakEscape => return None,
+            | Inline::HardBreakEscape
+            | Inline::Custom => return None,
         };
         let mut node = Node::new(kind, runs);
         if let Some(attributes) = self.child(index, Name::Attributes) {

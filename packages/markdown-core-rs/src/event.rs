@@ -3943,6 +3943,8 @@ pub enum Name {
     ///     ^ ^ ^
     /// ```
     ThematicBreakSequence,
+    /// Span matched by a custom inline rule registered in [`crate::session::DialectProfile`].
+    CustomToken,
 }
 
 /// What an event is to the AST compiler.
@@ -4015,6 +4017,7 @@ pub enum Inline {
     Media,
     FootnoteCall,
     Note,
+    Custom,
 }
 
 /// Whitespace and line endings.
@@ -4080,6 +4083,7 @@ impl Name {
             Name::Link | Name::Image => Role::Inline(Inline::Media),
             Name::Note => Role::Inline(Inline::Note),
             Name::FootnoteCall => Role::Inline(Inline::FootnoteCall),
+            Name::CustomToken => Role::Inline(Inline::Custom),
             Name::SpaceOrTab => Role::Space(Space::Whitespace),
             Name::LineEnding => Role::Space(Space::LineEnding),
             Name::BlankLineEnding => Role::Space(Space::BlankLineEnding),
@@ -4244,7 +4248,8 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 94] = [
+pub const VOID_EVENTS: [Name; 95] = [
+    Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
     Name::AttributeId,

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Document, MarkdownCoreError, MarkupDumper, markupEquals, walk } from "../dist/index.js";
+import { Document, MarkdownCoreError, MarkupDumper, Session, markupEquals, walk } from "../dist/index.js";
 // Past index.js for the instance itself: the heap is what this asserts about,
 // and it is observable without the source carrying anything for the test.
 import { native } from "../dist/runtime/native.js";
@@ -837,7 +837,10 @@ test("errors: a native failure maps its status by value across the WASM boundary
     for (const [status, code] of [
         [1, "allocationFailed"],
         [2, "outOfBounds"],
-        [3, "kindMismatch"]
+        [3, "kindMismatch"],
+        [4, "staleRevision"],
+        [5, "invalidEdit"],
+        [6, "sessionClosed"]
     ]) {
         assert.throws(
             () => decoder(new MessageWriter().error(status)).decode(),
@@ -1770,4 +1773,66 @@ test("robustness: deep trees are released, compared, walked and queried with a s
         }
     );
     assert.equal(result.status, 0, result.stderr);
+});
+
+test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and report diffs and error codes", () => {
+    const initial = "# 🦀 Head\n\nSee [ref].\n\n[ref]: /v1\n";
+    const session = Session.open(initial);
+    assert.equal(session.unit, "utf16");
+    assert.equal(session.revision, 1);
+    assert.equal(session.text(), initial);
+    assert.ok(markupEquals(session.document(), Document.parse(initial)));
+
+    // Mid-surrogate offset (offset 3 splits `🦀` at UTF-16 2..4) fails without mutating revision or text.
+    assert.throws(
+        () => session.applyEdits([{ start: 3, end: 3, text: "!" }]),
+        (error) => error instanceof MarkdownCoreError && error.code === "outOfBounds"
+    );
+    assert.throws(
+        () => session.applyEdits([{ start: 0, end: 0, text: "x" }], { baseRevision: 99 }),
+        (error) => error instanceof MarkdownCoreError && error.code === "staleRevision"
+    );
+    assert.throws(
+        () =>
+            session.applyEdits([
+                { start: 0, end: 2, text: "a" },
+                { start: 1, end: 2, text: "b" }
+            ]),
+        (error) => error instanceof MarkdownCoreError && error.code === "invalidEdit"
+    );
+    assert.equal(session.revision, 1);
+
+    // Replace `🦀` (UTF-16 2..4) with ` Rocket` and update `[ref]` URL in a subsequent step.
+    const diff1 = session.applyEdits([{ start: 2, end: 4, text: "Rocket" }]);
+    assert.equal(diff1.baseRevision, 1);
+    assert.equal(diff1.newRevision, 2);
+    assert.deepEqual(diff1.textEdits, [{ oldRange: { start: 2, end: 6 }, newRange: { start: 2, end: 8 } }]);
+    assert.equal(diff1.replaced.length, 1);
+
+    const text2 = session.text();
+    const v1Offset = text2.indexOf("/v1");
+    const diff2 = session.applyEdits([{ start: v1Offset, end: v1Offset + 3, text: "/v2" }], { baseRevision: 2 });
+    assert.equal(diff2.newRevision, 3);
+    assert.equal(diff2.semantic.length, 1);
+
+    const materialized = session.document();
+    const expected = Document.parse(session.text());
+    assert.ok(markupEquals(materialized, expected));
+    assert.deepEqual(materialized.reference("ref")?.dest, { kind: "url", value: "/v2" });
+
+    session.close();
+    session.close();
+    assert.throws(
+        () => session.document(),
+        (error) => error instanceof MarkdownCoreError && error.code === "sessionClosed"
+    );
+
+    // Explicit UTF-8 unit session.
+    const utf8Session = new Session("猫\n\ntail", { unit: "utf8" });
+    assert.equal(utf8Session.unit, "utf8");
+    const utf8Diff = utf8Session.applyEdits([{ start: 0, end: 3, text: "dog" }]);
+    assert.equal(utf8Diff.newRevision, 2);
+    assert.equal(utf8Session.text(), "dog\n\ntail");
+    assert.ok(markupEquals(utf8Session.document(), Document.parse("dog\n\ntail", { unit: "utf8" })));
+    utf8Session.close();
 });

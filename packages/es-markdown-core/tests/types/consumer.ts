@@ -1,5 +1,12 @@
 import {
     Document,
+    Session,
+    type ApplyEditsOptions,
+    type CommittedEdit,
+    type Edit,
+    type EditDiff,
+    type ReplacedBounds,
+    type SessionOptions,
     Attributes,
     type Record,
     type MetadataValue,
@@ -40,6 +47,18 @@ Document.parse("# typed", { tables: true });
 const unit: TextUnit = Document.parse("# typed", { unit: "utf8" }).unit;
 // @ts-expect-error a unit is UTF-8 or UTF-16
 Document.parse("# typed", { unit: "utf32" });
+const sessionOptions: SessionOptions = { unit: "utf16" };
+const session: Session = Session.open("# typed", sessionOptions);
+const sessionRev: number = session.revision;
+const editItem: Edit = { start: 0, end: 1, text: "##" };
+const applyOptions: ApplyEditsOptions = { baseRevision: sessionRev };
+const editDiff: EditDiff = session.applyEdits([editItem], applyOptions);
+const committedEdit: CommittedEdit | undefined = editDiff.textEdits[0];
+const replacedBounds: ReplacedBounds | undefined = editDiff.replaced[0];
+const sessionDoc: Document = session.document();
+const sessionText: string = session.text();
+session.close();
+void [committedEdit, replacedBounds, sessionDoc, sessionText];
 const dump: string = document.dump("# typed");
 const explicitDump: string = MarkupDumper.dump(document, "# typed");
 const nodeDump: string = document.dump(document.content[0]!, "# typed");
@@ -61,7 +80,14 @@ try {
         void [code, message];
     }
 }
-const codes: readonly ErrorCode[] = ["allocationFailed", "outOfBounds", "kindMismatch"];
+const codes: readonly ErrorCode[] = [
+    "allocationFailed",
+    "outOfBounds",
+    "kindMismatch",
+    "staleRevision",
+    "invalidEdit",
+    "sessionClosed"
+];
 // @ts-expect-error the codes are closed
 const unknownCode: ErrorCode = "invalidArgument";
 // @ts-expect-error an error's code is readonly

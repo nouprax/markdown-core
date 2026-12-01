@@ -36,6 +36,7 @@
 
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::event::Name;
+use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 
@@ -46,7 +47,7 @@ use crate::tokenizer::Tokenizer;
 ///       ^
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer.current == Some(b'[') {
+    if tokenizer.has_feature(Feature::TaskList) && tokenizer.current == Some(b'[') {
         tokenizer.enter(Name::TaskListItemCheck);
         tokenizer.enter(Name::TaskListItemMarker);
         tokenizer.consume();

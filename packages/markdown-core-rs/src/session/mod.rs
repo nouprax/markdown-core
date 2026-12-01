@@ -1,0 +1,516 @@
+//! Versioned document editing session, immutable snapshots, coordinate mapping,
+//! incremental diff notifications, and locality metrics.
+
+pub mod driver;
+pub mod index;
+pub mod profile;
+pub mod text;
+pub mod tree;
+
+use crate::ast::{Bounds, Node};
+use driver::{commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource};
+pub use profile::{
+    CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase, ProfileBuilder,
+    ProfileError, ProfileId, RuleId, RuleSpec,
+};
+use std::sync::Arc;
+
+/// Monotonic document revision identifier within a [`Session`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Revision(pub u64);
+
+/// Session-stable block owner identifier.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OwnerId(pub u64);
+
+/// Session-stable inline host identifier.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct HostId(pub u64);
+
+/// External column and edit offset unit for editor coordinates.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Unit {
+    /// UTF-8 code units (bytes), with tab counted as 1 column per canonical spec.
+    #[default]
+    Utf8,
+    /// UTF-16 code units (surrogate pairs count as 2 code units).
+    Utf16,
+}
+
+/// Border bias when mapping an offset across an insertion or replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    /// Stays at the start of an inserted or replaced span.
+    Left,
+    /// Moves to the end of an inserted or replaced span.
+    Right,
+}
+
+/// 1-based line and column coordinate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+/// Inclusive-end editor scope corresponding to a UTF-8 byte [`Bounds`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scope {
+    pub start: Position,
+    pub end: Position,
+}
+
+/// One edit expressed in offsets of the base revision (in the active [`Unit`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Edit {
+    /// Half-open span `[start, end)` in `base_revision`.
+    pub range: Bounds,
+    /// Replacement UTF-8 string.
+    pub text: String,
+}
+
+impl Edit {
+    /// Construct a replacement edit over `[start, end)`.
+    pub fn replace(start: usize, end: usize, text: impl Into<String>) -> Self {
+        Self {
+            range: Bounds::new(start, end),
+            text: text.into(),
+        }
+    }
+
+    /// Construct a point insertion at `offset`.
+    pub fn insert(offset: usize, text: impl Into<String>) -> Self {
+        Self::replace(offset, offset, text)
+    }
+
+    /// Construct a deletion over `[start, end)`.
+    pub fn delete(start: usize, end: usize) -> Self {
+        Self::replace(start, end, String::new())
+    }
+}
+
+/// Validated edit mapped into both old and new byte coordinates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedEdit {
+    pub old_range: Bounds,
+    pub new_range: Bounds,
+    pub delta: isize,
+}
+
+/// Explicit reason why a parse fell back to a whole-document pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FallbackReason {
+    /// Active [`DialectProfile`] changed between revisions.
+    ProfileSwitch,
+    /// Edit altered document-initial frontmatter envelope state.
+    RootEnvelope,
+}
+
+/// Real per-transaction work counters for locality verification (Spec §7.2.C & D).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Counters {
+    pub scanned_bytes: usize,
+    pub failed_probe_bytes: usize,
+    pub block_lines: usize,
+    pub inline_hosts: usize,
+    pub inline_bytes: usize,
+    pub ref_lookups: usize,
+    pub semantic_key_count: usize,
+    pub remote_hosts: usize,
+    pub created_blocks: usize,
+    pub reused_blocks: usize,
+    pub created_inlines: usize,
+    pub reused_inlines: usize,
+    pub index_updates: usize,
+    pub tree_steps: usize,
+    pub materialized_nodes: usize,
+    pub full_fallbacks: usize,
+    pub fallback_reasons: Vec<FallbackReason>,
+    pub ran_to_eof: bool,
+    pub flattened_bytes: usize,
+}
+
+/// Error returned by [`Session`] operations without mutating session state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionError {
+    /// Provided `base_revision` does not equal the session's current revision.
+    StaleRevision {
+        expected: Revision,
+        actual: Revision,
+    },
+    /// Edit `range` exceeds document bounds or has `start > end`.
+    OutOfBounds { range: Bounds, len: usize },
+    /// Edit `range` starts or ends inside a multi-byte UTF-8 scalar.
+    NotCharBorder { offset: usize },
+    /// Two edits in the same batch overlap or insert twice at the same offset.
+    EditOverlap { first: Bounds, second: Bounds },
+    /// Point insertion lands inside or on the border of a non-empty replacement in the same batch.
+    BorderInsert {
+        insert_at: usize,
+        replacement: Bounds,
+    },
+    /// Dialect profile failed validation.
+    InvalidProfile(ProfileError),
+    /// Reserved contract variant.
+    Unimplemented,
+}
+
+/// Incremental notification emitted alongside a new [`Snapshot`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditDiff {
+    pub base_revision: Revision,
+    pub new_revision: Revision,
+    pub text_edits: Vec<CommittedEdit>,
+    pub removed_owners: Vec<(OwnerId, Bounds)>,
+    pub inserted_owners: Vec<(OwnerId, Bounds)>,
+    pub replaced_owners: Vec<(OwnerId, Bounds, Bounds)>,
+    pub semantic_owners: Vec<(OwnerId, Bounds)>,
+}
+
+impl EditDiff {
+    /// Empty diff returned for no-op edit batches.
+    pub fn vacant(revision: Revision) -> Self {
+        Self {
+            base_revision: revision,
+            new_revision: revision,
+            text_edits: Vec::new(),
+            removed_owners: Vec::new(),
+            inserted_owners: Vec::new(),
+            replaced_owners: Vec::new(),
+            semantic_owners: Vec::new(),
+        }
+    }
+
+    /// True when neither text nor syntax changed.
+    pub fn is_vacant(&self) -> bool {
+        self.text_edits.is_empty()
+            && self.removed_owners.is_empty()
+            && self.inserted_owners.is_empty()
+            && self.replaced_owners.is_empty()
+            && self.semantic_owners.is_empty()
+    }
+}
+
+/// Resolved link reference winner metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedRef {
+    pub owner: OwnerId,
+    pub label: String,
+    pub destination: String,
+    pub title: Option<String>,
+}
+
+/// Immutable, `Send + Sync` document revision snapshot.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    revision: Revision,
+    profile: Arc<DialectProfile>,
+    state: Arc<DriverState>,
+    counters: Counters,
+}
+
+impl Snapshot {
+    /// Revision number of this snapshot.
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Compiled dialect profile of this snapshot.
+    pub fn profile(&self) -> &DialectProfile {
+        &self.profile
+    }
+
+    /// Work counters recorded by the transaction that produced this snapshot.
+    pub fn counters(&self) -> &Counters {
+        &self.counters
+    }
+
+    /// Total UTF-8 byte length of this snapshot's text (`O(1)`).
+    pub fn len_bytes(&self) -> usize {
+        self.state.text.len_bytes()
+    }
+
+    /// Total UTF-16 code unit length of this snapshot's text (`O(1)`).
+    pub fn len_utf16(&self) -> usize {
+        self.state.text.len_utf16()
+    }
+
+    /// Read a UTF-8 slice `[bounds.start, bounds.end)` without flattening the whole document.
+    pub fn slice(&self, bounds: Bounds) -> String {
+        self.state.text.slice_str(bounds)
+    }
+
+    /// Full text of this snapshot (explicit `O(n)` export).
+    pub fn text(&self) -> String {
+        self.state.text.full_text()
+    }
+
+    /// Ordered top-level block owner IDs in this snapshot.
+    pub fn block_owners(&self) -> Vec<OwnerId> {
+        self.state
+            .tree
+            .iter_tiles()
+            .into_iter()
+            .map(|(_, r)| r.owner_id)
+            .collect()
+    }
+
+    /// Absolute UTF-8 byte [`Bounds`] of top-level AST block at `index`, computed in `O(log B)`.
+    pub fn block_bounds_at(&self, index: usize) -> Option<Bounds> {
+        let (tile_start, rec, local_idx) = self.state.tree.ast_block_at(index)?;
+        let rel = rec.rel_nodes[local_idx].span;
+        Some(Bounds::new(tile_start + rel.start, tile_start + rel.end))
+    }
+
+    /// Shared allocation address of top-level block `index` for subtree-sharing verification.
+    pub fn shared_block_addr(&self, index: usize) -> Option<usize> {
+        let (_, rec, _) = self.state.tree.ast_block_at(index)?;
+        Some(Arc::as_ptr(rec) as usize)
+    }
+
+    /// Shared allocation address of the inline artifact of top-level block `index`.
+    pub fn shared_inline_addr(&self, index: usize) -> Option<usize> {
+        let (_, rec, _) = self.state.tree.ast_block_at(index)?;
+        rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
+    }
+
+    /// Shared allocation addresses of the semantic index roots `(defs, owners, hosts)`.
+    pub fn shared_index_addrs(&self) -> (usize, usize, usize) {
+        self.state.relations.shared_root_addrs()
+    }
+
+    /// Count of definition shards (`0..=4096`) pointer-shared with `other`.
+    pub fn shared_index_leaves(&self, other: &Self) -> usize {
+        self.state
+            .relations
+            .shared_def_leaves(&other.state.relations)
+    }
+
+    /// Physical UTF-8 byte segments of the first inline host of top-level block `index`.
+    pub fn host_pieces_at(&self, index: usize) -> Vec<Bounds> {
+        let Some((tile_start, rec, _)) = self.state.tree.ast_block_at(index) else {
+            return Vec::new();
+        };
+        rec.hosts
+            .first()
+            .map(|h| {
+                h.rel_pieces
+                    .iter()
+                    .map(|b| Bounds::new(tile_start + b.start, tile_start + b.end))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Resolve a link reference label against this snapshot's winning `Reference` definition.
+    pub fn resolve_reference(&self, label: &str) -> Option<ResolvedRef> {
+        let norm = crate::util::classes::normalize_label(label);
+        self.state.relations.resolve_link(&norm)
+    }
+
+    /// Explicitly materialize the canonical [`Node`] AST (`O(n)` on-demand projection).
+    pub fn materialize_ast(&self) -> Node {
+        let (doc, _) = self.state.tree.materialize_ast(self.state.doc_span_end);
+        doc
+    }
+
+    /// Convert UTF-8 byte [`Bounds`] into 1-based line/column [`Scope`] in `unit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn scope_of(&self, bounds: Bounds, unit: Unit) -> Result<Scope, SessionError> {
+        self.state.text.scope_of(bounds, unit)
+    }
+}
+
+/// Single-writer incremental Markdown editing session.
+#[derive(Debug)]
+pub struct Session {
+    current: Snapshot,
+    unit: Unit,
+    ids: IdSource,
+    switches: FaultSwitch,
+}
+
+impl Session {
+    /// Open a new session over `source` with `profile` using [`Unit::Utf8`] edit offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if initialization fails.
+    pub fn open(source: &str, profile: DialectProfile) -> Result<Self, SessionError> {
+        Self::open_with_unit(source, profile, Unit::Utf8)
+    }
+
+    /// Open a new session over `source` with `profile` and edit coordinate `unit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if initialization fails.
+    pub fn open_with_unit(
+        source: &str,
+        profile: DialectProfile,
+        unit: Unit,
+    ) -> Result<Self, SessionError> {
+        let shared_profile = profile.into_shared();
+        let mut ids = IdSource::default();
+        let switches = FaultSwitch::default();
+        let (state, counters) = open_initial(source, &shared_profile, &mut ids, switches);
+        let current = Snapshot {
+            revision: Revision(1),
+            profile: shared_profile,
+            state: Arc::new(state),
+            counters,
+        };
+        Ok(Self {
+            current,
+            unit,
+            ids,
+            switches,
+        })
+    }
+
+    /// Active coordinate unit for [`Self::submit_edits`].
+    pub fn unit(&self) -> Unit {
+        self.unit
+    }
+
+    /// Current committed document [`Revision`].
+    pub fn revision(&self) -> Revision {
+        self.current.revision
+    }
+
+    /// Configure test-only fault switches for negative/mutation verification (Spec §7.2.G).
+    #[doc(hidden)]
+    pub fn set_fault_switches(&mut self, switches: FaultSwitch) {
+        self.switches = switches;
+    }
+
+    /// Return an immutable handle to the current revision snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        self.current.clone()
+    }
+
+    /// Atomically switch the session's active [`DialectProfile`] against `base_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::StaleRevision`] if `base_revision` is not current.
+    pub fn set_profile(
+        &mut self,
+        base_revision: Revision,
+        profile: DialectProfile,
+    ) -> Result<(Snapshot, EditDiff), SessionError> {
+        if base_revision != self.current.revision {
+            return Err(SessionError::StaleRevision {
+                expected: self.current.revision,
+                actual: base_revision,
+            });
+        }
+        if profile.id() == self.current.profile.id() {
+            let mut noop_snap = self.current.clone();
+            noop_snap.counters = Counters::default();
+            return Ok((noop_snap, EditDiff::vacant(self.current.revision)));
+        }
+
+        let new_rev = Revision(self.current.revision.0 + 1);
+        let new_shared = profile.into_shared();
+        let (state, diff, counters) = commit_transaction(
+            CommitInput {
+                prior: &self.current.state,
+                base_rev: base_revision,
+                new_rev,
+                new_text: self.current.state.text.clone(),
+                pos_map: text::PositionMap::default(),
+                old_profile: &self.current.profile,
+                new_profile: &new_shared,
+            },
+            &mut self.ids,
+            self.switches,
+        );
+        let snap = Snapshot {
+            revision: new_rev,
+            profile: new_shared,
+            state: Arc::new(state),
+            counters,
+        };
+        self.current = snap.clone();
+        Ok((snap, diff))
+    }
+
+    /// Atomically validate and commit `edits` (in [`Self::unit`]) against `base_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on stale revision, out-of-bounds or mid-scalar/mid-surrogate offsets,
+    /// or overlapping/border-conflicting edits, leaving the session state unchanged.
+    pub fn submit_edits(
+        &mut self,
+        base_revision: Revision,
+        edits: &[Edit],
+    ) -> Result<(Snapshot, EditDiff), SessionError> {
+        self.submit_edits_in_unit(base_revision, self.unit, edits)
+    }
+
+    /// Atomically validate and commit `edits` expressed in explicit `unit` against `base_revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on stale revision, out-of-bounds or mid-scalar/mid-surrogate offsets,
+    /// or overlapping/border-conflicting edits, leaving the session state unchanged.
+    pub fn submit_edits_in_unit(
+        &mut self,
+        base_revision: Revision,
+        unit: Unit,
+        edits: &[Edit],
+    ) -> Result<(Snapshot, EditDiff), SessionError> {
+        if base_revision != self.current.revision {
+            return Err(SessionError::StaleRevision {
+                expected: self.current.revision,
+                actual: base_revision,
+            });
+        }
+
+        let Some((new_text, pos_map)) =
+            self.current
+                .state
+                .text
+                .commit_batch_in_unit(base_revision, unit, edits)?
+        else {
+            let mut noop_snap = self.current.clone();
+            noop_snap.counters = Counters::default();
+            return Ok((noop_snap, EditDiff::vacant(base_revision)));
+        };
+
+        let new_rev = Revision(base_revision.0 + 1);
+        let (state, diff, counters) = commit_transaction(
+            CommitInput {
+                prior: &self.current.state,
+                base_rev: base_revision,
+                new_rev,
+                new_text,
+                pos_map,
+                old_profile: &self.current.profile,
+                new_profile: &self.current.profile,
+            },
+            &mut self.ids,
+            self.switches,
+        );
+        let snap = Snapshot {
+            revision: new_rev,
+            profile: Arc::clone(&self.current.profile),
+            state: Arc::new(state),
+            counters,
+        };
+        self.current = snap.clone();
+        Ok((snap, diff))
+    }
+}
+
+/// One-shot canonical AST parse using the unified incremental engine core.
+pub fn parse_oneshot(source: &str) -> Node {
+    let session = Session::open(source, DialectProfile::core())
+        .expect("canonical core profile open must succeed");
+    session.snapshot().materialize_ast()
+}

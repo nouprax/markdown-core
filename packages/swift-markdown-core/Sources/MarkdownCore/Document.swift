@@ -5,13 +5,21 @@ public enum ErrorCode: Sendable, Hashable {
     /// An allocation failed. The parse is abandoned rather than returning a
     /// document with something missing from it.
     case allocationFailed
-    /// The source is too short for the node a scope or dump reads, a
-    /// position's line or column is below 1, or a document is too large for
-    /// the parser's message.
+    /// The source is too short for the node a scope or dump reads, an edit
+    /// offset is outside the document or splits a scalar, a position's line or
+    /// column is below 1, or a document is too large for the parser's message.
     case outOfBounds
     /// A value was read as another kind. It is the engine's code, shared by
     /// every binding; typed Swift nodes never reach it.
     case kindMismatch
+    /// `baseRevision` passed to ``Session/applyEdits(_:baseRevision:)`` does
+    /// not match the session's current committed revision.
+    case staleRevision
+    /// Edits in a single ``Session/applyEdits(_:baseRevision:)`` batch overlap
+    /// or violate boundary ordering.
+    case invalidEdit
+    /// An operation was called on a closed ``Session``.
+    case sessionClosed
 }
 
 /// The library's one error: a call that cannot answer without crashing or

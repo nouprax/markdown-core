@@ -9,13 +9,23 @@ fail() {
     exit 1
 }
 
-# THE PARSER'S C ABI IS FOUR FUNCTIONS. The header every binding links and the
-# Rust exports name the same set; a fifth is a second, unreviewed surface.
+# THE PARSER AND SESSION C ABI IS TEN FUNCTIONS. The header every binding links
+# and the Rust exports name the same set; an eleventh is an unreviewed surface.
 abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
 abi_source=packages/markdown-core-rs/src/ffi.rs
 declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
 exported=$(sed -n -E 's/^pub (unsafe )?extern "C" fn (markdown_core_[a-z_0-9]+)\(.*/\2/p' "$abi_source" | sort)
-expected=$(printf '%s\n' markdown_core_alloc markdown_core_release markdown_core_wire_free markdown_core_wire_parse)
+expected=$(printf '%s\n' \
+    markdown_core_alloc \
+    markdown_core_release \
+    markdown_core_session_close \
+    markdown_core_session_document \
+    markdown_core_session_edit \
+    markdown_core_session_open \
+    markdown_core_session_revision \
+    markdown_core_session_text \
+    markdown_core_wire_free \
+    markdown_core_wire_parse)
 test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"
 test "$exported" = "$expected" || fail "the Rust parser exports: $(echo $exported)"
 if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' "$abi_header" "$abi_source"; then
@@ -34,7 +44,7 @@ fi
 # These are API identifier checks, not prose checks.
 retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;
-# a noun sharing a lowercase prefix does not name a mutation operation.
+# AST Markup nodes remain strictly immutable, while Edit value factories live in Session.
 mutation_surface_terms='set[A-Z]|(insert|append|prepend|replace|unlink|edit)([A-Z_]|\b)'
 
 temp_dir=$(mktemp -d)
@@ -53,10 +63,16 @@ if (products.join("\n") !== "MarkdownCore:MarkdownCore") {
 NODE
 
 if grep -R -n -E \
-    "public (class|struct|enum|protocol|typealias|func|var|let|static func).*\\b(${retired_surface_terms}|${mutation_surface_terms}|nativeHandle|pointer|memory|wasm)" \
+    "public (final class|class|struct|enum|protocol|typealias|func|var|let|static func).*\\b(${retired_surface_terms}|nativeHandle|pointer|memory|wasm)" \
     packages/swift-markdown-core/Sources/MarkdownCore; then
-    fail "Swift exports a retired API, mutation, or native implementation detail"
+    fail "Swift exports a retired API or native implementation detail"
 fi
+if find packages/swift-markdown-core/Sources/MarkdownCore -type f -name '*.swift' ! -name 'Session.swift' \
+    -exec grep -H -n -E "public (class|struct|enum|protocol|typealias|func|var|let|static func).*\\b(${mutation_surface_terms})" {} + | grep -q .; then
+    fail "Swift exports a mutating API outside Session"
+fi
+grep -q '^public final class Session {' packages/swift-markdown-core/Sources/MarkdownCore/Session.swift \
+    || fail "Swift does not expose the reviewed Session API"
 grep -q 'public func dump(in source: String)' packages/swift-markdown-core/Sources/MarkdownCore/DocumentScope.swift \
     && grep -q 'public func dump(_ node: some Markup, in source: String)' packages/swift-markdown-core/Sources/MarkdownCore/DocumentScope.swift \
     || fail "Swift does not expose the reviewed document debug dump API"
@@ -98,10 +114,17 @@ fi
 grep -q 'explicitApi()' packages/kotlin-markdown-core/build.gradle.kts \
     || fail "Kotlin explicit API mode is disabled"
 if grep -R -n -E \
-    "public (class|data class|sealed class|enum class|object|interface|typealias|fun|val|var).*\\b(${retired_surface_terms}|${mutation_surface_terms}|nativeHandle|pointer|memory|wasm)" \
+    "public (class|data class|sealed class|enum class|object|interface|typealias|fun|val|var).*\\b(${retired_surface_terms}|nativeHandle|pointer|memory|wasm)" \
     packages/kotlin-markdown-core/src/commonMain; then
-    fail "Kotlin exports a retired API, mutation, or native implementation detail"
+    fail "Kotlin exports a retired API or native implementation detail"
 fi
+if find packages/kotlin-markdown-core/src/commonMain -type f -name '*.kt' ! -name 'Session.kt' \
+    -exec grep -H -n -E "public (class|data class|sealed class|enum class|object|interface|typealias|fun|val|var).*\\b(${mutation_surface_terms})" {} + | grep -q .; then
+    fail "Kotlin exports a mutating API outside Session"
+fi
+grep -q '^public class Session' \
+    packages/kotlin-markdown-core/src/commonMain/kotlin/com/nouprax/markdown/core/Session.kt \
+    || fail "Kotlin does not expose the reviewed Session API"
 grep -q 'public fun dump(source: String): String' \
     packages/kotlin-markdown-core/src/commonMain/kotlin/com/nouprax/markdown/core/markup/Document.kt \
     && tr -s ' \n' ' ' <packages/kotlin-markdown-core/src/commonMain/kotlin/com/nouprax/markdown/core/markup/Document.kt \
@@ -172,9 +195,13 @@ if grep -R -E -n 'readonly children' packages/es-markdown-core/src/markup; then
     fail "ES exposes generic children"
 fi
 if grep -R -n -E \
-    "^export (declare )?(class|interface|type|enum|function|const).*\\b(${retired_surface_terms}|${mutation_surface_terms}|nativeHandle|pointer|memory|wasm)" \
+    "^export (declare )?(class|interface|type|enum|function|const).*\\b(${retired_surface_terms}|nativeHandle|pointer|memory|wasm)" \
     packages/es-markdown-core/src; then
-    fail "ES exports a retired API, mutation, or native implementation detail"
+    fail "ES exports a retired API or native implementation detail"
+fi
+if find packages/es-markdown-core/src -type f -name '*.ts' ! -name 'session.ts' \
+    -exec grep -H -n -E "^export (declare )?(class|interface|type|enum|function|const).*\\b(${mutation_surface_terms})" {} + | grep -q .; then
+    fail "ES exports a mutating API outside Session"
 fi
 grep -q 'TableRow extends MarkupBase<"tableRow">' packages/es-markdown-core/src/markup/table.ts \
     && grep -q 'TableCell extends MarkupBase<"tableCell">' packages/es-markdown-core/src/markup/table.ts \
@@ -219,7 +246,7 @@ const runtimeExports = [
         match[1].split(",").map((name) => name.trim())
     )
 ].sort();
-const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "markupEquals", "walk"].sort();
+const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "Session", "markupEquals", "walk"].sort();
 if (runtimeExports.join("\n") !== expectedRuntime.join("\n")) {
     throw new Error(`Unexpected ES runtime exports: ${runtimeExports.join(", ")}`);
 }

@@ -16,6 +16,8 @@
 //! * [`constructs.js` in `micromark`](https://github.com/micromark/micromark/blob/main/packages/micromark/dev/lib/constructs.js)
 
 use crate::construct::{flow, string, text};
+use crate::event::Name;
+use crate::session::profile::RuleId;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 
@@ -118,26 +120,132 @@ impl List {
     }
 }
 
+fn flow_rule(index: usize) -> RuleId {
+    match index {
+        0 => RuleId::CODE_INDENTED,
+        1 => RuleId::CALLOUT_HEADER,
+        2 => RuleId::FORMULA_FLOW,
+        3 => RuleId::RAW_FLOW,
+        4 => RuleId::HTML_FLOW,
+        5 => RuleId::HEADING_ATX,
+        6 => RuleId::HEADING_SETEXT,
+        7 => RuleId::THEMATIC_BREAK,
+        8 => RuleId::DIRECTIVE_LEAF,
+        9 => RuleId::COMMENT_FLOW,
+        10 => RuleId::BLOCK_IDENTIFIER,
+        11 => RuleId::DEFINITION_TERM,
+        12 => RuleId::TABLE,
+        _ => RuleId::PARAGRAPH,
+    }
+}
+
+fn text_rule(index: usize) -> RuleId {
+    match index {
+        0 => RuleId::CROSS_LINK,
+        1 => RuleId::IMAGE_START,
+        2 => RuleId::FORMULA_INLINE,
+        3 => RuleId::CODE_INLINE,
+        4 => RuleId::CHAR_REFERENCE,
+        5 => RuleId::COMMENT_INLINE,
+        6 | 14 | 15 => RuleId::AUTOLINK_LITERAL,
+        7 => RuleId::DIRECTIVE_INLINE,
+        8 => RuleId::CITATION_INLINE,
+        9 => RuleId::TOPIC_INLINE,
+        10 => RuleId::INLINE_NOTE_START,
+        11 => RuleId::ATTENTION,
+        12 => RuleId::AUTOLINK,
+        13 => RuleId::HTML_INLINE,
+        16 => RuleId::FOOTNOTE_CALL_START,
+        17 => RuleId::LINK_START,
+        18 => RuleId::CHAR_ESCAPE,
+        19 => RuleId::HARD_BREAK_ESCAPE,
+        20 => RuleId::LABEL_END,
+        _ => RuleId::TEXT_POST,
+    }
+}
+
+fn entry_active(tokenizer: &Tokenizer, list: List, index: usize) -> bool {
+    if tokenizer.parse_state.profile.is_none() {
+        return true;
+    }
+    match list {
+        List::Flow => tokenizer.has_rule(flow_rule(index)),
+        List::Text => tokenizer.has_rule(text_rule(index)),
+        List::String => true,
+    }
+}
+
+fn probe_custom_at_slot(tokenizer: &mut Tokenizer, slot: usize, ok: StateName) -> Option<State> {
+    let profile = tokenizer.parse_state.profile?;
+    let slots = profile.custom_inline_slots();
+    if slots.is_empty() || tokenizer.point.vs != 0 {
+        return None;
+    }
+    let cur_byte = tokenizer.current?;
+    let start_idx = tokenizer.point.index;
+    let limit = tokenizer.fed_end();
+    for (slot_idx, spec) in slots {
+        if *slot_idx != slot || !spec.starters.contains(&cur_byte) {
+            continue;
+        }
+        let Some(func) = spec.custom_inline else {
+            continue;
+        };
+        match func(&tokenizer.parse_state.bytes[..limit], start_idx) {
+            Ok(matched) => {
+                tokenizer.parse_state.note_seen(matched.read_end);
+                let end_idx = start_idx + matched.consumed;
+                if matched.consumed > 0 && end_idx <= limit {
+                    tokenizer.enter(Name::CustomToken);
+                    tokenizer.consume();
+                    tokenizer.advance_to((end_idx, 0));
+                    tokenizer.exit(Name::CustomToken);
+                    tokenizer.custom_tokens.push((
+                        start_idx,
+                        end_idx,
+                        matched.literal,
+                        matched.as_code,
+                    ));
+                    return Some(State::Next(ok));
+                }
+            }
+            Err(horizon) => {
+                tokenizer.parse_state.note_seen(horizon);
+            }
+        }
+    }
+    None
+}
+
 /// At the entry `index` of `list`, or a later one.
 fn at(tokenizer: &mut Tokenizer, list: List, mut index: usize) -> State {
     let choice = list.choice();
 
-    while index < choice.entries.len() && !choice.entries[index].starts.matches(tokenizer.current) {
+    while index <= choice.entries.len() {
+        if list == List::Text {
+            if let Some(state) = probe_custom_at_slot(tokenizer, index, choice.ok) {
+                return state;
+            }
+        }
+        if index == choice.entries.len() {
+            return State::Redo(choice.fallback);
+        }
+        if entry_active(tokenizer, list, index)
+            && choice.entries[index].starts.matches(tokenizer.current)
+        {
+            tokenizer.attempt(
+                State::Next(choice.ok),
+                State::Next(StateName::Choice(Step::At {
+                    list,
+                    index: index + 1,
+                })),
+            );
+            return State::Redo(choice.entries[index].step);
+        }
         index += 1;
     }
 
-    if index == choice.entries.len() {
-        State::Redo(choice.fallback)
-    } else {
-        tokenizer.attempt(
-            State::Next(choice.ok),
-            State::Next(StateName::Choice(Step::At {
-                list,
-                index: index + 1,
-            })),
-        );
-        State::Redo(choice.entries[index].step)
-    }
+    State::Redo(choice.fallback)
 }
 
 /// Steps of the driver.

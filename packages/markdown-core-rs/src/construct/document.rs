@@ -14,8 +14,9 @@ use crate::construct::{
     list_item,
 };
 use crate::event::{Content, Event, Kind, Link, Name};
+use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
-use crate::subtokenize::divide_events;
+use crate::subtokenize::{divide_events, Subresult};
 use crate::tokenizer::{Container, ContainerState, Tokenizer};
 use crate::util::skip;
 
@@ -69,6 +70,15 @@ impl Container {
             Container::FootnoteDefinition => Name::FootnoteDefinition,
         }
     }
+
+    fn enabled(self, tokenizer: &Tokenizer) -> bool {
+        match self {
+            Container::BlockQuote | Container::ListItem => true,
+            Container::FootnoteDefinition => tokenizer.has_feature(Feature::Footnotes),
+            Container::Directive => tokenizer.has_feature(Feature::Directives),
+            Container::DefinitionBody => tokenizer.has_feature(Feature::DefinitionLists),
+        }
+    }
 }
 
 /// Phases where we can exit containers.
@@ -119,6 +129,16 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     State::Redo(StateName::Document(Step::BeforeFrontmatter))
 }
 
+/// Start of a mid-document tile past byte `0`, where frontmatter cannot occur.
+fn start_past_frontmatter(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.document.child = Some(Box::new(Tokenizer::new(
+        tokenizer.point.clone(),
+        tokenizer.parse_state,
+    )));
+
+    State::Redo(StateName::Document(Step::ContainerNewBefore))
+}
+
 /// At optional frontmatter.
 ///
 /// ```markdown
@@ -128,6 +148,9 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///   | ---
 /// ```
 fn before_frontmatter(tokenizer: &mut Tokenizer) -> State {
+    if !tokenizer.has_feature(Feature::Properties) {
+        return State::Redo(StateName::Document(Step::ContainerNewBefore));
+    }
     tokenizer.attempt(
         State::Next(StateName::Document(Step::ContainerNewBefore)),
         State::Next(StateName::Document(Step::ContainerNewBefore)),
@@ -255,7 +278,10 @@ fn closer_after(tokenizer: &mut Tokenizer) -> State {
 /// > | * a
 ///     ^
 /// ```
-fn container_new(tokenizer: &mut Tokenizer, index: usize) -> State {
+fn container_new(tokenizer: &mut Tokenizer, mut index: usize) -> State {
+    while index < CONTAINERS.len() && !CONTAINERS[index].enabled(tokenizer) {
+        index += 1;
+    }
     if index == CONTAINERS.len() {
         // It wasn’t a new container.
         // Swap the placeholder (in the middle) with the existing one (at the
@@ -384,6 +410,61 @@ fn flow_inside(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// Settle a `\n`-terminated line without peeking the next line's bytes.
+pub fn settle_line_end(tokenizer: &mut Tokenizer) -> State {
+    let next = flow_end_inner(tokenizer, false);
+    debug_assert_eq!(
+        next,
+        State::Redo(StateName::Document(Step::ContainerOldBefore))
+    );
+    State::Next(StateName::Document(Step::ContainerOldBefore))
+}
+
+/// Finalize a cut tile right after one or more blank lines before a non-blank line.
+pub fn finish_cut_tile(tokenizer: &mut Tokenizer) -> Subresult {
+    {
+        let child = tokenizer.document.child.as_mut().unwrap();
+        let state = tokenizer
+            .document
+            .state
+            .take()
+            .unwrap_or(State::Next(StateName::Flow(flow::Step::Start)));
+        let mut result = child.flush(state, false);
+        child.definitions.append(&mut result.definitions);
+    }
+
+    if !tokenizer.document.stack.is_empty() {
+        let mut stack_close = tokenizer.document.stack.split_off(0);
+        let mut exits = Vec::with_capacity(stack_close.len());
+        while let Some(container) = stack_close.pop() {
+            let name = container.kind.name();
+            exits.push(Event {
+                kind: Kind::Exit,
+                name,
+                point: tokenizer.point.clone(),
+                link: None,
+            });
+            let mut stack_index = tokenizer.stack.len();
+            while stack_index > 0 {
+                stack_index -= 1;
+                if tokenizer.stack[stack_index] == name {
+                    tokenizer.stack.remove(stack_index);
+                    break;
+                }
+            }
+        }
+        if let Some(slot) = tokenizer.document.exits.last_mut() {
+            match slot {
+                Some(prior) => prior.extend(exits),
+                None => *slot = Some(exits),
+            }
+        }
+    }
+
+    resolve(tokenizer);
+    tokenizer.run_resolvers()
+}
+
 /// After flow (after eol or at eof).
 //
 /// ```markdown
@@ -392,6 +473,11 @@ fn flow_inside(tokenizer: &mut Tokenizer) -> State {
 ///     ^  ^
 /// ```
 fn flow_end(tokenizer: &mut Tokenizer) -> State {
+    let at_eof = tokenizer.current.is_none();
+    flow_end_inner(tokenizer, at_eof)
+}
+
+fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
     let child = tokenizer.document.child.as_mut().unwrap();
     let state = tokenizer
         .document
@@ -423,7 +509,7 @@ fn flow_end(tokenizer: &mut Tokenizer) -> State {
 
     // The last line: the flow ends with it, so what its constructs are is
     // known before the line is taken as lazy or not.
-    if tokenizer.current.is_none() {
+    if at_eof {
         let mut result = child.flush(state, false);
         child.definitions.append(&mut result.definitions);
         state = State::Ok;
@@ -431,40 +517,11 @@ fn flow_end(tokenizer: &mut Tokenizer) -> State {
 
     tokenizer.document.state = Some(state);
 
-    // If we’re in a lazy line, and the previous (lazy or not) line is something
-    // that can be lazy, and this line is that too, allow it.
-    //
-    // Accept:
-    //
-    // ```markdown
-    //   | * a
-    // > | b
-    //     ^
-    //   | ```
-    // ```
-    //
-    // Do not accept:
-    //
-    // ```markdown
-    //   | * # a
-    // > | b
-    //     ^
-    //   | ```
-    // ```
-    //
-    // Do not accept:
-    //
-    // ```markdown
-    //   | * a
-    // > | # b
-    //     ^
-    //   | ```
-    // ```
     let mut document_lazy_continuation_current = false;
     let mut stack_index = child.stack.len();
     // A last line with prefixes and no flow after them is blank: it
     // continues nothing. The end after a last line ending is no line.
-    let blank = tokenizer.current.is_none()
+    let blank = at_eof
         && tokenizer.point.column > 1
         && tokenizer
             .document
@@ -518,7 +575,7 @@ fn flow_end(tokenizer: &mut Tokenizer) -> State {
         exit_containers(tokenizer, &Phase::After);
     }
 
-    if tokenizer.current.is_none() {
+    if at_eof {
         tokenizer.document.continued = 0;
         exit_containers(tokenizer, &Phase::Eof);
         resolve(tokenizer);
@@ -707,6 +764,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    StartPastFrontmatter,
     BeforeFrontmatter,
     ContainerOldBefore,
     ContainerOldAfter,
@@ -729,6 +787,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::StartPastFrontmatter => start_past_frontmatter(tokenizer),
         Step::BeforeFrontmatter => before_frontmatter(tokenizer),
         Step::ContainerOldBefore => container_old_before(tokenizer),
         Step::ContainerOldAfter => container_old_after(tokenizer),

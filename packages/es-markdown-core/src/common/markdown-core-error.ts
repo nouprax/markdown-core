@@ -4,13 +4,19 @@
  * - `"allocationFailed"`: the parse could not allocate, or the source exceeds
  *   the engine's capacity;
  * - `"outOfBounds"`: an argument is outside the range the call reads, such as
- *   a source too short for the node, or a position whose line or column is
- *   not an integer of at least 1;
+ *   a source too short for the node, an edit offset outside the document or
+ *   splitting a scalar, or a position whose line or column is below 1;
  * - `"kindMismatch"`: a value is not of the kind the call reads; no call of
  *   this binding reads a kind the tree has not already typed, so none reports
- *   it.
+ *   it;
+ * - `"staleRevision"`: `baseRevision` passed to `Session.applyEdits` does not
+ *   match the session's current committed revision;
+ * - `"invalidEdit"`: edits in a single `Session.applyEdits` batch overlap or
+ *   violate boundary ordering;
+ * - `"sessionClosed"`: a method was called on a `Session` after `close()`.
  */
-export type ErrorCode = "allocationFailed" | "outOfBounds" | "kindMismatch";
+export type ErrorCode =
+    "allocationFailed" | "outOfBounds" | "kindMismatch" | "staleRevision" | "invalidEdit" | "sessionClosed";
 
 /** The one error every public call of the library throws, carrying its code. */
 export class MarkdownCoreError extends Error {

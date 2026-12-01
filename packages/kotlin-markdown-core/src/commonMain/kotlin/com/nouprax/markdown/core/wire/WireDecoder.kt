@@ -14,6 +14,59 @@ internal object WireDecoder {
         unit: TextUnit,
     ): Document = Reader(message, unit).decode()
 
+    /** Decodes a committed [EditDiff] message (`status = 2`) or throws on failure (`status = 1`). */
+    fun decodeDiff(message: ByteArray): EditDiff = Reader(message, TextUnit.UTF8).decodeDiff()
+
+    /** Decodes a source text message (`status = 3`) or throws on failure (`status = 1`). */
+    fun decodeText(message: ByteArray): String = Reader(message, TextUnit.UTF8).decodeText()
+
+    /** Encodes [edits] into the binary request buffer read by `markdown_core_session_edit`. */
+    fun encodeEdits(edits: kotlin.collections.List<Edit>): ByteArray {
+        val textArrays =
+            Array(edits.size) { index ->
+                val edit = edits[index]
+                if (edit.start < 0L || edit.end < 0L) throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
+                edit.text.encodeToByteArray()
+            }
+        var total = 4L
+        for (bytes in textArrays) total += 20L + bytes.size
+        if (total > Int.MAX_VALUE) throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+        val out = ByteArray(total.toInt())
+        var cursor = putU32(out, 0, edits.size)
+        for (index in edits.indices) {
+            val edit = edits[index]
+            val bytes = textArrays[index]
+            cursor = putU64(out, cursor, edit.start)
+            cursor = putU64(out, cursor, edit.end)
+            cursor = putU32(out, cursor, bytes.size)
+            bytes.copyInto(out, destinationOffset = cursor)
+            cursor += bytes.size
+        }
+        return out
+    }
+
+    private fun putU32(
+        out: ByteArray,
+        offset: Int,
+        value: Int,
+    ): Int {
+        for (index in 0 until Int.SIZE_BYTES) {
+            out[offset + index] = ((value ushr (index * 8)) and 0xff).toByte()
+        }
+        return offset + Int.SIZE_BYTES
+    }
+
+    private fun putU64(
+        out: ByteArray,
+        offset: Int,
+        value: Long,
+    ): Int {
+        for (index in 0 until Long.SIZE_BYTES) {
+            out[offset + index] = ((value ushr (index * 8)) and 0xffL).toByte()
+        }
+        return offset + Long.SIZE_BYTES
+    }
+
     /** Where the u8 status follows the magic and the u32 message length. */
     const val STATUS_OFFSET = 8
 
@@ -26,10 +79,14 @@ internal object WireDecoder {
             1 to ErrorCode.ALLOCATION_FAILED,
             2 to ErrorCode.OUT_OF_BOUNDS,
             3 to ErrorCode.KIND_MISMATCH,
+            4 to ErrorCode.STALE_REVISION,
+            5 to ErrorCode.INVALID_EDIT,
+            6 to ErrorCode.SESSION_CLOSED,
         )
 
     /** The failure a message's `u32` [status] code carries. */
-    fun failure(status: Int): MarkdownCoreException = MarkdownCoreException(errorCodes.getValue(status))
+    fun failure(status: Int): MarkdownCoreException =
+        MarkdownCoreException(errorCodes[status] ?: ErrorCode.KIND_MISMATCH)
 
     // The contract's enums, in the order of their wire indices.
     private val flavors = listOf(ListFlavor.BULLET, ListFlavor.ORDERED)
@@ -56,6 +113,33 @@ internal object WireDecoder {
             while (offset < bytes.size) record()
             // The document's record is the last, and it takes every node before it.
             return nodes[0] as Document
+        }
+
+        fun decodeDiff(): EditDiff {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            val baseRevision = int()
+            val newRevision = int()
+            val textEdits = list { CommittedEdit(Bounds(u32(), u32()), Bounds(u32(), u32())) }
+            val removed = list { Bounds(u32(), u32()) }
+            val inserted = list { Bounds(u32(), u32()) }
+            val replaced = list { ReplacedBounds(Bounds(u32(), u32()), Bounds(u32(), u32())) }
+            val semantic = list { Bounds(u32(), u32()) }
+            return EditDiff(
+                baseRevision = baseRevision,
+                newRevision = newRevision,
+                textEdits = textEdits,
+                removed = removed,
+                inserted = inserted,
+                replaced = replaced,
+                semantic = semantic,
+            )
+        }
+
+        fun decodeText(): String {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            return string()
         }
 
         /** A failure's body is its `u32` status code alone. */

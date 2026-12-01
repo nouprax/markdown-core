@@ -1,0 +1,604 @@
+{
+    "schemaVersion": 1,
+    "authority": "hand-authored-from-written-specs",
+    "generatorUsed": null,
+    "coordinateSystem": {
+        "internalSpan": "utf8-half-open-bytes",
+        "lineEndings": ["LF", "CR", "CRLF"],
+        "externalUnits": ["utf8", "utf16"]
+    },
+    "fourWaySeparation": ["spec_expected", "legacy_observed", "new_full_actual", "incremental_actual"],
+    "fixtures": [
+        {
+            "id": "E01",
+            "title": "Three short paragraphs, middle CJK character replacement",
+            "profile": "core",
+            "initial": "a\n\n猫\n\nz",
+            "initialExpected": {
+                "docSpan": [0, 9],
+                "blocks": [
+                    {
+                        "kind": "Paragraph",
+                        "span": [0, 1],
+                        "inlines": [{ "kind": "Text", "span": [0, 1], "literal": "a" }]
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [3, 6],
+                        "inlines": [{ "kind": "Text", "span": [3, 6], "literal": "猫" }]
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [8, 9],
+                        "inlines": [{ "kind": "Text", "span": [8, 9], "literal": "z" }]
+                    }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 3, "end": 6, "text": "猫咪" }],
+                    "expectedText": "a\n\n猫咪\n\nz",
+                    "specExpected": {
+                        "docSpan": [0, 12],
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 1],
+                                "inlines": [{ "kind": "Text", "span": [0, 1], "literal": "a" }]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [3, 9],
+                                "inlines": [{ "kind": "Text", "span": [3, 9], "literal": "猫咪" }]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [11, 12],
+                                "inlines": [{ "kind": "Text", "span": [11, 12], "literal": "z" }]
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "oldSnapshotBlockSpans": [
+                            [0, 1],
+                            [3, 6],
+                            [8, 9]
+                        ],
+                        "sharedBlockIndices": [
+                            [0, 0],
+                            [2, 2]
+                        ],
+                        "maxReparsedInlineHosts": 1,
+                        "maxReplayedBlockLines": 4,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E02",
+            "title": "Setext underline upgrades preceding paragraph to level-2 heading, then undo",
+            "profile": "core",
+            "initial": "Title\n\nend",
+            "initialExpected": {
+                "docSpan": [0, 10],
+                "blocks": [
+                    {
+                        "kind": "Paragraph",
+                        "span": [0, 5],
+                        "inlines": [{ "kind": "Text", "span": [0, 5], "literal": "Title" }]
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [7, 10],
+                        "inlines": [{ "kind": "Text", "span": [7, 10], "literal": "end" }]
+                    }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 6, "end": 6, "text": "---\n" }],
+                    "expectedText": "Title\n---\n\nend",
+                    "specExpected": {
+                        "docSpan": [0, 14],
+                        "blocks": [
+                            {
+                                "kind": "Heading",
+                                "level": 2,
+                                "span": [0, 9],
+                                "inlines": [{ "kind": "Text", "span": [0, 5], "literal": "Title" }]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [11, 14],
+                                "inlines": [{ "kind": "Text", "span": [11, 14], "literal": "end" }]
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "sharedBlockIndices": [[1, 1]],
+                        "diffCoversOldRange": [0, 5],
+                        "diffCoversNewRange": [0, 9],
+                        "maxReparsedInlineHosts": 1,
+                        "maxFullFallbacks": 0
+                    }
+                },
+                {
+                    "edits": [{ "start": 6, "end": 10, "text": "" }],
+                    "expectedText": "Title\n\nend",
+                    "specExpected": {
+                        "docSpan": [0, 10],
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 5],
+                                "inlines": [{ "kind": "Text", "span": [0, 5], "literal": "Title" }]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [7, 10],
+                                "inlines": [{ "kind": "Text", "span": [7, 10], "literal": "end" }]
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "sharedBlockIndices": [[1, 1]],
+                        "maxReparsedInlineHosts": 1,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E03",
+            "title": "Remote reference definition resolves unresolved link in first paragraph, then undo",
+            "profile": "core",
+            "initial": "A [id].\n\nend",
+            "initialExpected": {
+                "docSpan": [0, 12],
+                "blocks": [
+                    {
+                        "kind": "Paragraph",
+                        "span": [0, 7],
+                        "inlines": [{ "kind": "Text", "span": [0, 7], "literal": "A [id]." }]
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [9, 12],
+                        "inlines": [{ "kind": "Text", "span": [9, 12], "literal": "end" }]
+                    }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 12, "end": 12, "text": "\n\n[id]: /x" }],
+                    "expectedText": "A [id].\n\nend\n\n[id]: /x",
+                    "specExpected": {
+                        "docSpan": [0, 22],
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 7],
+                                "inlines": [
+                                    { "kind": "Text", "span": [0, 2], "literal": "A " },
+                                    {
+                                        "kind": "Link",
+                                        "span": [2, 6],
+                                        "refLabel": "id",
+                                        "resolvedUrl": "/x",
+                                        "children": [{ "kind": "Text", "span": [3, 5], "literal": "id" }]
+                                    },
+                                    { "kind": "Text", "span": [6, 7], "literal": "." }
+                                ]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [9, 12],
+                                "inlines": [{ "kind": "Text", "span": [9, 12], "literal": "end" }]
+                            },
+                            {
+                                "kind": "Reference",
+                                "span": [14, 22],
+                                "label": "id",
+                                "url": "/x"
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "unchangedInlineBlockIndex": 1,
+                        "minRemoteDirtyHosts": 1,
+                        "maxReparsedInlineHosts": 1,
+                        "maxFullFallbacks": 0
+                    }
+                },
+                {
+                    "edits": [{ "start": 12, "end": 22, "text": "" }],
+                    "expectedText": "A [id].\n\nend",
+                    "specExpected": {
+                        "docSpan": [0, 12],
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 7],
+                                "inlines": [{ "kind": "Text", "span": [0, 7], "literal": "A [id]." }]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [9, 12],
+                                "inlines": [{ "kind": "Text", "span": [9, 12], "literal": "end" }]
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "unchangedInlineBlockIndex": 1,
+                        "minRemoteDirtyHosts": 1,
+                        "maxReparsedInlineHosts": 1,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E04",
+            "title": "Deleting closing tilde fence extends code block to EOF and retires trailing paragraph",
+            "profile": "core",
+            "specRevisionNote": "CommonMark 0.31.2 §4.5 Example 108 & specs/fixtures/spec.txt:1908-1916 require every non-empty CodeBlock content line (including an unclosed final line at EOF) to end with '\\n' in literal.",
+            "initial": "~~~\nx\n~~~\n\nafter",
+            "initialExpected": {
+                "docSpan": [0, 16],
+                "blocks": [
+                    {
+                        "kind": "CodeBlock",
+                        "span": [0, 9],
+                        "fenced": true,
+                        "closed": true,
+                        "literal": "x\n"
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [11, 16],
+                        "inlines": [{ "kind": "Text", "span": [11, 16], "literal": "after" }]
+                    }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 6, "end": 9, "text": "" }],
+                    "expectedText": "~~~\nx\n\n\nafter",
+                    "specExpected": {
+                        "docSpan": [0, 13],
+                        "blocks": [
+                            {
+                                "kind": "CodeBlock",
+                                "span": [0, 13],
+                                "fenced": true,
+                                "closed": false,
+                                "literal": "x\n\n\nafter\n"
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "retiredBlockCount": 2,
+                        "allowReplayToEof": true,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E05",
+            "title": "Multiline emphasis inside blockquote excludes continuation prefix from inline text",
+            "profile": "core",
+            "initial": "> *a\n> b*",
+            "initialExpected": {
+                "docSpan": [0, 9],
+                "blocks": [
+                    {
+                        "kind": "Callout",
+                        "span": [0, 9],
+                        "children": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [2, 9],
+                                "inlines": [
+                                    {
+                                        "kind": "Emphasis",
+                                        "span": [2, 9],
+                                        "children": [
+                                            { "kind": "Text", "span": [3, 4], "literal": "a" },
+                                            { "kind": "SoftBreak", "span": [4, 5] },
+                                            { "kind": "Text", "span": [7, 8], "literal": "b" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 7, "end": 8, "text": "c" }],
+                    "expectedText": "> *a\n> c*",
+                    "specExpected": {
+                        "docSpan": [0, 9],
+                        "blocks": [
+                            {
+                                "kind": "Callout",
+                                "span": [0, 9],
+                                "children": [
+                                    {
+                                        "kind": "Paragraph",
+                                        "span": [2, 9],
+                                        "inlines": [
+                                            {
+                                                "kind": "Emphasis",
+                                                "span": [2, 9],
+                                                "children": [
+                                                    { "kind": "Text", "span": [3, 4], "literal": "a" },
+                                                    { "kind": "SoftBreak", "span": [4, 5] },
+                                                    { "kind": "Text", "span": [7, 8], "literal": "c" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    "invariants": {
+                        "expectedHostSegmentCount": 2,
+                        "expectedHostSegments": [
+                            [2, 5],
+                            [7, 9]
+                        ],
+                        "maxReparsedInlineHosts": 1,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E06",
+            "title": "Deleting winning reference definition promotes shadowed second candidate, then restore",
+            "profile": "core",
+            "initial": "[id]\n\nmid\n\n[id]: /a\n\n[id]: /b",
+            "initialExpected": {
+                "docSpan": [0, 29],
+                "resolvedRefs": { "id": "/a" },
+                "blocks": [
+                    {
+                        "kind": "Paragraph",
+                        "span": [0, 4],
+                        "inlines": [
+                            {
+                                "kind": "Link",
+                                "span": [0, 4],
+                                "refLabel": "id",
+                                "resolvedUrl": "/a",
+                                "children": [{ "kind": "Text", "span": [1, 3], "literal": "id" }]
+                            }
+                        ]
+                    },
+                    {
+                        "kind": "Paragraph",
+                        "span": [6, 9],
+                        "inlines": [{ "kind": "Text", "span": [6, 9], "literal": "mid" }]
+                    },
+                    { "kind": "Reference", "span": [11, 19], "label": "id", "url": "/a" },
+                    { "kind": "Reference", "span": [21, 29], "label": "id", "url": "/b" }
+                ]
+            },
+            "steps": [
+                {
+                    "edits": [{ "start": 11, "end": 21, "text": "" }],
+                    "expectedText": "[id]\n\nmid\n\n[id]: /b",
+                    "specExpected": {
+                        "docSpan": [0, 19],
+                        "resolvedRefs": { "id": "/b" },
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 4],
+                                "inlines": [
+                                    {
+                                        "kind": "Link",
+                                        "span": [0, 4],
+                                        "refLabel": "id",
+                                        "resolvedUrl": "/b",
+                                        "children": [{ "kind": "Text", "span": [1, 3], "literal": "id" }]
+                                    }
+                                ]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [6, 9],
+                                "inlines": [{ "kind": "Text", "span": [6, 9], "literal": "mid" }]
+                            },
+                            { "kind": "Reference", "span": [11, 19], "label": "id", "url": "/b" }
+                        ]
+                    },
+                    "invariants": {
+                        "unchangedInlineBlockIndex": 1,
+                        "maxSemanticKeysVisited": 1,
+                        "maxFullFallbacks": 0
+                    }
+                },
+                {
+                    "edits": [{ "start": 11, "end": 11, "text": "[id]: /a\n\n" }],
+                    "expectedText": "[id]\n\nmid\n\n[id]: /a\n\n[id]: /b",
+                    "specExpected": {
+                        "docSpan": [0, 29],
+                        "resolvedRefs": { "id": "/a" },
+                        "blocks": [
+                            {
+                                "kind": "Paragraph",
+                                "span": [0, 4],
+                                "inlines": [
+                                    {
+                                        "kind": "Link",
+                                        "span": [0, 4],
+                                        "refLabel": "id",
+                                        "resolvedUrl": "/a",
+                                        "children": [{ "kind": "Text", "span": [1, 3], "literal": "id" }]
+                                    }
+                                ]
+                            },
+                            {
+                                "kind": "Paragraph",
+                                "span": [6, 9],
+                                "inlines": [{ "kind": "Text", "span": [6, 9], "literal": "mid" }]
+                            },
+                            { "kind": "Reference", "span": [11, 19], "label": "id", "url": "/a" },
+                            { "kind": "Reference", "span": [21, 29], "label": "id", "url": "/b" }
+                        ]
+                    },
+                    "invariants": {
+                        "unchangedInlineBlockIndex": 1,
+                        "maxSemanticKeysVisited": 1,
+                        "maxFullFallbacks": 0
+                    }
+                }
+            ]
+        },
+        {
+            "id": "E07",
+            "title": "100k independent short paragraphs, simultaneous edit in 3rd and 3rd-from-last paragraph",
+            "profile": "core",
+            "generatedScale": {
+                "paragraphCount": 100000,
+                "template": "para-{index:06}-alpha",
+                "editParagraphIndices": [2, 99997],
+                "replacementSuffix": "beta"
+            },
+            "invariants": {
+                "maxReparsedInlineHosts": 2,
+                "maxReplayedBlockLines": 32,
+                "maxFullFallbacks": 0,
+                "requireMiddleBlocksShared": true,
+                "requireOldSnapshotUnchanged": true
+            }
+        },
+        {
+            "id": "E08",
+            "title": "Atomic rejection of non-char-boundary UTF-8 edit, stale revision, and invalid second batch item",
+            "profile": "core",
+            "initial": "hi 😀 ok",
+            "errorCases": [
+                {
+                    "name": "non_char_boundary_inside_emoji",
+                    "staleRevisionOffset": 0,
+                    "edits": [{ "start": 4, "end": 5, "text": "x" }],
+                    "expectedError": "NotCharBoundary"
+                },
+                {
+                    "name": "stale_revision",
+                    "staleRevisionOffset": 99,
+                    "edits": [{ "start": 0, "end": 2, "text": "yo" }],
+                    "expectedError": "StaleRevision"
+                },
+                {
+                    "name": "second_item_invalid_in_batch",
+                    "staleRevisionOffset": 0,
+                    "edits": [
+                        { "start": 0, "end": 2, "text": "yo" },
+                        { "start": 5, "end": 6, "text": "z" }
+                    ],
+                    "expectedError": "NotCharBoundary"
+                }
+            ],
+            "recoveryStep": {
+                "edits": [{ "start": 8, "end": 10, "text": "fine" }],
+                "expectedText": "hi 😀 fine"
+            }
+        },
+        {
+            "id": "E09",
+            "title": "Empty batch and equal-byte replacement preserve revision with zero parse work",
+            "profile": "core",
+            "initial": "alpha\n\nbeta",
+            "noopCases": [
+                { "name": "empty_batch", "edits": [] },
+                { "name": "identity_replacement", "edits": [{ "start": 0, "end": 5, "text": "alpha" }] }
+            ],
+            "invariants": {
+                "preserveRevision": true,
+                "emptyDiff": true,
+                "maxReplayedBlockLines": 0,
+                "maxReparsedInlineHosts": 0,
+                "maxFullFallbacks": 0
+            }
+        },
+        {
+            "id": "E10",
+            "title": "Extension profile CrossLink conflict, code-span shielding, broken fallback, and feature toggle",
+            "initial": "See [[Page#Sec|Label]] and `[[code]]` and [[broken\n\n[Page#Sec|Label]: /fallback",
+            "whenEnabled": {
+                "feature": "CrossLink",
+                "firstParagraphInlines": [
+                    { "kind": "Text", "span": [0, 4], "literal": "See " },
+                    {
+                        "kind": "CrossLink",
+                        "span": [4, 22],
+                        "path": "Page",
+                        "anchor": "Sec",
+                        "label": "Label"
+                    },
+                    { "kind": "Text", "span": [22, 27], "literal": " and " },
+                    { "kind": "Code", "span": [27, 37], "literal": "[[code]]" },
+                    { "kind": "Text", "span": [37, 50], "literal": " and [[broken" }
+                ]
+            },
+            "whenDisabled": {
+                "feature": "CrossLink",
+                "firstParagraphInlines": [
+                    { "kind": "Text", "span": [0, 5], "literal": "See [" },
+                    {
+                        "kind": "Link",
+                        "span": [5, 21],
+                        "refLabel": "page#sec|label",
+                        "resolvedUrl": "/fallback",
+                        "children": [{ "kind": "Text", "span": [6, 20], "literal": "Page#Sec|Label" }]
+                    },
+                    { "kind": "Text", "span": [21, 27], "literal": "] and " },
+                    { "kind": "Code", "span": [27, 37], "literal": "[[code]]" },
+                    { "kind": "Text", "span": [37, 50], "literal": " and [[broken" }
+                ]
+            }
+        },
+        {
+            "id": "E11",
+            "title": "Custom test-only inline rule registration without modifying ParseDriver scheduling",
+            "customRule": {
+                "name": "TestDoubleBangBadge",
+                "syntax": "!!badge!!",
+                "initial": "hello !!badge!! and !!open\n\ntail",
+                "edit": { "start": 8, "end": 13, "text": "token" },
+                "expectedWhenEnabled": ["Text(hello )", "Code(badge)", "Text( and !!open)"],
+                "expectedAfterEditWhenEnabled": ["Text(hello )", "Code(token)", "Text( and !!open)"],
+                "expectedWhenDisabled": ["Text(hello !!badge!! and !!open)"]
+            }
+        }
+    ],
+    "workloadGates": [
+        {
+            "id": "W01",
+            "paragraphCounts": [1000, 10000, 100000],
+            "maxParagraphBytes": 80,
+            "sites": ["first", "middle", "last"],
+            "maxFullFallbacks": 0,
+            "maxReparsedInlineHosts": 1,
+            "maxReplayedBlockLines": 16,
+            "maxFlattenedBytes": 0
+        },
+        {
+            "id": "W02",
+            "description": "Two distant independent short paragraphs edited in a single batch",
+            "paragraphCounts": [1000, 10000, 100000],
+            "maxFullFallbacks": 0,
+            "maxReparsedInlineHosts": 2,
+            "maxReplayedBlockLines": 32,
+            "requireMiddleRangeShared": true
+        }
+    ]
+}

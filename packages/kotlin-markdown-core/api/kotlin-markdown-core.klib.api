@@ -20,8 +20,11 @@ final enum class com.nouprax.markdown.core/BibMode : kotlin/Enum<com.nouprax.mar
 
 final enum class com.nouprax.markdown.core/ErrorCode : kotlin/Enum<com.nouprax.markdown.core/ErrorCode> { // com.nouprax.markdown.core/ErrorCode|null[0]
     enum entry ALLOCATION_FAILED // com.nouprax.markdown.core/ErrorCode.ALLOCATION_FAILED|null[0]
+    enum entry INVALID_EDIT // com.nouprax.markdown.core/ErrorCode.INVALID_EDIT|null[0]
     enum entry KIND_MISMATCH // com.nouprax.markdown.core/ErrorCode.KIND_MISMATCH|null[0]
     enum entry OUT_OF_BOUNDS // com.nouprax.markdown.core/ErrorCode.OUT_OF_BOUNDS|null[0]
+    enum entry SESSION_CLOSED // com.nouprax.markdown.core/ErrorCode.SESSION_CLOSED|null[0]
+    enum entry STALE_REVISION // com.nouprax.markdown.core/ErrorCode.STALE_REVISION|null[0]
 
     final val entries // com.nouprax.markdown.core/ErrorCode.entries|#static{}entries[0]
         final fun <get-entries>(): kotlin.enums/EnumEntries<com.nouprax.markdown.core/ErrorCode> // com.nouprax.markdown.core/ErrorCode.entries.<get-entries>|<get-entries>#static(){}[0]
@@ -521,6 +524,22 @@ final class com.nouprax.markdown.core/Comment : com.nouprax.markdown.core/Markup
         final fun <get-span>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/Comment.span.<get-span>|<get-span>(){}[0]
 }
 
+final class com.nouprax.markdown.core/CommittedEdit { // com.nouprax.markdown.core/CommittedEdit|null[0]
+    constructor <init>(com.nouprax.markdown.core/Bounds, com.nouprax.markdown.core/Bounds) // com.nouprax.markdown.core/CommittedEdit.<init>|<init>(com.nouprax.markdown.core.Bounds;com.nouprax.markdown.core.Bounds){}[0]
+
+    final val newRange // com.nouprax.markdown.core/CommittedEdit.newRange|{}newRange[0]
+        final fun <get-newRange>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/CommittedEdit.newRange.<get-newRange>|<get-newRange>(){}[0]
+    final val oldRange // com.nouprax.markdown.core/CommittedEdit.oldRange|{}oldRange[0]
+        final fun <get-oldRange>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/CommittedEdit.oldRange.<get-oldRange>|<get-oldRange>(){}[0]
+
+    final fun component1(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/CommittedEdit.component1|component1(){}[0]
+    final fun component2(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/CommittedEdit.component2|component2(){}[0]
+    final fun copy(com.nouprax.markdown.core/Bounds = ..., com.nouprax.markdown.core/Bounds = ...): com.nouprax.markdown.core/CommittedEdit // com.nouprax.markdown.core/CommittedEdit.copy|copy(com.nouprax.markdown.core.Bounds;com.nouprax.markdown.core.Bounds){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/CommittedEdit.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/CommittedEdit.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/CommittedEdit.toString|toString(){}[0]
+}
+
 final class com.nouprax.markdown.core/CrossEmbed : com.nouprax.markdown.core/Markup { // com.nouprax.markdown.core/CrossEmbed|null[0]
     final val anchor // com.nouprax.markdown.core/CrossEmbed.anchor|{}anchor[0]
         final fun <get-anchor>(): kotlin/String? // com.nouprax.markdown.core/CrossEmbed.anchor.<get-anchor>|<get-anchor>(){}[0]
@@ -674,6 +693,62 @@ final class com.nouprax.markdown.core/Document : com.nouprax.markdown.core/Marku
     final object Companion { // com.nouprax.markdown.core/Document.Companion|null[0]
         final fun parse(kotlin/String, com.nouprax.markdown.core/TextUnit = ...): com.nouprax.markdown.core/Document // com.nouprax.markdown.core/Document.Companion.parse|parse(kotlin.String;com.nouprax.markdown.core.TextUnit){}[0]
     }
+}
+
+final class com.nouprax.markdown.core/Edit { // com.nouprax.markdown.core/Edit|null[0]
+    constructor <init>(kotlin/Long, kotlin/Long, kotlin/String) // com.nouprax.markdown.core/Edit.<init>|<init>(kotlin.Long;kotlin.Long;kotlin.String){}[0]
+
+    final val end // com.nouprax.markdown.core/Edit.end|{}end[0]
+        final fun <get-end>(): kotlin/Long // com.nouprax.markdown.core/Edit.end.<get-end>|<get-end>(){}[0]
+    final val start // com.nouprax.markdown.core/Edit.start|{}start[0]
+        final fun <get-start>(): kotlin/Long // com.nouprax.markdown.core/Edit.start.<get-start>|<get-start>(){}[0]
+    final val text // com.nouprax.markdown.core/Edit.text|{}text[0]
+        final fun <get-text>(): kotlin/String // com.nouprax.markdown.core/Edit.text.<get-text>|<get-text>(){}[0]
+
+    final fun component1(): kotlin/Long // com.nouprax.markdown.core/Edit.component1|component1(){}[0]
+    final fun component2(): kotlin/Long // com.nouprax.markdown.core/Edit.component2|component2(){}[0]
+    final fun component3(): kotlin/String // com.nouprax.markdown.core/Edit.component3|component3(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Long = ..., kotlin/String = ...): com.nouprax.markdown.core/Edit // com.nouprax.markdown.core/Edit.copy|copy(kotlin.Long;kotlin.Long;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/Edit.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/Edit.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/Edit.toString|toString(){}[0]
+
+    final object Companion { // com.nouprax.markdown.core/Edit.Companion|null[0]
+        final fun delete(kotlin/Long, kotlin/Long): com.nouprax.markdown.core/Edit // com.nouprax.markdown.core/Edit.Companion.delete|delete(kotlin.Long;kotlin.Long){}[0]
+        final fun insert(kotlin/Long, kotlin/String): com.nouprax.markdown.core/Edit // com.nouprax.markdown.core/Edit.Companion.insert|insert(kotlin.Long;kotlin.String){}[0]
+        final fun replace(kotlin/Long, kotlin/Long, kotlin/String): com.nouprax.markdown.core/Edit // com.nouprax.markdown.core/Edit.Companion.replace|replace(kotlin.Long;kotlin.Long;kotlin.String){}[0]
+    }
+}
+
+final class com.nouprax.markdown.core/EditDiff { // com.nouprax.markdown.core/EditDiff|null[0]
+    constructor <init>(kotlin/Long, kotlin/Long, kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit>, kotlin.collections/List<com.nouprax.markdown.core/Bounds>, kotlin.collections/List<com.nouprax.markdown.core/Bounds>, kotlin.collections/List<com.nouprax.markdown.core/ReplacedBounds>, kotlin.collections/List<com.nouprax.markdown.core/Bounds>) // com.nouprax.markdown.core/EditDiff.<init>|<init>(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.List<com.nouprax.markdown.core.ReplacedBounds>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>){}[0]
+
+    final val baseRevision // com.nouprax.markdown.core/EditDiff.baseRevision|{}baseRevision[0]
+        final fun <get-baseRevision>(): kotlin/Long // com.nouprax.markdown.core/EditDiff.baseRevision.<get-baseRevision>|<get-baseRevision>(){}[0]
+    final val inserted // com.nouprax.markdown.core/EditDiff.inserted|{}inserted[0]
+        final fun <get-inserted>(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.inserted.<get-inserted>|<get-inserted>(){}[0]
+    final val newRevision // com.nouprax.markdown.core/EditDiff.newRevision|{}newRevision[0]
+        final fun <get-newRevision>(): kotlin/Long // com.nouprax.markdown.core/EditDiff.newRevision.<get-newRevision>|<get-newRevision>(){}[0]
+    final val removed // com.nouprax.markdown.core/EditDiff.removed|{}removed[0]
+        final fun <get-removed>(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.removed.<get-removed>|<get-removed>(){}[0]
+    final val replaced // com.nouprax.markdown.core/EditDiff.replaced|{}replaced[0]
+        final fun <get-replaced>(): kotlin.collections/List<com.nouprax.markdown.core/ReplacedBounds> // com.nouprax.markdown.core/EditDiff.replaced.<get-replaced>|<get-replaced>(){}[0]
+    final val semantic // com.nouprax.markdown.core/EditDiff.semantic|{}semantic[0]
+        final fun <get-semantic>(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.semantic.<get-semantic>|<get-semantic>(){}[0]
+    final val textEdits // com.nouprax.markdown.core/EditDiff.textEdits|{}textEdits[0]
+        final fun <get-textEdits>(): kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> // com.nouprax.markdown.core/EditDiff.textEdits.<get-textEdits>|<get-textEdits>(){}[0]
+
+    final fun component1(): kotlin/Long // com.nouprax.markdown.core/EditDiff.component1|component1(){}[0]
+    final fun component2(): kotlin/Long // com.nouprax.markdown.core/EditDiff.component2|component2(){}[0]
+    final fun component3(): kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> // com.nouprax.markdown.core/EditDiff.component3|component3(){}[0]
+    final fun component4(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.component4|component4(){}[0]
+    final fun component5(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.component5|component5(){}[0]
+    final fun component6(): kotlin.collections/List<com.nouprax.markdown.core/ReplacedBounds> // com.nouprax.markdown.core/EditDiff.component6|component6(){}[0]
+    final fun component7(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/EditDiff.component7|component7(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Long = ..., kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> = ..., kotlin.collections/List<com.nouprax.markdown.core/Bounds> = ..., kotlin.collections/List<com.nouprax.markdown.core/Bounds> = ..., kotlin.collections/List<com.nouprax.markdown.core/ReplacedBounds> = ..., kotlin.collections/List<com.nouprax.markdown.core/Bounds> = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/EditDiff.copy|copy(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.List<com.nouprax.markdown.core.ReplacedBounds>;kotlin.collections.List<com.nouprax.markdown.core.Bounds>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/EditDiff.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/EditDiff.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/EditDiff.toString|toString(){}[0]
 }
 
 final class com.nouprax.markdown.core/Embed : com.nouprax.markdown.core/Markup { // com.nouprax.markdown.core/Embed|null[0]
@@ -982,6 +1057,22 @@ final class com.nouprax.markdown.core/Reference : com.nouprax.markdown.core/Mark
         final fun <get-title>(): kotlin/String? // com.nouprax.markdown.core/Reference.title.<get-title>|<get-title>(){}[0]
 }
 
+final class com.nouprax.markdown.core/ReplacedBounds { // com.nouprax.markdown.core/ReplacedBounds|null[0]
+    constructor <init>(com.nouprax.markdown.core/Bounds, com.nouprax.markdown.core/Bounds) // com.nouprax.markdown.core/ReplacedBounds.<init>|<init>(com.nouprax.markdown.core.Bounds;com.nouprax.markdown.core.Bounds){}[0]
+
+    final val newSpan // com.nouprax.markdown.core/ReplacedBounds.newSpan|{}newSpan[0]
+        final fun <get-newSpan>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ReplacedBounds.newSpan.<get-newSpan>|<get-newSpan>(){}[0]
+    final val oldSpan // com.nouprax.markdown.core/ReplacedBounds.oldSpan|{}oldSpan[0]
+        final fun <get-oldSpan>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ReplacedBounds.oldSpan.<get-oldSpan>|<get-oldSpan>(){}[0]
+
+    final fun component1(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ReplacedBounds.component1|component1(){}[0]
+    final fun component2(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ReplacedBounds.component2|component2(){}[0]
+    final fun copy(com.nouprax.markdown.core/Bounds = ..., com.nouprax.markdown.core/Bounds = ...): com.nouprax.markdown.core/ReplacedBounds // com.nouprax.markdown.core/ReplacedBounds.copy|copy(com.nouprax.markdown.core.Bounds;com.nouprax.markdown.core.Bounds){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ReplacedBounds.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ReplacedBounds.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/ReplacedBounds.toString|toString(){}[0]
+}
+
 final class com.nouprax.markdown.core/Scope { // com.nouprax.markdown.core/Scope|null[0]
     constructor <init>(com.nouprax.markdown.core/Position, com.nouprax.markdown.core/Position) // com.nouprax.markdown.core/Scope.<init>|<init>(com.nouprax.markdown.core.Position;com.nouprax.markdown.core.Position){}[0]
 
@@ -996,6 +1087,24 @@ final class com.nouprax.markdown.core/Scope { // com.nouprax.markdown.core/Scope
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/Scope.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/Scope.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/Scope.toString|toString(){}[0]
+}
+
+final class com.nouprax.markdown.core/Session : kotlin/AutoCloseable { // com.nouprax.markdown.core/Session|null[0]
+    constructor <init>(kotlin/String = ..., com.nouprax.markdown.core/TextUnit = ...) // com.nouprax.markdown.core/Session.<init>|<init>(kotlin.String;com.nouprax.markdown.core.TextUnit){}[0]
+
+    final val revision // com.nouprax.markdown.core/Session.revision|{}revision[0]
+        final fun <get-revision>(): kotlin/Long // com.nouprax.markdown.core/Session.revision.<get-revision>|<get-revision>(){}[0]
+    final val unit // com.nouprax.markdown.core/Session.unit|{}unit[0]
+        final fun <get-unit>(): com.nouprax.markdown.core/TextUnit // com.nouprax.markdown.core/Session.unit.<get-unit>|<get-unit>(){}[0]
+
+    final fun applyEdits(kotlin.collections/List<com.nouprax.markdown.core/Edit>, kotlin/Long = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/Session.applyEdits|applyEdits(kotlin.collections.List<com.nouprax.markdown.core.Edit>;kotlin.Long){}[0]
+    final fun close() // com.nouprax.markdown.core/Session.close|close(){}[0]
+    final fun document(): com.nouprax.markdown.core/Document // com.nouprax.markdown.core/Session.document|document(){}[0]
+    final fun text(): kotlin/String // com.nouprax.markdown.core/Session.text|text(){}[0]
+
+    final object Companion { // com.nouprax.markdown.core/Session.Companion|null[0]
+        final fun open(kotlin/String = ..., com.nouprax.markdown.core/TextUnit = ...): com.nouprax.markdown.core/Session // com.nouprax.markdown.core/Session.Companion.open|open(kotlin.String;com.nouprax.markdown.core.TextUnit){}[0]
+    }
 }
 
 final class com.nouprax.markdown.core/SoftBreak : com.nouprax.markdown.core/Markup { // com.nouprax.markdown.core/SoftBreak|null[0]

@@ -83,7 +83,9 @@ fn member_end(byte: Option<u8>) -> bool {
 ///        ^
 /// ```
 fn after(tokenizer: &mut Tokenizer, name: Name) -> State {
-    if tokenizer.current == Some(b'{') {
+    if tokenizer.has_feature(crate::session::profile::Feature::Attributes)
+        && tokenizer.current == Some(b'{')
+    {
         tokenizer.attempt(
             State::Next(StateName::Attributes(Step::Close(name))),
             State::Next(StateName::Attributes(Step::Close(name))),
@@ -113,6 +115,9 @@ fn close(tokenizer: &mut Tokenizer, name: Name) -> State {
 /// The first brace, not escaped, that starts attributes which end the line
 /// is theirs; the line may hold nothing else (`{#a}` over `===`).
 pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Point, Vec<Event>)> {
+    if !tokenizer.has_feature(crate::session::profile::Feature::Attributes) {
+        return None;
+    }
     let bytes = tokenizer.parse_state.bytes;
     let mut at = start.index;
     // The point at `at`, kept as `at` moves so no candidate rescans the
@@ -200,7 +205,9 @@ fn tail_end(tokenizer: &mut Tokenizer) -> State {
 ///        ^
 /// ```
 fn start(tokenizer: &mut Tokenizer, line: bool) -> State {
-    if tokenizer.current == Some(b'{') {
+    if tokenizer.has_feature(crate::session::profile::Feature::Attributes)
+        && tokenizer.current == Some(b'{')
+    {
         tokenizer.enter(Name::Attributes);
         tokenizer.enter(Name::AttributesMarker);
         tokenizer.consume();

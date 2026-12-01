@@ -7,6 +7,12 @@ export interface NativeExports extends WebAssembly.Exports {
      * parse is a failure message carrying its status. */
     markdown_core_wire_parse(source: number, length: number): number;
     markdown_core_wire_free(message: number): void;
+    markdown_core_session_open(source: number, length: number, unit: number): number;
+    markdown_core_session_close(session: number): void;
+    markdown_core_session_revision(session: number): bigint;
+    markdown_core_session_edit(session: number, baseRevision: bigint, edits: number, length: number): number;
+    markdown_core_session_document(session: number): number;
+    markdown_core_session_text(session: number): number;
 }
 
 const wasmURL = new URL("../markdown-core.wasm", import.meta.url);

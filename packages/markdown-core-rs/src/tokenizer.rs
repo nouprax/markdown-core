@@ -11,6 +11,8 @@
 use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
+use crate::session::index::DefKey;
+use crate::session::profile::{Feature, RuleId};
 use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
@@ -227,6 +229,8 @@ struct Spot {
     ///
     /// It’s not allowed to decrease the stack in an attempt.
     stack_len: usize,
+    /// Length of `custom_tokens`.
+    custom_len: usize,
     /// Previous code.
     previous: Option<u8>,
     /// Current code.
@@ -363,6 +367,12 @@ pub struct Tokenizer<'a> {
     pub labels: Labels,
     /// Identifiers this tokenizer defined.
     pub definitions: Definitions,
+    /// Semantic definitions probed (hits and misses) by this tokenizer.
+    pub probed_defs: Vec<DefKey>,
+    /// Custom inline tokens matched during this tokenizer pass.
+    pub custom_tokens: Vec<(usize, usize, String, bool)>,
+    /// Bytes rolled back by failed attempts.
+    pub failed_bytes: usize,
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -431,6 +441,9 @@ impl<'a> Tokenizer<'a> {
             ahead: Ahead::default(),
             labels: Labels::default(),
             definitions: Definitions::default(),
+            probed_defs: vec![],
+            custom_tokens: vec![],
+            failed_bytes: 0,
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -447,6 +460,38 @@ impl<'a> Tokenizer<'a> {
             cell: false,
             resolvers: vec![],
         }
+    }
+
+    pub fn has_feature(&self, feature: Feature) -> bool {
+        self.parse_state.has_feature(feature)
+    }
+
+    pub fn has_rule(&self, id: RuleId) -> bool {
+        self.parse_state.has_rule(id)
+    }
+
+    pub fn fed_end(&self) -> usize {
+        self.fed.0
+    }
+
+    pub fn advance_to(&mut self, to: (usize, usize)) {
+        self.move_to(to);
+    }
+
+    pub fn probe_link(&mut self, normalized: &str) -> bool {
+        let key = DefKey::LinkRef(normalized.to_string());
+        if !self.probed_defs.contains(&key) {
+            self.probed_defs.push(key);
+        }
+        self.parse_state.check_link(normalized)
+    }
+
+    pub fn probe_note(&mut self, normalized: &str) -> bool {
+        let key = DefKey::Footnote(normalized.to_string());
+        if !self.probed_defs.contains(&key) {
+            self.probed_defs.push(key);
+        }
+        self.parse_state.check_note(normalized)
     }
 
     /// Start a scan for `key` here: whether it finds none, as a scan for it
@@ -702,6 +747,7 @@ impl<'a> Tokenizer<'a> {
             line_start: self.line_start.clone(),
             events_len: self.events.len(),
             stack_len: self.stack.len(),
+            custom_len: self.custom_tokens.len(),
         }
     }
 
@@ -721,6 +767,7 @@ impl<'a> Tokenizer<'a> {
             "expected to restore less stack items than before"
         );
         self.stack.truncate(previous.stack_len);
+        self.custom_tokens.truncate(previous.custom_len);
     }
 
     /// Stack an attempt, moving to `ok` on [`State::Ok`][] and `nok` on
@@ -772,6 +819,24 @@ impl<'a> Tokenizer<'a> {
         push_impl(self, from, to, state, true)
     }
 
+    /// Execute queued resolvers and consume `EditMap` into `self.events`.
+    pub fn run_resolvers(&mut self) -> Subresult {
+        let mut value = Subresult {
+            done: false,
+            definitions: core::mem::take(&mut self.definitions),
+        };
+        let resolvers = self.resolvers.split_off(0);
+        let mut index = 0;
+        while index < resolvers.len() {
+            if let Some(mut result) = call_resolve(self, resolvers[index]) {
+                value.definitions.append(&mut result.definitions);
+            }
+            index += 1;
+        }
+        self.map.consume(&mut self.events);
+        value
+    }
+
     /// Flush.
     pub fn flush(&mut self, state: State, resolve: bool) -> Subresult {
         let to = (self.point.index, self.point.vs);
@@ -779,25 +844,14 @@ impl<'a> Tokenizer<'a> {
 
         debug_assert_eq!(state, State::Ok, "expected a final state");
 
-        let mut value = Subresult {
-            done: false,
-            definitions: core::mem::take(&mut self.definitions),
-        };
-
         if resolve {
-            let resolvers = self.resolvers.split_off(0);
-            let mut index = 0;
-            while index < resolvers.len() {
-                if let Some(mut result) = call_resolve(self, resolvers[index]) {
-                    value.definitions.append(&mut result.definitions);
-                }
-                index += 1;
+            self.run_resolvers()
+        } else {
+            Subresult {
+                done: false,
+                definitions: core::mem::take(&mut self.definitions),
             }
-
-            self.map.consume(&mut self.events);
         }
-
-        value
     }
 }
 
@@ -869,6 +923,10 @@ fn push_steps(
                     }
                     if attempt.kind == AttemptKind::Check || state == State::Nok {
                         if let Some(spot) = attempt.spot {
+                            if attempt.kind == AttemptKind::Attempt && state == State::Nok {
+                                tokenizer.failed_bytes +=
+                                    tokenizer.point.index.saturating_sub(spot.point.index);
+                            }
                             tokenizer.free(spot);
                         }
                     }

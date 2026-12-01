@@ -1,7 +1,11 @@
 package consumer;
 
 import com.nouprax.markdown.core.Document;
+import com.nouprax.markdown.core.Edit;
+import com.nouprax.markdown.core.EditDiff;
 import com.nouprax.markdown.core.MarkupDumper;
+import com.nouprax.markdown.core.Session;
+import java.util.List;
 
 public final class Main {
     private Main() {}
@@ -17,6 +21,12 @@ public final class Main {
         String dump = MarkupDumper.INSTANCE.dump(document, source);
         if (!dump.contains("héllo 🚀")) {
             throw new IllegalStateException("JNI payload returned an unexpected document: " + dump);
+        }
+        try (Session session = Session.open(source)) {
+            EditDiff diff = session.applyEdits(List.of(Edit.replace(6L, 8L, "world")));
+            if (diff.getNewRevision() != 2L || !"héllo world\n".equals(session.text())) {
+                throw new IllegalStateException("Session edit failed in Java Maven consumer");
+            }
         }
     }
 }

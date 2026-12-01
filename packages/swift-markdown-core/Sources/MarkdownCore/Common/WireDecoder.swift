@@ -15,7 +15,14 @@ struct WireDecoder {
     }
 
     /// Each failure's code by its `u32` status.
-    private static let codes: [UInt32: ErrorCode] = [1: .allocationFailed, 2: .outOfBounds, 3: .kindMismatch]
+    static let codes: [UInt32: ErrorCode] = [
+        1: .allocationFailed,
+        2: .outOfBounds,
+        3: .kindMismatch,
+        4: .staleRevision,
+        5: .invalidEdit,
+        6: .sessionClosed,
+    ]
 
     // The contract's enums, in the order of their wire indices.
     private static let flavors: [ListFlavor] = [.bullet, .ordered]
