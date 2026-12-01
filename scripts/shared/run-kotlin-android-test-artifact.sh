@@ -111,9 +111,17 @@ if ! "$emulator" -list-avds | grep -Fxq "$avd_name"; then
     exit 1
 fi
 
+# Modern API 36 images (especially 16 KB pages with GMS/AiAi) breach lmkd min
+# watermarks in the 2016 Pixel profile's default 2560 MB RAM, whereas legacy
+# API 24 ranchu kernels hang at boot when QEMU maps RAM above the 3 GB PCI hole.
+memory_arguments=()
+if [ "$api" -ge 30 ]; then
+    memory_arguments=(-memory 4096)
+fi
+
 "$emulator" "@$avd_name" \
     -port 5554 \
-    -memory 4096 \
+    "${memory_arguments[@]}" \
     -accel on \
     -gpu swiftshader \
     -no-audio \
@@ -131,12 +139,12 @@ for _ in $(seq 1 180); do
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
         exit 1
     fi
-    if [ "$("$adb" -s "$serial" get-state 2>/dev/null || true)" = device ]; then
+    if [ "$(timeout 5s "$adb" -s "$serial" get-state 2>/dev/null || true)" = device ]; then
         break
     fi
     sleep 1
 done
-if [ "$("$adb" -s "$serial" get-state 2>/dev/null || true)" != device ]; then
+if [ "$(timeout 5s "$adb" -s "$serial" get-state 2>/dev/null || true)" != device ]; then
     echo "Android emulator did not connect to adb within three minutes" >&2
     exit 1
 fi
@@ -146,12 +154,12 @@ for _ in $(seq 1 180); do
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
         exit 1
     fi
-    if [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+    if [ "$(timeout 5s "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
         break
     fi
     sleep 2
 done
-if [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
+if [ "$(timeout 5s "$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
     echo "Android emulator did not boot within six minutes" >&2
     exit 1
 fi
