@@ -10,7 +10,7 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, TileItem, TileNode,
+    InlineHostSlot, TileItem,
 };
 use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
 use crate::state::{Name as StateName, State};
@@ -136,7 +136,6 @@ struct HeldTile {
     new_start: usize,
     raw: RawTile,
     slots: Vec<HeldSlot>,
-    old_table_cols: Option<Vec<Flow>>,
 }
 
 enum HeldSlot {
@@ -153,6 +152,12 @@ struct PriorListProbe {
     mapped_probe_byte: usize,
     list_depth: usize,
     old_tight: bool,
+}
+
+struct SplicedTableProbe {
+    reused_row_start: usize,
+    old_head_owner: OwnerId,
+    old_cols: Vec<Flow>,
 }
 
 /// Execute the fixed 8-step incremental edit transaction.
@@ -290,7 +295,8 @@ pub(crate) fn commit_transaction(
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
 
-    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 2);
+    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 4);
+    let mut spliced_tables: Vec<SplicedTableProbe> = Vec::new();
 
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -436,6 +442,24 @@ pub(crate) fn commit_transaction(
             pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
         }
 
+        let tail_size: usize = tail_reused.iter().map(|r| r.tile_bytes).sum();
+        let after_new_start = cur_new_pos - tail_size;
+        let after_old_idx = old_idx - tail_reused.len();
+
+        if after_old_idx < old_tile_count {
+            let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
+            if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
+                if let Some((_, old_head_owner, old_cols)) = prior.tree.table_head_at(after_old_idx)
+                {
+                    spliced_tables.push(SplicedTableProbe {
+                        reused_row_start: after_new_start,
+                        old_head_owner,
+                        old_cols: old_cols.to_vec(),
+                    });
+                }
+            }
+        }
+
         if old_tile_count > 0 && (!old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty())
         {
             let old_probe_idx = (win_start + lead_count).min(old_tile_count - 1);
@@ -453,6 +477,18 @@ pub(crate) fn commit_transaction(
                     .map_or(0, |(_, r)| r.kept_depth);
             }
             for probe_d in [Some(min_d), min_d.checked_sub(1)].into_iter().flatten() {
+                if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
+                    if let Some((before_start, _)) = prior.tree.tile_at(before_old_idx) {
+                        if let Some(old_ls) = prior.tree.list_span_at_depth(before_old_idx, probe_d)
+                        {
+                            prior_lists.push(PriorListProbe {
+                                mapped_probe_byte: pos_map.old_to_new(before_start, Side::Left),
+                                list_depth: probe_d,
+                                old_tight: old_ls.tight,
+                            });
+                        }
+                    }
+                }
                 if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
                     let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
                     prior_lists.push(PriorListProbe {
@@ -460,6 +496,15 @@ pub(crate) fn commit_transaction(
                         list_depth: probe_d,
                         old_tight: old_ls.tight,
                     });
+                }
+                if after_old_idx < old_tile_count {
+                    if let Some(old_ls) = prior.tree.list_span_at_depth(after_old_idx, probe_d) {
+                        prior_lists.push(PriorListProbe {
+                            mapped_probe_byte: after_new_start,
+                            list_depth: probe_d,
+                            old_tight: old_ls.tight,
+                        });
+                    }
                 }
             }
         }
@@ -497,17 +542,8 @@ pub(crate) fn commit_transaction(
 
         let mut reusable_old_hosts: ReusableMap = BTreeMap::new();
         let mut all_old_hosts: Vec<HostId> = Vec::new();
-        let mut old_win_table_cols: Option<Vec<Flow>> = None;
         for (o_start, o_rec) in &old_removed_in_win {
             removed_def_owners.push(o_rec.owner_id);
-            if old_win_table_cols.is_none() {
-                for it in o_rec.rel_items.iter() {
-                    if let TileItem::Node(TileNode::TableStart { columns, .. }) = it {
-                        old_win_table_cols = Some(columns.clone());
-                        break;
-                    }
-                }
-            }
             for h in &o_rec.hosts {
                 all_old_hosts.push(h.host_id);
                 if let (Some(first_p), Some(last_p)) = (h.rel_pieces.first(), h.rel_pieces.last()) {
@@ -590,11 +626,6 @@ pub(crate) fn commit_transaction(
                 new_start: t_start,
                 raw,
                 slots,
-                old_table_cols: if idx == 0 {
-                    old_win_table_cols.clone()
-                } else {
-                    None
-                },
             });
         }
 
@@ -644,7 +675,6 @@ pub(crate) fn commit_transaction(
     // Step 5 & 6: Resolve direct stale hosts and remote presence-invalidated hosts inside held tiles.
     let mut handled_remote: BTreeSet<HostId> = BTreeSet::new();
     let mut tile_buf = Vec::new();
-    let mut table_head_bytes: Vec<usize> = Vec::new();
     let mut code_probe_bytes: Vec<usize> = Vec::new();
 
     for (piece_idx, batch) in held_batches {
@@ -745,19 +775,6 @@ pub(crate) fn commit_transaction(
                 || matches!(pt.raw.exit_state.flow, FlowState::Fence(_))
             {
                 code_probe_bytes.push(pt.new_start);
-            }
-            if let Some(ref old_cols) = pt.old_table_cols {
-                for it in &rel_items {
-                    if let TileItem::Node(TileNode::TableStart {
-                        columns: new_cols, ..
-                    }) = it
-                    {
-                        if new_cols != old_cols {
-                            table_head_bytes.push(pt.new_start);
-                        }
-                        break;
-                    }
-                }
             }
 
             built_recs.push(Arc::new(BlockRecord {
@@ -904,16 +921,22 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    // Report multi-tile `Table` owners whose column alignments changed while body rows were reused!
-    for t_byte in table_head_bytes {
-        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(t_byte) {
-            if let Some((head_owner, s_tile, e_tile, t_span)) = tree.outer_table_span(new_t_idx) {
-                if e_tile > s_tile
-                    && !semantic_owners
-                        .iter()
-                        .any(|&(oid, sp)| oid == head_owner && sp == t_span)
-                {
-                    semantic_owners.push((head_owner, t_span));
+    // Report multi-tile `Table` owners whose column alignments or head owner changed on reused rows!
+    for sp in &spliced_tables {
+        if let Some((row_idx, _, _)) = tree.tile_at_byte(sp.reused_row_start) {
+            if let Some((new_head, new_owner, new_cols)) = tree.table_head_at(row_idx) {
+                if new_cols != sp.old_cols.as_slice() || new_owner != sp.old_head_owner {
+                    if let Some((head_owner, s_tile, e_tile, t_span)) =
+                        tree.outer_table_span(new_head)
+                    {
+                        if e_tile > s_tile
+                            && !semantic_owners
+                                .iter()
+                                .any(|&(oid, b)| oid == head_owner && b == t_span)
+                        {
+                            semantic_owners.push((head_owner, t_span));
+                        }
+                    }
                 }
             }
         }

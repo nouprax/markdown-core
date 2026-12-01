@@ -2737,15 +2737,115 @@ impl BlockTree {
         cur.saturating_sub(1)
     }
 
-    /// Query the full span of a multi-tile `Table` starting at `head_tile` in `O(log B)`.
+    /// Query the enclosing multi-tile `Table`'s `(head_tile, head_owner, columns)` around `tile_idx` in `O(log B)`.
+    #[must_use]
+    pub fn table_head_at(&self, tile_idx: usize) -> Option<(usize, OwnerId, &[Flow])> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let (head_tile, table_depth) =
+            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
+                let d = center_rec.entry_state.containers.len();
+                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
+            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
+                (tile_idx, center_rec.exit_state.containers.len())
+            } else {
+                return None;
+            };
+        let (_, head_rec) = self.tile_at(head_tile)?;
+        let mut cur_d = head_rec.entry_state.containers.len();
+        let mut cols_found: Option<&[Flow]> = None;
+        for item in head_rec.rel_items.iter() {
+            match item {
+                TileItem::Open(_) => cur_d += 1,
+                TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+                TileItem::Node(TileNode::TableStart { columns, .. }) if cur_d == table_depth => {
+                    cols_found = Some(columns.as_slice());
+                }
+                _ => {}
+            }
+        }
+        cols_found.map(|cols| (head_tile, head_rec.owner_id, cols))
+    }
+
+    fn find_table_start_tile(&self, from_tile: usize, d_u16: u16) -> usize {
+        let mut cur = from_tile;
+        let mut total = self.stats.tiles;
+        for n2 in self.roots.iter().rev() {
+            let start2 = total - n2.stats.tiles;
+            if start2 >= cur {
+                total = start2;
+                continue;
+            }
+            if total == cur && n2.stats.all_table_rows && n2.stats.min_depth == d_u16 {
+                cur = start2;
+                total = start2;
+                continue;
+            }
+            let mut t1 = total;
+            for n1 in n2.items.iter().rev() {
+                let start1 = t1 - n1.stats.tiles;
+                if start1 >= cur {
+                    t1 = start1;
+                    continue;
+                }
+                if t1 == cur && n1.stats.all_table_rows && n1.stats.min_depth == d_u16 {
+                    cur = start1;
+                    t1 = start1;
+                    continue;
+                }
+                let mut t0 = t1;
+                for leaf in n1.items.iter().rev() {
+                    let start0 = t0 - leaf.stats.tiles;
+                    if start0 >= cur {
+                        t0 = start0;
+                        continue;
+                    }
+                    if t0 == cur && leaf.stats.all_table_rows && leaf.stats.min_depth == d_u16 {
+                        cur = start0;
+                        t0 = start0;
+                        continue;
+                    }
+                    let mut r_idx = t0;
+                    for rec in leaf.items.iter().rev() {
+                        r_idx -= 1;
+                        if r_idx >= cur {
+                            continue;
+                        }
+                        if matches!(rec.entry_state.flow, FlowState::Table { .. })
+                            && rec.kept_depth == usize::from(d_u16)
+                            && matches!(rec.exit_state.flow, FlowState::Table { .. })
+                            && !rec
+                                .rel_items
+                                .iter()
+                                .any(|it| matches!(it, TileItem::Node(TileNode::TableStart { .. })))
+                        {
+                            cur = r_idx;
+                        } else {
+                            return r_idx;
+                        }
+                    }
+                    t0 = start0;
+                }
+                t1 = start1;
+            }
+            total = start2;
+        }
+        cur.saturating_sub(1)
+    }
+
+    /// Query the full span of a multi-tile `Table` around `tile_idx` in `O(log B)`.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn outer_table_span(&self, head_tile: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
-        let (_, head_rec) = self.tile_at(head_tile)?;
-        if !matches!(head_rec.exit_state.flow, FlowState::Table { .. }) {
-            return None;
-        }
-        let table_depth = head_rec.exit_state.containers.len();
+    pub fn outer_table_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let (head_tile, table_depth) =
+            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
+                let d = center_rec.entry_state.containers.len();
+                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
+            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
+                (tile_idx, center_rec.exit_state.containers.len())
+            } else {
+                return None;
+            };
         let d_u16 = clamp_depth(table_depth);
 
         let mut head_owner: Option<OwnerId> = None;

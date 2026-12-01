@@ -1847,6 +1847,67 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(ts0.revision(), &[Edit::insert(r_pos, "\n")])
         .expect("insert blank line before #row2#");
     assert_eq!(ts1.materialize_ast(), baseline_parse(&ts1.text()));
+
+    // 4. Preceding content + table header alignment edit reports outer table span in semantic_owners!
+    let lead_tbl = "a\n\n|h|\n|--|\n|x|\n|y|\n";
+    let mut lt_sess = Session::open(lead_tbl, DialectProfile::core()).expect("open lead tbl");
+    let lts0 = lt_sess.snapshot();
+    let (lts1, lt_diff) = lt_sess
+        .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
+        .expect("replace lead block and header alignment");
+    assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
+    assert_eq!(lt_diff.semantic_owners.len(), 1);
+    assert_eq!(lt_diff.semantic_owners[0].1, Bounds::new(3, 19));
+
+    // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
+    let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
+    let mut sp_sess = Session::open(split_tbl, DialectProfile::core()).expect("open split tbl");
+    let sps0 = sp_sess.snapshot();
+    let r0_pos = split_tbl.find("|r0|\n").expect("find r0");
+    let (sps1, sp_diff) = sp_sess
+        .submit_edits(
+            sps0.revision(),
+            &[Edit::replace(r0_pos, r0_pos + 5, "\n|h2|\n|-:|\n")],
+        )
+        .expect("split table mid-body");
+    assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
+    assert_eq!(sp_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        sp_diff.semantic_owners[0].1,
+        sps1.block_bounds_at(1).expect("second table bounds")
+    );
+
+    // 6. Merging two tables by deleting the second header reports the merged outer table span!
+    let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
+    let mut fu_sess = Session::open(fuse_tbl, DialectProfile::core()).expect("open fuse tbl");
+    let fus0 = fu_sess.snapshot();
+    let del_pos = fuse_tbl.find("\n|h2|\n|-:|\n").expect("find second header");
+    let (fus1, fu_diff) = fu_sess
+        .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
+        .expect("delete second header");
+    assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
+    assert_eq!(fu_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        fu_diff.semantic_owners[0].1,
+        fus1.block_bounds_at(0).expect("merged table bounds")
+    );
+
+    // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
+    let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
+    let mut ll_sess = Session::open(lead_list, DialectProfile::core()).expect("open lead list");
+    let lls0 = ll_sess.snapshot();
+    let (lls1, ll_diff) = ll_sess
+        .submit_edits(
+            lls0.revision(),
+            &[Edit::replace(0, 12, "b\n\n- item 1\n\n")],
+        )
+        .expect("replace lead block and flip list tight");
+    assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
+    assert_eq!(ll_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        ll_diff.semantic_owners[0].1,
+        lls1.block_bounds_at(1).expect("list bounds")
+    );
 }
 
 #[test]
