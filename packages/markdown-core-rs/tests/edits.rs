@@ -7,7 +7,7 @@
 //! - Stage 4: Deterministic local-edit bounds on `1k`/`10k`/`100k` short paragraphs,
 //!   Spec §7.2.G fault-switch failure proofs, and seeded random edit traces with shrinker.
 
-use markdown_core::ast::{Bounds, Kind};
+use markdown_core::ast::{Bounds, Kind, Node};
 use markdown_core::dump::dump;
 use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
@@ -122,6 +122,38 @@ fn char_borders(text: &str) -> Vec<usize> {
 fn mid_char_split(text: &str) -> usize {
     let borders = char_borders(text);
     borders[borders.len() / 2]
+}
+
+fn check_snap_block_bounds(snap: &Snapshot, ast: &Node) -> Result<(), String> {
+    let Kind::Document { ref content, .. } = ast.kind else {
+        return Err("expected Document root".to_string());
+    };
+    if snap.block_count() != content.len() {
+        return Err(format!(
+            "block_count={} != content.len()={} on {:?}",
+            snap.block_count(),
+            content.len(),
+            snap.text()
+        ));
+    }
+    for (idx, item) in content.iter().enumerate() {
+        let actual = snap.block_bounds_at(idx);
+        if actual != Some(item.span) {
+            return Err(format!(
+                "block_bounds_at({idx})={actual:?} != Some({:?}) on {:?}",
+                item.span,
+                snap.text()
+            ));
+        }
+    }
+    if let Some(oob) = snap.block_bounds_at(content.len()) {
+        return Err(format!(
+            "block_bounds_at({})={oob:?} != None on {:?}",
+            content.len(),
+            snap.text()
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -313,6 +345,15 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.file, case.number, src
         );
 
+        let fresh_sess = Session::open(src, DialectProfile::core()).expect("open fresh");
+        let fresh_snap = fresh_sess.snapshot();
+        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
+            panic!(
+                "{} example {} fresh bounds: {detail}",
+                case.file, case.number
+            );
+        }
+
         // Incremental build & edit-restore check on the same fixture!
         let split = mid_char_split(src);
         let mut session = Session::open(&src[..split], DialectProfile::core()).expect("open half");
@@ -323,25 +364,39 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
                 .expect("append second half");
             rev = s1.revision();
         }
-        let inc_ast = session.snapshot().materialize_ast();
+        let inc_snap = session.snapshot();
+        let inc_ast = inc_snap.materialize_ast();
         assert_eq!(
             inc_ast, full_ast,
             "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
             case.file, case.number, src
         );
+        if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
+            panic!(
+                "{} example {} two-step bounds: {detail}",
+                case.file, case.number
+            );
+        }
 
         // Perturb at `split` and undo back to `src`, verifying exact convergence!
         let (s_mut, _) = session
             .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
             .expect("insert perturbation");
         let mut_text = s_mut.text();
+        let mut_ast = s_mut.materialize_ast();
         assert_eq!(
-            s_mut.materialize_ast(),
+            mut_ast,
             parse_oneshot(&mut_text),
             "{} example {}: perturbed incremental AST differs from oneshot",
             case.file,
             case.number
         );
+        if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
+            panic!(
+                "{} example {} perturbed bounds: {detail}",
+                case.file, case.number
+            );
+        }
         let (s_restored, _) = session
             .submit_edits(
                 s_mut.revision(),
@@ -356,6 +411,12 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.number,
             src
         );
+        if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
+            panic!(
+                "{} example {} restored bounds: {detail}",
+                case.file, case.number
+            );
+        }
     }
 }
 
@@ -733,6 +794,10 @@ const PIECES: &[&str] = &[
     ":::box\ninner\n:::\n",
     "::: box\ninner\n:::\n",
     "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+    "#id#\n",
+    "> ```\n",
+    "- > ```\n",
+    "```\n\n",
     "猫",
     "🦀",
     "e\u{0301}",
@@ -756,34 +821,32 @@ fn profile_for_mode(minimal: bool) -> DialectProfile {
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
     let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
     let mut mode_minimal = false;
+    let mut prev_ast = session.snapshot().materialize_ast();
 
     for (idx, step) in steps.iter().enumerate() {
         let rev = session.snapshot().revision();
-        match step {
-            FuzzStep::Lone(ed) => {
-                session
-                    .submit_edits(rev, std::slice::from_ref(ed))
-                    .expect("valid lone fuzz edit");
-            }
-            FuzzStep::Dual(e1, e2) => {
-                session
-                    .submit_edits(rev, &[e1.clone(), e2.clone()])
-                    .expect("valid dual fuzz edit");
-            }
+        let (_, diff) = match step {
+            FuzzStep::Lone(ed) => session
+                .submit_edits(rev, std::slice::from_ref(ed))
+                .expect("valid lone fuzz edit"),
+            FuzzStep::Dual(e1, e2) => session
+                .submit_edits(rev, &[e1.clone(), e2.clone()])
+                .expect("valid dual fuzz edit"),
             FuzzStep::SwitchProfile(min) => {
                 mode_minimal = *min;
                 session
                     .set_profile(rev, profile_for_mode(mode_minimal))
-                    .expect("valid profile switch");
+                    .expect("valid profile switch")
             }
-        }
+        };
 
         let snap = session.snapshot();
         let cur_text = snap.text();
         let fresh_session =
             Session::open(&cur_text, profile_for_mode(mode_minimal)).expect("fresh session");
+        let fresh_snap = fresh_session.snapshot();
         let inc_ast = snap.materialize_ast();
-        let fresh_ast = fresh_session.snapshot().materialize_ast();
+        let fresh_ast = fresh_snap.materialize_ast();
         if inc_ast != fresh_ast {
             return Err((
                 idx,
@@ -795,11 +858,252 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
                 ),
             ));
         }
+        if let Err(detail) = check_snap_block_bounds(&snap, &inc_ast) {
+            return Err((idx, format!("step {idx} inc bounds: {detail}")));
+        }
+        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
+            return Err((idx, format!("step {idx} fresh bounds: {detail}")));
+        }
+        if let Err(detail) = check_diff_completeness(&prev_ast, &inc_ast, &diff) {
+            return Err((
+                idx,
+                format!("step {idx} diff completeness on {cur_text:?}: {detail}\ndiff={diff:?}"),
+            ));
+        }
         if !mode_minimal {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
                 return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
             }
+        }
+        prev_ast = inc_ast;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CodeStamp {
+    is_formula: bool,
+    info: Option<String>,
+    language: Option<String>,
+    literal: String,
+    closed: bool,
+    anchor: Option<String>,
+    attributes: markdown_core::ast::Attributes,
+    span_len: usize,
+}
+
+struct AstCensus {
+    codes: Vec<CodeStamp>,
+    table_cols: Vec<Vec<markdown_core::ast::Flow>>,
+    list_modes: Vec<bool>,
+}
+
+fn collect_ast_census(root: &markdown_core::ast::Node) -> AstCensus {
+    let mut codes = Vec::new();
+    let mut table_cols = Vec::new();
+    let mut list_modes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            Kind::Document { metadata, content } => {
+                if let Some(meta) = metadata {
+                    stack.push(meta);
+                }
+                stack.extend(content.iter());
+            }
+            Kind::Callout { content, .. }
+            | Kind::ListItem { content, .. }
+            | Kind::DirectiveBlock { content, .. }
+            | Kind::Footnote { content, .. } => {
+                stack.extend(content.iter());
+            }
+            Kind::List { tight, items, .. } => {
+                list_modes.push(*tight);
+                stack.extend(items.iter());
+            }
+            Kind::DefinitionList { definitions } => {
+                stack.extend(definitions.iter());
+            }
+            Kind::Definition { bodies, .. } => {
+                for sub in bodies {
+                    stack.extend(sub.iter());
+                }
+            }
+            Kind::Table { columns, .. } => {
+                table_cols.push(columns.clone());
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced: true,
+                closed,
+            } => {
+                codes.push(CodeStamp {
+                    is_formula: false,
+                    info: info.clone(),
+                    language: language.clone(),
+                    literal: literal.clone(),
+                    closed: *closed,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                });
+            }
+            Kind::FormulaBlock { literal } => {
+                codes.push(CodeStamp {
+                    is_formula: true,
+                    info: None,
+                    language: None,
+                    literal: literal.clone(),
+                    closed: true,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                });
+            }
+            _ => {}
+        }
+    }
+    AstCensus {
+        codes,
+        table_cols,
+        list_modes,
+    }
+}
+
+fn fuse_new_spans(diff: &markdown_core::session::EditDiff) -> Vec<Bounds> {
+    let mut raw = Vec::new();
+    for &(_, _, nb) in &diff.replaced_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in &diff.inserted_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in &diff.semantic_owners {
+        raw.push(nb);
+    }
+    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if let Some(last) = fused.last_mut() {
+            if sp.start <= last.end {
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+        }
+        fused.push(sp);
+    }
+    fused
+}
+
+fn span_in_fused(fused: &[Bounds], aim: Bounds) -> bool {
+    let idx = fused.partition_point(|b| b.start <= aim.start);
+    idx > 0 && fused[idx - 1].end >= aim.end
+}
+
+fn check_diff_completeness(
+    prev_ast: &markdown_core::ast::Node,
+    next_ast: &markdown_core::ast::Node,
+    diff: &markdown_core::session::EditDiff,
+) -> Result<(), String> {
+    if diff.is_vacant() {
+        return Ok(());
+    }
+    let prev_census = collect_ast_census(prev_ast);
+    let fused_new = fuse_new_spans(diff);
+    let mut stack = vec![next_ast];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            Kind::Document { metadata, content } => {
+                if let Some(meta) = metadata {
+                    stack.push(meta);
+                }
+                stack.extend(content.iter());
+            }
+            Kind::Callout { content, .. }
+            | Kind::ListItem { content, .. }
+            | Kind::DirectiveBlock { content, .. }
+            | Kind::Footnote { content, .. } => {
+                stack.extend(content.iter());
+            }
+            Kind::List { tight, items, .. } => {
+                if !span_in_fused(&fused_new, cur.span)
+                    && items.iter().any(|it| !span_in_fused(&fused_new, it.span))
+                    && !prev_census.list_modes.contains(tight)
+                {
+                    return Err(format!(
+                        "List at {:?} flipped tight={tight} without semantic_owners",
+                        cur.span
+                    ));
+                }
+                stack.extend(items.iter());
+            }
+            Kind::DefinitionList { definitions } => {
+                stack.extend(definitions.iter());
+            }
+            Kind::Definition { bodies, .. } => {
+                for sub in bodies {
+                    stack.extend(sub.iter());
+                }
+            }
+            Kind::Table {
+                columns, content, ..
+            } => {
+                if !span_in_fused(&fused_new, cur.span)
+                    && content.iter().any(|r| !span_in_fused(&fused_new, r.span))
+                    && !prev_census.table_cols.contains(columns)
+                {
+                    return Err(format!(
+                        "Table at {:?} modified columns={columns:?} without semantic_owners",
+                        cur.span
+                    ));
+                }
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced: true,
+                closed,
+            } if !span_in_fused(&fused_new, cur.span) => {
+                let stamp = CodeStamp {
+                    is_formula: false,
+                    info: info.clone(),
+                    language: language.clone(),
+                    literal: literal.clone(),
+                    closed: *closed,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                };
+                if !prev_census.codes.contains(&stamp) {
+                    return Err(format!(
+                        "CodeBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
+                        cur.span
+                    ));
+                }
+            }
+            Kind::FormulaBlock { literal } if !span_in_fused(&fused_new, cur.span) => {
+                let stamp = CodeStamp {
+                    is_formula: true,
+                    info: None,
+                    language: None,
+                    literal: literal.clone(),
+                    closed: true,
+                    anchor: cur.anchor.clone(),
+                    attributes: cur.attributes.clone(),
+                    span_len: cur.span.end - cur.span.start,
+                };
+                if !prev_census.codes.contains(&stamp) {
+                    return Err(format!(
+                        "FormulaBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
+                        cur.span
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1631,4 +1935,459 @@ fn container_list_tight_semantic_flip_and_splits() {
     let q_ast2 = q_snap2.materialize_ast();
     assert_eq!(q_snap2.block_count(), 1);
     assert_eq!(q_ast2, baseline_parse(&q_snap2.text()));
+}
+
+#[test]
+fn nested_list_outer_span_and_tight_flip_are_local() {
+    let mut src = String::with_capacity(5_000 * 76);
+    for idx in 0..5_000usize {
+        src.push_str(&format!(
+            "- Outer item {idx:05}\n  - Sub a {idx:05}\n  - Sub b {idx:05}\n"
+        ));
+    }
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open 5k nested list");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 15_000);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("head tile");
+    let addr_tail = snap0.shared_tile_addr(14_990).expect("tail tile");
+    let mid_bounds = snap0.tile_bounds_at(7_500).expect("middle outer item");
+
+    // 1. Localized edit on an outer item in a 15,000-tile nested list
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "- Outer item 02500 edited\n",
+            )],
+        )
+        .expect("edit nested list outer item");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(14_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Insert a second block inside outer item 2500 -> flips OUTER List.tight true -> false (`min_d - 1`)!
+    let sub_b = snap1.tile_bounds_at(7_502).expect("sub b tile");
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(
+            rev2,
+            &[Edit::insert(sub_b.end, "\n  extra item paragraph\n")],
+        )
+        .expect("insert second block inside outer item");
+    assert!(snap2.counters().block_lines <= 8);
+    assert_eq!(
+        diff2.semantic_owners.len(),
+        1,
+        "outer List tight flip must report head owner in semantic_owners: {diff2:?}"
+    );
+    let outer_bounds = diff2.semantic_owners[0].1;
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 3. Delete that extra block -> flips OUTER List.tight false -> true!
+    let rev3 = snap2.revision();
+    let (snap3, diff3) = session
+        .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
+        .expect("remove extra block inside outer item");
+    assert!(snap3.counters().block_lines <= 8);
+    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
+}
+
+#[test]
+fn table_row_tiles_alignment_flip_and_anchor() {
+    let mut src = String::with_capacity(5_000 * 32 + 64);
+    src.push_str("| Col A | Col B | Col C |\n| :- | -: | :-: |\n");
+    for idx in 0..5_000usize {
+        src.push_str(&format!("| a{idx:05} | b{idx:05} | c{idx:05} |\n"));
+    }
+    src.push_str("\n#tbl-anchor#\n");
+
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open 5k table");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 5_002);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("row 10");
+    let addr_tail = snap0.shared_tile_addr(4_990).expect("row 4990");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("row 2500");
+
+    // 1. Single-row cell edit scans <= 6 lines and 1 row's 3 cells!
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "| aXXXXX | b02499 | c02499 |\n",
+            )],
+        )
+        .expect("edit single table row");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 3);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Delimiter alignment flip reuses all 4,999 body row tiles and reports outer table in semantic_owners!
+    let cur1 = snap1.text();
+    let pos = cur1.find("| :- | -: | :-: |").expect("delimiter row");
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(rev2, &[Edit::replace(pos, pos + 17, "| -: | :- | :-: |")])
+        .expect("flip table alignment");
+    assert!(snap2.counters().block_lines <= 6);
+    assert!(snap2.counters().reused_blocks >= 4_999);
+    assert_eq!(diff2.semantic_owners.len(), 1);
+    assert_eq!(
+        diff2.semantic_owners[0].1,
+        Bounds::new(0, snap2.len_bytes() - 1)
+    );
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 3. `#row2#` without a preceding blank line is parsed as a TableRow, NOT a table anchor!
+    let tight_tbl = "| a | b |\n| - | - |\n| 1 | 2 |\n#row2#\n";
+    let mut t_sess = Session::open(tight_tbl, DialectProfile::core()).expect("open tight tbl");
+    let ts0 = t_sess.snapshot();
+    assert_eq!(ts0.materialize_ast(), baseline_parse(tight_tbl));
+    let r_pos = tight_tbl.find("#row2#").expect("find #row2#");
+    let (ts1, _) = t_sess
+        .submit_edits(ts0.revision(), &[Edit::insert(r_pos, "\n")])
+        .expect("insert blank line before #row2#");
+    assert_eq!(ts1.materialize_ast(), baseline_parse(&ts1.text()));
+
+    // 4. Preceding content + table header alignment edit reports outer table span in semantic_owners!
+    let lead_tbl = "a\n\n|h|\n|--|\n|x|\n|y|\n";
+    let mut lt_sess = Session::open(lead_tbl, DialectProfile::core()).expect("open lead tbl");
+    let lts0 = lt_sess.snapshot();
+    let (lts1, lt_diff) = lt_sess
+        .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
+        .expect("replace lead block and header alignment");
+    assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
+    assert_eq!(lt_diff.semantic_owners.len(), 1);
+    assert_eq!(lt_diff.semantic_owners[0].1, Bounds::new(3, 19));
+
+    // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
+    let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
+    let mut sp_sess = Session::open(split_tbl, DialectProfile::core()).expect("open split tbl");
+    let sps0 = sp_sess.snapshot();
+    let r0_pos = split_tbl.find("|r0|\n").expect("find r0");
+    let (sps1, sp_diff) = sp_sess
+        .submit_edits(
+            sps0.revision(),
+            &[Edit::replace(r0_pos, r0_pos + 5, "\n|h2|\n|-:|\n")],
+        )
+        .expect("split table mid-body");
+    assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
+    assert_eq!(sp_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        sp_diff.semantic_owners[0].1,
+        sps1.block_bounds_at(1).expect("second table bounds")
+    );
+
+    // 6. Merging two tables by deleting the second header reports the merged outer table span!
+    let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
+    let mut fu_sess = Session::open(fuse_tbl, DialectProfile::core()).expect("open fuse tbl");
+    let fus0 = fu_sess.snapshot();
+    let del_pos = fuse_tbl.find("\n|h2|\n|-:|\n").expect("find second header");
+    let (fus1, fu_diff) = fu_sess
+        .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
+        .expect("delete second header");
+    assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
+    assert_eq!(fu_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        fu_diff.semantic_owners[0].1,
+        fus1.block_bounds_at(0).expect("merged table bounds")
+    );
+
+    // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
+    let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
+    let mut ll_sess = Session::open(lead_list, DialectProfile::core()).expect("open lead list");
+    let lls0 = ll_sess.snapshot();
+    let (lls1, ll_diff) = ll_sess
+        .submit_edits(
+            lls0.revision(),
+            &[Edit::replace(0, 12, "b\n\n- item 1\n\n")],
+        )
+        .expect("replace lead block and flip list tight");
+    assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
+    assert_eq!(ll_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        ll_diff.semantic_owners[0].1,
+        lls1.block_bounds_at(1).expect("list bounds")
+    );
+}
+
+#[test]
+fn fenced_code_and_formula_line_tiles_and_borders() {
+    let mut code_src = String::with_capacity(5_000 * 28 + 64);
+    code_src.push_str("```rust {. demo #code-id}\n");
+    for idx in 0..5_000usize {
+        code_src.push_str(&format!("let slot_{idx:05} = {idx};\n"));
+    }
+    code_src.push_str("```\n");
+
+    let mut session = Session::open(&code_src, DialectProfile::core()).expect("open 5k code");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert_eq!(snap0.tile_count(), 5_002);
+    assert_eq!(
+        snap0.block_bounds_at(0),
+        Some(Bounds::new(0, code_src.len() - 1))
+    );
+
+    let addr_head = snap0.shared_tile_addr(10).expect("code line 10");
+    let addr_tail = snap0.shared_tile_addr(4_990).expect("code line 4990");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("code line 2500");
+
+    // 1. Interior code line edit scans <= 6 lines and 0 inline hosts while reporting outer CodeBlock!
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(
+            rev1,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "let slot_02499 = 999_999;\n",
+            )],
+        )
+        .expect("edit single code line");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 0);
+    assert_eq!(diff1.replaced_owners.len(), 1);
+    assert_eq!(diff1.semantic_owners.len(), 1);
+    assert_eq!(
+        diff1.semantic_owners[0].1,
+        Bounds::new(0, snap1.len_bytes() - 1)
+    );
+    assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. Multi-line `formula` fence trims whitespace identically across tiles!
+    let form_src = "```formula\n  \n  x^2 + 1 = 0\n  \n```\n";
+    let mut f_sess = Session::open(form_src, DialectProfile::core()).expect("open formula");
+    let fs0 = f_sess.snapshot();
+    assert_eq!(fs0.materialize_ast(), baseline_parse(form_src));
+    let f_pos = form_src.find("x^2").expect("find x^2");
+    let (fs1, _) = f_sess
+        .submit_edits(fs0.revision(), &[Edit::replace(f_pos, f_pos + 3, "x^3")])
+        .expect("edit formula line");
+    assert_eq!(fs1.counters().inline_hosts, 0);
+    assert_eq!(fs1.materialize_ast(), baseline_parse(&fs1.text()));
+
+    // 3. `:::` inside `CodeFenced` inside `DirectiveContainer` is literal code, not a directive closer!
+    let dir_code = ":::note\n```rust\nlet a = 1;\n:::\nlet b = 2;\n```\n:::\n";
+    let mut d_sess = Session::open(dir_code, DialectProfile::core()).expect("open dir code");
+    let ds0 = d_sess.snapshot();
+    assert_eq!(ds0.materialize_ast(), baseline_parse(dir_code));
+    let b_pos = dir_code.find("let b = 2;").expect("find let b");
+    let (ds1, _) = d_sess
+        .submit_edits(
+            ds0.revision(),
+            &[Edit::replace(b_pos, b_pos + 10, "let b = 3;")],
+        )
+        .expect("edit code after :::");
+    assert_eq!(ds1.materialize_ast(), baseline_parse(&ds1.text()));
+
+    // 4. Container-enclosed unclosed fence with blank quote line before lazy exit + EOF prefix-only line!
+    let quote_code = "> ```rust\n> let a = 1;\n>\nlazy paragraph\n";
+    let mut q_sess = Session::open(quote_code, DialectProfile::core()).expect("open quote code");
+    let qs0 = q_sess.snapshot();
+    assert_eq!(qs0.materialize_ast(), baseline_parse(quote_code));
+    let qa_pos = quote_code.find("let a = 1;").expect("find let a");
+    let (qs1, _) = q_sess
+        .submit_edits(
+            qs0.revision(),
+            &[Edit::replace(qa_pos, qa_pos + 10, "let a = 2;")],
+        )
+        .expect("edit unclosed quote code");
+    assert_eq!(qs1.materialize_ast(), baseline_parse(&qs1.text()));
+
+    let quote_eof = "> ```rust\n> let a = 1;\n>";
+    let mut e_sess = Session::open(quote_eof, DialectProfile::core()).expect("open quote eof");
+    let es0 = e_sess.snapshot();
+    assert_eq!(es0.materialize_ast(), baseline_parse(quote_eof));
+    let ea_pos = quote_eof.find("let a = 1;").expect("find let a eof");
+    let (es1, _) = e_sess
+        .submit_edits(
+            es0.revision(),
+            &[Edit::replace(ea_pos, ea_pos + 10, "let a = 9;")],
+        )
+        .expect("edit quote eof code");
+    assert_eq!(es1.materialize_ast(), baseline_parse(&es1.text()));
+
+    // 5. Blank line inside fenced code inside a list item does NOT make the outer list loose!
+    let list_code = "- ```rust\n  let a = 1;\n\n  let b = 2;\n  ```\n- second item\n";
+    let mut l_sess = Session::open(list_code, DialectProfile::core()).expect("open list code");
+    let ls0 = l_sess.snapshot();
+    assert_eq!(ls0.materialize_ast(), baseline_parse(list_code));
+    let lb_pos = list_code.find("let b = 2;").expect("find let b in list");
+    let (ls1, ldiff) = l_sess
+        .submit_edits(
+            ls0.revision(),
+            &[Edit::replace(lb_pos, lb_pos + 10, "let b = 5;")],
+        )
+        .expect("edit list code");
+    assert_eq!(ldiff.semantic_owners.len(), 1);
+    assert_eq!(ls1.materialize_ast(), baseline_parse(&ls1.text()));
+
+    // 6. Unclosed container fences across blank-line exits preserve enclosing item bounds and anchor fusion!
+    for sample in &[
+        "- > ```\n\n\n",
+        "- > ```\n  > a\n\n\n",
+        "- ```\n  a\n\n- b\n",
+        "[^1]: > ```\n\n\n",
+        "> ```\n\n#id#\n",
+        "> ```\n\n#id#\n\nafter\n",
+        "> ```\n> a\n>\n#id#\n",
+        "> ```\n> a\n>\n\n#id#\n",
+        "- > ```\n\n#id#\n",
+        "\n#id#\n",
+    ] {
+        let sess = Session::open(sample, DialectProfile::core()).expect("open container fence");
+        let snap = sess.snapshot();
+        let expected = baseline_parse(sample);
+        let actual = snap.materialize_ast();
+        assert_eq!(actual, expected, "AST mismatch on {sample:?}");
+        assert_eq!(
+            dump(&actual, sample),
+            dump(&expected, sample),
+            "dump mismatch on {sample:?}"
+        );
+        check_snap_block_bounds(&snap, &actual).expect("block_count and block_bounds_at match AST");
+    }
+
+    // Incremental toggle of blank line between `> ```\n` and `#id#\n\nafter\n`!
+    let mut anc_sess =
+        Session::open("> ```\n#id#\n\nafter\n", DialectProfile::core()).expect("open unanchored");
+    let as0 = anc_sess.snapshot();
+    assert_eq!(as0.block_count(), 3);
+    check_snap_block_bounds(&as0, &as0.materialize_ast()).expect("unanchored bounds");
+    let (as1, _) = anc_sess
+        .submit_edits(as0.revision(), &[Edit::insert(6, "\n")])
+        .expect("insert blank line before #id#");
+    assert_eq!(as1.text(), "> ```\n\n#id#\n\nafter\n");
+    assert_eq!(as1.block_count(), 2);
+    assert_eq!(as1.materialize_ast(), baseline_parse(&as1.text()));
+    check_snap_block_bounds(&as1, &as1.materialize_ast()).expect("anchored bounds");
+    let (as2, _) = anc_sess
+        .submit_edits(as1.revision(), &[Edit::delete(6, 7)])
+        .expect("delete blank line before #id#");
+    assert_eq!(as2.block_count(), 3);
+    assert_eq!(as2.materialize_ast(), baseline_parse(&as2.text()));
+    check_snap_block_bounds(&as2, &as2.materialize_ast()).expect("restored unanchored bounds");
+
+    // 7. Deleting complete interior code lines reports the enclosing fence in `semantic_owners`!
+    let mut del_sess =
+        Session::open("```\na\nb\nc\n```\n", DialectProfile::core()).expect("open 3-line code");
+    let del_s0 = del_sess.snapshot();
+    let (del_s1, del_diff) = del_sess
+        .submit_edits(del_s0.revision(), &[Edit::delete(6, 8)])
+        .expect("delete interior code line b");
+    assert_eq!(del_s1.materialize_ast(), baseline_parse(&del_s1.text()));
+    assert_eq!(del_diff.removed_owners.len(), 1);
+    assert!(del_diff.replaced_owners.is_empty());
+    assert_eq!(del_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        del_diff.semantic_owners[0].1,
+        del_s1.block_bounds_at(0).expect("code bounds")
+    );
+    check_diff_completeness(
+        &del_s0.materialize_ast(),
+        &del_s1.materialize_ast(),
+        &del_diff,
+    )
+    .expect("complete diff on line deletion");
+
+    // Deleting ALL remaining interior code lines (`"a\nc\n"`) also reports enclosing fence!
+    let (del_s2, all_diff) = del_sess
+        .submit_edits(del_s1.revision(), &[Edit::delete(4, 8)])
+        .expect("delete all interior code lines");
+    assert_eq!(del_s2.materialize_ast(), baseline_parse(&del_s2.text()));
+    assert_eq!(all_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        all_diff.semantic_owners[0].1,
+        del_s2.block_bounds_at(0).expect("vacant code bounds")
+    );
+
+    // 8. Deleting a second adjacent fenced code block does NOT falsely invalidate the first!
+    let pair_code = "```\na\n```\n```\nb\n```\n\nafter\n";
+    let mut pair_sess = Session::open(pair_code, DialectProfile::core()).expect("open pair code");
+    let pair_s0 = pair_sess.snapshot();
+    let (pair_s1, pair_diff) = pair_sess
+        .submit_edits(pair_s0.revision(), &[Edit::delete(10, 21)])
+        .expect("delete second code block");
+    assert_eq!(pair_s1.materialize_ast(), baseline_parse(&pair_s1.text()));
+    assert!(pair_diff.replaced_owners.is_empty());
+    assert!(pair_diff.inserted_owners.is_empty());
+    assert!(pair_diff.semantic_owners.is_empty());
+
+    // Merging two fenced code blocks by deleting `"```\n```\n"` reports the fused block!
+    let mut fuse_code_sess =
+        Session::open(pair_code, DialectProfile::core()).expect("open pair code for fuse");
+    let fc_s0 = fuse_code_sess.snapshot();
+    let (fc_s1, fc_diff) = fuse_code_sess
+        .submit_edits(fc_s0.revision(), &[Edit::delete(6, 14)])
+        .expect("fuse two fenced code blocks");
+    assert_eq!(fc_s1.materialize_ast(), baseline_parse(&fc_s1.text()));
+    assert_eq!(fc_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        fc_diff.semantic_owners[0].1,
+        fc_s1.block_bounds_at(0).expect("fused code bounds")
+    );
+
+    // 9. Shrinking a 2-tile loose list to 1 reused tile (`false -> true`) and nested container list flips!
+    let mut sl_sess = Session::open("- a\n\n- b\n\nafter\n", DialectProfile::core())
+        .expect("open 2-item loose list");
+    let sl_s0 = sl_sess.snapshot();
+    let (sl_s1, sl_diff) = sl_sess
+        .submit_edits(sl_s0.revision(), &[Edit::delete(5, 10)])
+        .expect("delete second list item");
+    assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
+    assert!(sl_diff.replaced_owners.is_empty());
+    assert!(sl_diff.inserted_owners.is_empty());
+    assert_eq!(sl_diff.semantic_owners.len(), 1);
+    assert_eq!(
+        sl_diff.semantic_owners[0].1,
+        sl_s1.block_bounds_at(0).expect("shrunk list bounds")
+    );
+
+    let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
+    let mut dl_sess = Session::open(deep_lead, DialectProfile::core()).expect("open deep lead");
+    let dl_s0 = dl_sess.snapshot();
+    let (dl_s1, dl_diff) = dl_sess
+        .submit_edits(
+            dl_s0.revision(),
+            &[Edit::replace(0, 14, "b\n\n> - item 1\n>\n")],
+        )
+        .expect("replace lead block and flip nested callout list tight");
+    assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
+    assert_eq!(dl_diff.semantic_owners.len(), 1);
 }

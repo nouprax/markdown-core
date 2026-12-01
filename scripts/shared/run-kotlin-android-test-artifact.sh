@@ -69,9 +69,12 @@ cleanup() {
     timeout 10s "$adb" -s "$serial" logcat -d >"$diagnostic_dir/logcat.txt" 2>&1
     if [ "$status" != 0 ]; then
         # The crash buffer names a crashed process's signal or exception
-        # in the job log itself, without the evidence download.
+        # in the job log itself, without the evidence download; lmkd SIGKILLs
+        # write to the main/system buffers instead of the crash buffer.
         echo "Android crash log:" >&2
         timeout 10s "$adb" -s "$serial" logcat -d -b crash >&2
+        grep -E 'lowmemorykiller|am_kill|Process com\.nouprax\.markdown\.core\.test.*died|Zygote.*exited due to signal' \
+            "$diagnostic_dir/logcat.txt" | tail -n 40 >&2 || true
     fi
     timeout 10s "$adb" -s "$serial" shell getprop >"$diagnostic_dir/getprop.txt" 2>&1
     timeout 10s "$adb" -s "$serial" emu kill >/dev/null 2>&1
@@ -110,6 +113,7 @@ fi
 
 "$emulator" "@$avd_name" \
     -port 5554 \
+    -memory 4096 \
     -accel on \
     -gpu swiftshader \
     -no-audio \

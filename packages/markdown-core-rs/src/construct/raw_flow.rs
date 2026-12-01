@@ -190,9 +190,9 @@ fn before_sequence_open(tokenizer: &mut Tokenizer) -> State {
 /// before it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fence {
-    marker: u8,
-    size: usize,
-    prefix: usize,
+    pub marker: u8,
+    pub size: usize,
+    pub prefix: usize,
 }
 
 /// In opening fence sequence.
@@ -248,6 +248,7 @@ fn info_before(tokenizer: &mut Tokenizer, fence: Fence) -> State {
             tokenizer.exit(Name::CodeFencedFence);
             // Do not form containers.
             tokenizer.concrete = true;
+            tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
             tokenizer.check(
                 State::Next(StateName::RawFlow(Step::AtNonLazyBreak { fence })),
                 State::Next(StateName::RawFlow(Step::After)),
@@ -678,13 +679,42 @@ fn after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.interrupt = false;
     // No longer concrete.
     tokenizer.concrete = false;
+    tokenizer.flow = crate::tokenizer::FlowState::Idle;
     State::Ok
+}
+
+/// Start of a tile resuming an already-open `fence`.
+fn resume_line(tokenizer: &mut Tokenizer, fence: Fence) -> State {
+    if tokenizer.lazy || tokenizer.pierce || tokenizer.current.is_none() {
+        tokenizer.flow = crate::tokenizer::FlowState::Idle;
+        tokenizer.interrupt = false;
+        tokenizer.concrete = false;
+        if tokenizer.current.is_none() {
+            State::Ok
+        } else {
+            State::Redo(StateName::Flow(crate::construct::flow::Step::Start))
+        }
+    } else {
+        tokenizer.enter(Name::CodeFenced);
+        tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
+        tokenizer.concrete = true;
+        tokenizer.attempt(
+            State::Next(StateName::Flow(crate::construct::flow::Step::After)),
+            State::Nok,
+        );
+        tokenizer.attempt(
+            State::Next(StateName::RawFlow(Step::After)),
+            State::Next(StateName::RawFlow(Step::ContentStart { fence })),
+        );
+        State::Redo(StateName::RawFlow(Step::CloseStart { fence }))
+    }
 }
 
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    ResumeLine { fence: Fence },
     BeforeSequenceOpen,
     SequenceOpen { fence: Fence },
     InfoBefore { fence: Fence },
@@ -717,6 +747,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::ResumeLine { fence } => resume_line(tokenizer, fence),
         Step::BeforeSequenceOpen => before_sequence_open(tokenizer),
         Step::SequenceOpen { fence } => sequence_open(tokenizer, fence),
         Step::InfoBefore { fence } => info_before(tokenizer, fence),

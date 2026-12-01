@@ -70,6 +70,21 @@ pub struct ContainerState {
     pub resume: Resume,
 }
 
+/// Multi-line flow construct open across line or tile borders.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FlowState {
+    /// No multi-line flow construct is open across the border.
+    #[default]
+    Idle,
+    /// Open GFM pipe table with fixed column count from its header/delimiter rows.
+    Table {
+        /// Column count established by the table header and delimiter rows.
+        columns: usize,
+    },
+    /// Open fenced code or fenced formula block.
+    Fence(crate::construct::raw_flow::Fence),
+}
+
 /// How to handle a byte.
 #[derive(Debug, PartialEq)]
 enum ByteAction {
@@ -419,6 +434,8 @@ pub struct Tokenizer<'a> {
     /// Whether this is the text of a table cell, where each `\\|` is a `|`
     /// before the text is read.
     pub cell: bool,
+    /// Multi-line flow construct open across line or tile borders.
+    pub flow: FlowState,
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
@@ -473,6 +490,7 @@ impl<'a> Tokenizer<'a> {
             term: None,
             mark: 0,
             cell: false,
+            flow: FlowState::Idle,
             resolvers: vec![],
         }
     }
@@ -723,7 +741,8 @@ impl<'a> Tokenizer<'a> {
         let mut point = self.point.clone();
 
         debug_assert!(
-            current != previous.name
+            current == Name::CodeFenced
+                || current != previous.name
                 || previous.point.index != point.index
                 || previous.point.vs != point.vs,
             "expected non-empty event"

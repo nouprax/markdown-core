@@ -1,7 +1,7 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
 //! `InlineLevel` segmented host runner, and `BlockTree` / `RelationIndex` coordinator.
 
-use crate::ast::{Bounds, Destination, Kind, Node};
+use crate::ast::{Bounds, Destination, Flow, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point};
 use crate::parser::ParseState;
@@ -10,13 +10,13 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, TileItem,
+    InlineHostSlot, OpenHead, TileItem, TileNode,
 };
 use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
-use crate::tokenizer::{Container, ContainerState, Definitions, Resume, Tokenizer};
+use crate::tokenizer::{Container, ContainerState, Definitions, FlowState, Resume, Tokenizer};
 use crate::util::classes::normalize_label;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
@@ -150,7 +150,14 @@ enum HeldSlot {
 
 struct PriorListProbe {
     mapped_probe_byte: usize,
+    list_depth: usize,
     old_tight: bool,
+}
+
+struct SplicedTableProbe {
+    reused_row_start: usize,
+    old_head_owner: OwnerId,
+    old_cols: Vec<Flow>,
 }
 
 /// Execute the fixed 8-step incremental edit transaction.
@@ -288,18 +295,9 @@ pub(crate) fn commit_transaction(
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
 
-    // Record prior outer-list tightness around each edit window in O(log B) before rescanning.
-    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len());
-    for win in &windows {
-        let probe_idx = win.start_tile.min(old_tile_count.saturating_sub(1));
-        if let Some(old_ls) = prior.tree.outer_list_span(probe_idx) {
-            let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
-            prior_lists.push(PriorListProbe {
-                mapped_probe_byte: mapped,
-                old_tight: old_ls.tight,
-            });
-        }
-    }
+    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 4);
+    let mut spliced_tables: Vec<SplicedTableProbe> = Vec::new();
+    let mut code_probe_bytes: Vec<usize> = Vec::new();
 
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -440,10 +438,79 @@ pub(crate) fn commit_transaction(
             tail_reused.reverse();
         }
 
+        let lead_count = lead_reused.len();
         if !lead_reused.is_empty() {
-            let last_lead_key = lead_reused.last().map(|r| r.order_key.clone());
             pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
-            let _ = last_lead_key;
+        }
+
+        let tail_size: usize = tail_reused.iter().map(|r| r.tile_bytes).sum();
+        let after_new_start = cur_new_pos - tail_size;
+        let scanned_size: usize = raw_scanned_in_win.iter().map(|(_, r)| r.tile_bytes).sum();
+        let delta_new_start = after_new_start - scanned_size;
+        let after_old_idx = old_idx - tail_reused.len();
+        let has_delta = !old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty();
+
+        if has_delta {
+            if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
+                let (_, before_rec) = prior.tree.tile_at(before_old_idx).expect("valid before");
+                if delta_new_start > 0 {
+                    if matches!(before_rec.exit_state.flow, FlowState::Fence(_)) {
+                        code_probe_bytes.push(delta_new_start - 1);
+                    }
+                    for probe_d in collect_tile_list_depths(before_rec) {
+                        if let Some(old_ls) = prior.tree.list_span_at_depth(before_old_idx, probe_d)
+                        {
+                            prior_lists.push(PriorListProbe {
+                                mapped_probe_byte: delta_new_start - 1,
+                                list_depth: probe_d,
+                                old_tight: old_ls.tight,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !old_removed_in_win.is_empty() {
+                let old_probe_idx = win_start + lead_count;
+                let (_, probe_rec) = prior.tree.tile_at(old_probe_idx).expect("valid probe");
+                for probe_d in collect_tile_list_depths(probe_rec) {
+                    if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
+                        let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
+                        prior_lists.push(PriorListProbe {
+                            mapped_probe_byte: mapped,
+                            list_depth: probe_d,
+                            old_tight: old_ls.tight,
+                        });
+                    }
+                }
+            }
+
+            if after_old_idx < old_tile_count {
+                let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
+                if matches!(after_rec.entry_state.flow, FlowState::Fence(_)) {
+                    code_probe_bytes.push(after_new_start);
+                }
+                if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
+                    if let Some((_, old_head_owner, old_cols)) =
+                        prior.tree.table_head_at(after_old_idx)
+                    {
+                        spliced_tables.push(SplicedTableProbe {
+                            reused_row_start: after_new_start,
+                            old_head_owner,
+                            old_cols: old_cols.to_vec(),
+                        });
+                    }
+                }
+                for probe_d in collect_tile_list_depths(after_rec) {
+                    if let Some(old_ls) = prior.tree.list_span_at_depth(after_old_idx, probe_d) {
+                        prior_lists.push(PriorListProbe {
+                            mapped_probe_byte: after_new_start,
+                            list_depth: probe_d,
+                            old_tight: old_ls.tight,
+                        });
+                    }
+                }
+            }
         }
 
         let left_key = last_piece_order_key(&pieces).or_else(|| {
@@ -615,7 +682,7 @@ pub(crate) fn commit_transaction(
 
     for (piece_idx, batch) in held_batches {
         let mut built_recs = Vec::with_capacity(batch.len());
-        for pt in batch {
+        for (batch_idx, pt) in batch.into_iter().enumerate() {
             tile_buf.clear();
             new_text.read_into(
                 Bounds::new(pt.new_start, pt.new_start + pt.raw.tile_bytes),
@@ -645,8 +712,14 @@ pub(crate) fn commit_transaction(
                                 &mut counters,
                             );
                             let stored = filter_probes(&data.probed_defs, &relations, switches);
-                            relations.record_host_probes(prior_slot.host_id, stored);
+                            relations.record_host_probes(
+                                prior_slot.host_id,
+                                pt.order_key.clone(),
+                                stored,
+                            );
                             prior_slot.data = data;
+                        } else if !prior_slot.data.probed_defs.is_empty() {
+                            relations.update_host_order(prior_slot.host_id, &pt.order_key);
                         }
                         hosts.push(prior_slot);
                     }
@@ -670,7 +743,7 @@ pub(crate) fn commit_transaction(
                             &mut counters,
                         );
                         let stored = filter_probes(&data.probed_defs, &relations, switches);
-                        relations.record_host_probes(host_id, stored);
+                        relations.record_host_probes(host_id, pt.order_key.clone(), stored);
                         hosts.push(InlineHostSlot {
                             host_id,
                             head_event_idx,
@@ -701,6 +774,13 @@ pub(crate) fn commit_transaction(
             );
             counters.created_blocks += 1;
 
+            if (batch_idx == 0 && matches!(pt.raw.entry_state.flow, FlowState::Fence(_)))
+                || (!matches!(pt.raw.entry_state.flow, FlowState::Fence(_))
+                    && matches!(pt.raw.exit_state.flow, FlowState::Fence(_)))
+            {
+                code_probe_bytes.push(pt.new_start);
+            }
+
             built_recs.push(Arc::new(BlockRecord {
                 owner_id: pt.owner_id,
                 order_key: pt.order_key,
@@ -726,7 +806,7 @@ pub(crate) fn commit_transaction(
 
     let mut tree = BlockTree::assemble(pieces);
 
-    // Handle remote hosts residing in untouched BlockTree tiles!
+    // Handle remote hosts residing in untouched BlockTree tiles in `O(k log B)` via `OrderKey`!
     let left_presence: BTreeSet<HostId> = outcome
         .presence_hosts
         .difference(&handled_remote)
@@ -737,8 +817,17 @@ pub(crate) fn commit_transaction(
 
     let mut semantic_owners = Vec::new();
     if !all_remote_interest.is_empty() {
+        let mut aim_orders: BTreeSet<OrderKey> = BTreeSet::new();
+        for &hid in &all_remote_interest {
+            if let Some(ord_key) = relations.host_order_key(hid) {
+                aim_orders.insert(ord_key.clone());
+            }
+        }
         let mut updates: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
-        for (tile_idx, (t_start, rec)) in tree.iter_tiles().into_iter().enumerate() {
+        for ord_key in aim_orders {
+            let Some((tile_idx, t_start, rec)) = tree.tile_at_order_key(&ord_key) else {
+                continue;
+            };
             let has_presence = rec.hosts.iter().any(|h| left_presence.contains(&h.host_id));
             let has_value = rec
                 .hosts
@@ -776,7 +865,7 @@ pub(crate) fn commit_transaction(
                         &mut counters,
                     );
                     let stored = filter_probes(&data.probed_defs, &relations, switches);
-                    relations.record_host_probes(h.host_id, stored);
+                    relations.record_host_probes(h.host_id, rec.order_key.clone(), stored);
                     new_hosts.push(InlineHostSlot {
                         host_id: h.host_id,
                         head_event_idx: h.head_event_idx,
@@ -820,17 +909,53 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    // Check if any multi-tile outer `List` flipped its `tight` property in O(log B)!
+    let emitted_spans = build_emitted_new_spans(&replaced_owners, &inserted_owners);
+
+    // Check if any surviving `List` flipped its `tight` property in O(log B)!
     for pl in &prior_lists {
         if let Some((new_t_idx, _, _)) = tree.tile_at_byte(pl.mapped_probe_byte) {
-            if let Some(new_ls) = tree.outer_list_span(new_t_idx) {
-                if new_ls.end_tile > new_ls.start_tile
-                    && new_ls.tight != pl.old_tight
+            if let Some(new_ls) = tree.list_span_at_depth(new_t_idx, pl.list_depth) {
+                if new_ls.tight != pl.old_tight
+                    && !span_covered(&emitted_spans, new_ls.span)
                     && !semantic_owners
                         .iter()
                         .any(|&(oid, sp)| oid == new_ls.head_owner && sp == new_ls.span)
                 {
                     semantic_owners.push((new_ls.head_owner, new_ls.span));
+                }
+            }
+        }
+    }
+
+    // Report surviving `Table` owners whose column alignments or head owner changed on reused rows!
+    for sp in &spliced_tables {
+        if let Some((row_idx, _, _)) = tree.tile_at_byte(sp.reused_row_start) {
+            if let Some((new_head, new_owner, new_cols)) = tree.table_head_at(row_idx) {
+                if new_cols != sp.old_cols.as_slice() || new_owner != sp.old_head_owner {
+                    if let Some((head_owner, _, _, t_span)) = tree.outer_table_span(new_head) {
+                        if !span_covered(&emitted_spans, t_span)
+                            && !semantic_owners
+                                .iter()
+                                .any(|&(oid, b)| oid == head_owner && b == t_span)
+                        {
+                            semantic_owners.push((head_owner, t_span));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Report surviving `CodeFenced` owners whose interior, deleted, or border lines changed!
+    for c_byte in code_probe_bytes {
+        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(c_byte) {
+            if let Some((head_owner, _, _, c_span)) = tree.outer_code_span(new_t_idx) {
+                if !span_covered(&emitted_spans, c_span)
+                    && !semantic_owners
+                        .iter()
+                        .any(|&(oid, sp)| oid == head_owner && sp == c_span)
+                {
+                    semantic_owners.push((head_owner, c_span));
                 }
             }
         }
@@ -856,6 +981,65 @@ pub(crate) fn commit_transaction(
         diff,
         counters,
     )
+}
+
+fn collect_tile_list_depths(rec: &BlockRecord) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (d, frame) in rec.entry_state.containers.iter().enumerate() {
+        if frame.kind == Container::ListItem {
+            out.push(d);
+        }
+    }
+    let mut cur_d = rec.entry_state.containers.len();
+    for item in rec.rel_items.iter() {
+        match item {
+            TileItem::Open(OpenHead::ListItem { .. }) => {
+                if !out.contains(&cur_d) {
+                    out.push(cur_d);
+                }
+                cur_d += 1;
+            }
+            TileItem::Open(_) => cur_d += 1,
+            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+            TileItem::Node(TileNode::ListItem { .. }) => {
+                if !out.contains(&cur_d) {
+                    out.push(cur_d);
+                }
+            }
+            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+        }
+    }
+    out
+}
+
+fn build_emitted_new_spans(
+    replaced_owners: &[(OwnerId, Bounds, Bounds)],
+    inserted_owners: &[(OwnerId, Bounds)],
+) -> Vec<Bounds> {
+    let mut raw: Vec<Bounds> = Vec::with_capacity(replaced_owners.len() + inserted_owners.len());
+    for &(_, _, nb) in replaced_owners {
+        raw.push(nb);
+    }
+    for &(_, nb) in inserted_owners {
+        raw.push(nb);
+    }
+    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
+    for sp in raw {
+        if let Some(last) = fused.last_mut() {
+            if sp.start <= last.end {
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+        }
+        fused.push(sp);
+    }
+    fused
+}
+
+fn span_covered(emitted: &[Bounds], aim: Bounds) -> bool {
+    let idx = emitted.partition_point(|b| b.start <= aim.start);
+    idx > 0 && emitted[idx - 1].end >= aim.end
 }
 
 fn is_identical_reused_tile(
@@ -1012,7 +1196,7 @@ fn rebuild_all_on_text(
                 &mut counters,
             );
             let stored = filter_probes(&data.probed_defs, relations, switches);
-            relations.record_host_probes(host_id, stored);
+            relations.record_host_probes(host_id, ord_key.clone(), stored);
             hosts.push(InlineHostSlot {
                 host_id,
                 head_event_idx: rh.head_event_idx,
@@ -1283,8 +1467,7 @@ fn predecessor_cut_broken(
         0,
         next_line.len(),
         &p_rec.pre_cut_containers,
-        false,
-        false,
+        (false, false, false),
         profile,
     );
 
@@ -1295,11 +1478,13 @@ fn predecessor_cut_broken(
         || probe.continued_in != p_rec.exit_state.containers.len()
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct LineProbe {
     continued_in: usize,
     pierced: bool,
     is_directive_closer: bool,
     is_flow_blank: bool,
+    has_no_flow_bytes: bool,
 }
 
 fn probe_line_prefix(
@@ -1307,8 +1492,7 @@ fn probe_line_prefix(
     line_start: usize,
     line_end: usize,
     frames_in: &[ContainerFrame],
-    open: bool,
-    interrupt: bool,
+    (open, interrupt, concrete): (bool, bool, bool),
     profile: &DialectProfile,
 ) -> LineProbe {
     let ps = ParseState {
@@ -1328,6 +1512,7 @@ fn probe_line_prefix(
     let mut scratch = Tokenizer::new(pt.clone(), &ps);
     let mut child = Tokenizer::new(pt, &ps);
     child.interrupt = interrupt;
+    child.concrete = concrete;
     scratch.document.child = Some(Box::new(child));
     scratch.document.open = open;
     scratch.document.exits.push(None);
@@ -1370,12 +1555,14 @@ fn probe_line_prefix(
         .map_or(line_end, |ev_idx| scratch.events[ev_idx].point.index);
     let is_flow_blank =
         !pierced && !is_directive_closer && is_blank_slice(&window[flow_start..line_end]);
+    let has_no_flow_bytes = flow_start >= line_end;
 
     LineProbe {
         continued_in,
         pierced,
         is_directive_closer,
         is_flow_blank,
+        has_no_flow_bytes,
     }
 }
 
@@ -1416,7 +1603,6 @@ fn scan_tile_at(
 ) -> RawTile {
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
-    let d_in = in_frames.len();
 
     let mut win_aim = INIT_WIN_BYTES;
     let mut window: Vec<u8> = Vec::new();
@@ -1451,34 +1637,27 @@ fn scan_tile_at(
             &parse_state,
         );
 
-        let mut state = if d_in == 0 && entry_state.exited.is_none() {
-            State::Next(StateName::Document(if entry_state.at_doc_start {
-                document::Step::Start
-            } else {
-                document::Step::StartPastFrontmatter
-            }))
-        } else {
-            for f in in_frames.iter() {
-                tok.enter(f.kind.name());
-                tok.document.stack.push(ContainerState {
-                    kind: f.kind,
-                    blank_initial: f.blank_initial,
-                    size: f.size,
-                    closed: f.closed,
-                    resume: Resume::Open,
-                });
-            }
-            if let Some(exited_kind) = entry_state.exited {
-                tok.document.stack.push(ContainerState {
-                    kind: exited_kind,
-                    blank_initial: false,
-                    size: 0,
-                    closed: false,
-                    resume: Resume::Exited,
-                });
-            }
-            State::Next(StateName::Document(document::Step::StartWithContainers))
-        };
+        for f in in_frames.iter() {
+            tok.enter(f.kind.name());
+            tok.document.stack.push(ContainerState {
+                kind: f.kind,
+                blank_initial: f.blank_initial,
+                size: f.size,
+                closed: f.closed,
+                resume: Resume::Open,
+            });
+        }
+        if let Some(exited_kind) = entry_state.exited {
+            tok.document.stack.push(ContainerState {
+                kind: exited_kind,
+                blank_initial: false,
+                size: 0,
+                closed: false,
+                resume: Resume::Exited,
+            });
+        }
+        let mut state =
+            document::prepare_tile(&mut tok, entry_state.at_doc_start, entry_state.flow);
 
         let mut cur = 0usize;
         let mut lines_fed = 0usize;
@@ -1488,6 +1667,7 @@ fn scan_tile_at(
         let mut cut_rel = window.len();
         let mut cut_at_eof = win_at_eof;
         let mut keep_stack_len = 0usize;
+        let mut cut_pierced = false;
 
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
@@ -1564,14 +1744,17 @@ fn scan_tile_at(
                     }
 
                     let cur_frames = tok_stack_to_frames(&tok.document.stack, in_frames);
-                    let child_interrupt = tok.document.child.as_ref().is_some_and(|c| c.interrupt);
+                    let (child_interrupt, child_concrete) = tok
+                        .document
+                        .child
+                        .as_ref()
+                        .map_or((false, false), |c| (c.interrupt, c.concrete));
                     let probe = probe_line_prefix(
                         &window,
                         l_end,
                         next_end,
                         &cur_frames,
-                        tok.document.open,
-                        child_interrupt,
+                        (tok.document.open, child_interrupt, child_concrete),
                         profile,
                     );
 
@@ -1609,6 +1792,7 @@ fn scan_tile_at(
                         cut_rel = l_end;
                         cut_at_eof = false;
                         keep_stack_len = keep_len;
+                        cut_pierced = probe.pierced;
                         done_scan = true;
                     } else {
                         cur = l_end;
@@ -1657,10 +1841,34 @@ fn scan_tile_at(
             })
             .flatten();
 
+        let (exit_flow, keep_flow_open) =
+            if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
+                if let Some(child) = tok.document.child.as_ref() {
+                    if child.stack.as_slice() == [Name::CodeFenced] {
+                        if switches.weak_fence_check {
+                            (FlowState::Idle, false)
+                        } else {
+                            (child.flow, true)
+                        }
+                    } else if !last_line_blank
+                        && child.stack.is_empty()
+                        && child_ended_with_table(child)
+                    {
+                        (child.flow, false)
+                    } else {
+                        (FlowState::Idle, false)
+                    }
+                } else {
+                    (FlowState::Idle, false)
+                }
+            } else {
+                (FlowState::Idle, false)
+            };
+
         if cut_at_eof {
             let _ = tok.flush(state, true);
         } else {
-            let _ = document::finish_cut_tile(&mut tok, raw_exit_stack.len());
+            let _ = document::finish_cut_tile(&mut tok, raw_exit_stack.len(), keep_flow_open);
         }
 
         let max_seen = parse_state.max_seen.get();
@@ -1691,7 +1899,7 @@ fn scan_tile_at(
             build_exit_frames(&raw_exit_stack, kept_depth, in_frames, &events, tile_slice);
         let pre_cut_containers =
             build_pre_cut_frames(&pre_cut_vec, &exit_frames, &events, tile_slice);
-        let exit_state = CheckpointState::new(profile.id(), false, exited, &exit_frames);
+        let exit_state = CheckpointState::new(profile.id(), false, exited, exit_flow, &exit_frames);
         let tail_quotes = compute_tail_blank_quotes(tile_slice);
 
         let defs = extract_defs(&events, tile_slice);
@@ -1713,6 +1921,19 @@ fn scan_tile_at(
             defs,
         };
     }
+}
+
+fn child_ended_with_table(child: &Tokenizer) -> bool {
+    !child.events.is_empty()
+        && matches!(
+            child.events[skip::opt_back(
+                &child.events,
+                child.events.len() - 1,
+                &[Name::LineEnding, Name::SpaceOrTab],
+            )]
+            .name,
+            Name::TableHead | Name::TableRow
+        )
 }
 
 fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
@@ -1767,8 +1988,14 @@ fn decide_cut_at(
     if child.term.is_some() {
         return None;
     }
-    if switches.weak_fence_check && child.stack.as_slice() == [Name::CodeFenced] {
-        return tok.document.stack.is_empty().then_some(0);
+    if child.stack.as_slice() == [Name::CodeFenced] {
+        if probe.has_no_flow_bytes {
+            return None;
+        }
+        if !tok.document.stack.is_empty() && (probe.is_flow_blank || switches.weak_fence_check) {
+            return None;
+        }
+        return Some(probe.continued_in);
     }
     if child.concrete {
         return None;
@@ -1776,21 +2003,7 @@ fn decide_cut_at(
 
     // Subcase A: Flow leaf is completely closed (`!open && child.stack.is_empty() && !interrupt`)!
     if !tok.document.open && child.stack.is_empty() && !child.interrupt {
-        let table_open = probe.continued_in == tok.document.stack.len()
-            && !probe.pierced
-            && !child.events.is_empty()
-            && matches!(
-                child.events[skip::opt_back(
-                    &child.events,
-                    child.events.len() - 1,
-                    &[Name::LineEnding, Name::SpaceOrTab],
-                )]
-                .name,
-                Name::TableHead | Name::TableRow
-            );
-        if !table_open {
-            return Some(probe.continued_in);
-        }
+        return Some(probe.continued_in);
     }
 
     // Subcase B: Indented code open, and next line either exits container, pierces, or fails 4-col indent!
@@ -2144,6 +2357,8 @@ fn compile_block_record(
                 profile: Some(profile),
                 in_depth: entry_state.containers.len(),
                 kept_depth,
+                entry_flow: entry_state.flow,
+                exit_flow: exit_state.flow,
                 exit_frames: &exit_state.containers,
             },
             &entry_state.containers,
@@ -2179,6 +2394,8 @@ fn compile_block_record(
             profile: Some(profile),
             in_depth: entry_state.containers.len(),
             kept_depth,
+            entry_flow: entry_state.flow,
+            exit_flow: exit_state.flow,
             exit_frames: &exit_state.containers,
         },
         &entry_state.containers,

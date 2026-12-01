@@ -5,14 +5,15 @@
 //! supporting both top-level and container-interior incremental splicing in `O(log B)`
 //! with zero recursive functions or recursive `Clone`/`Drop` instantiations.
 
-use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Kind, Node, Note, Referent, Status};
+use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Note, Referent, Status};
 use crate::event::Event;
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::Container;
+use crate::tokenizer::{Container, FlowState};
 use std::sync::Arc;
 
 const BLOCK_FANOUT: usize = 64;
+const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
 /// Active open container descriptor at a tile border.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +54,7 @@ pub struct CheckpointState {
     pub profile_id: ProfileId,
     pub at_doc_start: bool,
     pub exited: Option<Container>,
+    pub flow: FlowState,
     pub containers: Arc<[ContainerFrame]>,
     pub containers_hash: u64,
 }
@@ -62,6 +64,7 @@ impl PartialEq for CheckpointState {
         self.profile_id == other.profile_id
             && self.at_doc_start == other.at_doc_start
             && self.exited == other.exited
+            && self.flow == other.flow
             && self.containers_hash == other.containers_hash
             && (Arc::ptr_eq(&self.containers, &other.containers)
                 || *self.containers == *other.containers)
@@ -78,17 +81,19 @@ impl CheckpointState {
             profile_id,
             at_doc_start: true,
             exited: None,
+            flow: FlowState::Idle,
             containers: vacant_frames(),
             containers_hash: hash_frames(&[]),
         }
     }
 
-    /// Construct a checkpoint state with explicit open container stack `frames`.
+    /// Construct a checkpoint state with explicit open container stack `frames` and `flow`.
     #[must_use]
     pub fn new(
         profile_id: ProfileId,
         at_doc_start: bool,
         exited: Option<Container>,
+        flow: FlowState,
         frames: &[ContainerFrame],
     ) -> Self {
         let containers = if frames.is_empty() {
@@ -100,6 +105,7 @@ impl CheckpointState {
             profile_id,
             at_doc_start,
             exited,
+            flow,
             containers,
             containers_hash: hash_frames(frames),
         }
@@ -167,6 +173,32 @@ pub enum TileNode {
     PeerDefBody {
         rel_end: usize,
         content: Vec<Node>,
+    },
+    TableStart {
+        rel_span: Bounds,
+        columns: Vec<Flow>,
+        head: Vec<Node>,
+        rows: Vec<Node>,
+    },
+    TableRow {
+        node: Node,
+    },
+    CodeFencedStart {
+        rel_span: Bounds,
+        info: Option<String>,
+        language: Option<String>,
+        is_formula: bool,
+        finishes: bool,
+        fence_closed: bool,
+        anchor: Option<String>,
+        attributes: Attributes,
+        literal: String,
+    },
+    CodeFencedPiece {
+        rel_end: Option<usize>,
+        finishes: bool,
+        fence_closed: bool,
+        literal: String,
     },
     AnchorLine {
         rel_id_span: Bounds,
@@ -245,8 +277,11 @@ pub enum TopLeft {
         marker: u8,
     },
     DefList,
+    TableRow,
+    CodePiece,
     AnchorLine {
         quotes: u16,
+        has_local_blank: bool,
     },
 }
 
@@ -262,6 +297,8 @@ pub enum TopRight {
         unanchored: bool,
     },
     DefList,
+    Table,
+    OpenCode,
     OpenCallout {
         unanchored: bool,
     },
@@ -272,20 +309,26 @@ pub enum TopRight {
     OpenPlain,
 }
 
-/// Uniform sibling `ListItem` run summary for `O(log B)` `List.tight` & span queries.
+/// Pure `List` transducer at the subtree's `min_depth` (`O(log B)` across nested sublists and open items).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ListRun {
-    /// `Some((depth, marker))` if this entire subtree consists solely of complete `ListItem`s at `depth` with `marker`.
+    /// `Some((min_depth, marker))` iff every `min_depth` event in this subtree belongs to a single `List` of `marker`.
     pub uniform: Option<(u16, u8)>,
-    pub has_loose: bool,
-    pub tail_blank: bool,
+    pub left_open_block: bool,
+    pub left_open_loose: bool,
+    pub internal_loose: bool,
+    pub right_tail_blank: bool,
+    pub right_open_blank: bool,
+    pub right_open_loose: bool,
+    pub has_closed_end: bool,
+    pub last_rel_end: usize,
 }
 
-/// Uniform interior `ListItem` child slice summary for multi-tile `ListItem`s (`O(log B)`).
+/// Associative `ItemStep` summary at `item_depth = min_depth - 1` when `min_depth >= 1`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ItemBodyRun {
-    /// `Some(item_depth)` if this entire subtree stays strictly inside an open `ListItem` at `item_depth` (`min_depth > item_depth`).
-    pub uniform_item_depth: Option<u16>,
     pub local_loose: bool,
     pub has_block: bool,
     pub has_blank: bool,
@@ -359,11 +402,15 @@ pub struct BlockStats {
     pub closed_top_anchored: bool,
     /// `tail_blank_quotes` of the last tile in this subtree.
     pub last_tail_quotes: Option<u16>,
-    /// Uniform sibling `ListItem` run summary.
+    /// Generalized `List` transducer at `min_depth`.
     pub list_run: ListRun,
     /// Uniform `DefinitionList` run at depth 0 (`true` when every tile is depth-0 `Definition` / `PeerDefBody`).
     pub uniform_top_def_list: bool,
-    /// Uniform multi-tile `ListItem` body summary.
+    /// True when every tile in this subtree is a uniform open-table `TableRow` continuation at `min_depth`.
+    pub all_table_rows: bool,
+    /// True when every tile in this subtree is an interior `CodeFencedPiece` continuation (`!finishes`) at `min_depth`.
+    pub all_open_code: bool,
+    /// Associative `ListItem` interior summary at `item_depth = min_depth - 1` (for `min_depth >= 1`).
     pub item_body: ItemBodyRun,
 }
 
@@ -392,14 +439,20 @@ fn close_open_top(left: TopRight) -> TopRight {
 fn fuses_at_border(left: TopRight, left_quotes: Option<u16>, right: TopLeft) -> bool {
     match (left, right) {
         (TopRight::List { marker: m1, .. }, TopLeft::List { marker: m2 }) => m1 == m2,
-        (TopRight::DefList, TopLeft::DefList) => true,
+        (TopRight::DefList, TopLeft::DefList)
+        | (TopRight::Table, TopLeft::TableRow)
+        | (TopRight::OpenCode, TopLeft::CodePiece) => true,
         (
             TopRight::Anchorable
+            | TopRight::Table
             | TopRight::List {
                 unanchored: true, ..
             },
-            TopLeft::AnchorLine { quotes },
-        ) => left_quotes.is_some_and(|pq| pq <= quotes),
+            TopLeft::AnchorLine {
+                quotes,
+                has_local_blank,
+            },
+        ) => has_local_blank || left_quotes.is_some_and(|pq| pq <= quotes),
         _ => false,
     }
 }
@@ -428,9 +481,10 @@ impl BlockStats {
         let exit_depth = clamp_depth(d_out);
         let min_depth = clamp_depth(kept_depth);
 
-        // Check uniform `ListRun` and `ItemBodyRun`.
-        let list_run = compute_tile_list_run(d_in, d_out, kept_depth, items);
-        let item_body = compute_tile_item_body(entry_state, d_in, d_out, kept_depth, items);
+        let list_run = compute_tile_list_run(entry_state, d_in, kept_depth, items);
+        let item_body = compute_tile_item_body(entry_state, kept_depth, items);
+        let (all_table_rows, all_open_code) =
+            compute_tile_flow_runs(entry_state, exit_state, d_in, d_out, kept_depth, items);
 
         if kept_depth > 0 {
             return Self {
@@ -451,6 +505,8 @@ impl BlockStats {
                 last_tail_quotes: tail_blank_quotes,
                 list_run,
                 uniform_top_def_list: false,
+                all_table_rows,
+                all_open_code,
                 item_body,
             };
         }
@@ -569,6 +625,54 @@ impl BlockStats {
                             }
                             state = TopRight::DefList;
                         }
+                        TileNode::TableStart { .. } => {
+                            all_def_list = false;
+                            if !saw_first {
+                                first_top = TopLeft::Plain;
+                                saw_first = true;
+                            }
+                            top_blocks += 1;
+                            state = TopRight::Table;
+                        }
+                        TileNode::TableRow { .. } => {
+                            all_def_list = false;
+                            if !saw_first {
+                                first_top = TopLeft::TableRow;
+                                saw_first = true;
+                            }
+                            if !fuses_at_border(state, None, TopLeft::TableRow) {
+                                top_blocks += 1;
+                            }
+                            state = TopRight::Table;
+                        }
+                        TileNode::CodeFencedStart { finishes, .. } => {
+                            all_def_list = false;
+                            if !saw_first {
+                                first_top = TopLeft::Plain;
+                                saw_first = true;
+                            }
+                            top_blocks += 1;
+                            state = if *finishes {
+                                TopRight::Plain
+                            } else {
+                                TopRight::OpenCode
+                            };
+                        }
+                        TileNode::CodeFencedPiece { finishes, .. } => {
+                            all_def_list = false;
+                            if !saw_first {
+                                first_top = TopLeft::CodePiece;
+                                saw_first = true;
+                            }
+                            if !fuses_at_border(state, None, TopLeft::CodePiece) {
+                                top_blocks += 1;
+                            }
+                            state = if *finishes {
+                                TopRight::Plain
+                            } else {
+                                TopRight::OpenCode
+                            };
+                        }
                         TileNode::AnchorLine {
                             quotes_before,
                             local_blank_before,
@@ -581,6 +685,7 @@ impl BlockStats {
                                     && matches!(
                                         state,
                                         TopRight::Anchorable
+                                            | TopRight::Table
                                             | TopRight::List {
                                                 unanchored: true,
                                                 ..
@@ -602,21 +707,22 @@ impl BlockStats {
                                 if after_close_count == 1 {
                                     first_after_close_was_anchor = true;
                                 }
-                                if let Some(local_ok) = local_blank_before {
-                                    // Preceded by an earlier line inside this same tile (e.g. after `Close`!).
+                                if closes_open_top {
                                     first_top = TopLeft::Plain;
                                     saw_first = true;
-                                    let can_attach = *local_ok
+                                    let local_ok = local_blank_before.unwrap_or(false);
+                                    let can_attach = local_ok
                                         && matches!(
                                             state,
                                             TopRight::Anchorable
+                                                | TopRight::Table
                                                 | TopRight::List {
                                                     unanchored: true,
                                                     ..
                                                 }
                                         );
                                     if can_attach {
-                                        if closes_open_top && after_close_count == 1 {
+                                        if after_close_count == 1 {
                                             closed_top_anchored = true;
                                         }
                                         state = match state {
@@ -630,10 +736,16 @@ impl BlockStats {
                                         top_blocks += 1;
                                         state = TopRight::Plain;
                                     }
+                                } else if *local_blank_before == Some(false) {
+                                    first_top = TopLeft::Plain;
+                                    saw_first = true;
+                                    top_blocks += 1;
+                                    state = TopRight::Plain;
                                 } else {
-                                    // Line 0 of this tile: attachment depends on predecessor tile!
+                                    // First top-level item of this tile: attachment depends on predecessor tile!
                                     first_top = TopLeft::AnchorLine {
                                         quotes: *quotes_before,
+                                        has_local_blank: *local_blank_before == Some(true),
                                     };
                                     saw_first = true;
                                     top_blocks += 1;
@@ -672,6 +784,8 @@ impl BlockStats {
             last_tail_quotes: tail_blank_quotes,
             list_run,
             uniform_top_def_list: all_def_list && saw_any_def,
+            all_table_rows,
+            all_open_code,
             item_body,
         }
     }
@@ -756,16 +870,11 @@ impl BlockStats {
         if self.uniform_top_def_list && eff_left == TopRight::DefList {
             return (TopRight::DefList, self.last_tail_quotes);
         }
-        if let Some((0, m)) = self.list_run.uniform {
-            if matches!(eff_left, TopRight::List { marker, .. } if marker == m) {
-                return (
-                    TopRight::List {
-                        marker: m,
-                        unanchored: true,
-                    },
-                    self.last_tail_quotes,
-                );
-            }
+        if self.all_table_rows && self.min_depth == 0 && eff_left == TopRight::Table {
+            return (TopRight::Table, self.last_tail_quotes);
+        }
+        if self.all_open_code && self.min_depth == 0 && eff_left == TopRight::OpenCode {
+            return (TopRight::OpenCode, self.last_tail_quotes);
         }
         (self.last_top, self.last_tail_quotes)
     }
@@ -790,13 +899,20 @@ impl BlockStats {
         let exit_depth = right.exit_depth;
         let min_depth = self.min_depth.min(right.min_depth);
 
-        let list_run = combine_list_run(
-            self.list_run,
-            self.exit_depth,
-            right.entry_depth,
-            right.list_run,
+        let list_run = combine_list_run(&self, &right);
+        let item_body = combine_item_body(
+            self.item_body,
+            self.min_depth,
+            right.item_body,
+            right.min_depth,
         );
-        let item_body = combine_item_body(self.item_body, right.item_body);
+        let flat_same_depth = self.min_depth == right.min_depth
+            && self.entry_depth == self.min_depth
+            && self.exit_depth == self.min_depth
+            && right.entry_depth == right.min_depth
+            && right.exit_depth == right.min_depth;
+        let all_table_rows = flat_same_depth && self.all_table_rows && right.all_table_rows;
+        let all_open_code = flat_same_depth && self.all_open_code && right.all_open_code;
 
         if !self.touches_top && !right.touches_top {
             return Self {
@@ -817,6 +933,8 @@ impl BlockStats {
                 last_tail_quotes: right.last_tail_quotes,
                 list_run,
                 uniform_top_def_list: false,
+                all_table_rows,
+                all_open_code,
                 item_body,
             };
         }
@@ -829,11 +947,12 @@ impl BlockStats {
             out.min_depth = min_depth;
             out.last_tail_quotes = right.last_tail_quotes;
             out.list_run = list_run;
+            out.all_table_rows = false;
+            out.all_open_code = false;
             out.item_body = item_body;
             return out;
         }
         if !self.touches_top {
-            // `self` stayed inside an open container (`min_depth > 0`), and `right` closed to top!
             let mut out = right;
             out.bytes = bytes;
             out.tiles = tiles;
@@ -841,6 +960,8 @@ impl BlockStats {
             out.entry_depth = entry_depth;
             out.min_depth = min_depth;
             out.list_run = list_run;
+            out.all_table_rows = false;
+            out.all_open_code = false;
             out.item_body = item_body;
             return out;
         }
@@ -855,9 +976,10 @@ impl BlockStats {
             && right.lone_anchor_line
             && !self.closed_top_anchored
             && match right.first_top {
-                TopLeft::AnchorLine { quotes } => {
-                    self.last_tail_quotes.is_some_and(|pq| pq <= quotes)
-                }
+                TopLeft::AnchorLine {
+                    quotes,
+                    has_local_blank,
+                } => has_local_blank || self.last_tail_quotes.is_some_and(|pq| pq <= quotes),
                 _ => false,
             };
         let closed_top_anchored = self.closed_top_anchored || closes_top_alone;
@@ -894,77 +1016,294 @@ impl BlockStats {
             last_tail_quotes,
             list_run,
             uniform_top_def_list,
+            all_table_rows,
+            all_open_code,
             item_body,
         }
     }
 }
 
-fn compute_tile_list_run(
+fn compute_tile_flow_runs(
+    entry_state: &CheckpointState,
+    exit_state: &CheckpointState,
     d_in: usize,
     d_out: usize,
     kept_depth: usize,
     items: &[TileItem],
-) -> ListRun {
-    if d_in != kept_depth || d_out != kept_depth || items.is_empty() {
-        return ListRun::default();
+) -> (bool, bool) {
+    if d_in != kept_depth || d_out != kept_depth {
+        return (false, false);
     }
-    let mut marker_opt: Option<u8> = None;
-    let mut has_loose = false;
-    let mut last_tail_blank = false;
+    let mut saw_row = false;
+    let mut all_rows = matches!(entry_state.flow, FlowState::Table { .. })
+        && matches!(exit_state.flow, FlowState::Table { .. });
+    let mut saw_code = false;
+    let mut all_code = matches!(entry_state.flow, FlowState::Fence(_))
+        && matches!(exit_state.flow, FlowState::Fence(_));
+    if !all_rows && !all_code {
+        return (false, false);
+    }
     for item in items {
         match item {
-            TileItem::Node(TileNode::ListItem {
-                marker,
-                item_loose,
-                tail_blank,
-                ..
+            TileItem::ItemStep { .. } => {}
+            TileItem::Node(TileNode::TableRow { .. }) => {
+                saw_row = true;
+                all_code = false;
+            }
+            TileItem::Node(TileNode::CodeFencedPiece {
+                finishes: false, ..
             }) => {
+                saw_code = true;
+                all_rows = false;
+            }
+            _ => return (false, false),
+        }
+    }
+    (all_rows && saw_row, all_code && saw_code)
+}
+
+#[allow(clippy::too_many_lines)]
+fn compute_tile_list_run(
+    entry_state: &CheckpointState,
+    d_in: usize,
+    kept_depth: usize,
+    items: &[TileItem],
+) -> ListRun {
+    let mut marker_opt: Option<u8> = if d_in > kept_depth {
+        let Some(frame) = entry_state.containers.get(kept_depth) else {
+            return ListRun::default();
+        };
+        if frame.kind != Container::ListItem {
+            return ListRun::default();
+        }
+        Some(frame.marker)
+    } else {
+        None
+    };
+
+    let mut cur_d = d_in;
+    let mut in_left_open = d_in > kept_depth;
+    let mut left_open_block = false;
+    let mut left_open_loose = false;
+    let mut in_local_open = false;
+    let mut local_open_blank = false;
+    let mut local_open_loose = false;
+    let mut has_prev_closed = false;
+    let mut prev_tail_blank = false;
+    let mut internal_loose = false;
+    let mut has_closed_end = false;
+    let mut last_rel_end = 0usize;
+    let mut saw_at_min = false;
+
+    for item in items {
+        match item {
+            TileItem::ItemStep {
+                item_depth,
+                local_loose,
+                has_block,
+                has_blank,
+            } => {
+                if *item_depth == kept_depth {
+                    if in_left_open {
+                        left_open_loose = *local_loose;
+                        left_open_block = *has_block;
+                    } else if in_local_open {
+                        if *local_loose || (local_open_blank && *has_block) {
+                            local_open_loose = true;
+                        }
+                        if *has_blank {
+                            local_open_blank = true;
+                        }
+                    }
+                }
+            }
+            TileItem::Open(oh) => {
+                if cur_d == kept_depth {
+                    let OpenHead::ListItem { marker, .. } = oh else {
+                        return ListRun::default();
+                    };
+                    if let Some(m) = marker_opt {
+                        if m != *marker {
+                            return ListRun::default();
+                        }
+                    } else {
+                        marker_opt = Some(*marker);
+                    }
+                    saw_at_min = true;
+                    if has_prev_closed && prev_tail_blank {
+                        internal_loose = true;
+                    }
+                    in_local_open = true;
+                    local_open_blank = false;
+                    local_open_loose = false;
+                }
+                cur_d += 1;
+            }
+            TileItem::Close(ct) => {
+                cur_d = cur_d.saturating_sub(1);
+                if cur_d < kept_depth {
+                    return ListRun::default();
+                }
+                if cur_d == kept_depth {
+                    let CloseTail::ListItem {
+                        rel_item_end,
+                        rel_list_end,
+                        tail_blank,
+                    } = ct
+                    else {
+                        return ListRun::default();
+                    };
+                    saw_at_min = true;
+                    if in_left_open {
+                        in_left_open = false;
+                    } else if in_local_open {
+                        internal_loose |= local_open_loose;
+                        in_local_open = false;
+                    }
+                    has_prev_closed = true;
+                    prev_tail_blank = *tail_blank;
+                    has_closed_end = true;
+                    last_rel_end = (*rel_item_end).max(*rel_list_end);
+                }
+            }
+            TileItem::Node(tn) if cur_d == kept_depth => {
+                let TileNode::ListItem {
+                    marker,
+                    item_loose,
+                    tail_blank,
+                    rel_list_end,
+                    node,
+                    ..
+                } = tn
+                else {
+                    return ListRun::default();
+                };
                 if let Some(m) = marker_opt {
                     if m != *marker {
                         return ListRun::default();
                     }
-                    has_loose |= last_tail_blank || *item_loose;
                 } else {
                     marker_opt = Some(*marker);
-                    has_loose = *item_loose;
                 }
-                last_tail_blank = *tail_blank;
+                saw_at_min = true;
+                if has_prev_closed && prev_tail_blank {
+                    internal_loose = true;
+                }
+                internal_loose |= *item_loose;
+                has_prev_closed = true;
+                prev_tail_blank = *tail_blank;
+                has_closed_end = true;
+                last_rel_end = node.span.end.max(*rel_list_end);
             }
-            _ => return ListRun::default(),
+            TileItem::Node(_) => {}
         }
     }
-    match marker_opt {
-        Some(m) => ListRun {
-            uniform: Some((clamp_depth(kept_depth), m)),
-            has_loose,
-            tail_blank: last_tail_blank,
+
+    let Some(marker) = marker_opt.filter(|_| saw_at_min && !in_left_open) else {
+        return ListRun::default();
+    };
+
+    ListRun {
+        uniform: Some((clamp_depth(kept_depth), marker)),
+        left_open_block,
+        left_open_loose,
+        internal_loose,
+        right_tail_blank: if in_local_open {
+            false
+        } else {
+            prev_tail_blank
         },
-        None => ListRun::default(),
+        right_open_blank: local_open_blank,
+        right_open_loose: local_open_loose,
+        has_closed_end,
+        last_rel_end,
     }
 }
 
-fn combine_list_run(left: ListRun, l_exit: u16, r_entry: u16, right: ListRun) -> ListRun {
-    let (Some((d1, m1)), Some((d2, m2))) = (left.uniform, right.uniform) else {
+fn combine_list_run(left: &BlockStats, right: &BlockStats) -> ListRun {
+    if left.exit_depth != right.entry_depth {
+        return ListRun::default();
+    }
+    let m = left.min_depth.min(right.min_depth);
+    let border = left.exit_depth;
+
+    if left.min_depth == m && right.min_depth == m {
+        let (Some((d1, mk1)), Some((d2, mk2))) = (left.list_run.uniform, right.list_run.uniform)
+        else {
+            return ListRun::default();
+        };
+        if d1 != m || d2 != m || mk1 != mk2 || border < m {
+            return ListRun::default();
+        }
+        let lr = left.list_run;
+        let rr = right.list_run;
+        let middle_loose = if border == m {
+            lr.right_tail_blank
+        } else {
+            lr.right_open_loose || rr.left_open_loose || (lr.right_open_blank && rr.left_open_block)
+        };
+        let (has_closed_end, last_rel_end) = if rr.has_closed_end {
+            (true, left.bytes + rr.last_rel_end)
+        } else {
+            (lr.has_closed_end, lr.last_rel_end)
+        };
+        return ListRun {
+            uniform: Some((m, mk1)),
+            left_open_block: lr.left_open_block,
+            left_open_loose: lr.left_open_loose,
+            internal_loose: lr.internal_loose || rr.internal_loose || middle_loose,
+            right_tail_blank: rr.right_tail_blank,
+            right_open_blank: rr.right_open_blank,
+            right_open_loose: rr.right_open_loose,
+            has_closed_end,
+            last_rel_end,
+        };
+    }
+
+    if left.min_depth == m {
+        // `right.min_depth > m`, so `right` remains inside `left`'s unclosed `ListItem` at `m`.
+        let Some((d1, _)) = left.list_run.uniform else {
+            return ListRun::default();
+        };
+        if d1 != m || border <= m {
+            return ListRun::default();
+        }
+        let mut out = left.list_run;
+        if right.min_depth == m.saturating_add(1) {
+            let ib = right.item_body;
+            out.right_open_loose =
+                out.right_open_loose || ib.local_loose || (out.right_open_blank && ib.has_block);
+            out.right_open_blank |= ib.has_blank;
+        }
+        return out;
+    }
+
+    // `left.min_depth > m && right.min_depth == m`, so `left` precedes `right`'s left-open `ListItem` close at `m`.
+    let Some((d2, _)) = right.list_run.uniform else {
         return ListRun::default();
     };
-    if d1 != d2 || m1 != m2 || l_exit != d1 || r_entry != d1 {
+    if d2 != m || border <= m {
         return ListRun::default();
     }
-    ListRun {
-        uniform: Some((d1, m1)),
-        has_loose: left.has_loose || right.has_loose || left.tail_blank,
-        tail_blank: right.tail_blank,
+    let mut out = right.list_run;
+    if left.min_depth == m.saturating_add(1) {
+        let ib = left.item_body;
+        out.left_open_loose =
+            ib.local_loose || out.left_open_loose || (ib.has_blank && out.left_open_block);
+        out.left_open_block |= ib.has_block;
     }
+    if out.has_closed_end {
+        out.last_rel_end += left.bytes;
+    }
+    out
 }
 
 fn compute_tile_item_body(
     entry_state: &CheckpointState,
-    d_in: usize,
-    d_out: usize,
     kept_depth: usize,
     items: &[TileItem],
 ) -> ItemBodyRun {
-    if kept_depth == 0 || d_in != kept_depth || d_out != kept_depth {
+    if kept_depth == 0 {
         return ItemBodyRun::default();
     }
     let parent_idx = kept_depth - 1;
@@ -981,7 +1320,6 @@ fn compute_tile_item_body(
         {
             if *item_depth == parent_idx {
                 return ItemBodyRun {
-                    uniform_item_depth: Some(clamp_depth(parent_idx)),
                     local_loose: *local_loose,
                     has_block: *has_block,
                     has_blank: *has_blank,
@@ -992,18 +1330,29 @@ fn compute_tile_item_body(
     ItemBodyRun::default()
 }
 
-fn combine_item_body(left: ItemBodyRun, right: ItemBodyRun) -> ItemBodyRun {
-    let (Some(d1), Some(d2)) = (left.uniform_item_depth, right.uniform_item_depth) else {
-        return ItemBodyRun::default();
-    };
-    if d1 != d2 {
+fn combine_item_body(
+    left: ItemBodyRun,
+    m_left: u16,
+    right: ItemBodyRun,
+    m_right: u16,
+) -> ItemBodyRun {
+    let m = m_left.min(m_right);
+    if m == 0 {
         return ItemBodyRun::default();
     }
-    ItemBodyRun {
-        uniform_item_depth: Some(d1),
-        local_loose: left.local_loose || right.local_loose || (left.has_blank && right.has_block),
-        has_block: left.has_block || right.has_block,
-        has_blank: left.has_blank || right.has_blank,
+    if m_left == m && m_right == m {
+        return ItemBodyRun {
+            local_loose: left.local_loose
+                || right.local_loose
+                || (left.has_blank && right.has_block),
+            has_block: left.has_block || right.has_block,
+            has_blank: left.has_blank || right.has_blank,
+        };
+    }
+    if m_left == m {
+        left
+    } else {
+        right
     }
 }
 
@@ -1167,6 +1516,62 @@ impl BlockTree {
                         rem -= 1;
                         byte_off += rec.tile_bytes;
                     }
+                }
+            }
+        }
+        None
+    }
+
+    /// Find `(tile_idx, tile_start_byte, rec)` matching `aim` in `O(log B)` using monotonic `OrderKey` order.
+    #[must_use]
+    pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<BlockRecord>)> {
+        let mut tile_off = 0usize;
+        let mut byte_off = 0usize;
+        for n2 in &self.roots {
+            let last2 = n2
+                .items
+                .last()
+                .and_then(|n1| n1.items.last())
+                .and_then(|lf| lf.items.last())?;
+            if *aim > last2.order_key {
+                tile_off += n2.stats.tiles;
+                byte_off += n2.stats.bytes;
+                continue;
+            }
+            for n1 in &n2.items {
+                let last1 = n1.items.last().and_then(|lf| lf.items.last())?;
+                if *aim > last1.order_key {
+                    tile_off += n1.stats.tiles;
+                    byte_off += n1.stats.bytes;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let last0 = leaf.items.last()?;
+                    if *aim > last0.order_key {
+                        tile_off += leaf.stats.tiles;
+                        byte_off += leaf.stats.bytes;
+                        continue;
+                    }
+                    let mut lo = 0usize;
+                    let mut hi = leaf.items.len();
+                    let mut found_pos = None;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let ord = leaf.items[mid].order_key.cmp(aim);
+                        if ord == core::cmp::Ordering::Less {
+                            lo = mid + 1;
+                        } else if ord == core::cmp::Ordering::Equal {
+                            found_pos = Some(mid);
+                            break;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let pos = found_pos?;
+                    for rec in &leaf.items[..pos] {
+                        byte_off += rec.tile_bytes;
+                    }
+                    return Some((tile_off + pos, byte_off, &leaf.items[pos]));
                 }
             }
         }
@@ -1541,6 +1946,90 @@ impl BlockTree {
                         st = TopRight::DefList;
                         q = None;
                     }
+                    TileNode::TableStart { rel_span, rows, .. } => {
+                        if active_mode != TopScanMode::None {
+                            return Some(Bounds::new(found_start, found_end.max(found_start)));
+                        }
+                        let last_r = rows
+                            .last()
+                            .map_or(rel_span.end, Node::end)
+                            .max(rel_span.end);
+                        if skipped == local_skip {
+                            found_start = head_byte + rel_span.start;
+                            found_end = head_byte + last_r;
+                            active_mode = TopScanMode::ClosedTable;
+                        } else {
+                            skipped += 1;
+                        }
+                        st = TopRight::Table;
+                        q = None;
+                    }
+                    TileNode::TableRow { node } => {
+                        if fuses_at_border(st, q, TopLeft::TableRow) {
+                            if active_mode != TopScanMode::None {
+                                found_end = found_end.max(head_byte + node.span.end);
+                            }
+                        } else {
+                            if active_mode != TopScanMode::None {
+                                return Some(Bounds::new(found_start, found_end.max(found_start)));
+                            }
+                            if skipped == local_skip {
+                                found_start = head_byte + node.span.start;
+                                found_end = head_byte + node.span.end;
+                                active_mode = TopScanMode::ClosedTable;
+                            } else {
+                                skipped += 1;
+                            }
+                        }
+                        st = TopRight::Table;
+                        q = None;
+                    }
+                    TileNode::CodeFencedStart {
+                        rel_span, finishes, ..
+                    } => {
+                        if active_mode != TopScanMode::None {
+                            return Some(Bounds::new(found_start, found_end.max(found_start)));
+                        }
+                        if skipped == local_skip {
+                            found_start = head_byte + rel_span.start;
+                            found_end = head_byte + rel_span.end;
+                            active_mode = if *finishes {
+                                TopScanMode::Done
+                            } else {
+                                TopScanMode::OpenCode
+                            };
+                        } else {
+                            skipped += 1;
+                        }
+                        st = if *finishes {
+                            TopRight::Plain
+                        } else {
+                            TopRight::OpenCode
+                        };
+                        q = None;
+                    }
+                    TileNode::CodeFencedPiece {
+                        rel_end, finishes, ..
+                    } => {
+                        if fuses_at_border(st, q, TopLeft::CodePiece) {
+                            if active_mode != TopScanMode::None {
+                                if let Some(re) = rel_end {
+                                    found_end = (head_byte + *re).max(found_start);
+                                }
+                                if *finishes {
+                                    active_mode = TopScanMode::Done;
+                                }
+                            }
+                        } else if active_mode != TopScanMode::None {
+                            return Some(Bounds::new(found_start, found_end.max(found_start)));
+                        }
+                        st = if *finishes {
+                            TopRight::Plain
+                        } else {
+                            TopRight::OpenCode
+                        };
+                        q = None;
+                    }
                     TileNode::AnchorLine {
                         rel_id_span,
                         rel_line_span,
@@ -1554,6 +2043,7 @@ impl BlockTree {
                             && matches!(
                                 st,
                                 TopRight::Anchorable
+                                    | TopRight::Table
                                     | TopRight::List {
                                         unanchored: true,
                                         ..
@@ -1636,14 +2126,17 @@ impl BlockTree {
                 cur_byte += n2.stats.bytes;
                 continue;
             }
-            if cur_tile >= from_tile && can_skip_top_subtree(&n2.stats, mode) {
-                if let Some(last_rec_end) = self.subtree_tail_end_n2(n2, cur_byte, mode) {
-                    found_end = found_end.max(last_rec_end);
+            if cur_tile >= from_tile {
+                let prior_mode = mode;
+                if skip_top_subtree(&n2.stats, cur_byte, &mut found_end, &mut mode) {
+                    if let Some(last_rec_end) = self.subtree_tail_end_n2(n2, cur_byte, prior_mode) {
+                        found_end = found_end.max(last_rec_end);
+                    }
+                    prev_quotes = n2.stats.last_tail_quotes;
+                    cur_tile += n2.stats.tiles;
+                    cur_byte += n2.stats.bytes;
+                    continue;
                 }
-                prev_quotes = n2.stats.last_tail_quotes;
-                cur_tile += n2.stats.tiles;
-                cur_byte += n2.stats.bytes;
-                continue;
             }
             for n1 in &n2.items {
                 if cur_tile + n1.stats.tiles <= from_tile {
@@ -1651,14 +2144,19 @@ impl BlockTree {
                     cur_byte += n1.stats.bytes;
                     continue;
                 }
-                if cur_tile >= from_tile && can_skip_top_subtree(&n1.stats, mode) {
-                    if let Some(last_rec_end) = self.subtree_tail_end_n1(n1, cur_byte, mode) {
-                        found_end = found_end.max(last_rec_end);
+                if cur_tile >= from_tile {
+                    let prior_mode = mode;
+                    if skip_top_subtree(&n1.stats, cur_byte, &mut found_end, &mut mode) {
+                        if let Some(last_rec_end) =
+                            self.subtree_tail_end_n1(n1, cur_byte, prior_mode)
+                        {
+                            found_end = found_end.max(last_rec_end);
+                        }
+                        prev_quotes = n1.stats.last_tail_quotes;
+                        cur_tile += n1.stats.tiles;
+                        cur_byte += n1.stats.bytes;
+                        continue;
                     }
-                    prev_quotes = n1.stats.last_tail_quotes;
-                    cur_tile += n1.stats.tiles;
-                    cur_byte += n1.stats.bytes;
-                    continue;
                 }
                 for leaf in &n1.items {
                     if cur_tile + leaf.stats.tiles <= from_tile {
@@ -1666,15 +2164,19 @@ impl BlockTree {
                         cur_byte += leaf.stats.bytes;
                         continue;
                     }
-                    if cur_tile >= from_tile && can_skip_top_subtree(&leaf.stats, mode) {
-                        if let Some(last_rec_end) = self.subtree_tail_end_leaf(leaf, cur_byte, mode)
-                        {
-                            found_end = found_end.max(last_rec_end);
+                    if cur_tile >= from_tile {
+                        let prior_mode = mode;
+                        if skip_top_subtree(&leaf.stats, cur_byte, &mut found_end, &mut mode) {
+                            if let Some(last_rec_end) =
+                                self.subtree_tail_end_leaf(leaf, cur_byte, prior_mode)
+                            {
+                                found_end = found_end.max(last_rec_end);
+                            }
+                            prev_quotes = leaf.stats.last_tail_quotes;
+                            cur_tile += leaf.stats.tiles;
+                            cur_byte += leaf.stats.bytes;
+                            continue;
                         }
-                        prev_quotes = leaf.stats.last_tail_quotes;
-                        cur_tile += leaf.stats.tiles;
-                        cur_byte += leaf.stats.bytes;
-                        continue;
                     }
                     for rec in &leaf.items {
                         if cur_tile < from_tile {
@@ -1710,6 +2212,12 @@ impl BlockTree {
         n2_byte: usize,
         mode: TopScanMode,
     ) -> Option<usize> {
+        if matches!(
+            mode,
+            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
+        ) {
+            return None;
+        }
         let last_n1 = n2.items.last()?;
         let n1_byte = n2_byte + n2.stats.bytes - last_n1.stats.bytes;
         self.subtree_tail_end_n1(last_n1, n1_byte, mode)
@@ -1721,6 +2229,12 @@ impl BlockTree {
         n1_byte: usize,
         mode: TopScanMode,
     ) -> Option<usize> {
+        if matches!(
+            mode,
+            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
+        ) {
+            return None;
+        }
         let last_leaf = n1.items.last()?;
         let leaf_byte = n1_byte + n1.stats.bytes - last_leaf.stats.bytes;
         self.subtree_tail_end_leaf(last_leaf, leaf_byte, mode)
@@ -1733,232 +2247,71 @@ impl BlockTree {
         mode: TopScanMode,
     ) -> Option<usize> {
         let _ = self;
-        if matches!(mode, TopScanMode::OpenContainer { .. }) {
+        if matches!(
+            mode,
+            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
+        ) {
             return None;
         }
         let last_rec = leaf.items.last()?;
         let rec_byte = leaf_byte + leaf.stats.bytes - last_rec.tile_bytes;
         match mode {
-            TopScanMode::OpenDef { .. } => {
-                // Track latest block end inside open `DefinitionBody`!
-                last_block_end_in_rec(last_rec, rec_byte)
-            }
-            TopScanMode::ClosedList { marker, .. } => {
-                last_list_end_in_rec(last_rec, rec_byte, marker)
-            }
+            TopScanMode::OpenDef { .. } => last_block_end_in_rec(last_rec, rec_byte),
             TopScanMode::ClosedDefList => last_def_end_in_rec(last_rec, rec_byte),
+            TopScanMode::ClosedTable => last_table_end_in_rec(last_rec, rec_byte),
+            TopScanMode::OpenCode => last_code_end_in_rec(last_rec, rec_byte),
             _ => None,
         }
     }
 
-    /// Query the `List` surrounding or containing `tile_idx` in `O(log B)`, if any.
+    /// Query the innermost `List` surrounding or containing `tile_idx` in `O(log B)`, if any.
     #[must_use]
     pub fn outer_list_span(&self, tile_idx: usize) -> Option<OuterListSpan> {
         let (_, center_rec) = self.tile_at(tile_idx)?;
-        // Determine the `(list_depth, marker)` of the innermost enclosing or sibling `List` at `tile_idx`.
         let (list_depth, marker) = find_list_aim(center_rec)?;
-
-        // Scan backward in `O(log B)` to find `first_tile` of this contiguous `List` at `list_depth` with `marker`.
-        let start_tile = self.find_list_first_tile(tile_idx, list_depth, marker);
-        let end_tile = self.find_list_last_tile(tile_idx, list_depth, marker);
-        self.eval_list_range(start_tile, end_tile, list_depth, marker)
+        self.list_span_for_marker(tile_idx, center_rec, list_depth, marker)
     }
 
-    fn find_list_first_tile(&self, from_tile: usize, list_depth: usize, marker: u8) -> usize {
+    /// Query the `List` at explicit container depth `list_depth` surrounding or containing `tile_idx` in `O(log B)`.
+    #[must_use]
+    pub fn list_span_at_depth(&self, tile_idx: usize, list_depth: usize) -> Option<OuterListSpan> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let marker = find_marker_at_depth(center_rec, list_depth)?;
+        self.list_span_for_marker(tile_idx, center_rec, list_depth, marker)
+    }
+
+    fn list_span_for_marker(
+        &self,
+        tile_idx: usize,
+        center_rec: &BlockRecord,
+        list_depth: usize,
+        marker: u8,
+    ) -> Option<OuterListSpan> {
+        let (start_tile, start_item_idx) =
+            self.find_list_start(tile_idx, center_rec, list_depth, marker);
+        self.eval_list_from(start_tile, start_item_idx, list_depth, marker)
+    }
+
+    /// Single-pass reverse `O(log B)` descent finding `(start_tile, start_item_idx)` of `(list_depth, marker)`.
+    fn find_list_start(
+        &self,
+        from_tile: usize,
+        center_rec: &BlockRecord,
+        list_depth: usize,
+        marker: u8,
+    ) -> (usize, usize) {
+        let (broken_left, first_start) = rec_list_first_start(center_rec, list_depth, marker);
+        if broken_left {
+            return (from_tile, first_start.unwrap_or(0));
+        }
+
         let d_u16 = clamp_depth(list_depth);
         let mut cur = from_tile;
-        // First, if `cur` is inside an open `ListItem` (`entry_depth > list_depth`), step back to where that `ListItem` opened!
-        while cur > 0 {
-            let Some((_, rec)) = self.tile_at(cur) else {
-                break;
-            };
-            if rec.entry_state.containers.len() > list_depth {
-                cur = self.prev_depth_reach(cur, d_u16);
-                continue;
-            }
-            break;
+        let mut cur_entry_open = center_rec.entry_state.containers.len() > list_depth;
+        if cur == 0 {
+            return (0, 0);
         }
-        // Now `cur` starts at `entry_depth == list_depth`. Step back across preceding sibling `ListItem`s of `(list_depth, marker)`!
-        loop {
-            if cur == 0 {
-                break;
-            }
-            // Fast skip uniform `(d_u16, marker)` subtrees ending at `cur`!
-            let skipped = self.skip_uniform_list_left(cur, d_u16, marker);
-            if skipped < cur {
-                cur = skipped;
-                continue;
-            }
-            let prev = cur - 1;
-            let Some((_, p_rec)) = self.tile_at(prev) else {
-                break;
-            };
-            if p_rec.exit_state.containers.len() != list_depth || p_rec.kept_depth < list_depth {
-                break;
-            }
-            // Check if `p_rec` ended with a `ListItem` of `marker` at `list_depth`!
-            if rec_ends_with_list_item(p_rec, list_depth, marker) {
-                if p_rec.entry_state.containers.len() > list_depth {
-                    cur = self.prev_depth_reach(prev, d_u16);
-                } else {
-                    cur = prev;
-                }
-                // If `cur` also had an earlier non-list block before that `ListItem` at `list_depth`, stop at `cur`!
-                if let Some((_, c_rec)) = self.tile_at(cur) {
-                    if !rec_is_pure_list_at(c_rec, list_depth, marker) {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        cur
-    }
 
-    fn find_list_last_tile(&self, from_tile: usize, list_depth: usize, marker: u8) -> usize {
-        let d_u16 = clamp_depth(list_depth);
-        let mut cur = from_tile;
-        // Advance to end of current `ListItem` if open past `cur`.
-        while cur + 1 < self.stats.tiles {
-            let Some((_, rec)) = self.tile_at(cur) else {
-                break;
-            };
-            if rec.exit_state.containers.len() > list_depth {
-                cur = self.next_depth_reach(cur + 1, d_u16);
-                continue;
-            }
-            break;
-        }
-        // Advance across subsequent sibling `ListItem`s of `(list_depth, marker)`!
-        loop {
-            if cur + 1 >= self.stats.tiles {
-                break;
-            }
-            if let Some((_, c_rec)) = self.tile_at(cur) {
-                if !rec_ends_with_list_item(c_rec, list_depth, marker) {
-                    break;
-                }
-            }
-            let skipped = self.skip_uniform_list_right(cur + 1, d_u16, marker);
-            if skipped > cur + 1 {
-                cur = skipped - 1;
-                continue;
-            }
-            let next = cur + 1;
-            let Some((_, n_rec)) = self.tile_at(next) else {
-                break;
-            };
-            if n_rec.entry_state.containers.len() != list_depth || n_rec.kept_depth < list_depth {
-                break;
-            }
-            if rec_starts_with_list_item(n_rec, list_depth, marker) {
-                cur = next;
-                while cur + 1 < self.stats.tiles {
-                    let Some((_, r2)) = self.tile_at(cur) else {
-                        break;
-                    };
-                    if r2.exit_state.containers.len() > list_depth {
-                        cur = self.next_depth_reach(cur + 1, d_u16);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some((_, r_end)) = self.tile_at(cur) {
-                    if !rec_is_pure_list_at(r_end, list_depth, marker) {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        cur
-    }
-
-    /// Find the largest tile index `< before_tile` whose `min_depth <= aim_depth` in `O(log B)`.
-    fn prev_depth_reach(&self, before_tile: usize, aim_depth: u16) -> usize {
-        let cap = before_tile.min(self.stats.tiles);
-        let mut found = 0usize;
-        let mut base = 0usize;
-        for n2 in &self.roots {
-            if base >= cap {
-                break;
-            }
-            let end2 = base + n2.stats.tiles;
-            if end2 <= cap && n2.stats.min_depth > aim_depth {
-                base = end2;
-                continue;
-            }
-            for n1 in &n2.items {
-                if base >= cap {
-                    break;
-                }
-                let end1 = base + n1.stats.tiles;
-                if end1 <= cap && n1.stats.min_depth > aim_depth {
-                    base = end1;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    if base >= cap {
-                        break;
-                    }
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= cap && leaf.stats.min_depth > aim_depth {
-                        base = end0;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if base >= cap {
-                            break;
-                        }
-                        if rec.cached_stats.min_depth <= aim_depth {
-                            found = base;
-                        }
-                        base += 1;
-                    }
-                }
-            }
-        }
-        found
-    }
-
-    /// Find the smallest tile index `>= start_tile` whose `min_depth <= aim_depth` in `O(log B)`.
-    fn next_depth_reach(&self, start_tile: usize, aim_depth: u16) -> usize {
-        let mut base = 0usize;
-        for n2 in &self.roots {
-            let end2 = base + n2.stats.tiles;
-            if end2 <= start_tile || n2.stats.min_depth > aim_depth {
-                base = end2;
-                continue;
-            }
-            for n1 in &n2.items {
-                let end1 = base + n1.stats.tiles;
-                if end1 <= start_tile || n1.stats.min_depth > aim_depth {
-                    base = end1;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= start_tile || leaf.stats.min_depth > aim_depth {
-                        base = end0;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if base >= start_tile && rec.cached_stats.min_depth <= aim_depth {
-                            return base;
-                        }
-                        base += 1;
-                    }
-                }
-            }
-        }
-        self.stats.tiles.saturating_sub(1)
-    }
-
-    fn skip_uniform_list_left(&self, before_tile: usize, depth: u16, marker: u8) -> usize {
-        let mut cur = before_tile;
-        // Walk subtrees in reverse to jump whole uniform `(depth, marker)` chunks ending at `cur`.
         let mut total = self.stats.tiles;
         for n2 in self.roots.iter().rev() {
             let start2 = total - n2.stats.tiles;
@@ -1966,9 +2319,12 @@ impl BlockTree {
                 total = start2;
                 continue;
             }
-            if total == cur && n2.stats.list_run.uniform == Some((depth, marker)) {
+            if total == cur && can_skip_list_left(&n2.stats, d_u16, marker, &mut cur_entry_open) {
                 cur = start2;
                 total = start2;
+                if cur == 0 {
+                    return (0, 0);
+                }
                 continue;
             }
             let mut t1 = total;
@@ -1978,9 +2334,12 @@ impl BlockTree {
                     t1 = start1;
                     continue;
                 }
-                if t1 == cur && n1.stats.list_run.uniform == Some((depth, marker)) {
+                if t1 == cur && can_skip_list_left(&n1.stats, d_u16, marker, &mut cur_entry_open) {
                     cur = start1;
                     t1 = start1;
+                    if cur == 0 {
+                        return (0, 0);
+                    }
                     continue;
                 }
                 let mut t0 = t1;
@@ -1990,80 +2349,94 @@ impl BlockTree {
                         t0 = start0;
                         continue;
                     }
-                    if t0 == cur && leaf.stats.list_run.uniform == Some((depth, marker)) {
+                    if t0 == cur
+                        && can_skip_list_left(&leaf.stats, d_u16, marker, &mut cur_entry_open)
+                    {
                         cur = start0;
                         t0 = start0;
+                        if cur == 0 {
+                            return (0, 0);
+                        }
                         continue;
                     }
-                    return cur;
+                    let mut r_idx = t0;
+                    for rec in leaf.items.iter().rev() {
+                        r_idx -= 1;
+                        if r_idx >= cur {
+                            continue;
+                        }
+                        if cur_entry_open {
+                            if rec.kept_depth > list_depth {
+                                cur = r_idx;
+                                cur_entry_open = true;
+                                continue;
+                            }
+                            let (r_broken, r_start) =
+                                rec_list_suffix_start(rec, list_depth, marker);
+                            if r_broken {
+                                return (r_idx, r_start.unwrap_or(0));
+                            }
+                            cur = r_idx;
+                            cur_entry_open = rec.entry_state.containers.len() > list_depth;
+                        } else {
+                            if rec.exit_state.containers.len() != list_depth {
+                                return (cur, 0);
+                            }
+                            if rec.rel_items.is_empty() {
+                                if rec.kept_depth < list_depth {
+                                    return (cur, 0);
+                                }
+                                cur = r_idx;
+                                cur_entry_open = rec.entry_state.containers.len() > list_depth;
+                                continue;
+                            }
+                            if !rec_ends_with_list_item(rec, list_depth, marker) {
+                                return (cur, 0);
+                            }
+                            let (r_broken, r_start) =
+                                rec_list_suffix_start(rec, list_depth, marker);
+                            if r_broken {
+                                return match r_start {
+                                    Some(idx) => (r_idx, idx),
+                                    None => (cur, 0),
+                                };
+                            }
+                            cur = r_idx;
+                            cur_entry_open = rec.entry_state.containers.len() > list_depth;
+                        }
+                    }
+                    t0 = start0;
                 }
+                t1 = start1;
             }
             total = start2;
         }
-        cur
+        (cur, 0)
     }
 
-    fn skip_uniform_list_right(&self, from_tile: usize, depth: u16, marker: u8) -> usize {
-        let mut cur = from_tile;
-        let mut base = 0usize;
-        for n2 in &self.roots {
-            let end2 = base + n2.stats.tiles;
-            if end2 <= cur {
-                base = end2;
-                continue;
-            }
-            if base == cur && n2.stats.list_run.uniform == Some((depth, marker)) {
-                cur = end2;
-                base = end2;
-                continue;
-            }
-            for n1 in &n2.items {
-                let end1 = base + n1.stats.tiles;
-                if end1 <= cur {
-                    base = end1;
-                    continue;
-                }
-                if base == cur && n1.stats.list_run.uniform == Some((depth, marker)) {
-                    cur = end1;
-                    base = end1;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= cur {
-                        base = end0;
-                        continue;
-                    }
-                    if base == cur && leaf.stats.list_run.uniform == Some((depth, marker)) {
-                        cur = end0;
-                        base = end0;
-                        continue;
-                    }
-                    return cur;
-                }
-            }
-        }
-        cur
-    }
-
+    /// Single-pass forward `O(log B)` evaluation from `(start_tile, start_item_idx)` to the end of the `List`.
     #[allow(clippy::too_many_lines)]
-    fn eval_list_range(
+    fn eval_list_from(
         &self,
         start_tile: usize,
-        end_tile: usize,
+        start_item_idx: usize,
         list_depth: usize,
         marker: u8,
     ) -> Option<OuterListSpan> {
         let d_u16 = clamp_depth(list_depth);
-        let mut head_owner: Option<OwnerId> = None;
-        let mut list_start = 0usize;
-        let mut list_end = 0usize;
-        let mut loose = false;
-        let mut last_tail_blank = false;
-        let mut open_item_seen_blank = false;
-        let mut open_item_loose = false;
-        let mut in_open_item = false;
-        let mut started = false;
+        let mut st = ListEvalState {
+            head_owner: None,
+            list_start: 0,
+            list_end: 0,
+            last_tile: start_tile,
+            loose: false,
+            last_tail_blank: false,
+            open_item_blank: false,
+            open_item_loose: false,
+            in_open_item: false,
+            prev_quotes: None,
+            started: false,
+        };
 
         let mut base = 0usize;
         let mut byte_pos = 0usize;
@@ -2075,34 +2448,10 @@ impl BlockTree {
                 byte_pos += n2.stats.bytes;
                 continue;
             }
-            if base > end_tile {
-                break;
-            }
-            if started
-                && base >= start_tile
-                && end2 <= end_tile
-                && !in_open_item
-                && n2.stats.list_run.uniform == Some((d_u16, marker))
+            if st.started
+                && base > start_tile
+                && skip_list_eval(&n2.stats, byte_pos, end2, d_u16, marker, &mut st)
             {
-                loose |= last_tail_blank || n2.stats.list_run.has_loose;
-                last_tail_blank = n2.stats.list_run.tail_blank;
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            if started
-                && base >= start_tile
-                && end2 <= end_tile
-                && in_open_item
-                && n2.stats.item_body.uniform_item_depth == Some(d_u16)
-            {
-                let ib = n2.stats.item_body;
-                if ib.local_loose || (open_item_seen_blank && ib.has_block) {
-                    open_item_loose = true;
-                }
-                if ib.has_blank {
-                    open_item_seen_blank = true;
-                }
                 base = end2;
                 byte_pos += n2.stats.bytes;
                 continue;
@@ -2114,34 +2463,10 @@ impl BlockTree {
                     byte_pos += n1.stats.bytes;
                     continue;
                 }
-                if base > end_tile {
-                    break;
-                }
-                if started
-                    && base >= start_tile
-                    && end1 <= end_tile
-                    && !in_open_item
-                    && n1.stats.list_run.uniform == Some((d_u16, marker))
+                if st.started
+                    && base > start_tile
+                    && skip_list_eval(&n1.stats, byte_pos, end1, d_u16, marker, &mut st)
                 {
-                    loose |= last_tail_blank || n1.stats.list_run.has_loose;
-                    last_tail_blank = n1.stats.list_run.tail_blank;
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                if started
-                    && base >= start_tile
-                    && end1 <= end_tile
-                    && in_open_item
-                    && n1.stats.item_body.uniform_item_depth == Some(d_u16)
-                {
-                    let ib = n1.stats.item_body;
-                    if ib.local_loose || (open_item_seen_blank && ib.has_block) {
-                        open_item_loose = true;
-                    }
-                    if ib.has_blank {
-                        open_item_seen_blank = true;
-                    }
                     base = end1;
                     byte_pos += n1.stats.bytes;
                     continue;
@@ -2153,34 +2478,10 @@ impl BlockTree {
                         byte_pos += leaf.stats.bytes;
                         continue;
                     }
-                    if base > end_tile {
-                        break;
-                    }
-                    if started
-                        && base >= start_tile
-                        && end0 <= end_tile
-                        && !in_open_item
-                        && leaf.stats.list_run.uniform == Some((d_u16, marker))
+                    if st.started
+                        && base > start_tile
+                        && skip_list_eval(&leaf.stats, byte_pos, end0, d_u16, marker, &mut st)
                     {
-                        loose |= last_tail_blank || leaf.stats.list_run.has_loose;
-                        last_tail_blank = leaf.stats.list_run.tail_blank;
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    if started
-                        && base >= start_tile
-                        && end0 <= end_tile
-                        && in_open_item
-                        && leaf.stats.item_body.uniform_item_depth == Some(d_u16)
-                    {
-                        let ib = leaf.stats.item_body;
-                        if ib.local_loose || (open_item_seen_blank && ib.has_block) {
-                            open_item_loose = true;
-                        }
-                        if ib.has_blank {
-                            open_item_seen_blank = true;
-                        }
                         base = end0;
                         byte_pos += leaf.stats.bytes;
                         continue;
@@ -2191,128 +2492,15 @@ impl BlockTree {
                             byte_pos += rec.tile_bytes;
                             continue;
                         }
-                        if base > end_tile {
-                            break;
-                        }
-                        let mut cur_d = rec.entry_state.containers.len();
-                        for item in rec.rel_items.iter() {
-                            match item {
-                                TileItem::Open(oh) => {
-                                    if cur_d == list_depth {
-                                        if let OpenHead::ListItem {
-                                            rel_start,
-                                            marker: m,
-                                            ..
-                                        } = oh
-                                        {
-                                            if *m == marker {
-                                                if started {
-                                                    loose |= last_tail_blank;
-                                                } else {
-                                                    started = true;
-                                                    head_owner = Some(rec.owner_id);
-                                                    list_start = byte_pos + *rel_start;
-                                                    list_end = list_start;
-                                                }
-                                                in_open_item = true;
-                                                open_item_seen_blank = false;
-                                                open_item_loose = false;
-                                            } else if started {
-                                                return head_owner.map(|ho| OuterListSpan {
-                                                    head_owner: ho,
-                                                    start_tile,
-                                                    end_tile: base,
-                                                    span: Bounds::new(list_start, list_end),
-                                                    tight: !loose,
-                                                });
-                                            }
-                                        } else if started {
-                                            return head_owner.map(|ho| OuterListSpan {
-                                                head_owner: ho,
-                                                start_tile,
-                                                end_tile: base,
-                                                span: Bounds::new(list_start, list_end),
-                                                tight: !loose,
-                                            });
-                                        }
-                                    }
-                                    cur_d += 1;
-                                }
-                                TileItem::ItemStep {
-                                    item_depth,
-                                    local_loose,
-                                    has_block,
-                                    has_blank,
-                                } => {
-                                    if in_open_item && *item_depth == list_depth {
-                                        if *local_loose || (open_item_seen_blank && *has_block) {
-                                            open_item_loose = true;
-                                        }
-                                        if *has_blank {
-                                            open_item_seen_blank = true;
-                                        }
-                                    }
-                                }
-                                TileItem::Close(ct) => {
-                                    cur_d = cur_d.saturating_sub(1);
-                                    if in_open_item && cur_d == list_depth {
-                                        if let CloseTail::ListItem {
-                                            rel_item_end,
-                                            rel_list_end,
-                                            tail_blank,
-                                        } = ct
-                                        {
-                                            loose |= open_item_loose;
-                                            last_tail_blank = *tail_blank;
-                                            list_end = (byte_pos + *rel_item_end)
-                                                .max(byte_pos + *rel_list_end);
-                                            in_open_item = false;
-                                        }
-                                    } else if started && cur_d < list_depth {
-                                        return head_owner.map(|ho| OuterListSpan {
-                                            head_owner: ho,
-                                            start_tile,
-                                            end_tile: base,
-                                            span: Bounds::new(list_start, list_end),
-                                            tight: !loose,
-                                        });
-                                    }
-                                }
-                                TileItem::Node(tn) if cur_d == list_depth => match tn {
-                                    TileNode::ListItem {
-                                        marker: m,
-                                        item_loose,
-                                        tail_blank,
-                                        rel_list_end,
-                                        node,
-                                        ..
-                                    } if *m == marker => {
-                                        if started {
-                                            loose |= last_tail_blank || *item_loose;
-                                        } else {
-                                            started = true;
-                                            head_owner = Some(rec.owner_id);
-                                            list_start = byte_pos + node.span.start;
-                                            loose = *item_loose;
-                                        }
-                                        last_tail_blank = *tail_blank;
-                                        list_end = (byte_pos + node.span.end)
-                                            .max(byte_pos + *rel_list_end);
-                                    }
-                                    _ => {
-                                        if started {
-                                            return head_owner.map(|ho| OuterListSpan {
-                                                head_owner: ho,
-                                                start_tile,
-                                                end_tile: base,
-                                                span: Bounds::new(list_start, list_end),
-                                                tight: !loose,
-                                            });
-                                        }
-                                    }
-                                },
-                                TileItem::Node(_) => {}
-                            }
+                        let skip_items = if base == start_tile {
+                            start_item_idx
+                        } else {
+                            0
+                        };
+                        if !advance_list_eval_rec(
+                            rec, base, byte_pos, skip_items, list_depth, marker, &mut st,
+                        ) {
+                            return st.finish(start_tile);
                         }
                         base += 1;
                         byte_pos += rec.tile_bytes;
@@ -2321,20 +2509,503 @@ impl BlockTree {
             }
         }
 
-        // If `end_tile` ended with uniform skipped subtrees, refine `list_end` on `end_tile`!
-        if let Some((e_byte, e_rec)) = self.tile_at(end_tile) {
-            if let Some(tail_e) = last_list_end_in_rec(e_rec, e_byte, marker) {
-                list_end = list_end.max(tail_e);
+        st.finish(start_tile)
+    }
+
+    /// Query the enclosing multi-tile `CodeFenced` block around `tile_idx` in `O(log B)`, if any.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn outer_code_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let (start_tile, code_depth) = if matches!(center_rec.entry_state.flow, FlowState::Fence(_))
+        {
+            let d = center_rec.entry_state.containers.len();
+            let s = self.find_code_start_tile(tile_idx, clamp_depth(d));
+            (s, d)
+        } else if matches!(center_rec.exit_state.flow, FlowState::Fence(_)) {
+            (tile_idx, center_rec.exit_state.containers.len())
+        } else {
+            return None;
+        };
+
+        let d_u16 = clamp_depth(code_depth);
+        let mut head_owner: Option<OwnerId> = None;
+        let mut code_start = 0usize;
+        let mut code_end = 0usize;
+        let mut end_tile = start_tile;
+        let mut started = false;
+        let mut base = 0usize;
+        let mut byte_pos = 0usize;
+
+        for n2 in &self.roots {
+            let end2 = base + n2.stats.tiles;
+            if end2 <= start_tile {
+                base = end2;
+                byte_pos += n2.stats.bytes;
+                continue;
+            }
+            if started && base > start_tile && n2.stats.all_open_code && n2.stats.min_depth == d_u16
+            {
+                if let Some(re) = self.subtree_tail_end_n2(n2, byte_pos, TopScanMode::OpenCode) {
+                    code_end = re.max(code_start);
+                }
+                end_tile = end2 - 1;
+                base = end2;
+                byte_pos += n2.stats.bytes;
+                continue;
+            }
+            for n1 in &n2.items {
+                let end1 = base + n1.stats.tiles;
+                if end1 <= start_tile {
+                    base = end1;
+                    byte_pos += n1.stats.bytes;
+                    continue;
+                }
+                if started
+                    && base > start_tile
+                    && n1.stats.all_open_code
+                    && n1.stats.min_depth == d_u16
+                {
+                    if let Some(re) = self.subtree_tail_end_n1(n1, byte_pos, TopScanMode::OpenCode)
+                    {
+                        code_end = re.max(code_start);
+                    }
+                    end_tile = end1 - 1;
+                    base = end1;
+                    byte_pos += n1.stats.bytes;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let end0 = base + leaf.stats.tiles;
+                    if end0 <= start_tile {
+                        base = end0;
+                        byte_pos += leaf.stats.bytes;
+                        continue;
+                    }
+                    if started
+                        && base > start_tile
+                        && leaf.stats.all_open_code
+                        && leaf.stats.min_depth == d_u16
+                    {
+                        if let Some(re) =
+                            self.subtree_tail_end_leaf(leaf, byte_pos, TopScanMode::OpenCode)
+                        {
+                            code_end = re.max(code_start);
+                        }
+                        end_tile = end0 - 1;
+                        base = end0;
+                        byte_pos += leaf.stats.bytes;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        if base < start_tile {
+                            base += 1;
+                            byte_pos += rec.tile_bytes;
+                            continue;
+                        }
+                        if base == start_tile {
+                            let mut cur_d = rec.entry_state.containers.len();
+                            for item in rec.rel_items.iter() {
+                                match item {
+                                    TileItem::Open(_) => cur_d += 1,
+                                    TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+                                    TileItem::Node(TileNode::CodeFencedStart {
+                                        rel_span,
+                                        finishes: false,
+                                        ..
+                                    }) if cur_d == code_depth => {
+                                        head_owner = Some(rec.owner_id);
+                                        code_start = byte_pos + rel_span.start;
+                                        code_end = byte_pos + rel_span.end;
+                                        started = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !started {
+                                return None;
+                            }
+                        } else {
+                            let mut cur_d = rec.entry_state.containers.len();
+                            for item in rec.rel_items.iter() {
+                                match item {
+                                    TileItem::Open(_) => cur_d += 1,
+                                    TileItem::Close(_) => {
+                                        cur_d = cur_d.saturating_sub(1);
+                                        if cur_d < code_depth {
+                                            return head_owner.map(|ho| {
+                                                (
+                                                    ho,
+                                                    start_tile,
+                                                    end_tile,
+                                                    Bounds::new(code_start, code_end),
+                                                )
+                                            });
+                                        }
+                                    }
+                                    TileItem::Node(TileNode::CodeFencedPiece {
+                                        rel_end,
+                                        finishes,
+                                        ..
+                                    }) if cur_d == code_depth => {
+                                        end_tile = base;
+                                        if let Some(re) = rel_end {
+                                            code_end = (byte_pos + *re).max(code_start);
+                                        }
+                                        if *finishes {
+                                            return head_owner.map(|ho| {
+                                                (
+                                                    ho,
+                                                    start_tile,
+                                                    end_tile,
+                                                    Bounds::new(code_start, code_end),
+                                                )
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        base += 1;
+                        byte_pos += rec.tile_bytes;
+                    }
+                }
             }
         }
+        head_owner.map(|ho| (ho, start_tile, end_tile, Bounds::new(code_start, code_end)))
+    }
 
-        head_owner.map(|ho| OuterListSpan {
-            head_owner: ho,
-            start_tile,
-            end_tile,
-            span: Bounds::new(list_start, list_end.max(list_start)),
-            tight: !loose,
-        })
+    fn find_code_start_tile(&self, from_tile: usize, d_u16: u16) -> usize {
+        let mut cur = from_tile;
+        let mut total = self.stats.tiles;
+        for n2 in self.roots.iter().rev() {
+            let start2 = total - n2.stats.tiles;
+            if start2 >= cur {
+                total = start2;
+                continue;
+            }
+            if total == cur && n2.stats.all_open_code && n2.stats.min_depth == d_u16 {
+                cur = start2;
+                total = start2;
+                continue;
+            }
+            let mut t1 = total;
+            for n1 in n2.items.iter().rev() {
+                let start1 = t1 - n1.stats.tiles;
+                if start1 >= cur {
+                    t1 = start1;
+                    continue;
+                }
+                if t1 == cur && n1.stats.all_open_code && n1.stats.min_depth == d_u16 {
+                    cur = start1;
+                    t1 = start1;
+                    continue;
+                }
+                let mut t0 = t1;
+                for leaf in n1.items.iter().rev() {
+                    let start0 = t0 - leaf.stats.tiles;
+                    if start0 >= cur {
+                        t0 = start0;
+                        continue;
+                    }
+                    if t0 == cur && leaf.stats.all_open_code && leaf.stats.min_depth == d_u16 {
+                        cur = start0;
+                        t0 = start0;
+                        continue;
+                    }
+                    let mut r_idx = t0;
+                    for rec in leaf.items.iter().rev() {
+                        r_idx -= 1;
+                        if r_idx >= cur {
+                            continue;
+                        }
+                        if matches!(rec.entry_state.flow, FlowState::Fence(_))
+                            && rec.kept_depth == usize::from(d_u16)
+                            && matches!(rec.exit_state.flow, FlowState::Fence(_))
+                            && !rec.rel_items.iter().any(|it| {
+                                matches!(it, TileItem::Node(TileNode::CodeFencedStart { .. }))
+                            })
+                        {
+                            cur = r_idx;
+                        } else {
+                            return r_idx;
+                        }
+                    }
+                    t0 = start0;
+                }
+                t1 = start1;
+            }
+            total = start2;
+        }
+        cur.saturating_sub(1)
+    }
+
+    /// Query the enclosing multi-tile `Table`'s `(head_tile, head_owner, columns)` around `tile_idx` in `O(log B)`.
+    #[must_use]
+    pub fn table_head_at(&self, tile_idx: usize) -> Option<(usize, OwnerId, &[Flow])> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let (head_tile, table_depth) =
+            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
+                let d = center_rec.entry_state.containers.len();
+                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
+            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
+                (tile_idx, center_rec.exit_state.containers.len())
+            } else {
+                return None;
+            };
+        let (_, head_rec) = self.tile_at(head_tile)?;
+        let mut cur_d = head_rec.entry_state.containers.len();
+        let mut cols_found: Option<&[Flow]> = None;
+        for item in head_rec.rel_items.iter() {
+            match item {
+                TileItem::Open(_) => cur_d += 1,
+                TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+                TileItem::Node(TileNode::TableStart { columns, .. }) if cur_d == table_depth => {
+                    cols_found = Some(columns.as_slice());
+                }
+                _ => {}
+            }
+        }
+        cols_found.map(|cols| (head_tile, head_rec.owner_id, cols))
+    }
+
+    fn find_table_start_tile(&self, from_tile: usize, d_u16: u16) -> usize {
+        let mut cur = from_tile;
+        let mut total = self.stats.tiles;
+        for n2 in self.roots.iter().rev() {
+            let start2 = total - n2.stats.tiles;
+            if start2 >= cur {
+                total = start2;
+                continue;
+            }
+            if total == cur && n2.stats.all_table_rows && n2.stats.min_depth == d_u16 {
+                cur = start2;
+                total = start2;
+                continue;
+            }
+            let mut t1 = total;
+            for n1 in n2.items.iter().rev() {
+                let start1 = t1 - n1.stats.tiles;
+                if start1 >= cur {
+                    t1 = start1;
+                    continue;
+                }
+                if t1 == cur && n1.stats.all_table_rows && n1.stats.min_depth == d_u16 {
+                    cur = start1;
+                    t1 = start1;
+                    continue;
+                }
+                let mut t0 = t1;
+                for leaf in n1.items.iter().rev() {
+                    let start0 = t0 - leaf.stats.tiles;
+                    if start0 >= cur {
+                        t0 = start0;
+                        continue;
+                    }
+                    if t0 == cur && leaf.stats.all_table_rows && leaf.stats.min_depth == d_u16 {
+                        cur = start0;
+                        t0 = start0;
+                        continue;
+                    }
+                    let mut r_idx = t0;
+                    for rec in leaf.items.iter().rev() {
+                        r_idx -= 1;
+                        if r_idx >= cur {
+                            continue;
+                        }
+                        if matches!(rec.entry_state.flow, FlowState::Table { .. })
+                            && rec.kept_depth == usize::from(d_u16)
+                            && matches!(rec.exit_state.flow, FlowState::Table { .. })
+                            && !rec
+                                .rel_items
+                                .iter()
+                                .any(|it| matches!(it, TileItem::Node(TileNode::TableStart { .. })))
+                        {
+                            cur = r_idx;
+                        } else {
+                            return r_idx;
+                        }
+                    }
+                    t0 = start0;
+                }
+                t1 = start1;
+            }
+            total = start2;
+        }
+        cur.saturating_sub(1)
+    }
+
+    /// Query the full span of a multi-tile `Table` around `tile_idx` in `O(log B)`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn outer_table_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
+        let (_, center_rec) = self.tile_at(tile_idx)?;
+        let (head_tile, table_depth) =
+            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
+                let d = center_rec.entry_state.containers.len();
+                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
+            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
+                (tile_idx, center_rec.exit_state.containers.len())
+            } else {
+                return None;
+            };
+        let d_u16 = clamp_depth(table_depth);
+
+        let mut head_owner: Option<OwnerId> = None;
+        let mut t_start = 0usize;
+        let mut t_end = 0usize;
+        let mut end_tile = head_tile;
+        let mut prev_quotes: Option<u16> = None;
+        let mut started = false;
+        let mut base = 0usize;
+        let mut byte_pos = 0usize;
+
+        for n2 in &self.roots {
+            let end2 = base + n2.stats.tiles;
+            if end2 <= head_tile {
+                base = end2;
+                byte_pos += n2.stats.bytes;
+                continue;
+            }
+            if started && base > head_tile && n2.stats.all_table_rows && n2.stats.min_depth == d_u16
+            {
+                if let Some(re) = self.subtree_tail_end_n2(n2, byte_pos, TopScanMode::ClosedTable) {
+                    t_end = t_end.max(re);
+                }
+                prev_quotes = n2.stats.last_tail_quotes;
+                end_tile = end2 - 1;
+                base = end2;
+                byte_pos += n2.stats.bytes;
+                continue;
+            }
+            for n1 in &n2.items {
+                let end1 = base + n1.stats.tiles;
+                if end1 <= head_tile {
+                    base = end1;
+                    byte_pos += n1.stats.bytes;
+                    continue;
+                }
+                if started
+                    && base > head_tile
+                    && n1.stats.all_table_rows
+                    && n1.stats.min_depth == d_u16
+                {
+                    if let Some(re) =
+                        self.subtree_tail_end_n1(n1, byte_pos, TopScanMode::ClosedTable)
+                    {
+                        t_end = t_end.max(re);
+                    }
+                    prev_quotes = n1.stats.last_tail_quotes;
+                    end_tile = end1 - 1;
+                    base = end1;
+                    byte_pos += n1.stats.bytes;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let end0 = base + leaf.stats.tiles;
+                    if end0 <= head_tile {
+                        base = end0;
+                        byte_pos += leaf.stats.bytes;
+                        continue;
+                    }
+                    if started
+                        && base > head_tile
+                        && leaf.stats.all_table_rows
+                        && leaf.stats.min_depth == d_u16
+                    {
+                        if let Some(re) =
+                            self.subtree_tail_end_leaf(leaf, byte_pos, TopScanMode::ClosedTable)
+                        {
+                            t_end = t_end.max(re);
+                        }
+                        prev_quotes = leaf.stats.last_tail_quotes;
+                        end_tile = end0 - 1;
+                        base = end0;
+                        byte_pos += leaf.stats.bytes;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        if base < head_tile {
+                            base += 1;
+                            byte_pos += rec.tile_bytes;
+                            continue;
+                        }
+                        if base == head_tile {
+                            let mut cur_d = rec.entry_state.containers.len();
+                            for item in rec.rel_items.iter() {
+                                match item {
+                                    TileItem::Open(_) => cur_d += 1,
+                                    TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+                                    TileItem::Node(TileNode::TableStart {
+                                        rel_span, rows, ..
+                                    }) if cur_d == table_depth => {
+                                        let r_end = rows
+                                            .last()
+                                            .map_or(rel_span.end, Node::end)
+                                            .max(rel_span.end);
+                                        head_owner = Some(rec.owner_id);
+                                        t_start = byte_pos + rel_span.start;
+                                        t_end = byte_pos + r_end;
+                                        started = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !started {
+                                return None;
+                            }
+                        } else {
+                            if rec.entry_state.containers.len() != table_depth {
+                                return head_owner.map(|ho| {
+                                    (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
+                                });
+                            }
+                            let mut cur_d = rec.entry_state.containers.len();
+                            for item in rec.rel_items.iter() {
+                                match item {
+                                    TileItem::ItemStep { .. } => {}
+                                    TileItem::Node(TileNode::TableRow { node })
+                                        if cur_d == table_depth =>
+                                    {
+                                        t_end = t_end.max(byte_pos + node.span.end);
+                                        end_tile = base;
+                                        prev_quotes = None;
+                                    }
+                                    TileItem::Node(TileNode::AnchorLine {
+                                        rel_id_span,
+                                        quotes_before,
+                                        local_blank_before,
+                                        ..
+                                    }) if cur_d == table_depth => {
+                                        let ok = local_blank_before.unwrap_or_else(|| {
+                                            prev_quotes.is_some_and(|pq| pq <= *quotes_before)
+                                        });
+                                        if ok {
+                                            t_end = (byte_pos + rel_id_span.end).max(t_start);
+                                            end_tile = base;
+                                        }
+                                        return head_owner.map(|ho| {
+                                            (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
+                                        });
+                                    }
+                                    _ => {
+                                        let _ = &mut cur_d;
+                                        return head_owner.map(|ho| {
+                                            (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        prev_quotes = rec.tail_blank_quotes;
+                        base += 1;
+                        byte_pos += rec.tile_bytes;
+                    }
+                }
+            }
+        }
+        head_owner.map(|ho| (ho, head_tile, end_tile, Bounds::new(t_start, t_end)))
     }
 
     /// Replace a single tile at `tile_idx` in `O(log B)`, sharing all sibling subtrees.
@@ -2595,7 +3266,7 @@ impl BlockTree {
                                             status,
                                             anchor,
                                         } => {
-                                            parent.flush_def_list(&mut node_count);
+                                            parent.flush_non_list(&mut node_count);
                                             stack.push(ScopeFrame::new(
                                                 FrameKind::ListItem {
                                                     abs_start: byte_pos + *rel_start,
@@ -2652,7 +3323,7 @@ impl BlockTree {
                                             compact,
                                             prior_items,
                                         } => {
-                                            parent.flush_list(&mut node_count);
+                                            parent.flush_non_def_list(&mut node_count);
                                             let term = clone_vec_shifted(
                                                 rel_term,
                                                 byte_pos,
@@ -2678,7 +3349,7 @@ impl BlockTree {
                                             ));
                                         }
                                         OpenHead::PeerDefBody { rel_min_end } => {
-                                            parent.flush_list(&mut node_count);
+                                            parent.flush_non_def_list(&mut node_count);
                                             stack.push(ScopeFrame::new(
                                                 FrameKind::PeerDefBody {
                                                     abs_min_end: byte_pos + *rel_min_end,
@@ -2774,6 +3445,75 @@ impl BlockTree {
                                             top.push_peer_def_body(
                                                 byte_pos + *rel_end,
                                                 shifted_body,
+                                                &mut node_count,
+                                            );
+                                        }
+                                        TileNode::TableStart {
+                                            rel_span,
+                                            columns,
+                                            head,
+                                            rows,
+                                        } => {
+                                            let shifted_head =
+                                                clone_vec_shifted(head, byte_pos, &mut node_count);
+                                            let shifted_rows =
+                                                clone_vec_shifted(rows, byte_pos, &mut node_count);
+                                            top.push_table_start(
+                                                Bounds::new(
+                                                    byte_pos + rel_span.start,
+                                                    byte_pos + rel_span.end,
+                                                ),
+                                                columns.clone(),
+                                                shifted_head,
+                                                shifted_rows,
+                                                &mut node_count,
+                                            );
+                                        }
+                                        TileNode::TableRow { node } => {
+                                            let (shifted, count) = clone_shifted(node, byte_pos);
+                                            node_count += count;
+                                            top.push_table_row(shifted, &mut node_count);
+                                        }
+                                        TileNode::CodeFencedStart {
+                                            rel_span,
+                                            info,
+                                            language,
+                                            is_formula,
+                                            finishes,
+                                            fence_closed,
+                                            anchor,
+                                            attributes,
+                                            literal,
+                                        } => {
+                                            top.push_code_start(
+                                                CodeStartPush {
+                                                    abs_span: Bounds::new(
+                                                        byte_pos + rel_span.start,
+                                                        byte_pos + rel_span.end,
+                                                    ),
+                                                    info: info.clone(),
+                                                    language: language.clone(),
+                                                    is_formula: *is_formula,
+                                                    finishes: *finishes,
+                                                    fence_closed: *fence_closed,
+                                                    anchor: anchor.clone(),
+                                                    attributes: attributes.clone(),
+                                                    literal: literal.clone(),
+                                                },
+                                                &mut node_count,
+                                            );
+                                        }
+                                        TileNode::CodeFencedPiece {
+                                            rel_end,
+                                            finishes,
+                                            fence_closed,
+                                            literal,
+                                        } => {
+                                            top.push_code_piece(
+                                                rel_end.map(|re| byte_pos + re),
+                                                *finishes,
+                                                *fence_closed,
+                                                literal,
                                                 &mut node_count,
                                             );
                                         }
@@ -2878,13 +3618,72 @@ enum TopScanMode {
         unanchored: bool,
     },
     ClosedDefList,
+    ClosedTable,
+    OpenCode,
 }
 
-fn can_skip_top_subtree(stats: &BlockStats, mode: TopScanMode) -> bool {
-    match mode {
-        TopScanMode::OpenContainer { .. } | TopScanMode::OpenDef { .. } => !stats.touches_top,
-        TopScanMode::ClosedList { marker, .. } => stats.list_run.uniform == Some((0, marker)),
+fn skip_top_subtree(
+    stats: &BlockStats,
+    subtree_byte: usize,
+    found_end: &mut usize,
+    mode: &mut TopScanMode,
+) -> bool {
+    match *mode {
+        TopScanMode::OpenContainer {
+            list_marker: None, ..
+        }
+        | TopScanMode::OpenDef { .. } => !stats.touches_top,
+        TopScanMode::OpenContainer {
+            list_marker: Some(m),
+            ..
+        } => {
+            if !stats.touches_top {
+                return true;
+            }
+            if stats.entry_depth > 0 && stats.list_run.uniform == Some((0, m)) {
+                if stats.list_run.has_closed_end {
+                    *found_end = subtree_byte + stats.list_run.last_rel_end;
+                }
+                *mode = if stats.exit_depth == 0 {
+                    TopScanMode::ClosedList {
+                        marker: m,
+                        unanchored: true,
+                    }
+                } else {
+                    TopScanMode::OpenContainer {
+                        unanchored_callout: false,
+                        list_marker: Some(m),
+                        is_def: false,
+                    }
+                };
+                return true;
+            }
+            false
+        }
+        TopScanMode::ClosedList { marker: m, .. } => {
+            if stats.entry_depth == 0 && stats.list_run.uniform == Some((0, m)) {
+                if stats.list_run.has_closed_end {
+                    *found_end = subtree_byte + stats.list_run.last_rel_end;
+                }
+                *mode = if stats.exit_depth == 0 {
+                    TopScanMode::ClosedList {
+                        marker: m,
+                        unanchored: true,
+                    }
+                } else {
+                    TopScanMode::OpenContainer {
+                        unanchored_callout: false,
+                        list_marker: Some(m),
+                        is_def: false,
+                    }
+                };
+                return true;
+            }
+            false
+        }
         TopScanMode::ClosedDefList => stats.uniform_top_def_list,
+        TopScanMode::ClosedTable => stats.all_table_rows && stats.min_depth == 0,
+        TopScanMode::OpenCode => stats.all_open_code && stats.min_depth == 0,
         _ => false,
     }
 }
@@ -2985,7 +3784,6 @@ fn advance_top_mode_on_rec(
                         }
                     }
                 } else if cur_d == 1 && matches!(*mode, TopScanMode::OpenDef { .. }) {
-                    // Direct child container of `DefinitionBody` closed — track its end!
                     let child_e = match ct {
                         CloseTail::Callout { rel_end }
                         | CloseTail::Directive { rel_end }
@@ -3008,6 +3806,18 @@ fn advance_top_mode_on_rec(
                             rel_list_end, node, ..
                         } => (rec_byte + node.span.end).max(rec_byte + *rel_list_end),
                         TileNode::PeerDefBody { rel_end, .. } => rec_byte + *rel_end,
+                        TileNode::TableStart { rel_span, rows, .. } => {
+                            let r_end = rows
+                                .last()
+                                .map_or(rel_span.end, Node::end)
+                                .max(rel_span.end);
+                            rec_byte + r_end
+                        }
+                        TileNode::TableRow { node } => rec_byte + node.span.end,
+                        TileNode::CodeFencedStart { rel_span, .. } => rec_byte + rel_span.end,
+                        TileNode::CodeFencedPiece { rel_end, .. } => {
+                            rel_end.map_or(*found_end, |re| rec_byte + re)
+                        }
                         TileNode::AnchorLine {
                             rel_id_span,
                             rel_line_span,
@@ -3037,8 +3847,28 @@ fn advance_top_mode_on_rec(
                             *found_end = (*found_end).max(rec_byte + *rel_end);
                             prev_quotes = None;
                         }
+                        (TopScanMode::ClosedTable, TileNode::TableRow { node }) => {
+                            *found_end = (*found_end).max(rec_byte + node.span.end);
+                            prev_quotes = None;
+                        }
+                        (
+                            TopScanMode::OpenCode,
+                            TileNode::CodeFencedPiece {
+                                rel_end, finishes, ..
+                            },
+                        ) => {
+                            if let Some(re) = rel_end {
+                                *found_end = (rec_byte + *re).max(found_start);
+                            }
+                            prev_quotes = None;
+                            if *finishes {
+                                *mode = TopScanMode::Done;
+                                return false;
+                            }
+                        }
                         (
                             TopScanMode::ClosedAnchorable
+                            | TopScanMode::ClosedTable
                             | TopScanMode::ClosedList {
                                 unanchored: true, ..
                             },
@@ -3075,40 +3905,27 @@ fn last_block_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
     let mut best: Option<usize> = None;
     for item in rec.rel_items.iter() {
         if let TileItem::Node(tn) = item {
-            let e = match tn {
-                TileNode::Block(n) | TileNode::Definition(n) => rec_byte + n.span.end,
+            let e_opt = match tn {
+                TileNode::Block(n) | TileNode::Definition(n) => Some(rec_byte + n.span.end),
                 TileNode::ListItem {
                     rel_list_end, node, ..
-                } => (rec_byte + node.span.end).max(rec_byte + *rel_list_end),
-                TileNode::PeerDefBody { rel_end, .. } => rec_byte + *rel_end,
-                TileNode::AnchorLine { rel_line_span, .. } => rec_byte + rel_line_span.end,
+                } => Some((rec_byte + node.span.end).max(rec_byte + *rel_list_end)),
+                TileNode::PeerDefBody { rel_end, .. } => Some(rec_byte + *rel_end),
+                TileNode::TableStart { rel_span, rows, .. } => {
+                    let r_end = rows
+                        .last()
+                        .map_or(rel_span.end, Node::end)
+                        .max(rel_span.end);
+                    Some(rec_byte + r_end)
+                }
+                TileNode::TableRow { node } => Some(rec_byte + node.span.end),
+                TileNode::CodeFencedStart { rel_span, .. } => Some(rec_byte + rel_span.end),
+                TileNode::CodeFencedPiece { rel_end, .. } => rel_end.map(|re| rec_byte + re),
+                TileNode::AnchorLine { rel_line_span, .. } => Some(rec_byte + rel_line_span.end),
             };
-            best = Some(best.map_or(e, |b| b.max(e)));
-        }
-    }
-    best
-}
-
-fn last_list_end_in_rec(rec: &BlockRecord, rec_byte: usize, marker: u8) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Node(TileNode::ListItem {
-                marker: m,
-                rel_list_end,
-                node,
-                ..
-            }) if *m == marker => {
-                best = Some((rec_byte + node.span.end).max(rec_byte + *rel_list_end));
+            if let Some(e) = e_opt {
+                best = Some(best.map_or(e, |b| b.max(e)));
             }
-            TileItem::Close(CloseTail::ListItem {
-                rel_item_end,
-                rel_list_end,
-                ..
-            }) => {
-                best = Some((rec_byte + *rel_item_end).max(rec_byte + *rel_list_end));
-            }
-            _ => {}
         }
     }
     best
@@ -3122,6 +3939,44 @@ fn last_def_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
             TileItem::Node(TileNode::PeerDefBody { rel_end, .. })
             | TileItem::Close(CloseTail::DefBody { rel_end }) => {
                 best = Some(rec_byte + *rel_end);
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn last_table_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for item in rec.rel_items.iter() {
+        match item {
+            TileItem::Node(TileNode::TableStart { rel_span, rows, .. }) => {
+                let r_end = rows
+                    .last()
+                    .map_or(rel_span.end, Node::end)
+                    .max(rel_span.end);
+                best = Some(rec_byte + r_end);
+            }
+            TileItem::Node(TileNode::TableRow { node }) => {
+                best = Some(rec_byte + node.span.end);
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+fn last_code_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for item in rec.rel_items.iter() {
+        match item {
+            TileItem::Node(TileNode::CodeFencedStart { rel_span, .. }) => {
+                best = Some(rec_byte + rel_span.end);
+            }
+            TileItem::Node(TileNode::CodeFencedPiece {
+                rel_end: Some(re), ..
+            }) => {
+                best = Some(rec_byte + *re);
             }
             _ => {}
         }
@@ -3154,24 +4009,179 @@ fn find_list_aim(rec: &BlockRecord) -> Option<(usize, u8)> {
     None
 }
 
-fn rec_starts_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool {
+fn find_marker_at_depth(rec: &BlockRecord, list_depth: usize) -> Option<u8> {
     let mut cur_d = rec.entry_state.containers.len();
     for item in rec.rel_items.iter() {
         match item {
-            TileItem::Open(oh) => {
-                if cur_d == depth {
-                    return matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker);
-                }
-                cur_d += 1;
+            TileItem::Open(OpenHead::ListItem { marker, .. }) if cur_d == list_depth => {
+                return Some(*marker);
             }
+            TileItem::Open(_) => cur_d += 1,
             TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-            TileItem::Node(tn) if cur_d == depth => {
-                return matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker);
+            TileItem::Node(TileNode::ListItem { marker, .. }) if cur_d == list_depth => {
+                return Some(*marker);
             }
             TileItem::Node(_) | TileItem::ItemStep { .. } => {}
         }
     }
-    false
+    rec.entry_state
+        .containers
+        .get(list_depth)
+        .filter(|f| f.kind == Container::ListItem)
+        .map(|f| f.marker)
+}
+
+fn rec_list_first_start(rec: &BlockRecord, list_depth: usize, marker: u8) -> (bool, Option<usize>) {
+    let d_in = rec.entry_state.containers.len();
+    if d_in > list_depth {
+        if let Some(frame) = rec.entry_state.containers.get(list_depth) {
+            if frame.kind == Container::ListItem && frame.marker == marker {
+                return (false, Some(0));
+            }
+        }
+    }
+    let mut cur_d = d_in;
+    let mut broken_left = d_in < list_depth;
+    for (idx, item) in rec.rel_items.iter().enumerate() {
+        match item {
+            TileItem::Open(oh) => {
+                if cur_d < list_depth {
+                    broken_left = true;
+                } else if cur_d == list_depth {
+                    if matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker) {
+                        return (broken_left, Some(idx));
+                    }
+                    broken_left = true;
+                }
+                cur_d += 1;
+            }
+            TileItem::Close(ct) => {
+                cur_d = cur_d.saturating_sub(1);
+                if cur_d < list_depth {
+                    broken_left = true;
+                } else if cur_d == list_depth {
+                    let ok =
+                        matches!(ct, CloseTail::ListItem { .. })
+                            && rec.entry_state.containers.get(list_depth).is_some_and(|f| {
+                                f.kind == Container::ListItem && f.marker == marker
+                            });
+                    if ok {
+                        return (broken_left, Some(0));
+                    }
+                    broken_left = true;
+                }
+            }
+            TileItem::Node(tn) if cur_d == list_depth => {
+                if matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker) {
+                    return (broken_left, Some(idx));
+                }
+                broken_left = true;
+            }
+            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+        }
+    }
+    (broken_left, None)
+}
+
+fn rec_list_suffix_start(
+    rec: &BlockRecord,
+    list_depth: usize,
+    marker: u8,
+) -> (bool, Option<usize>) {
+    let d_in = rec.entry_state.containers.len();
+    let mut cur_d = d_in;
+    let mut broken_left = d_in < list_depth;
+    let mut suffix_start: Option<usize> = if d_in > list_depth
+        && rec
+            .entry_state
+            .containers
+            .get(list_depth)
+            .is_some_and(|f| f.kind == Container::ListItem && f.marker == marker)
+    {
+        Some(0)
+    } else {
+        None
+    };
+
+    for (idx, item) in rec.rel_items.iter().enumerate() {
+        match item {
+            TileItem::Open(oh) => {
+                if cur_d < list_depth {
+                    broken_left = true;
+                    suffix_start = None;
+                } else if cur_d == list_depth {
+                    if matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker) {
+                        if suffix_start.is_none() {
+                            suffix_start = Some(idx);
+                        }
+                    } else {
+                        broken_left = true;
+                        suffix_start = None;
+                    }
+                }
+                cur_d += 1;
+            }
+            TileItem::Close(ct) => {
+                cur_d = cur_d.saturating_sub(1);
+                if cur_d < list_depth {
+                    broken_left = true;
+                    suffix_start = None;
+                } else if cur_d == list_depth {
+                    let ok =
+                        matches!(ct, CloseTail::ListItem { .. })
+                            && rec.entry_state.containers.get(list_depth).is_some_and(|f| {
+                                f.kind == Container::ListItem && f.marker == marker
+                            });
+                    if !ok {
+                        broken_left = true;
+                        suffix_start = None;
+                    }
+                }
+            }
+            TileItem::Node(tn) if cur_d == list_depth => {
+                if matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker) {
+                    if suffix_start.is_none() {
+                        suffix_start = Some(idx);
+                    }
+                } else {
+                    broken_left = true;
+                    suffix_start = None;
+                }
+            }
+            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+        }
+    }
+    (broken_left, suffix_start)
+}
+
+fn can_skip_list_left(
+    stats: &BlockStats,
+    d_u16: u16,
+    marker: u8,
+    cur_entry_open: &mut bool,
+) -> bool {
+    if *cur_entry_open {
+        if stats.min_depth > d_u16 && stats.exit_depth > d_u16 {
+            *cur_entry_open = true;
+            return true;
+        }
+        if stats.min_depth == d_u16
+            && stats.exit_depth > d_u16
+            && stats.list_run.uniform == Some((d_u16, marker))
+        {
+            *cur_entry_open = stats.entry_depth > d_u16;
+            return true;
+        }
+        false
+    } else if stats.min_depth == d_u16
+        && stats.exit_depth == d_u16
+        && stats.list_run.uniform == Some((d_u16, marker))
+    {
+        *cur_entry_open = stats.entry_depth > d_u16;
+        true
+    } else {
+        false
+    }
 }
 
 fn rec_ends_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool {
@@ -3187,7 +4197,9 @@ fn rec_ends_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool 
             }
             TileItem::Close(ct) => {
                 cur_d = cur_d.saturating_sub(1);
-                if cur_d == depth {
+                if cur_d < depth {
+                    matched = false;
+                } else if cur_d == depth {
                     if matches!(ct, CloseTail::ListItem { .. }) {
                         let m = rec
                             .entry_state
@@ -3209,49 +4221,256 @@ fn rec_ends_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool 
     matched
 }
 
-fn rec_is_pure_list_at(rec: &BlockRecord, depth: usize, marker: u8) -> bool {
+#[allow(clippy::struct_excessive_bools)]
+struct ListEvalState {
+    head_owner: Option<OwnerId>,
+    list_start: usize,
+    list_end: usize,
+    last_tile: usize,
+    loose: bool,
+    last_tail_blank: bool,
+    open_item_blank: bool,
+    open_item_loose: bool,
+    in_open_item: bool,
+    prev_quotes: Option<u16>,
+    started: bool,
+}
+
+impl ListEvalState {
+    fn finish(self, start_tile: usize) -> Option<OuterListSpan> {
+        let head_owner = self.head_owner?;
+        let loose = self.loose || (self.in_open_item && self.open_item_loose);
+        Some(OuterListSpan {
+            head_owner,
+            start_tile,
+            end_tile: self.last_tile,
+            span: Bounds::new(self.list_start, self.list_end.max(self.list_start)),
+            tight: !loose,
+        })
+    }
+}
+
+fn skip_list_eval(
+    stats: &BlockStats,
+    byte_pos: usize,
+    end_tile_excl: usize,
+    d_u16: u16,
+    marker: u8,
+    st: &mut ListEvalState,
+) -> bool {
+    if st.in_open_item {
+        if stats.min_depth > d_u16 {
+            if stats.min_depth == d_u16.saturating_add(1) {
+                let ib = stats.item_body;
+                if ib.local_loose || (st.open_item_blank && ib.has_block) {
+                    st.open_item_loose = true;
+                }
+                if ib.has_blank {
+                    st.open_item_blank = true;
+                }
+            }
+            st.last_tile = end_tile_excl - 1;
+            st.prev_quotes = stats.last_tail_quotes;
+            return true;
+        }
+        if stats.min_depth == d_u16
+            && stats.entry_depth > d_u16
+            && stats.list_run.uniform == Some((d_u16, marker))
+        {
+            let lr = stats.list_run;
+            let closed_loose = st.open_item_loose
+                || lr.left_open_loose
+                || (st.open_item_blank && lr.left_open_block);
+            st.loose |= closed_loose || lr.internal_loose;
+            if lr.has_closed_end {
+                st.list_end = byte_pos + lr.last_rel_end;
+            }
+            st.last_tile = end_tile_excl - 1;
+            if stats.exit_depth > d_u16 {
+                st.in_open_item = true;
+                st.open_item_blank = lr.right_open_blank;
+                st.open_item_loose = lr.right_open_loose;
+                st.last_tail_blank = false;
+            } else {
+                st.in_open_item = false;
+                st.open_item_blank = false;
+                st.open_item_loose = false;
+                st.last_tail_blank = lr.right_tail_blank;
+            }
+            st.prev_quotes = stats.last_tail_quotes;
+            return true;
+        }
+        false
+    } else if stats.entry_depth == d_u16
+        && stats.min_depth == d_u16
+        && stats.list_run.uniform == Some((d_u16, marker))
+    {
+        let lr = stats.list_run;
+        st.loose |= st.last_tail_blank || lr.internal_loose;
+        if lr.has_closed_end {
+            st.list_end = byte_pos + lr.last_rel_end;
+        }
+        st.last_tile = end_tile_excl - 1;
+        if stats.exit_depth > d_u16 {
+            st.in_open_item = true;
+            st.open_item_blank = lr.right_open_blank;
+            st.open_item_loose = lr.right_open_loose;
+            st.last_tail_blank = false;
+        } else {
+            st.in_open_item = false;
+            st.open_item_blank = false;
+            st.open_item_loose = false;
+            st.last_tail_blank = lr.right_tail_blank;
+        }
+        st.prev_quotes = stats.last_tail_quotes;
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn advance_list_eval_rec(
+    rec: &BlockRecord,
+    tile_idx: usize,
+    byte_pos: usize,
+    skip_items: usize,
+    list_depth: usize,
+    marker: u8,
+    st: &mut ListEvalState,
+) -> bool {
     let mut cur_d = rec.entry_state.containers.len();
-    let mut any = false;
-    for item in rec.rel_items.iter() {
+    if !st.started && cur_d < list_depth && skip_items == 0 && rec.rel_items.is_empty() {
+        return false;
+    }
+    if st.started && !st.in_open_item && cur_d < list_depth {
+        return false;
+    }
+    for (idx, item) in rec.rel_items.iter().enumerate() {
+        if idx < skip_items {
+            match item {
+                TileItem::Open(_) => cur_d += 1,
+                TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
+                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+            }
+            continue;
+        }
         match item {
+            TileItem::ItemStep {
+                item_depth,
+                local_loose,
+                has_block,
+                has_blank,
+            } => {
+                if st.in_open_item && *item_depth == list_depth {
+                    if *local_loose || (st.open_item_blank && *has_block) {
+                        st.open_item_loose = true;
+                    }
+                    if *has_blank {
+                        st.open_item_blank = true;
+                    }
+                }
+            }
             TileItem::Open(oh) => {
-                if cur_d == depth {
-                    if matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker) {
-                        any = true;
-                    } else {
+                if cur_d == list_depth {
+                    let OpenHead::ListItem {
+                        rel_start,
+                        marker: m2,
+                        ..
+                    } = oh
+                    else {
+                        return false;
+                    };
+                    if *m2 != marker {
                         return false;
                     }
+                    if st.started {
+                        st.loose |= st.last_tail_blank;
+                    } else {
+                        st.head_owner = Some(rec.owner_id);
+                        st.list_start = byte_pos + *rel_start;
+                        st.list_end = st.list_start;
+                        st.started = true;
+                    }
+                    st.last_tail_blank = false;
+                    st.in_open_item = true;
+                    st.open_item_blank = false;
+                    st.open_item_loose = false;
+                    st.last_tile = tile_idx;
+                    st.prev_quotes = None;
                 }
                 cur_d += 1;
             }
             TileItem::Close(ct) => {
                 cur_d = cur_d.saturating_sub(1);
-                if cur_d == depth {
-                    let m = rec
-                        .entry_state
-                        .containers
-                        .get(depth)
-                        .map_or(0, |f| f.marker);
-                    if matches!(ct, CloseTail::ListItem { .. }) && m == marker {
-                        any = true;
-                    } else {
+                if cur_d < list_depth {
+                    return false;
+                }
+                if cur_d == list_depth {
+                    let CloseTail::ListItem {
+                        rel_item_end,
+                        rel_list_end,
+                        tail_blank,
+                    } = ct
+                    else {
                         return false;
+                    };
+                    st.loose |= st.open_item_loose;
+                    st.in_open_item = false;
+                    st.open_item_blank = false;
+                    st.open_item_loose = false;
+                    st.last_tail_blank = *tail_blank;
+                    st.list_end = (byte_pos + *rel_item_end).max(byte_pos + *rel_list_end);
+                    st.last_tile = tile_idx;
+                    st.prev_quotes = None;
+                }
+            }
+            TileItem::Node(tn) if cur_d == list_depth => match tn {
+                TileNode::ListItem {
+                    marker: m2,
+                    item_loose,
+                    tail_blank,
+                    rel_list_end,
+                    node,
+                    ..
+                } if *m2 == marker => {
+                    if st.started {
+                        st.loose |= st.last_tail_blank;
+                    } else {
+                        st.head_owner = Some(rec.owner_id);
+                        st.list_start = byte_pos + node.span.start;
+                        st.started = true;
                     }
-                } else if cur_d < depth {
+                    st.loose |= *item_loose;
+                    st.last_tail_blank = *tail_blank;
+                    st.list_end = (byte_pos + node.span.end).max(byte_pos + *rel_list_end);
+                    st.last_tile = tile_idx;
+                    st.prev_quotes = None;
+                }
+                TileNode::AnchorLine {
+                    rel_id_span,
+                    quotes_before,
+                    local_blank_before,
+                    ..
+                } if st.started && !st.in_open_item => {
+                    let ok = local_blank_before
+                        .unwrap_or_else(|| st.prev_quotes.is_some_and(|pq| pq <= *quotes_before));
+                    if ok {
+                        st.list_end = (byte_pos + rel_id_span.end).max(st.list_start);
+                        st.last_tile = tile_idx;
+                    }
                     return false;
                 }
-            }
-            TileItem::Node(tn) if cur_d == depth => {
-                if matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker) {
-                    any = true;
-                } else {
-                    return false;
-                }
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+                _ => return false,
+            },
+            TileItem::Node(_) => {}
         }
     }
-    any
+    if st.in_open_item {
+        st.last_tile = tile_idx;
+    }
+    st.prev_quotes = rec.tail_blank_quotes;
+    true
 }
 
 enum FrameKind {
@@ -3316,6 +4535,38 @@ struct ActiveDefList {
     definitions: Vec<Node>,
 }
 
+struct ActiveTable {
+    span_start: usize,
+    span_end: usize,
+    columns: Vec<Flow>,
+    head: Vec<Node>,
+    rows: Vec<Node>,
+}
+
+struct ActiveCode {
+    span_start: usize,
+    span_end: usize,
+    info: Option<String>,
+    language: Option<String>,
+    is_formula: bool,
+    closed: bool,
+    anchor: Option<String>,
+    attributes: Attributes,
+    literal: String,
+}
+
+struct CodeStartPush {
+    abs_span: Bounds,
+    info: Option<String>,
+    language: Option<String>,
+    is_formula: bool,
+    finishes: bool,
+    fence_closed: bool,
+    anchor: Option<String>,
+    attributes: Attributes,
+    literal: String,
+}
+
 struct ListItemPush {
     marker: u8,
     flavor: Flavor,
@@ -3332,6 +4583,8 @@ struct ScopeFrame {
     nodes: Vec<Node>,
     active_list: Option<ActiveList>,
     active_def_list: Option<ActiveDefList>,
+    active_table: Option<ActiveTable>,
+    active_code: Option<ActiveCode>,
 }
 
 impl ScopeFrame {
@@ -3341,6 +4594,8 @@ impl ScopeFrame {
             nodes: Vec::with_capacity(cap),
             active_list: None,
             active_def_list: None,
+            active_table: None,
+            active_code: None,
         }
     }
 
@@ -3372,9 +4627,66 @@ impl ScopeFrame {
         }
     }
 
+    fn flush_table(&mut self, node_count: &mut usize) {
+        if let Some(at) = self.active_table.take() {
+            *node_count += 1;
+            self.nodes.push(Node::new(
+                Kind::Table {
+                    columns: at.columns,
+                    head: at.head,
+                    content: at.rows,
+                },
+                Bounds::new(at.span_start, at.span_end.max(at.span_start)),
+            ));
+        }
+    }
+
+    fn flush_code(&mut self, node_count: &mut usize) {
+        if let Some(ac) = self.active_code.take() {
+            *node_count += 1;
+            let span = Bounds::new(ac.span_start, ac.span_end.max(ac.span_start));
+            if ac.is_formula {
+                self.nodes.push(Node::new(
+                    Kind::FormulaBlock {
+                        literal: ac.literal.trim_matches(BLOCK_WHITESPACE).to_string(),
+                    },
+                    span,
+                ));
+            } else {
+                let mut node = Node::new(
+                    Kind::CodeBlock {
+                        info: ac.info,
+                        language: ac.language,
+                        literal: ac.literal,
+                        fenced: true,
+                        closed: ac.closed,
+                    },
+                    span,
+                );
+                node.anchor = ac.anchor;
+                node.attributes = ac.attributes;
+                self.nodes.push(node);
+            }
+        }
+    }
+
+    fn flush_non_list(&mut self, node_count: &mut usize) {
+        self.flush_def_list(node_count);
+        self.flush_table(node_count);
+        self.flush_code(node_count);
+    }
+
+    fn flush_non_def_list(&mut self, node_count: &mut usize) {
+        self.flush_list(node_count);
+        self.flush_table(node_count);
+        self.flush_code(node_count);
+    }
+
     fn flush_active(&mut self, node_count: &mut usize) {
         self.flush_list(node_count);
         self.flush_def_list(node_count);
+        self.flush_table(node_count);
+        self.flush_code(node_count);
     }
 
     fn push_block(&mut self, node: Node, node_count: &mut usize) {
@@ -3383,7 +4695,7 @@ impl ScopeFrame {
     }
 
     fn push_list_item(&mut self, item: ListItemPush, node_count: &mut usize) {
-        self.flush_def_list(node_count);
+        self.flush_non_list(node_count);
         if let Some(ref mut al) = self.active_list {
             if al.marker == item.marker {
                 al.loose |= al.last_tail_blank || item.item_loose;
@@ -3408,7 +4720,7 @@ impl ScopeFrame {
     }
 
     fn push_definition(&mut self, def_node: Node, node_count: &mut usize) {
-        self.flush_list(node_count);
+        self.flush_non_def_list(node_count);
         if let Some(ref mut adl) = self.active_def_list {
             adl.span_end = def_node.span.end;
             adl.definitions.push(def_node);
@@ -3427,7 +4739,7 @@ impl ScopeFrame {
         body_nodes: Vec<Node>,
         node_count: &mut usize,
     ) {
-        self.flush_list(node_count);
+        self.flush_non_def_list(node_count);
         let body_last_end = body_nodes.last().map_or(abs_end, Node::end).max(abs_end);
         if let Some(ref mut adl) = self.active_def_list {
             if let Some(last_def) = adl.definitions.last_mut() {
@@ -3436,6 +4748,88 @@ impl ScopeFrame {
                 }
                 last_def.span.end = last_def.span.end.max(body_last_end);
                 adl.span_end = adl.span_end.max(last_def.span.end);
+            }
+        }
+    }
+
+    fn push_table_start(
+        &mut self,
+        abs_span: Bounds,
+        columns: Vec<Flow>,
+        head: Vec<Node>,
+        rows: Vec<Node>,
+        node_count: &mut usize,
+    ) {
+        self.flush_active(node_count);
+        let span_end = rows
+            .last()
+            .map_or(abs_span.end, Node::end)
+            .max(abs_span.end);
+        self.active_table = Some(ActiveTable {
+            span_start: abs_span.start,
+            span_end,
+            columns,
+            head,
+            rows,
+        });
+    }
+
+    fn push_table_row(&mut self, row: Node, node_count: &mut usize) {
+        if let Some(ref mut at) = self.active_table {
+            at.span_end = at.span_end.max(row.span.end);
+            at.rows.push(row);
+            return;
+        }
+        self.flush_active(node_count);
+        let col_len = match &row.kind {
+            Kind::TableRow { cells } => cells.len(),
+            _ => 0,
+        };
+        self.active_table = Some(ActiveTable {
+            span_start: row.span.start,
+            span_end: row.span.end,
+            columns: vec![Flow::None; col_len],
+            head: Vec::new(),
+            rows: vec![row],
+        });
+    }
+
+    fn push_code_start(&mut self, item: CodeStartPush, node_count: &mut usize) {
+        self.flush_active(node_count);
+        self.active_code = Some(ActiveCode {
+            span_start: item.abs_span.start,
+            span_end: item.abs_span.end,
+            info: item.info,
+            language: item.language,
+            is_formula: item.is_formula,
+            closed: item.fence_closed,
+            anchor: item.anchor,
+            attributes: item.attributes,
+            literal: item.literal,
+        });
+        if item.finishes {
+            self.flush_code(node_count);
+        }
+    }
+
+    fn push_code_piece(
+        &mut self,
+        abs_end: Option<usize>,
+        finishes: bool,
+        fence_closed: bool,
+        literal: &str,
+        node_count: &mut usize,
+    ) {
+        if let Some(ref mut ac) = self.active_code {
+            if let Some(ae) = abs_end {
+                ac.span_end = ae.max(ac.span_start);
+            }
+            ac.literal.push_str(literal);
+            if fence_closed {
+                ac.closed = true;
+            }
+            if finishes {
+                self.flush_code(node_count);
             }
         }
     }
@@ -3527,7 +4921,8 @@ fn finalize_closed_frame(
             },
         ) => {
             *node_count += 1;
-            let end = (tile_byte + rel_item_end).max(abs_start);
+            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
+            let end = (tile_byte + rel_item_end).max(content_end).max(abs_start);
             let mut node = Node::new(
                 Kind::ListItem {
                     status,
@@ -3576,7 +4971,8 @@ fn finalize_closed_frame(
         }
         (FrameKind::Footnote { abs_start, label }, CloseTail::Footnote { rel_end }) => {
             *node_count += 1;
-            let end = (tile_byte + rel_end).max(abs_start);
+            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
+            let end = (tile_byte + rel_end).max(content_end).max(abs_start);
             let node = Node::new(
                 Kind::Footnote {
                     label,

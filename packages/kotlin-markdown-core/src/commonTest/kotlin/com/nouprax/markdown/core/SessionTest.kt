@@ -113,4 +113,67 @@ class SessionTest {
             assertEquals(Document.parse(session.text()), session.document())
         }
     }
+
+    @Test
+    fun tableRowAndFencedCodeEditsEmitNarrowDiffsAndSemanticSpans() {
+        val tblDoc =
+            buildString {
+                append("| Key | Value |\n| :- | -: |\n")
+                for (i in 0 until 200) {
+                    append("| k")
+                    append(i.toString().padStart(3, '0'))
+                    append(" | ")
+                    append(i)
+                    append(" |\n")
+                }
+            }
+        Session.open(tblDoc).use { session ->
+            val rowTarget = "| k100 | 100 |"
+            val rowStart = tblDoc.indexOf(rowTarget).toLong()
+            val diff1 =
+                session.applyEdits(
+                    listOf(Edit.replace(rowStart, rowStart + rowTarget.length, "| k100 | 999 |")),
+                )
+            assertEquals(1, diff1.replaced.size)
+            assertTrue(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 32L)
+            assertEquals(0, diff1.semantic.size)
+            assertEquals(Document.parse(session.text()), session.document())
+
+            val alignTarget = "| :- | -: |"
+            val alignStart = session.text().indexOf(alignTarget).toLong()
+            val diff2 =
+                session.applyEdits(
+                    listOf(Edit.replace(alignStart, alignStart + alignTarget.length, "| -: | :- |")),
+                )
+            assertEquals(1, diff2.semantic.size)
+            assertTrue(diff2.semantic[0].end - diff2.semantic[0].start > 2000L)
+            assertEquals(Document.parse(session.text()), session.document())
+        }
+
+        val codeDoc =
+            buildString {
+                append("```rust\n")
+                for (i in 0 until 200) {
+                    append("let v_")
+                    append(i.toString().padStart(3, '0'))
+                    append(" = ")
+                    append(i)
+                    append(";\n")
+                }
+                append("```\n")
+            }
+        Session.open(codeDoc).use { session ->
+            val codeTarget = "let v_100 = 100;"
+            val codeStart = codeDoc.indexOf(codeTarget).toLong()
+            val diff =
+                session.applyEdits(
+                    listOf(Edit.replace(codeStart, codeStart + codeTarget.length, "let v_100 = 777;")),
+                )
+            assertEquals(1, diff.replaced.size)
+            assertTrue(diff.replaced[0].newSpan.end - diff.replaced[0].newSpan.start < 32L)
+            assertEquals(1, diff.semantic.size)
+            assertTrue(diff.semantic[0].end - diff.semantic[0].start > 2000L)
+            assertEquals(Document.parse(session.text()), session.document())
+        }
+    }
 }

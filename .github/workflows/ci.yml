@@ -205,6 +205,8 @@ jobs:
                   sudo apt-get install --no-install-recommends --yes valgrind
             - name: Check Rust parse cost is linear
               run: node scripts/correctness/check-rust-linear.mjs
+            - name: Check Rust incremental edit cost is sublinear
+              run: node scripts/correctness/check-rust-sublinear.mjs
 
     health-checks-ready:
         name: Health Checks - Ready
