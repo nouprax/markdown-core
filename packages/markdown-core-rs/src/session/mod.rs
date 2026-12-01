@@ -245,7 +245,7 @@ impl Snapshot {
         self.state.text.full_text()
     }
 
-    /// Ordered top-level block owner IDs in this snapshot.
+    /// Ordered syntax tile owner IDs in this snapshot.
     pub fn block_owners(&self) -> Vec<OwnerId> {
         self.state
             .tree
@@ -255,22 +255,48 @@ impl Snapshot {
             .collect()
     }
 
+    /// Total count of fine-grained syntax tiles (top-level and container-interior) in `O(1)`.
+    pub fn tile_count(&self) -> usize {
+        self.state.tree.tile_count()
+    }
+
+    /// Absolute UTF-8 byte [`Bounds`] of syntax tile `tile_index`, computed in `O(log B)`.
+    pub fn tile_bounds_at(&self, tile_index: usize) -> Option<Bounds> {
+        let (tile_start, rec) = self.state.tree.tile_at(tile_index)?;
+        Some(Bounds::new(tile_start, tile_start + rec.tile_bytes))
+    }
+
+    /// Shared allocation address of syntax tile `tile_index` in `O(log B)`.
+    pub fn shared_tile_addr(&self, tile_index: usize) -> Option<usize> {
+        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        Some(Arc::as_ptr(rec) as usize)
+    }
+
+    /// Shared allocation address of the first inline artifact of syntax tile `tile_index` in `O(log B)`.
+    pub fn shared_tile_inline_addr(&self, tile_index: usize) -> Option<usize> {
+        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
+    }
+
+    /// Total count of top-level AST blocks in `O(1)`.
+    pub fn block_count(&self) -> usize {
+        self.state.tree.ast_block_count()
+    }
+
     /// Absolute UTF-8 byte [`Bounds`] of top-level AST block at `index`, computed in `O(log B)`.
     pub fn block_bounds_at(&self, index: usize) -> Option<Bounds> {
-        let (tile_start, rec, local_idx) = self.state.tree.ast_block_at(index)?;
-        let rel = rec.rel_nodes[local_idx].span;
-        Some(Bounds::new(tile_start + rel.start, tile_start + rel.end))
+        self.state.tree.ast_block_bounds(index)
     }
 
     /// Shared allocation address of top-level block `index` for subtree-sharing verification.
     pub fn shared_block_addr(&self, index: usize) -> Option<usize> {
-        let (_, rec, _) = self.state.tree.ast_block_at(index)?;
+        let (_, _, rec, _, _, _) = self.state.tree.ast_block_head(index)?;
         Some(Arc::as_ptr(rec) as usize)
     }
 
     /// Shared allocation address of the inline artifact of top-level block `index`.
     pub fn shared_inline_addr(&self, index: usize) -> Option<usize> {
-        let (_, rec, _) = self.state.tree.ast_block_at(index)?;
+        let (_, _, rec, _, _, _) = self.state.tree.ast_block_head(index)?;
         rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
     }
 
@@ -288,7 +314,7 @@ impl Snapshot {
 
     /// Physical UTF-8 byte segments of the first inline host of top-level block `index`.
     pub fn host_pieces_at(&self, index: usize) -> Vec<Bounds> {
-        let Some((tile_start, rec, _)) = self.state.tree.ast_block_at(index) else {
+        let Some((_, tile_start, rec, _, _, _)) = self.state.tree.ast_block_head(index) else {
             return Vec::new();
         };
         rec.hosts

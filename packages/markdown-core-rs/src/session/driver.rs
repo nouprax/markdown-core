@@ -9,15 +9,17 @@ use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationInde
 use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    BlockPiece, BlockRecord, BlockTree, CheckpointState, CombineKind, InlineData, InlineHostSlot,
+    BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
+    InlineHostSlot, TileItem,
 };
 use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
-use crate::to_ast::{compile_tile, line_start_before_end};
-use crate::tokenizer::{Container, Definitions, Tokenizer};
+use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
+use crate::tokenizer::{Container, ContainerState, Definitions, Resume, Tokenizer};
 use crate::util::classes::normalize_label;
 use crate::util::edit_map::EditMap;
+use crate::util::skip;
 use crate::util::slice::label;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +87,11 @@ struct RawTile {
     tile_bytes: usize,
     read_ahead_bytes: usize,
     entry_state: CheckpointState,
+    exit_state: CheckpointState,
+    pre_cut_containers: Arc<[ContainerFrame]>,
+    kept_depth: usize,
+    ended_with_blank: bool,
+    tail_blank_quotes: Option<u16>,
     built_at_eof: bool,
     block_events: Arc<Vec<Event>>,
     raw_hosts: Vec<RawHost>,
@@ -99,122 +106,9 @@ pub(crate) fn open_initial(
     switches: FaultSwitch,
 ) -> (DriverState, Counters) {
     let text = TextStore::from_text(source);
-    let mut counters = Counters::default();
-    let doc_len = text.len_bytes();
-    let doc_span_end = compute_doc_span_end(&text);
-
-    if doc_len == 0 {
-        counters.ran_to_eof = true;
-        return (
-            DriverState {
-                text,
-                tree: BlockTree::default(),
-                relations: RelationIndex::default(),
-                doc_span_end,
-            },
-            counters,
-        );
-    }
-
-    let mut raw_tiles = Vec::new();
-    let mut pos = 0usize;
-    while pos < doc_len {
-        let raw = scan_tile_at(&text, profile, pos, switches, &mut counters);
-        pos += raw.tile_bytes;
-        raw_tiles.push(raw);
-    }
-    counters.ran_to_eof = true;
-
-    let ord_list = OrderKey::between(None, None, raw_tiles.len());
-    let mut owner_orders = Vec::with_capacity(raw_tiles.len());
-    let mut added_defs = Vec::new();
-    for (raw, ord_key) in raw_tiles.iter().zip(ord_list) {
-        let owner = ids.alloc_owner();
-        if !raw.defs.is_empty() {
-            added_defs.push((owner, ord_key.clone(), raw.defs.clone()));
-        }
-        owner_orders.push((owner, ord_key));
-    }
-
     let mut relations = RelationIndex::default();
-    if !added_defs.is_empty() {
-        let outcome = relations.update_batch(&[], &added_defs);
-        counters.semantic_key_count += outcome.touched_key_count;
-        counters.index_updates += outcome.mutation_count;
-    }
-
-    let mut records = Vec::with_capacity(raw_tiles.len());
-    let mut cur_byte = 0usize;
-    let mut tile_buf = Vec::new();
-    for (raw, (owner, ord_key)) in raw_tiles.into_iter().zip(owner_orders) {
-        tile_buf.clear();
-        text.read_into(
-            Bounds::new(cur_byte, cur_byte + raw.tile_bytes),
-            &mut tile_buf,
-        );
-        let at_doc_end = cur_byte + raw.tile_bytes == doc_len;
-
-        let mut hosts = Vec::with_capacity(raw.raw_hosts.len());
-        for rh in raw.raw_hosts {
-            let host_id = ids.alloc_host();
-            let host_env = HostEnv {
-                tile_bytes: &tile_buf,
-                block_events: &raw.block_events,
-                profile,
-                relations: &relations,
-            };
-            let data = run_inline_host(
-                &host_env,
-                rh.head_event_idx,
-                rh.in_table_cell,
-                &rh.rel_pieces,
-                &mut counters,
-            );
-            let stored_probes = filter_probes(&data.probed_defs, &relations, switches);
-            relations.record_host_probes(host_id, stored_probes);
-            hosts.push(InlineHostSlot {
-                host_id,
-                head_event_idx: rh.head_event_idx,
-                in_table_cell: rh.in_table_cell,
-                rel_pieces: rh.rel_pieces,
-                data,
-            });
-        }
-
-        let (rel_metadata, rel_nodes) =
-            compile_block_record(&raw.block_events, &hosts, &tile_buf, at_doc_end, profile);
-        let (combine_kind, uses_blank_tail) =
-            inspect_nodes(&rel_nodes, &raw.block_events, &tile_buf);
-        counters.created_blocks += 1;
-        cur_byte += raw.tile_bytes;
-
-        records.push(Arc::new(BlockRecord {
-            owner_id: owner,
-            order_key: ord_key,
-            tile_bytes: raw.tile_bytes,
-            read_ahead_bytes: raw.read_ahead_bytes,
-            entry_state: raw.entry_state,
-            combine_kind,
-            uses_blank_tail,
-            built_at_eof: raw.built_at_eof,
-            defs: raw.defs,
-            block_events: raw.block_events,
-            hosts,
-            rel_metadata: rel_metadata.map(Arc::new),
-            rel_nodes: Arc::new(rel_nodes),
-        }));
-    }
-
-    let tree = BlockTree::from_records(&records);
-    (
-        DriverState {
-            text,
-            tree,
-            relations,
-            doc_span_end,
-        },
-        counters,
-    )
+    let doc_span_end = compute_doc_span_end(&text);
+    rebuild_all_on_text(text, doc_span_end, profile, &mut relations, ids, switches)
 }
 
 type ReusableMap = BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>)>;
@@ -252,6 +146,11 @@ enum HeldSlot {
         in_table_cell: bool,
         rel_pieces: Vec<Bounds>,
     },
+}
+
+struct PriorListProbe {
+    mapped_probe_byte: usize,
+    old_tight: bool,
 }
 
 /// Execute the fixed 8-step incremental edit transaction.
@@ -371,7 +270,7 @@ pub(crate) fn commit_transaction(
             replaced_owners: Vec::new(),
             semantic_owners: Vec::new(),
         };
-        return (state_with_eof(rebuilt), diff, counters);
+        return (rebuilt, diff, counters);
     }
 
     // Check if an edit touched a document-initial frontmatter envelope (`RootEnvelope`).
@@ -389,6 +288,19 @@ pub(crate) fn commit_transaction(
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
 
+    // Record prior outer-list tightness around each edit window in O(log B) before rescanning.
+    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len());
+    for win in &windows {
+        let probe_idx = win.start_tile.min(old_tile_count.saturating_sub(1));
+        if let Some(old_ls) = prior.tree.outer_list_span(probe_idx) {
+            let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
+            prior_lists.push(PriorListProbe {
+                mapped_probe_byte: mapped,
+                old_tight: old_ls.tight,
+            });
+        }
+    }
+
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
     let mut old_idx = 0usize;
@@ -401,7 +313,6 @@ pub(crate) fn commit_transaction(
     let mut added_def_owners: Vec<(OwnerId, OrderKey, Vec<DefRecord>)> = Vec::new();
     let mut relations = prior.relations.clone();
 
-    // Deferred newly scanned tiles awaiting post-index inline resolution, keyed by piece index.
     let mut held_batches: Vec<(usize, Vec<HeldTile>)> = Vec::new();
 
     while win_cursor < windows.len() {
@@ -426,13 +337,13 @@ pub(crate) fn commit_transaction(
             old_idx = win_start;
         }
 
-        let left_key = if old_idx > 0 {
-            prior
-                .tree
-                .tile_at(old_idx - 1)
-                .map(|(_, r)| r.order_key.clone())
+        let mut cur_cp = if old_idx == 0 {
+            CheckpointState::doc_start(new_profile.id())
         } else {
-            None
+            let (_, prev_rec) = prior.tree.tile_at(old_idx - 1).expect("predecessor tile");
+            let mut st = prev_rec.exit_state.clone();
+            st.at_doc_start = cur_new_pos == 0;
+            st
         };
 
         let mut old_removed_in_win: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
@@ -450,7 +361,6 @@ pub(crate) fn commit_transaction(
                 }
             }
 
-            // Absorb next window if our scan reached or passed its start tile.
             while win_cursor < windows.len() && windows[win_cursor].start_tile <= old_idx {
                 win_stop = win_stop.max(windows[win_cursor].stop_tile);
                 req_new_end = req_new_end.max(windows[win_cursor].req_new_end);
@@ -473,40 +383,93 @@ pub(crate) fn commit_transaction(
                 } else {
                     let (o_start, o_rec) = prior.tree.tile_at(old_idx).expect("valid old tile");
                     let shifted_start = pos_map.old_to_new(o_start, Side::Right);
-                    let expected_cp = CheckpointState {
-                        profile_id: new_profile.id(),
-                        at_doc_start: cur_new_pos == 0,
-                    };
                     shifted_start == cur_new_pos
-                        && o_rec.entry_state == expected_cp
+                        && o_rec.entry_state == cur_cp
                         && !(o_rec.built_at_eof && cur_new_pos + o_rec.tile_bytes < new_len)
-                        && !can_fuse_with_next(
-                            raw_scanned_in_win.last().map(|(_, r)| r),
-                            &new_text,
-                            cur_new_pos,
-                            o_rec,
-                            new_profile,
-                        )
                 };
 
             if can_splice {
                 break;
             }
 
-            let raw = scan_tile_at(&new_text, new_profile, cur_new_pos, switches, &mut counters);
+            let raw = scan_tile_at(
+                &new_text,
+                new_profile,
+                cur_new_pos,
+                cur_cp,
+                switches,
+                &mut counters,
+            );
+            cur_cp = raw.exit_state.clone();
+            cur_cp.at_doc_start = false;
             let start_at = cur_new_pos;
             cur_new_pos += raw.tile_bytes;
             raw_scanned_in_win.push((start_at, raw));
         }
 
-        let right_key = if old_idx < old_tile_count {
-            prior
-                .tree
-                .tile_at(old_idx)
-                .map(|(_, r)| r.order_key.clone())
-        } else {
-            None
-        };
+        // Trim untouched identical leading/trailing tiles from the rescan window so `EditDiff`
+        // reports only the genuinely changed interior owners!
+        let mut lead_reused: Vec<Arc<BlockRecord>> = Vec::new();
+        let mut tail_reused: Vec<Arc<BlockRecord>> = Vec::new();
+        if !switches.no_reuse {
+            while !old_removed_in_win.is_empty() && !raw_scanned_in_win.is_empty() {
+                let (o_start, ref o_rec) = old_removed_in_win[0];
+                let (t_start, ref raw) = raw_scanned_in_win[0];
+                if is_identical_reused_tile(&pos_map, o_start, o_rec, t_start, raw) {
+                    let (_, kept_rec) = old_removed_in_win.remove(0);
+                    raw_scanned_in_win.remove(0);
+                    counters.reused_blocks += 1;
+                    lead_reused.push(kept_rec);
+                } else {
+                    break;
+                }
+            }
+
+            while !old_removed_in_win.is_empty() && !raw_scanned_in_win.is_empty() {
+                let (o_start, ref o_rec) = *old_removed_in_win.last().expect("non-vacant");
+                let (t_start, ref raw) = *raw_scanned_in_win.last().expect("non-vacant");
+                if is_identical_reused_tile(&pos_map, o_start, o_rec, t_start, raw) {
+                    let (_, kept_rec) = old_removed_in_win.pop().expect("pop old");
+                    raw_scanned_in_win.pop().expect("pop raw");
+                    counters.reused_blocks += 1;
+                    tail_reused.push(kept_rec);
+                } else {
+                    break;
+                }
+            }
+            tail_reused.reverse();
+        }
+
+        if !lead_reused.is_empty() {
+            let last_lead_key = lead_reused.last().map(|r| r.order_key.clone());
+            pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
+            let _ = last_lead_key;
+        }
+
+        let left_key = last_piece_order_key(&pieces).or_else(|| {
+            if win_start > 0 {
+                prior
+                    .tree
+                    .tile_at(win_start - 1)
+                    .map(|(_, r)| r.order_key.clone())
+            } else {
+                None
+            }
+        });
+
+        let right_key = tail_reused
+            .first()
+            .map(|r| r.order_key.clone())
+            .or_else(|| {
+                if old_idx < old_tile_count {
+                    prior
+                        .tree
+                        .tile_at(old_idx)
+                        .map(|(_, r)| r.order_key.clone())
+                } else {
+                    None
+                }
+            });
 
         let new_ord_list = OrderKey::between(
             left_key.as_ref(),
@@ -514,7 +477,6 @@ pub(crate) fn commit_transaction(
             raw_scanned_in_win.len(),
         );
 
-        // Match reusable untouched InlineHostSlots inside rebuilt tiles (e.g. E03).
         let mut reusable_old_hosts: ReusableMap = BTreeMap::new();
         let mut all_old_hosts: Vec<HostId> = Vec::new();
         for (o_start, o_rec) in &old_removed_in_win {
@@ -624,6 +586,10 @@ pub(crate) fn commit_transaction(
             pieces.push(Arc::new(BlockPiece::Records(Vec::new())));
             held_batches.push((slot_idx, held_tiles));
         }
+
+        if !tail_reused.is_empty() {
+            pieces.push(Arc::new(BlockPiece::Records(tail_reused)));
+        }
     }
 
     if old_idx < old_tile_count {
@@ -716,15 +682,23 @@ pub(crate) fn commit_transaction(
                 }
             }
 
-            let (rel_metadata, rel_nodes) = compile_block_record(
+            let (rel_metadata, rel_items) = compile_block_record(
                 &pt.raw.block_events,
                 &hosts,
                 &tile_buf,
                 at_doc_end,
                 new_profile,
+                (&pt.raw.entry_state, pt.raw.kept_depth, &pt.raw.exit_state),
             );
-            let (combine_kind, uses_blank_tail) =
-                inspect_nodes(&rel_nodes, &pt.raw.block_events, &tile_buf);
+            let cached_stats = BlockStats::from_tile(
+                pt.raw.tile_bytes,
+                pt.raw.read_ahead_bytes,
+                &pt.raw.entry_state,
+                &pt.raw.exit_state,
+                pt.raw.kept_depth,
+                pt.raw.tail_blank_quotes,
+                &rel_items,
+            );
             counters.created_blocks += 1;
 
             built_recs.push(Arc::new(BlockRecord {
@@ -733,14 +707,18 @@ pub(crate) fn commit_transaction(
                 tile_bytes: pt.raw.tile_bytes,
                 read_ahead_bytes: pt.raw.read_ahead_bytes,
                 entry_state: pt.raw.entry_state,
-                combine_kind,
-                uses_blank_tail,
+                exit_state: pt.raw.exit_state,
+                pre_cut_containers: pt.raw.pre_cut_containers,
+                kept_depth: pt.raw.kept_depth,
+                ended_with_blank: pt.raw.ended_with_blank,
+                tail_blank_quotes: pt.raw.tail_blank_quotes,
                 built_at_eof: pt.raw.built_at_eof,
                 defs: pt.raw.defs,
                 block_events: pt.raw.block_events,
                 hosts,
                 rel_metadata: rel_metadata.map(Arc::new),
-                rel_nodes: Arc::new(rel_nodes),
+                rel_items: Arc::new(rel_items),
+                cached_stats,
             }));
         }
         pieces[piece_idx] = Arc::new(BlockPiece::Records(built_recs));
@@ -812,22 +790,49 @@ pub(crate) fn commit_transaction(
                 }
             }
 
-            let (rel_metadata, rel_nodes) = compile_block_record(
+            let (rel_metadata, rel_items) = compile_block_record(
                 &rec.block_events,
                 &new_hosts,
                 &tile_buf,
                 at_doc_end,
                 new_profile,
+                (&rec.entry_state, rec.kept_depth, &rec.exit_state),
+            );
+            let cached_stats = BlockStats::from_tile(
+                rec.tile_bytes,
+                rec.read_ahead_bytes,
+                &rec.entry_state,
+                &rec.exit_state,
+                rec.kept_depth,
+                rec.tail_blank_quotes,
+                &rel_items,
             );
             let mut fresh_rec = (**rec).clone();
             fresh_rec.hosts = new_hosts;
             fresh_rec.rel_metadata = rel_metadata.map(Arc::new);
-            fresh_rec.rel_nodes = Arc::new(rel_nodes);
+            fresh_rec.rel_items = Arc::new(rel_items);
+            fresh_rec.cached_stats = cached_stats;
             updates.push((tile_idx, Arc::new(fresh_rec)));
         }
 
         for (tile_idx, next_rec) in updates {
             tree = tree.replace_tile(tile_idx, &next_rec);
+        }
+    }
+
+    // Check if any multi-tile outer `List` flipped its `tight` property in O(log B)!
+    for pl in &prior_lists {
+        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(pl.mapped_probe_byte) {
+            if let Some(new_ls) = tree.outer_list_span(new_t_idx) {
+                if new_ls.end_tile > new_ls.start_tile
+                    && new_ls.tight != pl.old_tight
+                    && !semantic_owners
+                        .iter()
+                        .any(|&(oid, sp)| oid == new_ls.head_owner && sp == new_ls.span)
+                {
+                    semantic_owners.push((new_ls.head_owner, new_ls.span));
+                }
+            }
         }
     }
 
@@ -853,8 +858,63 @@ pub(crate) fn commit_transaction(
     )
 }
 
-fn state_with_eof(state: DriverState) -> DriverState {
-    state
+fn is_identical_reused_tile(
+    pos_map: &PositionMap,
+    o_start: usize,
+    o_rec: &BlockRecord,
+    t_start: usize,
+    raw: &RawTile,
+) -> bool {
+    let old_bounds = Bounds::new(o_start, o_start + o_rec.tile_bytes);
+    !old_bounds_touched(pos_map, old_bounds)
+        && pos_map.old_to_new(o_start, Side::Right) == t_start
+        && raw.tile_bytes == o_rec.tile_bytes
+        && raw.entry_state == o_rec.entry_state
+        && raw.exit_state == o_rec.exit_state
+        && raw.kept_depth == o_rec.kept_depth
+        && raw.built_at_eof == o_rec.built_at_eof
+        && events_equal(&raw.block_events, &o_rec.block_events)
+}
+
+fn events_equal(left: &[Event], right: &[Event]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for (a, b) in left.iter().zip(right) {
+        if a.kind != b.kind
+            || a.name != b.name
+            || a.point.line != b.point.line
+            || a.point.column != b.point.column
+            || a.point.index != b.point.index
+            || a.point.vs != b.point.vs
+        {
+            return false;
+        }
+        match (&a.link, &b.link) {
+            (None, None) => {}
+            (Some(la), Some(lb)) => {
+                if la.previous != lb.previous || la.next != lb.next || la.content != lb.content {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn last_piece_order_key(pieces: &[Arc<BlockPiece>]) -> Option<OrderKey> {
+    for piece in pieces.iter().rev() {
+        match piece.as_ref() {
+            BlockPiece::Records(recs) => {
+                if let Some(last) = recs.last() {
+                    return Some(last.order_key.clone());
+                }
+            }
+            BlockPiece::Leaf(_) | BlockPiece::Node1(_) => return None,
+        }
+    }
+    None
 }
 
 fn add_sub_counters(dst: &mut Counters, sub: &Counters) {
@@ -882,10 +942,26 @@ fn rebuild_all_on_text(
 ) -> (DriverState, Counters) {
     let mut counters = Counters::default();
     let doc_len = text.len_bytes();
+    if doc_len == 0 {
+        counters.ran_to_eof = true;
+        return (
+            DriverState {
+                text,
+                tree: BlockTree::default(),
+                relations: core::mem::take(relations),
+                doc_span_end,
+            },
+            counters,
+        );
+    }
+
     let mut raw_tiles = Vec::new();
     let mut pos = 0usize;
+    let mut cur_cp = CheckpointState::doc_start(profile.id());
     while pos < doc_len {
-        let raw = scan_tile_at(&text, profile, pos, switches, &mut counters);
+        let raw = scan_tile_at(&text, profile, pos, cur_cp, switches, &mut counters);
+        cur_cp = raw.exit_state.clone();
+        cur_cp.at_doc_start = false;
         pos += raw.tile_bytes;
         raw_tiles.push(raw);
     }
@@ -946,10 +1022,23 @@ fn rebuild_all_on_text(
             });
         }
 
-        let (rel_metadata, rel_nodes) =
-            compile_block_record(&raw.block_events, &hosts, &tile_buf, at_doc_end, profile);
-        let (combine_kind, uses_blank_tail) =
-            inspect_nodes(&rel_nodes, &raw.block_events, &tile_buf);
+        let (rel_metadata, rel_items) = compile_block_record(
+            &raw.block_events,
+            &hosts,
+            &tile_buf,
+            at_doc_end,
+            profile,
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+        );
+        let cached_stats = BlockStats::from_tile(
+            raw.tile_bytes,
+            raw.read_ahead_bytes,
+            &raw.entry_state,
+            &raw.exit_state,
+            raw.kept_depth,
+            raw.tail_blank_quotes,
+            &rel_items,
+        );
         counters.created_blocks += 1;
         cur_byte += raw.tile_bytes;
 
@@ -959,14 +1048,18 @@ fn rebuild_all_on_text(
             tile_bytes: raw.tile_bytes,
             read_ahead_bytes: raw.read_ahead_bytes,
             entry_state: raw.entry_state,
-            combine_kind,
-            uses_blank_tail,
+            exit_state: raw.exit_state,
+            pre_cut_containers: raw.pre_cut_containers,
+            kept_depth: raw.kept_depth,
+            ended_with_blank: raw.ended_with_blank,
+            tail_blank_quotes: raw.tail_blank_quotes,
             built_at_eof: raw.built_at_eof,
             defs: raw.defs,
             block_events: raw.block_events,
             hosts,
             rel_metadata: rel_metadata.map(Arc::new),
-            rel_nodes: Arc::new(rel_nodes),
+            rel_items: Arc::new(rel_items),
+            cached_stats,
         }));
     }
 
@@ -1037,7 +1130,7 @@ fn build_rescan_windows(
         let o_e = edit.old_range.end;
         let n_e = edit.new_range.end;
 
-        let mut start_tile = match prior.tree.tile_at_byte(o_s) {
+        let init_tile = match prior.tree.tile_at_byte(o_s) {
             Some((idx, t_start, rec)) => {
                 if o_s == t_start + rec.tile_bytes && idx + 1 < tile_count {
                     idx + 1
@@ -1047,6 +1140,7 @@ fn build_rescan_windows(
             }
             None => tile_count.saturating_sub(1),
         };
+        let mut start_tile = init_tile;
 
         let mut stop_tile = if o_e <= o_s {
             start_tile
@@ -1063,7 +1157,7 @@ fn build_rescan_windows(
             }
         };
 
-        // Rewind predecessor tiles if lookahead, blank-line border, or cross-blank interaction requires it.
+        // Rewind predecessor tiles when lookahead, EOF extension, or immediate border cut changed.
         while start_tile > 0 {
             counters.tree_steps += 1;
             let prev_idx = start_tile - 1;
@@ -1074,11 +1168,23 @@ fn build_rescan_windows(
 
             let horizon_hit =
                 p_rec.read_ahead_bytes > 0 && p_old_end + p_rec.read_ahead_bytes >= o_s;
-            let no_blank_end = !store_ends_with_blank_line(new_text, p_new_start, p_new_end);
             let eof_extended = p_rec.built_at_eof && p_new_end < new_len;
-            let next_interacts = predecessor_interacts_at(p_rec, new_text, p_new_end, profile);
 
-            if horizon_hit || no_blank_end || eof_extended || next_interacts {
+            // Only the predecessor directly bordering `init_tile` (or within 2 lines for `DefinitionLists`)
+            // can have its cut invalidated by bytes edited at `o_s`!
+            let touches_edit = prev_idx + 1 == init_tile;
+            let near_def_list = profile.has(Feature::DefinitionLists) && prev_idx + 2 >= init_tile;
+
+            let border_broken = if touches_edit {
+                predecessor_cut_broken(p_rec, new_text, p_new_start, p_new_end, profile)
+            } else if near_def_list {
+                line_at_has_def_marker(new_text, p_new_end)
+                    || (p_new_end < new_len && line_after_blank_has_def_marker(new_text, p_new_end))
+            } else {
+                false
+            };
+
+            if horizon_hit || eof_extended || border_broken {
                 start_tile = prev_idx;
             } else {
                 break;
@@ -1116,116 +1222,201 @@ fn build_rescan_windows(
     fused
 }
 
-fn store_ends_with_blank_line(store: &TextStore, start: usize, end: usize) -> bool {
-    if end <= start || end > store.len_bytes() {
-        return false;
-    }
-    let last_b = store.byte_at(end - 1);
-    if !matches!(last_b, Some(b'\n' | b'\r')) {
-        return false;
-    }
-    let mut cur = end - 1;
-    if last_b == Some(b'\n') && cur > start && store.byte_at(cur - 1) == Some(b'\r') {
-        cur -= 1;
-    }
-    while cur > start {
-        match store.byte_at(cur - 1) {
-            Some(b'\n' | b'\r') => return true,
-            Some(b' ' | b'\t') => cur -= 1,
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn predecessor_interacts_at(
-    p_rec: &BlockRecord,
-    store: &TextStore,
-    at_byte: usize,
-    profile: &DialectProfile,
-) -> bool {
-    let len = store.len_bytes();
-    if at_byte >= len {
+fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
+    if at_byte >= store.len_bytes() {
         return false;
     }
     let l_end = store.next_line_end(at_byte);
     let mut line = Vec::new();
     store.read_into(Bounds::new(at_byte, l_end.min(at_byte + 256)), &mut line);
-
-    if is_blank_slice(&line) {
-        return true;
-    }
-    if profile.has(Feature::DefinitionLists) && crate::construct::definition_body::marks(&line, 0) {
-        return true;
-    }
-    let (indent_cols, first_b) = line_indent_and_first(&line, 0);
-    match p_rec.combine_kind {
-        CombineKind::Plain => false,
-        CombineKind::List { unanchored, .. } => {
-            indent_cols >= 2
-                || matches!(first_b, Some(b'*' | b'+' | b'-' | b'0'..=b'9'))
-                || (unanchored
-                    && profile.has(Feature::BlockIdentifiers)
-                    && starts_like_block_id(&line, 0))
-        }
-        CombineKind::DefList => profile.has(Feature::DefinitionLists),
-        CombineKind::Anchorable => {
-            profile.has(Feature::BlockIdentifiers) && starts_like_block_id(&line, 0)
-        }
-    }
+    crate::construct::definition_body::marks(&line, 0)
 }
 
-fn can_fuse_with_next(
-    prev_raw: Option<&RawTile>,
+fn line_after_blank_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
+    let len = store.len_bytes();
+    if at_byte >= len {
+        return false;
+    }
+    let l1_end = store.next_line_end(at_byte);
+    if l1_end >= len {
+        return false;
+    }
+    let l2_end = store.next_line_end(l1_end);
+    let mut buf = Vec::new();
+    store.read_into(Bounds::new(at_byte, l2_end.min(at_byte + 512)), &mut buf);
+    crate::construct::definition_body::blank_at(&buf, 0)
+        .is_some_and(|after| crate::construct::definition_body::marks(&buf, after))
+}
+
+fn predecessor_cut_broken(
+    p_rec: &BlockRecord,
     store: &TextStore,
-    next_byte: usize,
-    next_rec: &BlockRecord,
+    p_new_start: usize,
+    p_new_end: usize,
     profile: &DialectProfile,
 ) -> bool {
-    let Some(raw) = prev_raw else {
-        return false;
-    };
-    let last_block = last_top_block_name(&raw.block_events);
-    if matches!(last_block, Some(Name::ListOrdered | Name::ListUnordered))
-        && matches!(next_rec.combine_kind, CombineKind::List { .. })
+    if !p_rec.ended_with_blank {
+        // Non-blank cut (e.g. tight list item or heading): rewind 1 tile so `scan_tile_at` re-verifies cut!
+        return true;
+    }
+    if p_new_end <= p_new_start || p_new_end > store.len_bytes() {
+        return true;
+    }
+    if p_new_end >= store.len_bytes() {
+        // Next tile became empty / EOF -> `p_rec` is now at EOF (`built_at_eof` changed)!
+        return !p_rec.built_at_eof;
+    }
+
+    let next_end = store.next_line_end(p_new_end);
+    let mut next_line = Vec::new();
+    store.read_into(Bounds::new(p_new_end, next_end), &mut next_line);
+
+    if profile.has(Feature::DefinitionLists)
+        && (crate::construct::definition_body::marks(&next_line, 0)
+            || line_after_blank_has_def_marker(store, p_new_end))
     {
         return true;
     }
-    if last_block == Some(Name::DefinitionList) && next_rec.combine_kind == CombineKind::DefList {
-        return true;
-    }
-    if profile.has(Feature::BlockIdentifiers)
-        && matches!(
-            last_block,
-            Some(Name::ListOrdered | Name::ListUnordered | Name::BlockQuote | Name::Table)
-        )
-    {
-        let mut peek = Vec::new();
-        store.read_into(
-            Bounds::new(next_byte, (next_byte + 128).min(store.len_bytes())),
-            &mut peek,
-        );
-        if starts_like_block_id(&peek, 0) {
-            return true;
-        }
-    }
-    false
+
+    let probe = probe_line_prefix(
+        &next_line,
+        0,
+        next_line.len(),
+        &p_rec.pre_cut_containers,
+        false,
+        false,
+        profile,
+    );
+
+    // If `next_line` became blank, a directive closer `:::`, or changed how many `pre_cut_containers` continue,
+    // `p_rec`'s cut boundary or `exit_state` changed!
+    probe.is_flow_blank
+        || probe.is_directive_closer
+        || probe.continued_in != p_rec.exit_state.containers.len()
 }
 
-/// Scan a single self-contained top-level tile starting at `tile_start` in `store`.
+struct LineProbe {
+    continued_in: usize,
+    pierced: bool,
+    is_directive_closer: bool,
+    is_flow_blank: bool,
+}
+
+fn probe_line_prefix(
+    window: &[u8],
+    line_start: usize,
+    line_end: usize,
+    frames_in: &[ContainerFrame],
+    open: bool,
+    interrupt: bool,
+    profile: &DialectProfile,
+) -> LineProbe {
+    let ps = ParseState {
+        bytes: window,
+        definitions: Definitions::default(),
+        profile: Some(profile),
+        lookup: None,
+        max_seen: Cell::new(0),
+        lookup_calls: Cell::new(0),
+    };
+    let pt = Point {
+        line: 1,
+        column: 1,
+        index: line_start,
+        vs: 0,
+    };
+    let mut scratch = Tokenizer::new(pt.clone(), &ps);
+    let mut child = Tokenizer::new(pt, &ps);
+    child.interrupt = interrupt;
+    scratch.document.child = Some(Box::new(child));
+    scratch.document.open = open;
+    scratch.document.exits.push(None);
+
+    for f in frames_in {
+        scratch.stack.push(f.kind.name());
+        scratch.document.stack.push(ContainerState {
+            kind: f.kind,
+            blank_initial: f.blank_initial,
+            size: f.size,
+            closed: f.closed,
+            resume: Resume::Open,
+        });
+    }
+
+    let init = State::Next(StateName::Document(if frames_in.is_empty() {
+        document::Step::ContainerNewBefore
+    } else {
+        document::Step::ContainerOldBefore
+    }));
+    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+
+    let is_directive_closer = scratch
+        .document
+        .stack
+        .iter()
+        .enumerate()
+        .any(|(i, c)| c.closed && !frames_in.get(i).is_some_and(|f| f.closed));
+    let open_rem = scratch
+        .document
+        .stack
+        .iter()
+        .take_while(|c| c.resume == Resume::Open)
+        .count();
+    let continued_in = scratch.document.continued.min(open_rem);
+    let pierced = scratch.document.child.as_ref().is_some_and(|c| c.pierce);
+    let flow_start = scratch
+        .document
+        .data
+        .map_or(line_end, |ev_idx| scratch.events[ev_idx].point.index);
+    let is_flow_blank =
+        !pierced && !is_directive_closer && is_blank_slice(&window[flow_start..line_end]);
+
+    LineProbe {
+        continued_in,
+        pierced,
+        is_directive_closer,
+        is_flow_blank,
+    }
+}
+
+fn tok_stack_to_frames(
+    stack: &[ContainerState],
+    in_frames: &[ContainerFrame],
+) -> Vec<ContainerFrame> {
+    let mut out = Vec::with_capacity(stack.len());
+    for (idx, cs) in stack.iter().enumerate() {
+        if cs.resume == Resume::Exited {
+            continue;
+        }
+        let marker = if cs.resume == Resume::Open && idx < in_frames.len() {
+            in_frames[idx].marker
+        } else {
+            0
+        };
+        out.push(ContainerFrame {
+            kind: cs.kind,
+            size: cs.size,
+            blank_initial: cs.blank_initial,
+            closed: cs.closed,
+            marker,
+        });
+    }
+    out
+}
+
+/// Scan a single self-contained top-level or container-interior tile starting at `tile_start` in `store`.
 #[allow(clippy::too_many_lines)]
 fn scan_tile_at(
     store: &TextStore,
     profile: &DialectProfile,
     tile_start: usize,
+    entry_state: CheckpointState,
     switches: FaultSwitch,
     counters: &mut Counters,
 ) -> RawTile {
     let doc_len = store.len_bytes();
-    let entry_state = CheckpointState {
-        profile_id: profile.id(),
-        at_doc_start: tile_start == 0,
-    };
+    let in_frames = &entry_state.containers;
+    let d_in = in_frames.len();
 
     let mut win_aim = INIT_WIN_BYTES;
     let mut window: Vec<u8> = Vec::new();
@@ -1259,18 +1450,44 @@ fn scan_tile_at(
             },
             &parse_state,
         );
-        let mut state = State::Next(StateName::Document(if entry_state.at_doc_start {
-            document::Step::Start
+
+        let mut state = if d_in == 0 && entry_state.exited.is_none() {
+            State::Next(StateName::Document(if entry_state.at_doc_start {
+                document::Step::Start
+            } else {
+                document::Step::StartPastFrontmatter
+            }))
         } else {
-            document::Step::StartPastFrontmatter
-        }));
+            for f in in_frames.iter() {
+                tok.enter(f.kind.name());
+                tok.document.stack.push(ContainerState {
+                    kind: f.kind,
+                    blank_initial: f.blank_initial,
+                    size: f.size,
+                    closed: f.closed,
+                    resume: Resume::Open,
+                });
+            }
+            if let Some(exited_kind) = entry_state.exited {
+                tok.document.stack.push(ContainerState {
+                    kind: exited_kind,
+                    blank_initial: false,
+                    size: 0,
+                    closed: false,
+                    resume: Resume::Exited,
+                });
+            }
+            State::Next(StateName::Document(document::Step::StartWithContainers))
+        };
 
         let mut cur = 0usize;
         let mut lines_fed = 0usize;
         let mut saw_filled = false;
+        let mut last_line_blank = false;
         let mut need_wider = false;
         let mut cut_rel = window.len();
         let mut cut_at_eof = win_at_eof;
+        let mut keep_stack_len = 0usize;
 
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
@@ -1279,7 +1496,6 @@ fn scan_tile_at(
                 need_wider = true;
                 break;
             }
-            // Ensure `definition_term::near` has 2 lookahead lines in `window`!
             if profile.has(Feature::DefinitionLists)
                 && !win_at_eof
                 && lines_available(&window, cur) < 3
@@ -1288,7 +1504,6 @@ fn scan_tile_at(
                 break;
             }
 
-            let raw_blank = is_blank_slice(&window[cur..l_end]);
             state = tok.push((cur, 0), (l_end, 0), state);
             lines_fed += 1;
 
@@ -1300,6 +1515,7 @@ fn scan_tile_at(
             if l_end == window.len() && win_at_eof {
                 cut_rel = l_end;
                 cut_at_eof = true;
+                keep_stack_len = 0;
                 break;
             }
 
@@ -1311,22 +1527,26 @@ fn scan_tile_at(
                 }
             }
 
-            if !raw_blank {
+            let line_pure_blank = is_line_pure_blank(&tok, cur);
+            last_line_blank = line_pure_blank;
+            if !line_pure_blank {
                 saw_filled = true;
+            }
+
+            if !saw_filled {
                 cur = l_end;
                 continue;
             }
 
-            if saw_filled
-                && state == State::Next(StateName::Document(document::Step::ContainerOldBefore))
-            {
+            if state == State::Next(StateName::Document(document::Step::ContainerOldBefore)) {
                 let mut done_scan = false;
-                // Absorb any additional contiguous blank lines before deciding cut!
+                // Absorb any contiguous flow-blank continuation lines before probing cut!
                 loop {
                     if l_end == window.len() {
                         if win_at_eof {
                             cut_rel = l_end;
                             cut_at_eof = true;
+                            keep_stack_len = 0;
                             done_scan = true;
                         } else {
                             need_wider = true;
@@ -1338,12 +1558,38 @@ fn scan_tile_at(
                         need_wider = true;
                         break;
                     }
-                    if is_blank_slice(&window[l_end..next_end]) {
+                    if !win_at_eof && lines_available(&window, l_end) < 3 {
+                        need_wider = true;
+                        break;
+                    }
+
+                    let cur_frames = tok_stack_to_frames(&tok.document.stack, in_frames);
+                    let child_interrupt = tok.document.child.as_ref().is_some_and(|c| c.interrupt);
+                    let probe = probe_line_prefix(
+                        &window,
+                        l_end,
+                        next_end,
+                        &cur_frames,
+                        tok.document.open,
+                        child_interrupt,
+                        profile,
+                    );
+
+                    if probe.is_flow_blank
+                        && tok.document.closer.is_none()
+                        && tok
+                            .document
+                            .child
+                            .as_ref()
+                            .is_some_and(|c| !c.concrete && c.term.is_none())
+                    {
                         if next_end == window.len() && win_at_eof {
                             state = tok.push((l_end, 0), (next_end, 0), state);
                             lines_fed += 1;
+                            last_line_blank = true;
                             cut_rel = next_end;
                             cut_at_eof = true;
+                            keep_stack_len = 0;
                             done_scan = true;
                             break;
                         }
@@ -1352,16 +1598,17 @@ fn scan_tile_at(
                         if state == State::Next(StateName::Document(document::Step::FlowEnd)) {
                             state = document::settle_line_end(&mut tok);
                         }
+                        last_line_blank = true;
                         l_end = next_end;
                         continue;
                     }
-                    if !win_at_eof && lines_available(&window, l_end) < 3 {
-                        need_wider = true;
-                        break;
-                    }
-                    if can_cut_before(&tok, &window, l_end, profile, switches) {
+
+                    if let Some(keep_len) =
+                        decide_cut_at(&tok, &probe, &window, l_end, next_end, switches)
+                    {
                         cut_rel = l_end;
                         cut_at_eof = false;
+                        keep_stack_len = keep_len;
                         done_scan = true;
                     } else {
                         cur = l_end;
@@ -1390,16 +1637,35 @@ fn scan_tile_at(
         let child_failed = tok.document.child.as_ref().map_or(0, |c| c.failed_bytes);
         let tok_failed = tok.failed_bytes + child_failed;
 
+        let pre_cut_vec = tok_stack_to_frames(&tok.document.stack, in_frames);
+        let raw_exit_stack = if cut_at_eof {
+            Vec::new()
+        } else {
+            tok.document.stack[..keep_stack_len.min(tok.document.stack.len())].to_vec()
+        };
+        let kept_depth = raw_exit_stack
+            .iter()
+            .take_while(|c| c.resume == Resume::Open)
+            .count();
+        let exited = (!cut_at_eof)
+            .then(|| {
+                tok.document
+                    .stack
+                    .get(raw_exit_stack.len())
+                    .filter(|c| c.resume != Resume::Exited)
+                    .map(|c| c.kind)
+            })
+            .flatten();
+
         if cut_at_eof {
             let _ = tok.flush(state, true);
         } else {
-            let _ = document::finish_cut_tile(&mut tok);
+            let _ = document::finish_cut_tile(&mut tok, raw_exit_stack.len());
         }
 
         let max_seen = parse_state.max_seen.get();
         let mut events = tok.events;
 
-        // Settle heading/callout trailing attributes and string subtokens on `&window[..cut_rel]`.
         let tile_slice = &window[..cut_rel];
         let tile_ps = ParseState {
             bytes: tile_slice,
@@ -1421,6 +1687,13 @@ fn scan_tile_at(
         counters.failed_probe_bytes += tok_failed;
         counters.block_lines += lines_fed;
 
+        let exit_frames =
+            build_exit_frames(&raw_exit_stack, kept_depth, in_frames, &events, tile_slice);
+        let pre_cut_containers =
+            build_pre_cut_frames(&pre_cut_vec, &exit_frames, &events, tile_slice);
+        let exit_state = CheckpointState::new(profile.id(), false, exited, &exit_frames);
+        let tail_quotes = compute_tail_blank_quotes(tile_slice);
+
         let defs = extract_defs(&events, tile_slice);
         let raw_hosts = extract_raw_hosts(&events);
         let read_ahead_bytes = max_seen.saturating_sub(cut_rel);
@@ -1429,6 +1702,11 @@ fn scan_tile_at(
             tile_bytes: cut_rel,
             read_ahead_bytes,
             entry_state,
+            exit_state,
+            pre_cut_containers,
+            kept_depth,
+            ended_with_blank: last_line_blank,
+            tail_blank_quotes: tail_quotes,
             built_at_eof: cut_at_eof,
             block_events: Arc::new(events),
             raw_hosts,
@@ -1437,103 +1715,311 @@ fn scan_tile_at(
     }
 }
 
-fn can_cut_before(
-    tok: &Tokenizer,
-    window: &[u8],
-    next_start: usize,
-    profile: &DialectProfile,
-    switches: FaultSwitch,
-) -> bool {
-    if tok.document.closer.is_some() || tok.document.open {
-        return false;
+fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
+    for ev in tok.events.iter().rev() {
+        if ev.point.index < line_start_byte {
+            break;
+        }
+        if ev.kind == EventKind::Enter
+            && !matches!(
+                ev.name,
+                Name::SpaceOrTab
+                    | Name::ContainerIndent
+                    | Name::BlockQuotePrefix
+                    | Name::BlockQuoteMarker
+                    | Name::Data
+            )
+        {
+            return false;
+        }
     }
-    let Some(child) = tok.document.child.as_ref() else {
+    let Some(ch) = tok.document.child.as_ref() else {
         return false;
     };
-    if child.term.is_some() || child.interrupt {
-        return false;
+    let mut saw_blank_eol = false;
+    for ev in ch.events.iter().rev() {
+        if ev.point.index < line_start_byte {
+            break;
+        }
+        if ev.kind == EventKind::Enter {
+            if ev.name == Name::BlankLineEnding {
+                saw_blank_eol = true;
+            } else if ev.name != Name::SpaceOrTab {
+                return false;
+            }
+        }
     }
-    if child.concrete && !switches.weak_fence_check {
-        return false;
+    saw_blank_eol
+}
+
+fn decide_cut_at(
+    tok: &Tokenizer,
+    probe: &LineProbe,
+    window: &[u8],
+    next_start: usize,
+    next_end: usize,
+    switches: FaultSwitch,
+) -> Option<usize> {
+    if tok.document.closer.is_some() || probe.is_directive_closer {
+        return None;
+    }
+    let child = tok.document.child.as_ref()?;
+    if child.term.is_some() {
+        return None;
     }
     if switches.weak_fence_check && child.stack.as_slice() == [Name::CodeFenced] {
-        return tok.document.stack.is_empty();
+        return tok.document.stack.is_empty().then_some(0);
     }
-    if !child.stack.is_empty() {
-        if child.stack.as_slice() == [Name::CodeIndented] && tok.document.stack.is_empty() {
-            let (indent_cols, _) = line_indent_and_first(window, next_start);
-            return indent_cols < 4;
-        }
-        return false;
+    if child.concrete {
+        return None;
     }
 
-    let (indent_cols, first_b) = line_indent_and_first(window, next_start);
-    if tok.document.stack.is_empty() {
-        if tok.events.iter().any(|e| e.name == Name::ListItem)
-            && indent_cols <= 3
-            && matches!(first_b, Some(b'*' | b'+' | b'-' | b'0'..=b'9'))
-        {
-            return false;
+    // Subcase A: Flow leaf is completely closed (`!open && child.stack.is_empty() && !interrupt`)!
+    if !tok.document.open && child.stack.is_empty() && !child.interrupt {
+        let table_open = probe.continued_in == tok.document.stack.len()
+            && !probe.pierced
+            && !child.events.is_empty()
+            && matches!(
+                child.events[skip::opt_back(
+                    &child.events,
+                    child.events.len() - 1,
+                    &[Name::LineEnding, Name::SpaceOrTab],
+                )]
+                .name,
+                Name::TableHead | Name::TableRow
+            );
+        if !table_open {
+            return Some(probe.continued_in);
         }
-        if profile.has(Feature::DefinitionLists)
-            && (child_has_event(child, Name::DefinitionTerm)
-                || tok.events.iter().any(|e| e.name == Name::DefinitionBody))
-            && (crate::construct::definition_body::marks(window, next_start)
-                || crate::construct::definition_term::near(window, next_start))
-        {
-            return false;
-        }
-        if profile.has(Feature::BlockIdentifiers)
-            && tok_ends_anchorable(tok, child)
-            && starts_like_block_id(window, next_start)
-        {
-            return false;
-        }
-        return true;
     }
-    match tok.document.stack[0].kind {
-        Container::FootnoteDefinition => indent_cols < 4,
-        Container::DefinitionBody => {
-            indent_cols < tok.document.stack[0].size
-                && !crate::construct::definition_body::marks(window, next_start)
-                && !(profile.has(Feature::DefinitionLists)
-                    && crate::construct::definition_term::near(window, next_start))
+
+    // Subcase B: Indented code open, and next line either exits container, pierces, or fails 4-col indent!
+    if !tok.document.open && child.stack.as_slice() == [Name::CodeIndented] {
+        if probe.continued_in < tok.document.stack.len() || probe.pierced {
+            return Some(probe.continued_in);
         }
-        Container::ListItem => {
-            indent_cols < tok.document.stack[0].size
-                && !matches!(first_b, Some(b'*' | b'+' | b'-' | b'0'..=b'9'))
-                && !(profile.has(Feature::BlockIdentifiers)
-                    && starts_like_block_id(window, next_start))
+        let (indent_cols, _) = line_indent_after_containers(tok, window, next_start, next_end);
+        if indent_cols < 4 {
+            return Some(probe.continued_in);
         }
-        Container::BlockQuote | Container::Directive => false,
+        return None;
     }
+
+    // Subcase C: Open non-concrete flow (`Paragraph` / candidate `TableHead` / `BlockIdentifierLine` / `Callout` header)
+    // pierced by a new container!
+    if tok.document.open && probe.pierced {
+        return Some(probe.continued_in);
+    }
+
+    None
 }
 
-fn child_has_event(child: &Tokenizer, wanted: Name) -> bool {
-    child.events.iter().any(|e| e.name == wanted)
+fn line_indent_after_containers(
+    tok: &Tokenizer,
+    window: &[u8],
+    line_start: usize,
+    line_end: usize,
+) -> (usize, Option<u8>) {
+    // Re-run prefix consume to find exact column after continued containers.
+    let ps = ParseState {
+        bytes: window,
+        definitions: Definitions::default(),
+        profile: tok.parse_state.profile,
+        lookup: None,
+        max_seen: Cell::new(0),
+        lookup_calls: Cell::new(0),
+    };
+    let pt = Point {
+        line: 1,
+        column: 1,
+        index: line_start,
+        vs: 0,
+    };
+    let mut scratch = Tokenizer::new(pt.clone(), &ps);
+    scratch.document.child = Some(Box::new(Tokenizer::new(pt, &ps)));
+    scratch.document.exits.push(None);
+    for cs in &tok.document.stack {
+        scratch.stack.push(cs.kind.name());
+        scratch.document.stack.push(*cs);
+    }
+    let init = State::Next(StateName::Document(if tok.document.stack.is_empty() {
+        document::Step::ContainerNewBefore
+    } else {
+        document::Step::ContainerOldBefore
+    }));
+    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+    let flow_idx = scratch
+        .document
+        .data
+        .map_or(line_end, |ev_i| scratch.events[ev_i].point.index);
+    line_indent_and_first(&window[..line_end], flow_idx)
 }
 
-fn tok_ends_anchorable(tok: &Tokenizer, child: &Tokenizer) -> bool {
-    tok.events
-        .iter()
-        .any(|e| matches!(e.name, Name::BlockQuote | Name::ListItem))
-        || child.events.iter().any(|e| e.name == Name::TableHead)
-}
-
-fn last_top_block_name(events: &[Event]) -> Option<Name> {
-    let mut depth = 0usize;
-    let mut last = None;
-    for ev in events {
+fn build_exit_frames(
+    raw_exit_stack: &[ContainerState],
+    kept_depth: usize,
+    in_frames: &[ContainerFrame],
+    events: &[Event],
+    tile_slice: &[u8],
+) -> Vec<ContainerFrame> {
+    if raw_exit_stack.is_empty() {
+        return Vec::new();
+    }
+    let mut exits = vec![0usize; events.len()];
+    let mut st = Vec::new();
+    for (i, ev) in events.iter().enumerate() {
         if ev.kind == EventKind::Enter {
-            if depth == 0 && matches!(ev.name.role(), crate::event::Role::Block(_)) {
-                last = Some(ev.name);
+            st.push(i);
+        } else if let Some(en) = st.pop() {
+            exits[en] = i;
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_exit_stack.len());
+    for (idx, cs) in raw_exit_stack.iter().enumerate().take(kept_depth) {
+        out.push(ContainerFrame {
+            kind: cs.kind,
+            size: cs.size,
+            blank_initial: cs.blank_initial,
+            closed: cs.closed,
+            marker: in_frames[idx].marker,
+        });
+    }
+
+    let (mut cur_from, mut cur_to) = if kept_depth == 0 {
+        (0usize, events.len())
+    } else {
+        (kept_depth, exits[kept_depth - 1])
+    };
+
+    for cs in raw_exit_stack.iter().skip(kept_depth) {
+        let want = cs.kind.name();
+        let last_ch = top_last_enter(events, &exits, cur_from, cur_to);
+        let mut chosen = last_ch.unwrap_or(0);
+        if let Some(ch) = last_ch {
+            let nm = events[ch].name;
+            if nm == want {
+                chosen = ch;
+            } else if matches!(nm, Name::ListOrdered | Name::ListUnordered) {
+                if let Some(sub) = top_last_enter(events, &exits, ch + 1, exits[ch]) {
+                    chosen = sub;
+                }
+            } else if nm == Name::DefinitionList {
+                if let Some(di) = top_last_enter(events, &exits, ch + 1, exits[ch]) {
+                    if let Some(db) =
+                        last_enter_named(events, &exits, di + 1, exits[di], Name::DefinitionBody)
+                    {
+                        chosen = db;
+                    }
+                }
             }
-            depth += 1;
+        }
+        let marker = if cs.kind == Container::ListItem {
+            let m_idx = skip::to(events, chosen, &[Name::ListItemMarker]);
+            if m_idx < events.len() {
+                tile_slice
+                    .get(events[m_idx].point.index)
+                    .copied()
+                    .unwrap_or(b'-')
+            } else {
+                b'-'
+            }
         } else {
-            depth = depth.saturating_sub(1);
+            0
+        };
+        out.push(ContainerFrame {
+            kind: cs.kind,
+            size: cs.size,
+            blank_initial: cs.blank_initial,
+            closed: cs.closed,
+            marker,
+        });
+        cur_from = chosen + 1;
+        cur_to = exits[chosen];
+    }
+
+    out
+}
+
+fn build_pre_cut_frames(
+    pre_cut_vec: &[ContainerFrame],
+    exit_frames: &[ContainerFrame],
+    events: &[Event],
+    tile_slice: &[u8],
+) -> Arc<[ContainerFrame]> {
+    if pre_cut_vec.is_empty() {
+        return CheckpointState::doc_start(crate::session::ProfileId(0)).containers;
+    }
+    let mut out = pre_cut_vec.to_vec();
+    for (idx, ef) in exit_frames.iter().enumerate() {
+        if idx < out.len() {
+            out[idx].marker = ef.marker;
+        }
+    }
+    let last_marker = find_last_list_marker(events, tile_slice);
+    for slot in &mut out {
+        if slot.kind == Container::ListItem && slot.marker == 0 {
+            slot.marker = last_marker.unwrap_or(b'-');
+        }
+    }
+    Arc::from(out)
+}
+
+fn top_last_enter(events: &[Event], exits: &[usize], from: usize, to: usize) -> Option<usize> {
+    let mut idx = from;
+    let mut last = None;
+    while idx < to {
+        if events[idx].kind == EventKind::Enter {
+            last = Some(idx);
+            idx = exits[idx] + 1;
+        } else {
+            idx += 1;
         }
     }
     last
+}
+
+fn last_enter_named(
+    events: &[Event],
+    exits: &[usize],
+    from: usize,
+    to: usize,
+    want: Name,
+) -> Option<usize> {
+    let mut idx = from;
+    let mut last = None;
+    while idx < to {
+        if events[idx].kind == EventKind::Enter {
+            if events[idx].name == want {
+                last = Some(idx);
+            }
+            idx = exits[idx] + 1;
+        } else {
+            idx += 1;
+        }
+    }
+    last
+}
+
+fn compute_tail_blank_quotes(tile_slice: &[u8]) -> Option<u16> {
+    let last_b = *tile_slice.last()?;
+    if !matches!(last_b, b'\n' | b'\r') {
+        return None;
+    }
+    let mut cur = tile_slice.len() - 1;
+    if last_b == b'\n' && cur > 0 && tile_slice[cur - 1] == b'\r' {
+        cur -= 1;
+    }
+    let mut quotes: u16 = 0;
+    while cur > 0 && !matches!(tile_slice[cur - 1], b'\n' | b'\r') {
+        cur -= 1;
+        match tile_slice[cur] {
+            b' ' | b'\t' | b'\r' => {}
+            b'>' => quotes = quotes.saturating_add(1),
+            _ => return None,
+        }
+    }
+    Some(quotes)
 }
 
 struct HostEnv<'a> {
@@ -1572,7 +2058,6 @@ fn run_inline_host(
     let mut custom_tokens = tok.custom_tokens;
     let mut failed_bytes = tok.failed_bytes;
 
-    // Resolve any nested sublinks (e.g. ResourceDestinationText, ResourceTitleText, DirectiveLabelText).
     resolve_nested_links(
         &mut sub_events,
         &ps,
@@ -1647,9 +2132,22 @@ fn compile_block_record(
     tile_bytes: &[u8],
     at_doc_end: bool,
     profile: &DialectProfile,
-) -> (Option<Node>, Vec<Node>) {
+    (entry_state, kept_depth, exit_state): (&CheckpointState, usize, &CheckpointState),
+) -> (Option<Node>, Vec<TileItem>) {
     if hosts.is_empty() {
-        return compile_tile(block_events, tile_bytes, at_doc_end, &[], Some(profile));
+        return compile_tile_items(
+            TileCompileInput {
+                events: block_events,
+                bytes: tile_bytes,
+                at_doc_end,
+                custom_tokens: &[],
+                profile: Some(profile),
+                in_depth: entry_state.containers.len(),
+                kept_depth,
+                exit_frames: &exit_state.containers,
+            },
+            &entry_state.containers,
+        );
     }
 
     let mut expanded = block_events.to_vec();
@@ -1671,48 +2169,20 @@ fn compile_block_record(
         }
     }
     map.consume(&mut expanded);
-    compile_tile(
-        &expanded,
-        tile_bytes,
-        at_doc_end,
-        &custom_tokens,
-        Some(profile),
+
+    compile_tile_items(
+        TileCompileInput {
+            events: &expanded,
+            bytes: tile_bytes,
+            at_doc_end,
+            custom_tokens: &custom_tokens,
+            profile: Some(profile),
+            in_depth: entry_state.containers.len(),
+            kept_depth,
+            exit_frames: &exit_state.containers,
+        },
+        &entry_state.containers,
     )
-}
-
-fn inspect_nodes(nodes: &[Node], block_events: &[Event], tile_bytes: &[u8]) -> (CombineKind, bool) {
-    let mut uses_blank_tail = block_events.iter().any(|e| {
-        matches!(
-            e.name,
-            Name::ThematicBreak
-                | Name::FootnoteDefinition
-                | Name::CodeIndented
-                | Name::ListOrdered
-                | Name::ListUnordered
-                | Name::BlockQuote
-        )
-    });
-
-    let Some(last) = nodes.last() else {
-        return (CombineKind::Plain, uses_blank_tail);
-    };
-    let unanchored = last.anchor.is_none();
-    let combine = match &last.kind {
-        Kind::List { delimiter, .. } => {
-            uses_blank_tail = true;
-            let marker =
-                find_last_list_marker(block_events, tile_bytes).unwrap_or(match delimiter {
-                    Some(crate::ast::Delimiter::Parenthesis) => b')',
-                    Some(crate::ast::Delimiter::Period) => b'.',
-                    None => b'-',
-                });
-            CombineKind::List { marker, unanchored }
-        }
-        Kind::DefinitionList { .. } => CombineKind::DefList,
-        Kind::Callout { .. } | Kind::Table { .. } if unanchored => CombineKind::Anchorable,
-        _ => CombineKind::Plain,
-    };
-    (combine, uses_blank_tail)
 }
 
 fn find_last_list_marker(events: &[Event], tile_bytes: &[u8]) -> Option<u8> {
@@ -1761,7 +2231,6 @@ fn extract_defs(events: &[Event], bytes: &[u8]) -> Vec<DefRecord> {
         return Vec::new();
     }
 
-    // Build exits table once to extract decoded destination/title/label cleanly.
     let mut exits = vec![0usize; events.len()];
     let mut stack = Vec::new();
     for (i, ev) in events.iter().enumerate() {
@@ -1919,9 +2388,4 @@ fn line_indent_and_first(bytes: &[u8], from: usize) -> (usize, Option<u8>) {
         }
     }
     (cols, None)
-}
-
-fn starts_like_block_id(bytes: &[u8], from: usize) -> bool {
-    let (cols, first_b) = line_indent_and_first(bytes, from);
-    cols <= 3 && first_b == Some(b'#')
 }

@@ -17,7 +17,7 @@ use crate::event::{Content, Event, Kind, Link, Name};
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, Subresult};
-use crate::tokenizer::{Container, ContainerState, Tokenizer};
+use crate::tokenizer::{Container, ContainerState, Resume, Tokenizer};
 use crate::util::skip;
 
 /// Containers, in the order a new one is tried.
@@ -61,7 +61,7 @@ impl Container {
     }
 
     /// Event name of a container of this kind.
-    fn name(self) -> Name {
+    pub(crate) fn name(self) -> Name {
         match self {
             Container::BlockQuote => Name::BlockQuote,
             Container::Directive => Name::DirectiveContainer,
@@ -139,6 +139,20 @@ fn start_past_frontmatter(tokenizer: &mut Tokenizer) -> State {
     State::Redo(StateName::Document(Step::ContainerNewBefore))
 }
 
+/// Start of an interior tile resuming existing open containers.
+fn start_with_containers(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.document.child = Some(Box::new(Tokenizer::new(
+        tokenizer.point.clone(),
+        tokenizer.parse_state,
+    )));
+
+    if tokenizer.document.stack.is_empty() {
+        State::Redo(StateName::Document(Step::ContainerNewBefore))
+    } else {
+        State::Redo(StateName::Document(Step::ContainerOldBefore))
+    }
+}
+
 /// At optional frontmatter.
 ///
 /// ```markdown
@@ -169,6 +183,9 @@ fn container_old_before(tokenizer: &mut Tokenizer) -> State {
     // If there are more existing containers, check whether the next one continues.
     if tokenizer.document.continued < tokenizer.document.stack.len() {
         let container = &tokenizer.document.stack[tokenizer.document.continued];
+        if container.resume == Resume::Exited {
+            return State::Redo(StateName::Document(Step::ContainerNewBefore));
+        }
 
         let name = container.kind.cont();
 
@@ -250,6 +267,7 @@ fn container_new_before(tokenizer: &mut Tokenizer) -> State {
         blank_initial: false,
         size: 0,
         closed: false,
+        resume: Resume::Local,
     });
     tokenizer
         .document
@@ -298,6 +316,7 @@ fn container_new(tokenizer: &mut Tokenizer, mut index: usize) -> State {
             blank_initial: false,
             size: 0,
             closed: false,
+            resume: Resume::Local,
         };
         tokenizer.attempt(
             State::Next(StateName::Document(Step::ContainerNewAfter)),
@@ -420,10 +439,13 @@ pub fn settle_line_end(tokenizer: &mut Tokenizer) -> State {
     State::Next(StateName::Document(Step::ContainerOldBefore))
 }
 
-/// Finalize a cut tile right after one or more blank lines before a non-blank line.
-pub fn finish_cut_tile(tokenizer: &mut Tokenizer) -> Subresult {
+/// Finalize a cut tile, exiting containers past `keep_stack_len` at the last line
+/// and closing remaining `0..keep_stack_len` containers at the tile end boundary.
+pub fn finish_cut_tile(tokenizer: &mut Tokenizer, keep_stack_len: usize) -> Subresult {
     {
         let child = tokenizer.document.child.as_mut().unwrap();
+        child.lazy = true;
+        child.pierce = true;
         let state = tokenizer
             .document
             .state
@@ -433,10 +455,14 @@ pub fn finish_cut_tile(tokenizer: &mut Tokenizer) -> Subresult {
         child.definitions.append(&mut result.definitions);
     }
 
-    if !tokenizer.document.stack.is_empty() {
-        let mut stack_close = tokenizer.document.stack.split_off(0);
+    let keep_clamped = keep_stack_len.min(tokenizer.document.stack.len());
+    if keep_clamped < tokenizer.document.stack.len() {
+        let mut stack_close = tokenizer.document.stack.split_off(keep_clamped);
         let mut exits = Vec::with_capacity(stack_close.len());
         while let Some(container) = stack_close.pop() {
+            if container.resume == Resume::Exited {
+                continue;
+            }
             let name = container.kind.name();
             exits.push(Event {
                 kind: Kind::Exit,
@@ -453,11 +479,41 @@ pub fn finish_cut_tile(tokenizer: &mut Tokenizer) -> Subresult {
                 }
             }
         }
-        if let Some(slot) = tokenizer.document.exits.last_mut() {
-            match slot {
-                Some(prior) => prior.extend(exits),
-                None => *slot = Some(exits),
+        if !exits.is_empty() {
+            if let Some(slot) = tokenizer.document.exits.last_mut() {
+                match slot {
+                    Some(prior) => prior.extend(exits),
+                    None => *slot = Some(exits),
+                }
             }
+        }
+    }
+
+    if !tokenizer.document.stack.is_empty() {
+        let mut kept_close = tokenizer.document.stack.split_off(0);
+        let mut kept_exits = Vec::with_capacity(kept_close.len());
+        while let Some(container) = kept_close.pop() {
+            if container.resume == Resume::Exited {
+                continue;
+            }
+            let name = container.kind.name();
+            kept_exits.push(Event {
+                kind: Kind::Exit,
+                name,
+                point: tokenizer.point.clone(),
+                link: None,
+            });
+            let mut stack_index = tokenizer.stack.len();
+            while stack_index > 0 {
+                stack_index -= 1;
+                if tokenizer.stack[stack_index] == name {
+                    tokenizer.stack.remove(stack_index);
+                    break;
+                }
+            }
+        }
+        if !kept_exits.is_empty() {
+            tokenizer.document.exits.push(Some(kept_exits));
         }
     }
 
@@ -625,10 +681,12 @@ fn exit_containers(tokenizer: &mut Tokenizer, phase: &Phase) {
     }
 
     if !stack_close.is_empty() {
-        let index = tokenizer.document.exits.len() - (if *phase == Phase::After { 2 } else { 1 });
         let mut exits = Vec::with_capacity(stack_close.len());
 
         while let Some(container) = stack_close.pop() {
+            if container.resume == Resume::Exited {
+                continue;
+            }
             let name = container.kind.name();
 
             exits.push(Event {
@@ -654,11 +712,25 @@ fn exit_containers(tokenizer: &mut Tokenizer, phase: &Phase) {
             debug_assert!(found, "expected to find container event to exit");
         }
 
-        debug_assert!(
-            tokenizer.document.exits[index].is_none(),
-            "expected no exits yet"
-        );
-        tokenizer.document.exits[index] = Some(exits);
+        if !exits.is_empty() {
+            if *phase == Phase::After && tokenizer.document.exits.len() < 2 {
+                let insert_at = tokenizer.stack.len().min(tokenizer.events.len());
+                if let Some(first_ev) = tokenizer.events.first().cloned() {
+                    for ev in &mut exits {
+                        ev.point = first_ev.point.clone();
+                    }
+                }
+                tokenizer.events.splice(insert_at..insert_at, exits);
+            } else {
+                let index =
+                    tokenizer.document.exits.len() - (if *phase == Phase::After { 2 } else { 1 });
+                debug_assert!(
+                    tokenizer.document.exits[index].is_none(),
+                    "expected no exits yet"
+                );
+                tokenizer.document.exits[index] = Some(exits);
+            }
+        }
     }
 
     // After the flow of a line, the line's flow says whether it takes an
@@ -765,6 +837,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 pub enum Step {
     Start,
     StartPastFrontmatter,
+    StartWithContainers,
     BeforeFrontmatter,
     ContainerOldBefore,
     ContainerOldAfter,
@@ -788,6 +861,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
         Step::StartPastFrontmatter => start_past_frontmatter(tokenizer),
+        Step::StartWithContainers => start_with_containers(tokenizer),
         Step::BeforeFrontmatter => before_frontmatter(tokenizer),
         Step::ContainerOldBefore => container_old_before(tokenizer),
         Step::ContainerOldAfter => container_old_after(tokenizer),

@@ -50,6 +50,7 @@ const OUTSIDE: &[&str] = &[
     "missing_panics_doc",
     "no_mangle",
     "read_to_string",
+    "saturating_add",
     "saturating_sub",
     "sort_by_key",
     "sort_unstable_by",

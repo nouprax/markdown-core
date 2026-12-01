@@ -40,6 +40,19 @@ pub enum Container {
     DefinitionBody,
 }
 
+/// Cross-tile lifecycle of a frame on [`Document::stack`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Resume {
+    /// Opened within the current tile.
+    #[default]
+    Local,
+    /// Entered in an earlier tile and still open in this tile's token stream.
+    Open,
+    /// Entered and exited in an earlier tile, still on `Document::stack` before
+    /// the first line's prefix closes it.
+    Exited,
+}
+
 /// Info used to tokenize a container.
 ///
 /// Practically, these fields are only used for list items.
@@ -53,6 +66,8 @@ pub struct ContainerState {
     pub size: usize,
     /// Whether the closing line was seen, after which the container ends.
     pub closed: bool,
+    /// Cross-tile lifecycle of this frame.
+    pub resume: Resume,
 }
 
 /// How to handle a byte.

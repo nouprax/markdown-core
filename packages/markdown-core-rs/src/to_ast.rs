@@ -13,10 +13,12 @@ use crate::ast::{
     Referent, Status,
 };
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
+use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
+use crate::tokenizer::Container;
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
-    infer::{list_loose, table_align},
+    infer::{filled as infer_filled, list_item_loose, list_loose, table_align},
     properties,
     slice::{label, Position, Slice},
 };
@@ -107,6 +109,8 @@ struct Compiler<'a> {
     /// How many superscripts and subscripts are around the content being
     /// compiled, where `\ ` is a non-breaking space.
     script: usize,
+    /// Exit event indices of containers that remain open past a tile cut.
+    cut_exits: Vec<bool>,
 }
 
 /// Text read in an inline content list and not yet a node.
@@ -230,6 +234,7 @@ impl<'a> Compiler<'a> {
             item_paragraph: None,
             item_anchor: None,
             script: 0,
+            cut_exits: Vec::new(),
         }
     }
 
@@ -238,6 +243,10 @@ impl<'a> Compiler<'a> {
     /// give: whether it is in a table cell's content, and in how many
     /// superscripts and subscripts, in none past a note.
     fn build(&mut self) {
+        self.build_filtered(&[]);
+    }
+
+    fn build_filtered(&mut self, skip_enters: &[bool]) {
         let mut stack: Vec<(usize, bool, usize)> = vec![];
         let (mut cell, mut script) = (false, 0);
         for index in 0..self.events.len() {
@@ -254,6 +263,9 @@ impl<'a> Compiler<'a> {
             let (enter, outer, scripts) = stack.pop().expect("expected an enter for each exit");
             (cell, script) = (outer, scripts);
             (self.cell, self.script) = (cell, script);
+            if enter < skip_enters.len() && skip_enters[enter] {
+                continue;
+            }
             let node = match self.name(enter).role() {
                 Role::Block(_) => self.block_node(enter),
                 Role::Inline(_) => self.inline_node(enter),
@@ -415,6 +427,10 @@ impl<'a> Compiler<'a> {
 
     /// Where the blank lines after event `from` end, when any follow before
     /// the next content: at the start of the last one's line ending.
+    fn is_cut_exit(&self, index: usize) -> bool {
+        self.cut_exits.get(index).copied().unwrap_or(false)
+    }
+
     fn blank_tail(&self, from: usize) -> Option<usize> {
         let mut index = from + 1;
         let mut found = None;
@@ -425,9 +441,17 @@ impl<'a> Compiler<'a> {
                 // is not inside it, nor is the whitespace before the end of
                 // a body.
                 if event.name == Name::DefinitionBody {
+                    if self.is_cut_exit(index) {
+                        index += 1;
+                        continue;
+                    }
                     return None;
                 }
                 if event.name == Name::BlockQuote {
+                    if self.is_cut_exit(index) {
+                        index += 1;
+                        continue;
+                    }
                     break;
                 }
                 index = self.ahead[index];
@@ -472,7 +496,7 @@ impl<'a> Compiler<'a> {
             let event = &self.events[at];
             if event.kind == EventKind::Exit {
                 if event.name == Name::BlockQuote {
-                    return true;
+                    return !self.is_cut_exit(at);
                 }
                 at += 1;
             } else if event.name == Name::SpaceOrTab {
@@ -644,21 +668,22 @@ impl<'a> Compiler<'a> {
                 )
             }
             Block::DirectiveContainer => {
-                let fence = self.child(index, Name::DirectiveContainerFence);
+                let fence = self
+                    .child(index, Name::DirectiveContainerFence)
+                    .filter(|f| self.child(*f, Name::DirectiveNameText).is_some());
                 let (name, label) =
                     fence.map_or((String::new(), None), |fence| self.directive_head(fence));
                 // An unclosed one runs to the end of the input, its blank
                 // lines at the end included; a closed one ends at its
                 // closing fence.
-                let fences = self
-                    .inside(index)
-                    .into_iter()
-                    .filter(|child| self.name(*child) == Name::DirectiveContainerFence)
-                    .count();
-                let end = if fences < 2 {
-                    self.stop(index)
-                } else {
+                let has_close_fence = self.inside(index).into_iter().any(|child| {
+                    self.name(child) == Name::DirectiveContainerFence
+                        && self.child(child, Name::DirectiveNameText).is_none()
+                });
+                let end = if has_close_fence {
                     self.last(index).1
+                } else {
+                    self.stop(index)
                 };
                 let runs = Self::whole(self.lead(index), end);
                 let content = self.block_content(index);
@@ -1155,6 +1180,7 @@ impl<'a> Compiler<'a> {
     /// The first block of the list item at `index` when the block identifier
     /// on the item's first line, in that block, names the item.
     fn item_first(&self, index: usize) -> Option<usize> {
+        self.child(index, Name::ListItemPrefix)?;
         let first = self
             .inside(index)
             .into_iter()
@@ -2458,3 +2484,716 @@ fn line_end(bytes: &[u8], index: usize) -> usize {
 
 /// Whitespace that a block literal is trimmed of.
 const WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
+
+/// Inputs to [`compile_tile_items`].
+#[derive(Clone, Copy)]
+pub(crate) struct TileCompileInput<'a> {
+    pub events: &'a [Event],
+    pub bytes: &'a [u8],
+    pub at_doc_end: bool,
+    pub custom_tokens: &'a [(usize, usize, String, bool)],
+    pub profile: Option<&'a crate::session::DialectProfile>,
+    pub in_depth: usize,
+    pub kept_depth: usize,
+    pub exit_frames: &'a [ContainerFrame],
+}
+
+enum SpineTask {
+    ScopeSlice {
+        from: usize,
+        to: usize,
+    },
+    EmitItemStep {
+        item_depth: usize,
+        from: usize,
+        to: usize,
+    },
+    EmitClose {
+        enter: usize,
+        kind: Container,
+    },
+}
+
+fn item_between_token(name: Name) -> bool {
+    matches!(
+        name,
+        Name::LineEnding
+            | Name::BlankLineEnding
+            | Name::SpaceOrTab
+            | Name::ContainerIndent
+            | Name::ListItemPrefix
+            | Name::BlockQuotePrefix
+    )
+}
+
+/// Compile a tile's expanded event stream into optional `Metadata` and bracketed [`TileItem`]s.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn compile_tile_items(
+    input: TileCompileInput<'_>,
+    in_frames: &[ContainerFrame],
+) -> (Option<Node>, Vec<TileItem>) {
+    let mut compiler = Compiler::new(
+        input.events,
+        input.bytes,
+        input.at_doc_end,
+        input.custom_tokens,
+        input.profile,
+    );
+    let metadata = compiler.metadata();
+    let d_in = input.in_depth;
+    let kept = input.kept_depth;
+    let d_out = input.exit_frames.len();
+
+    // Fast path for ordinary self-contained top-level tiles (`d_in == 0 && d_out == 0`)
+    // that still emit granular `ListItem`, `Definition`, and `AnchorLine` items for cross-tile fusion!
+    let mut open_enters = vec![usize::MAX; d_out];
+    for (idx, slot) in open_enters.iter_mut().enumerate().take(kept) {
+        *slot = idx;
+    }
+    let mut wrapper_enters: Vec<usize> = Vec::new();
+    let mut open_def_map: Vec<(usize, usize)> = Vec::new(); // (list_or_item_wrapper, open_body_enter)
+
+    let (mut cur_from, mut cur_to) = if kept == 0 {
+        (0usize, input.events.len())
+    } else {
+        (kept, compiler.exits[kept - 1])
+    };
+
+    for (c, frame) in input.exit_frames.iter().enumerate().skip(kept) {
+        let want = frame.kind.name();
+        let kids = compiler.children(cur_from, cur_to);
+        if let Some(&last_ch) = kids.last() {
+            let last_name = compiler.name(last_ch);
+            if last_name == want {
+                open_enters[c] = last_ch;
+            } else if matches!(last_name, Name::ListOrdered | Name::ListUnordered) {
+                wrapper_enters.push(last_ch);
+                if let Some(&sub_last) = compiler.inside(last_ch).last() {
+                    open_enters[c] = sub_last;
+                }
+            } else if last_name == Name::DefinitionList {
+                wrapper_enters.push(last_ch);
+                if let Some(&def_item) = compiler.inside(last_ch).last() {
+                    wrapper_enters.push(def_item);
+                    if let Some(&body_last) = compiler
+                        .inside(def_item)
+                        .iter()
+                        .rfind(|&&k| compiler.name(k) == Name::DefinitionBody)
+                    {
+                        open_enters[c] = body_last;
+                        open_def_map.push((def_item, body_last));
+                    }
+                }
+            }
+        }
+        let chosen = open_enters[c];
+        debug_assert_ne!(chosen, usize::MAX, "expected open container enter event");
+        cur_from = chosen + 1;
+        cur_to = compiler.exits[chosen];
+    }
+
+    let mut skip_enters = vec![false; input.events.len()];
+    for slot in skip_enters.iter_mut().take(d_in.min(input.events.len())) {
+        *slot = true;
+    }
+    for &oe in &open_enters[kept..] {
+        if oe < skip_enters.len() {
+            skip_enters[oe] = true;
+        }
+    }
+    for &we in &wrapper_enters {
+        if we < skip_enters.len() {
+            skip_enters[we] = true;
+        }
+    }
+
+    // Also skip `ListOrdered` / `ListUnordered` / `DefinitionList` directly inside any spine scope
+    // so `ScopeFrame` owns list and definition-list grouping uniformly across tile borders!
+    let mut spine_spans: Vec<(usize, usize)> =
+        Vec::with_capacity((d_in - kept) + (d_out - kept) + 2);
+    if kept == 0 {
+        spine_spans.push((0, input.events.len()));
+    } else {
+        spine_spans.push((kept, compiler.exits[kept - 1]));
+    }
+    for (enter, &exit_idx) in compiler.exits.iter().enumerate().take(d_in).skip(kept) {
+        spine_spans.push((enter + 1, exit_idx));
+    }
+    for &oe in &open_enters[kept..] {
+        if oe < input.events.len() {
+            spine_spans.push((oe + 1, compiler.exits[oe]));
+        }
+    }
+    for &(sr_from, sr_to) in &spine_spans {
+        for ch in compiler.children(sr_from, sr_to) {
+            if matches!(
+                compiler.name(ch),
+                Name::ListOrdered | Name::ListUnordered | Name::DefinitionList
+            ) {
+                skip_enters[ch] = true;
+                for sub in compiler.inside(ch) {
+                    if matches!(compiler.name(sub), Name::ListItem | Name::DefinitionItem) {
+                        skip_enters[sub] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !open_enters.is_empty() {
+        let mut cut_exits = vec![false; input.events.len()];
+        for &oe in &open_enters {
+            if oe < compiler.exits.len() {
+                cut_exits[compiler.exits[oe]] = true;
+            }
+        }
+        compiler.cut_exits = cut_exits;
+    }
+
+    compiler.build_filtered(&skip_enters);
+
+    let mut out: Vec<TileItem> = Vec::new();
+    let mut tasks: Vec<SpineTask> = Vec::new();
+
+    if kept == 0 {
+        tasks.push(SpineTask::ScopeSlice {
+            from: 0,
+            to: input.events.len(),
+        });
+    } else {
+        let kept_parent = kept - 1;
+        let p_to = compiler.exits[kept_parent];
+        tasks.push(SpineTask::ScopeSlice {
+            from: kept,
+            to: p_to,
+        });
+        if in_frames.get(kept_parent).map(|f| f.kind) == Some(Container::ListItem) {
+            tasks.push(SpineTask::EmitItemStep {
+                item_depth: kept_parent,
+                from: kept,
+                to: p_to,
+            });
+        }
+    }
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            SpineTask::EmitItemStep {
+                item_depth,
+                from,
+                to,
+            } => {
+                let (local_loose, has_block, has_blank) = compiler.eval_item_slice_step(from, to);
+                out.push(TileItem::ItemStep {
+                    item_depth,
+                    local_loose,
+                    has_block,
+                    has_blank,
+                });
+            }
+            SpineTask::EmitClose { enter, kind } => {
+                out.push(TileItem::Close(compiler.build_close_tail(enter, kind)));
+            }
+            SpineTask::ScopeSlice { from, to } => {
+                let kids = compiler.children(from, to);
+                for ch in kids {
+                    // 1. Closing inherited container (`kept <= ch < d_in`)
+                    if ch >= kept && ch < d_in {
+                        let ch_exit = compiler.exits[ch];
+                        let ch_kind = in_frames[ch].kind;
+                        if ch_exit + 1 < to {
+                            tasks.push(SpineTask::ScopeSlice {
+                                from: ch_exit + 1,
+                                to,
+                            });
+                        }
+                        tasks.push(SpineTask::EmitClose {
+                            enter: ch,
+                            kind: ch_kind,
+                        });
+                        tasks.push(SpineTask::ScopeSlice {
+                            from: ch + 1,
+                            to: ch_exit,
+                        });
+                        if ch_kind == Container::ListItem {
+                            tasks.push(SpineTask::EmitItemStep {
+                                item_depth: ch,
+                                from: ch + 1,
+                                to: ch_exit,
+                            });
+                        }
+                        break;
+                    }
+
+                    // 2. Newly-opened persistent container `oe` (direct or wrapped in `List` / `DefinitionList`)
+                    if let Some(open_pos) = open_enters[kept..]
+                        .iter()
+                        .position(|&oe| oe == ch)
+                        .map(|p| kept + p)
+                    {
+                        let oe = ch;
+                        let oe_exit = compiler.exits[oe];
+                        out.push(TileItem::Open(compiler.build_direct_open_head(oe)));
+                        if oe_exit + 1 < to {
+                            tasks.push(SpineTask::ScopeSlice {
+                                from: oe_exit + 1,
+                                to,
+                            });
+                        }
+                        tasks.push(SpineTask::ScopeSlice {
+                            from: oe + 1,
+                            to: oe_exit,
+                        });
+                        if input.exit_frames[open_pos].kind == Container::ListItem {
+                            tasks.push(SpineTask::EmitItemStep {
+                                item_depth: open_pos,
+                                from: oe + 1,
+                                to: oe_exit,
+                            });
+                        }
+                        break;
+                    }
+
+                    if wrapper_enters.contains(&ch) {
+                        let ch_name = compiler.name(ch);
+                        if matches!(ch_name, Name::ListOrdered | Name::ListUnordered) {
+                            let sub_items = compiler.inside(ch);
+                            for li in sub_items {
+                                if compiler.name(li) != Name::ListItem {
+                                    continue;
+                                }
+                                if let Some(open_pos) = open_enters[kept..]
+                                    .iter()
+                                    .position(|&oe| oe == li)
+                                    .map(|p| kept + p)
+                                {
+                                    let oe_exit = compiler.exits[li];
+                                    out.push(TileItem::Open(compiler.build_open_list_item(li)));
+                                    tasks.push(SpineTask::ScopeSlice {
+                                        from: li + 1,
+                                        to: oe_exit,
+                                    });
+                                    tasks.push(SpineTask::EmitItemStep {
+                                        item_depth: open_pos,
+                                        from: li + 1,
+                                        to: oe_exit,
+                                    });
+                                    break;
+                                }
+                                out.push(TileItem::Node(
+                                    compiler.build_list_item_tile_node(li, to),
+                                ));
+                            }
+                            break;
+                        }
+                        if ch_name == Name::DefinitionList {
+                            for di in compiler.inside(ch) {
+                                if compiler.name(di) != Name::DefinitionItem {
+                                    continue;
+                                }
+                                if let Some(&(_, open_body)) =
+                                    open_def_map.iter().find(|&&(item_idx, _)| item_idx == di)
+                                {
+                                    let ob_exit = compiler.exits[open_body];
+                                    out.push(TileItem::Open(
+                                        compiler.build_open_definition(di, open_body),
+                                    ));
+                                    tasks.push(SpineTask::ScopeSlice {
+                                        from: open_body + 1,
+                                        to: ob_exit,
+                                    });
+                                    break;
+                                }
+                                let def_node = compiler.definition(di);
+                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                            }
+                            break;
+                        }
+                    }
+
+                    // 3. Complete construct inside `(from .. to)`!
+                    let ch_name = compiler.name(ch);
+                    if ch_name == Name::BlockIdentifierLine {
+                        if compiler.item_paragraph == Some(ch) {
+                            compiler.item_paragraph = None;
+                            if let Some(id_ev) = compiler.child(ch, Name::BlockIdentifier) {
+                                let start = compiler.start(id_ev);
+                                out.push(TileItem::Node(TileNode::Block(Node::new(
+                                    Kind::Paragraph { content: vec![] },
+                                    compiler.span(start, compiler.end(ch)),
+                                ))));
+                            }
+                        } else if let Some(anc_node) = compiler.build_anchor_tile_node(ch) {
+                            out.push(TileItem::Node(anc_node));
+                        }
+                    } else if matches!(ch_name, Name::ListOrdered | Name::ListUnordered) {
+                        for li in compiler.inside(ch) {
+                            if compiler.name(li) == Name::ListItem {
+                                out.push(TileItem::Node(
+                                    compiler.build_list_item_tile_node(li, to),
+                                ));
+                            }
+                        }
+                    } else if ch_name == Name::DefinitionList {
+                        for di in compiler.inside(ch) {
+                            if compiler.name(di) == Name::DefinitionItem {
+                                let def_node = compiler.definition(di);
+                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                            }
+                        }
+                    } else if ch_name == Name::DefinitionBody {
+                        out.push(TileItem::Node(compiler.build_peer_def_body_node(ch)));
+                    } else if let Some(node) = compiler.block(ch) {
+                        out.push(TileItem::Node(TileNode::Block(node)));
+                    }
+                }
+            }
+        }
+    }
+
+    (metadata, out)
+}
+
+impl Compiler<'_> {
+    fn list_item_prefix_meta(
+        &self,
+        item_enter: usize,
+    ) -> (u8, Flavor, Option<u64>, Option<Delimiter>) {
+        let prefix = self.child(item_enter, Name::ListItemPrefix);
+        let marker_ev = prefix.and_then(|p| self.child(p, Name::ListItemMarker));
+        let marker_byte = marker_ev.map_or(b'-', |m| self.bytes[self.start(m)]);
+        match prefix.and_then(|p| self.child(p, Name::ListItemValue)) {
+            Some(val_ev) => (
+                marker_byte,
+                Flavor::Ordered,
+                Some(self.text(val_ev).parse::<u64>().unwrap_or(1)),
+                Some(if marker_byte == b')' {
+                    Delimiter::Parenthesis
+                } else {
+                    Delimiter::Period
+                }),
+            ),
+            None => (marker_byte, Flavor::Bullet, None, None),
+        }
+    }
+
+    fn tail_unfilled_blank_after(&self, from_exit: usize, scope_to: usize) -> bool {
+        let mut idx = from_exit + 1;
+        while idx < scope_to && idx < self.events.len() {
+            let ev = &self.events[idx];
+            if ev.kind == EventKind::Enter {
+                if !item_between_token(ev.name) {
+                    break;
+                }
+                if ev.name == Name::BlankLineEnding {
+                    let exit_idx = self.exits[idx];
+                    if exit_idx >= 2 && !infer_filled(self.events, exit_idx - 2) {
+                        return true;
+                    }
+                    idx = exit_idx + 1;
+                    continue;
+                }
+                idx = self.exits[idx] + 1;
+            } else {
+                idx += 1;
+            }
+        }
+        false
+    }
+
+    fn eval_item_slice_step(&self, from: usize, to: usize) -> (bool, bool, bool) {
+        let mut local_loose = false;
+        let mut has_block = false;
+        let mut seen_blank = false;
+        for ch in self.children(from, to) {
+            let ch_name = self.name(ch);
+            if ch_name == Name::BlankLineEnding {
+                let exit_idx = self.exits[ch];
+                if exit_idx >= 2 && !infer_filled(self.events, exit_idx - 2) {
+                    seen_blank = true;
+                }
+            } else if !item_between_token(ch_name) {
+                has_block = true;
+                if seen_blank {
+                    local_loose = true;
+                }
+            }
+        }
+        (local_loose, has_block, seen_blank)
+    }
+
+    fn build_list_item_tile_node(&mut self, li: usize, outer_to: usize) -> TileNode {
+        let (marker, flavor, start_value, delimiter) = self.list_item_prefix_meta(li);
+        let item_loose = list_item_loose(self.events, &self.exits, li);
+        let tail_blank = self.tail_unfilled_blank_after(self.exits[li], outer_to);
+        let node = self.list_item(li);
+        let list_parent = self.parents[li];
+        let check_exit = if list_parent != usize::MAX
+            && matches!(
+                self.name(list_parent),
+                Name::ListOrdered | Name::ListUnordered
+            )
+            && self.exits[li] + 1 == self.exits[list_parent]
+        {
+            self.exits[list_parent]
+        } else {
+            self.exits[li]
+        };
+        let rel_list_end = node
+            .span
+            .end
+            .max(self.blank_tail(check_exit).unwrap_or_else(|| self.stop(li)));
+        TileNode::ListItem {
+            marker,
+            flavor,
+            start_value,
+            delimiter,
+            item_loose,
+            tail_blank,
+            rel_list_end,
+            node,
+        }
+    }
+
+    fn build_open_list_item(&mut self, li: usize) -> OpenHead {
+        let (marker, flavor, start_value, delimiter) = self.list_item_prefix_meta(li);
+        let status = self.status(li);
+        let rel_start = self.lead(li);
+        let mut anchor = self.named.remove(&li);
+        if anchor.is_none() {
+            if let Some(first_ch) = self.item_first(li) {
+                if self.name(first_ch) == Name::BlockIdentifierLine {
+                    if let Some(id_ev) = self.child(first_ch, Name::BlockIdentifier) {
+                        let txt = self.text(id_ev);
+                        anchor = Some(txt[1..txt.len() - 1].to_string());
+                        self.item_paragraph = Some(first_ch);
+                    }
+                }
+            }
+        }
+        OpenHead::ListItem {
+            rel_start,
+            marker,
+            flavor,
+            start_value,
+            delimiter,
+            status,
+            anchor,
+        }
+    }
+
+    fn def_body_lead_end(&self, body_enter: usize, fallback: usize) -> usize {
+        let inside = self.inside(body_enter);
+        let marker_pos = inside
+            .iter()
+            .position(|token| self.name(*token) == Name::DefinitionBodyPrefix);
+        marker_pos
+            .and_then(|at| inside.get(at + 1))
+            .filter(|space| self.name(**space) == Name::SpaceOrTab)
+            .map_or(fallback, |space| self.end(*space))
+    }
+
+    fn build_open_definition(&mut self, def_item: usize, open_body: usize) -> OpenHead {
+        let mut rel_term = Vec::new();
+        let mut prior_items = Vec::new();
+        let mut compact = true;
+        let mut rel_start = self.start(def_item);
+        let mut rel_min_end = rel_start;
+
+        for ch in self.inside(def_item) {
+            if ch == open_body {
+                let lead = self.def_body_lead_end(open_body, rel_min_end);
+                rel_min_end = rel_min_end.max(lead);
+                break;
+            }
+            match self.name(ch) {
+                Name::DefinitionTerm => {
+                    rel_start = self.lead(ch);
+                    rel_min_end = self.end(ch);
+                    rel_term = self.content(ch);
+                }
+                Name::BlankLineEnding if prior_items.is_empty() => {
+                    compact = false;
+                }
+                Name::DefinitionBody => {
+                    let content = self.block_content(ch);
+                    let last = content.last().map_or_else(|| self.last(ch).1, Node::end);
+                    let lead = self.def_body_lead_end(ch, last);
+                    rel_min_end = rel_min_end.max(last).max(lead);
+                    prior_items.push(content);
+                }
+                _ => {}
+            }
+        }
+
+        OpenHead::Definition {
+            rel_start,
+            rel_min_end,
+            rel_term,
+            compact,
+            prior_items,
+        }
+    }
+
+    fn build_peer_def_body_node(&mut self, body_enter: usize) -> TileNode {
+        let content = self.block_content(body_enter);
+        let last = content
+            .last()
+            .map_or_else(|| self.last(body_enter).1, Node::end);
+        let lead = self.def_body_lead_end(body_enter, last);
+        TileNode::PeerDefBody {
+            rel_end: last.max(lead),
+            content,
+        }
+    }
+
+    fn build_direct_open_head(&mut self, enter: usize) -> OpenHead {
+        match self.name(enter) {
+            Name::BlockQuote => {
+                let rel_start = self.lead(enter);
+                let header = self.child(enter, Name::Callout);
+                let (variant, collapsed, rel_title) = match header {
+                    Some(h) => self.callout(h),
+                    None => (None, None, None),
+                };
+                let mut holder = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+                if let Some(attr_ev) = header.and_then(|h| self.child(h, Name::Attributes)) {
+                    self.attributes(attr_ev, &mut holder);
+                }
+                if let Some(attr_ev) = self.child(enter, Name::Attributes) {
+                    self.attributes(attr_ev, &mut holder);
+                }
+                OpenHead::Callout {
+                    rel_start,
+                    variant,
+                    collapsed,
+                    rel_title,
+                    anchor: core::mem::take(&mut holder.anchor),
+                    attributes: core::mem::take(&mut holder.attributes),
+                }
+            }
+            Name::ListItem => self.build_open_list_item(enter),
+            Name::DirectiveContainer => {
+                let rel_start = self.lead(enter);
+                let fence = self
+                    .child(enter, Name::DirectiveContainerFence)
+                    .filter(|f| self.child(*f, Name::DirectiveNameText).is_some());
+                let (name, rel_label) =
+                    fence.map_or((String::new(), None), |f| self.directive_head(f));
+                let mut holder = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+                if let Some(f) = fence {
+                    if let Some(attr_ev) = self.child(f, Name::Attributes) {
+                        self.attributes(attr_ev, &mut holder);
+                    }
+                }
+                if let Some(attr_ev) = self.child(enter, Name::Attributes) {
+                    self.attributes(attr_ev, &mut holder);
+                }
+                OpenHead::Directive {
+                    rel_start,
+                    name,
+                    rel_label,
+                    anchor: core::mem::take(&mut holder.anchor),
+                    attributes: core::mem::take(&mut holder.attributes),
+                }
+            }
+            Name::FootnoteDefinition => {
+                let rel_start = self.lead(enter);
+                let label = self
+                    .child(enter, Name::FootnoteDefinitionPrefix)
+                    .and_then(|p| self.child(p, Name::FootnoteDefinitionLabel))
+                    .and_then(|l| self.child(l, Name::FootnoteDefinitionLabelText))
+                    .map(|s| self.label(s));
+                OpenHead::Footnote { rel_start, label }
+            }
+            Name::DefinitionBody => {
+                let fallback = self.last(enter).1;
+                let rel_min_end = self.def_body_lead_end(enter, fallback);
+                OpenHead::PeerDefBody { rel_min_end }
+            }
+            other => unreachable!("unexpected open container event: {:?}", other),
+        }
+    }
+
+    fn build_close_tail(&self, enter: usize, kind: Container) -> CloseTail {
+        match kind {
+            Container::BlockQuote => CloseTail::Callout {
+                rel_end: self.stop(enter),
+            },
+            Container::ListItem => {
+                let (last, content_end) = self.last(enter);
+                let rel_item_end = if last == enter {
+                    line_stop(self.bytes, content_end)
+                } else {
+                    self.blank_tail(last).unwrap_or(content_end)
+                };
+                let rel_list_end = rel_item_end.max(
+                    self.blank_tail(self.exits[enter])
+                        .unwrap_or_else(|| self.stop(enter)),
+                );
+                let parent_enter = self.parents[enter];
+                let scope_to = if parent_enter == usize::MAX {
+                    self.events.len()
+                } else {
+                    self.exits[parent_enter]
+                };
+                let tail_blank = self.tail_unfilled_blank_after(self.exits[enter], scope_to);
+                CloseTail::ListItem {
+                    rel_item_end,
+                    rel_list_end,
+                    tail_blank,
+                }
+            }
+            Container::Directive => {
+                let has_close_fence = self.inside(enter).into_iter().any(|ch| {
+                    self.name(ch) == Name::DirectiveContainerFence
+                        && self.child(ch, Name::DirectiveNameText).is_none()
+                });
+                let rel_end = if has_close_fence {
+                    self.last(enter).1
+                } else {
+                    self.stop(enter)
+                };
+                CloseTail::Directive { rel_end }
+            }
+            Container::FootnoteDefinition => {
+                let (last, content_end) = self.last(enter);
+                let rel_end = self.blank_tail(last).unwrap_or(content_end);
+                CloseTail::Footnote { rel_end }
+            }
+            Container::DefinitionBody => CloseTail::DefBody {
+                rel_end: self.last(enter).1,
+            },
+        }
+    }
+
+    fn build_anchor_tile_node(&self, index: usize) -> Option<TileNode> {
+        let identifier = self.child(index, Name::BlockIdentifier)?;
+        let text = self.text(identifier);
+        let (start, end) = (self.start(identifier), self.end(identifier));
+        let rel_id_span = self.span(start, end);
+        let rel_line_span = self.span(start, self.end(index));
+        let id = text[1..text.len() - 1].to_string();
+
+        let mut cur = start;
+        let mut quotes: u16 = 0;
+        while cur > 0 && !matches!(self.bytes[cur - 1], b'\n' | b'\r') {
+            cur -= 1;
+            if self.bytes[cur] == b'>' {
+                quotes = quotes.saturating_add(1);
+            }
+        }
+        let local_blank_before = if cur > 0 {
+            Some(self.blank_before(start))
+        } else {
+            None
+        };
+        Some(TileNode::AnchorLine {
+            rel_id_span,
+            rel_line_span,
+            id,
+            quotes_before: quotes,
+            local_blank_before,
+        })
+    }
+}
