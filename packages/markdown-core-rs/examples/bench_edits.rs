@@ -260,6 +260,65 @@ fn main() {
         }
     });
 
+    // Shape 7: 10,000-item tight list (container-interior localized edits)
+    let mut tight_list_10k = String::with_capacity(10_000 * 36);
+    for i in 0..10_000usize {
+        tight_list_10k.push_str(&format!("- List item {i:05} holds crisp text.\n"));
+    }
+    let s7 = run_shape("10k-tight-list", &tight_list_10k, 30, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = match step % 3 {
+            0 => 5,
+            1 => 5_000 + (step % 50),
+            _ => 9_990 - (step % 10),
+        };
+        let b = snap.tile_bounds_at(idx).expect("list tile bounds");
+        Edit::replace(
+            b.start,
+            b.end,
+            format!("- List item {idx:05} updated at step {step:03}.\n"),
+        )
+    });
+
+    // Shape 8: 5,000-paragraph Callout container
+    let mut callout_5k = String::from("> [!NOTE] Architecture Callout\n>\n");
+    for i in 0..5_000usize {
+        if i > 0 {
+            callout_5k.push_str(">\n");
+        }
+        callout_5k.push_str(&format!("> Callout paragraph {i:05} inside container.\n"));
+    }
+    let s8 = run_shape("5k-callout-blocks", &callout_5k, 30, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = 10 + ((step * 37) % 4_950);
+        let b = snap.tile_bounds_at(idx).expect("callout tile bounds");
+        Edit::replace(
+            b.start,
+            b.end,
+            format!("> Callout paragraph {idx:05} step {step:03}.\n>\n"),
+        )
+    });
+
+    // Shape 9: 5,000-paragraph Directive container
+    let mut directive_5k = String::from(":::note\n");
+    for i in 0..5_000usize {
+        if i > 0 {
+            directive_5k.push('\n');
+        }
+        directive_5k.push_str(&format!("Directive paragraph {i:05} inside fence.\n"));
+    }
+    directive_5k.push_str(":::\n");
+    let s9 = run_shape("5k-directive-blocks", &directive_5k, 30, |step, sess| {
+        let snap = sess.snapshot();
+        let idx = 10 + ((step * 41) % 4_950);
+        let b = snap.tile_bounds_at(idx).expect("directive tile bounds");
+        Edit::replace(
+            b.start,
+            b.end,
+            format!("Directive paragraph {idx:05} step {step:03}.\n\n"),
+        )
+    });
+
     println!(
         "{:<22} {:>9} {:>14} {:>14} {:>14} {:>14} {:>8} {:>6} {:>5} {:>7} {:>6} {:>8}",
         "shape",
@@ -275,7 +334,7 @@ fn main() {
         "rem_h",
         "rss_kB"
     );
-    for st in [&s1, &s2, &s3, &s4, &s5, &s6] {
+    for st in [&s1, &s2, &s3, &s4, &s5, &s6, &s7, &s8, &s9] {
         println!(
             "{:<22} {:>9} {:>6.0}/{:<7.0} {:>6.0}/{:<7.0} {:>6.1}/{:<7.1} {:>6.0}/{:<7.0} {:>8} {:>6} {:>5} {:>7} {:>6} {:>8}",
             st.label,
@@ -306,10 +365,13 @@ fn main() {
         mat_ratio,
         mat_ratio * 100.0
     );
-    assert!(
-        s1.inc_p95_us <= s1.full_p95_us * 0.20,
-        "Hard performance target missed: 10k short paragraphs incremental p95 ({:.1} us) > 20% of new_full p95 ({:.1} us)",
-        s1.inc_p95_us,
-        s1.full_p95_us
-    );
+    for st in [&s1, &s7, &s8, &s9] {
+        assert!(
+            st.inc_p95_us <= st.full_p95_us * 0.20,
+            "Hard performance target missed on {}: incremental p95 ({:.1} us) > 20% of new_full p95 ({:.1} us)",
+            st.label,
+            st.inc_p95_us,
+            st.full_p95_us
+        );
+    }
 }

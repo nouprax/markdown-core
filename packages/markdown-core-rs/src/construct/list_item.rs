@@ -394,6 +394,15 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
         if event.name == Name::ListItem {
             if event.kind == Kind::Enter {
+                let after_space = skip::opt(&tokenizer.events, index + 1, &[Name::SpaceOrTab]);
+                let has_prefix = after_space < tokenizer.events.len()
+                    && tokenizer.events[after_space].kind == Kind::Enter
+                    && tokenizer.events[after_space].name == Name::ListItemPrefix;
+                if !has_prefix {
+                    balance += 1;
+                    index += 1;
+                    continue;
+                }
                 let end = ends[index];
                 let marker = skip::to(&tokenizer.events, index, &[Name::ListItemMarker]);
                 // Guaranteed to be a valid ASCII byte.

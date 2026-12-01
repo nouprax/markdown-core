@@ -64,6 +64,57 @@ import Testing
         #expect(try utf8Session.document() == Document.parse("dog\n\ntail", unit: .utf8))
         utf8Session.close()
     }
+
+    @Test("container-interior edits emit fine-grained diffs and List.tight semantic spans")
+    func containerInteriorSessionFlow() throws {
+        var lines = ["> [!NOTE] Container"]
+        for idx in 0..<200 {
+            let num = String(idx)
+            let padded = String(repeating: "0", count: max(0, 3 - num.count)) + num
+            lines.append("> - item \(padded)")
+        }
+        let initial = lines.joined(separator: "\n") + "\n"
+        let session = try Session(initial, unit: .utf8)
+        defer { session.close() }
+
+        let target = "> - item 100"
+        let utf8Bytes = Array(initial.utf8)
+        let targetBytes = Array(target.utf8)
+        let maxStart = utf8Bytes.count - targetBytes.count
+        var itemStart = 0
+        for pos in 0...maxStart {
+            let sliceEnd = pos + targetBytes.count
+            if Array(utf8Bytes[pos..<sliceEnd]) == targetBytes {
+                itemStart = pos
+                break
+            }
+        }
+
+        let diff1 = try session.applyEdits([
+            .replace(
+                start: itemStart,
+                end: itemStart + targetBytes.count,
+                with: "> - item 100 updated"
+            )
+        ])
+        #expect(diff1.replaced.count == 1)
+        #expect(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 40)
+        #expect(diff1.semantic.isEmpty)
+        #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
+
+        let updatedText = try session.text()
+        let updatedBytes = Array(updatedText.utf8)
+        var afterLine = itemStart
+        while afterLine < updatedBytes.count && updatedBytes[afterLine] != UInt8(ascii: "\n") {
+            afterLine += 1
+        }
+        afterLine += 1
+
+        let diff2 = try session.applyEdits([.insert(at: afterLine, text: ">\n")])
+        #expect(diff2.semantic.count == 1)
+        #expect(diff2.semantic[0].end - diff2.semantic[0].start > 2000)
+        #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
+    }
 }
 
 /// Whether `call` throws ``MarkdownCoreError`` with `code`.

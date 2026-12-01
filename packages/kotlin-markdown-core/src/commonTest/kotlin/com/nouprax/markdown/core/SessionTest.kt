@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class SessionTest {
     @Test
@@ -78,6 +79,38 @@ class SessionTest {
             assertEquals(2L, diff.newRevision)
             assertEquals("dog\n\ntail", utf8Session.text())
             assertEquals(Document.parse("dog\n\ntail", TextUnit.UTF8), utf8Session.document())
+        }
+    }
+
+    @Test
+    fun containerInteriorEditsEmitNarrowDiffsAndListTightSemanticSpans() {
+        val initial =
+            buildString {
+                append("> [!NOTE] Container\n")
+                for (i in 0 until 200) {
+                    append("> - item ")
+                    append(i.toString().padStart(3, '0'))
+                    append('\n')
+                }
+            }
+        Session.open(initial).use { session ->
+            val target = "> - item 100"
+            val itemStart = initial.indexOf(target).toLong()
+            val diff1 =
+                session.applyEdits(
+                    listOf(Edit.replace(itemStart, itemStart + target.length, "> - item 100 updated")),
+                )
+            assertEquals(1, diff1.replaced.size)
+            val narrowSpan = diff1.replaced[0].newSpan
+            assertTrue(narrowSpan.end - narrowSpan.start < 40L)
+            assertEquals(0, diff1.semantic.size)
+            assertEquals(Document.parse(session.text()), session.document())
+
+            val afterLine = (session.text().indexOf('\n', itemStart.toInt()) + 1).toLong()
+            val diff2 = session.applyEdits(listOf(Edit.insert(afterLine, ">\n")))
+            assertEquals(1, diff2.semantic.size)
+            assertTrue(diff2.semantic[0].end - diff2.semantic[0].start > 2000L)
+            assertEquals(Document.parse(session.text()), session.document())
         }
     }
 }

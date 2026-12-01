@@ -730,6 +730,7 @@ const PIECES: &[&str] = &[
     "%%comment%%",
     "{.cls # anchor}",
     "Term\n:   Def\n",
+    ":::box\ninner\n:::\n",
     "::: box\ninner\n:::\n",
     "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
     "猫",
@@ -1318,4 +1319,316 @@ fn c_abi_session_flow_and_wire_codes() {
     let closed_wire = read_wire(unsafe { markdown_core_session_document(core::ptr::null()) });
     assert_eq!(closed_wire[8], 1);
     assert_eq!(u32_at(&closed_wire, 9), wire::CLOSED);
+}
+
+#[test]
+fn container_interior_localized_updates_across_five_kinds() {
+    // 1. 10,000-item tight List
+    let mut list_src = String::with_capacity(10_000 * 16);
+    for idx in 0..10_000usize {
+        list_src.push_str(&format!("- item {idx:05}\n"));
+    }
+    let mut session = Session::open(&list_src, DialectProfile::core()).expect("open 10k list");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert!(snap0.tile_count() >= 10_000);
+    let addr_head = snap0.shared_tile_addr(0).expect("head tile");
+    let addr_tail = snap0.shared_tile_addr(9_999).expect("tail tile");
+    let inl_head = snap0.shared_tile_inline_addr(0).expect("head inline");
+    let mid_bounds = snap0.tile_bounds_at(5_000).expect("mid tile bounds");
+
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "- item 05000 updated\n",
+            )],
+        )
+        .expect("edit mid list item");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert!(cnt.scanned_bytes < 256);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert!(diff.inserted_owners.is_empty());
+    assert!(diff.removed_owners.is_empty());
+    assert!(diff.semantic_owners.is_empty());
+    let rep_bounds = diff.replaced_owners[0].1;
+    assert!(rep_bounds.end - rep_bounds.start < 64);
+    assert_eq!(snap1.shared_tile_addr(0), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(9_999), Some(addr_tail));
+    assert_eq!(snap1.shared_tile_inline_addr(0), Some(inl_head));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 2. 5,000-paragraph Callout (BlockQuote)
+    let mut callout_src = String::from("> [!NOTE] Callout Title\n>\n");
+    for idx in 0..5_000usize {
+        if idx > 0 {
+            callout_src.push_str(">\n");
+        }
+        callout_src.push_str(&format!("> callout paragraph {idx:05}\n"));
+    }
+    let mut session = Session::open(&callout_src, DialectProfile::core()).expect("open callout");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert!(snap0.tile_count() >= 5_000);
+    let addr_head = snap0.shared_tile_addr(1).expect("callout tile 1");
+    let addr_tail = snap0.shared_tile_addr(4_999).expect("callout tail");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("callout mid");
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "> callout paragraph 02500 edited\n>\n",
+            )],
+        )
+        .expect("edit callout interior");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_999), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 3. 5,000-paragraph DirectiveContainer (`:::note`)
+    let mut dir_src = String::from(":::note\n");
+    for idx in 0..5_000usize {
+        if idx > 0 {
+            dir_src.push('\n');
+        }
+        dir_src.push_str(&format!("directive paragraph {idx:05}\n"));
+    }
+    dir_src.push_str(":::\n");
+    let mut session = Session::open(&dir_src, DialectProfile::core()).expect("open directive");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert!(snap0.tile_count() >= 5_000);
+    let addr_head = snap0.shared_tile_addr(1).expect("directive tile 1");
+    let addr_tail = snap0.shared_tile_addr(4_990).expect("directive near tail");
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("directive mid");
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "directive paragraph 02500 edited\n\n",
+            )],
+        )
+        .expect("edit directive interior");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
+    assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 4. 5,000-paragraph FootnoteDefinition (`[^fn]:`)
+    let mut note_src = String::from("Call [^fn].\n\n[^fn]: footnote paragraph 00000\n");
+    for idx in 1..5_000usize {
+        note_src.push_str(&format!("\n    footnote paragraph {idx:05}\n"));
+    }
+    let mut session = Session::open(&note_src, DialectProfile::core()).expect("open footnote");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 2);
+    assert!(snap0.tile_count() >= 5_000);
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("footnote mid");
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "    footnote paragraph 02500 edited\n\n",
+            )],
+        )
+        .expect("edit footnote interior");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // 5. 5,000-paragraph DefinitionList + peer DefinitionBody
+    let mut def_src = String::from("Term\n:   def paragraph 00000\n");
+    for idx in 1..5_000usize {
+        def_src.push_str(&format!("\n    def paragraph {idx:05}\n"));
+    }
+    def_src.push_str("\n:   peer body paragraph\n");
+    let mut session = Session::open(&def_src, DialectProfile::core()).expect("open def list");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert!(snap0.tile_count() >= 5_000);
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("def mid");
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                "    def paragraph 02500 edited\n\n",
+            )],
+        )
+        .expect("edit def interior");
+    let cnt = snap1.counters();
+    assert_eq!(cnt.full_fallbacks, 0);
+    assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
+    assert_eq!(cnt.inline_hosts, 1);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // Also edit the peer DefinitionBody at the end!
+    let last_idx = snap1.tile_count() - 1;
+    let peer_bounds = snap1.tile_bounds_at(last_idx).expect("peer bounds");
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(
+            rev2,
+            &[Edit::replace(
+                peer_bounds.start,
+                peer_bounds.end,
+                ":   peer body updated\n",
+            )],
+        )
+        .expect("edit peer def body");
+    assert!(snap2.counters().block_lines <= 8);
+    assert_eq!(diff2.replaced_owners.len(), 1);
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 6. Deeply nested multi-container (`> - :::box` over 2,000 blocks)
+    let mut nested_src = String::from("> - :::box\n>   nested paragraph 0000\n");
+    for idx in 1..2_000usize {
+        nested_src.push_str(&format!(">\n>   nested paragraph {idx:04}\n"));
+    }
+    nested_src.push_str(">   :::\n");
+    let mut session = Session::open(&nested_src, DialectProfile::core()).expect("open nested");
+    let snap0 = session.snapshot();
+    assert_eq!(snap0.block_count(), 1);
+    assert!(snap0.tile_count() >= 2_000);
+    let mid_bounds = snap0.tile_bounds_at(1_000).expect("nested mid");
+    let rev = snap0.revision();
+    let (snap1, diff) = session
+        .submit_edits(
+            rev,
+            &[Edit::replace(
+                mid_bounds.start,
+                mid_bounds.end,
+                ">   nested paragraph 1000 edited\n>\n",
+            )],
+        )
+        .expect("edit nested interior");
+    assert!(snap1.counters().block_lines <= 8);
+    assert_eq!(snap1.counters().inline_hosts, 1);
+    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+}
+
+#[test]
+fn container_list_tight_semantic_flip_and_splits() {
+    // 1. 5,000-item tight List inside a Callout: insert blank line -> tight flips true -> false -> true!
+    let mut list_src = String::from("> [!NOTE] Outer\n");
+    for idx in 0..5_000usize {
+        list_src.push_str(&format!("> - item {idx:05}\n"));
+    }
+    let mut session = Session::open(&list_src, DialectProfile::core()).expect("open nested list");
+    let snap0 = session.snapshot();
+    let mid_bounds = snap0.tile_bounds_at(2_500).expect("mid item");
+
+    // Flip tight -> loose by inserting `>\n` after item 2500
+    let rev1 = snap0.revision();
+    let (snap1, diff1) = session
+        .submit_edits(rev1, &[Edit::insert(mid_bounds.end, ">\n")])
+        .expect("insert blank line in tight list");
+    assert!(
+        snap1.counters().block_lines <= 12,
+        "block_lines={}",
+        snap1.counters().block_lines
+    );
+    assert_eq!(
+        diff1.semantic_owners.len(),
+        1,
+        "expected enclosing List in semantic_owners, diff={diff1:?}"
+    );
+    let outer_list_bounds = diff1.semantic_owners[0].1;
+    assert!(outer_list_bounds.end - outer_list_bounds.start > 50_000);
+    assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
+
+    // Flip loose -> tight by deleting `>\n`
+    let rev2 = snap1.revision();
+    let (snap2, diff2) = session
+        .submit_edits(rev2, &[Edit::delete(mid_bounds.end, mid_bounds.end + 2)])
+        .expect("delete blank line in loose list");
+    assert!(snap2.counters().block_lines <= 12);
+    assert_eq!(diff2.semantic_owners.len(), 1);
+    assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
+
+    // 2. Container-splitting & re-joining edits (`BlockQuote` split & merge, `Directive` early close)
+    let mut quote_src = String::new();
+    for idx in 0..200usize {
+        if idx > 0 {
+            quote_src.push_str(">\n");
+        }
+        quote_src.push_str(&format!("> quote block {idx:03}\n"));
+    }
+    let mut q_sess = Session::open(&quote_src, DialectProfile::core()).expect("open quote");
+    assert_eq!(q_sess.snapshot().block_count(), 1);
+
+    let split_at = q_sess
+        .snapshot()
+        .text()
+        .find("> quote block 100")
+        .expect("find block 100");
+    let q_rev1 = q_sess.snapshot().revision();
+    // Delete `> ` on block 100 AND on surrounding `>\n` lines so quote splits into 3 top-level blocks!
+    let prev_blank = split_at - 2;
+    let (q_snap1, _) = q_sess
+        .submit_edits(
+            q_rev1,
+            &[
+                Edit::delete(prev_blank, prev_blank + 1),
+                Edit::delete(split_at, split_at + 2),
+            ],
+        )
+        .expect("split quote");
+    let q_ast1 = q_snap1.materialize_ast();
+    assert_eq!(q_ast1, baseline_parse(&q_snap1.text()));
+    if let markdown_core::ast::Kind::Document { ref content, .. } = q_ast1.kind {
+        assert_eq!(q_snap1.block_count(), content.len());
+    } else {
+        panic!("expected Document");
+    }
+
+    // Restore `>` and `> ` to merge back into 1 BlockQuote!
+    let fuse_at = q_snap1
+        .text()
+        .find("quote block 100")
+        .expect("find unquoted 100");
+    let q_rev2 = q_snap1.revision();
+    let (q_snap2, _) = q_sess
+        .submit_edits(
+            q_rev2,
+            &[Edit::insert(prev_blank, ">"), Edit::insert(fuse_at, "> ")],
+        )
+        .expect("fuse quote");
+    let q_ast2 = q_snap2.materialize_ast();
+    assert_eq!(q_snap2.block_count(), 1);
+    assert_eq!(q_ast2, baseline_parse(&q_snap2.text()));
 }

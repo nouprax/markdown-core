@@ -448,8 +448,7 @@ impl RelationIndex {
         let needs_prune = find_slot(&self.defs.banks[b_idx].leaves[l_idx].slots, |s| {
             s.key.key_parts().cmp(&(kind_mark, text))
         })
-        .ok()
-        .is_some_and(|pos| {
+        .is_ok_and(|pos| {
             let s = &self.defs.banks[b_idx].leaves[l_idx].slots[pos];
             s.candidates.is_empty() && s.dependents.is_empty()
         });
@@ -535,8 +534,7 @@ impl RelationIndex {
                 let has_dep = find_slot(&self.defs.banks[b_idx].leaves[l_idx].slots, |s| {
                     s.key.key_parts().cmp(&(kind_mark, text))
                 })
-                .ok()
-                .is_some_and(|pos| {
+                .is_ok_and(|pos| {
                     self.defs.banks[b_idx].leaves[l_idx].slots[pos]
                         .dependents
                         .binary_search(&host)

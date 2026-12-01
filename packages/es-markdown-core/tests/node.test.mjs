@@ -1836,3 +1836,32 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     assert.ok(markupEquals(utf8Session.document(), Document.parse("dog\n\ntail", { unit: "utf8" })));
     utf8Session.close();
 });
+
+test("api: session container-interior edits emit fine-grained diffs and List.tight semantic spans", () => {
+    const lines = ["> [!NOTE] Container"];
+    for (let i = 0; i < 200; i++) {
+        lines.push(`> - item ${String(i).padStart(3, "0")}`);
+    }
+    const initial = `${lines.join("\n")}\n`;
+    const session = Session.open(initial);
+
+    // 1. Edit interior list item 100 inside Callout -> narrow interior replaced span, 0 semantic spans.
+    const target = "> - item 100";
+    const itemStart = initial.indexOf(target);
+    const diff1 = session.applyEdits([
+        { start: itemStart, end: itemStart + target.length, text: "> - item 100 updated" }
+    ]);
+    assert.equal(diff1.replaced.length, 1);
+    assert.ok(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 40);
+    assert.equal(diff1.semantic.length, 0);
+    assert.ok(markupEquals(session.document(), Document.parse(session.text())));
+
+    // 2. Insert quoted blank line `>\n` after item 100 -> flips outer List.tight true -> false and emits semantic span!
+    const afterLine = session.text().indexOf("\n", itemStart) + 1;
+    const diff2 = session.applyEdits([{ start: afterLine, end: afterLine, text: ">\n" }]);
+    assert.equal(diff2.semantic.length, 1);
+    assert.ok(diff2.semantic[0].end - diff2.semantic[0].start > 2000);
+    assert.ok(markupEquals(session.document(), Document.parse(session.text())));
+
+    session.close();
+});
