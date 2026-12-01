@@ -776,6 +776,55 @@ jobs:
               env:
                   CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
 
+    rust-swift-parser-build:
+        name: Build - Rust / Swift Parser
+        needs: health-checks-ready
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
+            - name: Check the tracked Swift parser is the build of the Rust core
+              run: scripts/build/create-swift-parser.sh --check
+
+    rust-test-build:
+        name: Build Test - Rust / Test Binaries
+        needs: builds-ready
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Install the pinned Rust toolchain
+              run: scripts/tools/setup-environment.sh --install rust
+            - name: Build immutable Rust test artifact
+              run: scripts/build/create-rust-tests.sh build/ci-artifacts/rust
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: rust-test-${{ github.sha }}
+                  if-no-files-found: error
+                  retention-days: 7
+                  path: build/ci-artifacts/rust
+
+    rust-test:
+        name: Test - Rust
+        needs: build-tests-ready
+        # Same runner image as rust-test-build: the executables resolve
+        # fixtures from the checkout path they were compiled at.
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: rust-test-${{ github.sha }}
+                  path: build/ci-artifacts/rust
+            - name: Run Rust suite without building
+              run: scripts/shared/run-rust-test-artifact.sh build/ci-artifacts/rust
+
     builds-ready:
         name: Builds - Ready
         needs:
@@ -783,6 +832,7 @@ jobs:
             - kotlin-product-build
             - swift-product-build
             - swift-deployment-contract
+            - rust-swift-parser-build
         runs-on: ubuntu-latest
         steps:
             - name: Release immutable build artifacts to build tests
@@ -797,31 +847,11 @@ jobs:
             - kotlin-test-build
             - kotlin-android-test-build
             - es-test-build
+            - rust-test-build
         runs-on: ubuntu-latest
         steps:
             - name: Release build-tested artifacts to parallel test consumers
               run: echo "Every platform build test passed."
-
-    rust-test:
-        needs: changes
-        if: ${{ needs.changes.outputs.required == 'true' }}
-        name: Test - Rust
-        runs-on: ubuntu-latest
-        defaults:
-            run:
-                working-directory: packages/markdown-core-rs
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  persist-credentials: false
-            - name: Install the pinned Rust toolchain
-              working-directory: .
-              run: scripts/tools/setup-environment.sh --install rust
-            - name: Test the Rust core
-              run: cargo test --locked
-            - name: Check the tracked Swift parser is the build of the Rust core
-              working-directory: .
-              run: scripts/build/create-swift-parser.sh --check
 
     tests-ready:
         name: Tests - Ready

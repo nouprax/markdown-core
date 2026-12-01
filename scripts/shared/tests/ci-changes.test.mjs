@@ -404,14 +404,7 @@ const gates = [
     [
         "ci",
         "required-gates",
-        [
-            "health-check-repository",
-            "health-check-es",
-            "health-check-kotlin",
-            "health-check-swift",
-            "health-check-rust",
-            "rust-test"
-        ]
+        ["health-check-repository", "health-check-es", "health-check-kotlin", "health-check-swift", "health-check-rust"]
     ],
     ["codeql", "codeql-gate", ["analyze"]],
     ["release-dry-run", "dry-run-gate", ["validate"]]

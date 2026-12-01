@@ -135,6 +135,7 @@ for job in \
     kotlin-product-build \
     swift-product-build \
     swift-deployment-contract \
+    rust-swift-parser-build \
     swift-test-build \
     swift-test \
     kotlin-test-build \
@@ -145,6 +146,7 @@ for job in \
     es-test \
     builds-ready \
     build-tests-ready \
+    rust-test-build \
     rust-test \
     tests-ready; do
     search "^    ${job}:$" "$ci"
@@ -177,7 +179,7 @@ if grep -Eq 'name=iPhone|OS=latest' scripts/build/create-swift-tests.sh scripts/
 fi
 search -- '--skip-build' packages/es-markdown-core/scripts/run-tests.mjs
 search 'artifact_verify ' scripts/shared/run-kotlin-android-test-artifact.sh
-if search 'run-gradle\.sh|cmake --build|swift build|xcodebuild build-for-testing|build\.mjs|\bemcc\b' \
+if search 'run-gradle\.sh|cmake --build|swift build|xcodebuild build-for-testing|build\.mjs|\bemcc\b|\bcargo\b' \
     scripts/shared/run-*-test-artifact.sh; then
     echo "test artifact consumer contains a compiler/build invocation" >&2
     exit 1
@@ -205,7 +207,8 @@ for consumer in \
     swift-test \
     kotlin-test \
     kotlin-android-test \
-    es-test; do
+    es-test \
+    rust-test; do
     consumer_job=$(job_body "$consumer" "$ci")
     if ! grep -Fq '        needs: build-tests-ready' <<<"$consumer_job"; then
         echo "test consumer bypasses the global build-test barrier: $consumer" >&2
@@ -217,7 +220,8 @@ for producer in \
     es-product-build \
     kotlin-product-build \
     swift-product-build \
-    swift-deployment-contract; do
+    swift-deployment-contract \
+    rust-swift-parser-build; do
     producer_job=$(job_body "$producer" "$ci")
     if ! grep -Fq '        needs: health-checks-ready' <<<"$producer_job"; then
         echo "build producer bypasses the global health-check barrier: $producer" >&2
@@ -231,7 +235,8 @@ for contract in \
     swift-test-build \
     kotlin-test-build \
     kotlin-android-test-build \
-    es-test-build; do
+    es-test-build \
+    rust-test-build; do
     contract_job=$(job_body "$contract" "$ci")
     if ! grep -Fq '        needs: builds-ready' <<<"$contract_job"; then
         echo "build test bypasses the global build barrier: $contract" >&2
