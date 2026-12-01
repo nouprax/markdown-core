@@ -3282,11 +3282,7 @@ impl Compiler<'_> {
             },
             Container::ListItem => {
                 let (last, content_end) = self.last(enter);
-                let rel_item_end = if last == enter {
-                    line_stop(self.bytes, content_end)
-                } else {
-                    self.blank_tail(last).unwrap_or(content_end)
-                };
+                let rel_item_end = self.blank_tail(last).unwrap_or(content_end);
                 let rel_list_end = rel_item_end.max(
                     self.blank_tail(self.exits[enter])
                         .unwrap_or_else(|| self.stop(enter)),

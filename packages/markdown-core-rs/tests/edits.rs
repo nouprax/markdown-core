@@ -7,7 +7,7 @@
 //! - Stage 4: Deterministic local-edit bounds on `1k`/`10k`/`100k` short paragraphs,
 //!   Spec §7.2.G fault-switch failure proofs, and seeded random edit traces with shrinker.
 
-use markdown_core::ast::{Bounds, Kind};
+use markdown_core::ast::{Bounds, Kind, Node};
 use markdown_core::dump::dump;
 use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
@@ -122,6 +122,38 @@ fn char_borders(text: &str) -> Vec<usize> {
 fn mid_char_split(text: &str) -> usize {
     let borders = char_borders(text);
     borders[borders.len() / 2]
+}
+
+fn check_snap_block_bounds(snap: &Snapshot, ast: &Node) -> Result<(), String> {
+    let Kind::Document { ref content, .. } = ast.kind else {
+        return Err("expected Document root".to_string());
+    };
+    if snap.block_count() != content.len() {
+        return Err(format!(
+            "block_count={} != content.len()={} on {:?}",
+            snap.block_count(),
+            content.len(),
+            snap.text()
+        ));
+    }
+    for (idx, item) in content.iter().enumerate() {
+        let actual = snap.block_bounds_at(idx);
+        if actual != Some(item.span) {
+            return Err(format!(
+                "block_bounds_at({idx})={actual:?} != Some({:?}) on {:?}",
+                item.span,
+                snap.text()
+            ));
+        }
+    }
+    if let Some(oob) = snap.block_bounds_at(content.len()) {
+        return Err(format!(
+            "block_bounds_at({})={oob:?} != None on {:?}",
+            content.len(),
+            snap.text()
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -313,6 +345,15 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.file, case.number, src
         );
 
+        let fresh_sess = Session::open(src, DialectProfile::core()).expect("open fresh");
+        let fresh_snap = fresh_sess.snapshot();
+        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
+            panic!(
+                "{} example {} fresh bounds: {detail}",
+                case.file, case.number
+            );
+        }
+
         // Incremental build & edit-restore check on the same fixture!
         let split = mid_char_split(src);
         let mut session = Session::open(&src[..split], DialectProfile::core()).expect("open half");
@@ -323,25 +364,39 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
                 .expect("append second half");
             rev = s1.revision();
         }
-        let inc_ast = session.snapshot().materialize_ast();
+        let inc_snap = session.snapshot();
+        let inc_ast = inc_snap.materialize_ast();
         assert_eq!(
             inc_ast, full_ast,
             "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
             case.file, case.number, src
         );
+        if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
+            panic!(
+                "{} example {} two-step bounds: {detail}",
+                case.file, case.number
+            );
+        }
 
         // Perturb at `split` and undo back to `src`, verifying exact convergence!
         let (s_mut, _) = session
             .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
             .expect("insert perturbation");
         let mut_text = s_mut.text();
+        let mut_ast = s_mut.materialize_ast();
         assert_eq!(
-            s_mut.materialize_ast(),
+            mut_ast,
             parse_oneshot(&mut_text),
             "{} example {}: perturbed incremental AST differs from oneshot",
             case.file,
             case.number
         );
+        if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
+            panic!(
+                "{} example {} perturbed bounds: {detail}",
+                case.file, case.number
+            );
+        }
         let (s_restored, _) = session
             .submit_edits(
                 s_mut.revision(),
@@ -356,6 +411,12 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.number,
             src
         );
+        if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
+            panic!(
+                "{} example {} restored bounds: {detail}",
+                case.file, case.number
+            );
+        }
     }
 }
 
@@ -733,6 +794,10 @@ const PIECES: &[&str] = &[
     ":::box\ninner\n:::\n",
     "::: box\ninner\n:::\n",
     "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+    "#id#\n",
+    "> ```\n",
+    "- > ```\n",
+    "```\n\n",
     "猫",
     "🦀",
     "e\u{0301}",
@@ -782,8 +847,9 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         let cur_text = snap.text();
         let fresh_session =
             Session::open(&cur_text, profile_for_mode(mode_minimal)).expect("fresh session");
+        let fresh_snap = fresh_session.snapshot();
         let inc_ast = snap.materialize_ast();
-        let fresh_ast = fresh_session.snapshot().materialize_ast();
+        let fresh_ast = fresh_snap.materialize_ast();
         if inc_ast != fresh_ast {
             return Err((
                 idx,
@@ -794,6 +860,12 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
                     dump(&fresh_ast, &cur_text)
                 ),
             ));
+        }
+        if let Err(detail) = check_snap_block_bounds(&snap, &inc_ast) {
+            return Err((idx, format!("step {idx} inc bounds: {detail}")));
+        }
+        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
+            return Err((idx, format!("step {idx} fresh bounds: {detail}")));
         }
         if !mode_minimal {
             let oracle_ast = baseline_parse(&cur_text);
@@ -1892,4 +1964,50 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .expect("edit list code");
     assert_eq!(ldiff.semantic_owners.len(), 1);
     assert_eq!(ls1.materialize_ast(), baseline_parse(&ls1.text()));
+
+    // 6. Unclosed container fences across blank-line exits preserve enclosing item bounds and anchor fusion!
+    for sample in &[
+        "- > ```\n\n\n",
+        "- > ```\n  > a\n\n\n",
+        "- ```\n  a\n\n- b\n",
+        "[^1]: > ```\n\n\n",
+        "> ```\n\n#id#\n",
+        "> ```\n\n#id#\n\nafter\n",
+        "> ```\n> a\n>\n#id#\n",
+        "> ```\n> a\n>\n\n#id#\n",
+        "- > ```\n\n#id#\n",
+        "\n#id#\n",
+    ] {
+        let sess = Session::open(sample, DialectProfile::core()).expect("open container fence");
+        let snap = sess.snapshot();
+        let expected = baseline_parse(sample);
+        let actual = snap.materialize_ast();
+        assert_eq!(actual, expected, "AST mismatch on {sample:?}");
+        assert_eq!(
+            dump(&actual, sample),
+            dump(&expected, sample),
+            "dump mismatch on {sample:?}"
+        );
+        check_snap_block_bounds(&snap, &actual).expect("block_count and block_bounds_at match AST");
+    }
+
+    // Incremental toggle of blank line between `> ```\n` and `#id#\n\nafter\n`!
+    let mut anc_sess =
+        Session::open("> ```\n#id#\n\nafter\n", DialectProfile::core()).expect("open unanchored");
+    let as0 = anc_sess.snapshot();
+    assert_eq!(as0.block_count(), 3);
+    check_snap_block_bounds(&as0, &as0.materialize_ast()).expect("unanchored bounds");
+    let (as1, _) = anc_sess
+        .submit_edits(as0.revision(), &[Edit::insert(6, "\n")])
+        .expect("insert blank line before #id#");
+    assert_eq!(as1.text(), "> ```\n\n#id#\n\nafter\n");
+    assert_eq!(as1.block_count(), 2);
+    assert_eq!(as1.materialize_ast(), baseline_parse(&as1.text()));
+    check_snap_block_bounds(&as1, &as1.materialize_ast()).expect("anchored bounds");
+    let (as2, _) = anc_sess
+        .submit_edits(as1.revision(), &[Edit::delete(6, 7)])
+        .expect("delete blank line before #id#");
+    assert_eq!(as2.block_count(), 3);
+    assert_eq!(as2.materialize_ast(), baseline_parse(&as2.text()));
+    check_snap_block_bounds(&as2, &as2.materialize_ast()).expect("restored unanchored bounds");
 }

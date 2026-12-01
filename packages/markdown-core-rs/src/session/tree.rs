@@ -281,6 +281,7 @@ pub enum TopLeft {
     CodePiece,
     AnchorLine {
         quotes: u16,
+        has_local_blank: bool,
     },
 }
 
@@ -447,8 +448,11 @@ fn fuses_at_border(left: TopRight, left_quotes: Option<u16>, right: TopLeft) -> 
             | TopRight::List {
                 unanchored: true, ..
             },
-            TopLeft::AnchorLine { quotes },
-        ) => left_quotes.is_some_and(|pq| pq <= quotes),
+            TopLeft::AnchorLine {
+                quotes,
+                has_local_blank,
+            },
+        ) => has_local_blank || left_quotes.is_some_and(|pq| pq <= quotes),
         _ => false,
     }
 }
@@ -703,11 +707,11 @@ impl BlockStats {
                                 if after_close_count == 1 {
                                     first_after_close_was_anchor = true;
                                 }
-                                if let Some(local_ok) = local_blank_before {
-                                    // Preceded by an earlier line inside this same tile (e.g. after `Close`!).
+                                if closes_open_top {
                                     first_top = TopLeft::Plain;
                                     saw_first = true;
-                                    let can_attach = *local_ok
+                                    let local_ok = local_blank_before.unwrap_or(false);
+                                    let can_attach = local_ok
                                         && matches!(
                                             state,
                                             TopRight::Anchorable
@@ -718,7 +722,7 @@ impl BlockStats {
                                                 }
                                         );
                                     if can_attach {
-                                        if closes_open_top && after_close_count == 1 {
+                                        if after_close_count == 1 {
                                             closed_top_anchored = true;
                                         }
                                         state = match state {
@@ -732,10 +736,16 @@ impl BlockStats {
                                         top_blocks += 1;
                                         state = TopRight::Plain;
                                     }
+                                } else if *local_blank_before == Some(false) {
+                                    first_top = TopLeft::Plain;
+                                    saw_first = true;
+                                    top_blocks += 1;
+                                    state = TopRight::Plain;
                                 } else {
-                                    // Line 0 of this tile: attachment depends on predecessor tile!
+                                    // First top-level item of this tile: attachment depends on predecessor tile!
                                     first_top = TopLeft::AnchorLine {
                                         quotes: *quotes_before,
+                                        has_local_blank: *local_blank_before == Some(true),
                                     };
                                     saw_first = true;
                                     top_blocks += 1;
@@ -966,9 +976,10 @@ impl BlockStats {
             && right.lone_anchor_line
             && !self.closed_top_anchored
             && match right.first_top {
-                TopLeft::AnchorLine { quotes } => {
-                    self.last_tail_quotes.is_some_and(|pq| pq <= quotes)
-                }
+                TopLeft::AnchorLine {
+                    quotes,
+                    has_local_blank,
+                } => has_local_blank || self.last_tail_quotes.is_some_and(|pq| pq <= quotes),
                 _ => false,
             };
         let closed_top_anchored = self.closed_top_anchored || closes_top_alone;
@@ -4804,7 +4815,8 @@ fn finalize_closed_frame(
             },
         ) => {
             *node_count += 1;
-            let end = (tile_byte + rel_item_end).max(abs_start);
+            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
+            let end = (tile_byte + rel_item_end).max(content_end).max(abs_start);
             let mut node = Node::new(
                 Kind::ListItem {
                     status,
@@ -4853,7 +4865,8 @@ fn finalize_closed_frame(
         }
         (FrameKind::Footnote { abs_start, label }, CloseTail::Footnote { rel_end }) => {
             *node_count += 1;
-            let end = (tile_byte + rel_end).max(abs_start);
+            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
+            let end = (tile_byte + rel_end).max(content_end).max(abs_start);
             let node = Node::new(
                 Kind::Footnote {
                     label,

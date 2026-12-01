@@ -1906,7 +1906,7 @@ fn decide_cut_at(
         if probe.has_no_flow_bytes {
             return None;
         }
-        if switches.weak_fence_check && !tok.document.stack.is_empty() {
+        if !tok.document.stack.is_empty() && (probe.is_flow_blank || switches.weak_fence_check) {
             return None;
         }
         return Some(probe.continued_in);
