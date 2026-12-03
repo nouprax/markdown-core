@@ -13,13 +13,14 @@ use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{
-    parse_oneshot, DialectProfile, Edit, Feature, Position, ProfileBuilder, Revision, Scope,
-    Session, SessionError, Side, Snapshot, Unit,
+    parse_oneshot, Cause, DialectProfile, Edit, EditDiff, Feature, OwnerId, Position,
+    ProfileBuilder, Revision, Scope, Session, SessionError, Side, Snapshot, Unit,
 };
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
 
 mod checks;
+mod diffs;
 
 const FENCE: &str = "````````````````````````````````";
 
@@ -828,10 +829,9 @@ fn profile_for_mode(minimal: bool) -> DialectProfile {
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
     let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
     let mut mode_minimal = false;
-    let mut prev_ast = session.snapshot().materialize_ast();
-
     for (idx, step) in steps.iter().enumerate() {
-        let rev = session.snapshot().revision();
+        let before = session.snapshot();
+        let rev = before.revision();
         let (_, diff) = match step {
             FuzzStep::Lone(ed) => session
                 .submit_edits(rev, std::slice::from_ref(ed))
@@ -872,6 +872,13 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
             checks::check_nodes(&cur_text, &snap);
             checks::check_tokens(&cur_text, &snap);
             checks::check_same(&cur_text, &snap, &fresh_snap);
+            diffs::check_diff(&cur_text, &before, &snap, &diff);
+            // A4.3: a whole pass is for a new profile alone.
+            assert!(
+                matches!(step, FuzzStep::SwitchProfile(_))
+                    || snap.counters().fallback_reasons.is_empty(),
+                "a fallback with no new profile"
+            );
         })) {
             let text = detail
                 .downcast_ref::<String>()
@@ -887,249 +894,66 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
             return Err((idx, format!("step {idx} fresh bounds: {detail}")));
         }
-        if let Err(detail) = check_diff_completeness(&prev_ast, &inc_ast, &diff) {
-            return Err((
-                idx,
-                format!("step {idx} diff completeness on {cur_text:?}: {detail}\ndiff={diff:?}"),
-            ));
-        }
         if !mode_minimal {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
                 return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
             }
         }
-        prev_ast = inc_ast;
     }
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CodeStamp {
-    is_formula: bool,
-    info: Option<String>,
-    language: Option<String>,
-    literal: String,
-    closed: bool,
-    anchor: Option<String>,
-    attributes: markdown_core::ast::Attributes,
-    span_len: usize,
+/// The tiles of `diff` whose bytes changed and that are on both sides, as
+/// owner, old bounds and new bounds.
+fn replaced(diff: &EditDiff) -> Vec<(OwnerId, Bounds, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.causes.has(Cause::Text))
+        .filter_map(|tile| Some((tile.owner, tile.old?, tile.new?)))
+        .collect()
 }
 
-struct AstCensus {
-    codes: Vec<CodeStamp>,
-    table_cols: Vec<Vec<markdown_core::ast::Flow>>,
-    list_modes: Vec<bool>,
+/// The new tiles of `diff`.
+fn inserted(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.old.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .collect()
 }
 
-fn collect_ast_census(root: &markdown_core::ast::Node) -> AstCensus {
-    let mut codes = Vec::new();
-    let mut table_cols = Vec::new();
-    let mut list_modes = Vec::new();
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            Kind::Document { metadata, content } => {
-                if let Some(meta) = metadata {
-                    stack.push(meta);
-                }
-                stack.extend(content.iter());
-            }
-            Kind::Callout { content, .. }
-            | Kind::ListItem { content, .. }
-            | Kind::DirectiveBlock { content, .. }
-            | Kind::Footnote { content, .. } => {
-                stack.extend(content.iter());
-            }
-            Kind::List { tight, items, .. } => {
-                list_modes.push(*tight);
-                stack.extend(items.iter());
-            }
-            Kind::DefinitionList { definitions } => {
-                stack.extend(definitions.iter());
-            }
-            Kind::Definition { bodies, .. } => {
-                for sub in bodies {
-                    stack.extend(sub.iter());
-                }
-            }
-            Kind::Table { columns, .. } => {
-                table_cols.push(columns.clone());
-            }
-            Kind::CodeBlock {
-                info,
-                language,
-                literal,
-                fenced: true,
-                closed,
-            } => {
-                codes.push(CodeStamp {
-                    is_formula: false,
-                    info: info.clone(),
-                    language: language.clone(),
-                    literal: literal.clone(),
-                    closed: *closed,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                });
-            }
-            Kind::FormulaBlock { literal } => {
-                codes.push(CodeStamp {
-                    is_formula: true,
-                    info: None,
-                    language: None,
-                    literal: literal.clone(),
-                    closed: true,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                });
-            }
-            _ => {}
-        }
-    }
-    AstCensus {
-        codes,
-        table_cols,
-        list_modes,
-    }
+/// The tiles of `diff` that are no more.
+fn removed(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.new.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.old?)))
+        .collect()
 }
 
-fn fuse_new_spans(diff: &markdown_core::session::EditDiff) -> Vec<Bounds> {
-    let mut raw = Vec::new();
-    for &(_, _, nb) in &diff.replaced_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in &diff.inserted_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in &diff.semantic_owners {
-        raw.push(nb);
-    }
-    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
-    for sp in raw {
-        if let Some(last) = fused.last_mut() {
-            if sp.start <= last.end {
-                last.end = last.end.max(sp.end);
-                continue;
-            }
-        }
-        fused.push(sp);
-    }
-    fused
+/// The tiles of `diff` whose bytes are as they were, with where each is.
+fn remote(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| !tile.causes.has(Cause::Text) && tile.old.is_some())
+        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .collect()
 }
 
-fn span_in_fused(fused: &[Bounds], aim: Bounds) -> bool {
-    let idx = fused.partition_point(|b| b.start <= aim.start);
-    idx > 0 && fused[idx - 1].end >= aim.end
+/// The tiles of `diff` that are in a container which is another, with
+/// where each is.
+fn held(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.causes.has(Cause::Container))
+        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .collect()
 }
 
-fn check_diff_completeness(
-    prev_ast: &markdown_core::ast::Node,
-    next_ast: &markdown_core::ast::Node,
-    diff: &markdown_core::session::EditDiff,
-) -> Result<(), String> {
-    if diff.is_vacant() {
-        return Ok(());
-    }
-    let prev_census = collect_ast_census(prev_ast);
-    let fused_new = fuse_new_spans(diff);
-    let mut stack = vec![next_ast];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            Kind::Document { metadata, content } => {
-                if let Some(meta) = metadata {
-                    stack.push(meta);
-                }
-                stack.extend(content.iter());
-            }
-            Kind::Callout { content, .. }
-            | Kind::ListItem { content, .. }
-            | Kind::DirectiveBlock { content, .. }
-            | Kind::Footnote { content, .. } => {
-                stack.extend(content.iter());
-            }
-            Kind::List { tight, items, .. } => {
-                if !span_in_fused(&fused_new, cur.span)
-                    && items.iter().any(|it| !span_in_fused(&fused_new, it.span))
-                    && !prev_census.list_modes.contains(tight)
-                {
-                    return Err(format!(
-                        "List at {:?} flipped tight={tight} without semantic_owners",
-                        cur.span
-                    ));
-                }
-                stack.extend(items.iter());
-            }
-            Kind::DefinitionList { definitions } => {
-                stack.extend(definitions.iter());
-            }
-            Kind::Definition { bodies, .. } => {
-                for sub in bodies {
-                    stack.extend(sub.iter());
-                }
-            }
-            Kind::Table {
-                columns, content, ..
-            } => {
-                if !span_in_fused(&fused_new, cur.span)
-                    && content.iter().any(|r| !span_in_fused(&fused_new, r.span))
-                    && !prev_census.table_cols.contains(columns)
-                {
-                    return Err(format!(
-                        "Table at {:?} modified columns={columns:?} without semantic_owners",
-                        cur.span
-                    ));
-                }
-            }
-            Kind::CodeBlock {
-                info,
-                language,
-                literal,
-                fenced: true,
-                closed,
-            } if !span_in_fused(&fused_new, cur.span) => {
-                let stamp = CodeStamp {
-                    is_formula: false,
-                    info: info.clone(),
-                    language: language.clone(),
-                    literal: literal.clone(),
-                    closed: *closed,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                };
-                if !prev_census.codes.contains(&stamp) {
-                    return Err(format!(
-                        "CodeBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
-                        cur.span
-                    ));
-                }
-            }
-            Kind::FormulaBlock { literal } if !span_in_fused(&fused_new, cur.span) => {
-                let stamp = CodeStamp {
-                    is_formula: true,
-                    info: None,
-                    language: None,
-                    literal: literal.clone(),
-                    closed: true,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                };
-                if !prev_census.codes.contains(&stamp) {
-                    return Err(format!(
-                        "FormulaBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
-                        cur.span
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+/// The bounds that the tiles of `list` cover, from the first to the last.
+fn hull(list: &[(OwnerId, Bounds)]) -> Option<Bounds> {
+    Some(Bounds::new(list.first()?.1.start, list.last()?.1.end))
 }
 
 fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
@@ -1332,8 +1156,8 @@ fn editor_consumer_contract_flow() {
         .expect("update ref url");
     assert_eq!(diff.base_revision, Revision(1));
     assert_eq!(diff.new_revision, Revision(2));
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert_eq!(diff.semantic_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert_eq!(remote(&diff).len(), 1);
     assert_eq!(
         s2.resolve_reference("ref").expect("winner v2").destination,
         "/v2"
@@ -1514,7 +1338,7 @@ fn persistent_index_shares_untouched_shards() {
             &[Edit::replace(url_pos, url_pos + 5, "/v750")],
         )
         .expect("update 1 of 1500 defs");
-    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert_eq!(remote(&diff3).len(), 1);
     assert!(
         s2.shared_index_leaves(&s3) >= 4095,
         "updating 1 definition must share >= 4095 / 4096 DefLeaf shards, got {}",
@@ -1680,11 +1504,11 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
     assert!(cnt.scanned_bytes < 256);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.inserted_owners.is_empty());
-    assert!(diff.removed_owners.is_empty());
-    assert!(diff.semantic_owners.is_empty());
-    let rep_bounds = diff.replaced_owners[0].1;
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(inserted(&diff).is_empty());
+    assert!(removed(&diff).is_empty());
+    assert!(remote(&diff).is_empty());
+    let rep_bounds = replaced(&diff)[0].1;
     assert!(rep_bounds.end - rep_bounds.start < 64);
     assert_eq!(snap1.shared_tile_addr(0), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(9_999), Some(addr_tail));
@@ -1721,8 +1545,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_999), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1758,8 +1582,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1789,8 +1613,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // 5. 5,000-paragraph DefinitionList + peer DefinitionBody
@@ -1819,7 +1643,7 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // Also edit the peer DefinitionBody at the end!
@@ -1837,7 +1661,7 @@ fn container_interior_localized_updates_across_five_kinds() {
         )
         .expect("edit peer def body");
     assert!(snap2.counters().block_lines <= 8);
-    assert_eq!(diff2.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff2).len(), 1);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 6. Deeply nested multi-container (`> - :::box` over 2,000 blocks)
@@ -1864,7 +1688,7 @@ fn container_interior_localized_updates_across_five_kinds() {
         .expect("edit nested interior");
     assert!(snap1.counters().block_lines <= 8);
     assert_eq!(snap1.counters().inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 }
 
@@ -1889,13 +1713,11 @@ fn container_list_tight_semantic_flip_and_splits() {
         "block_lines={}",
         snap1.counters().block_lines
     );
-    assert_eq!(
-        diff1.semantic_owners.len(),
-        1,
-        "expected enclosing List in semantic_owners, diff={diff1:?}"
-    );
-    let outer_list_bounds = diff1.semantic_owners[0].1;
+    // The list is loose now: each of its tiles is in a list that is another.
+    assert!(held(&diff1).len() >= 4_999, "{}", held(&diff1).len());
+    let outer_list_bounds = hull(&held(&diff1)).expect("expected tiles");
     assert!(outer_list_bounds.end - outer_list_bounds.start > 50_000);
+    diffs::check_diff("loose list", &snap0, &snap1, &diff1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // Flip loose -> tight by deleting `>\n`
@@ -1904,7 +1726,7 @@ fn container_list_tight_semantic_flip_and_splits() {
         .submit_edits(rev2, &[Edit::delete(mid_bounds.end, mid_bounds.end + 2)])
         .expect("delete blank line in loose list");
     assert!(snap2.counters().block_lines <= 12);
-    assert_eq!(diff2.semantic_owners.len(), 1);
+    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 2. Container-splitting & re-joining edits (`BlockQuote` split & merge, `Directive` early close)
@@ -1997,8 +1819,8 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert!(remote(&diff1).is_empty());
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(14_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -2013,13 +1835,11 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         )
         .expect("insert second block inside outer item");
     assert!(snap2.counters().block_lines <= 8);
-    assert_eq!(
-        diff2.semantic_owners.len(),
-        1,
-        "outer List tight flip must report head owner in semantic_owners: {diff2:?}"
-    );
-    let outer_bounds = diff2.semantic_owners[0].1;
-    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
+    // The outer list is loose now: each tile of the document is in it.
+    assert!(held(&diff2).len() >= 14_999, "{}", held(&diff2).len());
+    let outer_bounds = hull(&held(&diff2)).expect("expected tiles");
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes()));
+    diffs::check_diff("loose outer list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 3. Delete that extra block -> flips OUTER List.tight false -> true!
@@ -2028,7 +1848,7 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
         .expect("remove extra block inside outer item");
     assert!(snap3.counters().block_lines <= 8);
-    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert!(held(&diff3).len() >= 14_999, "{}", held(&diff3).len());
     assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
 }
 
@@ -2070,8 +1890,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 3);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert!(remote(&diff1).is_empty());
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -2085,11 +1905,9 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("flip table alignment");
     assert!(snap2.counters().block_lines <= 6);
     assert!(snap2.counters().reused_blocks >= 4_999);
-    assert_eq!(diff2.semantic_owners.len(), 1);
-    assert_eq!(
-        diff2.semantic_owners[0].1,
-        Bounds::new(0, snap2.len_bytes() - 1)
-    );
+    // Each row is in a table whose columns are others.
+    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    diffs::check_diff("table columns", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 3. `#row2#` without a preceding blank line is parsed as a TableRow, NOT a table anchor!
@@ -2111,8 +1929,9 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
         .expect("replace lead block and header alignment");
     assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
-    assert_eq!(lt_diff.semantic_owners.len(), 1);
-    assert_eq!(lt_diff.semantic_owners[0].1, Bounds::new(3, 19));
+    assert_eq!(remote(&lt_diff).len(), 2, "{lt_diff:?}");
+    assert_eq!(hull(&remote(&lt_diff)), Some(Bounds::new(12, 20)));
+    diffs::check_diff(lead_tbl, &lts0, &lts1, &lt_diff);
 
     // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
     let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
@@ -2126,11 +1945,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("split table mid-body");
     assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
-    assert_eq!(sp_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        sp_diff.semantic_owners[0].1,
-        sps1.block_bounds_at(1).expect("second table bounds")
-    );
+    assert_eq!(held(&sp_diff).len(), 2, "{sp_diff:?}");
+    diffs::check_diff(split_tbl, &sps0, &sps1, &sp_diff);
 
     // 6. Merging two tables by deleting the second header reports the merged outer table span!
     let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
@@ -2141,11 +1957,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
         .expect("delete second header");
     assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
-    assert_eq!(fu_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        fu_diff.semantic_owners[0].1,
-        fus1.block_bounds_at(0).expect("merged table bounds")
-    );
+    assert_eq!(held(&fu_diff).len(), 2, "{fu_diff:?}");
+    diffs::check_diff(fuse_tbl, &fus0, &fus1, &fu_diff);
 
     // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
     let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
@@ -2158,11 +1971,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("replace lead block and flip list tight");
     assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
-    assert_eq!(ll_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        ll_diff.semantic_owners[0].1,
-        lls1.block_bounds_at(1).expect("list bounds")
-    );
+    assert_eq!(held(&ll_diff).len(), 3, "{ll_diff:?}");
+    diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
 }
 
 #[test]
@@ -2203,12 +2013,10 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 0);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert_eq!(diff1.semantic_owners.len(), 1);
-    assert_eq!(
-        diff1.semantic_owners[0].1,
-        Bounds::new(0, snap1.len_bytes() - 1)
-    );
+    // A line of code is its tile alone: no other reads otherwise.
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert_eq!(diff1.tiles.len(), 1);
+    diffs::check_diff("code line", &snap0, &snap1, &diff1);
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -2278,7 +2086,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
             &[Edit::replace(lb_pos, lb_pos + 10, "let b = 5;")],
         )
         .expect("edit list code");
-    assert_eq!(ldiff.semantic_owners.len(), 1);
+    assert_eq!(ldiff.tiles.len(), 1, "{ldiff:?}");
     assert_eq!(ls1.materialize_ast(), baseline_parse(&ls1.text()));
 
     // 6. Unclosed container fences across blank-line exits preserve enclosing item bounds and anchor fusion!
@@ -2335,30 +2143,19 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(del_s0.revision(), &[Edit::delete(6, 8)])
         .expect("delete interior code line b");
     assert_eq!(del_s1.materialize_ast(), baseline_parse(&del_s1.text()));
-    assert_eq!(del_diff.removed_owners.len(), 1);
-    assert!(del_diff.replaced_owners.is_empty());
-    assert_eq!(del_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        del_diff.semantic_owners[0].1,
-        del_s1.block_bounds_at(0).expect("code bounds")
-    );
-    check_diff_completeness(
-        &del_s0.materialize_ast(),
-        &del_s1.materialize_ast(),
-        &del_diff,
-    )
-    .expect("complete diff on line deletion");
+    assert_eq!(removed(&del_diff).len(), 1);
+    assert!(replaced(&del_diff).is_empty());
+    assert_eq!(del_diff.tiles.len(), 1, "{del_diff:?}");
+    diffs::check_diff("line deletion", &del_s0, &del_s1, &del_diff);
 
     // Deleting ALL remaining interior code lines (`"a\nc\n"`) also reports enclosing fence!
     let (del_s2, all_diff) = del_sess
         .submit_edits(del_s1.revision(), &[Edit::delete(4, 8)])
         .expect("delete all interior code lines");
     assert_eq!(del_s2.materialize_ast(), baseline_parse(&del_s2.text()));
-    assert_eq!(all_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        all_diff.semantic_owners[0].1,
-        del_s2.block_bounds_at(0).expect("vacant code bounds")
-    );
+    assert_eq!(removed(&all_diff).len(), 2, "{all_diff:?}");
+    assert_eq!(all_diff.tiles.len(), 2);
+    diffs::check_diff("all lines deleted", &del_s1, &del_s2, &all_diff);
 
     // 8. Deleting a second adjacent fenced code block does NOT falsely invalidate the first!
     let pair_code = "```\na\n```\n```\nb\n```\n\nafter\n";
@@ -2368,9 +2165,9 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(pair_s0.revision(), &[Edit::delete(10, 21)])
         .expect("delete second code block");
     assert_eq!(pair_s1.materialize_ast(), baseline_parse(&pair_s1.text()));
-    assert!(pair_diff.replaced_owners.is_empty());
-    assert!(pair_diff.inserted_owners.is_empty());
-    assert!(pair_diff.semantic_owners.is_empty());
+    assert!(replaced(&pair_diff).is_empty());
+    assert!(inserted(&pair_diff).is_empty());
+    assert!(remote(&pair_diff).is_empty());
 
     // Merging two fenced code blocks by deleting `"```\n```\n"` reports the fused block!
     let mut fuse_code_sess =
@@ -2380,11 +2177,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(fc_s0.revision(), &[Edit::delete(6, 14)])
         .expect("fuse two fenced code blocks");
     assert_eq!(fc_s1.materialize_ast(), baseline_parse(&fc_s1.text()));
-    assert_eq!(fc_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        fc_diff.semantic_owners[0].1,
-        fc_s1.block_bounds_at(0).expect("fused code bounds")
-    );
+    diffs::check_diff("fused code", &fc_s0, &fc_s1, &fc_diff);
 
     // 9. Shrinking a 2-tile loose list to 1 reused tile (`false -> true`) and nested container list flips!
     let mut sl_sess = Session::open("- a\n\n- b\n\nafter\n", DialectProfile::core())
@@ -2394,13 +2187,10 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(sl_s0.revision(), &[Edit::delete(5, 10)])
         .expect("delete second list item");
     assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
-    assert!(sl_diff.replaced_owners.is_empty());
-    assert!(sl_diff.inserted_owners.is_empty());
-    assert_eq!(sl_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        sl_diff.semantic_owners[0].1,
-        sl_s1.block_bounds_at(0).expect("shrunk list bounds")
-    );
+    assert!(replaced(&sl_diff).is_empty());
+    assert!(inserted(&sl_diff).is_empty());
+    assert_eq!(held(&sl_diff).len(), 1, "{sl_diff:?}");
+    diffs::check_diff("shrunk list", &sl_s0, &sl_s1, &sl_diff);
 
     let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
     let mut dl_sess = Session::open(deep_lead, DialectProfile::core()).expect("open deep lead");
@@ -2412,5 +2202,6 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         )
         .expect("replace lead block and flip nested callout list tight");
     assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
-    assert_eq!(dl_diff.semantic_owners.len(), 1);
+    assert_eq!(held(&dl_diff).len(), 3, "{dl_diff:?}");
+    diffs::check_diff(deep_lead, &dl_s0, &dl_s1, &dl_diff);
 }

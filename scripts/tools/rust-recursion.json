@@ -26,6 +26,12 @@
             "functions": ["core::ptr::drop_glue::<markdown_core::ast::Node>"]
         },
         {
+            "id": "ast-same",
+            "status": "bounded",
+            "why": "The one place that tells nodes apart, session::delta, first lays each tree flat and leaves a bare node where a node owned one, so what is told apart owns bare nodes alone: two levels, whatever the tree's depth.",
+            "functions": ["<markdown_core::ast::Node as core::cmp::PartialEq>::eq"]
+        },
+        {
             "id": "properties",
             "status": "bounded",
             "why": "A nested value in the properties envelope is read by the reader of its parent, and the reader stops at DEPTH_MAX (1000) levels.",

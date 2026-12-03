@@ -1,7 +1,7 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
 //! `InlineLevel` segmented host runner, and `BlockTree` / `RelationIndex` coordinator.
 
-use crate::ast::{Bounds, Destination, Flow, Kind, Node};
+use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point};
 use crate::parser::ParseState;
@@ -10,9 +10,9 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, OpenHead, TileItem, TileNode,
+    InlineHostSlot, TileItem,
 };
-use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
+use crate::session::{CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
@@ -119,8 +119,6 @@ type ReusableMap = BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData
 /// Inputs to [`commit_transaction`].
 pub(crate) struct CommitInput<'a> {
     pub prior: &'a DriverState,
-    pub base_rev: Revision,
-    pub new_rev: Revision,
     pub new_text: TextStore,
     pub pos_map: PositionMap,
     pub old_profile: &'a DialectProfile,
@@ -151,16 +149,21 @@ enum HeldSlot {
     },
 }
 
-struct PriorListProbe {
-    mapped_probe_byte: usize,
-    list_depth: usize,
-    old_tight: bool,
-}
-
-struct SplicedTableProbe {
-    reused_row_start: usize,
-    old_head_owner: OwnerId,
-    old_cols: Vec<Flow>,
+/// The tiles a transaction read again, removed or made, and those whose
+/// hosts a definition elsewhere reached: what the session root makes an
+/// [`EditDiff`][crate::session::EditDiff] of.
+#[derive(Debug, Default)]
+pub(crate) struct Effects {
+    pub text_edits: Vec<CommittedEdit>,
+    /// Tiles that are no more, with where each was.
+    pub removed: Vec<(OwnerId, Bounds)>,
+    /// New tiles, with where each is.
+    pub inserted: Vec<(OwnerId, Bounds)>,
+    /// Tiles read again in place, with where each was and is.
+    pub replaced: Vec<(OwnerId, Bounds, Bounds)>,
+    /// Tiles whose bytes are as they were, with a host that probed a
+    /// definition which changed.
+    pub remote: Vec<(OwnerId, Bounds)>,
 }
 
 /// Execute the fixed 8-step incremental edit transaction.
@@ -169,11 +172,9 @@ pub(crate) fn commit_transaction(
     input: CommitInput<'_>,
     ids: &mut IdSource,
     switches: FaultSwitch,
-) -> (DriverState, EditDiff, Counters) {
+) -> (DriverState, Effects, Counters) {
     let CommitInput {
         prior,
-        base_rev,
-        new_rev,
         new_text,
         pos_map,
         old_profile,
@@ -213,14 +214,11 @@ pub(crate) fn commit_transaction(
                 Bounds::new(new_start, new_start + rec.tile_bytes),
             ));
         }
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners,
-            inserted_owners,
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            removed: removed_owners,
+            inserted: inserted_owners,
+            ..Effects::default()
         };
         return (rebuilt, diff, counters);
     }
@@ -241,14 +239,10 @@ pub(crate) fn commit_transaction(
             doc_span_end: 0,
             _sealed: (),
         };
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners,
-            inserted_owners: Vec::new(),
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            removed: removed_owners,
+            ..Effects::default()
         };
         return (state, diff, counters);
     }
@@ -272,36 +266,16 @@ pub(crate) fn commit_transaction(
                 Bounds::new(new_start, new_start + rec.tile_bytes),
             ));
         }
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners: Vec::new(),
-            inserted_owners,
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            inserted: inserted_owners,
+            ..Effects::default()
         };
         return (rebuilt, diff, counters);
     }
 
-    // Check if an edit touched a document-initial frontmatter envelope (`RootEnvelope`).
-    if let Some((_, first_rec)) = prior.tree.tile_at(0) {
-        let had_meta = first_rec.rel_metadata.is_some();
-        let touches_zero = pos_map
-            .edits
-            .first()
-            .is_some_and(|e| e.old_range.start == 0 || e.old_range.start <= first_rec.tile_bytes);
-        if had_meta && touches_zero && first_rec.tile_bytes == prior.text.len_bytes() {
-            counters.fallback_reasons.push(FallbackReason::RootEnvelope);
-        }
-    }
-
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
-
-    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 4);
-    let mut spliced_tables: Vec<SplicedTableProbe> = Vec::new();
-    let mut code_probe_bytes: Vec<usize> = Vec::new();
 
     let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -442,79 +416,8 @@ pub(crate) fn commit_transaction(
             tail_reused.reverse();
         }
 
-        let lead_count = lead_reused.len();
         if !lead_reused.is_empty() {
             pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
-        }
-
-        let tail_size: usize = tail_reused.iter().map(|r| r.tile_bytes).sum();
-        let after_new_start = cur_new_pos - tail_size;
-        let scanned_size: usize = raw_scanned_in_win.iter().map(|(_, r)| r.tile_bytes).sum();
-        let delta_new_start = after_new_start - scanned_size;
-        let after_old_idx = old_idx - tail_reused.len();
-        let has_delta = !old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty();
-
-        if has_delta {
-            if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
-                let (_, before_rec) = prior.tree.tile_at(before_old_idx).expect("valid before");
-                if delta_new_start > 0 {
-                    if matches!(before_rec.exit_state.flow, FlowState::Fence(_)) {
-                        code_probe_bytes.push(delta_new_start - 1);
-                    }
-                    for probe_d in collect_tile_list_depths(before_rec) {
-                        if let Some(old_ls) = prior.tree.list_span_at_depth(before_old_idx, probe_d)
-                        {
-                            prior_lists.push(PriorListProbe {
-                                mapped_probe_byte: delta_new_start - 1,
-                                list_depth: probe_d,
-                                old_tight: old_ls.tight,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if !old_removed_in_win.is_empty() {
-                let old_probe_idx = win_start + lead_count;
-                let (_, probe_rec) = prior.tree.tile_at(old_probe_idx).expect("valid probe");
-                for probe_d in collect_tile_list_depths(probe_rec) {
-                    if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
-                        let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
-                        prior_lists.push(PriorListProbe {
-                            mapped_probe_byte: mapped,
-                            list_depth: probe_d,
-                            old_tight: old_ls.tight,
-                        });
-                    }
-                }
-            }
-
-            if after_old_idx < old_tile_count {
-                let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
-                if matches!(after_rec.entry_state.flow, FlowState::Fence(_)) {
-                    code_probe_bytes.push(after_new_start);
-                }
-                if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
-                    if let Some((_, old_head_owner, old_cols)) =
-                        prior.tree.table_head_at(after_old_idx)
-                    {
-                        spliced_tables.push(SplicedTableProbe {
-                            reused_row_start: after_new_start,
-                            old_head_owner,
-                            old_cols: old_cols.to_vec(),
-                        });
-                    }
-                }
-                for probe_d in collect_tile_list_depths(after_rec) {
-                    if let Some(old_ls) = prior.tree.list_span_at_depth(after_old_idx, probe_d) {
-                        prior_lists.push(PriorListProbe {
-                            mapped_probe_byte: after_new_start,
-                            list_depth: probe_d,
-                            old_tight: old_ls.tight,
-                        });
-                    }
-                }
-            }
         }
 
         let left_key = last_piece_order_key(&pieces).or_else(|| {
@@ -568,15 +471,18 @@ pub(crate) fn commit_transaction(
             }
         }
 
-        let lone_replacement = old_removed_in_win.len() == 1 && raw_scanned_in_win.len() == 1;
+        // A tile that is read where one was keeps its owner: the tiles of
+        // the window are paired in order, and what is left over on one
+        // side is removed or inserted.
+        let paired = old_removed_in_win.len().min(raw_scanned_in_win.len());
         let mut kept_hosts = BTreeSet::new();
         let mut held_tiles = Vec::with_capacity(raw_scanned_in_win.len());
 
         for (idx, ((t_start, raw), ord_key)) in
             raw_scanned_in_win.into_iter().zip(new_ord_list).enumerate()
         {
-            let owner_id = if lone_replacement && idx == 0 {
-                let (o_start, ref o_rec) = old_removed_in_win[0];
+            let owner_id = if idx < paired {
+                let (o_start, ref o_rec) = old_removed_in_win[idx];
                 replaced_owners.push((
                     o_rec.owner_id,
                     Bounds::new(o_start, o_start + o_rec.tile_bytes),
@@ -638,14 +544,12 @@ pub(crate) fn commit_transaction(
             });
         }
 
-        if !lone_replacement {
-            for (o_start, o_rec) in &old_removed_in_win {
-                relations.drop_owner_order(o_rec.owner_id);
-                removed_owners.push((
-                    o_rec.owner_id,
-                    Bounds::new(*o_start, o_start + o_rec.tile_bytes),
-                ));
-            }
+        for (o_start, o_rec) in &old_removed_in_win[paired..] {
+            relations.drop_owner_order(o_rec.owner_id);
+            removed_owners.push((
+                o_rec.owner_id,
+                Bounds::new(*o_start, o_start + o_rec.tile_bytes),
+            ));
         }
 
         for hid in all_old_hosts {
@@ -688,7 +592,7 @@ pub(crate) fn commit_transaction(
 
     for (piece_idx, batch) in held_batches {
         let mut built_recs = Vec::with_capacity(batch.len());
-        for (batch_idx, pt) in batch.into_iter().enumerate() {
+        for pt in batch {
             tile_buf.clear();
             new_text.read_into(
                 Bounds::new(pt.new_start, pt.new_start + pt.raw.tile_bytes),
@@ -779,13 +683,6 @@ pub(crate) fn commit_transaction(
                 &rel_items,
             );
             counters.created_blocks += 1;
-
-            if (batch_idx == 0 && matches!(pt.raw.entry_state.flow, FlowState::Fence(_)))
-                || (!matches!(pt.raw.entry_state.flow, FlowState::Fence(_))
-                    && matches!(pt.raw.exit_state.flow, FlowState::Fence(_)))
-            {
-                code_probe_bytes.push(pt.new_start);
-            }
 
             built_recs.push(Arc::new(BlockRecord {
                 owner_id: pt.owner_id,
@@ -915,66 +812,12 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    let emitted_spans = build_emitted_new_spans(&replaced_owners, &inserted_owners);
-
-    // Check if any surviving `List` flipped its `tight` property in O(log B)!
-    for pl in &prior_lists {
-        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(pl.mapped_probe_byte) {
-            if let Some(new_ls) = tree.list_span_at_depth(new_t_idx, pl.list_depth) {
-                if new_ls.tight != pl.old_tight
-                    && !span_covered(&emitted_spans, new_ls.span)
-                    && !semantic_owners
-                        .iter()
-                        .any(|&(oid, sp)| oid == new_ls.head_owner && sp == new_ls.span)
-                {
-                    semantic_owners.push((new_ls.head_owner, new_ls.span));
-                }
-            }
-        }
-    }
-
-    // Report surviving `Table` owners whose column alignments or head owner changed on reused rows!
-    for sp in &spliced_tables {
-        if let Some((row_idx, _, _)) = tree.tile_at_byte(sp.reused_row_start) {
-            if let Some((new_head, new_owner, new_cols)) = tree.table_head_at(row_idx) {
-                if new_cols != sp.old_cols.as_slice() || new_owner != sp.old_head_owner {
-                    if let Some((head_owner, _, _, t_span)) = tree.outer_table_span(new_head) {
-                        if !span_covered(&emitted_spans, t_span)
-                            && !semantic_owners
-                                .iter()
-                                .any(|&(oid, b)| oid == head_owner && b == t_span)
-                        {
-                            semantic_owners.push((head_owner, t_span));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Report surviving `CodeFenced` owners whose interior, deleted, or border lines changed!
-    for c_byte in code_probe_bytes {
-        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(c_byte) {
-            if let Some((head_owner, _, _, c_span)) = tree.outer_code_span(new_t_idx) {
-                if !span_covered(&emitted_spans, c_span)
-                    && !semantic_owners
-                        .iter()
-                        .any(|&(oid, sp)| oid == head_owner && sp == c_span)
-                {
-                    semantic_owners.push((head_owner, c_span));
-                }
-            }
-        }
-    }
-
-    let diff = EditDiff {
-        base_revision: base_rev,
-        new_revision: new_rev,
+    let diff = Effects {
         text_edits: pos_map.edits,
-        removed_owners,
-        inserted_owners,
-        replaced_owners,
-        semantic_owners,
+        removed: removed_owners,
+        inserted: inserted_owners,
+        replaced: replaced_owners,
+        remote: semantic_owners,
     };
 
     (
@@ -988,65 +831,6 @@ pub(crate) fn commit_transaction(
         diff,
         counters,
     )
-}
-
-fn collect_tile_list_depths(rec: &BlockRecord) -> Vec<usize> {
-    let mut out = Vec::new();
-    for (d, frame) in rec.entry_state.containers.iter().enumerate() {
-        if frame.kind == Container::ListItem {
-            out.push(d);
-        }
-    }
-    let mut cur_d = rec.entry_state.containers.len();
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(OpenHead::ListItem { .. }) => {
-                if !out.contains(&cur_d) {
-                    out.push(cur_d);
-                }
-                cur_d += 1;
-            }
-            TileItem::Open(_) => cur_d += 1,
-            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-            TileItem::Node(TileNode::ListItem { .. }) => {
-                if !out.contains(&cur_d) {
-                    out.push(cur_d);
-                }
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-        }
-    }
-    out
-}
-
-fn build_emitted_new_spans(
-    replaced_owners: &[(OwnerId, Bounds, Bounds)],
-    inserted_owners: &[(OwnerId, Bounds)],
-) -> Vec<Bounds> {
-    let mut raw: Vec<Bounds> = Vec::with_capacity(replaced_owners.len() + inserted_owners.len());
-    for &(_, _, nb) in replaced_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in inserted_owners {
-        raw.push(nb);
-    }
-    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
-    for sp in raw {
-        if let Some(last) = fused.last_mut() {
-            if sp.start <= last.end {
-                last.end = last.end.max(sp.end);
-                continue;
-            }
-        }
-        fused.push(sp);
-    }
-    fused
-}
-
-fn span_covered(emitted: &[Bounds], aim: Bounds) -> bool {
-    let idx = emitted.partition_point(|b| b.start <= aim.start);
-    idx > 0 && emitted[idx - 1].end >= aim.end
 }
 
 fn is_identical_reused_tile(

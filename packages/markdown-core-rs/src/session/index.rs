@@ -637,6 +637,14 @@ impl RelationIndex {
         })
     }
 
+    /// What `key` names: the destination and title of the winning
+    /// definition of a link reference, and for a footnote that it is
+    /// defined.
+    pub fn winner(&self, key: &DefKey) -> Option<(&str, Option<&str>)> {
+        let (_, found) = self.def_slot(key)?.candidates.first()?;
+        Some((found.destination.as_str(), found.title.as_deref()))
+    }
+
     /// Withdraw all reverse dependency edges owned by `host` when `host` is deleted or reparsed.
     pub fn withdraw_host(&mut self, host: HostId) {
         if let Some(old_probes) = self.host_take(host) {

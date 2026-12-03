@@ -7,11 +7,12 @@
 //! contract's order, then the node's own record carrying their counts. The
 //! walk is an explicit stack, so neither the encoder nor a reader recurses.
 
+use crate::ast::Bounds;
 use crate::ast::{
     Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode, Node, Note,
     Placement, Referent, Scalar, Status, Value,
 };
-use crate::session::{Edit, EditDiff, SessionError};
+use crate::session::{Edit, EditDiff, SessionError, SourceText, Unit};
 use crate::util::classes::normalize_label;
 
 /// The magic of a message.
@@ -57,38 +58,35 @@ pub fn error_wire(err: &SessionError) -> Vec<u8> {
 }
 
 /// Encode a committed [`EditDiff`] into an `MCB4` message (`status = 2`).
-pub fn encode_diff(diff: &EditDiff) -> Vec<u8> {
+///
+/// Each offset is in `unit`: one of the text before the edit is counted in
+/// `before`, and one of the text after it in `after`.
+pub fn encode_diff(
+    diff: &EditDiff,
+    before: SourceText<'_>,
+    after: SourceText<'_>,
+    unit: Unit,
+) -> Vec<u8> {
     let mut out = Out::new(DIFF);
     out.u64(diff.base_revision.0);
     out.u64(diff.new_revision.0);
     out.count(diff.text_edits.len());
     for edit in &diff.text_edits {
-        out.offset(edit.old_range.start);
-        out.offset(edit.old_range.end);
-        out.offset(edit.new_range.start);
-        out.offset(edit.new_range.end);
+        out.bounds(edit.old_range, before, unit);
+        out.bounds(edit.new_range, after, unit);
     }
-    out.count(diff.removed_owners.len());
-    for (_, span) in &diff.removed_owners {
-        out.offset(span.start);
-        out.offset(span.end);
-    }
-    out.count(diff.inserted_owners.len());
-    for (_, span) in &diff.inserted_owners {
-        out.offset(span.start);
-        out.offset(span.end);
-    }
-    out.count(diff.replaced_owners.len());
-    for (_, old_span, new_span) in &diff.replaced_owners {
-        out.offset(old_span.start);
-        out.offset(old_span.end);
-        out.offset(new_span.start);
-        out.offset(new_span.end);
-    }
-    out.count(diff.semantic_owners.len());
-    for (_, span) in &diff.semantic_owners {
-        out.offset(span.start);
-        out.offset(span.end);
+    out.count(diff.tiles.len());
+    for tile in &diff.tiles {
+        out.u64(tile.owner.0);
+        out.bool(tile.old.is_some());
+        if let Some(old) = tile.old {
+            out.bounds(old, before, unit);
+        }
+        out.bool(tile.new.is_some());
+        if let Some(new) = tile.new {
+            out.bounds(new, after, unit);
+        }
+        out.u8(tile.causes.bits());
     }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }
@@ -495,6 +493,14 @@ impl Out {
     /// A byte offset of the source.
     fn offset(&mut self, value: usize) {
         self.count(value);
+    }
+
+    /// Byte `bounds` of `text`, in `unit`. An offset that is at no
+    /// character fails the message, as one that is too large does.
+    fn bounds(&mut self, bounds: Bounds, text: SourceText<'_>, unit: Unit) {
+        for at in [bounds.start, bounds.end] {
+            self.count(text.to_unit(at, unit).unwrap_or(usize::MAX));
+        }
     }
 
     fn destination(&mut self, dest: &Destination) {

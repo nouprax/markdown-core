@@ -1,4 +1,4 @@
-//! Checks of the tile reading of a snapshot against its canonical tree
+//! Checks of the tile look of a snapshot against its canonical tree
 //! (`docs/architecture/editor-integration.md` A1.1 to A1.3, A2.2b).
 
 use markdown_core::ast::{Bounds, Kind, Node};

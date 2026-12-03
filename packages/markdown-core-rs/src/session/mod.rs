@@ -1,6 +1,7 @@
 //! Versioned document editing session, immutable snapshots, coordinate mapping,
 //! incremental diff notifications, and locality metrics.
 
+mod delta;
 pub mod driver;
 pub mod index;
 pub mod profile;
@@ -9,7 +10,9 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Node};
-use driver::{commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource};
+use driver::{
+    commit_transaction, open_initial, CommitInput, DriverState, Effects, FaultSwitch, IdSource,
+};
 pub use profile::{
     CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase, ProfileBuilder,
     ProfileError, ProfileId, RuleId, RuleSpec,
@@ -108,8 +111,6 @@ pub struct CommittedEdit {
 pub enum FallbackReason {
     /// Active [`DialectProfile`] changed between revisions.
     ProfileSwitch,
-    /// Edit altered document-initial frontmatter envelope state.
-    RootEnvelope,
 }
 
 /// Real per-transaction work counters for locality verification (Spec §7.2.C & D).
@@ -161,16 +162,70 @@ pub enum SessionError {
     Unimplemented,
 }
 
+/// Why a tile is in an [`EditDiff`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Cause {
+    /// Source bytes inside the tile changed.
+    Text = 1,
+    /// What the tile itself contributes changed: its nodes, its piece of a
+    /// leaf, a container opener, or its tokens, past the shift of the edits.
+    Structure = 2,
+    /// A definition that one of its hosts probed came, went, or names
+    /// another target.
+    Reference = 4,
+    /// A field of a container the tile is in changed.
+    Container = 8,
+}
+
+/// A set of [`Cause`]s.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Causes(u8);
+
+impl Causes {
+    /// The set with `cause` too.
+    #[must_use]
+    pub fn with(self, cause: Cause) -> Self {
+        Self(self.0 | cause as u8)
+    }
+
+    /// Whether `cause` is in the set.
+    pub fn has(self, cause: Cause) -> bool {
+        self.0 & cause as u8 != 0
+    }
+
+    /// Whether the set has no cause.
+    pub fn is_vacant(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The set as bits: the sum of its causes.
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// One changed tile of an [`EditDiff`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TileDelta {
+    pub owner: OwnerId,
+    /// Where the tile was; `None` for an inserted tile.
+    pub old: Option<Bounds>,
+    /// Where the tile is; `None` for a removed tile.
+    pub new: Option<Bounds>,
+    pub causes: Causes,
+}
+
 /// Incremental notification emitted alongside a new [`Snapshot`].
+///
+/// A tile that is not in `tiles` is as it was, moved by `text_edits`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditDiff {
     pub base_revision: Revision,
     pub new_revision: Revision,
     pub text_edits: Vec<CommittedEdit>,
-    pub removed_owners: Vec<(OwnerId, Bounds)>,
-    pub inserted_owners: Vec<(OwnerId, Bounds)>,
-    pub replaced_owners: Vec<(OwnerId, Bounds, Bounds)>,
-    pub semantic_owners: Vec<(OwnerId, Bounds)>,
+    /// The changed tiles, in the order of where each is, then was.
+    pub tiles: Vec<TileDelta>,
 }
 
 impl EditDiff {
@@ -180,20 +235,13 @@ impl EditDiff {
             base_revision: revision,
             new_revision: revision,
             text_edits: Vec::new(),
-            removed_owners: Vec::new(),
-            inserted_owners: Vec::new(),
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            tiles: Vec::new(),
         }
     }
 
     /// True when neither text nor syntax changed.
     pub fn is_vacant(&self) -> bool {
-        self.text_edits.is_empty()
-            && self.removed_owners.is_empty()
-            && self.inserted_owners.is_empty()
-            && self.replaced_owners.is_empty()
-            && self.semantic_owners.is_empty()
+        self.text_edits.is_empty() && self.tiles.is_empty()
     }
 }
 
@@ -508,11 +556,9 @@ impl Session {
 
         let new_rev = Revision(self.current.revision.0 + 1);
         let new_shared = profile.into_shared();
-        let (state, diff, counters) = commit_transaction(
+        let (state, effects, counters) = commit_transaction(
             CommitInput {
                 prior: &self.current.state,
-                base_rev: base_revision,
-                new_rev,
                 new_text: self.current.state.text.clone(),
                 pos_map: text::PositionMap::default(),
                 old_profile: &self.current.profile,
@@ -527,8 +573,21 @@ impl Session {
             state: Arc::new(state),
             counters,
         };
+        let diff = self.settle(&snap, effects);
         self.current = snap.clone();
         Ok((snap, diff))
+    }
+
+    /// The diff from the current snapshot to `next`, of which the driver
+    /// tells `effects`.
+    fn settle(&self, next: &Snapshot, effects: Effects) -> EditDiff {
+        let tiles = delta::tiles(&self.current, next, &effects);
+        EditDiff {
+            base_revision: self.current.revision,
+            new_revision: next.revision,
+            text_edits: effects.text_edits,
+            tiles,
+        }
     }
 
     /// Atomically validate and commit `edits` (in [`Self::unit`]) against `base_revision`.
@@ -576,11 +635,9 @@ impl Session {
         };
 
         let new_rev = Revision(base_revision.0 + 1);
-        let (state, diff, counters) = commit_transaction(
+        let (state, effects, counters) = commit_transaction(
             CommitInput {
                 prior: &self.current.state,
-                base_rev: base_revision,
-                new_rev,
                 new_text,
                 pos_map,
                 old_profile: &self.current.profile,
@@ -595,6 +652,7 @@ impl Session {
             state: Arc::new(state),
             counters,
         };
+        let diff = self.settle(&snap, effects);
         self.current = snap.clone();
         Ok((snap, diff))
     }

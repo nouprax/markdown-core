@@ -1,0 +1,256 @@
+//! The check of an `EditDiff` beside the two snapshots it is between
+//! (`docs/architecture/editor-integration.md` A2.1).
+
+use markdown_core::ast::{Bounds, Kind, Node};
+use markdown_core::session::{Class, ContainerProps, EditDiff, Snapshot, TokenOwner};
+
+/// Where a container head is: its ordinal, and its span and depth.
+type Place = (Option<u16>, Option<(Bounds, u32)>);
+
+/// What a container head shows a tile inside it.
+type Head = (
+    ContainerProps,
+    Option<String>,
+    markdown_core::ast::Attributes,
+);
+
+/// What a tile reads as, with offsets from its start.
+#[derive(Debug, PartialEq)]
+struct Look {
+    size: usize,
+    shape: Vec<Place>,
+    heads: Vec<Head>,
+    nodes: Vec<Node>,
+    roots: Vec<Option<u16>>,
+    piece: Option<(Bounds, String)>,
+    tokens: Vec<(Bounds, Class, TokenOwner)>,
+    labels: Vec<String>,
+}
+
+fn local(bounds: Bounds, base: usize) -> Bounds {
+    Bounds::new(bounds.start - base, bounds.end - base)
+}
+
+fn look(snapshot: &Snapshot, tile: usize) -> Look {
+    let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+    let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+    let base = nodes.bounds.start;
+    let mut labels = vec![];
+    let mut list = nodes.nodes;
+    let mut left: Vec<&mut Node> = list.iter_mut().collect();
+    while let Some(node) = left.pop() {
+        node.span = local(node.span, base);
+        match &node.kind {
+            Kind::Link {
+                dest: markdown_core::ast::Destination::Reference(label),
+                ..
+            }
+            | Kind::Embed {
+                dest: markdown_core::ast::Destination::Reference(label),
+                ..
+            } => labels.push(label.clone()),
+            _ => {}
+        }
+        left.extend(node.owned_mut());
+    }
+    Look {
+        size: nodes.bounds.end - base,
+        shape: nodes
+            .path
+            .iter()
+            .map(|head| {
+                (
+                    head.outer,
+                    head.opener
+                        .map(|opener| (local(opener.bounds, base), opener.head_nodes)),
+                )
+            })
+            .collect(),
+        heads: nodes
+            .path
+            .iter()
+            .map(|head| {
+                (
+                    head.props.clone(),
+                    head.anchor.clone(),
+                    head.attributes.clone(),
+                )
+            })
+            .collect(),
+        nodes: list,
+        roots: nodes.roots,
+        piece: nodes
+            .piece
+            .map(|piece| (local(piece.bounds, base), piece.literal)),
+        tokens: tokens
+            .iter()
+            .map(|token| (local(token.bounds, base), token.class, token.owner))
+            .collect(),
+        labels,
+    }
+}
+
+fn meets(one: Bounds, other: Bounds) -> bool {
+    one.start < other.end && other.start < one.end
+}
+
+/// A2.1: `diff` lists each tile of `new` that is not what it was in `old`,
+/// with each cause that holds for it and no other, and lists no tile that
+/// is what it was.
+pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff) {
+    use markdown_core::session::Cause;
+    let touched = |was: Option<Bounds>, now: Option<Bounds>| {
+        diff.text_edits.iter().any(|edit| {
+            was.is_some_and(|bounds| meets(edit.old_range, bounds))
+                || now.is_some_and(|bounds| meets(edit.new_range, bounds))
+        })
+    };
+    let other = |label: &String| {
+        let value = |snapshot: &Snapshot| {
+            snapshot
+                .resolve_reference(label)
+                .map(|found| (found.destination, found.title))
+        };
+        value(old) != value(new)
+    };
+    let mut listed = std::collections::BTreeMap::new();
+    let mut last = None;
+    for tile in &diff.tiles {
+        assert!(
+            listed.insert(tile.owner, *tile).is_none(),
+            "a tile is listed twice in {source:?}: {diff:?}"
+        );
+        assert!(!tile.causes.is_vacant(), "a tile with no cause: {tile:?}");
+        if let Some(now) = tile.new {
+            assert!(
+                last.is_none_or(|before| before <= now.start),
+                "tiles out of order in {source:?}: {diff:?}"
+            );
+            last = Some(now.start);
+        }
+    }
+    let mut left_over = vec![];
+    let mut come = vec![];
+    for (owner, tile) in &listed {
+        let was = old.tile_index_of(*owner);
+        let now = new.tile_index_of(*owner);
+        assert_eq!(
+            tile.old,
+            was.and_then(|at| old.tile_bounds_at(at)),
+            "where {tile:?} was, in {source:?}"
+        );
+        assert_eq!(
+            tile.new,
+            now.and_then(|at| new.tile_bounds_at(at)),
+            "where {tile:?} is, in {source:?}"
+        );
+        match (was, now) {
+            (Some(at), None) => left_over.push((tile, look(old, at))),
+            (None, Some(at)) => come.push((tile, look(new, at))),
+            (Some(_), Some(_)) => {}
+            (None, None) => panic!("{tile:?} is in neither snapshot of {source:?}"),
+        }
+    }
+    for owner in old.block_owners() {
+        assert!(
+            new.tile_index_of(owner).is_some() || listed.contains_key(&owner),
+            "a removed tile is not listed in {source:?}: {diff:?}"
+        );
+    }
+    for (index, owner) in new.block_owners().into_iter().enumerate() {
+        let now = new.tile_bounds_at(index);
+        let after = look(new, index);
+        let (was, expected) = match old.tile_index_of(owner) {
+            Some(at) => {
+                let before = look(old, at);
+                let mut expected = vec![];
+                let shape = before.shape == after.shape;
+                if !shape
+                    || before.size != after.size
+                    || before.nodes != after.nodes
+                    || before.roots != after.roots
+                    || before.piece != after.piece
+                    || before.tokens != after.tokens
+                {
+                    expected.push(Cause::Structure);
+                }
+                if shape && before.heads != after.heads {
+                    expected.push(Cause::Container);
+                }
+                let labels: Vec<&String> = before.labels.iter().chain(&after.labels).collect();
+                (
+                    old.tile_bounds_at(at),
+                    (expected, labels.into_iter().any(other)),
+                )
+            }
+            // No definition is another for a host that was not.
+            None => (None, (vec![Cause::Structure], false)),
+        };
+        let (mut causes, refers) = expected;
+        if touched(was, now) {
+            causes.push(Cause::Text);
+        }
+        let found = listed.get(&owner);
+        if causes.is_empty() && !refers {
+            assert!(
+                found.is_none(),
+                "tile {index} is as it was, and listed as {found:?}, in {source:?}"
+            );
+            continue;
+        }
+        let found = found.unwrap_or_else(|| {
+            let before = old.tile_index_of(owner).map(|at| look(old, at).heads);
+            panic!(
+                "tile {index} at {now:?} changed ({causes:?}, {refers}) and is not listed: was in {before:?}, is in {:?}, of {source:?}: {:?}",
+                after.heads, diff.tiles
+            )
+        });
+        for cause in [Cause::Text, Cause::Structure, Cause::Container] {
+            assert_eq!(
+                found.causes.has(cause),
+                causes.contains(&cause),
+                "{cause:?} of tile {index} ({found:?}) in {source:?}"
+            );
+        }
+        // A definition that came or went shows here in a link that names
+        // it, before or now. What a host probed and did not find is not
+        // in its nodes: where the tile reads as another, it is not asked
+        // of here.
+        let hidden = found.causes.has(Cause::Text) || found.causes.has(Cause::Structure);
+        assert!(
+            found.causes.has(Cause::Reference) == refers || (hidden && !refers),
+            "Reference of tile {index} ({found:?}, expected {refers}) in {source:?}"
+        );
+    }
+    // A tile that is read again as it was keeps its owner. Another profile
+    // reads the whole document again: each tile goes, and each comes.
+    if old.profile().id() != new.profile().id() {
+        return;
+    }
+    // "As it was" is: no edit meets it, it stands where the edits before
+    // it moved it, and it reads the same.
+    let moved = |was: Bounds| {
+        let before = || {
+            diff.text_edits
+                .iter()
+                .filter(|edit| edit.old_range.end <= was.start)
+        };
+        let came: usize = before()
+            .map(|edit| edit.new_range.end - edit.new_range.start)
+            .sum();
+        let went: usize = before()
+            .map(|edit| edit.old_range.end - edit.old_range.start)
+            .sum();
+        Some(was.start + came - went)
+    };
+    for (left, before) in &left_over {
+        for (right, after) in &come {
+            let same_place = !touched(left.old, right.new)
+                && left.old.and_then(moved) == right.new.map(|now| now.start);
+            assert!(
+                !same_place || before != after,
+                "{left:?} went and {right:?} came, and are one tile, in {source:?}"
+            );
+        }
+    }
+}

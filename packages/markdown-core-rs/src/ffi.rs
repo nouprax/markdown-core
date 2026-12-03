@@ -178,8 +178,14 @@ pub unsafe extern "C" fn markdown_core_session_edit(
     {
         return boxed_wire(wire::failure_wire(wire::BOUNDS));
     }
+    let before = sess.snapshot();
     match sess.submit_edits(Revision(base_revision), &decoded) {
-        Ok((_, diff)) => boxed_wire(wire::encode_diff(&diff)),
+        Ok((after, diff)) => boxed_wire(wire::encode_diff(
+            &diff,
+            before.source_text(),
+            after.source_text(),
+            sess.unit(),
+        )),
         Err(err) => boxed_wire(wire::error_wire(&err)),
     }
 }

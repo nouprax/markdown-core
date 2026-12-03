@@ -430,7 +430,7 @@ fn e02_setext_heading_promotion_and_undo() {
         ]
     );
     assert_eq!(s1.shared_block_addr(1), Some(end_addr));
-    assert!(!diff1.removed_owners.is_empty() || !diff1.replaced_owners.is_empty());
+    assert!(!diff1.tiles.is_empty());
     assert_eq!(
         fresh_actual("Title\n---\n\nend", DialectProfile::core())
             .unwrap()
