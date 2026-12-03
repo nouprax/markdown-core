@@ -19,6 +19,8 @@ use markdown_core::session::{
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
 
+mod checks;
+
 const FENCE: &str = "````````````````````````````````";
 
 struct CaseItem {
@@ -353,6 +355,8 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
                 case.file, case.number
             );
         }
+        checks::check_nodes(src, &fresh_snap);
+        checks::check_tokens(src, &fresh_snap);
 
         // Incremental build & edit-restore check on the same fixture!
         let split = mid_char_split(src);
@@ -377,6 +381,7 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
                 case.file, case.number
             );
         }
+        checks::check_same(src, &inc_snap, &fresh_snap);
 
         // Perturb at `split` and undo back to `src`, verifying exact convergence!
         let (s_mut, _) = session
@@ -391,6 +396,8 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.file,
             case.number
         );
+        checks::check_nodes(&mut_text, &s_mut);
+        checks::check_tokens(&mut_text, &s_mut);
         if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
             panic!(
                 "{} example {} perturbed bounds: {detail}",
@@ -860,6 +867,22 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         }
         if let Err(detail) = check_snap_block_bounds(&snap, &inc_ast) {
             return Err((idx, format!("step {idx} inc bounds: {detail}")));
+        }
+        if let Err(detail) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checks::check_nodes(&cur_text, &snap);
+            checks::check_tokens(&cur_text, &snap);
+            checks::check_same(&cur_text, &snap, &fresh_snap);
+        })) {
+            let text = detail
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    detail
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default();
+            return Err((idx, format!("step {idx} tiles: {text}")));
         }
         if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
             return Err((idx, format!("step {idx} fresh bounds: {detail}")));

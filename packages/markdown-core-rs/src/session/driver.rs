@@ -628,6 +628,7 @@ pub(crate) fn commit_transaction(
                 }
             }
 
+            relations.put_owner_order(owner_id, ord_key.clone());
             held_tiles.push(HeldTile {
                 owner_id,
                 order_key: ord_key,
@@ -639,6 +640,7 @@ pub(crate) fn commit_transaction(
 
         if !lone_replacement {
             for (o_start, o_rec) in &old_removed_in_win {
+                relations.drop_owner_order(o_rec.owner_id);
                 removed_owners.push((
                     o_rec.owner_id,
                     Bounds::new(*o_start, o_start + o_rec.tile_bytes),
@@ -1165,6 +1167,7 @@ fn rebuild_all_on_text(
         if !raw.defs.is_empty() {
             added_defs.push((owner, ord_key.clone(), raw.defs.clone()));
         }
+        relations.put_owner_order(owner, ord_key.clone());
         owner_orders.push((owner, ord_key));
     }
 

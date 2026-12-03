@@ -1,0 +1,356 @@
+//! Checks of the tile reading of a snapshot against its canonical tree
+//! (`docs/architecture/editor-integration.md` A1.1 to A1.3, A2.2b).
+
+use markdown_core::ast::{Bounds, Kind, Node};
+use markdown_core::session::{
+    Class, ContainerHead, ContainerProps, Mark, MarkRole, MarkState, Partner, Snapshot, TokenOwner,
+};
+
+fn narrow(index: usize) -> u16 {
+    u16::try_from(index).expect("expected a small index")
+}
+
+fn narrow_wide(index: usize) -> u32 {
+    u32::try_from(index).expect("expected a small index")
+}
+
+fn holds(outer: Bounds, inner: Bounds) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn sort_name(kind: &Kind) -> String {
+    let text = format!("{kind:?}");
+    let end = text.find([' ', '{', '(']).unwrap_or(text.len());
+    text[..end].to_string()
+}
+
+fn head_name(props: &ContainerProps) -> &'static str {
+    match props {
+        ContainerProps::Callout { .. } => "Callout",
+        ContainerProps::List { .. } => "List",
+        ContainerProps::ListItem { .. } => "ListItem",
+        ContainerProps::Table { .. } => "Table",
+        ContainerProps::CodeBlock { .. } => "CodeBlock",
+        ContainerProps::FormulaBlock => "FormulaBlock",
+        ContainerProps::Footnote { .. } => "Footnote",
+        ContainerProps::Directive { .. } => "DirectiveBlock",
+        ContainerProps::DefinitionList => "DefinitionList",
+        ContainerProps::Definition { .. } => "Definition",
+    }
+}
+
+/// Whether `head` has the fields of `node`.
+fn same(head: &ContainerHead, node: &Node) -> bool {
+    if head.anchor != node.anchor || head.attributes != node.attributes {
+        return false;
+    }
+    match (&head.props, &node.kind) {
+        (
+            ContainerProps::Callout { variant, collapsed },
+            Kind::Callout {
+                variant: other,
+                collapsed: folded,
+                ..
+            },
+        ) => variant == other && collapsed == folded,
+        (
+            ContainerProps::List {
+                flavor,
+                start,
+                delimiter,
+                tight,
+            },
+            Kind::List {
+                flavor: one,
+                start: two,
+                delimiter: three,
+                tight: four,
+                ..
+            },
+        ) => flavor == one && start == two && delimiter == three && tight == four,
+        (ContainerProps::ListItem { status }, Kind::ListItem { status: other, .. }) => {
+            status == other
+        }
+        (ContainerProps::Table { columns }, Kind::Table { columns: other, .. }) => columns == other,
+        (
+            ContainerProps::CodeBlock {
+                info,
+                language,
+                fenced,
+                closed,
+            },
+            Kind::CodeBlock {
+                info: one,
+                language: two,
+                fenced: three,
+                closed: four,
+                ..
+            },
+        ) => info == one && language == two && fenced == three && closed == four,
+        (ContainerProps::FormulaBlock, Kind::FormulaBlock { .. })
+        | (ContainerProps::DefinitionList, Kind::DefinitionList { .. }) => true,
+        (ContainerProps::Footnote { label }, Kind::Footnote { label: other, .. }) => label == other,
+        (ContainerProps::Directive { name }, Kind::DirectiveBlock { name: other, .. }) => {
+            name == other
+        }
+        (
+            ContainerProps::Definition {
+                compact,
+                body_index,
+            },
+            Kind::Definition {
+                compact: other,
+                bodies,
+                ..
+            },
+        ) => compact == other && (*body_index as usize) < bodies.len(),
+        _ => false,
+    }
+}
+
+fn walk<'a>(root: &'a Node, list: &mut Vec<&'a Node>) {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        list.push(node);
+        left.extend(node.owned().into_iter().rev());
+    }
+}
+
+/// The nodes and containers of each tile, put side to side, are the
+/// canonical tree.
+pub fn check_nodes(source: &str, snapshot: &Snapshot) {
+    let document = snapshot.materialize_ast();
+    let mut all = vec![];
+    walk(&document, &mut all);
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(core::ptr::from_ref(&document) as usize);
+    let mut pieces: Vec<(Bounds, String)> = vec![];
+    let mut at = 0;
+    let owners = snapshot.block_owners();
+    assert_eq!(owners.len(), snapshot.tile_count());
+    assert_eq!(snapshot.tile_at_byte(source.len() + 1), None);
+    assert_eq!(
+        snapshot.tile_at_byte(source.len()),
+        snapshot.tile_count().checked_sub(1)
+    );
+    assert!(snapshot.tile_nodes(snapshot.tile_count()).is_none());
+    assert!(snapshot.tile_tokens(snapshot.tile_count()).is_none());
+    for tile in 0..snapshot.tile_count() {
+        let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+        assert_eq!(
+            snapshot.tile_index_of(owners[tile]),
+            Some(tile),
+            "tile of owner in {source:?}"
+        );
+        assert_eq!(snapshot.tile_at_byte(nodes.bounds.start), Some(tile));
+        assert_eq!(snapshot.tile_at_byte(nodes.bounds.end - 1), Some(tile));
+        assert_eq!(nodes.bounds.start, at, "tile start in {source:?}");
+        at = nodes.bounds.end;
+        assert_eq!(nodes.nodes.len(), nodes.roots.len());
+        let mut found = vec![];
+        for (index, head) in nodes.path.iter().enumerate() {
+            let bounds = snapshot
+                .container_bounds(tile, narrow(index))
+                .expect("expected a container");
+            let name = head_name(&head.props);
+            let node = all.iter().copied().find(|node| {
+                node.span == bounds && sort_name(&node.kind) == name && same(head, node)
+            });
+            assert!(
+                node.is_some(),
+                "no node for head {index} {head:?} at {bounds:?} of tile {tile} in {source:?}\n{document:#?}"
+            );
+            if let Some(outer) = head.outer {
+                assert!(usize::from(outer) < index, "outer after in {source:?}");
+                let outer: &Node = found[usize::from(outer)];
+                if !matches!(head.props, ContainerProps::Definition { .. })
+                    || !matches!(outer.kind, Kind::Definition { .. })
+                {
+                    assert!(
+                        outer
+                            .owned()
+                            .iter()
+                            .any(|inner| core::ptr::eq(*inner, node.unwrap())),
+                        "head {index} of tile {tile} is not in its outer in {source:?}"
+                    );
+                }
+            }
+            found.push(node.unwrap());
+            seen.insert(core::ptr::from_ref(node.unwrap()) as usize);
+            if let Some(opener) = head.opener {
+                assert_eq!(opener.bounds.start, bounds.start);
+                assert!(opener.bounds.end <= nodes.bounds.end);
+            }
+        }
+        for (node, root) in nodes.nodes.iter().zip(&nodes.roots) {
+            let outer = root.map_or(&document, |head| found[usize::from(head)]);
+            let inner = outer.owned().into_iter().find(|inner| *inner == node);
+            assert!(
+                inner.is_some(),
+                "root {node:?} of tile {tile} is not in {:?} in {source:?}\n{document:#?}",
+                root.map(|head| &nodes.path[usize::from(head)])
+            );
+            let mut list = vec![];
+            walk(inner.unwrap(), &mut list);
+            seen.extend(
+                list.into_iter()
+                    .map(|node| core::ptr::from_ref(node) as usize),
+            );
+        }
+        if let Some(piece) = &nodes.piece {
+            let code = nodes
+                .path
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, head)| {
+                    matches!(
+                        head.props,
+                        ContainerProps::CodeBlock { .. } | ContainerProps::FormulaBlock
+                    )
+                })
+                .expect("expected a fenced block for a piece");
+            let bounds = snapshot.container_bounds(tile, narrow(code.0)).unwrap();
+            assert!(piece.bounds.start >= nodes.bounds.start);
+            assert!(piece.bounds.end <= nodes.bounds.end);
+            match pieces.last_mut() {
+                Some((last, literal)) if *last == bounds => literal.push_str(&piece.literal),
+                _ => pieces.push((bounds, piece.literal.clone())),
+            }
+        }
+    }
+    assert_eq!(at, source.len(), "tiles cover {source:?}");
+    for node in &all {
+        assert!(
+            seen.contains(&(core::ptr::from_ref(*node) as usize)),
+            "no tile holds {node:?} in {source:?}"
+        );
+    }
+    let trim: &[char] = &[' ', '\t', '\n', '\r'];
+    for (bounds, literal) in pieces {
+        let node = all
+            .iter()
+            .find(|node| {
+                node.span == bounds
+                    && matches!(
+                        node.kind,
+                        Kind::CodeBlock { fenced: true, .. } | Kind::FormulaBlock { .. }
+                    )
+            })
+            .expect("expected a fenced block");
+        match &node.kind {
+            Kind::CodeBlock { literal: whole, .. } => {
+                assert_eq!(&literal, whole, "pieces in {source:?}");
+            }
+            Kind::FormulaBlock { literal: whole } => {
+                assert_eq!(literal.trim_matches(trim), whole, "pieces in {source:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The tokens of each tile partition it, each is in what holds it,
+/// and partners name each other.
+pub fn check_tokens(source: &str, snapshot: &Snapshot) {
+    let mut at = 0;
+    for tile in 0..snapshot.tile_count() {
+        let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+        let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+        let mut flat = vec![];
+        for node in &nodes.nodes {
+            walk(node, &mut flat);
+        }
+        for (index, token) in tokens.iter().enumerate() {
+            assert_eq!(
+                token.bounds.start, at,
+                "token {index} of tile {tile} in {source:?}: {tokens:?}"
+            );
+            assert!(token.bounds.end > at, "vacant token in {source:?}");
+            at = token.bounds.end;
+            match token.owner {
+                TokenOwner::Node(ordinal) => {
+                    let node = flat.get(ordinal as usize).expect("expected a node");
+                    assert!(
+                        holds(node.span, token.bounds),
+                        "token {token:?} outside {node:?} in {source:?}"
+                    );
+                    for inner in node.owned() {
+                        assert!(
+                            !holds(inner.span, token.bounds),
+                            "token {token:?} of {node:?} in its {inner:?} in {source:?}"
+                        );
+                    }
+                }
+                TokenOwner::Container(head) => {
+                    assert!(usize::from(head) < nodes.path.len());
+                    let inside = flat.iter().any(|node| holds(node.span, token.bounds));
+                    let fence = matches!(
+                        token.class,
+                        Class::Delimiter(Mark {
+                            partner: Some(Partner::Container(_)),
+                            ..
+                        }) | Class::Delimiter(Mark {
+                            state: MarkState::Unclosed,
+                            ..
+                        })
+                    );
+                    assert!(
+                        !inside || token.class == Class::Prefix || fence,
+                        "token {token:?} of a container is in a node in {source:?}"
+                    );
+                }
+                TokenOwner::Tile => {
+                    assert!(
+                        !flat.iter().any(|node| holds(node.span, token.bounds)),
+                        "token {token:?} of the tile is in a node in {source:?}"
+                    );
+                }
+            }
+            if let Class::Delimiter(Mark {
+                partner: Some(partner),
+                role,
+                ..
+            }) = token.class
+            {
+                let (far, other) = snapshot
+                    .partner_of(tile, narrow_wide(index))
+                    .unwrap_or_else(|| panic!("no partner of {token:?} in {source:?}"));
+                assert_eq!(
+                    snapshot.partner_of(far, other),
+                    Some((tile, narrow_wide(index))),
+                    "partner of the partner of {token:?} in {source:?}"
+                );
+                if let Partner::Local(other) = partner {
+                    let mate = &tokens[other as usize];
+                    assert_eq!(mate.owner, token.owner, "owners of a pair in {source:?}");
+                    assert_ne!(role, MarkRole::Inner);
+                } else {
+                    assert_ne!(far, tile, "the fences of a split block in {source:?}");
+                }
+            }
+        }
+        assert_eq!(
+            at, nodes.bounds.end,
+            "tokens cover tile {tile} in {source:?}"
+        );
+    }
+    assert_eq!(at, source.len());
+}
+
+/// The tiles, tile nodes and tokens of `left` are those of `right`.
+pub fn check_same(source: &str, left: &Snapshot, right: &Snapshot) {
+    assert_eq!(left.tile_count(), right.tile_count(), "tiles of {source:?}");
+    for tile in 0..left.tile_count() {
+        assert_eq!(
+            left.tile_nodes(tile),
+            right.tile_nodes(tile),
+            "nodes of tile {tile} of {source:?}"
+        );
+        assert_eq!(
+            left.tile_tokens(tile),
+            right.tile_tokens(tile),
+            "tokens of tile {tile} of {source:?}"
+        );
+    }
+}

@@ -245,6 +245,13 @@ impl Snapshot {
         read::Reader::new(&self.state.tree, self.state.doc_span_end)
     }
 
+    /// The index of the tile of `owner`, in `O(log B)`.
+    pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize> {
+        let order = self.state.relations.owner_order(owner)?;
+        let (tile, _, rec) = self.state.tree.tile_at_order_key(order)?;
+        (rec.owner_id == owner).then_some(tile)
+    }
+
     /// The tile that holds byte `offset`, in `O(log B)`: the last tile for
     /// the end of the document, none past it or in a document with no
     /// bytes.
