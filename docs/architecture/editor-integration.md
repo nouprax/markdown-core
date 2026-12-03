@@ -165,7 +165,7 @@ pub enum Miss {
 ```
 
 `StepOutcome::NoMatch` gains this field beside `failed_read_end`. `Exhausted`
-marks the opener `Unclosed`; `Refused` makes its bytes (the name avoids letters `tests/names.rs` forbids) `Literal`. A construct
+marks the opener `Unclosed`; `Refused` makes its bytes `Literal`. (The names avoid letters `tests/names.rs` forbids.) A construct
 that cannot tell yet is a defect in that construct, caught by A3.3.
 
 ### 3.2 Ownership and AST invariance
