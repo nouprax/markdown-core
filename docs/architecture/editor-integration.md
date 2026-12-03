@@ -1,8 +1,8 @@
 # Editor Integration Architecture
 
-Status: proposed design for review. Nothing in this document is implemented
-yet. It extends [the incremental engine](incremental-engine.md) and does not
-change the [canonical AST contract](../specs/canonical-ast.md) or the
+Status: accepted design; nothing in this document is implemented yet. It
+extends [the incremental engine](incremental-engine.md) and does not change the
+[canonical AST contract](../specs/canonical-ast.md) or the
 [MCB4 wire format](wire-format.md) except where a section says so.
 
 ## 0. Purpose and scope
@@ -28,8 +28,10 @@ Non-goals:
   stable. The parse of every prefix stays the specified parse. Stability for
   the editor comes from exposing more information (R3), not from changing
   semantics.
-- Exposing the new views through Swift, Kotlin and ES in the first phases.
-  The Rust surface lands first (§8, phase 7 covers bindings).
+- Exposing the new view, snapshot and profile surfaces through Swift, Kotlin
+  and ES in the earlier phases. New public capabilities settle in Rust first
+  (§8, phase 7 covers bindings); phases 4 and 5 touch bindings only to keep
+  existing diff decoders and shared fixture conformance green.
 - Rendering or layout. The core reports what changed; the projection layer
   decides how to redraw.
 
@@ -73,30 +75,39 @@ pub struct Token {
 
 pub enum Class {
     Content,                     // text the node presents
-    Delimiter(Delimiter),        // syntax the node hides or styles
+    Delimiter(Mark),             // syntax the node hides or styles
     Prefix,                      // container continuation: `>`, list marker, container indentation
     Space,                       // insignificant whitespace, line endings, blank lines
     Literal,                     // marker-like bytes the grammar rejected (§3)
 }
 
-pub struct Delimiter {
-    pub side: Side,              // Open, Close, or Inner (e.g. `](` of a link)
+pub struct Mark {
+    pub role: MarkRole,          // Open, Close, or Inner (e.g. `](` of a link)
     pub state: MarkState,        // §3
     pub partner: Option<Partner>,
 }
 
+pub enum MarkRole {
+    Open,
+    Close,
+    Inner,
+}
+
 pub enum Partner {
     Local(u32),                  // index of the matching delimiter in this tile's tokens
-    Container(u16),              // the opposite fence of the container at this depth, in another tile
+    Container(u16),              // opposite fence of the container at this depth, in another tile
 }
 
 pub enum TokenOwner {
-    Node(u32),                   // pre-order ordinal of a node inside this tile's node list (§4)
-    Container(u16),              // depth in the tile's container path: prefixes of an open container
-    Tile,                        // bytes outside every node: blank lines between blocks, leading or
-                                 // trailing whitespace, a whitespace-only document
+    Node(u32),                   // pre-order ordinal in the forest `TileNodes::nodes` (§4)
+    Container(u16),              // depth in `TileNodes::path`: prefixes, fences, or attached `#id#`
+    Tile,                        // bytes outside every node and container: inter-block blank lines,
+                                 // leading or trailing whitespace, a whitespace-only document
 }
 ```
+
+(`Mark` and `MarkRole` avoid colliding with `ast::Delimiter` and
+`session::Side`, and obey `tests/names.rs`.)
 
 `TokenOwner::Tile` exists because full coverage must not depend on the
 canonical AST: the document span ends at its last content (§2.3), and a
@@ -106,17 +117,28 @@ tokens owned by their tile, never by a fabricated node.
 `TokenOwner::Container(depth)` is deliberate. A quote prefix on line 500
 belongs to a container that opened in an earlier tile; naming that container
 by depth, not by the opening tile's `OwnerId`, means replacing the opening
-tile does not invalidate the prefix tokens of every later tile. This keeps
-R1 compatible with locality.
+tile does not invalidate the prefix tokens of every later tile. A standalone
+`#id#` block-identifier tile (`TileNode::AnchorLine`) that attaches to a
+preceding `List`, `Callout` or `Table` likewise carries that container at the
+innermost depth of `TileNodes::path` (§4.2) and owns its `#id#` delimiter
+tokens through `TokenOwner::Container(depth)`. This keeps R1 compatible with
+locality.
 
 `partner` gives linked deletion: deleting one `**` lets the editor find and
-delete the other without reparsing. Inline pairs are always in one host, so
-`Local`. Block delimiters (fences, `$$`, `:::`, comment blocks) open and close
-in different tiles, so the opener and closer each name the container depth,
-and `Snapshot::partner_of(tile, token)` resolves it in `O(log B)`: the
-container's bounds come from `container_bounds`, its first and last tiles from
-`tile_at_byte`, and the fence token is the first or last `Delimiter` token of
-that tile.
+delete the other without reparsing. Inline pairs and single-tile leaves (such
+as block comments `%%...%%` or `<!--...-->`) open and close in one tile, so
+they use `Local`. Split block fences (fenced code, `$$` / `\[` formula blocks,
+`:::` directives) open and close in different tiles, so the opener and closer
+each name `Container(depth)`, and `Snapshot::partner_of(tile, token)` resolves
+it in `O(log B + fence_tile)`: the container's bounds come from
+`container_bounds(tile, depth)`, its opening tile from
+`tile_at_byte(bounds.start)` and its closing fence tile from
+`tile_at_byte(bounds.end - 1)` (stepping before a trailing attached `#id#`
+tile when present), and the matching fence is the `Delimiter` token in that
+tile whose owner is `TokenOwner::Container(depth)` with the opposite
+`MarkRole` (`Open` ↔ `Close`). Matching by `(Container(depth), MarkRole)`
+remains exact when the same line also carries task-list `[x]` or attribute
+`{#id .cls}` delimiters.
 
 ### 2.2 Derivation
 
@@ -133,17 +155,20 @@ that tile.
 
 ```rust
 impl Snapshot {
-    pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize>;      // O(log B)
-    pub fn tile_at_byte(&self, offset: usize) -> Option<usize>;        // O(log B)
-    pub fn tile_tokens(&self, tile: usize) -> Vec<Token>;              // tokens partition the tile
-    pub fn tile_nodes(&self, tile: usize) -> TileNodes;                // §4
+    pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize>;              // O(log B)
+    pub fn tile_at_byte(&self, offset: usize) -> Option<usize>;                // O(log B), offset < len_bytes()
+    pub fn tile_tokens(&self, tile: usize) -> Option<Vec<Token>>;              // tokens partition the tile
+    pub fn tile_nodes(&self, tile: usize) -> Option<TileNodes>;                // §4
+    pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)>; // (tile, token_index)
 }
 ```
 
-The canonical AST is unchanged, including its documented choice that the
-document range ends at its last content. Full coverage is a property of the
-token view: tile ranges partition `[0, len)`, and each tile's tokens
-partition the tile.
+`tile_tokens` and `tile_nodes` return `None` when `tile >= self.tile_count()`;
+`tile_at_byte` returns `None` when `offset >= self.len_bytes()` (including on
+an empty document). The canonical AST is unchanged, including its documented
+choice that the document range ends at its last content. Full coverage is a
+property of the token view: tile ranges partition `[0, len)`, and each tile's
+tokens partition the tile.
 
 ## 3. R3: Half-typed input and delimiter state
 
@@ -165,8 +190,8 @@ The distinction "ran out of input" versus "rejected by a byte" is uniform, and
 it is recorded as an explicit outcome, not derived from how far an attempt
 read. A read extent cannot tell them apart: `[x](u "t"x` reads to the host
 end but is rejected by the final `x` where `)` is required (`resource_end` in
-`label_end.rs`), and no further input can repair it. Every failed attempt
-therefore reports one of:
+`label_end.rs`), and no further input can repair it. Failed construct probes
+therefore record:
 
 ```rust
 pub enum Miss {
@@ -175,9 +200,29 @@ pub enum Miss {
 }
 ```
 
-`StepOutcome::NoMatch` gains this field beside `failed_read_end`. `Exhausted`
-marks the opener `Unclosed`; `Refused` makes its bytes `Literal`. (The names avoid letters `tests/names.rs` forbids.) A construct
-that cannot tell yet is a defect in that construct, caught by A3.3.
+The parser's two construct mechanisms record `MarkState` from that single rule:
+
+- **Rollback attempts and negative-scan caches (`Tokenizer::attempt`,
+  `Tokenizer::scan`).** Constructs that abort with `State::Nok` (`raw_text`,
+  `formula`, `autolink`, `html_text`, `comment`, `cross_link`,
+  `directive_text`, `citation`, `attributes`, and inline resource suffixes in
+  `label_end`) report `Miss` to `Tokenizer` before rolling back `events`.
+  Negative-lookahead memoization (`Tokenizer::scan` barren slots) stores the
+  `Miss` variant beside the cached failure so a second opener in the same host
+  preserves `Exhausted` versus `Refused` in `O(1)` without rescanning. On
+  rollback, `Exhausted` emits an `Unclosed` marker event for the opener;
+  `Refused` leaves its bytes as `Literal`.
+- **Post-scan pairing (`attention::resolve`, `label_end::resolve`).**
+  Constructs that tokenize candidate runs or brackets and pair them during
+  resolution mark matched pairs `Paired`, balanced reference brackets lacking a
+  winning definition in L3 `Unresolved`, remaining opener-capable candidates
+  with no rejecting context `Unclosed`, unpaired flanking runs left over in a
+  rejected context (`b** c`) `Unmatched`, and non-flanking runs (`a ** b`)
+  `Literal`.
+
+(The names avoid letters `tests/names.rs` forbids.) A construct that cannot
+distinguish `Exhausted` from `Refused` is a defect in that construct, caught by
+A3.3.
 
 ### 3.2 Ownership and AST invariance
 
@@ -225,18 +270,26 @@ pub struct TileDelta {
 pub enum Cause { Text, Structure, Reference, Container }
 ```
 
-- `Text`: bytes inside the tile changed.
-- `Structure`: the tile's nodes or tokens changed (implies a relayout).
-- `Reference`: a definition winner or presence changed for one of its hosts.
-- `Container`: a property of an enclosing container that the tile renders
-  changed (list `tight`, table columns, or the opener's `anchor` /
-  `attributes`), without the tile's own bytes changing.
+- `Text`: source bytes inside the tile changed.
+- `Structure`: the tile's own contribution (`nodes`, `piece`, `opener` or
+  `tile_tokens`) changed after shifting untouched coordinates by `text_edits`
+  (implies a relayout; includes literal edits inside a `Text` or `LeafPiece`).
+- `Reference`: a probed definition's presence (`None <-> Some`, which also
+  sets `Structure`) or winning target value (`Some(a) -> Some(b)`, where
+  `nodes` and `tile_tokens` stay identical because `Kind::Link` stores
+  `Destination::Reference`, so `Reference` appears without `Structure`)
+  changed for one of its hosts.
+- `Container`: an inherited `ContainerHead` field in `tile_nodes(...).path`
+  changed (`ContainerProps`, `anchor` or `attributes`—including list `tight`,
+  table `columns`, fence `closed`, opener attributes, or a standalone `#id#`
+  block identifier attaching to or detaching from an enclosing `List`,
+  `Callout` or `Table`), without the tile's own bytes changing.
 
 A tile not listed is unchanged except for a shift given by `text_edits`. The
-diff is **complete** (every tile whose `tile_nodes` or `tile_tokens` differ
-from the previous revision, after shifting, is listed) and **tight** (a listed
-tile without `Structure` or `Container` really is unchanged apart from
-`Text` / `Reference` metadata). Both are checked against a fresh parse (A2).
+diff is **complete** (every tile for which any of the four predicates above
+holds is listed with all matching cause bits) and **tight** (no listed tile
+carries a cause bit whose predicate did not occur, and untouched shifted tiles
+are omitted). Both are checked against a fresh parse (A2).
 
 This replaces `removed_owners`, `inserted_owners`, `replaced_owners` and
 `semantic_owners`; the old lists are removed, not kept beside it. The MCB4
@@ -261,7 +314,14 @@ pub struct ContainerHead {
     pub props: ContainerProps,             // typed state the tile needs to render
     pub anchor: Option<String>,            // the container node's anchor
     pub attributes: Attributes,            // the container node's attributes
-    pub opener: Option<Bounds>,            // present when this tile opens it
+    pub opener: Option<ContainerOpener>,   // present when this tile opens it
+}
+
+pub struct ContainerOpener {
+    pub bounds: Bounds,
+    pub head_nodes: u32,                   // leading roots at this depth in `nodes` that belong to
+                                           // `Callout::title`, `DirectiveBlock::label`,
+                                           // `Definition::term`, or `Table::head` rather than `content`
 }
 
 pub enum ContainerProps {
@@ -269,11 +329,12 @@ pub enum ContainerProps {
     List { flavor: Flavor, start: Option<u64>, delimiter: Option<Delimiter>, tight: bool },
     ListItem { status: Option<Status> },
     Table { columns: Vec<Flow> },
-    CodeBlock { info: Option<String>, language: Option<String>, closed: bool },
-    FormulaBlock { closed: bool },
+    CodeBlock { info: Option<String>, language: Option<String>, fenced: bool, closed: bool },
+    FormulaBlock,
     Footnote { label: Option<String> },
     Directive { name: String },
-    Definition { compact: bool },
+    DefinitionList,
+    Definition { compact: bool, body_index: u32 },
 }
 
 impl Snapshot {
@@ -281,26 +342,44 @@ impl Snapshot {
 }
 ```
 
-Fenced code and formula blocks are leaves in the canonical AST, but the block
-tree splits them into one tile per line (`CodeFencedStart` /
-`CodeFencedPiece` in `session/tree.rs`). In the tile view they appear as the
-innermost `ContainerHead` (`CodeBlock` or `FormulaBlock`) plus a `LeafPiece`
-holding only that tile's lines, so an interior tile is redrawn in
-`O(log B + tile)` without materializing the whole block. The canonical node's
-`literal` is the concatenation of its pieces in order.
+Fenced code blocks (`CodeFenced`) and fenced formula blocks (`$$` / `\[`
+`FormulaFlow` as well as ```` ```formula ````) are leaves in the canonical AST,
+but the block tree splits both into one tile per line (`FlowState` +
+`CodeFencedStart` / `CodeFencedPiece`, extended to `FormulaFlow`). In the tile
+view they appear as the innermost `ContainerHead` (`CodeBlock` with
+`fenced: true` or `FormulaBlock`) plus a `LeafPiece` holding only that tile's
+untrimmed lines, so an interior tile is redrawn in `O(log B + tile)` without
+materializing the whole block. Concatenating `LeafPiece::literal` in order
+equals the canonical `CodeBlock::literal`, and trimming outer block whitespace
+(`' '`, `'\t'`, `'\n'`, `'\r'`) from that concatenation equals the canonical
+`FormulaBlock::literal` (`to_ast.rs:1007`, `session/tree.rs:4651`). Unsplit
+multi-line leaves (`CodeIndented`, `HtmlBlock`, block `Comment`, `Metadata`
+frontmatter) remain complete `Node`s in `TileNodes::nodes` of their single
+tile.
 
-`ContainerProps`, `anchor` and `attributes` together carry exactly the fields
-of the matching canonical node that are not children (for example a fence's
-`.numberLines startFrom="10"` or a directive's `.box role="note"`), so a tile reported with `Cause::Container` (list
-`tight` flipped, table columns realigned, fence closed) can be redrawn from
-`tile_nodes` alone. Properties decided by the whole container (`tight`,
-`columns`, `closed`) come from the block-tree summaries that already compute
-them (`ListRun`, `outer_table_span`, `outer_code_span`), in `O(log B)`.
+When a tile opens a container (`opener.is_some()`), any inline or row subtrees
+owned by the opener's named header slot (`Callout::title`,
+`DirectiveBlock::label`, `Definition::term`, `Table::head`) appear first in
+`TileNodes::nodes` in canonical walk order, counted by
+`ContainerOpener::head_nodes`, before `content` nodes; interior tiles have
+`opener: None` and never clone opener subtrees. `Definition::body_index` names
+which peer `: body` inside `Definition::bodies` the tile contributes to,
+nested inside `ContainerProps::DefinitionList`. When a standalone `#id#` tile
+(`TileNode::AnchorLine`) attaches to a preceding `List`, `Callout` or `Table`,
+that container appears as the innermost `ContainerHead` in the `#id#` tile's
+`path` with `nodes` empty, matching its canonical `span`.
 
-`TileNodes` is built from `BlockRecord::rel_items` and the tile's hosts only.
-Container spans come from the block-tree summaries (`outer_list_span`,
-`outer_table_span`, `outer_code_span` generalize into `container_bounds`).
-The projection layer redraws exactly the tiles in `EditDiff::tiles`.
+`ContainerProps`, `anchor` and `attributes` together carry the non-child fields
+of the matching canonical node (for example a fence's
+`.numberLines startFrom="10"` or a directive's `.box role="note"`), so a tile
+reported with `Cause::Container` (list `tight` flipped, table columns
+realigned, fence closed, opener attributes edited, or a trailing `#id#`
+attached or detached) can be redrawn from `tile_nodes` alone. A tile's own
+`nodes`, `piece` and `opener` come from `BlockRecord::rel_items` and its
+hosts; inherited `ContainerHead` fields and `container_bounds` come from
+`BlockTree` opener/tail lookups and associative summaries (`ListRun`,
+`outer_list_span`, `outer_table_span`, `outer_code_span`) in `O(log B)`. The
+projection layer redraws exactly the tiles in `EditDiff::tiles`.
 
 `OwnerId → OrderKey` lives in L3 as a persistent map updated only for created
 and removed owners, so `tile_index_of` is `O(log B)`.
@@ -308,8 +387,10 @@ and removed owners, so `tile_index_of` is `O(log B)`.
 ## 5. R4: Non-local dependencies
 
 The existing mechanism stays: definitions and their dependent hosts in L3;
-fence, HTML block, formula, directive and comment openings carried in
-`CheckpointState` until replay converges. This design adds three obligations:
+open containers, tables, fenced code and fenced formula state carried in
+`CheckpointState` across tiles until replay converges (while unsplit multi-line
+leaves such as `HtmlBlock` and block `Comment` scan to their closer or EOF
+within one tile). This design adds three obligations:
 
 1. Every non-local effect is reported through `TileDelta` causes (§4), so
    the projection layer needs no knowledge of Markdown semantics to know what
@@ -420,9 +501,9 @@ always emits `*` / `**`.
   `~`, `^`, `==`, `++`) follows the same rule. No second flanking path, no
   per-script table.
 - It is configurable through `DialectProfile`, like every other feature:
-  `DialectProfile::commonmark()` never enables it; whether `core()` enables it
-  by default is decision D1. Switching it in a live session is a profile
-  switch (one whole-document pass, already supported).
+  `DialectProfile::commonmark()` never enables it; `DialectProfile::core()`
+  enables it by default (decision D1). Switching it in a live session is a
+  profile switch (one whole-document pass, already supported).
 - The six CommonMark examples are named in `docs/specs/dialect/emphasis.md`, so
   `tests/upstream.rs` keeps passing only if exactly those differ. The 15
   project fixtures are re-reviewed and their expected output updated in the
@@ -452,33 +533,53 @@ impl Snapshot {
 pub struct TextView<'a> { /* borrows the snapshot's TextStore */ }
 
 impl TextView<'_> {
-    pub fn len(&self, unit: Unit) -> usize;                                   // O(1)
-    pub fn chunks(&self, bounds: Bounds) -> impl Iterator<Item = &str>;       // zero copy
-    pub fn slice(&self, bounds: Bounds) -> String;
-    pub fn line_at(&self, offset: usize) -> usize;                            // O(log n)
-    pub fn line_start(&self, line: usize) -> usize;                           // O(log n)
-    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError>;   // O(log n)
-    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError>; // O(log n)
+    pub fn len(&self, unit: Unit) -> usize;                                           // O(1)
+    pub fn line_count(&self) -> usize;                                                // O(1), >= 1
+    pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'_>, SessionError>;     // zero copy
+    pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError>;
+    pub fn line_at(&self, byte: usize) -> Result<usize, SessionError>;                // O(log n), 0-based
+    pub fn line_start(&self, line: usize) -> Option<usize>;                           // O(log n), 0-based
+    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError>;    // O(log n)
+    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError>;  // O(log n)
 }
 ```
 
+- `line_at` and `line_start` use 0-based line numbers (`0..line_count()`,
+  returning `None` when `line >= line_count()`); `Scope` and `Position` stay
+  1-based as the canonical AST contract specifies. `chunks`, `slice`,
+  `line_at`, `to_unit` and `to_byte` return `SessionError::OutOfBounds` or
+  `SessionError::NotCharBorder` rather than panicking or clamping.
+  `Snapshot::len_utf16` is removed in favour of
+  `snapshot.text_view().len(Unit::Utf16)`.
 - `TextStore` becomes a height-generic persistent B-tree: commit costs
   `O(k log n)` for `k` edits instead of rebuilding the root vector, and every
   lookup is `O(log n)` at any size.
 - A `Snapshot` is `(Revision, Arc<DialectProfile>, Arc<DriverState>)`; clone is
-  `O(1)`. Session state contains no `Cell`, `RefCell`, `Mutex`, `RwLock`,
+  `O(1)`. Transaction-local `Cell<usize>` counters on `ParseState`
+  (`src/parser.rs:27-29`) become plain mutable fields on the tokenizer/driver
+  state so `src/session/` contains no `Cell`, `RefCell`, `Mutex`, `RwLock`,
   `OnceCell` or `static mut`.
 - Dropping a snapshot frees only nodes no other revision shares, and is safe
   on any thread, so hosts can drop old revisions off the UI thread.
+- Over the C ABI, `markdown_core_session_snapshot` clones an `Arc`-backed
+  `*mut Snapshot` (`O(1)`), released on any thread by
+  `markdown_core_snapshot_close`. Reader threads in Swift and Kotlin query
+  `*const Snapshot` (`document`, `text`, `tile_tokens`, `tile_nodes`,
+  `partner_of`, `container_bounds`) concurrently with writer commits on
+  `*mut Session`, without locking `Session`.
 
 ### 6.3 R7: Units
 
-- L0–L5 use UTF-8 bytes only. `Unit` appears in exactly three places: edit
-  input (`submit_edits_in_unit`), `TextView` conversions, and the edge (L6).
-- The wire and FFI encoders convert every outbound offset (`EditDiff`,
-  tokens, tile bounds) to the session unit through `TextView`. Old-coordinate
-  offsets use the base snapshot's view and new ones the new snapshot's view;
-  the transaction keeps both, so the encoder needs no extra state.
+- L0–L5 use UTF-8 bytes only. `Unit` appears in three places: edit input
+  (`submit_edits_in_unit`), `TextView` conversions, and L6 routing (`wire`,
+  `ffi`).
+- MCB4 carries document (`status = 0`), failure (`status = 1`), unified tile
+  diff (`status = 2`), source text (`status = 3`), tile tokens (`status = 4`),
+  and tile nodes (`status = 5`). The wire and FFI encoders convert every
+  outbound offset (`EditDiff`, tokens, tile bounds, container bounds) to the
+  session unit through `TextView`. Old-coordinate offsets use the base
+  snapshot's view and new ones the new snapshot's view; the transaction keeps
+  both, so the encoder needs no extra state.
 - Rust callers that want UTF-16 call `TextView::to_unit` themselves; the Rust
   API never mixes units in one value.
 
@@ -507,22 +608,31 @@ impl DialectProfile {
 }
 ```
 
-- `Base::Core` is today's full Markdown Core dialect, including `LooseFlanks`
-  if D1 is accepted. `Base::CommonMark` is strict CommonMark 0.31.2 with every
+- `Base::Core` is the full Markdown Core dialect, including `LooseFlanks`
+  (decision D1). `Base::CommonMark` is strict CommonMark 0.31.2 with every
   optional feature off.
-- Toggles are validated by the existing `ProfileBuilder::build`
-  (`AbsentRequired`, `OrderLoop`, `UnorderedConflict`), so an invalid
-  combination fails at open with a typed error on every platform, never
-  silently.
-- `Feature` gets a stable numeric code (`u16`, never reused). The C ABI takes
-  `(base: u8, enable: *const u16, enable_len, disable: *const u16,
-  disable_len)`; MCB4 gains a profile-error status that carries the
-  `ProfileError` variant and the feature codes it names.
+- Built-in feature dependencies are declared explicitly (`Feature::Spans`
+  requires `Feature::Attributes`, replacing the silent guard in
+  `construct/label_end.rs:266-267`). `ProfileError` gains
+  `AbsentFeature { feature, absent }`, `ContradictedFeature(Feature)` (present
+  in both `enable` and `disable`), `UnknownFeature(u16)` and `UnknownBase(u8)`
+  alongside the custom-rule DAG variants (`DuplicateRule`, `AbsentRequired`,
+  `OrderLoop`, `UnorderedConflict`), so an invalid choice fails with a typed
+  error on every platform, never silently.
+- `Feature` gets a stable numeric code (`u16`, never reused).
+  `markdown_core_session_open_with_profile` takes
+  `(source, size, unit, base, enable, enable_len, disable, disable_len,
+  out_session: *mut *mut Session) -> *mut u8`, writing `*out_session` and
+  returning null on success, or returning a caller-owned MCB4 `status = 1`
+  failure message that carries the `ProfileError` variant and the feature codes
+  it names.
 - Swift, Kotlin and ES expose the same shape idiomatically
   (`Profile.core.enabling(.tables).disabling(.citations)` and equivalents),
   generated from one feature table so the three lists cannot drift.
-- `Session::set_profile` is exposed the same way. It is a whole-document
-  pass (`FallbackReason::ProfileSwitch`), the one allowed fallback.
+- `Session::set_profile` (`markdown_core_session_set_profile` over FFI) is
+  exposed the same way and returns the MCB4 diff or failure message directly.
+  It is a whole-document pass (`FallbackReason::ProfileSwitch`), the one
+  allowed fallback.
 - Custom rules (`ProfileBuilder::register_rule`, `RuleSpec::custom_inline` is a
   Rust `fn` pointer) stay Rust-only; they cannot cross the C ABI safely.
 - `ProfileId` is part of every snapshot, and the token view, tile nodes and
@@ -545,18 +655,23 @@ middle and end, and inside the deepest container.
   any import against the direction in §1 (`driver` → `view`, `text` → any
   syntax module, `view` → `driver`).
 - A0.2 The same test fails on `Cell`, `RefCell`, `Mutex`, `RwLock`, `OnceCell`
-  or `static mut` under `src/session/`, and a compile-time assertion keeps
+  or `static mut` under `src/session/` (with `ParseState`'s `Cell` counters
+  removed in phase 1), and a compile-time assertion keeps
   `Snapshot: Send + Sync + 'static`.
 - A0.3 Only `session::driver` can construct `DriverState` (`pub(crate)` fields,
   no public constructor); checked by `scripts/audit/check-public-surface.sh`.
-- A0.4 UTF-16 arithmetic (`utf16` identifiers, surrogate constants) appears only
-  in `session/text.rs`; any other file referencing them fails A0.1.
+- A0.4 UTF-16 arithmetic and surrogate constants appear only in
+  `session/text.rs` (`Unit::Utf16` routing in `session/mod.rs`, `wire.rs` and
+  `ffi.rs` delegates to `TextView` / `TextStore`, and `Snapshot::len_utf16` is
+  removed); any other file performing UTF-16 arithmetic fails A0.1.
 - A0.5 Computing `tile_tokens`, `tile_nodes` or any `TextView` call leaves every
   parse counter (`scanned_bytes`, `inline_bytes`, `block_lines`, …) at zero.
 - A0.6 `tests/names.rs` passes for every new identifier.
-- A0.7 `tests/freeze.rs`, the 4,199 shared fixtures, the 676 upstream examples and
-  `conformance:*` targets produce byte-identical canonical AST and MCB4 AST
-  output before and after each phase (the diff message changes only in phase 4).
+- A0.7 `tests/freeze.rs`, the 4,199 shared fixtures, the 676 upstream examples
+  and `conformance:*` targets produce byte-identical canonical AST and MCB4 AST
+  output before and after phases 1–4 and 6–7; phase 4 changes only the MCB4
+  diff message, and phase 5 changes exclusively the 6 CommonMark examples and
+  15 project fixtures reviewed under A5.2 and A5.5.
 
 ### 7.2 R1 tokens
 
@@ -564,12 +679,18 @@ middle and end, and inside the deepest container.
   edit fuzzer (20 × 100 in CI, 100 × 500 long run), tile ranges partition
   `[0, len)` and each tile's tokens partition the tile.
 - A1.1a A whitespace-only document, leading blank lines and trailing blank
-  lines produce `Space` tokens owned by `TokenOwner::Tile`, and `Node` ordinals
-  are always valid indexes into `tile_nodes(...).nodes`.
-- A1.2 For every node, its delimiter tokens lie inside its span and outside
-  every child's span, and `span = delimiters ∪ children ∪ own Space/Prefix`.
-- A1.3 Every `partner` is symmetric and both ends belong to the same node;
-  for block delimiters, `partner_of` from either fence returns the other.
+  lines produce `Space` tokens owned by `TokenOwner::Tile`, attached standalone
+  `#id#` tiles own their marker tokens through `TokenOwner::Container(depth)`,
+  and `TokenOwner::Node(ord)` ordinals are always valid pre-order ordinals in
+  the forest `tile_nodes(...).nodes`.
+- A1.2 For every node `n` in `tile_nodes(...).nodes`, tokens owned by `n` lie
+  inside `n.span` and outside every child's `span`, and `n.span` partitions
+  into `n`'s own tokens (`Content`, `Delimiter`, `Literal`, `Space`, `Prefix`),
+  its children's spans, and any enclosing-container continuation holes
+  (`TokenOwner::Container(d)`) on lines inside `n.span`.
+- A1.3 Every `partner` is symmetric: `Partner::Local` pairs share the same
+  owner, and for split block fences `partner_of` from either fence returns the
+  other `(tile, token_index)`.
 - A1.4 `tile_tokens` from an incremental snapshot equal those from a fresh
   `Session::open` on the same text, at every fuzz step.
 - A1.5 Replacing the first tile of a 10,000-line quote or list reports at most
@@ -578,31 +699,36 @@ middle and end, and inside the deepest container.
 ### 7.3 R2 diff
 
 - A2.1 Completeness and tightness (§4.1) hold at every fuzz step against a
-  fresh parse, comparing `tile_nodes` and `tile_tokens` tile by tile.
+  fresh parse, comparing `tile_nodes`, `tile_tokens` and resolved references
+  tile by tile.
 - A2.2 A single-character edit whose effect is local (it adds, removes or
   changes no definition, and opens or closes no multi-line construct) lists at
   most 2 tiles in every shape, plus `Container` tiles only when a container
   property actually changed. Edits with non-local effects are bounded by A4
   instead: their tile count equals the tiles whose parse really changed.
-- A2.2b For every fenced code and formula block in every fixture and fuzz
-  step, concatenating the `LeafPiece::literal` of its tiles equals the
-  canonical node's `literal`, and `tile_nodes` on an interior tile of a
-  `fenced-code` / `list-fenced-code` block of `N` lines passes the sublinear
-  gate.
 - A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
   alone reproduces the tile's rendering state from a fresh parse
   (`ContainerProps`, `anchor` and `attributes` equal), with no
-  whole-document materialization; editing an opener's attributes reports every
-  interior tile of that container with `Cause::Container`.
+  whole-document materialization; editing an opener's attributes or attaching /
+  detaching a trailing standalone `#id#` on a `List`, `Callout` or `Table`
+  reports every affected tile of that container with `Cause::Container`.
+- A2.2b For every fenced code block and fenced formula block (`$$` / `\[` and
+  ```` ```formula ````) in every fixture and fuzz step, concatenating the
+  `LeafPiece::literal` of its tiles equals `CodeBlock::literal` (or, after
+  trimming outer block whitespace, `FormulaBlock::literal`), and `tile_nodes`
+  on an interior tile of an `N`-line fenced code or fenced formula block passes
+  the sublinear gate.
 - A2.3 Queries whose output is bounded (`tile_index_of`, `tile_at_byte`,
   `container_bounds`, `partner_of`) pass `check-rust-sublinear.mjs`
   (≤ 1.5× instructions at `4N`) in every shape.
 - A2.3a `tile_nodes` and `tile_tokens` are output-sensitive: in shapes where the
-  tile size is fixed and `N` grows (paragraphs, lists, tables, fences, …) they
-  pass the sublinear gate; in `long-paragraph` and `wide-table`, where one tile
-  grows with `N`, instructions per output byte stay within 1.5× at `4N` (the
-  linear harness of `check-rust-linear.mjs`). A bounded-slice query over part of
-  one huge tile depends on risk 1 and is not promised before it.
+  tile size is fixed and `N` grows (paragraphs, lists, tables, fenced code,
+  fenced formulas, …) they pass the sublinear gate; in `long-paragraph`,
+  `wide-table` and unsplit `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
+  `Comment`, `Metadata`), where one tile grows with `N`, instructions per
+  output byte stay within 1.5× at `4N` (the linear harness of
+  `check-rust-linear.mjs`). A bounded-slice query over part of one huge inline
+  host depends on risk 1 and is not promised before it.
 
 ### 7.4 R3 half-typed input
 
@@ -657,15 +783,28 @@ middle and end, and inside the deepest container.
 
 ### 7.7 R6 snapshots
 
-- A6.1 A stress test runs 8 reader threads materializing tokens and nodes from
-  held snapshots while the writer commits 10,000 edits; every reader's result
-  equals a fresh parse of that snapshot's text.
+- A6.1 A stress test in Rust, Swift and Kotlin (via FFI `Snapshot` handles)
+  runs 8 reader threads materializing tokens and nodes from held snapshots
+  while the writer commits 10,000 edits; every reader's result equals a fresh
+  parse of that snapshot's text. On ES (single-threaded WebAssembly memory per
+  instance), held snapshots stay equal to fresh parses across 10,000
+  interleaved writer edits and across worker instances.
 - A6.2 After an edit in the middle of a 4 MiB document, more than 99% of text
   leaves and block records are pointer-shared with the previous snapshot.
-- A6.3 Commit, `to_unit`, `to_byte`, `line_at` pass the sublinear gate from
-  64 KiB up to 64 MiB documents.
+- A6.3 Commit, `to_unit`, `to_byte`, `line_at` and `line_start` pass the
+  sublinear gate from 64 KiB up to 64 MiB documents.
 
-### 7.7a Dialect configuration
+### 7.8 R7 units
+
+- A7.1 Property tests: `to_byte(to_unit(b)) == b` at every char boundary, and
+  `to_unit` rejects offsets inside a scalar or surrogate pair, on text with
+  astral characters, combining marks, CRLF, lone CR and empty lines.
+- A7.2 For a UTF-16 session, every offset in the encoded diff, token and
+  tile-node messages equals the UTF-16 offset an independent `encode_utf16`
+  count gives, in old and new coordinates.
+- A7.3 A0.4 holds.
+
+### 7.9 Dialect configuration
 
 - A8.1 `Base::CommonMark` passes all 652 CommonMark spec examples with no named
   differences, and `Base::Core` passes them with exactly the differences named
@@ -674,24 +813,16 @@ middle and end, and inside the deepest container.
   token or event that the feature owns on every fixture, and its fixtures
   parse as plain CommonMark plus the remaining features (a per-feature fixture
   section states the expected output).
-- A8.3 Every combination rejected by `ProfileBuilder::build` is rejected with
-  the same `ProfileError` and feature codes through the C ABI and in each
-  binding; a generated table test enumerates all single toggles and every
-  declared `requires` pair.
+- A8.3 Every invalid `ProfileChoice` or FFI payload (`AbsentFeature`,
+  `ContradictedFeature`, `UnknownFeature`, `UnknownBase`) is rejected with the
+  same `ProfileError` variant and feature codes in Rust, through the C ABI and
+  in each binding; a generated table test enumerates all single toggles,
+  contradicted toggle pairs, and declared feature `requires` pairs (`Spans` →
+  `Attributes`).
 - A8.4 The feature lists in Rust, Swift, Kotlin and ES are generated from one
   source, and `scripts/audit/check-public-surface.sh` fails if a binding's list
   differs.
 - A8.5 The fuzz and locality gates (A1–A4) run under both bases.
-
-### 7.8 R7 units
-
-- A7.1 Property tests: `to_byte(to_unit(b)) == b` at every char boundary, and
-  `to_unit` rejects offsets inside a scalar or surrogate pair, on text with
-  astral characters, combining marks, CRLF, lone CR and empty lines.
-- A7.2 For a UTF-16 session, every offset in the encoded diff and token
-  messages equals the UTF-16 offset an independent `encode_utf16` count
-  gives, in old and new coordinates.
-- A7.3 A0.4 holds.
 
 ## 8. Phases
 
@@ -699,16 +830,16 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 
 | Phase | Work | Exit criteria |
 | --- | --- | --- |
-| 1 | Height-generic `TextStore`, `TextView`, public conversions | A6.2, A6.3, A7.1, A0.* |
-| 2 | Event classification, `MarkState` events in L2, AST joining | A1.1–A1.4, A3.2–A3.3, A0.7 |
-| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps` and `LeafPiece`, `container_bounds` | A1.1a, A1.5, A2.2b, A2.3, A2.3a, A0.5 |
-| 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
-| 5 | `Feature::LooseFlanks` | A5.* |
-| 6 | `ProfileChoice`, feature codes, C ABI and MCB4 profile errors | A8.1–A8.3, A8.5 |
-| 7 | Bindings (Swift, Kotlin, ES) expose profiles, tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 and A8.4 per platform |
+| 1 | Height-generic `TextStore`, `TextView` (superseding `Snapshot::len_utf16`), public conversions, remove `Cell` from `ParseState` | A6.2, A6.3, A7.1, A7.3, A0.* |
+| 2 | Event classification, `MarkState` events in L2 (`Miss` in `Tokenizer` + `resolve`), AST joining | A3.2a, A3.3, A0.7 |
+| 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`ContainerOpener`, `ContainerProps`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A6.1 (Rust), A0.5 |
+| 4 | Unified `EditDiff`, MCB4 diff message (`status = 2`) with coordinated decoder updates in Swift, Kotlin and ES, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A3.1, A3.2, A3.4 (except risk-1 shapes), A4.*, A7.2 (diff), `conformance:*` |
+| 5 | `Feature::LooseFlanks` enabled in `DialectProfile::core()`, fixture/spec updates, rebuild native binding parser artifacts | A5.*, `conformance:*` |
+| 6 | `ProfileChoice`, feature requirements and codes, FFI `Snapshot` handle, C ABI and MCB4 profile/token/tile-node messages | A7.2 (tokens, tile nodes), A8.1–A8.3 (Rust, C ABI), A8.5 |
+| 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted views | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
-`examples/sublinear.rs`; they are expected to fail A3.4 until risk 1 is
+`examples/sublinear.rs`; they remain exempt from A3.4 until risk 1 is
 resolved.
 
 ## 9. Risks and open items
@@ -723,8 +854,10 @@ resolved.
 2. **Token gaps.** If A1.1 finds bytes no leaf event covers, the owning
    construct is fixed; the number of constructs affected is unknown until the
    test runs.
-3. **Wire change.** Phase 4 changes the diff message and breaks every binding
-   that decodes it, in one coordinated change.
+3. **Wire change.** Phase 4 replaces the MCB4 `status = 2` diff layout;
+   because Swift, Kotlin and ES already decode `status = 2` in CI, Phase 4
+   updates those three diff decoders in the same PR while keeping new binding
+   APIs in Phase 7.
 
 ## 10. Decisions
 
@@ -736,6 +869,8 @@ Decided on 2026-12-03:
   and `DialectProfile::commonmark()` stays strict for spec output. The `_` word
   rule stays as CommonMark specifies (§6.1).
 - **D2. Accepted: replace.** The four owner lists are removed in favour of
-  `EditDiff::tiles`, and the MCB4 diff message is bumped in the same change.
-- **D3. Accepted: Rust first.** Phases 1–6 land in the Rust core before the
-  bindings (phase 7).
+  `EditDiff::tiles`, and the MCB4 diff message is updated in the same change.
+- **D3. Accepted: Rust first.** New editor surfaces (phases 1–6) settle in the
+  Rust core before the bindings expose them (phase 7); phases 4 and 5 touch
+  bindings only to keep existing diff decoders and shared fixture conformance
+  green.
