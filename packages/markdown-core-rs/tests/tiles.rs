@@ -348,7 +348,7 @@ fn mark_states_of_each_prefix() {
         let mut session = open("");
         let mut prefix = String::new();
         out.push_str(&format!(
-            "  {{\n    \"script\": {},\n    \"prefixes\": [\n",
+            "    {{\n        \"script\": {},\n        \"prefixes\": [\n",
             quoted(script)
         ));
         let total = script.chars().count();
@@ -370,14 +370,14 @@ fn mark_states_of_each_prefix() {
                 other => bad.push(format!("{prefix:?}: {found}, expected {other:?}")),
             }
             out.push_str(&format!(
-                "      [{}, {}]{}\n",
+                "            [{}, {}]{}\n",
                 quoted(&prefix),
                 quoted(&found),
                 if step + 1 == total { "" } else { "," }
             ));
         }
         out.push_str(&format!(
-            "    ]\n  }}{}\n",
+            "        ]\n    }}{}\n",
             if order + 1 == count { "" } else { "," }
         ));
     }
