@@ -156,19 +156,22 @@ remains exact when the same line also carries task-list `[x]` or attribute
 ```rust
 impl Snapshot {
     pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize>;              // O(log B)
-    pub fn tile_at_byte(&self, offset: usize) -> Option<usize>;                // O(log B), offset < len_bytes()
+    pub fn tile_at_byte(&self, offset: usize) -> Option<usize>;                // O(log B), offset <= len_bytes()
     pub fn tile_tokens(&self, tile: usize) -> Option<Vec<Token>>;              // tokens partition the tile
     pub fn tile_nodes(&self, tile: usize) -> Option<TileNodes>;                // §4
     pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)>; // (tile, token_index)
 }
 ```
 
-`tile_tokens` and `tile_nodes` return `None` when `tile >= self.tile_count()`;
-`tile_at_byte` returns `None` when `offset >= self.len_bytes()` (including on
-an empty document). The canonical AST is unchanged, including its documented
-choice that the document range ends at its last content. Full coverage is a
-property of the token view: tile ranges partition `[0, len)`, and each tile's
-tokens partition the tile.
+`tile_tokens` and `tile_nodes` return `None` when `tile >= self.tile_count()`.
+On a non-empty document, `tile_at_byte` returns the tile containing `offset`
+for `offset < self.len_bytes()`, the last tile (`self.tile_count() - 1`) for
+`offset == self.len_bytes()` (cursor at end of document), and `None` for
+`offset > self.len_bytes()`; an empty document has no tiles and returns `None`.
+The canonical AST is unchanged, including its documented choice that the
+document range ends at its last content. Full coverage is a property of the
+token view: tile ranges partition `[0, len)`, and each tile's tokens partition
+the tile.
 
 ## 3. R3: Half-typed input and delimiter state
 
@@ -538,27 +541,28 @@ impl TextView<'_> {
     pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'_>, SessionError>;     // zero copy
     pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError>;
     pub fn line_at(&self, byte: usize) -> Result<usize, SessionError>;                // O(log n), 0-based
-    pub fn line_start(&self, line: usize) -> Option<usize>;                           // O(log n), 0-based
+    pub fn line_start(&self, line: usize) -> Result<usize, SessionError>;             // O(log n), 0-based
     pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError>;    // O(log n)
     pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError>;  // O(log n)
 }
 ```
 
-- `line_at` and `line_start` use 0-based line numbers (`0..line_count()`,
-  returning `None` when `line >= line_count()`); `Scope` and `Position` stay
-  1-based as the canonical AST contract specifies. `chunks`, `slice`,
-  `line_at`, `to_unit` and `to_byte` return `SessionError::OutOfBounds` or
-  `SessionError::NotCharBorder` rather than panicking or clamping.
-  `Snapshot::len_utf16` is removed in favour of
-  `snapshot.text_view().len(Unit::Utf16)`.
+- `line_at` and `line_start` use 0-based line numbers (`0..line_count()`).
+  Every fallible `TextView` query (`chunks`, `slice`, `line_at`, `line_start`,
+  `to_unit`, `to_byte`) returns `Result<_, SessionError>`
+  (`SessionError::OutOfBounds` or `SessionError::NotCharBorder`) rather than
+  panicking, clamping or mixing `Option` with `Result`; `Scope` and `Position`
+  stay 1-based as the canonical AST contract specifies. `Snapshot::len_utf16`
+  is removed in favour of `snapshot.text_view().len(Unit::Utf16)`.
 - `TextStore` becomes a height-generic persistent B-tree: commit costs
   `O(k log n)` for `k` edits instead of rebuilding the root vector, and every
   lookup is `O(log n)` at any size.
 - A `Snapshot` is `(Revision, Arc<DialectProfile>, Arc<DriverState>)`; clone is
   `O(1)`. Transaction-local `Cell<usize>` counters on `ParseState`
-  (`src/parser.rs:27-29`) become plain mutable fields on the tokenizer/driver
-  state so `src/session/` contains no `Cell`, `RefCell`, `Mutex`, `RwLock`,
-  `OnceCell` or `static mut`.
+  (`src/parser.rs:27-29`, instantiated in `src/session/driver.rs`) become plain
+  mutable fields on the tokenizer/driver state so the entire crate (`src/`)
+  contains no interior mutability (`Cell`, `RefCell`, `OnceCell`, `Mutex`,
+  `RwLock`, `OnceLock`) and no `static mut`.
 - Dropping a snapshot frees only nodes no other revision shares, and is safe
   on any thread, so hosts can drop old revisions off the UI thread.
 - Over the C ABI, `markdown_core_session_snapshot` clones an `Arc`-backed
@@ -654,8 +658,9 @@ middle and end, and inside the deepest container.
 - A0.1 `tests/modules.rs` parses `use` items under `src/session/` and fails on
   any import against the direction in §1 (`driver` → `view`, `text` → any
   syntax module, `view` → `driver`).
-- A0.2 The same test fails on `Cell`, `RefCell`, `Mutex`, `RwLock`, `OnceCell`
-  or `static mut` under `src/session/` (with `ParseState`'s `Cell` counters
+- A0.2 `tests/modules.rs` fails on any `core::cell` / `std::cell` (`Cell`,
+  `RefCell`, `OnceCell`), `std::sync` (`Mutex`, `RwLock`, `OnceLock`) or
+  `static mut` anywhere under `src/` (with `ParseState`'s `Cell` counters
   removed in phase 1), and a compile-time assertion keeps
   `Snapshot: Send + Sync + 'static`.
 - A0.3 Only `session::driver` can construct `DriverState` (`pub(crate)` fields,
@@ -831,8 +836,8 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | Phase | Work | Exit criteria |
 | --- | --- | --- |
 | 1 | Height-generic `TextStore`, `TextView` (superseding `Snapshot::len_utf16`), public conversions, remove `Cell` from `ParseState` | A6.2, A6.3, A7.1, A7.3, A0.* |
-| 2 | Event classification, `MarkState` events in L2 (`Miss` in `Tokenizer` + `resolve`), AST joining | A3.2a, A3.3, A0.7 |
-| 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`ContainerOpener`, `ContainerProps`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A6.1 (Rust), A0.5 |
+| 2 | Event classification, `MarkState` events in L2 (`Miss` in `Tokenizer` + `resolve`), AST joining | Internal leaf-event partition & `MarkState` unit tests, A0.7 |
+| 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`ContainerOpener`, `ContainerProps`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A3.2a, A3.3, A6.1 (Rust), A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message (`status = 2`) with coordinated decoder updates in Swift, Kotlin and ES, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A3.1, A3.2, A3.4 (except risk-1 shapes), A4.*, A7.2 (diff), `conformance:*` |
 | 5 | `Feature::LooseFlanks` enabled in `DialectProfile::core()`, fixture/spec updates, rebuild native binding parser artifacts | A5.*, `conformance:*` |
 | 6 | `ProfileChoice`, feature requirements and codes, FFI `Snapshot` handle, C ABI and MCB4 profile/token/tile-node messages | A7.2 (tokens, tile nodes), A8.1–A8.3 (Rust, C ABI), A8.5 |
