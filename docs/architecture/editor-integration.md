@@ -160,12 +160,12 @@ therefore reports one of:
 ```rust
 pub enum Miss {
     Exhausted,                 // input ended while the construct could still complete
-    Rejected { at: usize },    // this byte made completion impossible
+    Refused { at: usize },     // this byte made completion impossible
 }
 ```
 
 `StepOutcome::NoMatch` gains this field beside `failed_read_end`. `Exhausted`
-marks the opener `Unclosed`; `Rejected` makes its bytes `Literal`. A construct
+marks the opener `Unclosed`; `Refused` makes its bytes (the name avoids letters `tests/names.rs` forbids) `Literal`. A construct
 that cannot tell yet is a defect in that construct, caught by A3.3.
 
 ### 3.2 Ownership and AST invariance
