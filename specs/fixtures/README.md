@@ -25,6 +25,9 @@ texts belong under `specs/upstream/`.
 of the Pandoc User's Guide and the Obsidian Help: their inputs are the
 documents' own examples, copied verbatim, plus examples completed from the
 documents' prose, and each note cites its source.
+`upstream-cjk-friendly.txt` holds test inputs of the CJK-friendly
+specification, copied verbatim; its header says what was copied and which
+examples read otherwise under that specification.
 
 Every dump change must be reviewed together with the parser or AST contract
 change that caused it.

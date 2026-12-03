@@ -30,8 +30,10 @@ Pairs can span a soft line break within the same inline container.
 
 Matching consumes two signs at a time. Opening pairs must not be followed by
 [Unicode whitespace](../dialect.md#whitespace), closing pairs must not be
-preceded by it, and the CommonMark asterisk punctuation/flanking rules apply
-without the rule of three. Intraword insertion is allowed. Units in one
+preceded by it. Whitespace alone decides: punctuation next to a pair does not
+keep it from opening or closing (see [Delimiters next to
+punctuation](emphasis.md#delimiters-next-to-punctuation)), and the rule of
+three does not apply. Intraword insertion is allowed. Units in one
 uninterrupted run cannot match each other, so `++++` and `a++++b` remain text.
 
 Single plus signs, unmatched pairs, and escaped `\+` are literal. Crossing

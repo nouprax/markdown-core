@@ -38,3 +38,14 @@ Markdown examples. Each input is copied verbatim from the pinned document
 or completed from a rule its prose states, and each note cites its source.
 Every binding runs them with the other fixtures. The documents are not copied
 here.
+
+## CJK-friendly specification
+
+[`upstream-cjk-friendly.txt`](../fixtures/upstream-cjk-friendly.txt) holds
+test inputs of the
+[CJK-friendly specification](https://github.com/tats-u/markdown-cjk-friendly)
+(MIT), each copied verbatim from its `testcases` files as fetched on
+2026-12-03. That specification keeps its expected output as test snapshots,
+which are not copied here; each expected dump is the dialect's reading under
+`LooseFlanks`, and the file's header names the examples that specification
+keeps literal.

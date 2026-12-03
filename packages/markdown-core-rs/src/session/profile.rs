@@ -99,11 +99,14 @@ pub enum Feature {
     DefinitionLists,
     Citations,
     Topics,
+    /// A delimiter run next to punctuation opens and closes by the
+    /// whitespace around it alone: `**Note:**text` is strong.
+    LooseFlanks,
 }
 
 impl Feature {
     /// Every optional dialect feature enabled in the canonical Markdown Core profile.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Tables,
         Self::Strikethrough,
         Self::TaskList,
@@ -126,6 +129,7 @@ impl Feature {
         Self::DefinitionLists,
         Self::Citations,
         Self::Topics,
+        Self::LooseFlanks,
     ];
 }
 

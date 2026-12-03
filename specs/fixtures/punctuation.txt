@@ -229,3 +229,393 @@ Document scope=1:1..1:17 anchor=null attributes={} children=1
 └── Paragraph scope=1:1..1:17 anchor=null attributes={} children=1
     └── Text scope=1:1..1:17 anchor=null attributes={} literal="No ellipses..." children=0
 ````````````````````````````````
+
+## Delimiters next to punctuation
+
+Whitespace alone decides whether a delimiter run can open or close
+(`docs/specs/dialect/emphasis.md`, "Delimiters next to punctuation"): a run
+between punctuation and a letter or an ideograph pairs, where CommonMark's
+punctuation clause keeps it literal. These are the inputs that clause fails,
+in Latin and in CJK text:
+
+```````````````````````````````` example
+**Note:**text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="Note:" children=0
+    └── Text scope=1:10..1:13 anchor=null attributes={} literal="text" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+**"quoted"**word
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:10 anchor=null attributes={} literal="\"quoted\"" children=0
+    └── Text scope=1:13..1:16 anchor=null attributes={} literal="word" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+**Warning!**Do this
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:10 anchor=null attributes={} literal="Warning!" children=0
+    └── Text scope=1:13..1:19 anchor=null attributes={} literal="Do this" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+这是**“引号”**文字
+.
+Document scope=1:1..1:28 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:28 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="这是" children=0
+    ├── Strong scope=1:7..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:20 anchor=null attributes={} literal="“引号”" children=0
+    └── Text scope=1:23..1:28 anchor=null attributes={} literal="文字" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+**加粗。**然后
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:13 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:11 anchor=null attributes={} literal="加粗。" children=0
+    └── Text scope=1:14..1:19 anchor=null attributes={} literal="然后" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+**（括号）**后
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:14 anchor=null attributes={} literal="（括号）" children=0
+    └── Text scope=1:17..1:19 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Each delimiter family that pairs by flanking follows the same rule, with
+ASCII, Unicode and CJK punctuation inside the pair and a letter or an
+ideograph outside it, on both sides. Asterisks:
+
+```````````````````````````````` example
+a*"b"*c *d:*e
+a*“b”*c *d…*e
+前*（中）*后 *中。*后
+.
+Document scope=1:1..3:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:29 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Emphasis scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:7..1:8 anchor=null attributes={} literal="c " children=0
+    ├── Emphasis scope=1:9..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:13..1:13 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:14..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Emphasis scope=2:2..2:10 anchor=null attributes={} children=1
+    │   └── Text scope=2:3..2:9 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:11..2:12 anchor=null attributes={} literal="c " children=0
+    ├── Emphasis scope=2:13..2:18 anchor=null attributes={} children=1
+    │   └── Text scope=2:14..2:17 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:19..2:19 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:20..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Emphasis scope=3:4..3:14 anchor=null attributes={} children=1
+    │   └── Text scope=3:5..3:13 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:15..3:18 anchor=null attributes={} literal="后 " children=0
+    ├── Emphasis scope=3:19..3:26 anchor=null attributes={} children=1
+    │   └── Text scope=3:20..3:25 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:27..3:29 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Strong asterisks:
+
+```````````````````````````````` example
+a**"b"**c **d:**e
+a**“b”**c **d…**e
+前**（中）**后 **中。**后
+.
+Document scope=1:1..3:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:33 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:9..1:10 anchor=null attributes={} literal="c " children=0
+    ├── Strong scope=1:11..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:13..1:14 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:17..1:17 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:18..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=2:2..2:12 anchor=null attributes={} children=1
+    │   └── Text scope=2:4..2:10 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:13..2:14 anchor=null attributes={} literal="c " children=0
+    ├── Strong scope=2:15..2:22 anchor=null attributes={} children=1
+    │   └── Text scope=2:17..2:20 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:23..2:23 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:24..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Strong scope=3:4..3:16 anchor=null attributes={} children=1
+    │   └── Text scope=3:6..3:14 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:17..3:20 anchor=null attributes={} literal="后 " children=0
+    ├── Strong scope=3:21..3:30 anchor=null attributes={} children=1
+    │   └── Text scope=3:23..3:28 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:31..3:33 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Underscores keep CommonMark's word rule: a run that could both open and
+close opens only after punctuation and closes only before it, so these
+intraword runs stay literal, while a run with whitespace outside pairs
+whatever punctuation is inside:
+
+```````````````````````````````` example
+a_"b"_c
+
+前_（中）_后
+
+_"b"_ _“b”_ _（中）_
+.
+Document scope=1:1..5:27 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:7 anchor=null attributes={} literal="a_\"b\"_c" children=0
+├── Paragraph scope=3:1..3:17 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:17 anchor=null attributes={} literal="前_（中）_后" children=0
+└── Paragraph scope=5:1..5:27 anchor=null attributes={} children=5
+    ├── Emphasis scope=5:1..5:5 anchor=null attributes={} children=1
+    │   └── Text scope=5:2..5:4 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=5:6..5:6 anchor=null attributes={} literal=" " children=0
+    ├── Emphasis scope=5:7..5:15 anchor=null attributes={} children=1
+    │   └── Text scope=5:8..5:14 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=5:16..5:16 anchor=null attributes={} literal=" " children=0
+    └── Emphasis scope=5:17..5:27 anchor=null attributes={} children=1
+        └── Text scope=5:18..5:26 anchor=null attributes={} literal="（中）" children=0
+````````````````````````````````
+
+Strong underscores:
+
+```````````````````````````````` example
+a__"b"__c
+
+前__（中）__后
+
+__"b"__ __“b”__ __（中）__
+.
+Document scope=1:1..5:33 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:9 anchor=null attributes={} literal="a__\"b\"__c" children=0
+├── Paragraph scope=3:1..3:19 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:19 anchor=null attributes={} literal="前__（中）__后" children=0
+└── Paragraph scope=5:1..5:33 anchor=null attributes={} children=5
+    ├── Strong scope=5:1..5:7 anchor=null attributes={} children=1
+    │   └── Text scope=5:3..5:5 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=5:8..5:8 anchor=null attributes={} literal=" " children=0
+    ├── Strong scope=5:9..5:19 anchor=null attributes={} children=1
+    │   └── Text scope=5:11..5:17 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=5:20..5:20 anchor=null attributes={} literal=" " children=0
+    └── Strong scope=5:21..5:33 anchor=null attributes={} children=1
+        └── Text scope=5:23..5:31 anchor=null attributes={} literal="（中）" children=0
+````````````````````````````````
+
+Strikethrough:
+
+```````````````````````````````` example
+a~~"b"~~c ~~d:~~e
+a~~“b”~~c ~~d…~~e
+前~~（中）~~后 ~~中。~~后
+.
+Document scope=1:1..3:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:33 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:9..1:10 anchor=null attributes={} literal="c " children=0
+    ├── Strikethrough scope=1:11..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:13..1:14 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:17..1:17 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:18..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=2:2..2:12 anchor=null attributes={} children=1
+    │   └── Text scope=2:4..2:10 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:13..2:14 anchor=null attributes={} literal="c " children=0
+    ├── Strikethrough scope=2:15..2:22 anchor=null attributes={} children=1
+    │   └── Text scope=2:17..2:20 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:23..2:23 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:24..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Strikethrough scope=3:4..3:16 anchor=null attributes={} children=1
+    │   └── Text scope=3:6..3:14 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:17..3:20 anchor=null attributes={} literal="后 " children=0
+    ├── Strikethrough scope=3:21..3:30 anchor=null attributes={} children=1
+    │   └── Text scope=3:23..3:28 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:31..3:33 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Subscript:
+
+```````````````````````````````` example
+a~"b"~c ~d:~e
+a~“b”~c ~d…~e
+前~（中）~后 ~中。~后
+.
+Document scope=1:1..3:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:29 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Subscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:7..1:8 anchor=null attributes={} literal="c " children=0
+    ├── Subscript scope=1:9..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:13..1:13 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:14..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Subscript scope=2:2..2:10 anchor=null attributes={} children=1
+    │   └── Text scope=2:3..2:9 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:11..2:12 anchor=null attributes={} literal="c " children=0
+    ├── Subscript scope=2:13..2:18 anchor=null attributes={} children=1
+    │   └── Text scope=2:14..2:17 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:19..2:19 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:20..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Subscript scope=3:4..3:14 anchor=null attributes={} children=1
+    │   └── Text scope=3:5..3:13 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:15..3:18 anchor=null attributes={} literal="后 " children=0
+    ├── Subscript scope=3:19..3:26 anchor=null attributes={} children=1
+    │   └── Text scope=3:20..3:25 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:27..3:29 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Superscript:
+
+```````````````````````````````` example
+a^"b"^c ^d:^e
+a^“b”^c ^d…^e
+前^（中）^后 ^中。^后
+.
+Document scope=1:1..3:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:29 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Superscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:7..1:8 anchor=null attributes={} literal="c " children=0
+    ├── Superscript scope=1:9..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:13..1:13 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:14..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Superscript scope=2:2..2:10 anchor=null attributes={} children=1
+    │   └── Text scope=2:3..2:9 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:11..2:12 anchor=null attributes={} literal="c " children=0
+    ├── Superscript scope=2:13..2:18 anchor=null attributes={} children=1
+    │   └── Text scope=2:14..2:17 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:19..2:19 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:20..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Superscript scope=3:4..3:14 anchor=null attributes={} children=1
+    │   └── Text scope=3:5..3:13 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:15..3:18 anchor=null attributes={} literal="后 " children=0
+    ├── Superscript scope=3:19..3:26 anchor=null attributes={} children=1
+    │   └── Text scope=3:20..3:25 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:27..3:29 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Marks:
+
+```````````````````````````````` example
+a=="b"==c ==d:==e
+a==“b”==c ==d…==e
+前==（中）==后 ==中。==后
+.
+Document scope=1:1..3:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:33 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Mark scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:9..1:10 anchor=null attributes={} literal="c " children=0
+    ├── Mark scope=1:11..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:13..1:14 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:17..1:17 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:18..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Mark scope=2:2..2:12 anchor=null attributes={} children=1
+    │   └── Text scope=2:4..2:10 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:13..2:14 anchor=null attributes={} literal="c " children=0
+    ├── Mark scope=2:15..2:22 anchor=null attributes={} children=1
+    │   └── Text scope=2:17..2:20 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:23..2:23 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:24..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Mark scope=3:4..3:16 anchor=null attributes={} children=1
+    │   └── Text scope=3:6..3:14 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:17..3:20 anchor=null attributes={} literal="后 " children=0
+    ├── Mark scope=3:21..3:30 anchor=null attributes={} children=1
+    │   └── Text scope=3:23..3:28 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:31..3:33 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+Insertions:
+
+```````````````````````````````` example
+a++"b"++c ++d:++e
+a++“b”++c ++d…++e
+前++（中）++后 ++中。++后
+.
+Document scope=1:1..3:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:33 anchor=null attributes={} children=17
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Insertion scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="\"b\"" children=0
+    ├── Text scope=1:9..1:10 anchor=null attributes={} literal="c " children=0
+    ├── Insertion scope=1:11..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:13..1:14 anchor=null attributes={} literal="d:" children=0
+    ├── Text scope=1:17..1:17 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=1:18..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:1 anchor=null attributes={} literal="a" children=0
+    ├── Insertion scope=2:2..2:12 anchor=null attributes={} children=1
+    │   └── Text scope=2:4..2:10 anchor=null attributes={} literal="“b”" children=0
+    ├── Text scope=2:13..2:14 anchor=null attributes={} literal="c " children=0
+    ├── Insertion scope=2:15..2:22 anchor=null attributes={} children=1
+    │   └── Text scope=2:17..2:20 anchor=null attributes={} literal="d…" children=0
+    ├── Text scope=2:23..2:23 anchor=null attributes={} literal="e" children=0
+    ├── SoftBreak scope=2:24..3:0 anchor=null attributes={} children=0
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="前" children=0
+    ├── Insertion scope=3:4..3:16 anchor=null attributes={} children=1
+    │   └── Text scope=3:6..3:14 anchor=null attributes={} literal="（中）" children=0
+    ├── Text scope=3:17..3:20 anchor=null attributes={} literal="后 " children=0
+    ├── Insertion scope=3:21..3:30 anchor=null attributes={} children=1
+    │   └── Text scope=3:23..3:28 anchor=null attributes={} literal="中。" children=0
+    └── Text scope=3:31..3:33 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+The one reading this changes among nested pairs: two runs of the same sign
+directly against punctuation pair with their nearest partner, so the
+parentheses are emphasized and `foo` is not. The other sign nests:
+
+```````````````````````````````` example
+*(*foo*)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+    ├── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+    └── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example
+*(_foo_)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````

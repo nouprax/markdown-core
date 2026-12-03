@@ -460,13 +460,24 @@ fn near(
 }
 
 /// Whether a run with these neighbours can open and close.
-fn flanks(flank: Flank, before: &CharacterKind, after: &CharacterKind) -> (bool, bool) {
+///
+/// `CommonMark` has a run next to punctuation open or close when its other
+/// neighbour is whitespace or punctuation too, which keeps `**Note:**text`
+/// literal. With `loose`, whitespace alone decides: a run opens when what
+/// follows is not whitespace, and closes when what is before is not. The
+/// word rule of `_` ([`Flank::Bound`][]) is the same in both.
+fn flanks(
+    flank: Flank,
+    loose: bool,
+    before: &CharacterKind,
+    after: &CharacterKind,
+) -> (bool, bool) {
     let space_before = *before == CharacterKind::Whitespace;
     let space_after = *after == CharacterKind::Whitespace;
     let punct_before = *before == CharacterKind::Punctuation;
     let punct_after = *after == CharacterKind::Punctuation;
-    let left = !space_after && (!punct_after || space_before || punct_before);
-    let right = !space_before && (!punct_before || space_after || punct_after);
+    let left = !space_after && (loose || !punct_after || space_before || punct_before);
+    let right = !space_before && (loose || !punct_before || space_after || punct_after);
     match flank {
         Flank::Free => (left, right),
         Flank::Bound => (
@@ -567,6 +578,7 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
     use crate::session::profile::Feature;
     let skip_tilde =
         tokenizer.has_feature(Feature::Strikethrough) || tokenizer.has_feature(Feature::Subscripts);
+    let loose = tokenizer.has_feature(Feature::LooseFlanks);
     let bytes = tokenizer.parse_state.bytes;
     let bounds = match (tokenizer.events.first(), tokenizer.events.last()) {
         (Some(first), Some(last)) => (first.point.index, last.point.index),
@@ -604,7 +616,7 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                     });
                     let before = near(bytes, bounds, start, false, skip_tilde);
                     let after = near(bytes, bounds, exit.point.index, true, skip_tilde);
-                    flanks(spec.flank, &before, &after)
+                    flanks(spec.flank, loose, &before, &after)
                 };
 
                 sequences.push(Sequence {

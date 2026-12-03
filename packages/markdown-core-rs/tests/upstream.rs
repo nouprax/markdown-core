@@ -7,6 +7,7 @@
 //! `UPSTREAM_SHOW=N` prints the first N unexplained differences.
 
 use markdown_core::ast::{Destination, Flow, Kind, Node, Status};
+use markdown_core::session::{DialectProfile, Feature, FeatureSet, ProfileBuilder, Session};
 use std::{collections::BTreeSet, collections::HashMap, env, fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -460,8 +461,20 @@ fn plain(nodes: &[Node], out: &mut String) {
     }
 }
 
-fn render(markdown: &str, filter: bool) -> String {
-    let document = markdown_core::parse(markdown);
+/// The document of `markdown` under `profile`, or as `markdown_core::parse`
+/// reads it.
+fn read(markdown: &str, profile: Option<&DialectProfile>) -> Node {
+    match profile {
+        Some(profile) => Session::open(markdown, profile.clone())
+            .expect("expected a session")
+            .snapshot()
+            .materialize_ast(),
+        None => markdown_core::parse(markdown),
+    }
+}
+
+fn render(markdown: &str, filter: bool, profile: Option<&DialectProfile>) -> String {
+    let document = read(markdown, profile);
     let mut html = Html::new(&document, markdown, filter);
     html.node(&document, false);
     html.cr();
@@ -508,51 +521,129 @@ fn named(root: &Path) -> BTreeSet<(String, usize)> {
     named
 }
 
+/// The examples of `suite` that do not render as the specification says,
+/// with how many there are and how many do.
+fn differences(
+    root: &Path,
+    suite: &str,
+    profile: Option<&DialectProfile>,
+    show: &mut usize,
+    named: &BTreeSet<(String, usize)>,
+) -> (BTreeSet<(String, usize)>, usize, usize) {
+    let text = fs::read_to_string(root.join(format!("specs/upstream/{suite}/spec.txt")))
+        .expect("expected a specification");
+    let mut differ = BTreeSet::new();
+    let mut total = 0;
+    let mut passed = 0;
+    for example in load(&text) {
+        // The GFM text repeats the CommonMark examples; it adds the
+        // examples of its extensions.
+        if suite == "gfm" && example.extension.is_none() {
+            continue;
+        }
+        total += 1;
+        let actual = render(&example.markdown, suite == "gfm", profile);
+        if actual == example.html {
+            passed += 1;
+            continue;
+        }
+        differ.insert((suite.to_string(), example.number));
+        if *show > 0 && !named.contains(&(suite.to_string(), example.number)) {
+            *show -= 1;
+            println!(
+                "--- {suite} example {} (line {})\n{}--- expected\n{}--- actual\n{}",
+                example.number, example.line, example.markdown, example.html, actual
+            );
+        }
+    }
+    (differ, total, passed)
+}
+
+/// A8.1: the core profile reads the upstream examples as the specifications
+/// say, but for the examples a dialect rule names, and each named example
+/// does differ. A session under the core profile reads them the same.
 #[test]
 fn upstream() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let show: usize = env::var("UPSTREAM_SHOW")
+    let mut show: usize = env::var("UPSTREAM_SHOW")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let named = named(&root);
-    let mut differ = BTreeSet::new();
-    let mut shown = 0;
-    let mut report = String::new();
-    for suite in ["commonmark", "gfm"] {
-        let text = fs::read_to_string(root.join(format!("specs/upstream/{suite}/spec.txt")))
-            .expect("expected a specification");
-        let mut total = 0;
-        let mut passed = 0;
-        for example in load(&text) {
-            // The GFM text repeats the CommonMark examples; it adds the
-            // examples of its extensions.
-            if suite == "gfm" && example.extension.is_none() {
-                continue;
-            }
-            total += 1;
-            let actual = render(&example.markdown, suite == "gfm");
-            if actual == example.html {
-                passed += 1;
-                continue;
-            }
-            differ.insert((suite.to_string(), example.number));
-            if shown < show && !named.contains(&(suite.to_string(), example.number)) {
-                shown += 1;
-                println!(
-                    "--- {suite} example {} (line {})\n{}--- expected\n{}--- actual\n{}",
-                    example.number, example.line, example.markdown, example.html, actual
-                );
-            }
+    let core = DialectProfile::core();
+    for profile in [None, Some(&core)] {
+        let mut differ = BTreeSet::new();
+        let mut report = String::new();
+        for suite in ["commonmark", "gfm"] {
+            let (found, total, passed) = differences(&root, suite, profile, &mut show, &named);
+            differ.extend(found);
+            report.push_str(&format!("{passed:>4}/{total:<4} {suite}\n"));
         }
-        report.push_str(&format!("{passed:>4}/{total:<4} {suite}\n"));
+        let unnamed: Vec<_> = differ.difference(&named).collect();
+        let stale: Vec<_> = named.difference(&differ).collect();
+        println!("{report}unexplained: {unnamed:?}\nnamed but matching: {stale:?}");
+        assert!(
+            unnamed.is_empty(),
+            "every difference must be a dialect rule"
+        );
+        assert!(stale.is_empty(), "every named example must still differ");
     }
-    let unnamed: Vec<_> = differ.difference(&named).collect();
-    let stale: Vec<_> = named.difference(&differ).collect();
-    println!("{report}unexplained: {unnamed:?}\nnamed but matching: {stale:?}");
-    assert!(
-        unnamed.is_empty(),
-        "every difference must be a dialect rule"
+}
+
+/// A8.1: the CommonMark profile reads each of the 652 examples of the
+/// CommonMark specification as it says, with no difference to name.
+#[test]
+fn commonmark_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut show: usize = env::var("UPSTREAM_SHOW")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let profile = DialectProfile::commonmark();
+    let (differ, total, passed) = differences(
+        &root,
+        "commonmark",
+        Some(&profile),
+        &mut show,
+        &BTreeSet::new(),
     );
-    assert!(stale.is_empty(), "every named example must still differ");
+    println!("{passed:>4}/{total:<4} commonmark, under the CommonMark profile: {differ:?}");
+    assert_eq!(total, 652);
+    assert!(differ.is_empty(), "the CommonMark profile is CommonMark");
+}
+
+/// A5.2, A5.3: the examples that read otherwise for `LooseFlanks` are
+/// CommonMark examples 352, 354, 368, 369, 380 and 392 and no other: with
+/// the feature off and the rest of the core profile on, those six read as
+/// the specification says, and each other example reads as it does with
+/// the feature on.
+#[test]
+fn loose_flanks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut features = FeatureSet::core();
+    features.remove(Feature::LooseFlanks);
+    let strict = ProfileBuilder::with_features(features)
+        .build()
+        .expect("expected a profile");
+    let core = DialectProfile::core();
+    let mut show = 0;
+    let none = BTreeSet::new();
+    for suite in ["commonmark", "gfm"] {
+        let (loose, _, _) = differences(&root, suite, Some(&core), &mut show, &none);
+        let (firm, _, _) = differences(&root, suite, Some(&strict), &mut show, &none);
+        let mut moved: Vec<usize> = loose
+            .iter()
+            .filter(|one| !firm.contains(one))
+            .chain(firm.iter().filter(|one| !loose.contains(one)))
+            .map(|(_, number)| *number)
+            .collect();
+        moved.sort_unstable();
+        let expected: &[usize] = if suite == "commonmark" {
+            &[352, 354, 368, 369, 380, 392]
+        } else {
+            &[]
+        };
+        assert_eq!(moved, expected, "{suite}");
+        assert!(firm.is_subset(&loose), "{suite}");
+    }
 }
