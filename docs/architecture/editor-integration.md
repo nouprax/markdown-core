@@ -726,15 +726,16 @@ resolved.
 3. **Wire change.** Phase 4 changes the diff message and breaks every binding
    that decodes it, in one coordinated change.
 
-## 10. Decisions for review
+## 10. Decisions
 
-- **D1.** Which punctuation rule `DialectProfile::core()` uses by default:
-  Loose, East Asian only, or strict. Recommended: Loose. It is the only option
-  that fixes the Latin LLM cases as well as CJK, it costs six CommonMark
-  examples (one real nesting change, five literal-to-emphasis), and the
-  CommonMark profile stays strict for anyone who needs spec output.
-- **D2.** Replace the four owner lists with `EditDiff::tiles` and bump the
-  MCB4 diff message, rather than add a fifth list. Recommended: replace,
-  because the lists overlap and AGENTS.md asks to remove superseded paths.
-- **D3.** Land the Rust surface (phases 1–6) before bindings (phase 7).
-  Recommended: yes, so the model settles before three platforms copy it.
+Decided on 2026-12-03:
+
+- **D1. Accepted: Loose.** `DialectProfile::core()` enables `LooseFlanks`. It
+  is the only option that fixes the Latin LLM cases as well as CJK; it costs
+  six CommonMark examples (one real nesting change, five literal-to-emphasis),
+  and `DialectProfile::commonmark()` stays strict for spec output. The `_` word
+  rule stays as CommonMark specifies (§6.1).
+- **D2. Accepted: replace.** The four owner lists are removed in favour of
+  `EditDiff::tiles`, and the MCB4 diff message is bumped in the same change.
+- **D3. Accepted: Rust first.** Phases 1–6 land in the Rust core before the
+  bindings (phase 7).
