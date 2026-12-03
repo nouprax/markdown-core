@@ -51,8 +51,8 @@ fn look(snapshot: &Snapshot, tile: usize) -> Option<Look> {
         node.span = local(node.span, base);
         let mut owned = vec![];
         for child in node.owned_mut() {
-            let bare = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
-            owned.push(core::mem::replace(child, bare));
+            let shell = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+            owned.push(core::mem::replace(child, shell));
         }
         left.extend(owned.into_iter().rev());
         nodes.nodes.push(node);
