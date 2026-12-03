@@ -88,8 +88,15 @@ pub struct Delimiter {
 pub enum TokenOwner {
     Node(u32),                   // pre-order ordinal of a node inside this tile's node list (§4)
     Container(u16),              // depth in the tile's container path: prefixes of an open container
+    Tile,                        // bytes outside every node: blank lines between blocks, leading or
+                                 // trailing whitespace, a whitespace-only document
 }
 ```
+
+`TokenOwner::Tile` exists because full coverage must not depend on the
+canonical AST: the document span ends at its last content (§2.3), and a
+whitespace-only document has no content node at all. Those bytes are `Space`
+tokens owned by their tile, never by a fabricated node.
 
 `TokenOwner::Container(depth)` is deliberate. A quote prefix on line 500
 belongs to a container that opened in an earlier tile; naming that container
@@ -220,14 +227,32 @@ pub struct TileNodes {
 }
 
 pub struct ContainerHead {
-    pub kind: ContainerKind,               // Callout, ListItem, Footnote, Directive, Definition, Table, CodeBlock
+    pub props: ContainerProps,             // typed state the tile needs to render
     pub opener: Option<Bounds>,            // present when this tile opens it
+}
+
+pub enum ContainerProps {
+    Callout { variant: Option<String>, collapsed: Option<bool> },
+    List { flavor: Flavor, start: Option<u64>, delimiter: Option<Delimiter>, tight: bool },
+    ListItem { status: Option<Status> },
+    Table { columns: Vec<Flow> },
+    CodeBlock { info: Option<String>, language: Option<String>, closed: bool },
+    Footnote { label: Option<String> },
+    Directive { name: String },
+    Definition { compact: bool },
 }
 
 impl Snapshot {
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds>; // O(log B)
 }
 ```
+
+`ContainerProps` carries exactly the fields of the matching canonical node
+kind that are not children, so a tile reported with `Cause::Container` (list
+`tight` flipped, table columns realigned, fence closed) can be redrawn from
+`tile_nodes` alone. Properties decided by the whole container (`tight`,
+`columns`, `closed`) come from the block-tree summaries that already compute
+them (`ListRun`, `outer_table_span`, `outer_code_span`), in `O(log B)`.
 
 `TileNodes` is built from `BlockRecord::rel_items` and the tile's hosts only.
 Container spans come from the block-tree summaries (`outer_list_span`,
@@ -422,6 +447,9 @@ middle and end, and inside the deepest container.
 - A1.1 For every fixture, every upstream example and every step of the seeded
   edit fuzzer (20 × 100 in CI, 100 × 500 long run), tile ranges partition
   `[0, len)` and each tile's tokens partition the tile.
+- A1.1a A whitespace-only document, leading blank lines and trailing blank
+  lines produce `Space` tokens owned by `TokenOwner::Tile`, and `Node` ordinals
+  are always valid indexes into `tile_nodes(...).nodes`.
 - A1.2 For every node, its delimiter tokens lie inside its span and outside
   every child's span, and `span = delimiters ∪ children ∪ own Space/Prefix`.
 - A1.3 Every `partner` is symmetric and both ends belong to the same node.
@@ -434,8 +462,14 @@ middle and end, and inside the deepest container.
 
 - A2.1 Completeness and tightness (§4.1) hold at every fuzz step against a
   fresh parse, comparing `tile_nodes` and `tile_tokens` tile by tile.
-- A2.2 Single-character edits in every shape list at most 2 tiles, plus
-  `Container` tiles only when a container property actually changed.
+- A2.2 A single-character edit whose effect is local (it adds, removes or
+  changes no definition, and opens or closes no multi-line construct) lists at
+  most 2 tiles in every shape, plus `Container` tiles only when a container
+  property actually changed. Edits with non-local effects are bounded by A4
+  instead: their tile count equals the tiles whose parse really changed.
+- A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
+  alone reproduces the tile's rendering state from a fresh parse
+  (`ContainerProps` equal), with no whole-document materialization.
 - A2.3 `tile_index_of`, `tile_at_byte`, `container_bounds`, `tile_nodes` pass
   `check-rust-sublinear.mjs` (≤ 1.5× instructions at `4N`) in every shape.
 
@@ -515,8 +549,8 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | --- | --- | --- |
 | 1 | Height-generic `TextStore`, `TextView`, public conversions | A6.2, A6.3, A7.1, A0.* |
 | 2 | Event classification, `MarkState` events in L2, AST joining | A1.1–A1.4, A3.2–A3.3, A0.7 |
-| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes`, `container_bounds` | A1.5, A2.3, A0.5 |
-| 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A4.*, A7.2 |
+| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps`, `container_bounds` | A1.1a, A1.5, A2.3, A0.5 |
+| 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
 | 5 | `Feature::LooseFlanks` | A5.* |
 | 6 | Bindings (Swift, Kotlin, ES) expose tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 per platform |
 
