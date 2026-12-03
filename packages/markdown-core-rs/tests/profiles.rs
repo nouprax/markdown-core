@@ -183,7 +183,7 @@ fn choices_come_to_one_outcome() {
                 assert!(sent.is_null(), "{name}");
                 assert!(!session.is_null(), "{name}");
                 // SAFETY: the session is open.
-                let held = unsafe { &*session };
+                let held = unsafe { session.as_ref() }.expect("expected a session");
                 assert_eq!(
                     held.snapshot().profile().id(),
                     chosen.as_ref().expect("expected a profile").id(),
@@ -216,7 +216,7 @@ fn choices_come_to_one_outcome() {
             Ok(_) => {
                 assert_eq!(sent[8], 2, "{name}");
                 // SAFETY: the session is open.
-                let held = unsafe { &*other };
+                let held = unsafe { other.as_ref() }.expect("expected a session");
                 assert_eq!(
                     held.snapshot().profile().id(),
                     chosen.as_ref().expect("expected a profile").id(),

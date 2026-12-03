@@ -818,7 +818,7 @@ fn held_snapshots_across_the_abi() {
     unsafe {
         let session = ffi::markdown_core_session_open(source.as_ptr(), source.len(), 1);
         let held = ffi::markdown_core_session_snapshot(session);
-        let first = (*session).snapshot();
+        let first = session.as_ref().expect("expected a session").snapshot();
         let text = first.source_text();
         assert_eq!(ffi::markdown_core_snapshot_revision(held), 1);
         assert_eq!(
