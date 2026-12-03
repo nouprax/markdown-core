@@ -135,10 +135,10 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
     );
     assert!(snapshot.tile_nodes(snapshot.tile_count()).is_none());
     assert!(snapshot.tile_tokens(snapshot.tile_count()).is_none());
-    for tile in 0..snapshot.tile_count() {
+    for (tile, owner) in owners.iter().copied().enumerate() {
         let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
         assert_eq!(
-            snapshot.tile_index_of(owners[tile]),
+            snapshot.tile_index_of(owner),
             Some(tile),
             "tile of owner in {source:?}"
         );

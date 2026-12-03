@@ -325,6 +325,13 @@ impl Snapshot {
         Some(Bounds::new(tile_start, tile_start + rec.tile_bytes))
     }
 
+    /// Owner of syntax tile `tile_index`, in `O(log B)`: the inverse of
+    /// [`Snapshot::tile_index_of`].
+    pub fn tile_owner_at(&self, tile_index: usize) -> Option<OwnerId> {
+        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        Some(rec.owner_id)
+    }
+
     /// Shared allocation address of syntax tile `tile_index` in `O(log B)`.
     pub fn shared_tile_addr(&self, tile_index: usize) -> Option<usize> {
         let (_, rec) = self.state.tree.tile_at(tile_index)?;

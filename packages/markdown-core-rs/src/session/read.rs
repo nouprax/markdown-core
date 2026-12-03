@@ -301,7 +301,7 @@ struct Spot {
 
 /// A container head and what the reader keeps of it.
 struct Head {
-    head: ContainerHead,
+    shown: ContainerHead,
     /// The whole container.
     bounds: Bounds,
     /// Its share of the tile.
@@ -329,7 +329,7 @@ impl Plan {
     pub(crate) fn into_nodes(self) -> TileNodes {
         TileNodes {
             bounds: self.bounds,
-            path: self.heads.into_iter().map(|head| head.head).collect(),
+            path: self.heads.into_iter().map(|head| head.shown).collect(),
             nodes: self.nodes,
             roots: self.roots,
             piece: self.piece,
@@ -1187,7 +1187,7 @@ impl Work<'_, '_> {
     ) -> u16 {
         let (props, anchor, attributes, bounds) = fields;
         self.plan.heads.push(Head {
-            head: ContainerHead {
+            shown: ContainerHead {
                 props,
                 anchor,
                 attributes,
@@ -1547,7 +1547,7 @@ impl Work<'_, '_> {
         head.extent = Bounds::new(start, end.max(start));
         head.reach = head.extent;
         self.closed.push(frame);
-        let outer = head.head.outer;
+        let outer = head.shown.outer;
         let member = outer.filter(|outer| !self.plan.heads[usize::from(*outer)].frame);
         if let Some(group) = member {
             self.stretch(group, start, end);
@@ -1623,8 +1623,8 @@ impl Work<'_, '_> {
                 let mut heads = Some(narrow_wide(term.len()));
                 let mut at = from;
                 for (index, nodes) in bodies.iter().enumerate() {
-                    let last = index + 1 == bodies.len();
-                    let end = if last {
+                    let final_one = index + 1 == bodies.len();
+                    let end = if final_one {
                         self.base + node.span.end
                     } else {
                         nodes.last().map_or(at, |node| self.base + node.span.end)
@@ -1732,7 +1732,7 @@ impl Work<'_, '_> {
                 self.root(node, Some(table));
                 self.stretch(table, start, end);
                 let head = &mut self.plan.heads[usize::from(table)];
-                if head.head.opener.is_some() {
+                if head.shown.opener.is_some() {
                     head.bounds = Bounds::new(head.bounds.start, head.bounds.end.max(end));
                 }
                 self.scope().last = Some(table);
@@ -1902,8 +1902,8 @@ impl Work<'_, '_> {
         if let Some(head) = head {
             self.stretch(head, start, end);
             let head = &mut self.plan.heads[usize::from(head)];
-            if head.head.anchor.is_none() {
-                head.head.anchor = Some(id.to_string());
+            if head.shown.anchor.is_none() {
+                head.shown.anchor = Some(id.to_string());
                 head.bounds = Bounds::new(head.bounds.start, head.bounds.end.max(end));
             }
         }
@@ -1920,13 +1920,13 @@ impl Work<'_, '_> {
         let depth = self.scopes.len() - 1;
         if let Some(Group::Table(table)) = self.scope().group {
             let at = usize::from(table);
-            if self.plan.heads[at].head.opener.is_some() {
+            if self.plan.heads[at].shown.opener.is_some() {
                 if self.rec.leaves_table() {
                     if let Some((_, bounds)) = reader.table_at(self.tile, depth) {
                         self.plan.heads[at].bounds = bounds;
-                        self.plan.heads[at].head.anchor = reader.anchor_at(bounds.end, depth);
+                        self.plan.heads[at].shown.anchor = reader.anchor_at(bounds.end, depth);
                     }
-                } else if self.plan.heads[at].head.anchor.is_none() {
+                } else if self.plan.heads[at].shown.anchor.is_none() {
                     let last = self.rec.rel_items.len().saturating_sub(1);
                     let spot = Spot {
                         tile: self.tile,
@@ -1934,7 +1934,7 @@ impl Work<'_, '_> {
                     };
                     if let Some((id, end)) = reader.tail_anchor(spot, depth) {
                         let head = &mut self.plan.heads[at];
-                        head.head.anchor = Some(id);
+                        head.shown.anchor = Some(id);
                         head.bounds = Bounds::new(head.bounds.start, end.max(head.bounds.start));
                     }
                 }
@@ -1943,13 +1943,13 @@ impl Work<'_, '_> {
         // A fenced block that starts here and goes on.
         if let Some(Group::Code(code)) = self.scope().group {
             let at = usize::from(code);
-            if self.plan.heads[at].head.opener.is_some() && self.rec.leaves_code() {
+            if self.plan.heads[at].shown.opener.is_some() && self.rec.leaves_code() {
                 if let Some((props, anchor, attributes, bounds, sealed)) = reader.code_at(self.tile)
                 {
                     let head = &mut self.plan.heads[at];
-                    head.head.props = props;
-                    head.head.anchor = anchor;
-                    head.head.attributes = attributes;
+                    head.shown.props = props;
+                    head.shown.anchor = anchor;
+                    head.shown.attributes = attributes;
                     head.bounds = bounds;
                     head.sealed = sealed;
                 }
@@ -1962,7 +1962,7 @@ impl Work<'_, '_> {
             };
             let head = &self.plan.heads[usize::from(frame)];
             let start = head.extent.start;
-            if let Some(outer) = head.head.outer {
+            if let Some(outer) = head.shown.outer {
                 if !self.plan.heads[usize::from(outer)].frame {
                     self.stretch(outer, start, stop);
                 }
@@ -1970,7 +1970,7 @@ impl Work<'_, '_> {
         }
         // Each opener runs to the first content of its container.
         for at in 0..self.plan.heads.len() {
-            let Some(opener) = self.plan.heads[at].head.opener else {
+            let Some(opener) = self.plan.heads[at].shown.opener else {
                 continue;
             };
             let head = &self.plan.heads[at];
@@ -1985,12 +1985,12 @@ impl Work<'_, '_> {
                 }
             }
             for other in &self.plan.heads {
-                if other.head.outer == Some(narrow(at)) {
+                if other.shown.outer == Some(narrow(at)) {
                     end = end.min(other.extent.start);
                 }
             }
             let start = head.bounds.start;
-            self.plan.heads[at].head.opener = Some(ContainerOpener {
+            self.plan.heads[at].shown.opener = Some(ContainerOpener {
                 bounds: Bounds::new(start, end.max(start)),
                 head_nodes: opener.head_nodes,
             });
@@ -2220,13 +2220,13 @@ impl Reader<'_> {
                         Name::CodeFencedFenceSequence | Name::FormulaSequence if leaf.fence => {
                             inner(|head| {
                                 matches!(
-                                    head.head.props,
+                                    head.shown.props,
                                     ContainerProps::CodeBlock { .. } | ContainerProps::FormulaBlock
                                 )
                             })
                         }
                         Name::DirectiveContainerSequence if leaf.fence => inner(|head| {
-                            matches!(head.head.props, ContainerProps::Directive { .. })
+                            matches!(head.shown.props, ContainerProps::Directive { .. })
                         }),
                         _ => None,
                     };
@@ -2253,7 +2253,7 @@ impl Reader<'_> {
             while to + 1 < members.len() && members[to + 1].0 == unit {
                 to += 1;
             }
-            let (first, last) = (members[from].1, members[to].1);
+            let (first, close) = (members[from].1, members[to].1);
             if from == to || unit == 0 {
                 // A lone fence opened a block that nothing closes.
                 for (_, at) in &members[from..=to] {
@@ -2268,9 +2268,9 @@ impl Reader<'_> {
                 tokens[first].class = mark(
                     MarkRole::Open,
                     MarkState::Paired,
-                    Some(Partner::Local(narrow_wide(last))),
+                    Some(Partner::Local(narrow_wide(close))),
                 );
-                tokens[last].class = mark(
+                tokens[close].class = mark(
                     MarkRole::Close,
                     MarkState::Paired,
                     Some(Partner::Local(narrow_wide(first))),
@@ -2289,12 +2289,12 @@ impl Reader<'_> {
             while to + 1 < fences.len() && fences[to + 1].0 == head {
                 to += 1;
             }
-            let (first, last) = (fences[from].1, fences[to].1);
+            let (first, close) = (fences[from].1, fences[to].1);
             let found = &plan.heads[usize::from(head)];
             tokens[first].owner = TokenOwner::Container(head);
-            tokens[last].owner = TokenOwner::Container(head);
+            tokens[close].owner = TokenOwner::Container(head);
             if from == to {
-                let role = if found.head.opener.is_some() {
+                let role = if found.shown.opener.is_some() {
                     MarkRole::Open
                 } else {
                     MarkRole::Close
@@ -2308,9 +2308,9 @@ impl Reader<'_> {
                 tokens[first].class = mark(
                     MarkRole::Open,
                     MarkState::Paired,
-                    Some(Partner::Local(narrow_wide(last))),
+                    Some(Partner::Local(narrow_wide(close))),
                 );
-                tokens[last].class = mark(
+                tokens[close].class = mark(
                     MarkRole::Close,
                     MarkState::Paired,
                     Some(Partner::Local(narrow_wide(first))),
@@ -2339,7 +2339,7 @@ impl Reader<'_> {
                 };
                 let (other, _, _) = self.tree.tile_at_byte(at)?;
                 let (far, list) = self.read(other)?;
-                let sort = core::mem::discriminant(&head.head.props);
+                let sort = core::mem::discriminant(&head.shown.props);
                 list.iter()
                     .position(|token| match token.class {
                         Class::Delimiter(Mark {
@@ -2350,7 +2350,7 @@ impl Reader<'_> {
                             let mate = &far.heads[usize::from(at)];
                             role != found.role
                                 && mate.bounds == head.bounds
-                                && core::mem::discriminant(&mate.head.props) == sort
+                                && core::mem::discriminant(&mate.shown.props) == sort
                         }
                         _ => false,
                     })

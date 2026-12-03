@@ -186,6 +186,29 @@ const CASES: &[Case] = &[
         doc.push_str(tail);
         (doc, Edit::replace(pos, pos + 8, "/url-two"))
     }),
+    ("cjk-paragraphs", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 64);
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!("段落 {idx:05} 包含**确定**的中文文本。"));
+        }
+        let needle = format!("段落 {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle paragraph");
+        (doc, Edit::replace(pos + 7, pos + 12, "XXXXX"))
+    }),
+    ("formula-block", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        doc.push_str("$$\n");
+        for idx in 0..n {
+            doc.push_str(&format!("x_{{{idx:05}}} + {idx} \\\\\n"));
+        }
+        doc.push_str("$$\n");
+        let needle = format!("x_{{{:05}}}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle formula line");
+        (doc, Edit::replace(pos + 3, pos + 8, "XXXXX"))
+    }),
     ("long-paragraph", 1_000, |n| {
         let mut doc = String::with_capacity(n * 40);
         for idx in 0..n {
@@ -218,6 +241,58 @@ const CASES: &[Case] = &[
 /// own (`docs/architecture/editor-integration.md` §9, risk 1). The gate
 /// reports them and does not fail on them.
 const OPEN: &[&str] = &["long-paragraph", "wide-table"];
+
+/// Shapes whose one edit is not in the text of a block: they are edited
+/// where they say alone, not at the start and the end too.
+const FIXED: &[&str] = &[
+    "nested-list-tight-flip",
+    "table-align-flip",
+    "remote-reference",
+];
+
+/// The shape of 16 edits spread over a document in one transaction.
+const BATCH: (&str, usize) = ("batch", 1_000);
+
+/// The edit of `source` at `place`: `middle` is `edit`, and `start` and
+/// `end` replace a digit of the first and the last number of the document.
+fn edit_at(source: &str, edit: Edit, place: &str) -> Edit {
+    let bytes = source.as_bytes();
+    let number = |at: usize| bytes[at..].iter().take(5).all(u8::is_ascii_digit);
+    let at = match place {
+        "start" => (0..bytes.len() - 5).find(|at| number(*at)),
+        "end" => (0..bytes.len() - 5).rev().find(|at| number(*at)),
+        _ => return edit,
+    };
+    let at = at.expect("expected a number");
+    Edit::replace(at, at + 1, "X")
+}
+
+/// Every reader of the tile at byte `at`: what is counted.
+#[inline(never)]
+fn run_read(snapshot: &Snapshot, at: usize) -> usize {
+    let tile = snapshot
+        .tile_at_byte(black_box(at))
+        .expect("expected a tile");
+    let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+    let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+    let mut sum = nodes.nodes.len() + tokens.len();
+    for depth in 0..nodes.path.len() {
+        let bounds = snapshot
+            .container_bounds(tile, u16::try_from(depth).expect("expected a depth"))
+            .expect("expected a container");
+        sum += bounds.end - bounds.start;
+    }
+    for index in 0..tokens.len() {
+        if let Some((far, _)) =
+            snapshot.partner_of(tile, u32::try_from(index).expect("expected a token"))
+        {
+            sum += far;
+        }
+    }
+    let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
+    sum += snapshot.tile_index_of(owner).expect("expected a tile");
+    black_box(sum)
+}
 
 /// Text-layer shapes: base sizes in bytes.
 const TEXT_CASES: &[(&str, usize)] = &[
@@ -280,12 +355,19 @@ fn main() {
     match arguments.as_slice() {
         [] => {
             for (name, size, _) in CASES {
-                if OPEN.contains(name) {
-                    println!("{name} {size} open");
-                } else {
-                    println!("{name} {size}");
+                let open = if OPEN.contains(name) { " open" } else { "" };
+                println!("{name} {size}{open}");
+                if !FIXED.contains(name) {
+                    println!("{name}@start {size}{open}");
+                    println!("{name}@end {size}{open}");
+                    // The readers cost the tile, which in an open shape is
+                    // the document: `examples/linear.rs` holds those.
+                    if open.is_empty() {
+                        println!("read:{name} {size}");
+                    }
                 }
             }
+            println!("{} {}", BATCH.0, BATCH.1);
             for (name, size) in TEXT_CASES {
                 println!("{name} {size}");
             }
@@ -301,19 +383,50 @@ fn main() {
             let out = run_text(black_box(&store), black_box(&edit));
             drop(black_box(out));
         }
+        [name, size] if name == BATCH.0 => {
+            let size: usize = size.parse().expect("expected a size");
+            let (source, _) = (CASES[0].2)(size);
+            let edits: Vec<Edit> = (0..16)
+                .map(|step| {
+                    let needle = format!("Paragraph {:05}", size / 16 * step);
+                    let at = source.find(&needle).expect("expected a paragraph");
+                    Edit::replace(at, at + 15, "Paragraph XXXXX")
+                })
+                .collect();
+            let mut session =
+                Session::open(&source, DialectProfile::core()).expect("expected open session");
+            let out = run(black_box(&mut session), black_box(&edits));
+            drop(black_box(out));
+        }
         [name, size] => {
+            let (read, name) = match name.strip_prefix("read:") {
+                Some(name) => (true, name),
+                None => (false, name.as_str()),
+            };
+            let (name, place) = name.split_once('@').unwrap_or((name, "middle"));
             let (_, _, builder) = CASES
                 .iter()
-                .find(|(each, _, _)| each == name)
+                .find(|(each, _, _)| *each == name)
                 .expect("expected a shape");
             let (source, edit) = builder(size.parse().expect("expected a size"));
             let mut session =
                 Session::open(&source, DialectProfile::core()).expect("expected open session");
-            let out = run(
-                black_box(&mut session),
-                black_box(std::slice::from_ref(&edit)),
-            );
-            drop(black_box(out));
+            if read {
+                let snapshot = session.snapshot();
+                let mut sum = 0;
+                for place in ["start", "middle", "end"] {
+                    let at = edit_at(&source, edit.clone(), place).range.start;
+                    sum += run_read(black_box(&snapshot), at);
+                }
+                black_box(sum);
+            } else {
+                let edit = edit_at(&source, edit, place);
+                let out = run(
+                    black_box(&mut session),
+                    black_box(std::slice::from_ref(&edit)),
+                );
+                drop(black_box(out));
+            }
         }
         _ => panic!("expected no arguments, or a shape and a size"),
     }
