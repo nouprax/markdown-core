@@ -6,6 +6,11 @@
 // A linear `O(N)` scan would cost ~4x at `4 * N`; more than `LIMIT` (1.5x)
 // fails.
 //
+// A shape the example lists as `open` is one whose single tile grows with the
+// size (`long-paragraph`, `wide-table`): an inline host is read again in full
+// until hosts have checkpoints of their own (`editor-integration.md` §9, risk
+// 1). Such a shape is measured and reported as `open`, and does not fail.
+//
 // `node scripts/correctness/check-rust-sublinear.mjs [shape...]`
 import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -30,7 +35,7 @@ const shapes = execFileSync(binary, { encoding: "utf8" })
     .trim()
     .split("\n")
     .map((line) => line.split(" "))
-    .map(([name, size]) => ({ name, size: Number(size) }))
+    .map(([name, size, open]) => ({ name, size: Number(size), open: open === "open" }))
     .filter(({ name }) => only.size === 0 || only.has(name));
 const scratch = mkdtempSync(join(tmpdir(), "sublinear-"));
 
@@ -72,14 +77,14 @@ await Promise.all(
 rmSync(scratch, { recursive: true, force: true });
 
 let failed = 0;
-for (const { name, size } of shapes) {
+for (const { name, size, open } of shapes) {
     const small = counts.get(`${name} ${size}`);
     const wide = counts.get(`${name} ${4 * size}`);
     const ratio = wide / small;
     const over = ratio > LIMIT;
-    if (over) failed += 1;
+    if (over && !open) failed += 1;
     console.log(
-        `${over ? "FAIL" : "ok  "} ${name.padEnd(24)} ${String(small).padStart(10)} Ir at ${size}, ` +
+        `${over ? (open ? "open" : "FAIL") : "ok  "} ${name.padEnd(24)} ${String(small).padStart(10)} Ir at ${size}, ` +
             `${String(wide).padStart(10)} at ${4 * size}: ${ratio.toFixed(2)}x`
     );
 }

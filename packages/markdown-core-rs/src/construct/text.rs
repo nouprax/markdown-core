@@ -36,6 +36,7 @@ use crate::construct::{
     label_start_footnote, label_start_image, label_start_link, label_start_note, parts, raw_text,
     topic,
 };
+use crate::event::{Event, Inline, Kind, Name, Role};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -173,7 +174,78 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     }
 
     tokenizer.map.consume(&mut tokenizer.events);
+    split_marks(tokenizer);
     None
+}
+
+/// Split the data at the markers recorded in it, so that each marker that
+/// is text is an event of its own, whose name tells what it could have
+/// been. A marker that is not whole in one data event, or is in a literal
+/// autolink, is in a construct that formed over it, and is none.
+fn split_marks(tokenizer: &mut Tokenizer) {
+    let marks = std::mem::take(&mut tokenizer.marks);
+    if marks.is_empty() {
+        return;
+    }
+    let bytes = tokenizer.parse_state.bytes;
+    let mut index = 0;
+    // How many literal autolinks are open: their text is an address.
+    let mut literals = 0usize;
+    while index + 1 < tokenizer.events.len() {
+        let enter = &tokenizer.events[index];
+        if enter.name.role() == Role::Inline(Inline::Literal) {
+            if enter.kind == Kind::Enter {
+                literals += 1;
+            } else {
+                literals -= 1;
+            }
+        }
+        if enter.kind != Kind::Enter || enter.name != Name::Data || literals > 0 {
+            index += 1;
+            continue;
+        }
+        let start = enter.point.index;
+        let end = tokenizer.events[index + 1].point.index;
+        let mut pieces = vec![];
+        let mut point = enter.point.clone();
+        for (&from, &(to, name)) in marks.range(start..end) {
+            if to > end || from < point.index {
+                continue;
+            }
+            if from > point.index {
+                let next = point.shift_to(bytes, from);
+                pieces.push((Name::Data, point, next.clone()));
+                point = next;
+            }
+            let next = point.shift_to(bytes, to);
+            pieces.push((name, point, next.clone()));
+            point = next;
+        }
+        if !pieces.is_empty() {
+            if point.index < end {
+                let last = tokenizer.events[index + 1].point.clone();
+                pieces.push((Name::Data, point, last));
+            }
+            let mut list = Vec::with_capacity(pieces.len() * 2);
+            for (name, from, to) in pieces {
+                list.push(Event {
+                    kind: Kind::Enter,
+                    name,
+                    point: from,
+                    link: None,
+                });
+                list.push(Event {
+                    kind: Kind::Exit,
+                    name,
+                    point: to,
+                    link: None,
+                });
+            }
+            tokenizer.map.add(index, 2, list);
+        }
+        index += 2;
+    }
+    tokenizer.map.consume(&mut tokenizer.events);
 }
 
 /// Steps of this construct.
@@ -194,5 +266,162 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Before => before(tokenizer),
         Step::BeforeData => before_data(tokenizer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::event::{Kind, Name, Sort};
+    use crate::parser::parse;
+    use std::path::Path;
+
+    /// The leaves of the events of `source`: where each starts and ends,
+    /// and its name.
+    fn leaves(source: &str) -> Vec<(usize, usize, Name)> {
+        let (events, _) = parse(source);
+        let mut list = vec![];
+        for pair in events.windows(2) {
+            if pair[0].kind == Kind::Enter
+                && pair[1].kind == Kind::Exit
+                && pair[0].name == pair[1].name
+                && pair[0].point.index < pair[1].point.index
+            {
+                list.push((pair[0].point.index, pair[1].point.index, pair[0].name));
+            }
+        }
+        list
+    }
+
+    /// The markers of `source` that are text, and what each could have been.
+    fn marks(source: &str) -> Vec<(&str, Sort)> {
+        leaves(source)
+            .into_iter()
+            .filter(|leaf| {
+                matches!(
+                    leaf.2.sort(),
+                    Sort::Literal
+                        | Sort::Unclosed
+                        | Sort::UnclosedInner
+                        | Sort::Unmatched
+                        | Sort::UnresolvedOpen
+                        | Sort::UnresolvedClose
+                )
+            })
+            .map(|leaf| (&source[leaf.0..leaf.1], leaf.2.sort()))
+            .collect()
+    }
+
+    /// Each byte is in one leaf event, and each leaf has the sort of a leaf:
+    /// checked on the text of the shared fixtures, cut at their separators.
+    #[test]
+    fn leaves_partition_the_source() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/fixtures");
+        let mut sources = 0;
+        for item in std::fs::read_dir(root).expect("expected the fixtures") {
+            let path = item.expect("expected a fixture").path();
+            let text = std::fs::read_to_string(&path).expect("expected text");
+            for source in text.split("\n.\n") {
+                let mut at = 0;
+                for (start, end, name) in leaves(source) {
+                    assert_eq!(
+                        start,
+                        at,
+                        "{}: a leaf at {at} of {source:?}",
+                        path.display()
+                    );
+                    assert!(
+                        !matches!(name.sort(), Sort::Whole | Sort::Part),
+                        "{}: {name:?} is a leaf at {at} of {source:?}",
+                        path.display()
+                    );
+                    at = end;
+                }
+                assert_eq!(
+                    at,
+                    source.len(),
+                    "{}: the end of {source:?}",
+                    path.display()
+                );
+                sources += 1;
+            }
+        }
+        assert!(sources > 4000, "expected the fixtures, found {sources}");
+    }
+
+    #[test]
+    fn markers_tell_their_state() {
+        use Sort::{Literal, Unclosed, UnclosedInner, Unmatched, UnresolvedClose, UnresolvedOpen};
+        let cases: &[(&str, &[(&str, Sort)])] = &[
+            // The end of the text stopped the construct.
+            ("a **b", &[("**", Unclosed)]),
+            ("a ~~b", &[("~~", Unclosed)]),
+            ("a ==b", &[("==", Unclosed)]),
+            ("a `x", &[("`", Unclosed)]),
+            ("a `` `x`", &[("``", Unclosed)]),
+            ("a $x", &[("$", Unclosed)]),
+            ("a %%x", &[("%%", Unclosed)]),
+            ("a <https://x", &[("<", Unclosed)]),
+            ("a <b c", &[("<", Unclosed)]),
+            ("a &amp", &[("&", Unclosed)]),
+            ("a [l", &[("[", Unclosed)]),
+            ("a ![l", &[("![", Unclosed)]),
+            ("a ^[n", &[("^[", Unclosed)]),
+            ("a [^n", &[("[", Unclosed), ("^", Unclosed)]),
+            ("a [[x", &[("[", Unclosed), ("[", Unclosed)]),
+            ("a [l](u", &[("[", Unclosed), ("](", UnclosedInner)]),
+            ("a ![l](u", &[("![", Unclosed), ("](", UnclosedInner)]),
+            ("a [l](u \"t", &[("[", Unclosed), ("](", UnclosedInner)]),
+            (
+                "a [x][r",
+                &[("[", Unclosed), ("]", UnclosedInner), ("[", Unclosed)],
+            ),
+            ("a [x]{.c", &[("[", Unclosed), ("]", UnclosedInner)]),
+            // A closer with no partner.
+            ("b** c", &[("**", Unmatched)]),
+            ("**a** b**", &[("**", Unmatched)]),
+            ("a ] b", &[("]", Unmatched)]),
+            // Balanced brackets that resolve to nothing.
+            ("a [l]", &[("[", UnresolvedOpen), ("]", UnresolvedClose)]),
+            ("a [l] b", &[("[", UnresolvedOpen), ("]", UnresolvedClose)]),
+            // A byte refused the construct: the last one counts as an
+            // earlier one does.
+            (
+                "[x](u \"t\"x",
+                &[
+                    ("[", UnresolvedOpen),
+                    ("]", UnresolvedClose),
+                    ("(", Literal),
+                ],
+            ),
+            (
+                "[x](u v) w",
+                &[
+                    ("[", UnresolvedOpen),
+                    ("]", UnresolvedClose),
+                    ("(", Literal),
+                ],
+            ),
+            ("a ** b", &[("**", Literal)]),
+            ("a \\* b", &[("*", Literal)]),
+            ("a < b", &[("<", Literal)]),
+            ("AT&T b", &[("&", Literal)]),
+            ("a ` b\n\nc", &[("`", Unclosed)]),
+            ("x_y_", &[("_", Literal), ("_", Unmatched)]),
+            // What formed has no marker that is text.
+            ("a **b** `c` [l](u) <https://x> $x$ &amp;", &[]),
+            ("a *b* *c", &[("*", Unclosed)]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(&marks(source), expected, "{source:?}");
+        }
+    }
+
+    /// A second opener in text a scan found barren misses as the first did.
+    #[test]
+    fn scans_keep_their_miss() {
+        assert_eq!(
+            marks("a $x b $z"),
+            [("$", Sort::Unclosed), ("$", Sort::Unclosed)]
+        );
     }
 }

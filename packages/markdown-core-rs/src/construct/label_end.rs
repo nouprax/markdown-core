@@ -185,7 +185,7 @@ use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Shut, Tokenizer};
+use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Miss, Shut, Tokenizer};
 use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
@@ -240,6 +240,9 @@ fn start(tokenizer: &mut Tokenizer) -> State {
             tokenizer.exit(Name::LabelEnd);
             return State::Next(StateName::LabelEnd(Step::After { end }));
         }
+        // A `]` that no start is open for could close, with no partner.
+        let at = tokenizer.point.index;
+        tokenizer.mark(at, at + 1, Name::MarkerUnmatched);
     }
 
     State::Nok
@@ -698,6 +701,26 @@ fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
 fn nok(tokenizer: &mut Tokenizer) -> State {
     let start = tokenizer.labels.starts.pop().unwrap();
     let (end, byte) = tokenizer.labels.close;
+    // What followed the `]` and did not form, a resource or a reference,
+    // tells what the brackets are: unclosed where the end of the text
+    // stopped it, and else balanced brackets that resolve to nothing.
+    let missed = tokenizer.missed.filter(|missed| missed.start == byte + 1);
+    let resource = tokenizer.parse_state.bytes.get(byte + 1) == Some(&b'(');
+    let (from, to) = start_bounds(&tokenizer.events, &start);
+    if missed.is_some_and(|missed| missed.miss == Miss::Exhausted) {
+        tokenizer.mark(from, to, Name::MarkerUnclosed);
+        tokenizer.mark(
+            byte,
+            byte + 1 + usize::from(resource),
+            Name::MarkerUnclosedInner,
+        );
+    } else {
+        tokenizer.mark(from, to, Name::MarkerUnresolvedOpen);
+        tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
+        if resource && missed.is_some() {
+            tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
+        }
+    }
     tokenizer.labels.shut.push(Shut {
         start: start.start.0,
         end,
@@ -953,12 +976,13 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut labels = tokenizer.labels.pairs.split_off(0);
     let dropped = settle(tokenizer, &mut labels);
     insert_labels(tokenizer, &labels);
-    mark_as_data(tokenizer, &dropped);
-    // Handle loose starts.
+    mark_as_data(tokenizer, &dropped, Some(Name::MarkerUnresolvedOpen));
+    // Handle loose starts: one that no `]` followed is unclosed, and what
+    // one that a `]` followed is was recorded at that `]`.
     let starts = tokenizer.labels.starts.split_off(0);
-    mark_as_data(tokenizer, &starts);
+    mark_as_data(tokenizer, &starts, Some(Name::MarkerUnclosed));
     let starts = tokenizer.labels.loose.split_off(0);
-    mark_as_data(tokenizer, &starts);
+    mark_as_data(tokenizer, &starts, None);
     tokenizer.labels.shut.clear();
 
     tokenizer.map.consume(&mut tokenizer.events);
@@ -1177,11 +1201,33 @@ fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label]) {
     }
 }
 
-/// Remove loose label starts.
-fn mark_as_data(tokenizer: &mut Tokenizer, events: &[LabelStart]) {
+/// The bytes of a label start that are text when it is loose: all of it,
+/// but the caret of a footnote start, which is attention.
+fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
+    let caret = events[start.start.0].name == Name::FootnoteCallLabel;
+    let exit = if caret {
+        start.start.1 - 2
+    } else {
+        start.start.1
+    };
+    (events[start.start.0].point.index, events[exit].point.index)
+}
+
+/// Remove loose label starts, which are markers with the state `state`
+/// where that was not recorded before.
+fn mark_as_data(tokenizer: &mut Tokenizer, events: &[LabelStart], state: Option<Name>) {
     let mut index = 0;
 
     while index < events.len() {
+        if let Some(name) = state {
+            let (from, to) = start_bounds(&tokenizer.events, &events[index]);
+            let name = if tokenizer.parse_state.bytes[from] == b']' {
+                Name::MarkerUnresolvedClose
+            } else {
+                name
+            };
+            tokenizer.mark(from, to, name);
+        }
         let data_enter_index = events[index].start.0;
         let data_exit_index = events[index].start.1;
         // The caret of a footnote start is text, where it may be attention.

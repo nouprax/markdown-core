@@ -10,7 +10,7 @@ use crate::choice::List;
 use crate::event::{Kind, Name};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Miss, Tokenizer};
 
 fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
     list.choice().marks(byte)
@@ -31,6 +31,7 @@ fn start(tokenizer: &mut Tokenizer, list: List) -> State {
     // At a byte that can start a construct, none did: eat it as data.
     if let Some(byte) = tokenizer.current {
         if marks_token(tokenizer, list, byte) {
+            note(tokenizer, list, byte);
             tokenizer.enter(Name::Data);
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));
@@ -38,6 +39,22 @@ fn start(tokenizer: &mut Tokenizer, list: List) -> State {
     }
 
     State::Redo(StateName::Data(Step::AtBreak { list }))
+}
+
+/// Record what the marker byte here, which starts no construct, is: the
+/// opener of a construct that the end of the text stopped, or a byte that
+/// was refused.
+fn note(tokenizer: &mut Tokenizer, list: List, byte: u8) {
+    let at = tokenizer.point.index;
+    if list != List::Text || !byte.is_ascii_punctuation() || tokenizer.marked(at) {
+        return;
+    }
+    match tokenizer.missed.filter(|missed| missed.start == at) {
+        Some(missed) if missed.miss == Miss::Exhausted => {
+            tokenizer.mark(at, missed.end, Name::MarkerUnclosed);
+        }
+        _ => tokenizer.mark(at, at + 1, Name::MarkerLiteral),
+    }
 }
 
 /// Before something.

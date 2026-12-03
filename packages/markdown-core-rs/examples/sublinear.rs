@@ -186,7 +186,38 @@ const CASES: &[Case] = &[
         doc.push_str(tail);
         (doc, Edit::replace(pos, pos + 8, "/url-two"))
     }),
+    ("long-paragraph", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 40);
+        for idx in 0..n {
+            doc.push_str(&format!("line {idx:05} of one *long* paragraph\n"));
+        }
+        let needle = format!("line {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle line");
+        (doc, Edit::replace(pos, pos + 10, "line XXXXX"))
+    }),
+    ("wide-table", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 24);
+        for row in ["h", "-", "c"] {
+            for idx in 0..n {
+                doc.push_str(&if row == "-" {
+                    "| - ".to_string()
+                } else {
+                    format!("| {row}{idx:05} ")
+                });
+            }
+            doc.push_str("|\n");
+        }
+        let needle = format!("c{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle cell");
+        (doc, Edit::replace(pos, pos + 6, "cXXXXX"))
+    }),
 ];
+
+/// Shapes whose one tile grows with the size: an inline host is read again
+/// in full, so these cost its size until hosts have checkpoints of their
+/// own (`docs/architecture/editor-integration.md` §9, risk 1). The gate
+/// reports them and does not fail on them.
+const OPEN: &[&str] = &["long-paragraph", "wide-table"];
 
 /// Text-layer shapes: base sizes in bytes.
 const TEXT_CASES: &[(&str, usize)] = &[
@@ -249,7 +280,11 @@ fn main() {
     match arguments.as_slice() {
         [] => {
             for (name, size, _) in CASES {
-                println!("{name} {size}");
+                if OPEN.contains(name) {
+                    println!("{name} {size} open");
+                } else {
+                    println!("{name} {size}");
+                }
             }
             for (name, size) in TEXT_CASES {
                 println!("{name} {size}");

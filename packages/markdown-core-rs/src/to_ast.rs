@@ -1537,7 +1537,7 @@ impl<'a> Compiler<'a> {
                     if self.script > 0 {
                         self.script_spaces(index, after_data, &mut literal, &mut draft);
                     }
-                    if name == Name::Data {
+                    if name.role() == Role::Inline(Inline::Data) {
                         data_end = Some(self.end(index));
                     }
                     push_text(
@@ -2034,7 +2034,7 @@ impl<'a> Compiler<'a> {
                 literal.replace_range(..1, "\u{a0}");
             }
         }
-        if self.name(index) == Name::Data {
+        if self.name(index).role() == Role::Inline(Inline::Data) {
             *literal = literal.replace("\\ ", "\u{a0}");
         }
     }

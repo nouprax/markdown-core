@@ -8,7 +8,7 @@
 //!
 //! [`attempt`]: Tokenizer::attempt
 
-use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
+use crate::event::{Event, Kind, Link, Name, Point, Sort, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
 use crate::session::index::DefKey;
@@ -271,6 +271,30 @@ struct Spot {
     line_start: Point,
 }
 
+/// Whether a construct that did not form could still have: the one rule
+/// that tells an unclosed marker from literal text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Miss {
+    /// The input ended while the construct could still complete.
+    Exhausted,
+    /// The byte at `at` made completion impossible.
+    Refused {
+        /// Index of that byte.
+        at: usize,
+    },
+}
+
+/// The construct tried last that did not form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Missed {
+    /// Where it started.
+    pub start: usize,
+    /// Where its opener ends.
+    pub end: usize,
+    /// Whether it could still have formed.
+    pub miss: Miss,
+}
+
 /// Container state of the document tokenizer.
 #[derive(Debug, Default)]
 pub struct Document<'a> {
@@ -408,6 +432,14 @@ pub struct Tokenizer<'a> {
     pub seen: usize,
     /// Count of definition lookups this tokenizer made.
     pub lookups: usize,
+    /// Markers that are text, by where they start: where they end and the
+    /// name that tells what they could have been. Text is split at them
+    /// once it is resolved.
+    pub marks: BTreeMap<usize, (usize, Name)>,
+    /// The construct tried last, at the furthest start, that did not form.
+    pub missed: Option<Missed>,
+    /// Why the `State::Nok` that is passed on now was returned.
+    miss: Option<Miss>,
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -445,7 +477,7 @@ pub struct Tokenizer<'a> {
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
     /// a stretch once, not once per start in it.
-    barren: BTreeMap<u16, (usize, usize)>,
+    barren: BTreeMap<u16, (usize, usize, Miss)>,
     /// Where the scan of the construct that uses `barren` started.
     scan: usize,
     /// The last run of spaces and tabs [`Tokenizer::blank`][] read: where
@@ -483,6 +515,9 @@ impl<'a> Tokenizer<'a> {
             failed_bytes: 0,
             seen: 0,
             lookups: 0,
+            marks: BTreeMap::new(),
+            missed: None,
+            miss: None,
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -550,12 +585,84 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Start a scan for `key` here: whether it finds none, as a scan for it
-    /// from here or earlier that stopped past here did.
+    /// from here or earlier that stopped past here did. The `State::Nok`
+    /// returned for it then misses as that scan did.
     pub fn scan(&mut self, key: u16) -> bool {
         self.scan = self.point.index;
-        self.barren
+        let known = self
+            .barren
             .get(&key)
-            .is_some_and(|(from, to)| *from <= self.point.index && self.point.index < *to)
+            .filter(|(from, to, _)| *from <= self.point.index && self.point.index < *to)
+            .map(|(_, _, miss)| *miss);
+        if let Some(miss) = known {
+            self.miss = Some(miss);
+        }
+        known.is_some()
+    }
+
+    /// Record that the bytes `start..end` are a marker that is text.
+    pub fn mark(&mut self, start: usize, end: usize, name: Name) {
+        if start < end {
+            self.marks.insert(start, (end, name));
+        }
+    }
+
+    /// Whether the byte at `index` is in a recorded marker.
+    pub fn marked(&self, index: usize) -> bool {
+        self.marks
+            .range(..=index)
+            .next_back()
+            .is_some_and(|(_, (end, _))| index < *end)
+    }
+
+    /// Why a state returned `State::Nok`: the input ended, or the current
+    /// byte refused. What a failed check or scan found before stands.
+    fn miss_here(&mut self) {
+        if self.miss.is_none() {
+            self.miss = Some(if self.consumed {
+                Miss::Refused {
+                    at: self.point.index.saturating_sub(1),
+                }
+            } else if self.current.is_none() {
+                Miss::Exhausted
+            } else {
+                Miss::Refused {
+                    at: self.point.index,
+                }
+            });
+        }
+    }
+
+    /// Record the attempt from `spot` that is undone: where its opener
+    /// ends, and whether it could still have formed. Of the attempts at one
+    /// start, one that the end of the input stopped stands.
+    fn miss_from(&mut self, spot: &Spot) {
+        // The reason stands for the state that goes on from here, when it
+        // returns `State::Nok` at once.
+        let Some(miss) = self.miss else {
+            return;
+        };
+        let start = spot.point.index;
+        if self
+            .missed
+            .is_some_and(|known| known.start == start && known.miss == Miss::Exhausted)
+        {
+            return;
+        }
+        let mut end = start + 1;
+        let mut index = spot.events_len;
+        while index + 1 < self.events.len() && self.events[index].point.index == start {
+            let event = &self.events[index];
+            let next = &self.events[index + 1];
+            if next.kind == Kind::Exit && next.name == event.name {
+                if event.name.sort() == Sort::Delimiter {
+                    end = next.point.index.max(end);
+                }
+                break;
+            }
+            index += 1;
+        }
+        self.missed = Some(Missed { start, end, miss });
     }
 
     /// Whether the rest of the line is blank: spaces and tabs, then a line
@@ -585,20 +692,35 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// After a state returned `state`: a `State::Nok` misses for a reason,
+    /// and what goes on does not miss.
+    fn settle(&mut self, state: &State) {
+        match state {
+            State::Nok => self.miss_here(),
+            State::Ok => {}
+            State::Next(_) | State::Redo(_) => self.miss = None,
+        }
+    }
+
     /// Whether a check is open, so that what is read now is undone.
     pub fn tentative(&self) -> bool {
         self.checks > 0
     }
 
     /// The scan for `key` found none, here: a scan for it from where it
-    /// started up to here finds none too.
+    /// started up to here finds none too, for the same reason.
     pub fn barren(&mut self, key: u16) {
         let to = self.point.index;
         let from = match self.barren.get(&key) {
-            Some((from, end)) if *end == to => (*from).min(self.scan),
+            Some((from, end, _)) if *end == to => (*from).min(self.scan),
             _ => self.scan,
         };
-        self.barren.insert(key, (from, to));
+        let miss = if self.current.is_none() {
+            Miss::Exhausted
+        } else {
+            Miss::Refused { at: to }
+        };
+        self.barren.insert(key, (from, to, miss));
     }
 
     /// Register a resolver.
@@ -982,6 +1104,7 @@ fn push_steps(
                             if attempt.kind == AttemptKind::Attempt && state == State::Nok {
                                 tokenizer.failed_bytes +=
                                     tokenizer.point.index.saturating_sub(spot.point.index);
+                                tokenizer.miss_from(&spot);
                             }
                             tokenizer.free(spot);
                         }
@@ -1023,10 +1146,12 @@ fn push_steps(
 
                     tokenizer.expect(byte);
                     state = call(tokenizer, name);
+                    tokenizer.settle(&state);
                 }
             }
             State::Redo(name) => {
                 state = call(tokenizer, name);
+                tokenizer.settle(&state);
             }
         }
     }

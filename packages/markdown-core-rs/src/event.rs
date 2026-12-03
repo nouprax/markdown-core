@@ -3943,6 +3943,52 @@ pub enum Name {
     ///     ^ ^ ^
     /// ```
     ThematicBreakSequence,
+    /// A marker that could open a construct whose attempt reached the end
+    /// of its text with no byte to refuse it.
+    ///
+    /// ```markdown
+    /// > | a **b
+    ///       ^^
+    /// ```
+    MarkerUnclosed,
+    /// A marker inside a construct that reached the end of its text with no
+    /// byte to refuse it.
+    ///
+    /// ```markdown
+    /// > | a [b](c
+    ///         ^^
+    /// ```
+    MarkerUnclosedInner,
+    /// A marker that could close a construct and found no partner.
+    ///
+    /// ```markdown
+    /// > | a b** c
+    ///        ^^
+    /// ```
+    MarkerUnmatched,
+    /// The start of a balanced label that neither a resource nor a
+    /// definition makes a link.
+    ///
+    /// ```markdown
+    /// > | a [b] c
+    ///       ^
+    /// ```
+    MarkerUnresolvedOpen,
+    /// The end of a balanced label that neither a resource nor a definition
+    /// makes a link.
+    ///
+    /// ```markdown
+    /// > | a [b] c
+    ///         ^
+    /// ```
+    MarkerUnresolvedClose,
+    /// Marker bytes a byte or their neighbours refused.
+    ///
+    /// ```markdown
+    /// > | a ** b
+    ///       ^^
+    /// ```
+    MarkerLiteral,
     /// Span matched by a custom inline rule registered in [`crate::session::DialectProfile`].
     CustomToken,
 }
@@ -4051,7 +4097,13 @@ impl Name {
             Name::DirectiveLeaf => Role::Block(Block::DirectiveLeaf),
             Name::DirectiveContainer => Role::Block(Block::DirectiveContainer),
             Name::DefinitionList => Role::Block(Block::DefinitionList),
-            Name::Data => Role::Inline(Inline::Data),
+            Name::Data
+            | Name::MarkerUnclosed
+            | Name::MarkerUnclosedInner
+            | Name::MarkerUnmatched
+            | Name::MarkerUnresolvedOpen
+            | Name::MarkerUnresolvedClose
+            | Name::MarkerLiteral => Role::Inline(Inline::Data),
             Name::CharacterEscape => Role::Inline(Inline::CharacterEscape),
             Name::CharacterReference => Role::Inline(Inline::CharacterReference),
             Name::HardBreakTail => Role::Inline(Inline::HardBreakTail),
@@ -4248,7 +4300,7 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 95] = [
+pub const VOID_EVENTS: [Name; 101] = [
     Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
@@ -4344,7 +4396,271 @@ pub const VOID_EVENTS: [Name; 95] = [
     Name::ContainerIndent,
     Name::StrongSequence,
     Name::ThematicBreakSequence,
+    Name::MarkerUnclosed,
+    Name::MarkerUnclosedInner,
+    Name::MarkerUnmatched,
+    Name::MarkerUnresolvedOpen,
+    Name::MarkerUnresolvedClose,
+    Name::MarkerLiteral,
 ];
+
+/// What the bytes of an event are to a reader of the source.
+///
+/// Every [`Name`][] has exactly one sort, so a new name has to be placed
+/// here. The first eleven are sorts of leaves, which hold bytes of their
+/// own; the last two are sorts of events that hold other events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sort {
+    /// Text the node presents.
+    Content,
+    /// A marker that formed its construct.
+    Delimiter,
+    /// What continues a container on a line.
+    Prefix,
+    /// Whitespace and line endings.
+    Space,
+    /// Marker bytes that were refused.
+    Literal,
+    /// See [`Name::MarkerUnclosed`][].
+    Unclosed,
+    /// See [`Name::MarkerUnclosedInner`][].
+    UnclosedInner,
+    /// See [`Name::MarkerUnmatched`][].
+    Unmatched,
+    /// See [`Name::MarkerUnresolvedOpen`][].
+    UnresolvedOpen,
+    /// See [`Name::MarkerUnresolvedClose`][].
+    UnresolvedClose,
+    /// A construct: the delimiters in it, outside the constructs in it,
+    /// pair with each other.
+    Whole,
+    /// A part of a construct: its delimiters are the construct's.
+    Part,
+}
+
+impl Name {
+    /// The sort of this name.
+    #[allow(clippy::too_many_lines)]
+    pub fn sort(self) -> Sort {
+        match self {
+            Name::AttributeId
+            | Name::AttributeClass
+            | Name::AttributeNameText
+            | Name::AttributeValueText
+            | Name::AutolinkEmail
+            | Name::AutolinkProtocol
+            | Name::CharacterReferenceValue
+            | Name::CodeFlowChunk
+            | Name::CodeTextData
+            | Name::Data
+            | Name::FrontmatterChunk
+            | Name::AutolinkLiteralEmail
+            | Name::AutolinkLiteralMailto
+            | Name::AutolinkLiteralProtocol
+            | Name::AutolinkLiteralWww
+            | Name::AutolinkLiteralXmpp
+            | Name::HtmlFlowData
+            | Name::HtmlTextData
+            | Name::FormulaChunk
+            | Name::FormulaText
+            | Name::CalloutVariant
+            | Name::CommentChunk
+            | Name::CrossLinkLabel
+            | Name::DirectiveNameText
+            | Name::DirectiveLabelText
+            | Name::CitationKeyText
+            | Name::CrossLinkDest
+            | Name::TopicText
+            | Name::CommentText
+            | Name::BlockIdentifier
+            | Name::CustomToken => Sort::Content,
+            Name::AttributesMarker
+            | Name::AttributeEquals
+            | Name::AttributeValueMarker
+            | Name::AttentionSequence
+            | Name::AutolinkMarker
+            | Name::CharacterEscapeMarker
+            | Name::CharacterReferenceMarker
+            | Name::CharacterReferenceMarkerHexadecimal
+            | Name::CharacterReferenceMarkerNumeric
+            | Name::CharacterReferenceMarkerSemi
+            | Name::CodeFencedFenceSequence
+            | Name::CodeTextSequence
+            | Name::DefinitionDestinationLiteralMarker
+            | Name::DefinitionLabelMarker
+            | Name::DefinitionMarker
+            | Name::DefinitionTitleMarker
+            | Name::EmphasisSequence
+            | Name::FootnoteCallMarker
+            | Name::FootnoteDefinitionLabelMarker
+            | Name::FootnoteDefinitionMarker
+            | Name::StrikethroughSequence
+            | Name::InsertionSequence
+            | Name::MarkSequence
+            | Name::SubscriptSequence
+            | Name::SuperscriptSequence
+            | Name::TableCellDivider
+            | Name::TableDelimiterMarker
+            | Name::TableDelimiterFiller
+            | Name::TaskListItemMarker
+            | Name::TaskListItemValue
+            | Name::FrontmatterSequence
+            | Name::HardBreakEscape
+            | Name::HardBreakTail
+            | Name::HeadingAtxSequence
+            | Name::HeadingSetextUnderlineSequence
+            | Name::LabelImageMarker
+            | Name::LabelNoteMarker
+            | Name::LabelMarker
+            | Name::FormulaSequence
+            | Name::CalloutFold
+            | Name::CalloutMarker
+            | Name::CrossLinkMarker
+            | Name::DirectiveTextMarker
+            | Name::DirectiveLeafSequence
+            | Name::DirectiveContainerSequence
+            | Name::DirectiveLabelMarker
+            | Name::CitationMarker
+            | Name::CitationBrace
+            | Name::CrossLinkSeparator
+            | Name::TopicMarker
+            | Name::CommentSequence
+            | Name::ReferenceMarker
+            | Name::ResourceMarker
+            | Name::ResourceTitleMarker
+            | Name::StrongSequence
+            | Name::ThematicBreakSequence
+            | Name::BlockIdentifierTail
+            | Name::ResourceDestinationLiteralMarker
+            | Name::DefinitionBodyMarker => Sort::Delimiter,
+            Name::BlockQuoteMarker
+            | Name::ListItemMarker
+            | Name::ListItemValue
+            | Name::ContainerIndent => Sort::Prefix,
+            Name::BlankLineEnding | Name::LineEnding | Name::SpaceOrTab => Sort::Space,
+            Name::CharacterEscapeValue | Name::MarkerLiteral => Sort::Literal,
+            Name::MarkerUnclosed => Sort::Unclosed,
+            Name::MarkerUnclosedInner => Sort::UnclosedInner,
+            Name::MarkerUnmatched => Sort::Unmatched,
+            Name::MarkerUnresolvedOpen => Sort::UnresolvedOpen,
+            Name::MarkerUnresolvedClose => Sort::UnresolvedClose,
+            Name::Label
+            | Name::LabelLink
+            | Name::LabelImage
+            | Name::LabelNote
+            | Name::LabelEnd
+            | Name::LabelText
+            | Name::Resource
+            | Name::Reference
+            | Name::FootnoteCallLabel
+            | Name::CodeFencedFence
+            | Name::FormulaFence
+            | Name::FrontmatterFence
+            | Name::CommentFence
+            | Name::DirectiveContainerFence => Sort::Part,
+            Name::Autolink
+            | Name::BlockQuote
+            | Name::BlockQuotePrefix
+            | Name::Callout
+            | Name::CalloutTitle
+            | Name::DirectiveLeaf
+            | Name::DirectiveContainer
+            | Name::Span
+            | Name::DirectiveText
+            | Name::DirectiveLabel
+            | Name::Cite
+            | Name::Citation
+            | Name::CitationPrefix
+            | Name::CitationSuffix
+            | Name::CitationKey
+            | Name::CrossLink
+            | Name::Attributes
+            | Name::AttributeRecord
+            | Name::AttributeValue
+            | Name::Topic
+            | Name::CharacterEscape
+            | Name::CharacterReference
+            | Name::CodeFenced
+            | Name::CodeFencedFenceInfo
+            | Name::CodeFencedFenceMeta
+            | Name::CodeIndented
+            | Name::CodeText
+            | Name::Comment
+            | Name::CommentFlow
+            | Name::Content
+            | Name::Definition
+            | Name::DefinitionDestination
+            | Name::DefinitionDestinationLiteral
+            | Name::DefinitionDestinationRaw
+            | Name::DefinitionDestinationText
+            | Name::DefinitionLabel
+            | Name::DefinitionLabelText
+            | Name::DefinitionTitle
+            | Name::DefinitionTitleText
+            | Name::Emphasis
+            | Name::EmphasisText
+            | Name::Frontmatter
+            | Name::FootnoteCall
+            | Name::FootnoteDefinition
+            | Name::FootnoteDefinitionPrefix
+            | Name::FootnoteDefinitionLabel
+            | Name::FootnoteDefinitionLabelText
+            | Name::Strikethrough
+            | Name::StrikethroughText
+            | Name::Insertion
+            | Name::InsertionText
+            | Name::Mark
+            | Name::MarkText
+            | Name::Subscript
+            | Name::SubscriptText
+            | Name::Superscript
+            | Name::SuperscriptText
+            | Name::Table
+            | Name::TableBody
+            | Name::TableCell
+            | Name::TableCellText
+            | Name::TableDelimiterRow
+            | Name::TableDelimiterCell
+            | Name::TableDelimiterCellValue
+            | Name::TableHead
+            | Name::TableRow
+            | Name::TaskListItemCheck
+            | Name::HeadingAtx
+            | Name::HeadingAtxText
+            | Name::HeadingSetext
+            | Name::HeadingSetextText
+            | Name::HeadingSetextUnderline
+            | Name::HtmlFlow
+            | Name::HtmlText
+            | Name::Image
+            | Name::Note
+            | Name::Link
+            | Name::ListItem
+            | Name::ListItemPrefix
+            | Name::ListOrdered
+            | Name::ListUnordered
+            | Name::BlockIdentifierLine
+            | Name::Formula
+            | Name::FormulaFlow
+            | Name::Paragraph
+            | Name::ReferenceText
+            | Name::ResourceDestination
+            | Name::ResourceDestinationLiteral
+            | Name::ResourceDestinationRaw
+            | Name::ResourceDestinationText
+            | Name::ResourceTitle
+            | Name::ResourceTitleText
+            | Name::DefinitionList
+            | Name::DefinitionItem
+            | Name::DefinitionTerm
+            | Name::DefinitionBody
+            | Name::DefinitionBodyPrefix
+            | Name::Strong
+            | Name::StrongText
+            | Name::ThematicBreak => Sort::Whole,
+        }
+    }
+}
 
 /// Embedded content type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

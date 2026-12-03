@@ -405,7 +405,22 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
     // Mark remaining sequences as data: those taken out have no markers
     // left.
+    // A sequence that could open is unclosed: the end of the text stopped
+    // it. One that could only close found no partner, and one that could
+    // do neither is literal.
     for sequence in sequences.iter().filter(|sequence| sequence.size > 0) {
+        let state = if sequence.open {
+            Name::MarkerUnclosed
+        } else if sequence.close {
+            Name::MarkerUnmatched
+        } else {
+            Name::MarkerLiteral
+        };
+        tokenizer.mark(
+            tokenizer.events[sequence.index].point.index,
+            tokenizer.events[sequence.index + 1].point.index,
+            state,
+        );
         tokenizer.events[sequence.index].name = Name::Data;
         tokenizer.events[sequence.index + 1].name = Name::Data;
     }
