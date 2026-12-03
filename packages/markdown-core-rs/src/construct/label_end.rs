@@ -710,6 +710,12 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
     // with the `]`.
     let opens = matches!(tokenizer.parse_state.bytes.get(byte + 1), Some(b'(' | b'{'));
     let (from, to) = start_bounds(&tokenizer.events, &start);
+    // The markers of the title of a resource that did not form have the
+    // state of its `(`.
+    let quotes = core::mem::take(&mut tokenizer.labels.quotes);
+    let quotes = quotes
+        .into_iter()
+        .filter(|at| resource && missed.is_some() && *at > byte);
     if missed.is_some_and(|missed| missed.miss == Miss::Exhausted) {
         tokenizer.mark(from, to, Name::MarkerUnclosed);
         tokenizer.mark(
@@ -717,11 +723,17 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
             byte + 1 + usize::from(opens),
             Name::MarkerUnclosedInner,
         );
+        for at in quotes {
+            tokenizer.mark(at, at + 1, Name::MarkerUnclosedInner);
+        }
     } else {
         tokenizer.mark(from, to, Name::MarkerUnresolvedOpen);
         tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
         if resource && missed.is_some() {
             tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
+        }
+        for at in quotes {
+            tokenizer.mark(at, at + 1, Name::MarkerLiteral);
         }
     }
     tokenizer.labels.shut.push(Shut {
@@ -742,6 +754,7 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
 fn resource_start(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'(') => {
+            tokenizer.labels.quotes.clear();
             tokenizer.enter(Name::Resource);
             tokenizer.enter(Name::ResourceMarker);
             tokenizer.consume();

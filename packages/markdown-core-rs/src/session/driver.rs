@@ -3,7 +3,7 @@
 
 use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
-use crate::event::{Content, Event, Kind as EventKind, Name, Point};
+use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
 use crate::parser::ParseState;
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
@@ -1254,6 +1254,24 @@ fn predecessor_cut_broken(
             || line_after_blank_has_def_marker(store, p_new_end))
     {
         return true;
+    }
+
+    // Indented code reaches past blank lines to the next indented line:
+    // where the tile ends in such code, a next line that starts with that
+    // much space, past the prefixes of its containers, moves the cut.
+    let lead = next_line
+        .iter()
+        .take_while(|byte| matches!(byte, b' ' | b'\t' | b'>'))
+        .count();
+    let deep = next_line[..lead].contains(&b'\t')
+        || next_line[..lead].windows(4).any(|part| part == b"    ");
+    if deep && lead < next_line.len() && !matches!(next_line[lead], b'\n' | b'\r') {
+        let last = p_rec.block_events.iter().rev().find(|event| {
+            event.kind == EventKind::Enter && matches!(event.name.role(), Role::Block(_))
+        });
+        if last.is_some_and(|event| event.name == Name::CodeIndented) {
+            return true;
+        }
     }
 
     let probe = probe_line_prefix(

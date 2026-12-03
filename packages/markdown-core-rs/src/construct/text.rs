@@ -352,7 +352,14 @@ mod tests {
             ("a [[x", &[("[", Unclosed), ("[", Unclosed)]),
             ("a [l](u", &[("[", Unclosed), ("](", UnclosedInner)]),
             ("a ![l](u", &[("![", Unclosed), ("](", UnclosedInner)]),
-            ("a [l](u \"t", &[("[", Unclosed), ("](", UnclosedInner)]),
+            (
+                "a [l](u \"t",
+                &[
+                    ("[", Unclosed),
+                    ("](", UnclosedInner),
+                    ("\"", UnclosedInner),
+                ],
+            ),
             (
                 "a [x][r",
                 &[("[", Unclosed), ("]", UnclosedInner), ("[", Unclosed)],
@@ -373,6 +380,8 @@ mod tests {
                     ("[", UnresolvedOpen),
                     ("]", UnresolvedClose),
                     ("(", Literal),
+                    ("\"", Literal),
+                    ("\"", Literal),
                 ],
             ),
             (

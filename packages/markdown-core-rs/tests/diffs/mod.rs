@@ -192,8 +192,20 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
         }
         let found = listed.get(&owner);
         if causes.is_empty() && !refers {
+            // A host asks for each label it reads in brackets, and what it
+            // asked for is not in its nodes where the answer made no link
+            // (`[a][b]` asks for `a` and makes nothing of it; a footnote
+            // label is asked for as one). Which labels a tile asked for is
+            // not read from outside, so a tile that holds a label may be
+            // listed for the reference, and for that alone.
+            let asked = found.is_some_and(|tile| tile.causes.bits() == 4)
+                && now.is_some_and(|bounds| {
+                    let text = &source[bounds.start..bounds.end];
+                    text.find('[')
+                        .is_some_and(|from| text[from..].contains(']'))
+                });
             assert!(
-                found.is_none(),
+                found.is_none() || asked,
                 "tile {index} is as it was, and listed as {found:?}, in {source:?}"
             );
             continue;

@@ -733,7 +733,9 @@ fn fault_switches_break_invariants_when_active() {
 enum FuzzStep {
     Lone(Edit),
     Dual(Edit, Edit),
-    SwitchProfile(bool),
+    /// To the core profile (0), one with some features off (1), or
+    /// CommonMark (2): the edit suites run under both bases (A8.5).
+    SwitchProfile(u8),
 }
 
 struct XorState(u64);
@@ -812,8 +814,10 @@ const PIECES: &[&str] = &[
     "👨‍👩‍👧‍👦",
 ];
 
-fn profile_for_mode(minimal: bool) -> DialectProfile {
-    if minimal {
+fn profile_for_mode(mode: u8) -> DialectProfile {
+    if mode == 2 {
+        DialectProfile::commonmark()
+    } else if mode == 1 {
         let mut fset = markdown_core::session::FeatureSet::core();
         fset.remove(Feature::CrossLinks);
         fset.remove(Feature::Formulas);
@@ -828,7 +832,7 @@ fn profile_for_mode(minimal: bool) -> DialectProfile {
 
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
     let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
-    let mut mode_minimal = false;
+    let mut mode_minimal = 0u8;
     for (idx, step) in steps.iter().enumerate() {
         let before = session.snapshot();
         let rev = before.revision();
@@ -894,7 +898,7 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
             return Err((idx, format!("step {idx} fresh bounds: {detail}")));
         }
-        if !mode_minimal {
+        if mode_minimal == 0 {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
                 return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
@@ -1039,7 +1043,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
                 shadow = prev;
                 steps.push(FuzzStep::Lone(ed));
             } else if roll == 2 && step_idx % 7 == 0 {
-                let min_flag = rand_state.pick(2) == 1;
+                let min_flag = u8::try_from(rand_state.pick(3)).expect("a mode");
                 steps.push(FuzzStep::SwitchProfile(min_flag));
             } else if roll <= 5 && shadow.len() >= 8 {
                 // Disjoint dual edit

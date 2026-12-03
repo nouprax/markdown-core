@@ -108,6 +108,7 @@ fn open(tokenizer: &mut Tokenizer, names: Names, stop: usize) -> State {
         Some(marker @ (b'"' | b'\'' | b'(')) => {
             tokenizer.enter(names.whole);
             tokenizer.enter(names.marker);
+            note(tokenizer, names);
             tokenizer.consume();
             tokenizer.exit(names.marker);
             State::Next(StateName::Title(Step::Lead(Title {
@@ -122,6 +123,14 @@ fn open(tokenizer: &mut Tokenizer, names: Names, stop: usize) -> State {
     }
 }
 
+/// Keep where a marker of a resource's title is: the resource tells what
+/// state it has when it does not form.
+fn note(tokenizer: &mut Tokenizer, names: Names) {
+    if names.marker == Name::ResourceTitleMarker {
+        tokenizer.labels.quotes.push(tokenizer.point.index);
+    }
+}
+
 /// After opening marker.
 ///
 /// This is also used at the closing marker.
@@ -133,6 +142,7 @@ fn open(tokenizer: &mut Tokenizer, names: Names, stop: usize) -> State {
 fn lead(tokenizer: &mut Tokenizer, title: Title) -> State {
     if tokenizer.current == Some(title.close) {
         tokenizer.enter(title.names.marker);
+        note(tokenizer, title.names);
         tokenizer.consume();
         tokenizer.exit(title.names.marker);
         tokenizer.exit(title.names.whole);

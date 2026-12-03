@@ -990,6 +990,14 @@ impl<'a> Reader<'a> {
         else {
             return false;
         };
+        // A fence closes the innermost directive that is open: one that
+        // ends where a directive inside it ends has no fence of its own.
+        let inside = rec.rel_items[..close.item].iter().any(|item| {
+            matches!(item, TileItem::Close(CloseTail::Directive { rel_end: end }) if end == rel_end)
+        });
+        if inside {
+            return false;
+        }
         let events = &rec.block_events;
         let mut index = events.len();
         while index > 0 {

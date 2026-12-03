@@ -346,6 +346,8 @@ pub struct Labels {
     pub shut: Vec<Shut>,
     /// The event index and byte index of the `]` tried last.
     pub close: (usize, usize),
+    /// Where the title markers of the resource tried last are.
+    pub quotes: Vec<usize>,
 }
 
 /// A bracket whose `]` matched nothing.
