@@ -910,7 +910,9 @@ fn held_snapshots_across_the_abi() {
             count - 1
         );
 
-        (*session)
+        session
+            .as_mut()
+            .expect("expected a session")
             .submit_edits_in_unit(
                 first.revision(),
                 Unit::Utf8,
