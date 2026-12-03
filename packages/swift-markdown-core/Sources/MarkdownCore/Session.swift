@@ -134,13 +134,32 @@ public final class Session {
     /// - Parameters:
     ///   - source: initial Markdown text.
     ///   - unit: coordinate unit for ``Edit`` offsets and ``Document`` scope queries.
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed`` if `source` exceeds wire capacity.
-    public init(_ source: String = "", unit: TextUnit = .utf16) throws {
+    ///   - profile: the dialect the session reads.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed`` if `source` exceeds wire
+    ///   capacity, or with ``ErrorCode/invalidProfile`` if `profile` is refused.
+    public init(_ source: String = "", unit: TextUnit = .utf16, profile: Profile = .core) throws {
         self.unit = unit
         var copy = source
         let unitCode: UInt8 = unit == .utf8 ? 0 : 1
-        let opened = copy.withUTF8 { bytes in
-            markdown_core_session_open(bytes.baseAddress, bytes.count, unitCode)
+        var opened: OpaquePointer?
+        let refused = profile.withCodes { enable, disable in
+            copy.withUTF8 { bytes in
+                markdown_core_session_open_with_profile(
+                    bytes.baseAddress,
+                    bytes.count,
+                    unitCode,
+                    profile.base.rawValue,
+                    enable.baseAddress,
+                    enable.count,
+                    disable.baseAddress,
+                    disable.count,
+                    &opened
+                )
+            }
+        }
+        if let refused {
+            defer { markdown_core_wire_free(refused) }
+            throw WireDecoder.failure(UnsafePointer(refused))
         }
         guard let opened else { throw MarkdownCoreError(code: .allocationFailed) }
         handle = opened
@@ -177,6 +196,46 @@ public final class Session {
         guard let wire = raw else { throw MarkdownCoreError(code: .allocationFailed) }
         defer { markdown_core_wire_free(wire) }
         return try SessionWire.decodeDiff(UnsafePointer(wire))
+    }
+
+    /// Reads the whole document under `profile`, returning the committed ``EditDiff``: the tiles
+    /// that are not what they were, and none when `profile` is the session's own.
+    ///
+    /// - Parameters:
+    ///   - profile: the dialect the session reads from now on.
+    ///   - baseRevision: expected revision, or `nil` to switch at the current ``revision``.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/invalidProfile`` if `profile` is refused,
+    ///   which leaves the session as it was, or when the revision is stale.
+    @discardableResult
+    public func setProfile(_ profile: Profile, baseRevision: UInt64? = nil) throws -> EditDiff {
+        let active = try requireOpen()
+        let base = baseRevision ?? markdown_core_session_revision(active)
+        let raw = profile.withCodes { enable, disable in
+            markdown_core_session_set_profile(
+                active,
+                base,
+                profile.base.rawValue,
+                enable.baseAddress,
+                enable.count,
+                disable.baseAddress,
+                disable.count
+            )
+        }
+        guard let wire = raw else { throw MarkdownCoreError(code: .allocationFailed) }
+        defer { markdown_core_wire_free(wire) }
+        return try SessionWire.decodeDiff(UnsafePointer(wire))
+    }
+
+    /// Holds the current revision, in O(1). The ``Snapshot`` stays as it is while the session is
+    /// edited and after it is closed.
+    ///
+    /// - Throws: ``MarkdownCoreError`` if the session is closed.
+    public func snapshot() throws -> Snapshot {
+        let active = try requireOpen()
+        guard let held = markdown_core_session_snapshot(active) else {
+            throw MarkdownCoreError(code: .allocationFailed)
+        }
+        return Snapshot(held: held, unit: unit)
     }
 
     /// Materializes the current revision's immutable ``Document`` on demand.
@@ -219,7 +278,7 @@ public final class Session {
     }
 }
 
-private struct SessionWire {
+struct SessionWire {
     private let data: UnsafeBufferPointer<UInt8>
     private var offset = 9
 
@@ -268,7 +327,7 @@ private struct SessionWire {
 
     private mutating func readDiff() throws -> EditDiff {
         if data[8] == 1 {
-            throw MarkdownCoreError(code: WireDecoder.codes[u32()] ?? .kindMismatch)
+            throw WireDecoder.failure(data)
         }
         let baseRevision = u64()
         let newRevision = u64()
@@ -297,7 +356,7 @@ private struct SessionWire {
 
     private mutating func readText() throws -> String {
         if data[8] == 1 {
-            throw MarkdownCoreError(code: WireDecoder.codes[u32()] ?? .kindMismatch)
+            throw WireDecoder.failure(data)
         }
         let count = Int(u32())
         let first = offset

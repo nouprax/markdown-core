@@ -61,8 +61,10 @@ import Testing
         session.close()
         session.close()
         #expect(throwsCode(.sessionClosed) { try session.document() })
+    }
 
-        // Explicit UTF-8 unit session.
+    @Test("an explicit UTF-8 session counts its edits in bytes")
+    func bytesSessionFlow() throws {
         let utf8Session = try Session("猫\n\ntail", unit: .utf8)
         #expect(utf8Session.unit == .utf8)
         let utf8Diff = try utf8Session.applyEdits([.replace(start: 0, end: 3, with: "dog")])

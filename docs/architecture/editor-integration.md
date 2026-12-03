@@ -1,7 +1,7 @@
 # Editor Integration Architecture
 
-Status: accepted design; nothing in this document is implemented yet. It
-extends [the incremental engine](incremental-engine.md) and does not change the
+Status: implemented in the Rust core and in the Swift, Kotlin and ES bindings.
+It extends [the incremental engine](incremental-engine.md) and does not change the
 [canonical AST contract](../specs/canonical-ast.md) or the
 [MCB4 wire format](wire-format.md) except where a section says so.
 
