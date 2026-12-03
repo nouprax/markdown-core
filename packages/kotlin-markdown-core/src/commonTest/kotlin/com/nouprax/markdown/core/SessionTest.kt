@@ -60,7 +60,10 @@ class SessionTest {
             val v1Offset = text2.indexOf("/v1").toLong()
             val diff2 = session.applyEdits(listOf(Edit.replace(v1Offset, v1Offset + 3L, "/v2")), baseRevision = 2L)
             assertEquals(3L, diff2.newRevision)
-            assertEquals(listOf(setOf(Cause.REFERENCE), setOf(Cause.TEXT, Cause.STRUCTURE)), diff2.tiles.map { it.causes })
+            assertEquals(
+                listOf(setOf(Cause.REFERENCE), setOf(Cause.TEXT, Cause.STRUCTURE)),
+                diff2.tiles.map { it.causes },
+            )
             assertEquals(diff2.tiles[0].old, diff2.tiles[0].new)
 
             val doc = session.document()

@@ -54,6 +54,67 @@ internal actual fun platformSessionText(handle: Long): String {
     return WireDecoder.decodeText(message)
 }
 
+internal actual fun openPlatformSessionWithProfile(
+    source: ByteArray,
+    unit: Int,
+    base: Int,
+    enable: ShortArray,
+    disable: ShortArray,
+): Long {
+    AndroidNativeLoader.ensureLoaded()
+    val handle = LongArray(1)
+    val refusal = JniParser.openSessionWithProfile(source, unit, base, enable, disable, handle)
+    // A refused profile is a failure message, whose decoding throws.
+    if (refusal != null) WireDecoder.decodeText(refusal)
+    if (handle[0] == 0L) throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    return handle[0]
+}
+
+internal actual fun switchPlatformSessionProfile(
+    handle: Long,
+    baseRevision: Long,
+    base: Int,
+    enable: ShortArray,
+    disable: ShortArray,
+): EditDiff {
+    AndroidNativeLoader.ensureLoaded()
+    val message =
+        JniParser.switchProfilePayload(handle, baseRevision, base, enable, disable)
+            ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    return WireDecoder.decodeDiff(message)
+}
+
+internal actual fun holdPlatformSession(handle: Long): Long {
+    AndroidNativeLoader.ensureLoaded()
+    val held = JniParser.holdSession(handle)
+    if (held == 0L) throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    return held
+}
+
+internal actual fun releasePlatformHeld(held: Long) {
+    AndroidNativeLoader.ensureLoaded()
+    JniParser.releaseHeld(held)
+}
+
+internal actual fun platformHeldNumber(
+    held: Long,
+    what: Int,
+    first: Long,
+    second: Long,
+): Long {
+    AndroidNativeLoader.ensureLoaded()
+    return JniParser.heldNumber(held, what, first, second)
+}
+
+internal actual fun platformHeldMessage(
+    held: Long,
+    what: Int,
+    tile: Int,
+): ByteArray {
+    AndroidNativeLoader.ensureLoaded()
+    return JniParser.heldPayload(held, what, tile) ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+}
+
 /** The document of [message], whose absence is [ErrorCode.ALLOCATION_FAILED]. */
 private fun decode(
     message: ByteArray?,
@@ -92,6 +153,50 @@ private object JniParser {
 
     @JvmSynthetic
     external fun sessionTextPayload(handle: Long): ByteArray?
+
+    /**
+     * Writes the session to [outHandle] and returns null, or returns the
+     * failure message of a refused profile.
+     */
+    @JvmSynthetic
+    external fun openSessionWithProfile(
+        source: ByteArray,
+        unit: Int,
+        base: Int,
+        enable: ShortArray,
+        disable: ShortArray,
+        outHandle: LongArray,
+    ): ByteArray?
+
+    @JvmSynthetic
+    external fun switchProfilePayload(
+        handle: Long,
+        baseRevision: Long,
+        base: Int,
+        enable: ShortArray,
+        disable: ShortArray,
+    ): ByteArray?
+
+    @JvmSynthetic
+    external fun holdSession(handle: Long): Long
+
+    @JvmSynthetic
+    external fun releaseHeld(held: Long)
+
+    @JvmSynthetic
+    external fun heldNumber(
+        held: Long,
+        what: Int,
+        first: Long,
+        second: Long,
+    ): Long
+
+    @JvmSynthetic
+    external fun heldPayload(
+        held: Long,
+        what: Int,
+        tile: Int,
+    ): ByteArray?
 }
 
 private object AndroidNativeLoader {

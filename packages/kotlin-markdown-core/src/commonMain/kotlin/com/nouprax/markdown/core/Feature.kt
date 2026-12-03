@@ -7,54 +7,76 @@ public enum class Feature(
 ) {
     /** Tables. */
     TABLES(1),
+
     /** Strikethrough. */
     STRIKETHROUGH(2),
+
     /** Task list items. */
     TASK_LIST(3),
+
     /** Bare links. */
     AUTOLINK_LITERAL(4),
+
     /** Footnote calls and definitions. */
     FOOTNOTES(5),
+
     /** Inline notes. */
     INLINE_NOTES(6),
+
     /** Cross links and embeds. */
     CROSS_LINKS(7),
+
     /** Callouts. */
     CALLOUTS(8),
+
     /** Comments. */
     COMMENTS(9),
+
     /** Marks. */
     MARKS(10),
+
     /** Insertions. */
     INSERTIONS(11),
+
     /** Superscripts. */
     SUPERSCRIPTS(12),
+
     /** Subscripts. */
     SUBSCRIPTS(13),
+
     /** Bracketed spans. */
     SPANS(14),
+
     /** Attributes. */
     ATTRIBUTES(15),
+
     /** Block identifiers. */
     BLOCK_IDENTIFIERS(16),
+
     /** Front matter properties. */
     PROPERTIES(17),
+
     /** Inline and block formulas. */
     FORMULAS(18),
+
     /** Inline, leaf and container directives. */
     DIRECTIVES(19),
+
     /** Definition lists. */
     DEFINITION_LISTS(20),
+
     /** Citations. */
     CITATIONS(21),
+
     /** Topics. */
     TOPICS(22),
+
     /** A delimiter run next to punctuation opens and closes by the whitespace around it alone. */
     LOOSE_FLANKS(23),
     ;
 
     /** The features this one cannot be enabled without. */
-    public val requires: List<Feature>
+    public val requires: kotlin.collections.List<Feature>
         get() =
             when (this) {
                 SPANS -> listOf(ATTRIBUTES)

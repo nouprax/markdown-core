@@ -160,10 +160,10 @@ function kotlin({ features }) {
             .map(
                 (feature) => `    /** ${feature.summary} */\n    ${screaming(feature.name)}(${String(feature.code)}),\n`
             )
-            .join("") +
+            .join("\n") +
         "    ;\n\n" +
         "    /** The features this one cannot be enabled without. */\n" +
-        "    public val requires: List<Feature>\n" +
+        "    public val requires: kotlin.collections.List<Feature>\n" +
         "        get() =\n" +
         "            when (this) {\n" +
         features
