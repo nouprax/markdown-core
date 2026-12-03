@@ -44,9 +44,10 @@
 use crate::choice::Starts;
 use crate::construct::parts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
+use crate::construct::raw_flow::Fence;
 use crate::event::{Kind, Name};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes a formula can start at.
@@ -69,6 +70,33 @@ pub enum Form {
 }
 
 impl Form {
+    /// The fence of a block of this form, as the state of a flow that is
+    /// open across tiles.
+    fn fence(self) -> Fence {
+        if self == Form::Dollars {
+            Fence {
+                marker: b'$',
+                size: 2,
+                prefix: 0,
+            }
+        } else {
+            Fence {
+                marker: b'\\',
+                size: 3,
+                prefix: 0,
+            }
+        }
+    }
+
+    /// The form of the block that `fence` is of, if it is of one.
+    pub fn of(fence: Fence) -> Option<Form> {
+        match fence.marker {
+            b'$' => Some(Form::Dollars),
+            b'\\' => Some(Form::Square),
+            _ => None,
+        }
+    }
+
     /// The bracket that closes a backslash form.
     fn bracket(self) -> u8 {
         if self == Form::Round {
@@ -472,6 +500,7 @@ fn flow_open(tokenizer: &mut Tokenizer) -> State {
     let form = fence_form(tokenizer);
     // Do not form containers.
     tokenizer.concrete = true;
+    tokenizer.flow = FlowState::Fence(form.fence());
     State::Redo(StateName::Formula(Step::FlowLine { form }))
 }
 
@@ -587,9 +616,49 @@ fn flow_after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::FormulaFlow);
     // No longer concrete.
     tokenizer.concrete = false;
+    tokenizer.flow = FlowState::Idle;
     // Feel free to interrupt.
     tokenizer.interrupt = false;
     State::Ok
+}
+
+/// Start of a tile in a block that an earlier tile opened with `form`: a
+/// closing fence or a body line, or, on a line that is not in the block's
+/// container, any flow.
+///
+/// ```markdown
+///   | $$
+/// > | a
+///     ^
+///   | $$
+/// ```
+fn flow_resume(tokenizer: &mut Tokenizer, form: Form) -> State {
+    if tokenizer.lazy || tokenizer.pierce || tokenizer.current.is_none() {
+        tokenizer.flow = FlowState::Idle;
+        tokenizer.interrupt = false;
+        tokenizer.concrete = false;
+        if tokenizer.current.is_none() {
+            State::Ok
+        } else {
+            State::Redo(StateName::Flow(crate::construct::flow::Step::Start))
+        }
+    } else {
+        tokenizer.enter(Name::FormulaFlow);
+        tokenizer.flow = FlowState::Fence(form.fence());
+        tokenizer.concrete = true;
+        tokenizer.attempt(
+            State::Next(StateName::Flow(crate::construct::flow::Step::After)),
+            State::Nok,
+        );
+        tokenizer.attempt(
+            State::Next(StateName::Formula(Step::FlowAfter)),
+            State::Next(StateName::Formula(Step::FlowLine { form })),
+        );
+        State::Redo(StateName::Formula(Step::FenceStart {
+            form: Some(form),
+            indent: usize::MAX,
+        }))
+    }
 }
 
 /// Start of a fence line; `form` is that of the opening fence for a
@@ -737,6 +806,9 @@ pub enum Step {
         form: Form,
     },
     FlowAfter,
+    FlowResume {
+        form: Form,
+    },
     FenceStart {
         form: Option<Form>,
         indent: usize,
@@ -778,6 +850,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::FlowEol { form } => flow_eol(tokenizer, form),
         Step::FlowChunk { form } => flow_chunk(tokenizer, form),
         Step::FlowAfter => flow_after(tokenizer),
+        Step::FlowResume { form } => flow_resume(tokenizer, form),
         Step::FenceStart { form, indent } => fence_start(tokenizer, form, indent),
         Step::FenceBefore { form } => fence_before(tokenizer, form),
         Step::FenceSequence { form, size, open } => fence_sequence(tokenizer, form, size, open),

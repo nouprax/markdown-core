@@ -633,6 +633,14 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// The `State::Nok` returned now is final: more input does not form
+    /// what was tried, though no byte here refused it.
+    pub fn refuse(&mut self) {
+        self.miss = Some(Miss::Refused {
+            at: self.point.index.saturating_sub(1),
+        });
+    }
+
     /// Record the attempt from `spot` that is undone: where its opener
     /// ends, and whether it could still have formed. Of the attempts at one
     /// start, one that the end of the input stopped stands.
@@ -885,7 +893,7 @@ impl<'a> Tokenizer<'a> {
         let mut point = self.point.clone();
 
         debug_assert!(
-            current == Name::CodeFenced
+            matches!(current, Name::CodeFenced | Name::FormulaFlow)
                 || current != previous.name
                 || previous.point.index != point.index
                 || previous.point.vs != point.vs,

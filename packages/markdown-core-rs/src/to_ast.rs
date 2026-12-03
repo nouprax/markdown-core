@@ -2549,6 +2549,12 @@ enum SpineTask {
     },
 }
 
+/// Whether `name` is a block of lines between fences, which is one tile a
+/// line.
+fn fenced(name: Name) -> bool {
+    matches!(name, Name::CodeFenced | Name::FormulaFlow)
+}
+
 fn item_between_token(name: Name) -> bool {
     matches!(
         name,
@@ -2635,7 +2641,7 @@ pub(crate) fn compile_tile_items(
             .children(in_scope_from, in_scope_to)
             .into_iter()
             .find(|&ch| !between(compiler.name(ch)))
-            .filter(|&ch| compiler.name(ch) == Name::CodeFenced)
+            .filter(|&ch| fenced(compiler.name(ch)))
     } else {
         None
     };
@@ -2644,7 +2650,7 @@ pub(crate) fn compile_tile_items(
         compiler
             .children(cur_from, cur_to)
             .into_iter()
-            .rfind(|&ch| compiler.name(ch) == Name::CodeFenced)
+            .rfind(|&ch| fenced(compiler.name(ch)))
     } else {
         None
     };
@@ -2694,7 +2700,7 @@ pub(crate) fn compile_tile_items(
                         skip_enters[sub] = true;
                     }
                 }
-            } else if matches!(ch_name, Name::Table | Name::CodeFenced) {
+            } else if matches!(ch_name, Name::Table) || fenced(ch_name) {
                 skip_enters[ch] = true;
             }
         }
@@ -2912,7 +2918,7 @@ pub(crate) fn compile_tile_items(
                         };
                         let row_node = compiler.table_row(ch, cols);
                         out.push(TileItem::Node(TileNode::TableRow { node: row_node }));
-                    } else if ch_name == Name::CodeFenced {
+                    } else if fenced(ch_name) {
                         let finishes = open_code_enter != Some(ch);
                         if resumed_code_enter == Some(ch) {
                             out.push(TileItem::Node(
@@ -2960,21 +2966,29 @@ impl Compiler<'_> {
         }
     }
 
+    /// The fence and line tokens of the fenced block at `index`.
+    fn fence_names(&self, index: usize) -> (Name, Name) {
+        if self.name(index) == Name::FormulaFlow {
+            (Name::FormulaFence, Name::FormulaChunk)
+        } else {
+            (Name::CodeFencedFence, Name::CodeFlowChunk)
+        }
+    }
+
     fn build_code_start_tile_node(&self, index: usize, finishes: bool) -> TileNode {
-        let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
+        let (fence, chunk) = self.fence_names(index);
+        let (info, language, is_formula, anchor, attributes) = if fence == Name::FormulaFence {
+            (None, None, true, None, Attributes::default())
+        } else {
+            self.code_fence_head(index)
+        };
         let fence_closed = self
             .inside(index)
             .into_iter()
-            .filter(|child| self.name(*child) == Name::CodeFencedFence)
+            .filter(|child| self.name(*child) == fence)
             .count()
             > 1;
-        let literal = self.fenced_literal_inner(
-            index,
-            Name::CodeFencedFence,
-            Name::CodeFlowChunk,
-            false,
-            finishes,
-        );
+        let literal = self.fenced_literal_inner(index, fence, chunk, false, finishes);
         let end_off = if finishes {
             self.stop(index)
         } else {
@@ -2995,14 +3009,9 @@ impl Compiler<'_> {
     }
 
     fn build_code_piece_tile_node(&self, index: usize, finishes: bool) -> TileNode {
-        let fence_closed = self.child(index, Name::CodeFencedFence).is_some();
-        let literal = self.fenced_literal_inner(
-            index,
-            Name::CodeFencedFence,
-            Name::CodeFlowChunk,
-            true,
-            finishes,
-        );
+        let (fence, chunk) = self.fence_names(index);
+        let fence_closed = self.child(index, fence).is_some();
+        let literal = self.fenced_literal_inner(index, fence, chunk, true, finishes);
         let rel_end = Some(if finishes {
             self.stop(index)
         } else {

@@ -1,0 +1,391 @@
+//! The tile reading of a snapshot (`docs/architecture/editor-integration.md`
+//! A0.5, A1.1a, A2.2b, A3.2a, A3.3, A6.1).
+
+use markdown_core::ast::{Bounds, Kind};
+use markdown_core::session::{
+    Class, DialectProfile, Edit, MarkState, Session, Snapshot, TokenOwner,
+};
+use std::{env, fs, path::Path, thread};
+
+mod checks;
+
+fn open(source: &str) -> Session {
+    Session::open(source, DialectProfile::core()).expect("expected a session")
+}
+
+/// One character for each byte of the text of `snapshot`: the class of the
+/// token it is in, and for a delimiter its state.
+fn states(snapshot: &Snapshot) -> String {
+    let mut out = String::new();
+    for tile in 0..snapshot.tile_count() {
+        for token in snapshot.tile_tokens(tile).expect("expected a tile") {
+            let mark = match token.class {
+                Class::Content => '.',
+                Class::Space => '_',
+                Class::Prefix => '>',
+                Class::Literal => 'L',
+                Class::Delimiter(mark) => match mark.state {
+                    MarkState::Paired => 'P',
+                    MarkState::Unclosed => 'U',
+                    MarkState::Unmatched => 'M',
+                    MarkState::Unresolved => 'R',
+                },
+            };
+            for _ in token.bounds.start..token.bounds.end {
+                out.push(mark);
+            }
+        }
+    }
+    out
+}
+
+/// A2.2b: a `$$` or `\\[` block is a tile a line, as a fenced code block is,
+/// and its pieces are its literal.
+#[test]
+fn formula_blocks_are_a_tile_a_line() {
+    for source in [
+        "$$\na\n  b\n$$\n",
+        "\\\\[\na\n\nb\n\\\\]\nc\n",
+        "> $$\n> a\n> b\n",
+        "- $$\n  a\n  $$\n- b\n",
+        "```formula\na\nb\n```\n",
+    ] {
+        let session = open(source);
+        let snapshot = session.snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let lines = source.lines().count();
+        assert!(
+            snapshot.tile_count() >= lines.min(4),
+            "expected a tile a line in {source:?}"
+        );
+        let mut literal = String::new();
+        let mut pieces = 0;
+        for tile in 0..snapshot.tile_count() {
+            let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+            if let Some(piece) = nodes.piece {
+                literal.push_str(&piece.literal);
+                pieces += 1;
+            }
+        }
+        assert!(pieces >= 2, "expected pieces in {source:?}");
+        let tree = snapshot.materialize_ast();
+        let mut found = None;
+        let mut stack = vec![&tree];
+        while let Some(node) = stack.pop() {
+            if let Kind::FormulaBlock { literal } = &node.kind {
+                found = Some(literal.clone());
+            }
+            stack.extend(node.owned());
+        }
+        assert_eq!(
+            found.as_deref(),
+            Some(literal.trim_matches([' ', '\t', '\n', '\r'])),
+            "pieces of {source:?}"
+        );
+    }
+}
+
+/// A2.2b: an edit in a line of a formula block reparses that line alone.
+#[test]
+fn formula_block_edits_are_local() {
+    let mut source = String::from("$$\n");
+    for index in 0..2000 {
+        source.push_str(&format!("x_{index} + 1\n"));
+    }
+    source.push_str("$$\n");
+    let mut session = open(&source);
+    let at = source.len() / 2;
+    let at = source[..at].rfind('\n').expect("expected a line") + 1;
+    let (snapshot, _) = session
+        .submit_edits(session.revision(), &[Edit::insert(at, "z")])
+        .expect("expected an edit");
+    assert!(
+        snapshot.counters().scanned_bytes < 200,
+        "scanned {} bytes",
+        snapshot.counters().scanned_bytes
+    );
+    source.insert(at, 'z');
+    let fresh = open(&source).snapshot();
+    checks::check_same(&source, &snapshot, &fresh);
+}
+
+/// A1.1a: blank text is space of its tile, and an identifier line that is
+/// attached to a container is of that container.
+#[test]
+fn blank_text_and_attached_identifiers() {
+    for source in ["", " ", "\n", "  \n\t\n", "\n\na\n\n\n", "\r\n \r\n"] {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let mut covered = 0;
+        for tile in 0..snapshot.tile_count() {
+            for token in snapshot.tile_tokens(tile).expect("expected a tile") {
+                assert_eq!(token.bounds.start, covered, "in {source:?}");
+                covered = token.bounds.end;
+                let blank = snapshot
+                    .slice(token.bounds)
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+                if blank && !source.contains('a') {
+                    assert_eq!(token.class, Class::Space, "in {source:?}");
+                    assert_eq!(token.owner, TokenOwner::Tile, "in {source:?}");
+                }
+            }
+        }
+        assert_eq!(covered, source.len(), "in {source:?}");
+    }
+    let source = "\n\na\n\n\n";
+    let snapshot = open(source).snapshot();
+    let first = snapshot.tile_tokens(0).expect("expected a tile");
+    assert_eq!(first[0].class, Class::Space);
+    assert_eq!(first[0].owner, TokenOwner::Tile);
+
+    for source in [
+        "- a\n- b\n\n#list#\n",
+        "| a |\n| - |\n| b |\n\n#table#\n",
+        "> [!note]\n> a\n\n#note#\n",
+    ] {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let at = source.rfind('#').expect("expected a marker");
+        let tile = snapshot.tile_at_byte(at).expect("expected a tile");
+        let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+        let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+        let token = tokens
+            .iter()
+            .find(|token| token.bounds.start <= at && at < token.bounds.end)
+            .expect("expected a token");
+        assert!(matches!(token.class, Class::Delimiter(_)), "in {source:?}");
+        let TokenOwner::Container(head) = token.owner else {
+            panic!("expected a container to own the marker in {source:?}");
+        };
+        let head = &nodes.path[usize::from(head)];
+        assert!(head.anchor.is_some(), "in {source:?}");
+    }
+}
+
+/// A0.5: the readers parse nothing: the counters of a snapshot are what the
+/// edit that made it left.
+#[test]
+fn readers_leave_the_counters() {
+    let source = "# a\n\n- b *c*\n- d\n\n```\ne\n```\n\n| f |\n| - |\n| g |\n";
+    let mut session = open(source);
+    let _ = session
+        .submit_edits(session.revision(), &[Edit::insert(2, "x")])
+        .expect("expected an edit");
+    let snapshot = session.snapshot();
+    let before = format!("{:?}", snapshot.counters());
+    for tile in 0..snapshot.tile_count() {
+        let _ = snapshot.tile_nodes(tile);
+        let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+        for index in 0..tokens.len() {
+            let _ = snapshot.partner_of(tile, u32::try_from(index).expect("expected a token"));
+        }
+        for depth in 0..4 {
+            let _ = snapshot.container_bounds(tile, depth);
+        }
+    }
+    let text = snapshot.source_text();
+    let _ = text.len(markdown_core::session::Unit::Utf16);
+    let _ = text.slice(Bounds::new(0, 3));
+    let _ = text.line_count();
+    let _ = snapshot.tile_at_byte(3);
+    assert_eq!(before, format!("{:?}", snapshot.counters()));
+    assert_eq!(
+        before,
+        format!("{:?}", session.snapshot().counters()),
+        "the session's counters"
+    );
+}
+
+/// A6.1: readers on held snapshots while the writer commits.
+#[test]
+fn readers_of_held_snapshots_beside_a_writer() {
+    let edits: usize = env::var("STRESS_EDITS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(10_000);
+    let mut source = String::new();
+    for index in 0..40 {
+        source.push_str(&format!(
+            "# h{index}\n\n- a *b* `c`\n- [d](e) f\n\n> q{index}\n> r\n\n```\ncode {index}\n```\n\n| t |\n| - |\n| {index} |\n\n$$\nx\n$$\n\n"
+        ));
+    }
+    let mut session = open(&source);
+    let (sender, receiver) = std::sync::mpsc::channel::<Snapshot>();
+    let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+    let mut readers = vec![];
+    for _ in 0..8 {
+        let receiver = std::sync::Arc::clone(&receiver);
+        readers.push(thread::spawn(move || {
+            let mut read = 0usize;
+            loop {
+                let next = receiver.lock().expect("expected a channel").recv();
+                let Ok(snapshot) = next else {
+                    break;
+                };
+                let text = snapshot.text();
+                let fresh = open(&text).snapshot();
+                checks::check_same(&text, &snapshot, &fresh);
+                read += 1;
+            }
+            read
+        }));
+    }
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut step = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    const PIECES: &[&str] = &[
+        "*", "`", "x", " ", "\n", "> ", "- ", "[", "]", "$$", "```", "|", "#", "\n\n", "_", "(",
+    ];
+    let mut sent = 0usize;
+    for index in 0..edits {
+        let snapshot = session.snapshot();
+        // The text is ASCII: each offset is at a character.
+        let size = snapshot.len_bytes();
+        let at = usize::try_from(step() % (size as u64 + 1)).expect("expected an offset");
+        let edit = if step() % 3 == 0 && at < size {
+            let end = (at + 1 + usize::try_from(step() % 3).expect("expected a size")).min(size);
+            Edit::delete(at, end)
+        } else {
+            let piece = PIECES[usize::try_from(step() % PIECES.len() as u64).expect("a piece")];
+            Edit::insert(at, piece)
+        };
+        let _ = session
+            .submit_edits(session.revision(), &[edit])
+            .expect("expected an edit");
+        // Each reader checks a snapshot against a fresh parse, which is the
+        // cost of a whole parse: one in 50 is held and read.
+        if index % 50 == 0 {
+            sender.send(session.snapshot()).expect("expected readers");
+            sent += 1;
+        }
+    }
+    drop(sender);
+    let read: usize = readers
+        .into_iter()
+        .map(|reader| reader.join().expect("expected a reader"))
+        .sum();
+    assert_eq!(read, sent);
+}
+
+/// The quotes of the text of a table of scripts, in order.
+fn quotes(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => word.push('\n'),
+                    Some(other) => word.push(other),
+                    None => {}
+                },
+                other => word.push(other),
+            }
+        }
+        out.push(word);
+    }
+    out
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A3.3, A3.2a: the state of each byte at each prefix of each script, prefix
+/// a character a transaction, is the reviewed one of
+/// `specs/editor/mark-states.json`; at each prefix the session's reading is
+/// that of a fresh parse.
+#[test]
+fn mark_states_of_each_prefix() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/editor/mark-states.json");
+    let text = fs::read_to_string(&path).expect("expected the table of mark states");
+    let words = quotes(&text);
+    let mut scripts: Vec<(String, Vec<(String, String)>)> = vec![];
+    let mut index = 0;
+    while index < words.len() {
+        match words[index].as_str() {
+            "script" => {
+                scripts.push((words[index + 1].clone(), vec![]));
+                index += 2;
+            }
+            "prefixes" => index += 1,
+            _ => {
+                let last = scripts.last_mut().expect("expected a script");
+                last.1
+                    .push((words[index].clone(), words[index + 1].clone()));
+                index += 2;
+            }
+        }
+    }
+    let renew = env::var("RENEW_MARK_STATES").is_ok();
+    let mut out = String::from("[\n");
+    let mut bad = vec![];
+    let count = scripts.len();
+    for (order, (script, expected)) in scripts.iter().enumerate() {
+        let mut session = open("");
+        let mut prefix = String::new();
+        out.push_str(&format!(
+            "  {{\n    \"script\": {},\n    \"prefixes\": [\n",
+            quoted(script)
+        ));
+        let total = script.chars().count();
+        for (step, c) in script.chars().enumerate() {
+            let _ = session
+                .submit_edits(
+                    session.revision(),
+                    &[Edit::insert(prefix.len(), c.to_string())],
+                )
+                .expect("expected an edit");
+            prefix.push(c);
+            let snapshot = session.snapshot();
+            let fresh = open(&prefix).snapshot();
+            checks::check_tokens(&prefix, &snapshot);
+            checks::check_same(&prefix, &snapshot, &fresh);
+            let found = states(&snapshot);
+            match expected.get(step) {
+                Some((known, state)) if *known == prefix && *state == found => {}
+                other => bad.push(format!("{prefix:?}: {found}, expected {other:?}")),
+            }
+            out.push_str(&format!(
+                "      [{}, {}]{}\n",
+                quoted(&prefix),
+                quoted(&found),
+                if step + 1 == total { "" } else { "," }
+            ));
+        }
+        out.push_str(&format!(
+            "    ]\n  }}{}\n",
+            if order + 1 == count { "" } else { "," }
+        ));
+    }
+    out.push_str("]\n");
+    if renew {
+        fs::write(&path, out).expect("expected to write the table");
+    } else {
+        assert!(bad.is_empty(), "mark states:\n{}", bad.join("\n"));
+    }
+    assert!(count >= 29, "expected each script of A3.1");
+}

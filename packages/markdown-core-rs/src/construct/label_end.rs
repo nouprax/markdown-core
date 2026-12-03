@@ -706,12 +706,15 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
     // stopped it, and else balanced brackets that resolve to nothing.
     let missed = tokenizer.missed.filter(|missed| missed.start == byte + 1);
     let resource = tokenizer.parse_state.bytes.get(byte + 1) == Some(&b'(');
+    // The `(` of a resource and the `{` of the attributes of a span go
+    // with the `]`.
+    let opens = matches!(tokenizer.parse_state.bytes.get(byte + 1), Some(b'(' | b'{'));
     let (from, to) = start_bounds(&tokenizer.events, &start);
     if missed.is_some_and(|missed| missed.miss == Miss::Exhausted) {
         tokenizer.mark(from, to, Name::MarkerUnclosed);
         tokenizer.mark(
             byte,
-            byte + 1 + usize::from(resource),
+            byte + 1 + usize::from(opens),
             Name::MarkerUnclosedInner,
         );
     } else {
@@ -924,6 +927,8 @@ fn reference_full_after(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.probe_link(&ref_id) {
         State::Ok
     } else {
+        // The label is whole, and names nothing.
+        tokenizer.refuse();
         State::Nok
     }
 }

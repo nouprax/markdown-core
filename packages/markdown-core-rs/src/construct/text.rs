@@ -357,7 +357,7 @@ mod tests {
                 "a [x][r",
                 &[("[", Unclosed), ("]", UnclosedInner), ("[", Unclosed)],
             ),
-            ("a [x]{.c", &[("[", Unclosed), ("]", UnclosedInner)]),
+            ("a [x]{.c", &[("[", Unclosed), ("]{", UnclosedInner)]),
             // A closer with no partner.
             ("b** c", &[("**", Unmatched)]),
             ("**a** b**", &[("**", Unmatched)]),

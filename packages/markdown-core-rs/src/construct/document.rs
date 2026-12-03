@@ -142,9 +142,14 @@ pub fn prepare_tile(
     child.flow = flow;
     if let crate::tokenizer::FlowState::Fence(fence) = flow {
         child.concrete = true;
-        tokenizer.document.state = Some(State::Next(StateName::RawFlow(
-            crate::construct::raw_flow::Step::ResumeLine { fence },
-        )));
+        tokenizer.document.state = Some(State::Next(
+            match crate::construct::formula::Form::of(fence) {
+                Some(form) => {
+                    StateName::Formula(crate::construct::formula::Step::FlowResume { form })
+                }
+                None => StateName::RawFlow(crate::construct::raw_flow::Step::ResumeLine { fence }),
+            },
+        ));
     }
     tokenizer.document.child = Some(child);
 

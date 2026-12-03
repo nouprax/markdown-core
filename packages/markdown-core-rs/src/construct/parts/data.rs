@@ -30,8 +30,17 @@ fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
 fn start(tokenizer: &mut Tokenizer, list: List) -> State {
     // At a byte that can start a construct, none did: eat it as data.
     if let Some(byte) = tokenizer.current {
-        if marks_token(tokenizer, list, byte) {
+        let marks = marks_token(tokenizer, list, byte);
+        // A byte that starts no construct of the text can still be where
+        // one was tried: the `{` of attributes after another construct.
+        if marks
+            || tokenizer
+                .missed
+                .is_some_and(|missed| missed.start == tokenizer.point.index)
+        {
             note(tokenizer, list, byte);
+        }
+        if marks {
             tokenizer.enter(Name::Data);
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));

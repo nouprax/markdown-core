@@ -1850,7 +1850,10 @@ fn scan_tile_at(
         let (exit_flow, keep_flow_open) =
             if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
-                    if child.stack.as_slice() == [Name::CodeFenced] {
+                    if matches!(
+                        child.stack.as_slice(),
+                        [Name::CodeFenced | Name::FormulaFlow]
+                    ) {
                         if switches.weak_fence_check {
                             (FlowState::Idle, false)
                         } else {
@@ -1992,7 +1995,10 @@ fn decide_cut_at(
     if child.term.is_some() {
         return None;
     }
-    if child.stack.as_slice() == [Name::CodeFenced] {
+    if matches!(
+        child.stack.as_slice(),
+        [Name::CodeFenced | Name::FormulaFlow]
+    ) {
         if probe.has_no_flow_bytes {
             return None;
         }
