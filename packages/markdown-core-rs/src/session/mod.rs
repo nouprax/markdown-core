@@ -14,7 +14,10 @@ pub use profile::{
     CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase, ProfileBuilder,
     ProfileError, ProfileId, RuleId, RuleSpec,
 };
-pub use read::SourceText;
+pub use read::{
+    Class, ContainerHead, ContainerOpener, ContainerProps, LeafPiece, Mark, MarkRole, MarkState,
+    Partner, SourceText, TileNodes, Token, TokenOwner,
+};
 use std::sync::Arc;
 pub use text::TextChunks;
 
@@ -236,6 +239,46 @@ impl Snapshot {
     /// Borrowed text of this snapshot with every unit conversion (`O(1)`).
     pub fn source_text(&self) -> SourceText<'_> {
         SourceText::new(&self.state.text)
+    }
+
+    fn reader(&self) -> read::Reader<'_> {
+        read::Reader::new(&self.state.tree, self.state.doc_span_end)
+    }
+
+    /// The tile that holds byte `offset`, in `O(log B)`: the last tile for
+    /// the end of the document, none past it or in a document with no
+    /// bytes.
+    pub fn tile_at_byte(&self, offset: usize) -> Option<usize> {
+        if offset > self.len_bytes() {
+            return None;
+        }
+        let (tile, _, _) = self.state.tree.tile_at_byte(offset)?;
+        Some(tile.min(self.tile_count().checked_sub(1)?))
+    }
+
+    /// What tile `tile` adds to the document: its complete nodes, and the
+    /// containers around them that reach past it. `O(log B + tile)` for a
+    /// tile outside definition lists.
+    pub fn tile_nodes(&self, tile: usize) -> Option<TileNodes> {
+        self.reader().plan(tile).map(read::Plan::into_nodes)
+    }
+
+    /// The tokens of tile `tile`, which partition it, in source order.
+    /// `O(log B + tile)`, like [`Snapshot::tile_nodes`].
+    pub fn tile_tokens(&self, tile: usize) -> Option<Vec<Token>> {
+        self.reader().read(tile).map(|(_, tokens)| tokens)
+    }
+
+    /// The delimiter that token `token` of tile `tile` pairs with, as a
+    /// tile and an index among that tile's tokens.
+    pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
+        self.reader().partner_of(tile, token)
+    }
+
+    /// The whole of the container at index `depth` of
+    /// [`TileNodes::path`] of tile `tile`, in absolute UTF-8 bytes.
+    pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds> {
+        self.reader().plan(tile)?.container(usize::from(depth))
     }
 
     /// Count of text leaves, and of those shared (pointer-identical) with `other`. Explicit `O(n)`.

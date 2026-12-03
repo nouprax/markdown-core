@@ -4407,7 +4407,7 @@ pub const VOID_EVENTS: [Name; 101] = [
 /// What the bytes of an event are to a reader of the source.
 ///
 /// Every [`Name`][] has exactly one sort, so a new name has to be placed
-/// here. The first eleven are sorts of leaves, which hold bytes of their
+/// here. The first twelve are sorts of leaves, which hold bytes of their
 /// own; the last two are sorts of events that hold other events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sort {
@@ -4415,6 +4415,8 @@ pub enum Sort {
     Content,
     /// A marker that formed its construct.
     Delimiter,
+    /// A marker that formed its construct alone: it pairs with no other.
+    Lone,
     /// What continues a container on a line.
     Prefix,
     /// Whitespace and line endings.
@@ -4498,21 +4500,14 @@ impl Name {
             | Name::MarkSequence
             | Name::SubscriptSequence
             | Name::SuperscriptSequence
-            | Name::TableCellDivider
-            | Name::TableDelimiterMarker
-            | Name::TableDelimiterFiller
             | Name::TaskListItemMarker
             | Name::TaskListItemValue
             | Name::FrontmatterSequence
-            | Name::HardBreakEscape
-            | Name::HardBreakTail
             | Name::HeadingAtxSequence
-            | Name::HeadingSetextUnderlineSequence
             | Name::LabelImageMarker
             | Name::LabelNoteMarker
             | Name::LabelMarker
             | Name::FormulaSequence
-            | Name::CalloutFold
             | Name::CalloutMarker
             | Name::CrossLinkMarker
             | Name::DirectiveTextMarker
@@ -4528,10 +4523,17 @@ impl Name {
             | Name::ResourceMarker
             | Name::ResourceTitleMarker
             | Name::StrongSequence
+            | Name::ResourceDestinationLiteralMarker => Sort::Delimiter,
+            Name::HardBreakEscape
+            | Name::HardBreakTail
+            | Name::BlockIdentifier
+            | Name::TableCellDivider
+            | Name::TableDelimiterMarker
+            | Name::TableDelimiterFiller
             | Name::ThematicBreakSequence
-            | Name::ResourceDestinationLiteralMarker
             | Name::DefinitionBodyMarker
-            | Name::BlockIdentifier => Sort::Delimiter,
+            | Name::CalloutFold
+            | Name::HeadingSetextUnderlineSequence => Sort::Lone,
             Name::BlockQuoteMarker
             | Name::ListItemMarker
             | Name::ListItemValue

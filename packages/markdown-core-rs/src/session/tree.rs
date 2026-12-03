@@ -372,6 +372,30 @@ impl BlockRecord {
     pub fn stats(&self) -> BlockStats {
         self.cached_stats
     }
+
+    /// Whether a table is open where this tile starts.
+    #[must_use]
+    pub(crate) fn enters_table(&self) -> bool {
+        matches!(self.entry_state.flow, FlowState::Table { .. })
+    }
+
+    /// Whether a table is open where this tile ends.
+    #[must_use]
+    pub(crate) fn leaves_table(&self) -> bool {
+        matches!(self.exit_state.flow, FlowState::Table { .. })
+    }
+
+    /// Whether a fenced block is open where this tile starts.
+    #[must_use]
+    pub(crate) fn enters_code(&self) -> bool {
+        matches!(self.entry_state.flow, FlowState::Fence(_))
+    }
+
+    /// Whether a fenced block is open where this tile ends.
+    #[must_use]
+    pub(crate) fn leaves_code(&self) -> bool {
+        matches!(self.exit_state.flow, FlowState::Fence(_))
+    }
 }
 
 /// Associative summary over a contiguous sequence of [`BlockRecord`]s.
@@ -1427,6 +1451,8 @@ pub type AstBlockHead<'a> = (
 pub struct OuterListSpan {
     pub head_owner: OwnerId,
     pub start_tile: usize,
+    /// Index of the list's first item among `rel_items` of `start_tile`.
+    pub start_item: usize,
     pub end_tile: usize,
     pub span: Bounds,
     pub tight: bool,
@@ -2280,7 +2306,124 @@ impl BlockTree {
         self.list_span_for_marker(tile_idx, center_rec, list_depth, marker)
     }
 
-    fn list_span_for_marker(
+    /// The `List` of `marker` at `list_depth` whose first item in tile
+    /// `tile_idx` is item `start_item` of that tile and which starts there,
+    /// in `O(log B)`.
+    #[must_use]
+    pub(crate) fn list_span_from_item(
+        &self,
+        tile_idx: usize,
+        start_item: usize,
+        list_depth: usize,
+        marker: u8,
+    ) -> Option<OuterListSpan> {
+        self.eval_list_from(tile_idx, start_item, list_depth, marker)
+    }
+
+    /// The `List` of `marker` at `list_depth` that the last item of tile
+    /// `tile_idx` at that depth is in, in `O(log B)`.
+    #[must_use]
+    pub(crate) fn list_span_of_tail(
+        &self,
+        tile_idx: usize,
+        list_depth: usize,
+        marker: u8,
+    ) -> Option<OuterListSpan> {
+        let (_, rec) = self.tile_at(tile_idx)?;
+        let (broken, start) = rec_list_suffix_start(rec, list_depth, marker);
+        if broken {
+            self.eval_list_from(tile_idx, start?, list_depth, marker)
+        } else {
+            let (start_tile, start_item) = if tile_idx == 0 {
+                (0, start.unwrap_or(0))
+            } else {
+                self.find_list_start(tile_idx, rec, list_depth, marker)
+            };
+            self.eval_list_from(start_tile, start_item, list_depth, marker)
+        }
+    }
+
+    /// The last tile before `before` that does not keep its entry container
+    /// `depth` (counted from 0) through: the one that opened the container
+    /// at that depth which is open where tile `before` starts. `O(log B)`.
+    #[must_use]
+    pub(crate) fn last_tile_below(&self, before: usize, depth: usize) -> Option<usize> {
+        let d_u16 = clamp_depth(depth);
+        let mut total = self.stats.tiles;
+        for n2 in self.roots.iter().rev() {
+            let start2 = total - n2.stats.tiles;
+            if start2 >= before || n2.stats.min_depth > d_u16 {
+                total = start2;
+                continue;
+            }
+            let mut t1 = total;
+            for n1 in n2.items.iter().rev() {
+                let start1 = t1 - n1.stats.tiles;
+                if start1 >= before || n1.stats.min_depth > d_u16 {
+                    t1 = start1;
+                    continue;
+                }
+                let mut t0 = t1;
+                for leaf in n1.items.iter().rev() {
+                    let start0 = t0 - leaf.stats.tiles;
+                    if start0 >= before || leaf.stats.min_depth > d_u16 {
+                        t0 = start0;
+                        continue;
+                    }
+                    let mut index = t0;
+                    for rec in leaf.items.iter().rev() {
+                        index -= 1;
+                        if index < before && rec.kept_depth <= depth {
+                            return Some(index);
+                        }
+                    }
+                    t0 = start0;
+                }
+                t1 = start1;
+            }
+            total = start2;
+        }
+        None
+    }
+
+    /// The first tile from `from` on that does not keep its entry container
+    /// `depth` (counted from 0) through: the one that closes the container
+    /// at that depth which is open where tile `from` starts. `O(log B)`.
+    #[must_use]
+    pub(crate) fn first_tile_below(&self, from: usize, depth: usize) -> Option<usize> {
+        let d_u16 = clamp_depth(depth);
+        let mut base = 0usize;
+        for n2 in &self.roots {
+            let end2 = base + n2.stats.tiles;
+            if end2 <= from || n2.stats.min_depth > d_u16 {
+                base = end2;
+                continue;
+            }
+            for n1 in &n2.items {
+                let end1 = base + n1.stats.tiles;
+                if end1 <= from || n1.stats.min_depth > d_u16 {
+                    base = end1;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let end0 = base + leaf.stats.tiles;
+                    if end0 <= from || leaf.stats.min_depth > d_u16 {
+                        base = end0;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        if base >= from && rec.kept_depth <= depth {
+                            return Some(base);
+                        }
+                        base += 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn list_span_for_marker(
         &self,
         tile_idx: usize,
         center_rec: &BlockRecord,
@@ -2500,7 +2643,7 @@ impl BlockTree {
                         if !advance_list_eval_rec(
                             rec, base, byte_pos, skip_items, list_depth, marker, &mut st,
                         ) {
-                            return st.finish(start_tile);
+                            return st.finish(start_tile, start_item_idx);
                         }
                         base += 1;
                         byte_pos += rec.tile_bytes;
@@ -2509,7 +2652,7 @@ impl BlockTree {
             }
         }
 
-        st.finish(start_tile)
+        st.finish(start_tile, start_item_idx)
     }
 
     /// Query the enclosing multi-tile `CodeFenced` block around `tile_idx` in `O(log B)`, if any.
@@ -4237,12 +4380,13 @@ struct ListEvalState {
 }
 
 impl ListEvalState {
-    fn finish(self, start_tile: usize) -> Option<OuterListSpan> {
+    fn finish(self, start_tile: usize, start_item: usize) -> Option<OuterListSpan> {
         let head_owner = self.head_owner?;
         let loose = self.loose || (self.in_open_item && self.open_item_loose);
         Some(OuterListSpan {
             head_owner,
             start_tile,
+            start_item,
             end_tile: self.last_tile,
             span: Bounds::new(self.list_start, self.list_end.max(self.list_start)),
             tight: !loose,
