@@ -1,6 +1,6 @@
 import type { Document } from "../markup/document.js";
 import type { Bounds, TextUnit } from "../markup/values.js";
-import type { CommittedEdit, Edit, EditDiff, ReplacedBounds } from "../session.js";
+import type { Cause, CommittedEdit, Edit, EditDiff, TileDelta } from "../session.js";
 import { MarkdownCoreError } from "../common/markdown-core-error.js";
 import { Decoder, errorCodes, lengthOffset, statusOffset } from "../wire/node-decoder.js";
 import { native, type NativeExports } from "./native.js";
@@ -105,6 +105,9 @@ export function decodeMessage(nativeExports: NativeExports, message: number, uni
     }
 }
 
+/** The causes of a tile delta, by bit of the wire's cause set. */
+const causeNames: readonly Cause[] = ["text", "structure", "reference", "container"];
+
 function decodeDiffMessage(nativeExports: NativeExports, message: number): EditDiff {
     if (!message) throw new MarkdownCoreError("allocationFailed");
     try {
@@ -127,11 +130,10 @@ function decodeDiffMessage(nativeExports: NativeExports, message: number): EditD
             return value;
         };
         const readBounds = (): Bounds => ({ start: readU32(), end: readU32() });
-        const readBoundsList = (): readonly Bounds[] => {
-            const count = readU32();
-            const items: Bounds[] = [];
-            for (let index = 0; index < count; index += 1) items.push(readBounds());
-            return items;
+        const readBool = (): boolean => {
+            const value = view.getUint8(offset);
+            offset += 1;
+            return value !== 0;
         };
 
         const baseRevision = readU64();
@@ -141,23 +143,18 @@ function decodeDiffMessage(nativeExports: NativeExports, message: number): EditD
         for (let index = 0; index < editCount; index += 1) {
             textEdits.push({ oldRange: readBounds(), newRange: readBounds() });
         }
-        const removed = readBoundsList();
-        const inserted = readBoundsList();
-        const replacedCount = readU32();
-        const replaced: ReplacedBounds[] = [];
-        for (let index = 0; index < replacedCount; index += 1) {
-            replaced.push({ oldSpan: readBounds(), newSpan: readBounds() });
+        const tileCount = readU32();
+        const tiles: TileDelta[] = [];
+        for (let index = 0; index < tileCount; index += 1) {
+            const owner = readU64();
+            const old = readBool() ? readBounds() : null;
+            const next = readBool() ? readBounds() : null;
+            const bits = view.getUint8(offset);
+            offset += 1;
+            const causes = causeNames.filter((_, place) => (bits & (1 << place)) !== 0);
+            tiles.push({ owner, old, new: next, causes });
         }
-        const semantic = readBoundsList();
-        return {
-            baseRevision,
-            newRevision,
-            textEdits,
-            removed,
-            inserted,
-            replaced,
-            semantic
-        };
+        return { baseRevision, newRevision, textEdits, tiles };
     } finally {
         nativeExports.markdown_core_wire_free(message);
     }

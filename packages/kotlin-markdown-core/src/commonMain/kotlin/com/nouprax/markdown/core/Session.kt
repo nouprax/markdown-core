@@ -35,27 +35,61 @@ public data class Edit(
     }
 }
 
-/** A committed edit mapped into UTF-8 byte [Bounds] before and after the batch. */
+/**
+ * A committed edit: the range it replaced in the text before the batch and
+ * the range it gave in the text after it, both in the session's [TextUnit].
+ */
 public data class CommittedEdit(
     public val oldRange: Bounds,
     public val newRange: Bounds,
 )
 
-/** Old and new UTF-8 byte spans of a top-level block modified in place. */
-public data class ReplacedBounds(
-    public val oldSpan: Bounds,
-    public val newSpan: Bounds,
+/** Why a tile is listed in an [EditDiff]. */
+public enum class Cause {
+    /** Source inside the tile changed. */
+    TEXT,
+
+    /**
+     * What the tile contributes (its nodes, its share of a split leaf, its
+     * container openers or its tokens) changed.
+     */
+    STRUCTURE,
+
+    /**
+     * A definition one of the tile's hosts looks up appeared, went or
+     * resolves to another target.
+     */
+    REFERENCE,
+
+    /**
+     * A field of a container around the tile changed (a list's `tight`, a
+     * table's columns, a fence's `closed`, opener attributes or a block
+     * identifier), with the tile's own source unchanged.
+     */
+    CONTAINER,
+}
+
+/**
+ * One changed tile. [old] is `null` for an inserted tile and [new] is `null`
+ * for a removed one; both are in the session's [TextUnit].
+ */
+public data class TileDelta(
+    public val owner: Long,
+    public val old: Bounds?,
+    public val new: Bounds?,
+    public val causes: Set<Cause>,
 )
 
-/** Summary of text and top-level block changes committed by [Session.applyEdits]. */
+/**
+ * What [Session.applyEdits] committed: the text edits and every tile that is
+ * not what it was, ordered by new position, then old. A tile that is not
+ * listed is unchanged except for the shift [textEdits] gives.
+ */
 public data class EditDiff(
     public val baseRevision: Long,
     public val newRevision: Long,
     public val textEdits: kotlin.collections.List<CommittedEdit>,
-    public val removed: kotlin.collections.List<Bounds>,
-    public val inserted: kotlin.collections.List<Bounds>,
-    public val replaced: kotlin.collections.List<ReplacedBounds>,
-    public val semantic: kotlin.collections.List<Bounds>,
+    public val tiles: kotlin.collections.List<TileDelta>,
 )
 
 /**

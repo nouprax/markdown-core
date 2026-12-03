@@ -5,7 +5,8 @@ import {
     type CommittedEdit,
     type Edit,
     type EditDiff,
-    type ReplacedBounds,
+    type TileDelta,
+    type Cause,
     type SessionOptions,
     Attributes,
     type Record,
@@ -54,11 +55,12 @@ const editItem: Edit = { start: 0, end: 1, text: "##" };
 const applyOptions: ApplyEditsOptions = { baseRevision: sessionRev };
 const editDiff: EditDiff = session.applyEdits([editItem], applyOptions);
 const committedEdit: CommittedEdit | undefined = editDiff.textEdits[0];
-const replacedBounds: ReplacedBounds | undefined = editDiff.replaced[0];
+const tileDelta: TileDelta | undefined = editDiff.tiles[0];
+const tileCause: Cause | undefined = tileDelta?.causes[0];
 const sessionDoc: Document = session.document();
 const sessionText: string = session.text();
 session.close();
-void [committedEdit, replacedBounds, sessionDoc, sessionText];
+void [committedEdit, tileDelta, tileCause, sessionDoc, sessionText];
 const dump: string = document.dump("# typed");
 const explicitDump: string = MarkupDumper.dump(document, "# typed");
 const nodeDump: string = document.dump(document.content[0]!, "# typed");

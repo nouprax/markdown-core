@@ -73,9 +73,14 @@ a reader that received only a pointer knows where the message ends.
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
 - Status 2 is a session edit diff: `u64 base_revision`, `u64 new_revision`,
-  `[(Bounds, Bounds)]` committed UTF-8 text edits, `[Bounds]` removed block
-  spans, `[Bounds]` inserted block spans, `[(Bounds, Bounds)]` replaced block
-  spans, and `[Bounds]` remote semantic block spans.
+  `[(Bounds, Bounds)]` committed text edits (old range, new range), and the
+  changed tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the
+  `Bounds` it had when the flag is set (unset: the tile was inserted), `Bool`
+  then the `Bounds` it has when the flag is set (unset: the tile was removed),
+  and `u8` causes, a bit set: `1` text, `2` structure, `4` reference, `8`
+  container. Tiles are ordered by new position, then old. Every offset is in
+  the session's unit: one of the text before the edit counts in that text,
+  and one of the text after it in the new text.
 - Status 3 is a session source text export: one `String`.
 
 ## Values

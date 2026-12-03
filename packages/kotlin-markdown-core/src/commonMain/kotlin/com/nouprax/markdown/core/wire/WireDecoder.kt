@@ -121,18 +121,20 @@ internal object WireDecoder {
             val baseRevision = int()
             val newRevision = int()
             val textEdits = list { CommittedEdit(Bounds(u32(), u32()), Bounds(u32(), u32())) }
-            val removed = list { Bounds(u32(), u32()) }
-            val inserted = list { Bounds(u32(), u32()) }
-            val replaced = list { ReplacedBounds(Bounds(u32(), u32()), Bounds(u32(), u32())) }
-            val semantic = list { Bounds(u32(), u32()) }
+            val tiles =
+                list {
+                    val owner = int()
+                    val old = if (u8() != 0) Bounds(u32(), u32()) else null
+                    val new = if (u8() != 0) Bounds(u32(), u32()) else null
+                    val bits = u8()
+                    val causes = Cause.entries.filter { bits and (1 shl it.ordinal) != 0 }
+                    TileDelta(owner, old, new, causes.toSet())
+                }
             return EditDiff(
                 baseRevision = baseRevision,
                 newRevision = newRevision,
                 textEdits = textEdits,
-                removed = removed,
-                inserted = inserted,
-                replaced = replaced,
-                semantic = semantic,
+                tiles = tiles,
             )
         }
 

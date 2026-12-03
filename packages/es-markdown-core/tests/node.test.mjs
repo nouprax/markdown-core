@@ -1806,14 +1806,24 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     const diff1 = session.applyEdits([{ start: 2, end: 4, text: "Rocket" }]);
     assert.equal(diff1.baseRevision, 1);
     assert.equal(diff1.newRevision, 2);
-    assert.deepEqual(diff1.textEdits, [{ oldRange: { start: 2, end: 6 }, newRange: { start: 2, end: 8 } }]);
-    assert.equal(diff1.replaced.length, 1);
+    // Offsets are in the session's unit: UTF-16 here, before and after.
+    assert.deepEqual(diff1.textEdits, [{ oldRange: { start: 2, end: 4 }, newRange: { start: 2, end: 8 } }]);
+    assert.equal(diff1.tiles.length, 1);
+    assert.deepEqual(diff1.tiles[0].old, { start: 0, end: 11 });
+    assert.deepEqual(diff1.tiles[0].new, { start: 0, end: 15 });
+    assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
 
     const text2 = session.text();
     const v1Offset = text2.indexOf("/v1");
     const diff2 = session.applyEdits([{ start: v1Offset, end: v1Offset + 3, text: "/v2" }], { baseRevision: 2 });
     assert.equal(diff2.newRevision, 3);
-    assert.equal(diff2.semantic.length, 1);
+    // The definition's tile changed; the tile of the link that names it is
+    // listed for the reference alone.
+    assert.deepEqual(
+        diff2.tiles.map((tile) => tile.causes),
+        [["reference"], ["text", "structure"]]
+    );
+    assert.deepEqual(diff2.tiles[0].new, diff2.tiles[0].old);
 
     const materialized = session.document();
     const expected = Document.parse(session.text());
@@ -1837,7 +1847,7 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     utf8Session.close();
 });
 
-test("api: session container-interior edits emit fine-grained diffs and List.tight semantic spans", () => {
+test("api: session container-interior edits list one tile, and the tiles of a list that turns loose", () => {
     const lines = ["> [!NOTE] Container"];
     for (let i = 0; i < 200; i++) {
         lines.push(`> - item ${String(i).padStart(3, "0")}`);
@@ -1845,28 +1855,29 @@ test("api: session container-interior edits emit fine-grained diffs and List.tig
     const initial = `${lines.join("\n")}\n`;
     const session = Session.open(initial);
 
-    // 1. Edit interior list item 100 inside Callout -> narrow interior replaced span, 0 semantic spans.
+    // 1. Edit list item 100 inside the callout: its tile alone is listed.
     const target = "> - item 100";
     const itemStart = initial.indexOf(target);
     const diff1 = session.applyEdits([
         { start: itemStart, end: itemStart + target.length, text: "> - item 100 updated" }
     ]);
-    assert.equal(diff1.replaced.length, 1);
-    assert.ok(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 40);
-    assert.equal(diff1.semantic.length, 0);
+    assert.equal(diff1.tiles.length, 1);
+    assert.ok(diff1.tiles[0].new.end - diff1.tiles[0].new.start < 40);
+    assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(session.document(), Document.parse(session.text())));
 
-    // 2. Insert quoted blank line `>\n` after item 100 -> flips outer List.tight true -> false and emits semantic span!
+    // 2. Insert a quoted blank line after item 100: the list turns loose.
     const afterLine = session.text().indexOf("\n", itemStart) + 1;
     const diff2 = session.applyEdits([{ start: afterLine, end: afterLine, text: ">\n" }]);
-    assert.equal(diff2.semantic.length, 1);
-    assert.ok(diff2.semantic[0].end - diff2.semantic[0].start > 2000);
+    // Each tile of the list is listed with `container`: the list it is in is loose now.
+    const loose = diff2.tiles.filter((tile) => tile.causes.includes("container"));
+    assert.equal(loose.length, 200);
     assert.ok(markupEquals(session.document(), Document.parse(session.text())));
 
     session.close();
 });
 
-test("api: session table rows, fenced code lines, and nested lists emit narrow diffs and semantic spans", () => {
+test("api: session table rows, fenced code lines, and nested lists list one tile, and the rows of a table whose columns change", () => {
     const tblLines = ["| Key | Value |", "| :- | -: |"];
     for (let i = 0; i < 200; i++) {
         tblLines.push(`| k${String(i).padStart(3, "0")} | ${i} |`);
@@ -1879,9 +1890,9 @@ test("api: session table rows, fenced code lines, and nested lists emit narrow d
     const tblDiff1 = tblSession.applyEdits([
         { start: rowStart, end: rowStart + rowTarget.length, text: "| k100 | 999 |" }
     ]);
-    assert.equal(tblDiff1.replaced.length, 1);
-    assert.ok(tblDiff1.replaced[0].newSpan.end - tblDiff1.replaced[0].newSpan.start < 32);
-    assert.equal(tblDiff1.semantic.length, 0);
+    assert.equal(tblDiff1.tiles.length, 1);
+    assert.ok(tblDiff1.tiles[0].new.end - tblDiff1.tiles[0].new.start < 32);
+    assert.deepEqual(tblDiff1.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
 
     const alignTarget = "| :- | -: |";
@@ -1889,8 +1900,8 @@ test("api: session table rows, fenced code lines, and nested lists emit narrow d
     const tblDiff2 = tblSession.applyEdits([
         { start: alignStart, end: alignStart + alignTarget.length, text: "| -: | :- |" }
     ]);
-    assert.equal(tblDiff2.semantic.length, 1);
-    assert.ok(tblDiff2.semantic[0].end - tblDiff2.semantic[0].start > 2000);
+    // Each row is listed with `container`: the columns of its table changed.
+    assert.equal(tblDiff2.tiles.filter((tile) => tile.causes.includes("container")).length, 201);
     assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
     tblSession.close();
 
@@ -1906,10 +1917,10 @@ test("api: session table rows, fenced code lines, and nested lists emit narrow d
     const codeDiff = codeSession.applyEdits([
         { start: codeStart, end: codeStart + codeTarget.length, text: "let v_100 = 777;" }
     ]);
-    assert.equal(codeDiff.replaced.length, 1);
-    assert.ok(codeDiff.replaced[0].newSpan.end - codeDiff.replaced[0].newSpan.start < 32);
-    assert.equal(codeDiff.semantic.length, 1);
-    assert.ok(codeDiff.semantic[0].end - codeDiff.semantic[0].start > 2000);
+    // A line of a fenced block is a tile, and it alone is listed.
+    assert.equal(codeDiff.tiles.length, 1);
+    assert.ok(codeDiff.tiles[0].new.end - codeDiff.tiles[0].new.start < 32);
+    assert.deepEqual(codeDiff.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(codeSession.document(), Document.parse(codeSession.text())));
     codeSession.close();
 });

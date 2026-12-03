@@ -17,27 +17,46 @@ export interface Edit {
     readonly text: string;
 }
 
-/** A committed edit mapped into UTF-8 byte `Bounds` before and after the batch. */
+/** A committed edit: the range it replaced in the text before the batch and
+ * the range it gave in the text after it, both in the session's `TextUnit`. */
 export interface CommittedEdit {
     readonly oldRange: Bounds;
     readonly newRange: Bounds;
 }
 
-/** Old and new UTF-8 byte spans of a top-level block modified in place. */
-export interface ReplacedBounds {
-    readonly oldSpan: Bounds;
-    readonly newSpan: Bounds;
+/**
+ * Why a tile is listed in an `EditDiff`.
+ *
+ * - `text`: source inside the tile changed.
+ * - `structure`: what the tile contributes (its nodes, its share of a split
+ *   leaf, its container openers or its tokens) changed.
+ * - `reference`: a definition one of its hosts looks up appeared, went or
+ *   resolves to another target.
+ * - `container`: a field of a container around the tile changed (a list's
+ *   `tight`, a table's columns, a fence's `closed`, opener attributes or a
+ *   block identifier), with the tile's own source unchanged.
+ */
+export type Cause = "text" | "structure" | "reference" | "container";
+
+/** One changed tile. `old` is `null` for an inserted tile and `new` is `null`
+ * for a removed one; both are in the session's `TextUnit`. */
+export interface TileDelta {
+    readonly owner: number;
+    readonly old: Bounds | null;
+    readonly new: Bounds | null;
+    readonly causes: readonly Cause[];
 }
 
-/** Summary of text and top-level block changes committed by `Session.applyEdits`. */
+/**
+ * What `Session.applyEdits` committed: the text edits and every tile that is
+ * not what it was, ordered by new position, then old. A tile that is not
+ * listed is unchanged except for the shift `textEdits` gives.
+ */
 export interface EditDiff {
     readonly baseRevision: number;
     readonly newRevision: number;
     readonly textEdits: readonly CommittedEdit[];
-    readonly removed: readonly Bounds[];
-    readonly inserted: readonly Bounds[];
-    readonly replaced: readonly ReplacedBounds[];
-    readonly semantic: readonly Bounds[];
+    readonly tiles: readonly TileDelta[];
 }
 
 /** Options when opening an incremental `Session`. */
