@@ -224,6 +224,12 @@ pub struct TileNodes {
     pub bounds: Bounds,
     pub path: Vec<ContainerHead>,          // enclosing containers, outermost first
     pub nodes: Vec<Node>,                  // complete nodes this tile contributes, absolute spans
+    pub piece: Option<LeafPiece>,          // this tile's share of a leaf split across tiles
+}
+
+pub struct LeafPiece {
+    pub bounds: Bounds,                    // the tile's lines of the leaf, absolute
+    pub literal: String,                   // those lines after container prefixes and fence indentation
 }
 
 pub struct ContainerHead {
@@ -237,6 +243,7 @@ pub enum ContainerProps {
     ListItem { status: Option<Status> },
     Table { columns: Vec<Flow> },
     CodeBlock { info: Option<String>, language: Option<String>, closed: bool },
+    FormulaBlock { closed: bool },
     Footnote { label: Option<String> },
     Directive { name: String },
     Definition { compact: bool },
@@ -246,6 +253,14 @@ impl Snapshot {
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds>; // O(log B)
 }
 ```
+
+Fenced code and formula blocks are leaves in the canonical AST, but the block
+tree splits them into one tile per line (`CodeFencedStart` /
+`CodeFencedPiece` in `session/tree.rs`). In the tile view they appear as the
+innermost `ContainerHead` (`CodeBlock` or `FormulaBlock`) plus a `LeafPiece`
+holding only that tile's lines, so an interior tile is redrawn in
+`O(log B + tile)` without materializing the whole block. The canonical node's
+`literal` is the concatenation of its pieces in order.
 
 `ContainerProps` carries exactly the fields of the matching canonical node
 kind that are not children, so a tile reported with `Cause::Container` (list
@@ -496,6 +511,11 @@ middle and end, and inside the deepest container.
   most 2 tiles in every shape, plus `Container` tiles only when a container
   property actually changed. Edits with non-local effects are bounded by A4
   instead: their tile count equals the tiles whose parse really changed.
+- A2.2b For every fenced code and formula block in every fixture and fuzz
+  step, concatenating the `LeafPiece::literal` of its tiles equals the
+  canonical node's `literal`, and `tile_nodes` on an interior tile of a
+  `fenced-code` / `list-fenced-code` block of `N` lines passes the sublinear
+  gate.
 - A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
   alone reproduces the tile's rendering state from a fresh parse
   (`ContainerProps` equal), with no whole-document materialization.
@@ -582,7 +602,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | --- | --- | --- |
 | 1 | Height-generic `TextStore`, `TextView`, public conversions | A6.2, A6.3, A7.1, A0.* |
 | 2 | Event classification, `MarkState` events in L2, AST joining | A1.1–A1.4, A3.2–A3.3, A0.7 |
-| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps`, `container_bounds` | A1.1a, A1.5, A2.3, A0.5 |
+| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps` and `LeafPiece`, `container_bounds` | A1.1a, A1.5, A2.2b, A2.3, A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
 | 5 | `Feature::LooseFlanks`, `Feature::EastAsianWords` | A5.* |
 | 6 | Bindings (Swift, Kotlin, ES) expose tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 per platform |
