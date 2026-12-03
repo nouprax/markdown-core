@@ -150,10 +150,23 @@ One rule decides the state of every marker in every construct:
 Bytes that look like markers but were rejected by a byte or by flanking
 (`a ** b`, an escaped `\*`) are `Class::Literal`, not delimiters.
 
-The distinction "ran out of input" versus "rejected by a byte" is uniform: the
-inline runner already knows the failure position of each attempt
-(`StepOutcome::NoMatch { failed_read_end }`, `incremental-engine.md` §2.3). A
-failure at the host end is `Unclosed`; any other failure is `Literal`.
+The distinction "ran out of input" versus "rejected by a byte" is uniform, and
+it is recorded as an explicit outcome, not derived from how far an attempt
+read. A read extent cannot tell them apart: `[x](u "t"x` reads to the host
+end but is rejected by the final `x` where `)` is required (`resource_end` in
+`label_end.rs`), and no further input can repair it. Every failed attempt
+therefore reports one of:
+
+```rust
+pub enum Miss {
+    Exhausted,                 // input ended while the construct could still complete
+    Rejected { at: usize },    // this byte made completion impossible
+}
+```
+
+`StepOutcome::NoMatch` gains this field beside `failed_read_end`. `Exhausted`
+marks the opener `Unclosed`; `Rejected` makes its bytes `Literal`. A construct
+that cannot tell yet is a defect in that construct, caught by A3.3.
 
 ### 3.2 Ownership and AST invariance
 
@@ -205,7 +218,8 @@ pub enum Cause { Text, Structure, Reference, Container }
 - `Structure`: the tile's nodes or tokens changed (implies a relayout).
 - `Reference`: a definition winner or presence changed for one of its hosts.
 - `Container`: a property of an enclosing container that the tile renders
-  changed (list `tight`, table columns), without the tile's own bytes changing.
+  changed (list `tight`, table columns, or the opener's `anchor` /
+  `attributes`), without the tile's own bytes changing.
 
 A tile not listed is unchanged except for a shift given by `text_edits`. The
 diff is **complete** (every tile whose `tile_nodes` or `tile_tokens` differ
@@ -234,6 +248,8 @@ pub struct LeafPiece {
 
 pub struct ContainerHead {
     pub props: ContainerProps,             // typed state the tile needs to render
+    pub anchor: Option<String>,            // the container node's anchor
+    pub attributes: Attributes,            // the container node's attributes
     pub opener: Option<Bounds>,            // present when this tile opens it
 }
 
@@ -262,8 +278,9 @@ holding only that tile's lines, so an interior tile is redrawn in
 `O(log B + tile)` without materializing the whole block. The canonical node's
 `literal` is the concatenation of its pieces in order.
 
-`ContainerProps` carries exactly the fields of the matching canonical node
-kind that are not children, so a tile reported with `Cause::Container` (list
+`ContainerProps`, `anchor` and `attributes` together carry exactly the fields
+of the matching canonical node that are not children (for example a fence's
+`.numberLines startFrom="10"` or a directive's `.box role="note"`), so a tile reported with `Cause::Container` (list
 `tight` flipped, table columns realigned, fence closed) can be redrawn from
 `tile_nodes` alone. Properties decided by the whole container (`tight`,
 `columns`, `closed`) come from the block-tree summaries that already compute
@@ -516,7 +533,9 @@ middle and end, and inside the deepest container.
   gate.
 - A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
   alone reproduces the tile's rendering state from a fresh parse
-  (`ContainerProps` equal), with no whole-document materialization.
+  (`ContainerProps`, `anchor` and `attributes` equal), with no
+  whole-document materialization; editing an opener's attributes reports every
+  interior tile of that container with `Cause::Container`.
 - A2.3 `tile_index_of`, `tile_at_byte`, `container_bounds`, `tile_nodes` pass
   `check-rust-sublinear.mjs` (≤ 1.5× instructions at `4N`) in every shape.
 
@@ -532,6 +551,9 @@ middle and end, and inside the deepest container.
   every typed marker byte is `Delimiter` with a state from §3.1 or `Literal`
   by the §3.1 rule, never `Content`; `EditDiff::tiles` holds only the host's
   tile (plus `Reference` tiles when the script itself adds a definition).
+- A3.2a Rejection at the last byte is `Literal`, not `Unclosed`: `[x](u "t"x`,
+  ``a `` `x` `` at host end, `**a**` followed by a closer-only run, and each
+  construct's equivalent are in the scripts.
 - A3.3 A table of expected states per prefix (`specs/editor/mark-states.json`)
   covers each script once, so the states are reviewed, not just consistent.
 - A3.4 Per-keystroke instructions pass the sublinear gate in every shape,
