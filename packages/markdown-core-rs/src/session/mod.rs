@@ -6,7 +6,7 @@ pub mod index;
 pub mod profile;
 pub mod text;
 pub mod tree;
-pub mod view;
+pub mod read;
 
 use crate::ast::{Bounds, Node};
 use driver::{commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource};
@@ -16,7 +16,7 @@ pub use profile::{
 };
 use std::sync::Arc;
 pub use text::TextChunks;
-pub use view::SourceText;
+pub use read::SourceText;
 
 /// Monotonic document revision identifier within a [`Session`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]

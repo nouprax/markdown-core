@@ -119,10 +119,10 @@ fn imports(text: &str) -> Vec<(usize, String)> {
 /// one is forbidden: imports go down the layer table of §1 only.
 ///
 /// - `text` (L0) knows no syntax: nothing of the parser, the block tree, the
-///   relation index, the driver or the views.
-/// - `tree` (L1, L2) and `index` (L3) are below the driver and the views.
-/// - `driver` (L4) is never reachable from a view, and never reaches one.
-/// - `view` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
+///   relation index, the driver or the readers.
+/// - `tree` (L1, L2) and `index` (L3) are below the driver and the readers.
+/// - `driver` (L4) is never reachable from a reader, and never reaches one.
+/// - `read` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
 const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/text.rs",
@@ -130,7 +130,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::session::tree",
             "crate::session::index",
             "crate::session::driver",
-            "crate::session::view",
+            "crate::session::read",
             "crate::session::profile",
             "crate::event",
             "crate::tokenizer",
@@ -148,7 +148,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         "session/tree.rs",
         &[
             "crate::session::driver",
-            "crate::session::view",
+            "crate::session::read",
             "crate::wire",
             "crate::ffi",
         ],
@@ -157,7 +157,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         "session/index.rs",
         &[
             "crate::session::driver",
-            "crate::session::view",
+            "crate::session::read",
             "crate::wire",
             "crate::ffi",
         ],
@@ -166,7 +166,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         "session/profile.rs",
         &[
             "crate::session::driver",
-            "crate::session::view",
+            "crate::session::read",
             "crate::session::tree",
             "crate::wire",
             "crate::ffi",
@@ -174,10 +174,10 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ),
     (
         "session/driver.rs",
-        &["crate::session::view", "crate::wire", "crate::ffi"],
+        &["crate::session::read", "crate::wire", "crate::ffi"],
     ),
     (
-        "session/view.rs",
+        "session/read.rs",
         &[
             "crate::session::driver",
             "crate::parser",
@@ -268,7 +268,7 @@ fn no_interior_mutation() {
 }
 
 /// A0.4: offsets are UTF-8 bytes everywhere but in `session/text.rs`, which
-/// alone counts UTF-16 code units. The session root, the views, the wire
+/// alone counts UTF-16 code units. The session root, the readers, the wire
 /// encoder and the C ABI route a [`Unit`][markdown_core::session::Unit] to it
 /// and do no arithmetic of their own.
 ///

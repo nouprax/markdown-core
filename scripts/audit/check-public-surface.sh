@@ -43,7 +43,7 @@ fi
 
 # ONLY THE TRANSACTION DRIVER BUILDS A SNAPSHOT'S STATE. `DriverState` is
 # crate-private, its fields are crate-private, and its `_sealed` field is
-# private to `session/driver.rs`, so no view or binding can assemble one.
+# private to `session/driver.rs`, so no reader or binding can assemble one.
 rust_session=packages/markdown-core-rs/src/session
 grep -q '^pub(crate) struct DriverState {$' "$rust_session/driver.rs" \
     || fail "DriverState is not crate-private"

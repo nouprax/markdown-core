@@ -292,34 +292,34 @@ fn middle_edit_shares_leaves_and_block_records() {
 fn source_text_reports_distinct_errors() {
     let session = Session::open("a😀\r\nb", DialectProfile::core()).expect("open");
     let snapshot = session.snapshot();
-    let view = snapshot.source_text();
-    assert_eq!(view.len(Unit::Utf8), 8);
-    assert_eq!(view.len(Unit::Utf16), 6);
-    assert_eq!(view.line_count(), 2);
-    assert_eq!(view.line_at(8), Ok(1));
-    assert_eq!(view.line_at(6), Ok(0));
-    assert_eq!(view.line_start(1), Ok(7));
-    assert_eq!(view.slice(Bounds::new(1, 5)).as_deref(), Ok("😀"));
-    assert_eq!(view.to_unit(5, Unit::Utf16), Ok(3));
-    assert_eq!(view.to_byte(3, Unit::Utf16), Ok(5));
+    let text = snapshot.source_text();
+    assert_eq!(text.len(Unit::Utf8), 8);
+    assert_eq!(text.len(Unit::Utf16), 6);
+    assert_eq!(text.line_count(), 2);
+    assert_eq!(text.line_at(8), Ok(1));
+    assert_eq!(text.line_at(6), Ok(0));
+    assert_eq!(text.line_start(1), Ok(7));
+    assert_eq!(text.slice(Bounds::new(1, 5)).as_deref(), Ok("😀"));
+    assert_eq!(text.to_unit(5, Unit::Utf16), Ok(3));
+    assert_eq!(text.to_byte(3, Unit::Utf16), Ok(5));
     assert_eq!(
-        view.slice(Bounds::new(2, 5)),
+        text.slice(Bounds::new(2, 5)),
         Err(SessionError::NotCharBorder { offset: 2 })
     );
     assert_eq!(
-        view.to_byte(2, Unit::Utf16),
+        text.to_byte(2, Unit::Utf16),
         Err(SessionError::NotCharBorder { offset: 2 })
     );
     assert!(matches!(
-        view.line_at(9),
+        text.line_at(9),
         Err(SessionError::OutOfBounds { .. })
     ));
     assert!(matches!(
-        view.line_start(2),
+        text.line_start(2),
         Err(SessionError::OutOfBounds { .. })
     ));
     assert!(matches!(
-        view.chunks(Bounds { start: 5, end: 1 }),
+        text.chunks(Bounds { start: 5, end: 1 }),
         Err(SessionError::OutOfBounds { .. })
     ));
 }

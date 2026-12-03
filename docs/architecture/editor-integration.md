@@ -28,7 +28,7 @@ Non-goals:
   stable. The parse of every prefix stays the specified parse. Stability for
   the editor comes from exposing more information (R3), not from changing
   semantics.
-- Exposing the new view, snapshot and profile surfaces through Swift, Kotlin
+- Exposing the new reader, snapshot and profile surfaces through Swift, Kotlin
   and ES in the earlier phases. New public capabilities settle in Rust first
   (§8, phase 7 covers bindings); phases 4 and 5 touch bindings only to keep
   existing diff decoders and shared fixture conformance green.
@@ -46,16 +46,16 @@ interior mutability, or call back into a writer.
 | L1 Block | `session::tree` (`BlockTree`, `BlockRecord`) | Tiles, checkpoints, container frames, tile-relative **block events** | L0 | Resolves inline syntax |
 | L2 Inline | `session::tree::InlineData` produced by the inline runner | Per-host resolved **inline events**, including delimiter state (§3) | L0, L3 (probe only) | Spans hosts |
 | L3 Relation | `session::index` (`RelationIndex`) | Definition candidates and winners, host dependents, `OwnerId → OrderKey` | L1, L2 summaries | Parses |
-| L4 Transaction | `session::driver` | The only code that builds a `DriverState`; produces `Snapshot` and `EditDiff` | L0–L3 | Is reachable from a view |
-| L5 Views (new) | `session::view` | Nothing persistent. Pure functions `Snapshot → SourceText / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
+| L4 Transaction | `session::driver` | The only code that builds a `DriverState`; produces `Snapshot` and `EditDiff` | L0–L3 | Is reachable from a reader |
+| L5 Readers (new) | `session::read` | Nothing persistent. Pure functions `Snapshot → SourceText / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
 | L6 Edge | `wire`, `ffi`, bindings | Encoding only; converts outbound offsets to the session unit by calling L0 through `SourceText` | L5 | Does its own UTF-16 arithmetic |
 
 The canonical AST (`ast::Node`) stays a projection of L1 + L2 + L3. The new
-token view (§2) is a second projection of the same events. Neither is a
+token reading (§2) is a second projection of the same events. Neither is a
 source of truth, and neither is stored.
 
-Dependency direction is strictly downward in the table: `view` may import
-`text`, `tree`, `index`; `driver` may not import `view`; `text` imports none of
+Dependency direction is strictly downward in the table: `read` may import
+`text`, `tree`, `index`; `driver` may not import `read`; `text` imports none of
 them. §7.1 turns this into a test.
 
 ## 2. R1: Lossless tokens and delimiter ranges
@@ -63,7 +63,7 @@ them. §7.1 turns this into a test.
 ### 2.1 Model
 
 Every byte of a snapshot belongs to exactly one **token**. Tokens are the leaf
-events that the block and inline layers already store; the view only
+events that the block and inline layers already store; the reader only
 classifies them.
 
 ```rust
@@ -147,9 +147,9 @@ remains exact when the same line also carries task-list `[x]` or attribute
   compile until it is classified.
 - Tokens come from `BlockRecord::block_events` and each host's
   `InlineData::sub_events`, shifted by the tile start. No byte is rescanned
-  and no rule runs; the view increments no parse counter.
+  and no rule runs; the reader increments no parse counter.
 - A gap between leaf events is a tokenizer defect. It is fixed in the
-  construct that left the gap, not filled by the view.
+  construct that left the gap, not filled by the reader.
 
 ### 2.3 Interface (`Snapshot`, all `O(log B + tile)`)
 
@@ -170,7 +170,7 @@ for `offset < self.len_bytes()`, the last tile (`self.tile_count() - 1`) for
 `offset > self.len_bytes()`; an empty document has no tiles and returns `None`.
 The canonical AST is unchanged, including its documented choice that the
 document range ends at its last content. Full coverage is a property of the
-token view: tile ranges partition `[0, len)`, and each tile's tokens partition
+token reading: tile ranges partition `[0, len)`, and each tile's tokens partition
 the tile.
 
 ## 3. R3: Half-typed input and delimiter state
@@ -241,7 +241,7 @@ A3.3.
 ### 3.3 What stays as specified
 
 `a **b` (text) → `a **b*` (`Text("a *") + Emphasis`) → `a **b**` (`Strong`) is
-the specified parse of each prefix. The core does not hide it. The token view
+the specified parse of each prefix. The core does not hide it. The token reading
 reports `**` as `Unclosed`, then the outer `*` as `Unclosed` and the inner as
 `Paired`, then both `Paired`, so the editor can keep the markers visible
 while the cursor is inside an unclosed run. Every such change is confined to
@@ -349,7 +349,7 @@ Fenced code blocks (`CodeFenced`) and fenced formula blocks (`$$` / `\[`
 `FormulaFlow` as well as ```` ```formula ````) are leaves in the canonical AST,
 but the block tree splits both into one tile per line (`FlowState` +
 `CodeFencedStart` / `CodeFencedPiece`, extended to `FormulaFlow`). In the tile
-view they appear as the innermost `ContainerHead` (`CodeBlock` with
+reading they appear as the innermost `ContainerHead` (`CodeBlock` with
 `fenced: true` or `FormulaBlock`) plus a `LeafPiece` holding only that tile's
 untrimmed lines, so an interior tile is redrawn in `O(log B + tile)` without
 materializing the whole block. Concatenating `LeafPiece::literal` in order
@@ -582,7 +582,7 @@ impl SourceText<'_> {
   and tile nodes (`status = 5`). The wire and FFI encoders convert every
   outbound offset (`EditDiff`, tokens, tile bounds, container bounds) to the
   session unit through `SourceText`. Old-coordinate offsets use the base
-  snapshot's view and new ones the new snapshot's view; the transaction keeps
+  snapshot's `SourceText` and new ones the new snapshot's `SourceText`; the transaction keeps
   both, so the encoder needs no extra state.
 - Rust callers that want UTF-16 call `SourceText::to_unit` themselves; the Rust
   API never mixes units in one value.
@@ -639,7 +639,7 @@ impl DialectProfile {
   allowed fallback.
 - Custom rules (`ProfileBuilder::register_rule`, `RuleSpec::custom_inline` is a
   Rust `fn` pointer) stay Rust-only; they cannot cross the C ABI safely.
-- `ProfileId` is part of every snapshot, and the token view, tile nodes and
+- `ProfileId` is part of every snapshot, and the token reading, tile nodes and
   diffs are defined per profile; nothing caches across a profile change.
 
 ## 7. Acceptance criteria
@@ -656,8 +656,8 @@ middle and end, and inside the deepest container.
 ### 7.1 Architecture compliance (all phases)
 
 - A0.1 `tests/modules.rs` parses `use` items under `src/session/` and fails on
-  any import against the direction in §1 (`driver` → `view`, `text` → any
-  syntax module, `view` → `driver`).
+  any import against the direction in §1 (`driver` → `read`, `text` → any
+  syntax module, `read` → `driver`).
 - A0.2 `tests/modules.rs` fails on any `core::cell` / `std::cell` (`Cell`,
   `RefCell`, `OnceCell`), `std::sync` (`Mutex`, `RwLock`, `OnceLock`) or
   `static mut` anywhere under `src/` (with `ParseState`'s `Cell` counters
@@ -841,7 +841,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 4 | Unified `EditDiff`, MCB4 diff message (`status = 2`) with coordinated decoder updates in Swift, Kotlin and ES, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A3.1, A3.2, A3.4 (except risk-1 shapes), A4.*, A7.2 (diff), `conformance:*` |
 | 5 | `Feature::LooseFlanks` enabled in `DialectProfile::core()`, fixture/spec updates, rebuild native binding parser artifacts | A5.*, `conformance:*` |
 | 6 | `ProfileChoice`, feature requirements and codes, FFI `Snapshot` handle, C ABI and MCB4 profile/token/tile-node messages | A7.2 (tokens, tile nodes), A8.1–A8.3 (Rust, C ABI), A8.5 |
-| 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted views | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
+| 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted readers | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
 `examples/sublinear.rs`; they remain exempt from A3.4 until risk 1 is

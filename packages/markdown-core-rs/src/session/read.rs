@@ -1,4 +1,4 @@
-//! Read-only views of one [`Snapshot`][crate::session::Snapshot]: text, tokens and per-tile nodes.
+//! Read-only derivations from one [`Snapshot`][crate::session::Snapshot]: text, tokens and per-tile nodes.
 //!
 //! Nothing here is stored. Every function is a pure projection of the text,
 //! block tree and relation index of one snapshot: it mutates nothing, keeps
