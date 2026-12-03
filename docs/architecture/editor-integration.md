@@ -82,7 +82,12 @@ pub enum Class {
 pub struct Delimiter {
     pub side: Side,              // Open, Close, or Inner (e.g. `](` of a link)
     pub state: MarkState,        // §3
-    pub partner: Option<u32>,    // index of the matching opener/closer in the same tile view
+    pub partner: Option<Partner>,
+}
+
+pub enum Partner {
+    Local(u32),                  // index of the matching delimiter in this tile's tokens
+    Container(u16),              // the opposite fence of the container at this depth, in another tile
 }
 
 pub enum TokenOwner {
@@ -105,7 +110,13 @@ tile does not invalidate the prefix tokens of every later tile. This keeps
 R1 compatible with locality.
 
 `partner` gives linked deletion: deleting one `**` lets the editor find and
-delete the other without reparsing.
+delete the other without reparsing. Inline pairs are always in one host, so
+`Local`. Block delimiters (fences, `$$`, `:::`, comment blocks) open and close
+in different tiles, so the opener and closer each name the container depth,
+and `Snapshot::partner_of(tile, token)` resolves it in `O(log B)`: the
+container's bounds come from `container_bounds`, its first and last tiles from
+`tile_at_byte`, and the fence token is the first or last `Delimiter` token of
+that tile.
 
 ### 2.2 Derivation
 
@@ -557,7 +568,8 @@ middle and end, and inside the deepest container.
   are always valid indexes into `tile_nodes(...).nodes`.
 - A1.2 For every node, its delimiter tokens lie inside its span and outside
   every child's span, and `span = delimiters ∪ children ∪ own Space/Prefix`.
-- A1.3 Every `partner` is symmetric and both ends belong to the same node.
+- A1.3 Every `partner` is symmetric and both ends belong to the same node;
+  for block delimiters, `partner_of` from either fence returns the other.
 - A1.4 `tile_tokens` from an incremental snapshot equal those from a fresh
   `Session::open` on the same text, at every fuzz step.
 - A1.5 Replacing the first tile of a 10,000-line quote or list reports at most
@@ -582,8 +594,15 @@ middle and end, and inside the deepest container.
   (`ContainerProps`, `anchor` and `attributes` equal), with no
   whole-document materialization; editing an opener's attributes reports every
   interior tile of that container with `Cause::Container`.
-- A2.3 `tile_index_of`, `tile_at_byte`, `container_bounds`, `tile_nodes` pass
-  `check-rust-sublinear.mjs` (≤ 1.5× instructions at `4N`) in every shape.
+- A2.3 Queries whose output is bounded (`tile_index_of`, `tile_at_byte`,
+  `container_bounds`, `partner_of`) pass `check-rust-sublinear.mjs`
+  (≤ 1.5× instructions at `4N`) in every shape.
+- A2.3a `tile_nodes` and `tile_tokens` are output-sensitive: in shapes where the
+  tile size is fixed and `N` grows (paragraphs, lists, tables, fences, …) they
+  pass the sublinear gate; in `long-paragraph` and `wide-table`, where one tile
+  grows with `N`, instructions per output byte stay within 1.5× at `4N` (the
+  linear harness of `check-rust-linear.mjs`). A bounded-slice query over part of
+  one huge tile depends on risk 1 and is not promised before it.
 
 ### 7.4 R3 half-typed input
 
@@ -682,7 +701,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | --- | --- | --- |
 | 1 | Height-generic `TextStore`, `TextView`, public conversions | A6.2, A6.3, A7.1, A0.* |
 | 2 | Event classification, `MarkState` events in L2, AST joining | A1.1–A1.4, A3.2–A3.3, A0.7 |
-| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps` and `LeafPiece`, `container_bounds` | A1.1a, A1.5, A2.2b, A2.3, A0.5 |
+| 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps` and `LeafPiece`, `container_bounds` | A1.1a, A1.5, A2.2b, A2.3, A2.3a, A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
 | 5 | `Feature::LooseFlanks` | A5.* |
 | 6 | `ProfileChoice`, feature codes, C ABI and MCB4 profile errors | A8.1–A8.3, A8.5 |
