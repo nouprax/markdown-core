@@ -29,7 +29,7 @@ Non-goals:
   the editor comes from exposing more information (R3), not from changing
   semantics.
 - Exposing the new views through Swift, Kotlin and ES in the first phases.
-  The Rust surface lands first (§8, phase 6 covers bindings).
+  The Rust surface lands first (§8, phase 7 covers bindings).
 - Rendering or layout. The core reports what changed; the projection layer
   decides how to redraw.
 
@@ -471,6 +471,52 @@ impl TextView<'_> {
 - Rust callers that want UTF-16 call `TextView::to_unit` themselves; the Rust
   API never mixes units in one value.
 
+### 6.4 Dialect configuration on every platform
+
+Today only Rust can choose a dialect: `Session::open(source, profile)` takes a
+`DialectProfile` (`FeatureSet` plus the rule registry, `session/profile.rs`),
+but the C ABI always opens `DialectProfile::core()` (`src/ffi.rs:111`) and the
+bindings document "nothing to configure". Features such as `LooseFlanks` are
+therefore only real for Rust callers. This section makes the configuration a
+public, cross-platform contract.
+
+Model: a profile is a named base plus explicit toggles.
+
+```rust
+pub enum Base { Core, CommonMark }               // predefined profiles
+
+pub struct ProfileChoice {
+    pub base: Base,
+    pub enable: FeatureSet,                       // added to the base
+    pub disable: FeatureSet,                      // removed from the base
+}
+
+impl DialectProfile {
+    pub fn from_choice(choice: &ProfileChoice) -> Result<Self, ProfileError>;
+}
+```
+
+- `Base::Core` is today's full Markdown Core dialect, including `LooseFlanks`
+  if D1 is accepted. `Base::CommonMark` is strict CommonMark 0.31.2 with every
+  optional feature off.
+- Toggles are validated by the existing `ProfileBuilder::build`
+  (`AbsentRequired`, `OrderLoop`, `UnorderedConflict`), so an invalid
+  combination fails at open with a typed error on every platform, never
+  silently.
+- `Feature` gets a stable numeric code (`u16`, never reused). The C ABI takes
+  `(base: u8, enable: *const u16, enable_len, disable: *const u16,
+  disable_len)`; MCB4 gains a profile-error status that carries the
+  `ProfileError` variant and the feature codes it names.
+- Swift, Kotlin and ES expose the same shape idiomatically
+  (`Profile.core.enabling(.tables).disabling(.citations)` and equivalents),
+  generated from one feature table so the three lists cannot drift.
+- `Session::set_profile` is exposed the same way. It is a whole-document
+  pass (`FallbackReason::ProfileSwitch`), the one allowed fallback.
+- Custom rules (`ProfileBuilder::register_rule`, `RuleSpec::custom_inline` is a
+  Rust `fn` pointer) stay Rust-only; they cannot cross the C ABI safely.
+- `ProfileId` is part of every snapshot, and the token view, tile nodes and
+  diffs are defined per profile; nothing caches across a profile change.
+
 ## 7. Acceptance criteria
 
 Every criterion is a test or a script in CI. "Shapes" means the adversarial
@@ -600,6 +646,24 @@ middle and end, and inside the deepest container.
 - A6.3 Commit, `to_unit`, `to_byte`, `line_at` pass the sublinear gate from
   64 KiB up to 64 MiB documents.
 
+### 7.7a Dialect configuration
+
+- A8.1 `Base::CommonMark` passes all 652 CommonMark spec examples with no named
+  differences, and `Base::Core` passes them with exactly the differences named
+  in `docs/specs/dialect/*.md` (`tests/upstream.rs` run once per base).
+- A8.2 For each `Feature`, `Core` minus that feature produces no node kind,
+  token or event that the feature owns on every fixture, and its fixtures
+  parse as plain CommonMark plus the remaining features (a per-feature fixture
+  section states the expected output).
+- A8.3 Every combination rejected by `ProfileBuilder::build` is rejected with
+  the same `ProfileError` and feature codes through the C ABI and in each
+  binding; a generated table test enumerates all single toggles and every
+  declared `requires` pair.
+- A8.4 The feature lists in Rust, Swift, Kotlin and ES are generated from one
+  source, and `scripts/audit/check-public-surface.sh` fails if a binding's list
+  differs.
+- A8.5 The fuzz and locality gates (A1–A4) run under both bases.
+
 ### 7.8 R7 units
 
 - A7.1 Property tests: `to_byte(to_unit(b)) == b` at every char boundary, and
@@ -621,7 +685,8 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps` and `LeafPiece`, `container_bounds` | A1.1a, A1.5, A2.2b, A2.3, A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
 | 5 | `Feature::LooseFlanks` | A5.* |
-| 6 | Bindings (Swift, Kotlin, ES) expose tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 per platform |
+| 6 | `ProfileChoice`, feature codes, C ABI and MCB4 profile errors | A8.1–A8.3, A8.5 |
+| 7 | Bindings (Swift, Kotlin, ES) expose profiles, tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
 `examples/sublinear.rs`; they are expected to fail A3.4 until risk 1 is
@@ -652,5 +717,5 @@ resolved.
 - **D2.** Replace the four owner lists with `EditDiff::tiles` and bump the
   MCB4 diff message, rather than add a fifth list. Recommended: replace,
   because the lists overlap and AGENTS.md asks to remove superseded paths.
-- **D3.** Land the Rust surface (phases 1–5) before bindings (phase 6).
+- **D3.** Land the Rust surface (phases 1–6) before bindings (phase 7).
   Recommended: yes, so the model settles before three platforms copy it.
