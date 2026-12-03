@@ -334,9 +334,32 @@ What Loose changes in the CommonMark examples:
   first two and the last two (`<em>(</em>foo<em>)</em>`). This is the one
   real loss: nesting the same marker directly against punctuation.
 
-Underscore is a separate rule. `__中文__文字` stays literal under every option
-because `_` does not open or close inside a word (it protects `snake_case`).
-Relaxing that is out of scope; it would need its own measurement.
+#### The underscore word rule
+
+`_` has a second, independent restriction (CommonMark emphasis rules 2, 4, 6
+and 8; `Flank::Bound` in `attention.rs`): a run that is both left- and
+right-flanking may open only if preceded by punctuation and close only if
+followed by punctuation. It keeps `snake_case_name` from becoming emphasis.
+Ideographs, kana and Hangul are neither whitespace nor punctuation, so every
+`_` run between two CJK characters is "inside a word": `__中文__文字`,
+`テキスト__強調__です`, `한국어__강조__입니다` all stay literal, under every
+option above, because no punctuation is involved.
+
+Measured option (same scratch method): in the `_` tie-break, treat an East
+Asian neighbour on the outer side like punctuation. That is, a both-flanking
+`_` run may open when the character before it is East Asian, and may close when
+the character after it is East Asian.
+
+| Rule for `_` | `__中文__文字` | `snake_case_name`, `1_000_000`, `foo_中文_bar` | CommonMark examples changed | Project fixtures changed |
+| --- | --- | --- | --- | --- |
+| Strict (today) | literal | literal | 0 | 0 |
+| East Asian outer side counts as a boundary | strong | literal | 0 | 0 |
+| The above together with Loose flanks | strong | literal | the same 6 as Loose alone | the same 15 as Loose alone |
+
+So the underscore change adds no CommonMark or fixture divergence. Its cost is
+intraword underscores between CJK characters: `中_文_字` and `文_件_名.txt`
+become emphasis. That is rare in prose but real in file names, and is the
+reason it is a separate decision (D1b).
 
 #### Design
 
@@ -346,7 +369,13 @@ Relaxing that is out of scope; it would need its own measurement.
   Runs between punctuation and a non-space become both-flanking; the existing
   delimiter-stack pairing and the rule of three decide them. The `_` word rule
   (`Flank::Bound`) is unchanged and still uses the punctuation class.
-- It lives only in `flanks`, so every family that uses it (`*`, `_`, `~~`,
+- A second feature, `Feature::EastAsianWords`, applies the underscore change
+  above inside `Flank::Bound` only. "East Asian" is defined by Unicode
+  properties (scripts Han, Hiragana, Katakana, Hangul, Bopomofo, plus
+  East_Asian_Width `W`/`F` punctuation), generated into
+  `util::tables` like the existing character classes, not by hand-written
+  ranges.
+- Both live only in `flanks`, so every family that uses it (`*`, `_`, `~~`,
   `~`, `^`, `==`, `++`) follows the same rule. No second flanking path, no
   per-script table.
 - It is configurable through `DialectProfile`, like every other feature:
@@ -518,6 +547,10 @@ middle and end, and inside the deepest container.
   upstream example is unchanged.
 - A5.4 The test cases of the CJK-friendly specification pass with it on, except
   cases that rely on the `_` word rule; those are listed by number.
+- A5.4a With `EastAsianWords` on, `__中文__文字`, `テキスト__強調__です` and
+  `한국어__강조__입니다` are strong; `snake_case_name`, `1_000_000` and
+  `foo_中文_bar` stay literal; no CommonMark example or project fixture changes
+  beyond those of `LooseFlanks`.
 - A5.5 Every project fixture whose result changes is updated in the same PR with
   a one-line reason per example.
 
@@ -551,7 +584,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 2 | Event classification, `MarkState` events in L2, AST joining | A1.1–A1.4, A3.2–A3.3, A0.7 |
 | 3 | `tile_index_of`, `tile_tokens`, `tile_nodes` with `ContainerProps`, `container_bounds` | A1.1a, A1.5, A2.3, A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message v2, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A4.*, A7.2 |
-| 5 | `Feature::LooseFlanks` | A5.* |
+| 5 | `Feature::LooseFlanks`, `Feature::EastAsianWords` | A5.* |
 | 6 | Bindings (Swift, Kotlin, ES) expose tokens, tile nodes, unified diff, unit-converted offsets | Platform `conformance:*` targets; A6.1 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
@@ -580,6 +613,10 @@ resolved.
   that fixes the Latin LLM cases as well as CJK, it costs six CommonMark
   examples (one real nesting change, five literal-to-emphasis), and the
   CommonMark profile stays strict for anyone who needs spec output.
+- **D1b.** Enable `EastAsianWords` in `core()` by default. Recommended: yes.
+  It changes no CommonMark example or fixture and makes `__强调__` work in CJK
+  text; the cost is that `文_件_名` style underscores between CJK characters
+  become emphasis.
 - **D2.** Replace the four owner lists with `EditDiff::tiles` and bump the
   MCB4 diff message, rather than add a fifth list. Recommended: replace,
   because the lists overlap and AGENTS.md asks to remove superseded paths.
