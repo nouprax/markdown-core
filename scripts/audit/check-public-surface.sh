@@ -9,8 +9,9 @@ fail() {
     exit 1
 }
 
-# THE PARSER AND SESSION C ABI IS TEN FUNCTIONS. The header every binding links
-# and the Rust exports name the same set; an eleventh is an unreviewed surface.
+# THE PARSER, SESSION AND SNAPSHOT C ABI IS THESE FUNCTIONS. The header every
+# binding links and the Rust exports name the same set; another is an
+# unreviewed surface.
 abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
 abi_source=packages/markdown-core-rs/src/ffi.rs
 declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
@@ -22,12 +23,30 @@ expected=$(printf '%s\n' \
     markdown_core_session_document \
     markdown_core_session_edit \
     markdown_core_session_open \
+    markdown_core_session_open_with_profile \
     markdown_core_session_revision \
+    markdown_core_session_set_profile \
+    markdown_core_session_snapshot \
     markdown_core_session_text \
+    markdown_core_snapshot_close \
+    markdown_core_snapshot_container_bounds \
+    markdown_core_snapshot_document \
+    markdown_core_snapshot_partner_of \
+    markdown_core_snapshot_revision \
+    markdown_core_snapshot_text \
+    markdown_core_snapshot_tile_at \
+    markdown_core_snapshot_tile_count \
+    markdown_core_snapshot_tile_nodes \
+    markdown_core_snapshot_tile_of \
+    markdown_core_snapshot_tile_tokens \
     markdown_core_wire_free \
     markdown_core_wire_parse)
 test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"
 test "$exported" = "$expected" || fail "the Rust parser exports: $(echo $exported)"
+# THE FEATURE LISTS ARE ONE LIST. Rust, Swift, Kotlin and ES are written from
+# docs/specs/features.json; a list that differs from it is stale or edited.
+node scripts/tools/generate-features.mjs --check >/dev/null \
+    || fail "a feature list differs from docs/specs/features.json"
 if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' "$abi_header" "$abi_source"; then
     fail "the C ABI publishes a parse option"
 fi

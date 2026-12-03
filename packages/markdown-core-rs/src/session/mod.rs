@@ -3,6 +3,7 @@
 
 mod delta;
 pub mod driver;
+pub mod features;
 pub mod index;
 pub mod profile;
 pub mod read;
@@ -14,8 +15,8 @@ use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, Effects, FaultSwitch, IdSource,
 };
 pub use profile::{
-    CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase, ProfileBuilder,
-    ProfileError, ProfileId, RuleId, RuleSpec,
+    Base, CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase,
+    ProfileBuilder, ProfileChoice, ProfileError, ProfileId, RuleId, RuleSpec,
 };
 pub use read::{
     Class, ContainerHead, ContainerOpener, ContainerProps, LeafPiece, Mark, MarkRole, MarkState,

@@ -7,7 +7,9 @@
 //! `UPSTREAM_SHOW=N` prints the first N unexplained differences.
 
 use markdown_core::ast::{Destination, Flow, Kind, Node, Status};
-use markdown_core::session::{DialectProfile, Feature, FeatureSet, ProfileBuilder, Session};
+use markdown_core::session::{
+    Base, DialectProfile, Feature, FeatureSet, ProfileBuilder, ProfileChoice, Session,
+};
 use std::{collections::BTreeSet, collections::HashMap, env, fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -570,7 +572,8 @@ fn upstream() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let named = named(&root);
-    let core = DialectProfile::core();
+    let core =
+        DialectProfile::from_choice(&ProfileChoice::of(Base::Core)).expect("expected a base");
     for profile in [None, Some(&core)] {
         let mut differ = BTreeSet::new();
         let mut report = String::new();
@@ -599,7 +602,8 @@ fn commonmark_profile() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let profile = DialectProfile::commonmark();
+    let profile =
+        DialectProfile::from_choice(&ProfileChoice::of(Base::CommonMark)).expect("expected a base");
     let (differ, total, passed) = differences(
         &root,
         "commonmark",

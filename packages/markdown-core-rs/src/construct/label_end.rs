@@ -266,8 +266,9 @@ fn after(tokenizer: &mut Tokenizer, end: usize) -> State {
     // Attributes make a bracketed span of a link, image, or footnote start,
     // which wins over a shortcut reference or a footnote call, and is all a
     // start inside a link may be.
+    // (`Feature::Spans` requires `Feature::Attributes`: a profile is not
+    // built with the one and not the other.)
     if tokenizer.has_feature(crate::session::profile::Feature::Spans)
-        && tokenizer.has_feature(crate::session::profile::Feature::Attributes)
         && tokenizer.current == Some(b'{')
         && kind != LabelKind::Note
     {

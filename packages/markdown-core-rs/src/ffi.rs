@@ -6,11 +6,17 @@
 //! void markdown_core_wire_free(uint8_t *message);
 //! ```
 //!
+//! A host that edits holds a session, and reads a revision of it through a
+//! held snapshot (`markdown_core_session_snapshot`), which stays as it is
+//! while the session moves on and is read from any thread.
+//!
 //! A WebAssembly host, which has no allocator of its own in the module's
 //! memory, copies the source into an area `markdown_core_alloc` gives it
 //! and hands it back with `markdown_core_release`.
 
-use crate::session::{DialectProfile, Revision, Session, Unit};
+use crate::session::{
+    DialectProfile, OwnerId, ProfileChoice, ProfileError, Revision, Session, Snapshot, Unit,
+};
 use crate::wire;
 
 /// The size of the message at `wire`: the `u32` after its mark.
@@ -222,4 +228,373 @@ pub unsafe extern "C" fn markdown_core_session_text(session: *const Session) -> 
     let sess = unsafe { &*session };
     let text = sess.snapshot().text();
     boxed_wire(wire::encode_text(&text))
+}
+
+/// A revision a host holds, and the unit its offsets are counted in.
+pub struct Held {
+    snapshot: Snapshot,
+    unit: Unit,
+}
+
+/// `size` values at `list`, or none for a size of 0.
+///
+/// # Safety
+///
+/// `list` points to `size` readable values, or `size` is 0.
+unsafe fn codes<'a>(list: *const u16, size: usize) -> &'a [u16] {
+    if size == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller's contract.
+        unsafe { core::slice::from_raw_parts(list, size) }
+    }
+}
+
+/// The profile a host names by the codes of a base and of two feature lists.
+///
+/// # Safety
+///
+/// `enable` and `disable` point to `enable_size` and `disable_size`
+/// readable `u16` values, or the size is 0.
+unsafe fn chosen(
+    base: u8,
+    enable: *const u16,
+    enable_size: usize,
+    disable: *const u16,
+    disable_size: usize,
+) -> Result<DialectProfile, ProfileError> {
+    // SAFETY: the caller's contract.
+    let (enable, disable) = unsafe { (codes(enable, enable_size), codes(disable, disable_size)) };
+    DialectProfile::from_choice(&ProfileChoice::from_codes(base, enable, disable)?)
+}
+
+/// Open an incremental [`Session`] as [`markdown_core_session_open`] does,
+/// with the profile of `base` (`0` Markdown Core, `1` `CommonMark`), the
+/// `enable_size` feature codes at `enable` added to it and the
+/// `disable_size` feature codes at `disable` removed from it.
+///
+/// Writes the session to `out_session` and returns null, or writes null
+/// there and returns a caller-owned `MCB4` failure message freed with
+/// [`markdown_core_wire_free`]: a refused profile, or a size or a unit out
+/// of bounds.
+///
+/// # Safety
+///
+/// `source` points to `size` readable bytes, `enable` and `disable` to
+/// `enable_size` and `disable_size` readable `u16` values (or the size is
+/// 0), and `out_session` to a writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_session_open_with_profile(
+    source: *const u8,
+    size: usize,
+    unit: u8,
+    base: u8,
+    enable: *const u16,
+    enable_size: usize,
+    disable: *const u16,
+    disable_size: usize,
+    out_session: *mut *mut Session,
+) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe { *out_session = core::ptr::null_mut() };
+    let unit_val = match unit {
+        0 => Unit::Utf8,
+        1 => Unit::Utf16,
+        _ => return boxed_wire(wire::failure_wire(wire::BOUNDS)),
+    };
+    if u32::try_from(size).is_err() {
+        return boxed_wire(wire::failure_wire(wire::BOUNDS));
+    }
+    // SAFETY: the caller's contract.
+    let profile = match unsafe { chosen(base, enable, enable_size, disable, disable_size) } {
+        Ok(profile) => profile,
+        Err(refusal) => return boxed_wire(wire::profile_failure(&refusal)),
+    };
+    let bytes = if size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the caller's contract.
+        unsafe { core::slice::from_raw_parts(source, size) }
+    };
+    let text = String::from_utf8_lossy(bytes);
+    match Session::open_with_unit(&text, profile, unit_val) {
+        Ok(session) => {
+            // SAFETY: the caller's contract.
+            unsafe { *out_session = Box::into_raw(Box::new(session)) };
+            core::ptr::null_mut()
+        }
+        Err(err) => boxed_wire(wire::error_wire(&err)),
+    }
+}
+
+/// Read the whole document of `session` under another profile, named as
+/// [`markdown_core_session_open_with_profile`] names one, against
+/// `base_revision`. Returns a caller-owned `MCB4` diff or failure message
+/// freed with [`markdown_core_wire_free`].
+///
+/// # Safety
+///
+/// `session` is a live mutable [`Session`] pointer (or null), and `enable`
+/// and `disable` point to `enable_size` and `disable_size` readable `u16`
+/// values (or the size is 0).
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_session_set_profile(
+    session: *mut Session,
+    base_revision: u64,
+    base: u8,
+    enable: *const u16,
+    enable_size: usize,
+    disable: *const u16,
+    disable_size: usize,
+) -> *mut u8 {
+    if session.is_null() {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    }
+    // SAFETY: the caller's contract.
+    let profile = match unsafe { chosen(base, enable, enable_size, disable, disable_size) } {
+        Ok(profile) => profile,
+        Err(refusal) => return boxed_wire(wire::profile_failure(&refusal)),
+    };
+    // SAFETY: single-writer caller contract on `session`.
+    let sess = unsafe { &mut *session };
+    let before = sess.snapshot();
+    match sess.set_profile(Revision(base_revision), profile) {
+        Ok((after, diff)) => boxed_wire(wire::encode_diff(
+            &diff,
+            before.source_text(),
+            after.source_text(),
+            sess.unit(),
+        )),
+        Err(err) => boxed_wire(wire::error_wire(&err)),
+    }
+}
+
+/// Hold the current revision of `session`: a snapshot that stays as it is
+/// while the session is edited, is read from any thread, and is released
+/// on any thread with [`markdown_core_snapshot_close`]. `O(1)`. Null for a
+/// null session.
+///
+/// # Safety
+///
+/// `session` is a live [`Session`] pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_session_snapshot(session: *const Session) -> *mut Held {
+    if session.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `session` is valid for shared read.
+    let sess = unsafe { &*session };
+    Box::into_raw(Box::new(Held {
+        snapshot: sess.snapshot(),
+        unit: sess.unit(),
+    }))
+}
+
+/// Release a snapshot [`markdown_core_session_snapshot`] returned, or
+/// nothing for null.
+///
+/// # Safety
+///
+/// `held` was returned by `markdown_core_session_snapshot` and has not been
+/// closed, or is null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_close(held: *mut Held) {
+    if held.is_null() {
+        return;
+    }
+    // SAFETY: `held` was allocated by `Box::into_raw`.
+    drop(unsafe { Box::from_raw(held) });
+}
+
+/// The revision `held` is of, or `0` for null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_revision(held: *const Held) -> u64 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }.map_or(0, |held| held.snapshot.revision().0)
+}
+
+/// The document of `held` as a caller-owned `MCB4` document message.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_document(held: *const Held) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    let document = held.snapshot.materialize_ast();
+    boxed_wire(wire::encode(&document).unwrap_or_else(|| wire::failure_wire(wire::BOUNDS)))
+}
+
+/// The source of `held` as a caller-owned `MCB4` text message.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_text(held: *const Held) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    boxed_wire(wire::encode_text(&held.snapshot.text()))
+}
+
+/// How many tiles `held` has, or `0` for null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_count(held: *const Held) -> u32 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }.map_or(0, |held| narrow(Some(held.snapshot.tile_count())))
+}
+
+/// A tile index as a `u32`, `u32::MAX` for none.
+fn narrow(tile: Option<usize>) -> u32 {
+    tile.and_then(|tile| u32::try_from(tile).ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// The index of the tile that holds `offset`, counted in the session's
+/// unit: the last tile for the end of the document, and `u32::MAX` past
+/// it, inside a character, in a document with no bytes, or for null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_at(held: *const Held, offset: u32) -> u32 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return u32::MAX;
+    };
+    let text = held.snapshot.source_text();
+    narrow(
+        text.to_byte(offset as usize, held.unit)
+            .ok()
+            .and_then(|byte| held.snapshot.tile_at_byte(byte)),
+    )
+}
+
+/// The index of the tile of `owner`, as a diff names it, or `u32::MAX`
+/// when `held` has none or is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_of(held: *const Held, owner: u64) -> u32 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }.map_or(u32::MAX, |held| {
+        narrow(held.snapshot.tile_index_of(OwnerId(owner)))
+    })
+}
+
+/// The tokens of tile `tile` of `held` as a caller-owned `MCB4` tile token
+/// message (status 4), or a failure message where there is no such tile.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_tokens(
+    held: *const Held,
+    tile: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    let snapshot = &held.snapshot;
+    let found = snapshot
+        .tile_bounds_at(tile as usize)
+        .zip(snapshot.tile_tokens(tile as usize));
+    boxed_wire(match found {
+        Some((bounds, tokens)) => {
+            wire::encode_tile_tokens(bounds, &tokens, snapshot.source_text(), held.unit)
+        }
+        None => wire::failure_wire(wire::BOUNDS),
+    })
+}
+
+/// What tile `tile` of `held` adds to the document, as a caller-owned
+/// `MCB4` tile node message (status 5), or a failure message where there
+/// is no such tile.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_nodes(
+    held: *const Held,
+    tile: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    let snapshot = &held.snapshot;
+    boxed_wire(match snapshot.tile_nodes(tile as usize) {
+        Some(nodes) => wire::encode_tile_nodes(nodes, snapshot.source_text(), held.unit),
+        None => wire::failure_wire(wire::BOUNDS),
+    })
+}
+
+/// The delimiter that token `token` of tile `tile` pairs with: its tile in
+/// the upper 32 bits and its index among that tile's tokens in the lower,
+/// or `u64::MAX` when it pairs with none or `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_partner_of(
+    held: *const Held,
+    tile: u32,
+    token: u32,
+) -> u64 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }
+        .and_then(|held| held.snapshot.partner_of(tile as usize, token))
+        .and_then(|(tile, token)| {
+            Some((u64::from(u32::try_from(tile).ok()?) << 32) | u64::from(token))
+        })
+        .unwrap_or(u64::MAX)
+}
+
+/// The whole of the container at index `depth` of the path of tile `tile`,
+/// in the session's unit: its start in the upper 32 bits and its end in
+/// the lower, or `u64::MAX` when there is none or `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_container_bounds(
+    held: *const Held,
+    tile: u32,
+    depth: u16,
+) -> u64 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }
+        .and_then(|held| {
+            let bounds = held.snapshot.container_bounds(tile as usize, depth)?;
+            let bounds = held
+                .snapshot
+                .source_text()
+                .bounds_in(bounds, held.unit)
+                .ok()?;
+            let start = u32::try_from(bounds.start).ok()?;
+            let end = u32::try_from(bounds.end).ok()?;
+            Some((u64::from(start) << 32) | u64::from(end))
+        })
+        .unwrap_or(u64::MAX)
 }

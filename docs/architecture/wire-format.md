@@ -15,6 +15,7 @@ same way it changes every binding's model.
 
 ```c
 typedef struct markdown_core_session markdown_core_session;
+typedef struct markdown_core_snapshot markdown_core_snapshot;
 
 uint8_t *markdown_core_wire_parse(const uint8_t *source, size_t size);
 void markdown_core_wire_free(uint8_t *message);
@@ -22,11 +23,26 @@ uint8_t *markdown_core_alloc(size_t size);
 void markdown_core_release(uint8_t *area, size_t size);
 
 markdown_core_session *markdown_core_session_open(const uint8_t *source, size_t size, uint8_t unit);
+uint8_t *markdown_core_session_open_with_profile(const uint8_t *source, size_t size, uint8_t unit, uint8_t base, const uint16_t *enable, size_t enable_size, const uint16_t *disable, size_t disable_size, markdown_core_session **out_session);
 void markdown_core_session_close(markdown_core_session *session);
 uint64_t markdown_core_session_revision(const markdown_core_session *session);
 uint8_t *markdown_core_session_edit(markdown_core_session *session, uint64_t base_revision, const uint8_t *edits, size_t size);
+uint8_t *markdown_core_session_set_profile(markdown_core_session *session, uint64_t base_revision, uint8_t base, const uint16_t *enable, size_t enable_size, const uint16_t *disable, size_t disable_size);
 uint8_t *markdown_core_session_document(const markdown_core_session *session);
 uint8_t *markdown_core_session_text(const markdown_core_session *session);
+
+markdown_core_snapshot *markdown_core_session_snapshot(const markdown_core_session *session);
+void markdown_core_snapshot_close(markdown_core_snapshot *snapshot);
+uint64_t markdown_core_snapshot_revision(const markdown_core_snapshot *snapshot);
+uint8_t *markdown_core_snapshot_document(const markdown_core_snapshot *snapshot);
+uint8_t *markdown_core_snapshot_text(const markdown_core_snapshot *snapshot);
+uint32_t markdown_core_snapshot_tile_count(const markdown_core_snapshot *snapshot);
+uint32_t markdown_core_snapshot_tile_at(const markdown_core_snapshot *snapshot, uint32_t offset);
+uint32_t markdown_core_snapshot_tile_of(const markdown_core_snapshot *snapshot, uint64_t owner);
+uint8_t *markdown_core_snapshot_tile_tokens(const markdown_core_snapshot *snapshot, uint32_t tile);
+uint8_t *markdown_core_snapshot_tile_nodes(const markdown_core_snapshot *snapshot, uint32_t tile);
+uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t token);
+uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
@@ -44,6 +60,37 @@ atomically without materializing the AST, and returns a status `2` diff message
 session's current revision as a standard status `0` document message on demand,
 and `markdown_core_session_text` exports the current source as a status `3`
 message. Every returned message is freed with `markdown_core_wire_free`.
+
+### Profiles
+
+`markdown_core_session_open` reads the Markdown Core dialect.
+`markdown_core_session_open_with_profile` reads a chosen one: a `base` (`0`
+Markdown Core, `1` CommonMark), plus the features whose codes are at `enable`,
+minus those at `disable`. The codes are those of
+[`docs/specs/features.json`](../specs/features.json), from which the feature
+list of the Rust core and of every binding is written; a code is never reused.
+It writes the session to `out_session` and returns null, or writes null there
+and returns a failure message. `markdown_core_session_set_profile` names a
+profile the same way and reads the whole document again under it, returning a
+status `2` diff, in which every tile goes and comes, or a failure.
+
+A choice is refused, never read as another: a feature on both lists, a feature
+left on without one it requires (`Spans` requires `Attributes`), and a code
+that names no feature or no base each fail with status `1`, failure `7`.
+
+### Snapshots
+
+`markdown_core_session_snapshot` holds the session's current revision in
+`O(1)`. The snapshot stays as it is while the session is edited and after the
+session is closed, is read from any thread without a lock on the session, and
+is released on any thread with `markdown_core_snapshot_close`. Its readers
+return the document (status `0`), the text (status `3`), the tokens of one
+tile (status `4`) and the nodes of one tile (status `5`), and answer three
+questions without a message: the tile at an offset or of a diff's owner
+(`UINT32_MAX` for none), the partner of a token (tile in the upper 32 bits,
+token index in the lower; `UINT64_MAX` for none), and the whole of a container
+of a tile's path (start in the upper 32 bits, end in the lower; `UINT64_MAX`
+for none). Offsets in and out are in the session's unit.
 
 ## Primitives
 
@@ -68,7 +115,11 @@ a reader that received only a pointer knows where the message ends.
 
 - Status 1 is a failure. The body is one `u32` status (`ALLOCATION_FAILED` 1,
   `OUT_OF_BOUNDS` 2, `KIND_MISMATCH` 3, `STALE_REVISION` 4, `INVALID_EDIT` 5,
-  `SESSION_CLOSED` 6), and the message ends.
+  `SESSION_CLOSED` 6, `INVALID_PROFILE` 7), and the message ends, except
+  after `INVALID_PROFILE`, which is followed by `u8` which refusal (`1` a
+  feature without one it requires, `2` a feature both enabled and disabled,
+  `3` a code that names no feature, `4` a code that names no base) and two
+  `u16`: the feature and the feature it lacks, or the code refused and `0`.
 - Status 0 is a document. The body is a sequence of node records in
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
@@ -82,6 +133,39 @@ a reader that received only a pointer knows where the message ends.
   the session's unit: one of the text before the edit counts in that text,
   and one of the text after it in the new text.
 - Status 3 is a session source text export: one `String`.
+- Status 4 is the tokens of one tile: the tile's `Bounds`, a `u32` count, then
+  per token its `Bounds`, `u8` class (`0` content, `1` delimiter, `2` prefix,
+  `3` space, `4` literal), for a delimiter alone its `u8` role (`0` open, `1`
+  close, `2` inner), `u8` state (`0` paired, `1` unclosed, `2` unmatched, `3`
+  unresolved) and partner (`u8` `0` none, `1` the token at the `u32` index
+  that follows, `2` the other fence of the container at the `u32` index of
+  the tile's path that follows), and its owner: `u8` `0` the node at the
+  `u32` pre-order ordinal that follows, `1` the container at the `u32` index
+  of the tile's path that follows, `2` the tile. The tokens are in source
+  order and partition the tile.
+- Status 5 is what one tile adds to the document: the tile's `Bounds`; its
+  path, a `u32` count of containers, outermost first, each written as its
+  fields that are not nodes (below), `String?` anchor, `Attributes`, `Bool`
+  then the opener's `Bounds` and `u32` head node count when the container
+  starts in this tile, and `Bool` then the `u32` index in the path of the
+  container it is in; a `u32` count of nodes and per node `Bool` then the
+  `u32` index in the path of the container it is in; `Bool` then the `Bounds`
+  and `String` literal of the lines the tile holds of a fenced block; then
+  the tile's nodes as the body of a status `0` message: the records, in
+  post-order, of a `Document` whose content they are and whose span is the
+  tile, and its tables. A node's pre-order ordinal among the tile's nodes,
+  which a token's owner names, is its id less 2.
+
+  A container's fields are `u8` which container, then its fields as its
+  node's record writes them: `0` Callout (`variant`, `collapsed`), `1` List
+  (`flavor`, `start`, `delimiter`, `tight`), `2` ListItem (`status`), `3`
+  Table (`columns`), `4` CodeBlock (`info`, `language`, `fenced`, `closed`),
+  `5` FormulaBlock, `6` Footnote (`label`), `7` DirectiveBlock (`name`), `8`
+  DefinitionList, `9` one body of a Definition (`Bool compact`, `u32` its
+  place among the bodies).
+
+Every offset of a status `2`, `4` or `5` message, a node's span in status `5`
+included, is in the session's unit. A status `0` message is in UTF-8 bytes.
 
 ## Values
 

@@ -12,9 +12,10 @@ mod diffs;
 #[allow(dead_code)]
 mod shapes;
 
-use markdown_core::ast::Bounds;
+use markdown_core::ast::{Attributes, Bounds, Kind, Node};
 use markdown_core::session::{
-    Cause, Class, DialectProfile, Edit, EditDiff, Session, Snapshot, Unit,
+    Base, Cause, Class, DialectProfile, Edit, EditDiff, Partner, ProfileChoice, Session, Snapshot,
+    TokenOwner, Unit,
 };
 
 /// The size of each shape here: the shapes are the same at each size.
@@ -22,7 +23,8 @@ const SIZE: usize = 24;
 
 /// Both predefined profiles (A8.5).
 fn profiles() -> [DialectProfile; 2] {
-    [DialectProfile::core(), DialectProfile::commonmark()]
+    [Base::Core, Base::CommonMark]
+        .map(|base| DialectProfile::from_choice(&ProfileChoice::of(base)).expect("expected a base"))
 }
 
 /// Commit `edits`, and check what the session reads and what the diff
@@ -582,5 +584,350 @@ fn diff_offsets_in_wide_units() {
         }
         assert_eq!(cursor, sent.len());
         text = next;
+    }
+}
+
+/// The fields of a message, read in order.
+struct Fields<'a> {
+    sent: &'a [u8],
+    cursor: usize,
+}
+
+impl Fields<'_> {
+    fn number(&mut self, size: usize) -> usize {
+        let mut value = 0u64;
+        for (shift, one) in self.sent[self.cursor..self.cursor + size]
+            .iter()
+            .enumerate()
+        {
+            value |= u64::from(*one) << (8 * shift);
+        }
+        self.cursor += size;
+        usize::try_from(value).expect("expected a small number")
+    }
+
+    fn bounds(&mut self) -> (usize, usize) {
+        (self.number(4), self.number(4))
+    }
+
+    fn flag(&mut self) -> bool {
+        self.number(1) == 1
+    }
+
+    fn text(&mut self) {
+        let size = self.number(4);
+        self.cursor += size;
+    }
+
+    fn text_if(&mut self) {
+        if self.flag() {
+            self.text();
+        }
+    }
+
+    /// Pass `size` more when the flag before it is set.
+    fn pass_if(&mut self, size: usize) {
+        if self.flag() {
+            self.cursor += size;
+        }
+    }
+
+    /// Pass the fields of a container that are not nodes.
+    fn props(&mut self) {
+        match self.number(1) {
+            0 => {
+                self.text_if();
+                self.pass_if(1);
+            }
+            1 => {
+                self.cursor += 1;
+                self.pass_if(8);
+                self.pass_if(1);
+                self.cursor += 1;
+            }
+            2 => self.pass_if(1),
+            3 => {
+                let count = self.number(4);
+                self.cursor += count;
+            }
+            4 => {
+                self.text_if();
+                self.text_if();
+                self.cursor += 2;
+            }
+            5 | 8 => {}
+            6 => self.text_if(),
+            7 => self.text(),
+            9 => self.cursor += 5,
+            other => panic!("container {other} is none"),
+        }
+    }
+}
+
+/// A7.2: in a session whose unit is UTF-16, each offset of the tile token
+/// message and of the tile node message is the count of UTF-16 code units
+/// before that byte, as `encode_utf16` counts them.
+#[test]
+fn token_and_node_offsets_in_wide_units() {
+    let source = concat!(
+        "# 🦀 猫 *Head* 𝒳\n\n",
+        "> [!note] 🦀 Title\n> See 𝒳 [ref] é and **猫**.\n>\n> ```rs\n> let 🦀 = 1;\n>\n> more 𝒳\n> ```\n\n",
+        "- 🦀 one\n  - 猫 `two` 𝒳\n\n    text 🦀\n- [x] three\n\n",
+        "| 🦀 | b |\n| - | - |\n| 猫 | 𝒳 |\n\n",
+        "Term 🦀\n: Body 猫\n\n$$\n𝒳 + 1\n\nmore\n$$\n\n[ref]: /𝒳\n",
+    );
+    for profile in profiles() {
+        let session =
+            Session::open_with_unit(source, profile, Unit::Utf16).expect("expected a session");
+        let snapshot = session.snapshot();
+        let text = snapshot.source_text();
+        let want = |bounds: Bounds| (wide(source, bounds.start), wide(source, bounds.end));
+        let (mut heads, mut pieces, mut marks) = (0, 0, 0);
+        for tile in 0..snapshot.tile_count() {
+            let place = snapshot.tile_bounds_at(tile).expect("expected a tile");
+            let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+            let sent = markdown_core::wire::encode_tile_tokens(place, &tokens, text, Unit::Utf16);
+            assert_eq!(sent[8], 4);
+            let mut fields = Fields {
+                sent: &sent,
+                cursor: 9,
+            };
+            assert_eq!(fields.bounds(), want(place));
+            assert_eq!(fields.number(4), tokens.len());
+            for token in &tokens {
+                assert_eq!(fields.bounds(), want(token.bounds));
+                let class = fields.number(1);
+                if let Class::Delimiter(mark) = token.class {
+                    marks += 1;
+                    assert_eq!(class, 1);
+                    fields.cursor += 2;
+                    let partner = match mark.partner {
+                        None => (0, None),
+                        Some(Partner::Local(index)) => (1, Some(index as usize)),
+                        Some(Partner::Container(depth)) => (2, Some(usize::from(depth))),
+                    };
+                    assert_eq!(fields.number(1), partner.0);
+                    if let Some(index) = partner.1 {
+                        assert_eq!(fields.number(4), index);
+                    }
+                } else {
+                    assert_ne!(class, 1);
+                }
+                let owner = match token.owner {
+                    TokenOwner::Node(ordinal) => (0, Some(ordinal as usize)),
+                    TokenOwner::Container(depth) => (1, Some(usize::from(depth))),
+                    TokenOwner::Tile => (2, None),
+                };
+                assert_eq!(fields.number(1), owner.0);
+                if let Some(index) = owner.1 {
+                    assert_eq!(fields.number(4), index);
+                }
+            }
+            assert_eq!(fields.cursor, sent.len());
+
+            let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+            let sent = markdown_core::wire::encode_tile_nodes(nodes.clone(), text, Unit::Utf16);
+            assert_eq!(sent[8], 5);
+            let mut fields = Fields {
+                sent: &sent,
+                cursor: 9,
+            };
+            assert_eq!(fields.bounds(), want(nodes.bounds));
+            assert_eq!(fields.number(4), nodes.path.len());
+            for head in &nodes.path {
+                heads += 1;
+                fields.props();
+                fields.text_if();
+                for width in [1, 2] {
+                    for _ in 0..fields.number(4) * width {
+                        fields.text();
+                    }
+                }
+                assert_eq!(fields.flag(), head.opener.is_some());
+                if let Some(opener) = head.opener {
+                    assert_eq!(fields.bounds(), want(opener.bounds));
+                    assert_eq!(fields.number(4), opener.head_nodes as usize);
+                }
+                assert_eq!(fields.flag(), head.outer.is_some());
+                if let Some(outer) = head.outer {
+                    assert_eq!(fields.number(4), usize::from(outer));
+                }
+            }
+            assert_eq!(fields.number(4), nodes.roots.len());
+            for root in &nodes.roots {
+                assert_eq!(fields.flag(), root.is_some());
+                if let Some(root) = root {
+                    assert_eq!(fields.number(4), usize::from(*root));
+                }
+            }
+            assert_eq!(fields.flag(), nodes.piece.is_some());
+            if let Some(piece) = &nodes.piece {
+                pieces += 1;
+                assert_eq!(fields.bounds(), want(piece.bounds));
+                fields.text();
+            }
+            // The nodes are the records of a document whose content they
+            // are, with each span counted here.
+            let mut content = nodes.nodes;
+            let mut left: Vec<&mut Node> = content.iter_mut().collect();
+            while let Some(node) = left.pop() {
+                let (start, end) = want(node.span);
+                node.span = Bounds::new(start, end);
+                left.extend(node.owned_mut());
+            }
+            let (start, end) = want(nodes.bounds);
+            let document = Node {
+                span: Bounds::new(start, end),
+                anchor: None,
+                attributes: Attributes::default(),
+                kind: Kind::Document {
+                    metadata: None,
+                    content,
+                },
+            };
+            let whole = markdown_core::wire::encode(&document).expect("expected a message");
+            assert_eq!(&sent[fields.cursor..], &whole[9..], "tile {tile}");
+        }
+        assert!(heads > 0 && pieces > 0 && marks > 0);
+    }
+}
+
+/// The message at `sent`, copied, and freed.
+fn taken(sent: *mut u8) -> Vec<u8> {
+    assert!(!sent.is_null());
+    // SAFETY: a message starts with its mark and its size, and is that long.
+    let copied = unsafe {
+        let size = core::slice::from_raw_parts(sent.add(4), 4);
+        let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+        core::slice::from_raw_parts(sent, size).to_vec()
+    };
+    // SAFETY: the message came from the parser and is freed once.
+    unsafe { markdown_core::ffi::markdown_core_wire_free(sent) };
+    copied
+}
+
+/// A snapshot held across the C ABI reads as the Rust snapshot of that
+/// revision does, in the session's unit, and stays as it was while the
+/// session is edited and after the session is closed.
+#[test]
+fn held_snapshots_across_the_abi() {
+    use markdown_core::ffi;
+    let source = "# 🦀 Head\n\n> [!note] 猫\n> ```rs\n> one 𝒳\n>\n> two\n> ```\n\n- *a* 🦀\n- b\n";
+    let narrow = |tile: usize| u32::try_from(tile).expect("expected a small index");
+    // SAFETY: the source is that long, and each handle is closed once below.
+    unsafe {
+        let session = ffi::markdown_core_session_open(source.as_ptr(), source.len(), 1);
+        let held = ffi::markdown_core_session_snapshot(session);
+        let first = (*session).snapshot();
+        let text = first.source_text();
+        assert_eq!(ffi::markdown_core_snapshot_revision(held), 1);
+        assert_eq!(
+            ffi::markdown_core_snapshot_tile_count(held) as usize,
+            first.tile_count()
+        );
+        let read = |held| {
+            let mut list = vec![
+                taken(ffi::markdown_core_snapshot_text(held)),
+                taken(ffi::markdown_core_snapshot_document(held)),
+            ];
+            for tile in 0..ffi::markdown_core_snapshot_tile_count(held) {
+                list.push(taken(ffi::markdown_core_snapshot_tile_tokens(held, tile)));
+                list.push(taken(ffi::markdown_core_snapshot_tile_nodes(held, tile)));
+            }
+            list
+        };
+        let was = read(held);
+        let mut pairs = 0;
+        for tile in 0..first.tile_count() {
+            let place = first.tile_bounds_at(tile).expect("expected a tile");
+            let tokens = first.tile_tokens(tile).expect("expected a tile");
+            let nodes = first.tile_nodes(tile).expect("expected a tile");
+            assert_eq!(
+                was[2 + 2 * tile],
+                markdown_core::wire::encode_tile_tokens(place, &tokens, text, Unit::Utf16)
+            );
+            assert_eq!(
+                was[3 + 2 * tile],
+                markdown_core::wire::encode_tile_nodes(nodes.clone(), text, Unit::Utf16)
+            );
+            let owner = first.tile_owner_at(tile).expect("expected an owner");
+            assert_eq!(
+                ffi::markdown_core_snapshot_tile_of(held, owner.0),
+                narrow(tile)
+            );
+            for at in [place.start, place.end - 1] {
+                let offset = narrow(wide(source, at));
+                if source.get(..at).is_some() {
+                    assert_eq!(
+                        ffi::markdown_core_snapshot_tile_at(held, offset),
+                        narrow(tile)
+                    );
+                }
+            }
+            for index in 0..tokens.len() {
+                let token = narrow(index);
+                let found = ffi::markdown_core_snapshot_partner_of(held, narrow(tile), token);
+                let expected = first
+                    .partner_of(tile, token)
+                    .map_or(u64::MAX, |(tile, token)| {
+                        (u64::from(narrow(tile)) << 32) | u64::from(token)
+                    });
+                assert_eq!(found, expected);
+                pairs += usize::from(found != u64::MAX);
+            }
+            for depth in 0..=nodes.path.len() {
+                let depth = u16::try_from(depth).expect("expected a small depth");
+                let found = ffi::markdown_core_snapshot_container_bounds(held, narrow(tile), depth);
+                let expected = first
+                    .container_bounds(tile, depth)
+                    .map_or(u64::MAX, |bounds| {
+                        ((wide(source, bounds.start) as u64) << 32)
+                            | wide(source, bounds.end) as u64
+                    });
+                assert_eq!(found, expected);
+            }
+        }
+        assert!(pairs > 0);
+        let count = ffi::markdown_core_snapshot_tile_count(held);
+        assert_eq!(
+            ffi::markdown_core_snapshot_tile_at(held, u32::MAX),
+            u32::MAX
+        );
+        assert_eq!(
+            ffi::markdown_core_snapshot_tile_of(held, u64::MAX),
+            u32::MAX
+        );
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_tile_tokens(held, count))[8],
+            1
+        );
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_tile_nodes(held, count))[8],
+            1
+        );
+        assert_eq!(
+            ffi::markdown_core_snapshot_tile_at(held, narrow(wide(source, source.len()))),
+            count - 1
+        );
+
+        (*session)
+            .submit_edits_in_unit(
+                first.revision(),
+                Unit::Utf8,
+                &[Edit::insert(0, "猫 new\n\n")],
+            )
+            .expect("expected a valid edit");
+        assert_eq!(ffi::markdown_core_snapshot_revision(held), 1);
+        assert_eq!(read(held), was);
+        let next = ffi::markdown_core_session_snapshot(session);
+        assert_eq!(ffi::markdown_core_snapshot_revision(next), 2);
+        assert_ne!(read(next), was);
+        ffi::markdown_core_session_close(session);
+        assert_eq!(read(held), was);
+        ffi::markdown_core_snapshot_close(held);
+        ffi::markdown_core_snapshot_close(next);
+        ffi::markdown_core_snapshot_close(core::ptr::null_mut());
+        assert!(ffi::markdown_core_session_snapshot(core::ptr::null()).is_null());
+        assert_eq!(ffi::markdown_core_snapshot_tile_count(core::ptr::null()), 0);
     }
 }

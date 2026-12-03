@@ -815,19 +815,18 @@ const PIECES: &[&str] = &[
 ];
 
 fn profile_for_mode(mode: u8) -> DialectProfile {
-    if mode == 2 {
-        DialectProfile::commonmark()
-    } else if mode == 1 {
-        let mut fset = markdown_core::session::FeatureSet::core();
-        fset.remove(Feature::CrossLinks);
-        fset.remove(Feature::Formulas);
-        fset.remove(Feature::Marks);
-        ProfileBuilder::with_features(fset)
-            .build()
-            .expect("minimal profile")
+    use markdown_core::session::{Base, ProfileChoice};
+    let mut choice = ProfileChoice::of(if mode == 2 {
+        Base::CommonMark
     } else {
-        DialectProfile::core()
+        Base::Core
+    });
+    if mode == 1 {
+        for feature in [Feature::CrossLinks, Feature::Formulas, Feature::Marks] {
+            choice.disable.insert(feature);
+        }
     }
+    DialectProfile::from_choice(&choice).expect("expected a profile")
 }
 
 fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
