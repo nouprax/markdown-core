@@ -47,8 +47,8 @@ interior mutability, or call back into a writer.
 | L2 Inline | `session::tree::InlineData` produced by the inline runner | Per-host resolved **inline events**, including delimiter state (§3) | L0, L3 (probe only) | Spans hosts |
 | L3 Relation | `session::index` (`RelationIndex`) | Definition candidates and winners, host dependents, `OwnerId → OrderKey` | L1, L2 summaries | Parses |
 | L4 Transaction | `session::driver` | The only code that builds a `DriverState`; produces `Snapshot` and `EditDiff` | L0–L3 | Is reachable from a view |
-| L5 Views (new) | `session::view` | Nothing persistent. Pure functions `Snapshot → TextView / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
-| L6 Edge | `wire`, `ffi`, bindings | Encoding only; converts outbound offsets to the session unit by calling L0 through `TextView` | L5 | Does its own UTF-16 arithmetic |
+| L5 Views (new) | `session::view` | Nothing persistent. Pure functions `Snapshot → SourceText / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
+| L6 Edge | `wire`, `ffi`, bindings | Encoding only; converts outbound offsets to the session unit by calling L0 through `SourceText` | L5 | Does its own UTF-16 arithmetic |
 
 The canonical AST (`ast::Node`) stays a projection of L1 + L2 + L3. The new
 token view (§2) is a second projection of the same events. Neither is a
@@ -530,12 +530,12 @@ always emits `*` / `**`.
 ```rust
 impl Snapshot {
     pub fn revision(&self) -> Revision;
-    pub fn text_view(&self) -> TextView<'_>;
+    pub fn source_text(&self) -> SourceText<'_>;
 }
 
-pub struct TextView<'a> { /* borrows the snapshot's TextStore */ }
+pub struct SourceText<'a> { /* borrows the snapshot's TextStore */ }
 
-impl TextView<'_> {
+impl SourceText<'_> {
     pub fn len(&self, unit: Unit) -> usize;                                           // O(1)
     pub fn line_count(&self) -> usize;                                                // O(1), >= 1
     pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'_>, SessionError>;     // zero copy
@@ -548,12 +548,12 @@ impl TextView<'_> {
 ```
 
 - `line_at` and `line_start` use 0-based line numbers (`0..line_count()`).
-  Every fallible `TextView` query (`chunks`, `slice`, `line_at`, `line_start`,
+  Every fallible `SourceText` query (`chunks`, `slice`, `line_at`, `line_start`,
   `to_unit`, `to_byte`) returns `Result<_, SessionError>`
   (`SessionError::OutOfBounds` or `SessionError::NotCharBorder`) rather than
   panicking, clamping or mixing `Option` with `Result`; `Scope` and `Position`
   stay 1-based as the canonical AST contract specifies. `Snapshot::len_utf16`
-  is removed in favour of `snapshot.text_view().len(Unit::Utf16)`.
+  is removed in favour of `snapshot.source_text().len(Unit::Utf16)`.
 - `TextStore` becomes a height-generic persistent B-tree: commit costs
   `O(k log n)` for `k` edits instead of rebuilding the root vector, and every
   lookup is `O(log n)` at any size.
@@ -575,16 +575,16 @@ impl TextView<'_> {
 ### 6.3 R7: Units
 
 - L0–L5 use UTF-8 bytes only. `Unit` appears in three places: edit input
-  (`submit_edits_in_unit`), `TextView` conversions, and L6 routing (`wire`,
+  (`submit_edits_in_unit`), `SourceText` conversions, and L6 routing (`wire`,
   `ffi`).
 - MCB4 carries document (`status = 0`), failure (`status = 1`), unified tile
   diff (`status = 2`), source text (`status = 3`), tile tokens (`status = 4`),
   and tile nodes (`status = 5`). The wire and FFI encoders convert every
   outbound offset (`EditDiff`, tokens, tile bounds, container bounds) to the
-  session unit through `TextView`. Old-coordinate offsets use the base
+  session unit through `SourceText`. Old-coordinate offsets use the base
   snapshot's view and new ones the new snapshot's view; the transaction keeps
   both, so the encoder needs no extra state.
-- Rust callers that want UTF-16 call `TextView::to_unit` themselves; the Rust
+- Rust callers that want UTF-16 call `SourceText::to_unit` themselves; the Rust
   API never mixes units in one value.
 
 ### 6.4 Dialect configuration on every platform
@@ -667,9 +667,9 @@ middle and end, and inside the deepest container.
   no public constructor); checked by `scripts/audit/check-public-surface.sh`.
 - A0.4 UTF-16 arithmetic and surrogate constants appear only in
   `session/text.rs` (`Unit::Utf16` routing in `session/mod.rs`, `wire.rs` and
-  `ffi.rs` delegates to `TextView` / `TextStore`, and `Snapshot::len_utf16` is
+  `ffi.rs` delegates to `SourceText` / `TextStore`, and `Snapshot::len_utf16` is
   removed); any other file performing UTF-16 arithmetic fails A0.1.
-- A0.5 Computing `tile_tokens`, `tile_nodes` or any `TextView` call leaves every
+- A0.5 Computing `tile_tokens`, `tile_nodes` or any `SourceText` call leaves every
   parse counter (`scanned_bytes`, `inline_bytes`, `block_lines`, …) at zero.
 - A0.6 `tests/names.rs` passes for every new identifier.
 - A0.7 `tests/freeze.rs`, the 4,199 shared fixtures, the 676 upstream examples
@@ -835,7 +835,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 
 | Phase | Work | Exit criteria |
 | --- | --- | --- |
-| 1 | Height-generic `TextStore`, `TextView` (superseding `Snapshot::len_utf16`), public conversions, remove `Cell` from `ParseState` | A6.2, A6.3, A7.1, A7.3, A0.* |
+| 1 | Height-generic `TextStore`, `SourceText` (superseding `Snapshot::len_utf16`), public conversions, remove `Cell` from `ParseState` | A6.2, A6.3, A7.1, A7.3, A0.* |
 | 2 | Event classification, `MarkState` events in L2 (`Miss` in `Tokenizer` + `resolve`), AST joining | Internal leaf-event partition & `MarkState` unit tests, A0.7 |
 | 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`ContainerOpener`, `ContainerProps`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A3.2a, A3.3, A6.1 (Rust), A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message (`status = 2`) with coordinated decoder updates in Swift, Kotlin and ES, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A3.1, A3.2, A3.4 (except risk-1 shapes), A4.*, A7.2 (diff), `conformance:*` |

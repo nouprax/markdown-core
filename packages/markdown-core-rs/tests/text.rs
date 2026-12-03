@@ -289,10 +289,10 @@ fn middle_edit_shares_leaves_and_block_records() {
 }
 
 #[test]
-fn text_view_reports_distinct_errors() {
+fn source_text_reports_distinct_errors() {
     let session = Session::open("a😀\r\nb", DialectProfile::core()).expect("open");
     let snapshot = session.snapshot();
-    let view = snapshot.text_view();
+    let view = snapshot.source_text();
     assert_eq!(view.len(Unit::Utf8), 8);
     assert_eq!(view.len(Unit::Utf16), 6);
     assert_eq!(view.line_count(), 2);

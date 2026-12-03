@@ -1,4 +1,4 @@
-//! Read-only views of one [`Snapshot`]: text, tokens and per-tile nodes.
+//! Read-only views of one [`Snapshot`][crate::session::Snapshot]: text, tokens and per-tile nodes.
 //!
 //! Nothing here is stored. Every function is a pure projection of the text,
 //! block tree and relation index of one snapshot: it mutates nothing, keeps
@@ -15,11 +15,11 @@ use crate::session::{SessionError, Unit};
 /// Offsets passed in and returned are UTF-8 bytes unless a [`Unit`] says
 /// otherwise; line numbers are 0-based (`0..line_count()`).
 #[derive(Clone, Copy, Debug)]
-pub struct TextView<'a> {
+pub struct SourceText<'a> {
     store: &'a TextStore,
 }
 
-impl<'a> TextView<'a> {
+impl<'a> SourceText<'a> {
     pub(crate) fn new(store: &'a TextStore) -> Self {
         Self { store }
     }

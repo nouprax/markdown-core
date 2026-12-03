@@ -16,7 +16,7 @@ pub use profile::{
 };
 use std::sync::Arc;
 pub use text::TextChunks;
-pub use view::TextView;
+pub use view::SourceText;
 
 /// Monotonic document revision identifier within a [`Session`].
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -234,8 +234,8 @@ impl Snapshot {
     }
 
     /// Borrowed text of this snapshot with every unit conversion (`O(1)`).
-    pub fn text_view(&self) -> TextView<'_> {
-        TextView::new(&self.state.text)
+    pub fn source_text(&self) -> SourceText<'_> {
+        SourceText::new(&self.state.text)
     }
 
     /// Count of text leaves, and of those shared (pointer-identical) with `other`. Explicit `O(n)`.
