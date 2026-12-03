@@ -59,8 +59,9 @@ impl<'a> SourceText<'a> {
     ///
     /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
     pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError> {
-        let mut out = String::with_capacity(bounds.end.saturating_sub(bounds.start));
-        for chunk in self.store.chunks(bounds)? {
+        let chunks = self.store.chunks(bounds)?;
+        let mut out = String::with_capacity(bounds.end - bounds.start);
+        for chunk in chunks {
             out.push_str(chunk);
         }
         Ok(out)
