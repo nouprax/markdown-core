@@ -1,14 +1,77 @@
 import { MarkdownCoreError } from "./common/markdown-core-error.js";
 import type { Document } from "./markup/document.js";
 import type { Bounds, TextUnit } from "./markup/values.js";
+import type { Feature } from "./feature.js";
 import {
     applySessionEdits,
     closeSession,
+    heldContainerBounds,
+    heldDocument,
+    heldPartnerOf,
+    heldRevision,
+    heldText,
+    heldTileAt,
+    heldTileCount,
+    heldTileNodes,
+    heldTileOf,
+    heldTileTokens,
+    holdSession,
     openSession,
+    openSessionWithProfile,
+    releaseHeld,
     sessionDocument,
     sessionRevision,
-    sessionText
+    sessionText,
+    switchSessionProfile
 } from "./runtime/parser.js";
+import type { TileNodes, Token } from "./tiles.js";
+
+/** A predefined profile: `core` is the Markdown Core dialect, every feature
+ * on; `commonMark` is strict CommonMark 0.31.2, every feature off. */
+export type ProfileBase = "core" | "commonMark";
+
+/**
+ * The dialect a `Session` reads: a base, plus the features in `enable`, minus
+ * those in `disable`.
+ *
+ * ```ts
+ * Profile.commonMark.enabling("tables", "strikethrough");
+ * Profile.core.disabling("citations");
+ * ```
+ *
+ * A profile is a value: `enabling` and `disabling` return another. One that
+ * names a feature on both lists, or leaves a feature on without one it
+ * requires (`spans` requires `attributes`), is refused when a session takes
+ * it, with a `MarkdownCoreError` whose code is `"invalidProfile"`.
+ */
+export class Profile {
+    /** The Markdown Core dialect. */
+    static readonly core: Profile = new Profile("core", [], []);
+    /** Strict CommonMark 0.31.2. */
+    static readonly commonMark: Profile = new Profile("commonMark", [], []);
+
+    private constructor(
+        readonly base: ProfileBase,
+        readonly enable: readonly Feature[],
+        readonly disable: readonly Feature[]
+    ) {}
+
+    /** This profile with `features` added to its base. */
+    enabling(...features: readonly Feature[]): Profile {
+        return new Profile(this.base, [...new Set([...this.enable, ...features])], this.disable);
+    }
+
+    /** This profile with `features` removed from its base. */
+    disabling(...features: readonly Feature[]): Profile {
+        return new Profile(this.base, this.enable, [...new Set([...this.disable, ...features])]);
+    }
+}
+
+const codesOf = (profile: Profile): { base: number; enable: readonly Feature[]; disable: readonly Feature[] } => ({
+    base: profile.base === "core" ? 0 : 1,
+    enable: profile.enable,
+    disable: profile.disable
+});
 
 /** One text replacement over `[start, end)` in the session's `TextUnit`. */
 export interface Edit {
@@ -62,6 +125,8 @@ export interface EditDiff {
 /** Options when opening an incremental `Session`. */
 export interface SessionOptions {
     readonly unit?: TextUnit;
+    /** The dialect to read; `Profile.core` when absent. */
+    readonly profile?: Profile;
 }
 
 /** Options when applying a batch of edits to a `Session`. */
@@ -72,6 +137,109 @@ export interface ApplyEditsOptions {
 const sessionRegistry = new FinalizationRegistry<number>((handle) => {
     closeSession(handle);
 });
+
+const heldRegistry = new FinalizationRegistry<number>((held) => {
+    releaseHeld(held);
+});
+
+/**
+ * One revision of a `Session`, held. It stays as it is while the session is
+ * edited and after the session is closed, so a reader of it never sees a
+ * later edit. Every offset it takes and returns is in the session's
+ * `TextUnit`. A tile is a run of whole lines that the session reads as one:
+ * the tiles of a revision partition its text.
+ */
+export class Snapshot {
+    private held: number;
+
+    /** @internal */
+    constructor(
+        held: number,
+        readonly unit: TextUnit
+    ) {
+        this.held = held;
+        heldRegistry.register(this, held, this);
+    }
+
+    /** The revision this snapshot is of. */
+    get revision(): number {
+        return heldRevision(this.requireOpen());
+    }
+
+    /** How many tiles the revision has. */
+    get tileCount(): number {
+        return heldTileCount(this.requireOpen());
+    }
+
+    /** Materializes the revision's canonical `Document`. */
+    document(): Document {
+        return heldDocument(this.requireOpen(), this.unit);
+    }
+
+    /** The revision's full source string. */
+    text(): string {
+        return heldText(this.requireOpen());
+    }
+
+    /** The index of the tile that holds `offset`: the last tile for the end
+     * of the text, and `null` past it, inside a character, or in an empty
+     * text. */
+    tileAt(offset: number): number | null {
+        return heldTileAt(this.requireOpen(), offset);
+    }
+
+    /** The index of the tile of `owner`, as a `TileDelta` names it, or `null`
+     * when the revision has none. */
+    tileOf(owner: number): number | null {
+        return heldTileOf(this.requireOpen(), owner);
+    }
+
+    /** The tokens of tile `tile`, which partition it, in source order. */
+    tileTokens(tile: number): readonly Token[] {
+        return heldTileTokens(this.requireOpen(), this.tile(tile));
+    }
+
+    /** What tile `tile` adds to the document. */
+    tileNodes(tile: number): TileNodes {
+        return heldTileNodes(this.requireOpen(), this.tile(tile), this.unit);
+    }
+
+    /** The delimiter that token `token` of tile `tile` pairs with, as a tile
+     * and an index among that tile's tokens, or `null` when it pairs with
+     * none. */
+    partnerOf(tile: number, token: number): { readonly tile: number; readonly token: number } | null {
+        return heldPartnerOf(this.requireOpen(), this.tile(tile), this.tile(token));
+    }
+
+    /** The whole of the container at index `depth` of the path of tile
+     * `tile`, or `null` when there is none. */
+    containerBounds(tile: number, depth: number): Bounds | null {
+        if (!Number.isSafeInteger(depth) || depth < 0 || depth > 0xffff) return null;
+        return heldContainerBounds(this.requireOpen(), this.tile(tile), depth);
+    }
+
+    /** Releases the held revision. Idempotent. */
+    close(): void {
+        if (this.held !== 0) {
+            heldRegistry.unregister(this);
+            releaseHeld(this.held);
+            this.held = 0;
+        }
+    }
+
+    /** `index` as the `u32` the reader takes; one that is no index is out of bounds. */
+    private tile(index: number): number {
+        if (!Number.isSafeInteger(index) || index < 0 || index >= 0xffff_ffff) {
+            throw new MarkdownCoreError("outOfBounds");
+        }
+        return index;
+    }
+
+    private requireOpen(): number {
+        if (this.held === 0) throw new MarkdownCoreError("sessionClosed");
+        return this.held;
+    }
+}
 
 /**
  * Versioned incremental Markdown editing session.
@@ -88,7 +256,9 @@ export class Session {
     constructor(source: string = "", options?: SessionOptions) {
         const unit: TextUnit = options?.unit ?? "utf16";
         this.unit = unit;
-        this.handle = openSession(source, unit);
+        this.handle = options?.profile
+            ? openSessionWithProfile(source, unit, codesOf(options.profile))
+            : openSession(source, unit);
         sessionRegistry.register(this, this.handle, this);
     }
 
@@ -111,6 +281,22 @@ export class Session {
         const handle = this.requireOpen();
         const baseRevision = options?.baseRevision ?? sessionRevision(handle);
         return applySessionEdits(handle, baseRevision, edits);
+    }
+
+    /**
+     * Reads the whole document again under `profile`, and returns the
+     * committed `EditDiff`, in which every tile goes and comes. A profile
+     * that reads as the current one commits nothing.
+     */
+    setProfile(profile: Profile, options?: ApplyEditsOptions): EditDiff {
+        const handle = this.requireOpen();
+        const baseRevision = options?.baseRevision ?? sessionRevision(handle);
+        return switchSessionProfile(handle, baseRevision, codesOf(profile));
+    }
+
+    /** Holds the current revision, in constant time. */
+    snapshot(): Snapshot {
+        return new Snapshot(holdSession(this.requireOpen()), this.unit);
     }
 
     /** Materializes the current revision's canonical `Document` on demand. */

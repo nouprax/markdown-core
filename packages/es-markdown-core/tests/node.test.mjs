@@ -1,7 +1,19 @@
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Document, MarkdownCoreError, MarkupDumper, Session, markupEquals, walk } from "../dist/index.js";
+import {
+    Document,
+    MarkdownCoreError,
+    MarkupDumper,
+    Profile,
+    Session,
+    Snapshot,
+    markupEquals,
+    walk
+} from "../dist/index.js";
+import { featureNames, featureRequires } from "../dist/feature.js";
+import { TextDecoder, TextEncoder } from "node:util";
+import { Worker } from "node:worker_threads";
 // Past index.js for the instance itself: the heap is what this asserts about,
 // and it is observable without the source carrying anything for the test.
 import { native } from "../dist/runtime/native.js";
@@ -840,7 +852,8 @@ test("errors: a native failure maps its status by value across the WASM boundary
         [3, "kindMismatch"],
         [4, "staleRevision"],
         [5, "invalidEdit"],
-        [6, "sessionClosed"]
+        [6, "sessionClosed"],
+        [7, "invalidProfile"]
     ]) {
         assert.throws(
             () => decoder(new MessageWriter().error(status)).decode(),
@@ -1923,4 +1936,355 @@ test("api: session table rows, fenced code lines, and nested lists list one tile
     assert.deepEqual(codeDiff.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(codeSession.document(), Document.parse(codeSession.text())));
     codeSession.close();
+});
+
+/** The refusal a session reports for `profile`, or `null` when it takes it. */
+function refusalOf(profile) {
+    try {
+        new Session("a *b*\n", { profile }).close();
+        return null;
+    } catch (error) {
+        assert.ok(error instanceof MarkdownCoreError);
+        assert.equal(error.code, "invalidProfile");
+        return error.refusal;
+    }
+}
+
+test("api: a profile is a base plus and minus features, and each feature reads as text without it", () => {
+    const source = "==m== ~~s~~ **Note:**text\n\n| a |\n| - |\n";
+    const kindsOf = (profile) => {
+        const session = new Session(source, { profile });
+        const kinds = new Set();
+        walk(
+            session.document(),
+            walkingVisitor((node) => kinds.add(node.kind))
+        );
+        session.close();
+        return kinds;
+    };
+    const core = kindsOf(Profile.core);
+    for (const kind of ["mark", "strikethrough", "strong", "table"]) assert.ok(core.has(kind), kind);
+    assert.deepEqual(kindsOf(undefined), core);
+    const strict = kindsOf(Profile.commonMark);
+    for (const kind of ["mark", "strikethrough", "strong", "table"]) assert.ok(!strict.has(kind), kind);
+    const chosen = kindsOf(Profile.commonMark.enabling("tables", "looseFlanks"));
+    assert.ok(chosen.has("table") && chosen.has("strong") && !chosen.has("mark"));
+    const less = kindsOf(Profile.core.disabling("marks").disabling("tables"));
+    assert.ok(!less.has("mark") && !less.has("table") && less.has("strikethrough"));
+    // A profile is a value.
+    assert.deepEqual(Profile.core.enable, []);
+    assert.deepEqual(Profile.core.disabling("marks", "marks").disable, ["marks"]);
+    assert.equal(Profile.commonMark.base, "commonMark");
+});
+
+test("errors: each refused profile names its refusal and its features", () => {
+    const features = featureNames.slice(1);
+    assert.equal(features.length, 23);
+    const requires = (feature) => featureRequires[feature] ?? [];
+    // The outcome the rule gives: a feature on both lists is contradicted,
+    // and a feature left on without one it requires is refused.
+    const expected = (base, enable, disable) => {
+        const both = features.find((feature) => enable.includes(feature) && disable.includes(feature));
+        if (both) return { kind: "contradictedFeature", feature: both };
+        const left = features.filter(
+            (feature) => (base === "core" || enable.includes(feature)) && !disable.includes(feature)
+        );
+        for (const feature of left) {
+            const absent = requires(feature).find((required) => !left.includes(required));
+            if (absent) return { kind: "absentFeature", feature, absent };
+        }
+        return null;
+    };
+    let refused = 0;
+    for (const base of ["core", "commonMark"]) {
+        const start = base === "core" ? Profile.core : Profile.commonMark;
+        const check = (enable, disable) => {
+            const found = refusalOf(start.enabling(...enable).disabling(...disable));
+            assert.deepEqual(found, expected(base, enable, disable), `${base} + ${enable} - ${disable}`);
+            refused += found ? 1 : 0;
+        };
+        for (const feature of features) {
+            check([feature], []);
+            check([], [feature]);
+            check([feature], [feature]);
+            for (const required of requires(feature)) {
+                check([feature], [required]);
+                check([feature, required], []);
+                check([], [feature, required]);
+                check([required], [feature]);
+            }
+        }
+    }
+    assert.ok(refused > 2 * features.length);
+    assert.deepEqual(refusalOf(Profile.commonMark.enabling("spans")), {
+        kind: "absentFeature",
+        feature: "spans",
+        absent: "attributes"
+    });
+    // A switch to a refused profile fails the same way and leaves the session as it was.
+    const session = new Session("==m==\n");
+    assert.throws(
+        () => session.setProfile(Profile.core.disabling("attributes")),
+        (error) =>
+            error instanceof MarkdownCoreError &&
+            error.code === "invalidProfile" &&
+            error.refusal.kind === "absentFeature" &&
+            error.refusal.feature === "spans" &&
+            error.refusal.absent === "attributes"
+    );
+    assert.equal(session.revision, 1);
+    const diff = session.setProfile(Profile.commonMark);
+    assert.equal(diff.newRevision, 2);
+    assert.ok(diff.tiles.length > 0);
+    assert.equal(session.document().content[0].content[0].kind, "text");
+    assert.deepEqual(session.setProfile(Profile.commonMark).tiles, []);
+    assert.throws(
+        () => session.setProfile(Profile.core, { baseRevision: 1 }),
+        (error) => error instanceof MarkdownCoreError && error.code === "staleRevision"
+    );
+    session.close();
+});
+
+/** UTF-16 code units of `source` before UTF-8 byte `at`. */
+function wideOffset(source, at) {
+    return new TextDecoder().decode(new TextEncoder().encode(source).subarray(0, at)).length;
+}
+
+test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's unit", () => {
+    const source =
+        "# 🦀 猫 *Head* 𝒳\n\n> [!note] 🦀 Title\n> See 𝒳 [ref] é and **猫**.\n>\n> ```rs\n> let 🦀 = 1;\n>\n> more 𝒳\n> ```\n\n" +
+        "- 🦀 one\n  - 猫 `two` 𝒳\n- [x] three\n\n| 🦀 | b |\n| - | - |\n| 猫 | 𝒳 |\n\n[ref]: /𝒳\n";
+    const bytes = new TextEncoder().encode(source);
+    const wide = new Session(source, { unit: "utf16" });
+    const narrow = new Session(source, { unit: "utf8" });
+    const held = wide.snapshot();
+    const exact = narrow.snapshot();
+    assert.ok(held instanceof Snapshot);
+    assert.equal(held.unit, "utf16");
+    assert.equal(held.revision, 1);
+    assert.equal(held.text(), source);
+    assert.equal(held.tileCount, exact.tileCount);
+    assert.ok(held.tileCount > 6);
+    const convert = (bounds) => ({ start: wideOffset(source, bounds.start), end: wideOffset(source, bounds.end) });
+    let at = 0;
+    let marks = 0;
+    let heads = 0;
+    let pieces = 0;
+    for (let tile = 0; tile < held.tileCount; tile += 1) {
+        const tokens = held.tileTokens(tile);
+        const byteTokens = exact.tileTokens(tile);
+        assert.equal(tokens.length, byteTokens.length);
+        tokens.forEach((token, index) => {
+            // The tokens partition the text, and each offset is the UTF-16
+            // count of the byte offset the UTF-8 session gives.
+            assert.equal(token.bounds.start, at);
+            assert.ok(token.bounds.end > at);
+            at = token.bounds.end;
+            assert.deepEqual(token.bounds, convert(byteTokens[index].bounds));
+            assert.deepEqual({ ...token, bounds: null }, { ...byteTokens[index], bounds: null });
+            assert.equal(token.mark !== null, token.class === "delimiter");
+            if (token.mark?.state === "paired" && token.mark.partner) {
+                marks += 1;
+                const partner = held.partnerOf(tile, index);
+                assert.ok(partner);
+                assert.deepEqual(held.partnerOf(partner.tile, partner.token), { tile, token: index });
+            }
+        });
+        const nodes = held.tileNodes(tile);
+        const byteNodes = exact.tileNodes(tile);
+        assert.deepEqual(nodes.bounds, convert(byteNodes.bounds));
+        assert.equal(nodes.bounds.end, at);
+        assert.equal(held.tileAt(nodes.bounds.start), tile);
+        assert.equal(nodes.roots.length, nodes.nodes.length);
+        assert.deepEqual(nodes.roots, byteNodes.roots);
+        assert.equal(nodes.path.length, byteNodes.path.length);
+        nodes.path.forEach((head, depth) => {
+            heads += 1;
+            assert.deepEqual(head.props, byteNodes.path[depth].props);
+            if (head.opener) assert.deepEqual(head.opener.bounds, convert(byteNodes.path[depth].opener.bounds));
+            const whole = held.containerBounds(tile, depth);
+            assert.deepEqual(whole, convert(exact.containerBounds(tile, depth)));
+            assert.ok(whole.start <= nodes.bounds.start || head.opener);
+        });
+        assert.equal(held.containerBounds(tile, nodes.path.length), null);
+        if (nodes.piece) {
+            pieces += 1;
+            assert.deepEqual(nodes.piece.bounds, convert(byteNodes.piece.bounds));
+            assert.equal(nodes.piece.literal, byteNodes.piece.literal);
+        }
+        // Each node's span is counted in the unit too, and the nodes are
+        // otherwise the same.
+        const spans = (list) => {
+            const found = [];
+            for (const node of list) {
+                walk(
+                    node,
+                    walkingVisitor((each, phase) => {
+                        if (phase === "enter") found.push([each.kind, each.span]);
+                    })
+                );
+            }
+            return found;
+        };
+        assert.deepEqual(
+            spans(nodes.nodes),
+            spans(byteNodes.nodes).map(([kind, span]) => [kind, convert(span)])
+        );
+    }
+    assert.equal(at, source.length);
+    assert.ok(marks > 0 && heads > 0 && pieces > 0);
+    assert.equal(held.tileAt(source.length), held.tileCount - 1);
+    assert.equal(held.tileAt(source.length + 1), null);
+    assert.equal(exact.tileAt(bytes.length), held.tileCount - 1);
+    // Inside a surrogate pair is at no character.
+    assert.equal(held.tileAt(source.indexOf("🦀") + 1), null);
+    assert.throws(
+        () => held.tileTokens(held.tileCount),
+        (error) => error instanceof MarkdownCoreError && error.code === "outOfBounds"
+    );
+    assert.throws(
+        () => held.tileNodes(-1),
+        (error) => error instanceof MarkdownCoreError && error.code === "outOfBounds"
+    );
+    for (const each of [wide, narrow]) each.close();
+    for (const each of [held, exact]) each.close();
+});
+
+test("ownership: a held snapshot stays as it was while its session is edited and after it is closed", () => {
+    const session = new Session("# one\n\n- a\n- b\n");
+    const held = session.snapshot();
+    const read = (snapshot) => {
+        const tiles = [];
+        for (let tile = 0; tile < snapshot.tileCount; tile += 1) {
+            tiles.push(snapshot.tileTokens(tile), snapshot.tileNodes(tile));
+        }
+        return JSON.stringify([snapshot.revision, snapshot.text(), snapshot.document().dump(snapshot.text()), tiles]);
+    };
+    const was = read(held);
+    const diff = session.applyEdits([{ start: 0, end: 0, text: "new\n\n" }]);
+    assert.equal(read(held), was);
+    const next = session.snapshot();
+    assert.equal(next.revision, 2);
+    assert.notEqual(read(next), was);
+    // A diff's owner names a tile of the new revision, and of the old one
+    // where the tile was there.
+    for (const tile of diff.tiles) {
+        assert.equal(next.tileOf(tile.owner) !== null, tile.new !== null);
+        assert.equal(held.tileOf(tile.owner) !== null, tile.old !== null);
+        if (tile.new) assert.equal(next.tileAt(tile.new.start), next.tileOf(tile.owner));
+    }
+    session.close();
+    assert.equal(read(held), was);
+    held.close();
+    held.close();
+    assert.throws(
+        () => held.text(),
+        (error) => error instanceof MarkdownCoreError && error.code === "sessionClosed"
+    );
+    assert.throws(
+        () => session.snapshot(),
+        (error) => error instanceof MarkdownCoreError && error.code === "sessionClosed"
+    );
+    assert.equal(next.text(), "new\n\n# one\n\n- a\n- b\n");
+    next.close();
+});
+
+test("robustness: held snapshots equal fresh parses across 10,000 edits and in other instances", async () => {
+    const pieces = [
+        "# h\n",
+        "- a\n",
+        "> q\n",
+        "*e* ",
+        "`c` ",
+        "\n",
+        "[l](u) ",
+        "| t |\n| - |\n",
+        "```\n",
+        "猫",
+        "🦀",
+        "1. n\n"
+    ];
+    let state = 7;
+    const random = (limit) => {
+        state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+        return (state >>> 8) % limit;
+    };
+    const session = new Session("# start\n\ntext\n");
+    let text = session.text();
+    const held = [];
+    const fresh = (snapshot) => {
+        const source = snapshot.text();
+        assert.equal(snapshot.document().dump(source), Document.parse(source).dump(source));
+        return source;
+    };
+    let commits = 0;
+    for (let step = 0; commits < 10000; step += 1) {
+        // Edits at UTF-16 offsets that split no surrogate pair.
+        let start = random(text.length + 1);
+        if (start > 0 && start < text.length && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) {
+            start -= 1;
+        }
+        let end = start;
+        if (text.length > 400 || random(3) === 0) {
+            end = Math.min(text.length, start + random(12));
+            if (end < text.length && text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end += 1;
+        }
+        const insert = random(4) === 0 ? "" : pieces[random(pieces.length)];
+        const diff = session.applyEdits([{ start, end, text: insert }]);
+        commits += diff.newRevision - diff.baseRevision;
+        text = text.slice(0, start) + insert + text.slice(end);
+        if (step % 25 === 0) {
+            const snapshot = session.snapshot();
+            held.push([snapshot, text, snapshot.revision]);
+        }
+        if (held.length === 8) {
+            // Each held revision reads as it did when it was taken, some
+            // 200 edits later.
+            for (const [snapshot, source, revision] of held) {
+                assert.equal(snapshot.revision, revision);
+                assert.equal(fresh(snapshot), source);
+                let at = 0;
+                for (let tile = 0; tile < snapshot.tileCount; tile += 1) {
+                    for (const token of snapshot.tileTokens(tile)) {
+                        assert.equal(token.bounds.start, at);
+                        at = token.bounds.end;
+                    }
+                }
+                assert.equal(at, source.length);
+            }
+            for (const [snapshot] of held.splice(0, 7)) snapshot.close();
+        }
+    }
+    assert.equal(session.text(), text);
+    assert.equal(session.revision, commits + 1);
+    assert.equal(commits, 10000);
+    // Another instance, with its own memory, reads the held text the same.
+    const [snapshot, source] = held[0];
+    const dump = snapshot.document().dump(source);
+    const module = new URL("../dist/index.js", import.meta.url).href;
+    const program = `
+        const { parentPort, workerData } = require("node:worker_threads");
+        import(workerData.module).then(({ Document, Session }) => {
+            const session = new Session(workerData.source);
+            const held = session.snapshot();
+            session.applyEdits([{ start: 0, end: 0, text: "x" }]);
+            parentPort.postMessage([
+                Document.parse(workerData.source).dump(workerData.source),
+                held.document().dump(workerData.source)
+            ]);
+        });
+    `;
+    const answers = await Promise.all(
+        [0, 1].map(
+            () =>
+                new Promise((resolve, reject) => {
+                    const worker = new Worker(program, { eval: true, workerData: { module, source } });
+                    worker.once("message", resolve);
+                    worker.once("error", reject);
+                })
+        )
+    );
+    for (const answer of answers) assert.deepEqual(answer, [dump, dump]);
+    snapshot.close();
+    session.close();
 });

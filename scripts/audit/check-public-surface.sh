@@ -79,7 +79,10 @@ if grep -R -n -E 'fn [a-z_]+\([^)]*\) -> (Self|DriverState)' "$rust_session/driv
 fi
 
 # These are API identifier checks, not prose checks.
-retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
+# A held revision (`Snapshot`) and the tokens of a tile (`Token`) are the
+# editor surface of docs/architecture/editor-integration.md, not the retired
+# streaming API of those names.
+retired_surface_terms='render|feed|stream|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;
 # AST Markup nodes remain strictly immutable, while Edit value factories live in Session.
 mutation_surface_terms='set[A-Z]|(insert|append|prepend|replace|unlink|edit)([A-Z_]|\b)'
@@ -283,7 +286,7 @@ const runtimeExports = [
         match[1].split(",").map((name) => name.trim())
     )
 ].sort();
-const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "Session", "markupEquals", "walk"].sort();
+const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "Profile", "Session", "Snapshot", "markupEquals", "walk"].sort();
 if (runtimeExports.join("\n") !== expectedRuntime.join("\n")) {
     throw new Error(`Unexpected ES runtime exports: ${runtimeExports.join(", ")}`);
 }

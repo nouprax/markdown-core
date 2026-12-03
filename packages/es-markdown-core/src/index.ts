@@ -1,6 +1,30 @@
 export { Document } from "./document.js";
-export { Session } from "./session.js";
-export type { ApplyEditsOptions, Cause, CommittedEdit, Edit, EditDiff, SessionOptions, TileDelta } from "./session.js";
+export { Profile, Session, Snapshot } from "./session.js";
+export type {
+    ApplyEditsOptions,
+    Cause,
+    CommittedEdit,
+    Edit,
+    EditDiff,
+    ProfileBase,
+    SessionOptions,
+    TileDelta
+} from "./session.js";
+export type { Feature } from "./feature.js";
+export type {
+    ContainerHead,
+    ContainerOpener,
+    ContainerProps,
+    DelimiterMark,
+    LeafPiece,
+    MarkRole,
+    MarkState,
+    Partner,
+    TileNodes,
+    Token,
+    TokenClass,
+    TokenOwner
+} from "./tiles.js";
 export type { CodeBlock } from "./markup/code-block.js";
 export type { Callout } from "./markup/callout.js";
 export type { Citation, Cite } from "./markup/cite.js";
@@ -40,7 +64,7 @@ export type { Text } from "./markup/text.js";
 export type { ThematicBreak } from "./markup/thematic-break.js";
 export type { Topic } from "./markup/topic.js";
 export { MarkdownCoreError } from "./common/markdown-core-error.js";
-export type { ErrorCode } from "./common/markdown-core-error.js";
+export type { ErrorCode, ProfileRefusal } from "./common/markdown-core-error.js";
 export { MarkupDumper } from "./visitor/markup-dumper.js";
 export type {
     BibMode,
