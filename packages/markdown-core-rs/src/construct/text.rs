@@ -273,7 +273,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
 mod tests {
     use crate::event::{Kind, Name, Sort};
     use crate::parser::parse;
-    use std::path::Path;
 
     /// The leaves of the events of `source`: where each starts and ends,
     /// and its name.
@@ -312,40 +311,23 @@ mod tests {
     }
 
     /// Each byte is in one leaf event, and each leaf has the sort of a leaf:
-    /// checked on the text of the shared fixtures, cut at their separators.
+    /// checked on the input of every shared fixture.
     #[test]
     fn leaves_partition_the_source() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/fixtures");
-        let mut sources = 0;
-        for item in std::fs::read_dir(root).expect("expected the fixtures") {
-            let path = item.expect("expected a fixture").path();
-            let text = std::fs::read_to_string(&path).expect("expected text");
-            for source in text.split("\n.\n") {
-                let mut at = 0;
-                for (start, end, name) in leaves(source) {
-                    assert_eq!(
-                        start,
-                        at,
-                        "{}: a leaf at {at} of {source:?}",
-                        path.display()
-                    );
-                    assert!(
-                        !matches!(name.sort(), Sort::Whole | Sort::Part),
-                        "{}: {name:?} is a leaf at {at} of {source:?}",
-                        path.display()
-                    );
-                    at = end;
-                }
-                assert_eq!(
-                    at,
-                    source.len(),
-                    "{}: the end of {source:?}",
-                    path.display()
+        let inputs = crate::samples::inputs();
+        assert!(inputs.len() > 4000, "expected the fixtures");
+        for source in &inputs {
+            let mut at = 0;
+            for (start, end, name) in leaves(source) {
+                assert_eq!(start, at, "a leaf at {at} of {source:?}");
+                assert!(
+                    !matches!(name.sort(), Sort::Whole | Sort::Part),
+                    "{name:?} is a leaf at {at} of {source:?}"
                 );
-                sources += 1;
+                at = end;
             }
+            assert_eq!(at, source.len(), "the end of {source:?}");
         }
-        assert!(sources > 4000, "expected the fixtures, found {sources}");
     }
 
     #[test]

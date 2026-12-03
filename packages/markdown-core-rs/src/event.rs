@@ -4472,7 +4472,6 @@ impl Name {
             | Name::CrossLinkDest
             | Name::TopicText
             | Name::CommentText
-            | Name::BlockIdentifier
             | Name::CustomToken => Sort::Content,
             Name::AttributesMarker
             | Name::AttributeEquals
@@ -4530,14 +4529,17 @@ impl Name {
             | Name::ResourceTitleMarker
             | Name::StrongSequence
             | Name::ThematicBreakSequence
-            | Name::BlockIdentifierTail
             | Name::ResourceDestinationLiteralMarker
-            | Name::DefinitionBodyMarker => Sort::Delimiter,
+            | Name::DefinitionBodyMarker
+            | Name::BlockIdentifier => Sort::Delimiter,
             Name::BlockQuoteMarker
             | Name::ListItemMarker
             | Name::ListItemValue
             | Name::ContainerIndent => Sort::Prefix,
-            Name::BlankLineEnding | Name::LineEnding | Name::SpaceOrTab => Sort::Space,
+            Name::BlankLineEnding
+            | Name::LineEnding
+            | Name::SpaceOrTab
+            | Name::BlockIdentifierTail => Sort::Space,
             Name::CharacterEscapeValue | Name::MarkerLiteral => Sort::Literal,
             Name::MarkerUnclosed => Sort::Unclosed,
             Name::MarkerUnclosedInner => Sort::UnclosedInner,

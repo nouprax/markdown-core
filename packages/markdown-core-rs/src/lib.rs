@@ -21,6 +21,8 @@ pub mod ffi;
 pub mod oracle;
 mod parser;
 mod resolve;
+#[cfg(test)]
+mod samples;
 pub mod session;
 mod state;
 mod subtokenize;

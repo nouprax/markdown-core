@@ -57,7 +57,7 @@
 //! [callout]: crate::construct::callout
 
 use crate::construct::parts::space_or_tab::space_or_tab;
-use crate::event::{Event, Name, Point};
+use crate::event::{Event, Kind, Name, Point};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::slice::advance;
@@ -142,7 +142,22 @@ pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Po
                     State::Next(StateName::Attributes(Step::Tail)),
                 );
                 if state == State::Ok {
-                    return Some((advance(bytes, start, cut), scratch.events));
+                    // The spaces and tabs between the text and the
+                    // attributes are neither's.
+                    let cut = advance(bytes, start, cut);
+                    let mut events = Vec::with_capacity(scratch.events.len() + 2);
+                    if cut.index < at {
+                        for (kind, place) in [(Kind::Enter, &cut), (Kind::Exit, &point)] {
+                            events.push(Event {
+                                kind,
+                                name: Name::SpaceOrTab,
+                                point: place.clone(),
+                                link: None,
+                            });
+                        }
+                    }
+                    events.append(&mut scratch.events);
+                    return Some((cut, events));
                 }
             }
             _ => {}

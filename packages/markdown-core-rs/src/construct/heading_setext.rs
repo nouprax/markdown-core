@@ -73,7 +73,7 @@
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::{block_identifier, content, parts};
-use crate::event::{Kind, Name};
+use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -393,11 +393,35 @@ fn tail(tokenizer: &mut Tokenizer, exit: usize) {
                 link.next = None;
             }
             let point = advance(bytes, &tokenizer.events[previous].point, to);
+            // The whitespace and line ending the text line ends with are
+            // no longer its data: they go after the text as what they are.
+            let line = tokenizer.events[previous + 1].point.clone();
+            let mut stop = line.index;
+            while stop > to && matches!(bytes[stop - 1], b'\n' | b'\r') {
+                stop -= 1;
+            }
+            let ending = advance(bytes, &point, stop);
+            let mut between = Vec::new();
+            for (name, from, until) in [
+                (Name::SpaceOrTab, &point, &ending),
+                (Name::LineEnding, &ending, &line),
+            ] {
+                if from.index < until.index {
+                    for (kind, place) in [(Kind::Enter, from), (Kind::Exit, until)] {
+                        between.push(Event {
+                            kind,
+                            name,
+                            point: place.clone(),
+                            link: None,
+                        });
+                    }
+                }
+            }
             tokenizer.events[previous + 1].point = point.clone();
             tokenizer.events[exit].point = point;
             // What is between the lines (container prefixes) goes after the
             // text, before the attributes.
-            let between = tokenizer.events[previous + 2..enter].to_vec();
+            between.extend_from_slice(&tokenizer.events[previous + 2..enter]);
             tokenizer.map.add(previous + 2, data - previous - 1, vec![]);
             tokenizer.map.add(exit + 1, 0, between);
         } else {

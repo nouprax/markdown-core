@@ -73,7 +73,7 @@ fn tail(
     exit: usize,
 ) {
     let mut start = exit + 1;
-    while events[start].name == Name::SpaceOrTab {
+    while matches!(events[start].name, Name::SpaceOrTab | Name::LineEnding) {
         start += 2;
     }
     if events[start].kind != Kind::Enter || events[start].name != Name::Attributes {

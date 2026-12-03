@@ -34,7 +34,7 @@
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::{definition_term, table};
-use crate::event::{Content, Event, Kind, Link, Name, Point};
+use crate::event::{Content, Event, Kind, Link, Name};
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
@@ -184,6 +184,7 @@ pub fn tail(tokenizer: &mut Tokenizer) {
     };
     let old = tokenizer.events.split_off(from);
     let mut rest = &old[..];
+    let mut tails = Vec::new();
     if keep > 0 {
         let cut = advance(bytes, &old[0].point, cut_index);
         let mut enter = old[0].clone();
@@ -195,39 +196,41 @@ pub fn tail(tokenizer: &mut Tokenizer) {
         tokenizer.events.push(enter);
         tokenizer.events.push(exit);
         if cut.index < old[1].point.index {
-            tokenizer.events.push(dormant(Kind::Enter, cut));
-            tokenizer
-                .events
-                .push(dormant(Kind::Exit, old[1].point.clone()));
+            tails.push((cut, old[1].point.clone()));
         }
         rest = &old[2..];
     }
-    for event in rest {
-        tokenizer
-            .events
-            .push(dormant(event.kind.clone(), event.point.clone()));
+    for pair in rest.chunks(2) {
+        debug_assert!(
+            pair[0].kind == Kind::Enter && pair[1].kind == Kind::Exit,
+            "expected the leaves of a paragraph"
+        );
+        tails.push((pair[0].point.clone(), pair[1].point.clone()));
     }
-    tokenizer.events.push(Event {
-        kind: Kind::Enter,
-        name: Name::BlockIdentifier,
-        point: start,
-        link: None,
-    });
-    tokenizer.events.push(Event {
-        kind: Kind::Exit,
-        name: Name::BlockIdentifier,
-        point: end,
-        link: None,
-    });
-}
-
-/// An event of the tail of a paragraph after its identifier is cut.
-fn dormant(kind: Kind, point: Point) -> Event {
-    Event {
-        kind,
-        name: Name::BlockIdentifierTail,
-        point,
-        link: None,
+    // The tail around the identifier is whitespace: each stretch of it is
+    // an event, and the identifier is one between them.
+    for (from, to) in tails {
+        let holds = from.index <= start.index && end.index <= to.index;
+        let mut pieces = Vec::with_capacity(3);
+        if holds {
+            pieces.push((Name::BlockIdentifierTail, from, start.clone()));
+            pieces.push((Name::BlockIdentifier, start.clone(), end.clone()));
+            pieces.push((Name::BlockIdentifierTail, end.clone(), to));
+        } else {
+            pieces.push((Name::BlockIdentifierTail, from, to));
+        }
+        for (name, from, to) in pieces {
+            if from.index < to.index {
+                for (kind, point) in [(Kind::Enter, from), (Kind::Exit, to)] {
+                    tokenizer.events.push(Event {
+                        kind,
+                        name,
+                        point,
+                        link: None,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -237,12 +240,12 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
     let mut last: Option<usize> = None;
     let mut index = enter + 1;
     while index < exit {
-        let name = tokenizer.events[index].name;
-        if name == Name::BlockIdentifier {
-            tokenizer.map.add(index, 2, vec![]);
-            index += 2;
-            continue;
-        }
+        // The identifier is a stretch of the tail as the others are.
+        let name = if tokenizer.events[index].name == Name::BlockIdentifier {
+            Name::BlockIdentifierTail
+        } else {
+            tokenizer.events[index].name
+        };
         // A tail right after the data it was cut from joins it again.
         let touches = name == Name::BlockIdentifierTail
             && tokenizer.events[index].kind == Kind::Enter
