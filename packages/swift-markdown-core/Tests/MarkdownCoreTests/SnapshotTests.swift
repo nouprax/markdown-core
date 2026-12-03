@@ -366,16 +366,20 @@ private func disagreement(_ snapshot: Snapshot) -> String? {
     do {
         let source = try snapshot.text()
         if try snapshot.document() != Document.parse(source) { return "revision \(snapshot.revision): document" }
+        // The tokens and nodes of each tile are those of a session opened on the text.
+        let session = try Session(source)
+        defer { session.close() }
+        let fresh = try session.snapshot()
+        if fresh.tileCount != snapshot.tileCount { return "revision \(snapshot.revision): tile count" }
         var offset: UInt32 = 0
         for tile in 0..<snapshot.tileCount {
-            for token in try snapshot.tokens(inTile: tile) {
-                if token.bounds.start != offset { return "revision \(snapshot.revision): token at \(offset)" }
-                offset = token.bounds.end
-            }
+            let tokens = try snapshot.tokens(inTile: tile)
             let nodes = try snapshot.nodes(inTile: tile)
-            if nodes.bounds.end != offset || nodes.roots.count != nodes.nodes.count {
+            if try tokens != fresh.tokens(inTile: tile) || nodes != fresh.nodes(inTile: tile) {
                 return "revision \(snapshot.revision): tile \(tile)"
             }
+            if tokens.first?.bounds.start != offset { return "revision \(snapshot.revision): token at \(offset)" }
+            offset = nodes.bounds.end
         }
         return Int(offset) == source.utf16.count ? nil : "revision \(snapshot.revision): length"
     } catch {

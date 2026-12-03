@@ -7,7 +7,6 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
-import kotlin.test.assertTrue
 
 /**
  * One thread edits a session while eight others read the snapshots it holds:
@@ -82,16 +81,24 @@ class SnapshotStressTest {
     private fun check(snapshot: Snapshot) {
         val source = snapshot.text()
         assertEquals(Document.parse(source), snapshot.document())
-        var at = 0L
-        for (tile in 0 until snapshot.tileCount) {
-            for (token in snapshot.tileTokens(tile)) {
-                assertEquals(at, token.bounds.start)
-                at = token.bounds.end
+        // The tokens and nodes of each tile are those of a session opened on the text.
+        Session.open(source).use { session ->
+            session.snapshot().use { fresh ->
+                assertEquals(fresh.tileCount, snapshot.tileCount)
+                var at = 0L
+                for (tile in 0 until snapshot.tileCount) {
+                    val tokens = snapshot.tileTokens(tile)
+                    assertEquals(fresh.tileTokens(tile), tokens)
+                    for (token in tokens) {
+                        assertEquals(at, token.bounds.start)
+                        at = token.bounds.end
+                    }
+                    val nodes = snapshot.tileNodes(tile)
+                    assertEquals(fresh.tileNodes(tile), nodes)
+                    assertEquals(at, nodes.bounds.end)
+                }
+                assertEquals(source.length.toLong(), at)
             }
-            val nodes = snapshot.tileNodes(tile)
-            assertEquals(at, nodes.bounds.end)
-            assertTrue(nodes.roots.size == nodes.nodes.size)
         }
-        assertEquals(source.length.toLong(), at)
     }
 }
