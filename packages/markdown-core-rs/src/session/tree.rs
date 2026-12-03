@@ -436,6 +436,75 @@ pub struct BlockStats {
     pub all_open_code: bool,
     /// Associative `ListItem` interior summary at `item_depth = min_depth - 1` (for `min_depth >= 1`).
     pub item_body: ItemBodyRun,
+    /// The peers of the scope at `min_depth`, as a definition list sorts them.
+    pub peers: PeerRun,
+}
+
+/// How many of the peers of one scope are definitions, how many are further
+/// bodies of a definition, and how many are neither.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerRun {
+    pub terms: u32,
+    pub extras: u32,
+    pub others: u32,
+}
+
+impl PeerRun {
+    /// The peers of the scope at `kept_depth` in a tile entered at `d_in`.
+    fn of_tile(d_in: usize, kept_depth: usize, items: &[TileItem]) -> Self {
+        let mut run = Self::default();
+        let mut level = d_in;
+        for item in items {
+            let slot = match item {
+                TileItem::ItemStep { .. } => continue,
+                TileItem::Close(_) => {
+                    level = level.saturating_sub(1);
+                    continue;
+                }
+                TileItem::Open(head) => {
+                    level += 1;
+                    if level != kept_depth + 1 {
+                        continue;
+                    }
+                    match head {
+                        OpenHead::Definition { .. } => &mut run.terms,
+                        OpenHead::PeerDefBody { .. } => &mut run.extras,
+                        _ => &mut run.others,
+                    }
+                }
+                TileItem::Node(_) if level != kept_depth => continue,
+                TileItem::Node(TileNode::Definition(_)) => &mut run.terms,
+                TileItem::Node(TileNode::PeerDefBody { .. }) => &mut run.extras,
+                TileItem::Node(_) => &mut run.others,
+            };
+            *slot = slot.saturating_add(1);
+        }
+        run
+    }
+
+    /// The peers of the scope at the lesser of two depths, over two
+    /// stretches of tiles side by side.
+    fn combine(self, depth: u16, right: Self, right_depth: u16) -> Self {
+        match depth.cmp(&right_depth) {
+            std::cmp::Ordering::Less => self,
+            std::cmp::Ordering::Greater => right,
+            std::cmp::Ordering::Equal => Self {
+                terms: self.terms.saturating_add(right.terms),
+                extras: self.extras.saturating_add(right.extras),
+                others: self.others.saturating_add(right.others),
+            },
+        }
+    }
+
+    /// Whether a peer is here that ends a definition's own bodies.
+    pub(crate) fn ends_definition(&self) -> bool {
+        self.terms > 0 || self.others > 0
+    }
+
+    /// Whether a peer is here that ends a definition list.
+    pub(crate) fn ends_definitions(&self) -> bool {
+        self.others > 0
+    }
 }
 
 fn clamp_depth(d: usize) -> u16 {
@@ -509,6 +578,7 @@ impl BlockStats {
         let item_body = compute_tile_item_body(entry_state, kept_depth, items);
         let (all_table_rows, all_open_code) =
             compute_tile_flow_runs(entry_state, exit_state, d_in, d_out, kept_depth, items);
+        let peers = PeerRun::of_tile(d_in, kept_depth, items);
 
         if kept_depth > 0 {
             return Self {
@@ -532,6 +602,7 @@ impl BlockStats {
                 all_table_rows,
                 all_open_code,
                 item_body,
+                peers,
             };
         }
 
@@ -811,6 +882,7 @@ impl BlockStats {
             all_table_rows,
             all_open_code,
             item_body,
+            peers,
         }
     }
 
@@ -930,6 +1002,9 @@ impl BlockStats {
             right.item_body,
             right.min_depth,
         );
+        let peers = self
+            .peers
+            .combine(self.min_depth, right.peers, right.min_depth);
         let flat_same_depth = self.min_depth == right.min_depth
             && self.entry_depth == self.min_depth
             && self.exit_depth == self.min_depth
@@ -960,6 +1035,7 @@ impl BlockStats {
                 all_table_rows,
                 all_open_code,
                 item_body,
+                peers,
             };
         }
         if !right.touches_top {
@@ -974,6 +1050,7 @@ impl BlockStats {
             out.all_table_rows = false;
             out.all_open_code = false;
             out.item_body = item_body;
+            out.peers = peers;
             return out;
         }
         if !self.touches_top {
@@ -987,6 +1064,7 @@ impl BlockStats {
             out.all_table_rows = false;
             out.all_open_code = false;
             out.item_body = item_body;
+            out.peers = peers;
             return out;
         }
 
@@ -1043,6 +1121,7 @@ impl BlockStats {
             all_table_rows,
             all_open_code,
             item_body,
+            peers,
         }
     }
 }
@@ -2423,6 +2502,159 @@ impl BlockTree {
         None
     }
 
+    /// The last tile before `before` where the scope at `depth` starts or
+    /// has a peer that `stops` minds. `O(log B)`.
+    #[must_use]
+    pub(crate) fn last_peer_stop(
+        &self,
+        before: usize,
+        depth: usize,
+        stops: fn(&PeerRun) -> bool,
+    ) -> Option<usize> {
+        let level = clamp_depth(depth);
+        let passes = |stats: &BlockStats| {
+            stats.min_depth > level || stats.min_depth == level && !stops(&stats.peers)
+        };
+        let mut total = self.stats.tiles;
+        for n2 in self.roots.iter().rev() {
+            let start2 = total - n2.stats.tiles;
+            if start2 >= before || passes(&n2.stats) {
+                total = start2;
+                continue;
+            }
+            let mut t1 = total;
+            for n1 in n2.items.iter().rev() {
+                let start1 = t1 - n1.stats.tiles;
+                if start1 >= before || passes(&n1.stats) {
+                    t1 = start1;
+                    continue;
+                }
+                let mut t0 = t1;
+                for leaf in n1.items.iter().rev() {
+                    let start0 = t0 - leaf.stats.tiles;
+                    if start0 >= before || passes(&leaf.stats) {
+                        t0 = start0;
+                        continue;
+                    }
+                    let mut index = t0;
+                    for rec in leaf.items.iter().rev() {
+                        index -= 1;
+                        if index < before && !passes(&rec.cached_stats) {
+                            return Some(index);
+                        }
+                    }
+                    t0 = start0;
+                }
+                t1 = start1;
+            }
+            total = start2;
+        }
+        None
+    }
+
+    /// The first tile from `from` on where the scope at `depth` ends or has
+    /// a peer that `stops` minds. `O(log B)`.
+    #[must_use]
+    pub(crate) fn first_peer_stop(
+        &self,
+        from: usize,
+        depth: usize,
+        stops: fn(&PeerRun) -> bool,
+    ) -> Option<usize> {
+        let level = clamp_depth(depth);
+        let passes = |stats: &BlockStats| {
+            stats.min_depth > level || stats.min_depth == level && !stops(&stats.peers)
+        };
+        let mut base = 0usize;
+        for n2 in &self.roots {
+            let end2 = base + n2.stats.tiles;
+            if end2 <= from || passes(&n2.stats) {
+                base = end2;
+                continue;
+            }
+            for n1 in &n2.items {
+                let end1 = base + n1.stats.tiles;
+                if end1 <= from || passes(&n1.stats) {
+                    base = end1;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let end0 = base + leaf.stats.tiles;
+                    if end0 <= from || passes(&leaf.stats) {
+                        base = end0;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        if base >= from && !passes(&rec.cached_stats) {
+                            return Some(base);
+                        }
+                        base += 1;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// How many further bodies of definitions the scope at `depth` has in
+    /// tiles `from..to`, none of which it starts or ends in. `O(log B)`.
+    #[must_use]
+    pub(crate) fn extras_between(&self, from: usize, to: usize, depth: usize) -> u32 {
+        let level = clamp_depth(depth);
+        let own = |stats: &BlockStats| {
+            if stats.min_depth == level {
+                stats.peers.extras
+            } else {
+                0
+            }
+        };
+        let mut sum = 0u32;
+        let mut base = 0usize;
+        for n2 in &self.roots {
+            let end2 = base + n2.stats.tiles;
+            if end2 <= from || base >= to {
+                base = end2;
+                continue;
+            }
+            if from <= base && end2 <= to {
+                sum = sum.saturating_add(own(&n2.stats));
+                base = end2;
+                continue;
+            }
+            for n1 in &n2.items {
+                let end1 = base + n1.stats.tiles;
+                if end1 <= from || base >= to {
+                    base = end1;
+                    continue;
+                }
+                if from <= base && end1 <= to {
+                    sum = sum.saturating_add(own(&n1.stats));
+                    base = end1;
+                    continue;
+                }
+                for leaf in &n1.items {
+                    let end0 = base + leaf.stats.tiles;
+                    if end0 <= from || base >= to {
+                        base = end0;
+                        continue;
+                    }
+                    if from <= base && end0 <= to {
+                        sum = sum.saturating_add(own(&leaf.stats));
+                        base = end0;
+                        continue;
+                    }
+                    for rec in &leaf.items {
+                        if base >= from && base < to {
+                            sum = sum.saturating_add(own(&rec.cached_stats));
+                        }
+                        base += 1;
+                    }
+                }
+            }
+        }
+        sum
+    }
+
     pub(crate) fn list_span_for_marker(
         &self,
         tile_idx: usize,
@@ -2884,19 +3116,50 @@ impl BlockTree {
         cur.saturating_sub(1)
     }
 
-    /// Query the enclosing multi-tile `Table`'s `(head_tile, head_owner, columns)` around `tile_idx` in `O(log B)`.
-    #[must_use]
-    pub fn table_head_at(&self, tile_idx: usize) -> Option<(usize, OwnerId, &[Flow])> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (head_tile, table_depth) =
-            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
-                let d = center_rec.entry_state.containers.len();
-                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
-            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
-                (tile_idx, center_rec.exit_state.containers.len())
-            } else {
+    /// The tile where a multi-tile table of `tile_idx` starts, and the depth
+    /// of its scope: the table that is open where the tile ends when
+    /// `exits`, otherwise the one that is open where it starts. One tile
+    /// can hold the last row of a table and the first rows of the next.
+    fn table_first(&self, tile_idx: usize, exits: bool) -> Option<(usize, usize)> {
+        let (_, rec) = self.tile_at(tile_idx)?;
+        let enters = matches!(rec.entry_state.flow, FlowState::Table { .. });
+        let leaves = matches!(rec.exit_state.flow, FlowState::Table { .. });
+        let depth = if exits {
+            rec.exit_state.containers.len()
+        } else {
+            rec.entry_state.containers.len()
+        };
+        if exits {
+            if !leaves {
                 return None;
-            };
+            }
+            let mut level = rec.entry_state.containers.len();
+            let mut starts = false;
+            for item in rec.rel_items.iter() {
+                match item {
+                    TileItem::Open(_) => level += 1,
+                    TileItem::Close(_) => level = level.saturating_sub(1),
+                    TileItem::Node(TileNode::TableStart { .. }) if level == depth => starts = true,
+                    _ => {}
+                }
+            }
+            if starts || !enters {
+                return Some((tile_idx, depth));
+            }
+        } else if !enters {
+            return None;
+        }
+        Some((
+            self.find_table_start_tile(tile_idx, clamp_depth(depth)),
+            depth,
+        ))
+    }
+
+    /// Query the enclosing multi-tile `Table`'s `(head_tile, head_owner, columns)` around `tile_idx` in `O(log B)`.
+    /// The table is the one `table_first` names.
+    #[must_use]
+    pub fn table_head_at(&self, tile_idx: usize, exits: bool) -> Option<(usize, OwnerId, &[Flow])> {
+        let (head_tile, table_depth) = self.table_first(tile_idx, exits)?;
         let (_, head_rec) = self.tile_at(head_tile)?;
         let mut cur_d = head_rec.entry_state.containers.len();
         let mut cols_found: Option<&[Flow]> = None;
@@ -2982,17 +3245,12 @@ impl BlockTree {
     /// Query the full span of a multi-tile `Table` around `tile_idx` in `O(log B)`.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn outer_table_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (head_tile, table_depth) =
-            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
-                let d = center_rec.entry_state.containers.len();
-                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
-            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
-                (tile_idx, center_rec.exit_state.containers.len())
-            } else {
-                return None;
-            };
+    pub fn outer_table_span(
+        &self,
+        tile_idx: usize,
+        exits: bool,
+    ) -> Option<(OwnerId, usize, usize, Bounds)> {
+        let (head_tile, table_depth) = self.table_first(tile_idx, exits)?;
         let d_u16 = clamp_depth(table_depth);
 
         let mut head_owner: Option<OwnerId> = None;

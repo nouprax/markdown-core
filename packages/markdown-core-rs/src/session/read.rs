@@ -9,7 +9,8 @@ use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Status
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{
-    clone_shifted, BlockRecord, BlockTree, CloseTail, OpenHead, OuterListSpan, TileItem, TileNode,
+    clone_shifted, BlockRecord, BlockTree, CloseTail, OpenHead, OuterListSpan, PeerRun, TileItem,
+    TileNode,
 };
 use crate::session::{SessionError, Unit};
 
@@ -743,8 +744,69 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The first peer of the scope at `depth` that starts in `tile`.
+    fn first_in(&self, tile: usize, depth: usize) -> Option<Spot> {
+        let (_, rec) = self.tree.tile_at(tile)?;
+        let mut level = entry_depth(rec);
+        for (index, item) in rec.rel_items.iter().enumerate() {
+            match item {
+                TileItem::Open(_) | TileItem::Node(_) if level == depth => {
+                    return Some(Spot { tile, item: index })
+                }
+                TileItem::Open(_) => level += 1,
+                TileItem::Close(_) => level = level.saturating_sub(1),
+                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+            }
+        }
+        None
+    }
+
+    /// One step back from the peer at `at` in the scope at `depth`, and
+    /// how many further bodies of definitions it went over. The tiles
+    /// before this one that have no peer `stops` minds are one step, to the
+    /// first peer in them.
+    fn back(&self, at: Spot, depth: usize, stops: fn(&PeerRun) -> bool) -> Option<(Spot, u32)> {
+        let last = self.before(at.tile, at.item, depth)?;
+        if last.tile == at.tile {
+            return Some((last, 0));
+        }
+        let from = self
+            .tree
+            .last_peer_stop(at.tile, depth, stops)
+            .map_or(0, |stop| stop + 1);
+        let first = self
+            .tree
+            .first_tile_below(from, depth)
+            .filter(|tile| *tile < last.tile)
+            .and_then(|tile| self.first_in(tile, depth));
+        Some(match first {
+            Some(first) => {
+                let over = self.tree.extras_between(first.tile, at.tile, depth);
+                (first, over.saturating_sub(1))
+            }
+            None => (last, 0),
+        })
+    }
+
+    /// One step on from the peer at `at` in the scope at `depth`. The
+    /// tiles after the one it ends in that have no peer `stops` minds are
+    /// one step, to the last peer in them.
+    fn ahead(&self, at: Spot, depth: usize, stops: fn(&PeerRun) -> bool) -> Option<Spot> {
+        let tail = self.tail_of(at, depth)?;
+        let next = self.after(tail, depth)?;
+        if next.tile == tail.tile {
+            return Some(next);
+        }
+        let last = match self.tree.first_peer_stop(tail.tile + 1, depth, stops) {
+            Some(stop) => self.before(stop, 0, depth),
+            None => self.before(self.tree.tile_count().checked_sub(1)?, usize::MAX, depth),
+        };
+        Some(last.filter(|last| last.tile > next.tile).unwrap_or(next))
+    }
+
     /// The definition that the peer at `spot`, a definition or one more
-    /// body of one, is in. Walks the peers of its definition list.
+    /// body of one, is in. Each walk over the peers of its definition list
+    /// takes the tiles that cannot end it in one step.
     fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
         let mut term = spot;
         let mut extra = 0u32;
@@ -756,15 +818,16 @@ impl<'a> Reader<'a> {
                     bodies,
                 } => break (start, compact, bodies),
                 DefSort::Peer => {
-                    extra += 1;
-                    term = self.before(term.tile, term.item, depth)?;
+                    let (last, over) = self.back(term, depth, PeerRun::ends_definition)?;
+                    extra += over + 1;
+                    term = last;
                 }
             }
         };
         let index = if extra == 0 { 0 } else { bodies + extra - 1 };
         let mut first = start;
         let mut at = term;
-        while let Some(last) = self.before(at.tile, at.item, depth) {
+        while let Some((last, _)) = self.back(at, depth, PeerRun::ends_definitions) {
             match self.def_sort(last) {
                 Some(DefSort::Term { start, .. }) => first = start,
                 Some(DefSort::Peer) => {}
@@ -772,28 +835,36 @@ impl<'a> Reader<'a> {
             }
             at = last;
         }
-        let mut end = self.end_of(term, depth).max(start);
-        let mut whole = end;
-        let mut own = true;
-        let mut at = term;
-        while let Some(next) = self
-            .tail_of(at, depth)
-            .and_then(|tail| self.after(tail, depth))
-        {
-            match self.def_sort(next) {
-                Some(DefSort::Peer) => {
-                    let stop = self.end_of(next, depth);
-                    if own {
-                        end = end.max(stop);
+        // The list starts at its first definition, which a step back over
+        // whole tiles may have landed before.
+        if !matches!(self.def_sort(at), Some(DefSort::Term { .. })) {
+            let mut on = at;
+            while let Some(next) = self.ahead(on, depth, PeerRun::ends_definition) {
+                match self.def_sort(next) {
+                    Some(DefSort::Term { start, .. }) => {
+                        first = start;
+                        break;
                     }
-                    whole = whole.max(stop);
+                    Some(DefSort::Peer) => on = next,
+                    None => break,
                 }
-                Some(DefSort::Term { .. }) => {
-                    own = false;
-                    whole = self.end_of(next, depth);
-                }
-                None => break,
             }
+        }
+        let mut end = self.end_of(term, depth).max(start);
+        let mut at = term;
+        while let Some(next) = self.ahead(at, depth, PeerRun::ends_definition) {
+            if !matches!(self.def_sort(next), Some(DefSort::Peer)) {
+                break;
+            }
+            end = end.max(self.end_of(next, depth));
+            at = next;
+        }
+        let mut whole = end;
+        while let Some(next) = self.ahead(at, depth, PeerRun::ends_definitions) {
+            if self.def_sort(next).is_none() {
+                break;
+            }
+            whole = whole.max(self.end_of(next, depth));
             at = next;
         }
         Some(DefInfo {
@@ -884,19 +955,17 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    /// The columns and node bounds of the table that holds rows of `tile`
-    /// in the scope at `depth`.
-    fn table_at(&self, tile: usize, depth: usize) -> Option<(Vec<Flow>, Bounds)> {
+    /// The columns and node bounds of the table that holds the row at
+    /// `item` of `tile`, in the scope at `depth`: the table that starts
+    /// last in the items up to `item`, or else the one that is open where
+    /// the tile starts.
+    fn table_at(&self, tile: usize, item: usize, depth: usize) -> Option<(Vec<Flow>, Bounds)> {
         let (base, rec) = self.tree.tile_at(tile)?;
-        if rec.enters_table() || rec.leaves_table() {
-            let (_, _, columns) = self.tree.table_head_at(tile)?;
-            let (_, _, _, bounds) = self.tree.outer_table_span(tile)?;
-            return Some((columns.to_vec(), bounds));
-        }
         let mut level = entry_depth(rec);
         let mut found = None;
-        for item in rec.rel_items.iter() {
-            match item {
+        let mut later = false;
+        for (index, each) in rec.rel_items.iter().enumerate() {
+            match each {
                 TileItem::Open(_) => level += 1,
                 TileItem::Close(_) => level = level.saturating_sub(1),
                 TileItem::Node(TileNode::TableStart {
@@ -905,6 +974,10 @@ impl<'a> Reader<'a> {
                     rows,
                     ..
                 }) if level == depth => {
+                    if index > item {
+                        later = true;
+                        continue;
+                    }
                     let end = rows
                         .last()
                         .map_or(rel_span.end, Node::end)
@@ -916,6 +989,15 @@ impl<'a> Reader<'a> {
                 }
                 TileItem::Node(_) | TileItem::ItemStep { .. } => {}
             }
+        }
+        // The table goes on past the tile when it is the last to start in
+        // it and a table is open where the tile ends; one that started
+        // before the tile is open where the tile starts.
+        let exits = found.is_some() && !later && rec.leaves_table();
+        if exits || (found.is_none() && rec.enters_table()) {
+            let (_, _, columns) = self.tree.table_head_at(tile, exits)?;
+            let (_, _, _, bounds) = self.tree.outer_table_span(tile, exits)?;
+            return Some((columns.to_vec(), bounds));
         }
         found
     }
@@ -990,14 +1072,16 @@ impl<'a> Reader<'a> {
         else {
             return false;
         };
-        // A fence closes the innermost directive that is open: one that
-        // ends where a directive inside it ends has no fence of its own.
-        let inside = rec.rel_items[..close.item].iter().any(|item| {
-            matches!(item, TileItem::Close(CloseTail::Directive { rel_end: end }) if end == rel_end)
-        });
-        if inside {
-            return false;
-        }
+        // A fence closes the innermost directive that is open. Each directive
+        // that ends at the fence exits after it, the innermost first, and
+        // each one around this one closes later in the tile: the fence is
+        // this directive's when no other exit is left for a directive inside.
+        let around = rec.rel_items[close.item + 1..]
+            .iter()
+            .filter(|item| {
+                matches!(item, TileItem::Close(CloseTail::Directive { rel_end: end }) if end == rel_end)
+            })
+            .count();
         let events = &rec.block_events;
         let mut index = events.len();
         while index > 0 {
@@ -1007,6 +1091,17 @@ impl<'a> Reader<'a> {
                 && event.name == Name::DirectiveContainerFence
                 && event.point.index == *rel_end
             {
+                let exits = events[index..]
+                    .iter()
+                    .filter(|other| {
+                        other.kind == Step::Exit
+                            && other.name == Name::DirectiveContainer
+                            && other.point.index == *rel_end
+                    })
+                    .count();
+                if exits != around + 1 {
+                    return false;
+                }
                 // The fence that opens has a name, the one that closes none.
                 let mut inner = index;
                 while inner > 0 {
@@ -1501,7 +1596,7 @@ impl Work<'_, '_> {
         let outer = self.scope().frame;
         let start = Bounds::new(self.base, self.base);
         if self.rec.enters_table() {
-            if let Some((columns, bounds)) = self.reader.table_at(self.tile, depth) {
+            if let Some((columns, bounds)) = self.reader.table_at(self.tile, 0, depth) {
                 let anchor = self.reader.anchor_at(bounds.end, depth);
                 let head = self.head(
                     (
@@ -1894,7 +1989,7 @@ impl Work<'_, '_> {
                     Some((props, anchor, Attributes::default(), span.span))
                 }
                 TileItem::Node(TileNode::TableStart { .. } | TileNode::TableRow { .. }) => {
-                    let (columns, bounds) = reader.table_at(peer.tile, depth)?;
+                    let (columns, bounds) = reader.table_at(peer.tile, peer.item, depth)?;
                     Some((
                         ContainerProps::Table { columns },
                         Some(id.to_string()),
@@ -1930,7 +2025,9 @@ impl Work<'_, '_> {
             let at = usize::from(table);
             if self.plan.heads[at].shown.opener.is_some() {
                 if self.rec.leaves_table() {
-                    if let Some((_, bounds)) = reader.table_at(self.tile, depth) {
+                    if let Some((_, bounds)) =
+                        reader.table_at(self.tile, self.rec.rel_items.len(), depth)
+                    {
                         self.plan.heads[at].bounds = bounds;
                         self.plan.heads[at].shown.anchor = reader.anchor_at(bounds.end, depth);
                     }
@@ -2212,7 +2309,16 @@ impl Reader<'_> {
                 .or(node)
                 .or_else(|| inner(|_| true).map(TokenOwner::Container))
                 .unwrap_or(TokenOwner::Tile);
+            // A block identifier that no block takes is the text of a
+            // paragraph: the node whose span is the identifier's own.
+            let shown = leaf.name == Name::BlockIdentifier
+                && open
+                    .iter()
+                    .rev()
+                    .find(|at| holds(flat[**at].0, bounds))
+                    .is_some_and(|at| flat[*at].0 == bounds);
             let class = match sort {
+                _ if shown => Class::Content,
                 Sort::Content | Sort::Whole | Sort::Part => Class::Content,
                 Sort::Prefix => Class::Prefix,
                 Sort::Space => Class::Space,

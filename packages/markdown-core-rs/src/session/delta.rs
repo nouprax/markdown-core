@@ -160,7 +160,12 @@ struct Finder<'a> {
     /// The tiles that were looked at, by where they were and are.
     was: BTreeSet<usize>,
     now: BTreeSet<usize>,
-    /// The containers that were looked at.
+    /// The tiles that the driver told of, by where they were and are.
+    told_was: BTreeSet<usize>,
+    told_now: BTreeSet<usize>,
+    /// The tiles on both sides that read otherwise, by where they are.
+    other_now: BTreeSet<usize>,
+    /// The containers whose tiles were each looked at.
     held: BTreeSet<(bool, usize, usize)>,
     out: BTreeMap<(usize, bool, usize), TileDelta>,
 }
@@ -238,12 +243,36 @@ impl Finder<'_> {
         if self.referred(was, now) {
             causes = causes.with(Cause::Reference);
         }
+        if !causes.is_vacant() {
+            self.other_now.insert(now);
+        }
         self.list(TileDelta {
             owner,
             old: Some(from),
             new: Some(to),
             causes,
         });
+    }
+
+    /// Whether the tile at `tile` of a side is in `first..=last`, was not
+    /// told of, and reads otherwise on the other side.
+    fn tells(&mut self, fresh: bool, tile: Option<usize>, first: usize, last: usize) -> bool {
+        let Some(tile) = tile.filter(|tile| (first..=last).contains(tile)) else {
+            return false;
+        };
+        let told = if fresh {
+            &self.told_now
+        } else {
+            &self.told_was
+        };
+        if told.contains(&tile) {
+            return false;
+        }
+        let Some((was, now)) = self.other(fresh, tile) else {
+            return false;
+        };
+        self.pair(was, now);
+        self.other_now.contains(&now)
     }
 
     /// The tile at `tile` of `side` on the other side, when it is on both.
@@ -258,14 +287,20 @@ impl Finder<'_> {
     }
 
     /// The tiles that read otherwise through the tile at `tile`, which
-    /// changed: those of each container it is in, when one of them tells
-    /// that the container is another, and an identifier line after it.
+    /// changed: those of each container it is in, when a tile next to it
+    /// tells that the container is another, and an identifier line after
+    /// it. What a tile reads of a container is of the whole container, of
+    /// the share of it before the tile, or of the fence at its other end:
+    /// so of a run of changed tiles the tile before it and the tile after
+    /// it tell of each tile between the fences, and the tiles of the
+    /// fences tell of each other.
     fn reach(&mut self, fresh: bool, tile: usize) {
         let here = if fresh { self.new } else { self.old };
         let mut depth = 0u16;
         while let Some(bounds) = here.container_bounds(tile, depth) {
             depth += 1;
-            if bounds.end <= bounds.start || !self.held.insert((fresh, bounds.start, bounds.end)) {
+            if bounds.end <= bounds.start || self.held.contains(&(fresh, bounds.start, bounds.end))
+            {
                 continue;
             }
             let (Some(first), Some(mut last)) = (
@@ -274,25 +309,25 @@ impl Finder<'_> {
             ) else {
                 continue;
             };
+            let close = last;
             // The blank lines after a container, and the identifier line
             // that names it, are in it too.
             while holds(here, last + 1, bounds) {
                 last += 1;
             }
-            // One tile of the container that did not change tells whether
-            // the container did.
-            let seen = if fresh { &self.now } else { &self.was };
-            let Some(witness) = (first..=last).find(|each| !seen.contains(each)) else {
-                continue;
-            };
-            let Some((was, now)) = self.other(fresh, witness) else {
-                continue;
-            };
-            let known = self.out.len();
-            self.pair(was, now);
-            if self.out.len() == known {
+            let near = [
+                tile.checked_sub(1),
+                Some(tile + 1),
+                Some(first),
+                Some(close),
+            ];
+            if !near
+                .into_iter()
+                .any(|each| self.tells(fresh, each, first, last))
+            {
                 continue;
             }
+            self.held.insert((fresh, bounds.start, bounds.end));
             for each in first..=last {
                 if let Some((was, now)) = self.other(fresh, each) {
                     self.pair(was, now);
@@ -316,6 +351,9 @@ pub(crate) fn tiles(old: &Snapshot, new: &Snapshot, effects: &Effects) -> Vec<Ti
         edits: &effects.text_edits,
         was: BTreeSet::new(),
         now: BTreeSet::new(),
+        told_was: BTreeSet::new(),
+        told_now: BTreeSet::new(),
+        other_now: BTreeSet::new(),
         held: BTreeSet::new(),
         out: BTreeMap::new(),
     };
@@ -339,6 +377,8 @@ pub(crate) fn tiles(old: &Snapshot, new: &Snapshot, effects: &Effects) -> Vec<Ti
     if old.profile().id() == new.profile().id() {
         let was: Vec<usize> = finder.was.iter().copied().collect();
         let now: Vec<usize> = finder.now.iter().copied().collect();
+        finder.told_was = was.iter().copied().collect();
+        finder.told_now = now.iter().copied().collect();
         for tile in was {
             finder.reach(false, tile);
         }

@@ -165,6 +165,25 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle definition block");
         (doc, Edit::replace(pos, pos + 11, "block XXXXX"))
     }),
+    ("definition-list", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            doc.push_str(&format!("Term {idx:05}\n: Definition of term {idx:05}\n\n"));
+        }
+        let needle = format!("of term {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle definition");
+        (doc, Edit::replace(pos, pos + 13, "of term XXXXX"))
+    }),
+    ("definition-bodies", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 8);
+        doc.push_str("Term\n");
+        for idx in 0..n {
+            doc.push_str(&format!(": Definition number {idx:05}\n"));
+        }
+        let needle = format!("number {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle definition");
+        (doc, Edit::replace(pos, pos + 12, "number XXXXX"))
+    }),
     ("remote-reference", 1_000, |n| {
         let mut doc = String::with_capacity(n * 42 + 64);
         doc.push_str("Consumer [shared-id] at top.\n\n");

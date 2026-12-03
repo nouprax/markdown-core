@@ -166,6 +166,92 @@ fn blank_text_and_attached_identifiers() {
     }
 }
 
+/// A1.1a: the fences of a directive pair when each closed one inside it
+/// has its own closing fence, and not when a fence inside it was left open.
+#[test]
+fn directive_fences_pair_with_their_own() {
+    let source = ":::a\nx\n:::b\n:::\n";
+    let snapshot = open(source).snapshot();
+    checks::check_nodes(source, &snapshot);
+    checks::check_tokens(source, &snapshot);
+    assert!(states(&snapshot).starts_with('U'), "in {source:?}");
+    assert_eq!(snapshot.partner_of(0, 0), None, "in {source:?}");
+
+    let source = ":::a\nx\n:::b\n:::\n:::\n";
+    let snapshot = open(source).snapshot();
+    checks::check_nodes(source, &snapshot);
+    checks::check_tokens(source, &snapshot);
+    assert!(states(&snapshot).starts_with('P'), "in {source:?}");
+    let last = snapshot.tile_count() - 1;
+    let (far, _) = snapshot.partner_of(0, 0).expect("expected a partner");
+    assert_eq!(far, last, "in {source:?}");
+}
+
+/// A1.1a: each of two tables that share a tile has its own bounds, and an
+/// edit in the later one is read as one in a fresh session is.
+#[test]
+fn two_tables_in_one_tile() {
+    for source in [
+        "| a |\n| - |\n|\n| b |\n| - |\n| c |",
+        "| a |\n| - |\n| x |\n|\n| b |\n| - |\n| c |\n| d |\n",
+        "> | a |\n> | - |\n> |\n> | b |\n> | - |\n> | c |\n",
+    ] {
+        let mut session = open(source);
+        let snapshot = session.snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let at = source.find('b').expect("expected the later table");
+        session
+            .submit_edits(snapshot.revision(), &[Edit::insert(at, "x")])
+            .expect("expected the edit");
+        let mut edited = source.to_owned();
+        edited.insert(at, 'x');
+        let snapshot = session.snapshot();
+        checks::check_nodes(&edited, &snapshot);
+        checks::check_tokens(&edited, &snapshot);
+        checks::check_same(&edited, &snapshot, &open(&edited).snapshot());
+    }
+}
+
+/// A1.1a: an identifier line that attaches to nothing is the content of
+/// its paragraph, as the tree has it.
+#[test]
+fn lone_identifier_lines_are_content() {
+    for source in ["#id#\n", "a\n\n#id#\n", "> #id#\n"] {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let at = source.find('#').expect("expected a marker");
+        let tile = snapshot.tile_at_byte(at).expect("expected a tile");
+        let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+        let token = tokens
+            .iter()
+            .find(|token| token.bounds.start <= at && at < token.bounds.end)
+            .expect("expected a token");
+        assert_eq!(token.class, Class::Content, "in {source:?}");
+        assert!(matches!(token.owner, TokenOwner::Node(_)), "in {source:?}");
+    }
+}
+
+/// A1.1a: each tile of a definition list of more tiles than the tree holds
+/// in a node has the list, the definition and the index of the body that
+/// the tree has.
+#[test]
+fn definitions_over_a_thousand_tiles() {
+    let terms = "term\n: a\n: b\n\n".repeat(700);
+    let lone = format!("term\n{}", ": body\n".repeat(1_500));
+    let loose = "term\n\n: a\n\n  b\n\n".repeat(500);
+    let quoted = "> term\n> : a\n> : b\n>\n".repeat(600);
+    let held = format!("- item\n\n{}", "  term\n  : a\n\n".repeat(600));
+    let between = format!("before\n\n{terms}after\n\n{lone}\nlast\n");
+    for source in [terms, lone, loose, quoted, held, between] {
+        let snapshot = open(&source).snapshot();
+        assert!(snapshot.tile_count() >= 600, "expected tiles");
+        checks::check_nodes(&source, &snapshot);
+        checks::check_tokens(&source, &snapshot);
+    }
+}
+
 /// A0.5: the readers parse nothing: the counters of a snapshot are what the
 /// edit that made it left.
 #[test]
