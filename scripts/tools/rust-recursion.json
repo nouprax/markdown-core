@@ -57,6 +57,30 @@
             "status": "bounded",
             "why": "The standard library's sorts recurse to a depth logarithmic in the length.",
             "functions": ["core::slice::sort::"]
+        },
+        {
+            "id": "text-rope-drop",
+            "status": "bounded",
+            "why": "Dropping a rope node drops its items, one tier lower. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
+            "functions": ["core::ptr::drop_glue::<markdown_core::session::text::TextNode>"]
+        },
+        {
+            "id": "text-rope-concat",
+            "status": "bounded",
+            "why": "concat calls itself on one edge item of the taller rope, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
+            "functions": ["markdown_core::session::text::concat"]
+        },
+        {
+            "id": "text-rope-prefix",
+            "status": "bounded",
+            "why": "prefix calls itself on the one item the cut falls in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
+            "functions": ["markdown_core::session::text::prefix"]
+        },
+        {
+            "id": "text-rope-suffix",
+            "status": "bounded",
+            "why": "suffix calls itself on the one item the cut falls in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
+            "functions": ["markdown_core::session::text::suffix"]
         }
     ]
 }

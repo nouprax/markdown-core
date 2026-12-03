@@ -403,6 +403,11 @@ pub struct Tokenizer<'a> {
     pub custom_tokens: Vec<(usize, usize, String, bool)>,
     /// Bytes rolled back by failed attempts.
     pub failed_bytes: usize,
+    /// Furthest byte offset a lookahead of this tokenizer inspected. Not
+    /// rolled back with a failed attempt: what was read was read.
+    pub seen: usize,
+    /// Count of definition lookups this tokenizer made.
+    pub lookups: usize,
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -476,6 +481,8 @@ impl<'a> Tokenizer<'a> {
             probed_defs: vec![],
             custom_tokens: vec![],
             failed_bytes: 0,
+            seen: 0,
+            lookups: 0,
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -516,6 +523,7 @@ impl<'a> Tokenizer<'a> {
         if !self.probed_defs.contains(&key) {
             self.probed_defs.push(key);
         }
+        self.lookups += 1;
         self.parse_state.check_link(normalized)
     }
 
@@ -524,7 +532,21 @@ impl<'a> Tokenizer<'a> {
         if !self.probed_defs.contains(&key) {
             self.probed_defs.push(key);
         }
+        self.lookups += 1;
         self.parse_state.check_note(normalized)
+    }
+
+    /// Record that a lookahead inspected the input up to `end_offset`.
+    pub fn note_seen(&mut self, end_offset: usize) {
+        self.seen = self.seen.max(end_offset);
+    }
+
+    /// Furthest offset this tokenizer or the flow tokenizer it owns inspected.
+    pub fn seen_end(&self) -> usize {
+        self.document
+            .child
+            .as_ref()
+            .map_or(self.seen, |child| self.seen.max(child.seen))
     }
 
     /// Start a scan for `key` here: whether it finds none, as a scan for it

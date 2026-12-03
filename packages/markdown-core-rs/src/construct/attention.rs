@@ -484,7 +484,7 @@ fn hides(name: Name) -> bool {
 /// one.
 /// The chunks of a nested field, such as a directive label, are text to be
 /// parsed: their whitespace is that of their own text.
-fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
+fn spaces(parse_state: &ParseState, events: &[Event], index: usize, lookups: &mut usize) -> usize {
     let event = &events[index];
     match event.name {
         Name::LineEnding => 1,
@@ -501,7 +501,8 @@ fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
                 State::Next(StateName::Text(text::Step::Before)),
             );
             field.flush(state, false);
-            text_spaces(parse_state, &field.events)
+            *lookups += field.lookups;
+            text_spaces(parse_state, &field.events, lookups)
         }
         Name::Data => {
             let end = events[index + 1].point.index;
@@ -517,7 +518,7 @@ fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
 }
 
 /// Count whitespace in the text of `events`, past what [`hides`][] hides.
-fn text_spaces(parse_state: &ParseState, events: &[Event]) -> usize {
+fn text_spaces(parse_state: &ParseState, events: &[Event], lookups: &mut usize) -> usize {
     let mut hidden = 0;
     let mut seen = 0;
     for (index, event) in events.iter().enumerate() {
@@ -528,7 +529,7 @@ fn text_spaces(parse_state: &ParseState, events: &[Event]) -> usize {
                 hidden -= 1;
             }
         } else if hidden == 0 && event.kind == Kind::Enter {
-            seen += spaces(parse_state, events, index);
+            seen += spaces(parse_state, events, index, lookups);
         }
     }
     seen
@@ -608,7 +609,14 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
             if hides(enter.name) {
                 hidden += 1;
             } else if hidden == 0 {
-                seen += spaces(tokenizer.parse_state, &tokenizer.events, index);
+                let mut lookups = 0;
+                seen += spaces(
+                    tokenizer.parse_state,
+                    &tokenizer.events,
+                    index,
+                    &mut lookups,
+                );
+                tokenizer.lookups += lookups;
             }
             stack.push(index);
         } else {

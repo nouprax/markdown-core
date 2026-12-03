@@ -1506,7 +1506,7 @@ fn utf16_session_edits_and_astral_borders() {
     let mut u16_session = Session::open_with_unit("hi 😀 ok", DialectProfile::core(), Unit::Utf16)
         .expect("open utf16");
     assert_eq!(u16_session.unit(), Unit::Utf16);
-    assert_eq!(u16_session.snapshot().len_utf16(), 8);
+    assert_eq!(u16_session.snapshot().text_view().len(Unit::Utf16), 8);
 
     // Offset 4 lands between high and low UTF-16 code units of "😀" -> rejected without mutation!
     assert_eq!(

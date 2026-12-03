@@ -41,6 +41,24 @@ if grep -n 'parseOptions' specs/canonical-ast/manifest.json; then
     fail "the canonical manifest still names a parse option"
 fi
 
+# ONLY THE TRANSACTION DRIVER BUILDS A SNAPSHOT'S STATE. `DriverState` is
+# crate-private, its fields are crate-private, and its `_sealed` field is
+# private to `session/driver.rs`, so no view or binding can assemble one.
+rust_session=packages/markdown-core-rs/src/session
+grep -q '^pub(crate) struct DriverState {$' "$rust_session/driver.rs" \
+    || fail "DriverState is not crate-private"
+grep -q '^    _sealed: (),$' "$rust_session/driver.rs" \
+    || fail "DriverState has no field private to the driver"
+if sed -n '/^pub(crate) struct DriverState {$/,/^}$/p' "$rust_session/driver.rs" | grep -n -E '^    pub [a-z_]+:'; then
+    fail "DriverState has a public field"
+fi
+if grep -R -n -E 'DriverState \{' packages/markdown-core-rs/src | grep -v "^$rust_session/driver.rs:"; then
+    fail "DriverState is constructed outside the transaction driver"
+fi
+if grep -R -n -E 'fn [a-z_]+\([^)]*\) -> (Self|DriverState)' "$rust_session/driver.rs" | grep -E 'pub fn'; then
+    fail "DriverState has a public constructor"
+fi
+
 # These are API identifier checks, not prose checks.
 retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;

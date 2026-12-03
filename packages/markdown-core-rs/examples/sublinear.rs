@@ -6,8 +6,13 @@
 //!
 //! `sublinear` lists the shapes, one per line, with base size `N`;
 //! `sublinear <shape> <size>` opens a session on `<size>` and runs one edit.
+//!
+//! The `text-*` shapes run the text layer alone (`TextStore`): one commit,
+//! and every unit conversion and line lookup, on `<size>` bytes. Their base
+//! sizes step from 64 KiB to 16 MiB, so the gate covers 64 KiB up to 64 MiB.
 
-use markdown_core::session::{DialectProfile, Edit, EditDiff, Session, Snapshot};
+use markdown_core::session::text::TextStore;
+use markdown_core::session::{DialectProfile, Edit, EditDiff, Revision, Session, Snapshot, Unit};
 use std::env;
 use std::hint::black_box;
 
@@ -183,6 +188,50 @@ const CASES: &[Case] = &[
     }),
 ];
 
+/// Text-layer shapes: base sizes in bytes.
+const TEXT_CASES: &[(&str, usize)] = &[
+    ("text-64k", 64 << 10),
+    ("text-256k", 256 << 10),
+    ("text-1m", 1 << 20),
+    ("text-4m", 4 << 20),
+    ("text-16m", 16 << 20),
+];
+
+/// Text of about `size` bytes with every scalar width and line ending.
+fn text_of(size: usize) -> String {
+    let line = "plain words, é, 中文 and 😀 on one line\r\nnext line\nlast\r";
+    line.repeat(size / line.len() + 1)
+}
+
+/// One commit in the middle and each conversion at spread offsets: what is counted.
+#[inline(never)]
+fn run_text(store: &TextStore, edit: &Edit) -> (TextStore, usize) {
+    let (next, _) = store
+        .commit_batch(Revision(1), black_box(std::slice::from_ref(edit)))
+        .expect("expected valid edit")
+        .expect("expected a change");
+    let mut sum = 0usize;
+    let len = next.len_bytes();
+    let lines = next.line_count();
+    let units = next.len(Unit::Utf16);
+    // Enough spread offsets that where each lands inside its leaf averages out.
+    const STEPS: usize = 61;
+    for step in 1..STEPS {
+        let line = lines / STEPS * step;
+        let start = next.line_start(black_box(line)).expect("expected a line");
+        sum += next.line_at(black_box(start)).expect("expected a border");
+        sum += next
+            .to_unit(black_box(start), Unit::Utf16)
+            .expect("expected a border");
+        // A unit offset inside a surrogate pair is an error, which costs the same walk.
+        sum += next
+            .to_byte(black_box(units / STEPS * step), Unit::Utf16)
+            .unwrap_or(0);
+    }
+    black_box(len);
+    (next, sum)
+}
+
 /// Submit one localized edit and probe top-level block metadata: what is counted.
 #[inline(never)]
 fn run(session: &mut Session, edits: &[Edit]) -> (Snapshot, EditDiff) {
@@ -202,6 +251,20 @@ fn main() {
             for (name, size, _) in CASES {
                 println!("{name} {size}");
             }
+            for (name, size) in TEXT_CASES {
+                println!("{name} {size}");
+            }
+        }
+        [name, size] if name.starts_with("text-") => {
+            let source = text_of(size.parse().expect("expected a size"));
+            let store = TextStore::from_text(&source);
+            let at = source.as_bytes()[..source.len() / 2]
+                .windows(5)
+                .rposition(|part| part == b"plain")
+                .expect("expected a line");
+            let edit = Edit::replace(at, at + 5, "edited words");
+            let out = run_text(black_box(&store), black_box(&edit));
+            drop(black_box(out));
         }
         [name, size] => {
             let (_, _, builder) = CASES

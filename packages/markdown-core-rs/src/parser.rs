@@ -7,7 +7,6 @@ use crate::session::profile::{DialectProfile, Feature, RuleId};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Definitions, Tokenizer};
-use std::cell::Cell;
 
 /// Info needed, in all content types, when parsing markdown.
 ///
@@ -23,10 +22,6 @@ pub struct ParseState<'a> {
     pub profile: Option<&'a DialectProfile>,
     /// Optional indexed definition lookup (`None` falls back to `definitions`).
     pub lookup: Option<&'a RelationIndex>,
-    /// Furthest lookahead byte offset inspected across multi-line probes.
-    pub max_seen: Cell<usize>,
-    /// Count of definition lookup probes executed.
-    pub lookup_calls: Cell<usize>,
 }
 
 impl ParseState<'_> {
@@ -38,14 +33,7 @@ impl ParseState<'_> {
         self.profile.is_none_or(|p| p.has_rule(id))
     }
 
-    pub fn note_seen(&self, end_offset: usize) {
-        if end_offset > self.max_seen.get() {
-            self.max_seen.set(end_offset);
-        }
-    }
-
     pub fn check_link(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_link(normalized)
         } else {
@@ -54,7 +42,6 @@ impl ParseState<'_> {
     }
 
     pub fn check_note(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_note(normalized)
         } else {
@@ -74,8 +61,6 @@ pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
         definitions: Definitions::default(),
         profile: None,
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
     };
 
     let start = Point {

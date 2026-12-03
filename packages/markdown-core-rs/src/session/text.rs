@@ -1,16 +1,22 @@
 //! Persistent B-tree rope (`TextStore`) and coordinate mapping (`PositionMap`).
 //!
-//! Stores document UTF-8 bytes in shared immutable leaf chunks (`512..=2048` bytes)
-//! organized in a fixed-depth 64-way persistent B-tree with zero recursive types
-//! (preventing unbounded call-stack drop glue) and associative `(bytes, utf16,
-//! breaks, starts_lf, ends_cr)` summaries for `O(log n)` byte/line/UTF-16 queries.
+//! Stores document UTF-8 bytes in shared immutable leaf chunks (`512..=2048` bytes,
+//! each a whole number of scalars) under a persistent B-tree of any tier count
+//! (`32..=64` children per branch) with associative `(bytes, utf16, breaks,
+//! starts_lf, ends_cr)` summaries. Every lookup and unit conversion walks one
+//! root-to-leaf path (`O(log n)`), and a commit of `k` edits splits and
+//! concatenates along `O(k)` such paths, sharing every untouched subtree.
+//!
+//! This module is the only place that counts UTF-16 code units.
 
 use crate::ast::Bounds;
 use crate::session::{CommittedEdit, Edit, Position, Revision, Scope, SessionError, Side, Unit};
 use std::sync::Arc;
 
+const LEAF_MIN: usize = 512;
 const LEAF_AIM: usize = 1024;
 const LEAF_MAX: usize = 2048;
+const FANOUT_MIN: usize = 32;
 const FANOUT_MAX: usize = 64;
 
 /// Associative monoid summary over a slice of UTF-8 text.
@@ -88,218 +94,498 @@ impl TextStats {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct TextLeaf {
-    pub stats: TextStats,
-    pub data: Box<[u8]>,
+/// One node of the rope: a chunk of text, or a branch over nodes one tier lower.
+#[derive(Debug)]
+enum TextNode {
+    Leaf(TextLeaf),
+    Branch(TextBranch),
 }
 
-impl TextLeaf {
-    pub fn new(slice: &[u8]) -> Arc<Self> {
-        Arc::new(Self {
-            stats: TextStats::from_bytes(slice),
-            data: slice.to_vec().into_boxed_slice(),
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-struct TextNode1 {
+#[derive(Debug)]
+struct TextLeaf {
     stats: TextStats,
-    items: Vec<Arc<TextLeaf>>,
+    data: Box<[u8]>,
 }
 
-impl TextNode1 {
-    fn from_leaves(items: Vec<Arc<TextLeaf>>) -> Arc<Self> {
-        let mut stats = TextStats::default();
-        for item in &items {
-            stats = stats.combine(item.stats);
+#[derive(Debug)]
+struct TextBranch {
+    /// Distance to the leaves: `1` over leaves.
+    tier: u8,
+    items: Vec<Arc<TextNode>>,
+    /// Per item, the summary of the items up to and including it, so a
+    /// lookup picks its child by binary search without visiting the others.
+    sums: Vec<TextStats>,
+}
+
+impl TextBranch {
+    /// The summary of the items before item `index`.
+    fn before(&self, index: usize) -> TextStats {
+        if index == 0 {
+            TextStats::default()
+        } else {
+            self.sums[index - 1]
         }
-        Arc::new(Self { stats, items })
     }
 }
 
+impl TextNode {
+    fn stats(&self) -> TextStats {
+        match self {
+            TextNode::Leaf(leaf) => leaf.stats,
+            TextNode::Branch(branch) => branch.sums[branch.sums.len() - 1],
+        }
+    }
+
+    fn tier(&self) -> u8 {
+        match self {
+            TextNode::Leaf(_) => 0,
+            TextNode::Branch(branch) => branch.tier,
+        }
+    }
+
+    /// Whether this node is filled well below a root: what keeps the tier
+    /// count `O(log n)`.
+    fn filled(&self) -> bool {
+        match self {
+            TextNode::Leaf(leaf) => leaf.data.len() >= LEAF_MIN,
+            TextNode::Branch(branch) => branch.items.len() >= FANOUT_MIN,
+        }
+    }
+}
+
+fn leaf_of(slice: &[u8]) -> Arc<TextNode> {
+    Arc::new(TextNode::Leaf(TextLeaf {
+        stats: TextStats::from_bytes(slice),
+        data: slice.to_vec().into_boxed_slice(),
+    }))
+}
+
+/// A branch over `items` (one or more nodes of one tier), or the lone item.
+fn branch_of(mut items: Vec<Arc<TextNode>>) -> Arc<TextNode> {
+    if items.len() == 1 {
+        return items.pop().expect("one item");
+    }
+    let mut stats = TextStats::default();
+    let mut sums = Vec::with_capacity(items.len());
+    for item in &items {
+        stats = stats.combine(item.stats());
+        sums.push(stats);
+    }
+    let tier = items[0].tier() + 1;
+    Arc::new(TextNode::Branch(TextBranch { tier, items, sums }))
+}
+
+/// One node over the nodes `left` then `right`, all of one tier.
+fn fuse_items(left: &[Arc<TextNode>], right: &[Arc<TextNode>]) -> Arc<TextNode> {
+    let mut all = Vec::with_capacity(left.len() + right.len());
+    all.extend_from_slice(left);
+    all.extend_from_slice(right);
+    if all.len() <= FANOUT_MAX {
+        return branch_of(all);
+    }
+    let back = all.split_off(all.len() / 2);
+    branch_of(vec![branch_of(all), branch_of(back)])
+}
+
+/// Where to cut `bytes` near `aim` so that no scalar is split.
+fn scalar_cut(bytes: &[u8], aim: usize) -> usize {
+    let mut cut = aim.min(bytes.len());
+    while cut < bytes.len() && (bytes[cut] & 0xC0) == 0x80 {
+        cut += 1;
+    }
+    cut
+}
+
+/// One node over the text of two leaves, of which one is too small to stand alone.
+fn fuse_leaves(left: &TextLeaf, right: &TextLeaf) -> Arc<TextNode> {
+    let mut bytes = Vec::with_capacity(left.data.len() + right.data.len());
+    bytes.extend_from_slice(&left.data);
+    bytes.extend_from_slice(&right.data);
+    if bytes.len() <= LEAF_MAX {
+        return leaf_of(&bytes);
+    }
+    let cut = scalar_cut(&bytes, bytes.len() / 2);
+    branch_of(vec![leaf_of(&bytes[..cut]), leaf_of(&bytes[cut..])])
+}
+
+/// The rope of `left` followed by `right`, in `O(|tier difference| + 1)` new nodes.
+///
+/// Every node below the root of either stays shared or is rebuilt filled; the
+/// recursion follows one edge path, so its depth is the tier count.
+fn concat(left: &Arc<TextNode>, right: &Arc<TextNode>) -> Arc<TextNode> {
+    use core::cmp::Ordering as Order;
+    match left.tier().cmp(&right.tier()) {
+        Order::Equal => {
+            if left.filled() && right.filled() {
+                return branch_of(vec![Arc::clone(left), Arc::clone(right)]);
+            }
+            match (left.as_ref(), right.as_ref()) {
+                (TextNode::Leaf(a), TextNode::Leaf(b)) => fuse_leaves(a, b),
+                (TextNode::Branch(a), TextNode::Branch(b)) => fuse_items(&a.items, &b.items),
+                _ => unreachable!("nodes of one tier are of one kind"),
+            }
+        }
+        Order::Less => {
+            let TextNode::Branch(wide) = right.as_ref() else {
+                unreachable!("a node above another is a branch");
+            };
+            if left.tier() + 1 == wide.tier && left.filled() {
+                return fuse_items(core::slice::from_ref(left), &wide.items);
+            }
+            let head = concat(left, &wide.items[0]);
+            if head.tier() + 1 == wide.tier {
+                fuse_items(core::slice::from_ref(&head), &wide.items[1..])
+            } else {
+                let TextNode::Branch(pair) = head.as_ref() else {
+                    unreachable!("an overfull fusion is a branch");
+                };
+                fuse_items(&pair.items, &wide.items[1..])
+            }
+        }
+        Order::Greater => {
+            let TextNode::Branch(wide) = left.as_ref() else {
+                unreachable!("a node above another is a branch");
+            };
+            let last = wide.items.len() - 1;
+            if right.tier() + 1 == wide.tier && right.filled() {
+                return fuse_items(&wide.items, core::slice::from_ref(right));
+            }
+            let tail = concat(&wide.items[last], right);
+            if tail.tier() + 1 == wide.tier {
+                fuse_items(&wide.items[..last], core::slice::from_ref(&tail))
+            } else {
+                let TextNode::Branch(pair) = tail.as_ref() else {
+                    unreachable!("an overfull fusion is a branch");
+                };
+                fuse_items(&wide.items[..last], &pair.items)
+            }
+        }
+    }
+}
+
+fn concat_opt(left: Option<Arc<TextNode>>, right: Option<Arc<TextNode>>) -> Option<Arc<TextNode>> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(concat(&a, &b)),
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (None, None) => None,
+    }
+}
+
+/// The child of `branch` that holds byte `at` (`at < branch.stats.bytes`), and the bytes before it.
+fn child_at(branch: &TextBranch, at: usize) -> (usize, usize) {
+    let index = branch.sums.partition_point(|sum| sum.bytes <= at);
+    (index, branch.before(index).bytes)
+}
+
+/// The rope of the first `at` bytes of `node`, sharing every whole subtree in them.
+fn prefix(node: &Arc<TextNode>, at: usize) -> Option<Arc<TextNode>> {
+    if at == 0 {
+        return None;
+    }
+    if at >= node.stats().bytes {
+        return Some(Arc::clone(node));
+    }
+    match node.as_ref() {
+        TextNode::Leaf(leaf) => Some(leaf_of(&leaf.data[..at])),
+        TextNode::Branch(branch) => {
+            let (index, before) = child_at(branch, at);
+            let whole = (index > 0).then(|| branch_of(branch.items[..index].to_vec()));
+            concat_opt(whole, prefix(&branch.items[index], at - before))
+        }
+    }
+}
+
+/// The rope of `node` from byte `at` on, sharing every whole subtree in it.
+fn suffix(node: &Arc<TextNode>, at: usize) -> Option<Arc<TextNode>> {
+    if at == 0 {
+        return Some(Arc::clone(node));
+    }
+    if at >= node.stats().bytes {
+        return None;
+    }
+    match node.as_ref() {
+        TextNode::Leaf(leaf) => Some(leaf_of(&leaf.data[at..])),
+        TextNode::Branch(branch) => {
+            let (index, before) = child_at(branch, at);
+            let whole = (index + 1 < branch.items.len())
+                .then(|| branch_of(branch.items[index + 1..].to_vec()));
+            concat_opt(suffix(&branch.items[index], at - before), whole)
+        }
+    }
+}
+
+/// A balanced rope over `bytes`, or none for no bytes.
+fn rope_of(bytes: &[u8]) -> Option<Arc<TextNode>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut cuts = vec![0usize];
+    let mut start = 0usize;
+    while start < bytes.len() {
+        start = scalar_cut(bytes, start + LEAF_AIM);
+        cuts.push(start);
+    }
+    // A short last chunk shares the bytes of the chunk before it.
+    let count = cuts.len();
+    if count > 2 && cuts[count - 1] - cuts[count - 2] < LEAF_MIN {
+        let from = cuts[count - 3];
+        cuts[count - 2] = scalar_cut(bytes, from + (bytes.len() - from) / 2);
+    }
+    let mut row: Vec<Arc<TextNode>> = cuts
+        .windows(2)
+        .map(|pair| leaf_of(&bytes[pair[0]..pair[1]]))
+        .collect();
+    while row.len() > 1 {
+        let mut above = Vec::with_capacity(row.len().div_ceil(FANOUT_MAX));
+        let mut rest = row.as_slice();
+        while !rest.is_empty() {
+            // Leave the last two branches of a row evenly filled.
+            let take = if rest.len() > FANOUT_MAX && rest.len() < FANOUT_MAX + FANOUT_MIN {
+                rest.len() / 2
+            } else {
+                rest.len().min(FANOUT_MAX)
+            };
+            above.push(branch_of(rest[..take].to_vec()));
+            rest = &rest[take..];
+        }
+        row = above;
+    }
+    row.pop()
+}
+
+/// Zero-copy iterator over the text chunks of a byte range of a [`TextStore`].
+///
+/// Every chunk is valid UTF-8: leaves hold whole scalars and the range was
+/// checked to start and end on scalar borders.
 #[derive(Clone, Debug)]
-struct TextNode2 {
-    stats: TextStats,
-    items: Vec<Arc<TextNode1>>,
+pub struct TextChunks<'a> {
+    /// Branches from the root to the next leaf, each with the index of its next item.
+    path: Vec<(&'a TextBranch, usize)>,
+    /// The next leaf to read, if the walk has reached one.
+    leaf: Option<&'a TextLeaf>,
+    /// Where the next chunk starts in `leaf`.
+    from: usize,
+    /// Bytes still to return.
+    left: usize,
 }
 
-impl TextNode2 {
-    fn from_nodes(items: Vec<Arc<TextNode1>>) -> Arc<Self> {
-        let mut stats = TextStats::default();
-        for item in &items {
-            stats = stats.combine(item.stats);
+impl<'a> TextChunks<'a> {
+    fn new(root: Option<&'a Arc<TextNode>>, start: usize, end: usize) -> Self {
+        let mut chunks = Self {
+            path: Vec::new(),
+            leaf: None,
+            from: 0,
+            left: end.saturating_sub(start),
+        };
+        if chunks.left == 0 {
+            return chunks;
         }
-        Arc::new(Self { stats, items })
+        let mut node = root.expect("a rope with bytes").as_ref();
+        let mut at = start;
+        loop {
+            match node {
+                TextNode::Leaf(leaf) => {
+                    chunks.leaf = Some(leaf);
+                    chunks.from = at;
+                    return chunks;
+                }
+                TextNode::Branch(branch) => {
+                    let (index, before) = child_at(branch, at);
+                    chunks.path.push((branch, index + 1));
+                    node = branch.items[index].as_ref();
+                    at -= before;
+                }
+            }
+        }
+    }
+
+    /// Move to the first leaf after the current one.
+    fn advance(&mut self) {
+        self.leaf = None;
+        self.from = 0;
+        while let Some((branch, next)) = self.path.pop() {
+            if next < branch.items.len() {
+                self.path.push((branch, next + 1));
+                let mut node = branch.items[next].as_ref();
+                loop {
+                    match node {
+                        TextNode::Leaf(leaf) => {
+                            self.leaf = Some(leaf);
+                            return;
+                        }
+                        TextNode::Branch(below) => {
+                            self.path.push((below, 1));
+                            node = below.items[0].as_ref();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_bytes(&mut self) -> Option<&'a [u8]> {
+        if self.left == 0 {
+            return None;
+        }
+        let leaf = self.leaf?;
+        let to = leaf.data.len().min(self.from + self.left);
+        let piece = &leaf.data[self.from..to];
+        self.left -= piece.len();
+        if self.left > 0 {
+            self.advance();
+        }
+        Some(piece)
     }
 }
 
-/// Persistent chunked UTF-8 rope supporting `O(log n)` indexing and zero-copy suffix sharing.
+impl<'a> Iterator for TextChunks<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        self.next_bytes()
+            .map(|piece| core::str::from_utf8(piece).expect("whole scalars per chunk"))
+    }
+}
+
+/// Persistent chunked UTF-8 rope: `O(log n)` lookups and conversions, `O(1)` clone.
 #[derive(Clone, Debug, Default)]
 pub struct TextStore {
-    stats: TextStats,
-    roots: Vec<Arc<TextNode2>>,
+    root: Option<Arc<TextNode>>,
 }
 
 impl TextStore {
     /// Construct a chunked persistent `TextStore` from a UTF-8 string slice.
     pub fn from_text(source: &str) -> Self {
-        let leaves = chunk_bytes(source.as_bytes());
-        Self::from_leaves(leaves)
+        Self {
+            root: rope_of(source.as_bytes()),
+        }
     }
 
-    fn from_leaves(leaves: Vec<Arc<TextLeaf>>) -> Self {
-        if leaves.is_empty() {
-            return Self::default();
-        }
-        let mut n1_list = Vec::with_capacity(leaves.len().div_ceil(FANOUT_MAX));
-        let mut cur1 = Vec::with_capacity(FANOUT_MAX);
-        for leaf in leaves {
-            cur1.push(leaf);
-            if cur1.len() == FANOUT_MAX {
-                n1_list.push(TextNode1::from_leaves(core::mem::take(&mut cur1)));
-                cur1 = Vec::with_capacity(FANOUT_MAX);
-            }
-        }
-        if !cur1.is_empty() {
-            n1_list.push(TextNode1::from_leaves(cur1));
-        }
-
-        let mut roots = Vec::with_capacity(n1_list.len().div_ceil(FANOUT_MAX));
-        let mut cur2 = Vec::with_capacity(FANOUT_MAX);
-        for n1 in n1_list {
-            cur2.push(n1);
-            if cur2.len() == FANOUT_MAX {
-                roots.push(TextNode2::from_nodes(core::mem::take(&mut cur2)));
-                cur2 = Vec::with_capacity(FANOUT_MAX);
-            }
-        }
-        if !cur2.is_empty() {
-            roots.push(TextNode2::from_nodes(cur2));
-        }
-        Self::from_roots(roots)
+    fn stats(&self) -> TextStats {
+        self.root
+            .as_ref()
+            .map_or_else(TextStats::default, |root| root.stats())
     }
 
-    fn from_roots(roots: Vec<Arc<TextNode2>>) -> Self {
-        let mut stats = TextStats::default();
-        for r in &roots {
-            stats = stats.combine(r.stats);
+    /// Total length in `unit` (`O(1)`).
+    pub fn len(&self, unit: Unit) -> usize {
+        match unit {
+            Unit::Utf8 => self.stats().bytes,
+            Unit::Utf16 => self.stats().utf16,
         }
-        Self { stats, roots }
     }
 
     /// Total UTF-8 byte count (`O(1)`).
     pub fn len_bytes(&self) -> usize {
-        self.stats.bytes
+        self.stats().bytes
     }
 
-    /// Total UTF-16 code unit count (`O(1)`).
-    pub fn len_utf16(&self) -> usize {
-        self.stats.utf16
-    }
-
-    /// Total 1-based line count (`O(1)`).
+    /// Total line count (`O(1)`): one more than the count of line endings.
     pub fn line_count(&self) -> usize {
-        self.stats.breaks + 1
+        self.stats().breaks + 1
     }
 
     /// True if the text has zero bytes.
     pub fn is_vacant(&self) -> bool {
-        self.stats.bytes == 0
+        self.root.is_none()
+    }
+
+    /// Count of tiers above the leaves (`0` for at most one leaf).
+    pub fn tier_count(&self) -> usize {
+        self.root
+            .as_ref()
+            .map_or(0, |root| usize::from(root.tier()))
+    }
+
+    /// The leaf that holds byte `offset` (`offset < len`), with the summary of
+    /// all text before that leaf (`O(log n)`).
+    fn seek(&self, offset: usize) -> Option<(&TextLeaf, TextStats)> {
+        let mut node = self.root.as_ref()?.as_ref();
+        if offset >= node.stats().bytes {
+            return None;
+        }
+        let mut before = TextStats::default();
+        loop {
+            match node {
+                TextNode::Leaf(leaf) => return Some((leaf, before)),
+                TextNode::Branch(branch) => {
+                    let (index, _) = child_at(branch, offset - before.bytes);
+                    before = before.combine(branch.before(index));
+                    node = branch.items.get(index)?.as_ref();
+                }
+            }
+        }
     }
 
     /// Inspect a single byte at `offset` in `O(log n)`.
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
-        if offset >= self.stats.bytes {
-            return None;
-        }
-        let (leaf, rel) = self.locate_leaf(offset)?;
-        Some(leaf.data[rel])
+        let (leaf, before) = self.seek(offset)?;
+        Some(leaf.data[offset - before.bytes])
     }
 
     /// Check whether `offset` falls on a valid UTF-8 scalar border in `O(log n)`.
     pub fn is_char_border(&self, offset: usize) -> bool {
-        if offset == 0 || offset == self.stats.bytes {
+        let len = self.len_bytes();
+        if offset == 0 || offset == len {
             return true;
         }
-        if offset > self.stats.bytes {
-            return false;
-        }
-        match self.byte_at(offset) {
-            Some(b) => (b & 0xC0) != 0x80,
-            None => false,
-        }
+        self.byte_at(offset).is_some_and(|b| (b & 0xC0) != 0x80)
     }
 
-    fn locate_leaf(&self, offset: usize) -> Option<(&Arc<TextLeaf>, usize)> {
-        if offset >= self.stats.bytes {
-            return None;
+    /// Check that `offset` is a scalar border inside the text.
+    fn check_border(&self, offset: usize) -> Result<(), SessionError> {
+        let len = self.len_bytes();
+        if offset > len {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(offset, offset),
+                len,
+            });
         }
-        let mut rem = offset;
-        let mut r_idx = 0;
-        while r_idx < self.roots.len() && rem >= self.roots[r_idx].stats.bytes {
-            rem -= self.roots[r_idx].stats.bytes;
-            r_idx += 1;
+        if !self.is_char_border(offset) {
+            return Err(SessionError::NotCharBorder { offset });
         }
-        let n2 = self.roots.get(r_idx)?;
-        let mut i1 = 0;
-        while i1 < n2.items.len() && rem >= n2.items[i1].stats.bytes {
-            rem -= n2.items[i1].stats.bytes;
-            i1 += 1;
+        Ok(())
+    }
+
+    /// Check that `bounds` is an ordered range of scalar borders inside the text.
+    fn check_bounds(&self, bounds: Bounds) -> Result<(), SessionError> {
+        let len = self.len_bytes();
+        if bounds.start > bounds.end || bounds.end > len {
+            return Err(SessionError::OutOfBounds { range: bounds, len });
         }
-        let n1 = n2.items.get(i1)?;
-        let mut i0 = 0;
-        while i0 < n1.items.len() && rem >= n1.items[i0].stats.bytes {
-            rem -= n1.items[i0].stats.bytes;
-            i0 += 1;
+        if !self.is_char_border(bounds.start) {
+            return Err(SessionError::NotCharBorder {
+                offset: bounds.start,
+            });
         }
-        let leaf = n1.items.get(i0)?;
-        Some((leaf, rem))
+        if !self.is_char_border(bounds.end) {
+            return Err(SessionError::NotCharBorder { offset: bounds.end });
+        }
+        Ok(())
+    }
+
+    /// The byte chunks of `[start, end)`, clamped to the text, without any check.
+    fn raw_chunks(&self, start: usize, end: usize) -> TextChunks<'_> {
+        let len = self.len_bytes();
+        TextChunks::new(self.root.as_ref(), start.min(len), end.min(len))
+    }
+
+    /// Borrow `bounds` as text chunks without copying (`O(log n)` to the first chunk).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'_>, SessionError> {
+        self.check_bounds(bounds)?;
+        Ok(self.raw_chunks(bounds.start, bounds.end))
     }
 
     /// Copy `[bounds.start, bounds.end)` into `out` in `O(log n + bounds.len())`.
     pub fn read_into(&self, bounds: Bounds, out: &mut Vec<u8>) {
-        let start = bounds.start.min(self.stats.bytes);
-        let end = bounds.end.min(self.stats.bytes);
-        if start >= end {
-            return;
-        }
-        out.reserve(end - start);
-        let mut pos = 0usize;
-        for n2 in &self.roots {
-            let n2_end = pos + n2.stats.bytes;
-            if n2_end <= start {
-                pos = n2_end;
-                continue;
-            }
-            if pos >= end {
-                break;
-            }
-            for n1 in &n2.items {
-                let n1_end = pos + n1.stats.bytes;
-                if n1_end <= start {
-                    pos = n1_end;
-                    continue;
-                }
-                if pos >= end {
-                    break;
-                }
-                for leaf in &n1.items {
-                    let l_end = pos + leaf.stats.bytes;
-                    if l_end <= start {
-                        pos = l_end;
-                        continue;
-                    }
-                    if pos >= end {
-                        break;
-                    }
-                    let from = start.saturating_sub(pos);
-                    let to = (end - pos).min(leaf.data.len());
-                    out.extend_from_slice(&leaf.data[from..to]);
-                    pos = l_end;
-                }
-            }
+        let mut chunks = self.raw_chunks(bounds.start, bounds.end);
+        out.reserve(chunks.left);
+        while let Some(piece) = chunks.next_bytes() {
+            out.extend_from_slice(piece);
         }
     }
 
@@ -313,365 +599,278 @@ impl TextStore {
     /// Check if `[bounds.start, bounds.end)` equals `expected` without allocating.
     pub fn slice_eq(&self, bounds: Bounds, expected: &[u8]) -> bool {
         if bounds.end < bounds.start
-            || bounds.end > self.stats.bytes
+            || bounds.end > self.len_bytes()
             || (bounds.end - bounds.start) != expected.len()
         {
             return false;
         }
-        if expected.is_empty() {
-            return true;
-        }
-        let start = bounds.start;
-        let end = bounds.end;
-        let mut pos = 0usize;
         let mut checked = 0usize;
-        for n2 in &self.roots {
-            if pos + n2.stats.bytes <= start {
-                pos += n2.stats.bytes;
-                continue;
+        let mut chunks = self.raw_chunks(bounds.start, bounds.end);
+        while let Some(piece) = chunks.next_bytes() {
+            if &expected[checked..checked + piece.len()] != piece {
+                return false;
             }
-            if pos >= end {
-                break;
-            }
-            for n1 in &n2.items {
-                if pos + n1.stats.bytes <= start {
-                    pos += n1.stats.bytes;
-                    continue;
-                }
-                if pos >= end {
-                    break;
-                }
-                for leaf in &n1.items {
-                    let l_end = pos + leaf.stats.bytes;
-                    if l_end <= start {
-                        pos = l_end;
-                        continue;
-                    }
-                    if pos >= end {
-                        break;
-                    }
-                    let from = start.saturating_sub(pos);
-                    let to = (end - pos).min(leaf.data.len());
-                    let piece = &leaf.data[from..to];
-                    if &expected[checked..(checked + piece.len())] != piece {
-                        return false;
-                    }
-                    checked += piece.len();
-                    pos = l_end;
-                }
-            }
+            checked += piece.len();
         }
         checked == expected.len()
     }
 
     /// Export full document text (explicit `O(n)` operation).
     pub fn full_text(&self) -> String {
-        self.slice_str(Bounds::new(0, self.stats.bytes))
+        self.slice_str(Bounds::new(0, self.len_bytes()))
     }
 
     /// Find the byte offset immediately after the physical line ending starting at or after `from`.
     pub fn next_line_end(&self, from: usize) -> usize {
-        if from >= self.stats.bytes {
-            return self.stats.bytes;
-        }
-        let mut pos = 0usize;
+        let len = self.len_bytes();
+        let mut at = from;
         let mut saw_cr = false;
-        for n2 in &self.roots {
-            if pos + n2.stats.bytes <= from {
-                pos += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                if pos + n1.stats.bytes <= from {
-                    pos += n1.stats.bytes;
-                    continue;
+        let mut chunks = self.raw_chunks(from, len);
+        while let Some(piece) = chunks.next_bytes() {
+            for &b in piece {
+                if saw_cr {
+                    return if b == b'\n' { at + 1 } else { at };
                 }
-                for leaf in &n1.items {
-                    let l_end = pos + leaf.stats.bytes;
-                    if l_end <= from {
-                        pos = l_end;
-                        continue;
-                    }
-                    let local_start = from.saturating_sub(pos);
-                    for (idx, &b) in leaf.data[local_start..].iter().enumerate() {
-                        let abs = pos + local_start + idx;
-                        if saw_cr {
-                            return if b == b'\n' { abs + 1 } else { abs };
-                        }
-                        if b == b'\n' {
-                            return abs + 1;
-                        }
-                        if b == b'\r' {
-                            saw_cr = true;
-                        }
-                    }
-                    pos = l_end;
+                if b == b'\n' {
+                    return at + 1;
                 }
+                saw_cr = b == b'\r';
+                at += 1;
             }
         }
-        self.stats.bytes
+        len
     }
 
     /// Compute prefix summary over `[0, offset)` in `O(log n)`.
     fn prefix_stats(&self, offset: usize) -> TextStats {
-        let limit = offset.min(self.stats.bytes);
-        if limit == 0 {
-            return TextStats::default();
-        }
-        let mut acc = TextStats::default();
-        let mut rem = limit;
-        for n2 in &self.roots {
-            if rem >= n2.stats.bytes {
-                acc = acc.combine(n2.stats);
-                rem -= n2.stats.bytes;
-                if rem == 0 {
-                    return acc;
-                }
-                continue;
+        match self.seek(offset) {
+            Some((leaf, before)) => {
+                before.combine(TextStats::from_bytes(&leaf.data[..offset - before.bytes]))
             }
-            for n1 in &n2.items {
-                if rem >= n1.stats.bytes {
-                    acc = acc.combine(n1.stats);
-                    rem -= n1.stats.bytes;
-                    if rem == 0 {
-                        return acc;
-                    }
-                    continue;
+            None => self.stats(),
+        }
+    }
+
+    /// The 0-based line of scalar border `offset`, unchecked (`O(log n)`).
+    ///
+    /// An offset between the `\r` and `\n` of one line ending is on the line
+    /// that ending closes.
+    fn line_of(&self, offset: usize) -> usize {
+        let before = self.prefix_stats(offset);
+        let split_crlf = before.ends_cr && self.byte_at(offset) == Some(b'\n');
+        before.breaks - usize::from(split_crlf)
+    }
+
+    /// The byte offset where 0-based `line` starts, for `line <= breaks` (`O(log n)`).
+    fn start_of_line(&self, line: usize) -> usize {
+        if line == 0 {
+            return 0;
+        }
+        let Some(root) = self.root.as_ref() else {
+            return 0;
+        };
+        let mut node = root.as_ref();
+        let mut before = TextStats::default();
+        loop {
+            match node {
+                TextNode::Branch(branch) => {
+                    // The first item with which the count of endings reaches `line`.
+                    let index = branch
+                        .sums
+                        .partition_point(|sum| before.combine(*sum).breaks < line)
+                        .min(branch.items.len() - 1);
+                    before = before.combine(branch.before(index));
+                    node = branch.items[index].as_ref();
                 }
-                for leaf in &n1.items {
-                    if rem >= leaf.stats.bytes {
-                        acc = acc.combine(leaf.stats);
-                        rem -= leaf.stats.bytes;
-                        if rem == 0 {
-                            return acc;
+                TextNode::Leaf(leaf) => {
+                    let mut count = before.breaks;
+                    let mut after_cr = before.ends_cr;
+                    for (index, &b) in leaf.data.iter().enumerate() {
+                        if b == b'\r' || (b == b'\n' && !after_cr) {
+                            count += 1;
                         }
-                        continue;
+                        after_cr = b == b'\r';
+                        if count == line {
+                            let end = before.bytes + index + 1;
+                            // A `\r\n` is one ending, and its `\n` may start the next leaf.
+                            let fused = after_cr && self.byte_at(end) == Some(b'\n');
+                            return end + usize::from(fused);
+                        }
                     }
-                    return acc.combine(TextStats::from_bytes(&leaf.data[..rem]));
+                    return before.bytes + leaf.data.len();
                 }
             }
         }
-        acc
     }
 
-    /// Find the start byte offset of the line containing `offset` in `O(log n + line_len)`.
-    fn line_start_of(&self, offset: usize) -> usize {
-        let mut cur = offset.min(self.stats.bytes);
-        // Walk backwards until a line break (`\n`, or `\r` not part of `cur`'s own `\r\n` split).
-        while cur > 0 {
-            let prev = cur - 1;
-            let b = self.byte_at(prev).unwrap_or(0);
-            if b == b'\n' {
-                return cur;
-            }
-            if b == b'\r' {
-                // If `cur < len` and `byte_at(cur) == b'\n'`, `offset` stood between `\r` and `\n`;
-                // otherwise `\r` ended the previous line.
-                if cur == offset && self.byte_at(cur) == Some(b'\n') {
-                    cur -= 1;
-                    continue;
-                }
-                return cur;
-            }
-            cur -= 1;
+    /// The 0-based line that holds scalar border `byte` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn line_at(&self, byte: usize) -> Result<usize, SessionError> {
+        self.check_border(byte)?;
+        Ok(self.line_of(byte))
+    }
+
+    /// The byte offset where 0-based `line` starts (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
+    pub fn line_start(&self, line: usize) -> Result<usize, SessionError> {
+        let count = self.line_count();
+        if line >= count {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(line, line),
+                len: count,
+            });
         }
-        0
+        Ok(self.start_of_line(line))
     }
 
-    /// Convert UTF-8 byte [`Bounds`] into canonical 1-based [`Scope`] in `unit` (`O(log n + line_len)`).
+    /// Convert scalar border `byte` to an offset in `unit` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError> {
+        self.check_border(byte)?;
+        Ok(match unit {
+            Unit::Utf8 => byte,
+            Unit::Utf16 => self.prefix_stats(byte).utf16,
+        })
+    }
+
+    /// Convert `offset` in `unit` to a UTF-8 byte offset (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] past the end, or
+    /// [`SessionError::NotCharBorder`] inside a scalar or between the
+    /// surrogates of one.
+    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError> {
+        match unit {
+            Unit::Utf8 => {
+                self.check_border(offset)?;
+                Ok(offset)
+            }
+            Unit::Utf16 => self.utf16_to_byte(offset),
+        }
+    }
+
+    fn utf16_to_byte(&self, utf16_offset: usize) -> Result<usize, SessionError> {
+        let total = self.stats();
+        if utf16_offset > total.utf16 {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(utf16_offset, utf16_offset),
+                len: total.utf16,
+            });
+        }
+        if utf16_offset == total.utf16 {
+            return Ok(total.bytes);
+        }
+        let mut node = self.root.as_ref().expect("a rope with units").as_ref();
+        let mut rem = utf16_offset;
+        let mut byte_pos = 0usize;
+        loop {
+            if rem == 0 {
+                return Ok(byte_pos);
+            }
+            match node {
+                TextNode::Branch(branch) => {
+                    let index = branch
+                        .sums
+                        .partition_point(|sum| sum.utf16 <= rem)
+                        .min(branch.items.len() - 1);
+                    let skipped = branch.before(index);
+                    rem -= skipped.utf16;
+                    byte_pos += skipped.bytes;
+                    node = branch.items[index].as_ref();
+                }
+                TextNode::Leaf(leaf) => {
+                    let slice = &leaf.data;
+                    let mut idx = 0usize;
+                    while rem > 0 && idx < slice.len() {
+                        let b = slice[idx];
+                        if b < 0x80 {
+                            rem -= 1;
+                            idx += 1;
+                        } else if b < 0xE0 {
+                            rem -= 1;
+                            idx += 2;
+                        } else if b < 0xF0 {
+                            rem -= 1;
+                            idx += 3;
+                        } else {
+                            if rem == 1 {
+                                return Err(SessionError::NotCharBorder {
+                                    offset: utf16_offset,
+                                });
+                            }
+                            rem -= 2;
+                            idx += 4;
+                        }
+                    }
+                    return Ok(byte_pos + idx);
+                }
+            }
+        }
+    }
+
+    /// Convert UTF-8 byte [`Bounds`] into canonical 1-based [`Scope`] in `unit` (`O(log n)`).
     ///
     /// # Errors
     ///
     /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
     pub fn scope_of(&self, bounds: Bounds, unit: Unit) -> Result<Scope, SessionError> {
-        if bounds.start > bounds.end || bounds.end > self.stats.bytes {
-            return Err(SessionError::OutOfBounds {
-                range: bounds,
-                len: self.stats.bytes,
-            });
-        }
-        if !self.is_char_border(bounds.start) {
-            return Err(SessionError::NotCharBorder {
-                offset: bounds.start,
-            });
-        }
-        if !self.is_char_border(bounds.end) {
-            return Err(SessionError::NotCharBorder { offset: bounds.end });
-        }
-
-        let start_pos = self.point_at(bounds.start, unit, false);
-        let end_pos = self.point_at(bounds.end, unit, true);
+        self.check_bounds(bounds)?;
         Ok(Scope {
-            start: start_pos,
-            end: end_pos,
+            start: self.point_at(bounds.start, unit, false),
+            end: self.point_at(bounds.end, unit, true),
         })
     }
 
     fn point_at(&self, offset: usize, unit: Unit, inclusive_end: bool) -> Position {
-        let pre = self.prefix_stats(offset);
-        // If `pre.ends_cr` and next byte is `\n`, that `\r` hasn't completed its CRLF break yet.
-        let split_crlf = pre.ends_cr && self.byte_at(offset) == Some(b'\n');
-        let line = 1 + pre.breaks - usize::from(split_crlf);
-        let line_start = self.line_start_of(offset);
-        let mut line_buf = Vec::new();
-        self.read_into(Bounds::new(line_start, offset), &mut line_buf);
+        let line = self.line_of(offset);
+        let line_start = self.start_of_line(line);
         let col_units = match unit {
-            Unit::Utf8 => line_buf.len(),
-            Unit::Utf16 => TextStats::from_bytes(&line_buf).utf16,
+            Unit::Utf8 => offset - line_start,
+            Unit::Utf16 => self.prefix_stats(offset).utf16 - self.prefix_stats(line_start).utf16,
         };
         let column = if inclusive_end {
             col_units
         } else {
             col_units + 1
         };
-        Position { line, column }
-    }
-
-    /// Extract untouched sub-range `[start, end)` as reusable `Arc<TextNode1>` / `Arc<TextLeaf>` pieces,
-    /// sharing untouched interior `TextNode1`s and `TextLeaf`s in `O(log n)`.
-    fn collect_range_nodes(
-        &self,
-        start: usize,
-        end: usize,
-        out_n1: &mut Vec<Arc<TextNode1>>,
-        held_leaves: &mut Vec<Arc<TextLeaf>>,
-    ) {
-        if start >= end {
-            return;
-        }
-        let flush_held = |out_n1: &mut Vec<Arc<TextNode1>>, held: &mut Vec<Arc<TextLeaf>>| {
-            if held.is_empty() {
-                return;
-            }
-            let drained = core::mem::take(held);
-            for chunk in drained.chunks(FANOUT_MAX) {
-                out_n1.push(TextNode1::from_leaves(chunk.to_vec()));
-            }
-        };
-
-        let mut pos = 0usize;
-        for n2 in &self.roots {
-            let n2_end = pos + n2.stats.bytes;
-            if n2_end <= start {
-                pos = n2_end;
-                continue;
-            }
-            if pos >= end {
-                break;
-            }
-            for n1 in &n2.items {
-                let n1_end = pos + n1.stats.bytes;
-                if n1_end <= start {
-                    pos = n1_end;
-                    continue;
-                }
-                if pos >= end {
-                    break;
-                }
-                if pos >= start && n1_end <= end {
-                    flush_held(out_n1, held_leaves);
-                    out_n1.push(Arc::clone(n1));
-                    pos = n1_end;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let l_end = pos + leaf.stats.bytes;
-                    if l_end <= start {
-                        pos = l_end;
-                        continue;
-                    }
-                    if pos >= end {
-                        break;
-                    }
-                    if pos >= start && l_end <= end {
-                        held_leaves.push(Arc::clone(leaf));
-                    } else {
-                        let from = start.saturating_sub(pos);
-                        let to = (end - pos).min(leaf.data.len());
-                        held_leaves.push(TextLeaf::new(&leaf.data[from..to]));
-                    }
-                    pos = l_end;
-                }
-            }
+        Position {
+            line: line + 1,
+            column,
         }
     }
 
-    /// Convert a UTF-16 code-unit offset into a UTF-8 byte offset in `O(log n)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] if `utf16_offset > self.len_utf16()`, or
-    /// [`SessionError::NotCharBorder`] if `utf16_offset` lands between the surrogates of a 4-byte scalar.
-    pub fn utf16_to_byte(&self, utf16_offset: usize) -> Result<usize, SessionError> {
-        if utf16_offset == 0 {
-            return Ok(0);
-        }
-        if utf16_offset == self.stats.utf16 {
-            return Ok(self.stats.bytes);
-        }
-        if utf16_offset > self.stats.utf16 {
-            return Err(SessionError::OutOfBounds {
-                range: Bounds::new(utf16_offset, utf16_offset),
-                len: self.stats.utf16,
-            });
-        }
-
-        let mut rem = utf16_offset;
-        let mut byte_pos = 0usize;
-        let mut r_idx = 0;
-        while r_idx < self.roots.len() && rem >= self.roots[r_idx].stats.utf16 {
-            rem -= self.roots[r_idx].stats.utf16;
-            byte_pos += self.roots[r_idx].stats.bytes;
-            r_idx += 1;
-        }
-        if rem == 0 {
-            return Ok(byte_pos);
-        }
-        let n2 = &self.roots[r_idx];
-        let mut i1 = 0;
-        while i1 < n2.items.len() && rem >= n2.items[i1].stats.utf16 {
-            rem -= n2.items[i1].stats.utf16;
-            byte_pos += n2.items[i1].stats.bytes;
-            i1 += 1;
-        }
-        if rem == 0 {
-            return Ok(byte_pos);
-        }
-        let n1 = &n2.items[i1];
-        let mut i0 = 0;
-        while i0 < n1.items.len() && rem >= n1.items[i0].stats.utf16 {
-            rem -= n1.items[i0].stats.utf16;
-            byte_pos += n1.items[i0].stats.bytes;
-            i0 += 1;
-        }
-        if rem == 0 {
-            return Ok(byte_pos);
-        }
-        let leaf = &n1.items[i0];
-        let slice = &leaf.data;
-        let mut idx = 0usize;
-        while rem > 0 && idx < slice.len() {
-            let b = slice[idx];
-            if b < 0x80 {
-                rem -= 1;
-                idx += 1;
-            } else if b < 0xE0 {
-                rem -= 1;
-                idx += 2;
-            } else if b < 0xF0 {
-                rem -= 1;
-                idx += 3;
-            } else {
-                if rem == 1 {
-                    return Err(SessionError::NotCharBorder {
-                        offset: utf16_offset,
-                    });
+    /// Count of leaves, and of those also held (pointer-identical) by `other`:
+    /// what a commit shares with the revision before it. Explicit `O(n)`.
+    pub fn shared_leaves(&self, other: &Self) -> (usize, usize) {
+        fn leaves(store: &TextStore) -> Vec<usize> {
+            let mut out = Vec::new();
+            let mut todo: Vec<&Arc<TextNode>> = store.root.iter().collect();
+            while let Some(node) = todo.pop() {
+                match node.as_ref() {
+                    TextNode::Leaf(_) => out.push(Arc::as_ptr(node) as usize),
+                    TextNode::Branch(branch) => todo.extend(branch.items.iter()),
                 }
-                rem -= 2;
-                idx += 4;
             }
+            out.sort_unstable();
+            out
         }
-        Ok(byte_pos + idx)
+        let mine = leaves(self);
+        let theirs = leaves(other);
+        let shared = mine
+            .iter()
+            .filter(|addr| theirs.binary_search(addr).is_ok())
+            .count();
+        (mine.len(), shared)
     }
 
     /// Atomically validate and apply `edits` expressed in `unit` (`Unit::Utf8` or `Unit::Utf16`).
@@ -691,7 +890,7 @@ impl TextStore {
                 if edits.is_empty() {
                     return Ok(None);
                 }
-                let u16_len = self.stats.utf16;
+                let u16_len = self.stats().utf16;
                 let mut byte_edits = Vec::with_capacity(edits.len());
                 for edit in edits {
                     if edit.range.start > edit.range.end || edit.range.end > u16_len {
@@ -712,7 +911,8 @@ impl TextStore {
         }
     }
 
-    /// Atomically validate and apply `edits` (in UTF-8 byte offsets) against `self`.
+    /// Atomically validate and apply `edits` (in UTF-8 byte offsets) against `self`
+    /// in `O(k log n)` for `k` edits, sharing every subtree no edit touches.
     ///
     /// Returns `Ok(None)` when `edits` is empty or every edit is an identity replacement.
     ///
@@ -728,24 +928,8 @@ impl TextStore {
             return Ok(None);
         }
 
-        let len = self.stats.bytes;
         for edit in edits {
-            if edit.range.start > edit.range.end || edit.range.end > len {
-                return Err(SessionError::OutOfBounds {
-                    range: edit.range,
-                    len,
-                });
-            }
-            if !self.is_char_border(edit.range.start) {
-                return Err(SessionError::NotCharBorder {
-                    offset: edit.range.start,
-                });
-            }
-            if !self.is_char_border(edit.range.end) {
-                return Err(SessionError::NotCharBorder {
-                    offset: edit.range.end,
-                });
-            }
+            self.check_bounds(edit.range)?;
         }
 
         let mut sorted: Vec<&Edit> = edits.iter().collect();
@@ -798,20 +982,10 @@ impl TextStore {
             return Ok(None);
         }
 
-        let mut out_n1: Vec<Arc<TextNode1>> = Vec::new();
-        let mut held_leaves: Vec<Arc<TextLeaf>> = Vec::new();
         let mut committed: Vec<CommittedEdit> = Vec::with_capacity(effective.len());
         let mut stale_spans: Vec<Bounds> = Vec::with_capacity(effective.len());
-        let mut old_cursor = 0usize;
         let mut shift: isize = 0;
-
-        for edit in effective {
-            self.collect_range_nodes(old_cursor, edit.range.start, &mut out_n1, &mut held_leaves);
-            if !edit.text.is_empty() {
-                for leaf in chunk_bytes(edit.text.as_bytes()) {
-                    held_leaves.push(leaf);
-                }
-            }
+        for edit in &effective {
             let new_start = shift_offset(edit.range.start, shift);
             let new_end = new_start + edit.text.len();
             let old_len = edit.range.end - edit.range.start;
@@ -834,25 +1008,24 @@ impl TextStore {
             } else {
                 stale_spans.push(new_range);
             }
-
-            old_cursor = edit.range.end;
         }
 
-        self.collect_range_nodes(old_cursor, len, &mut out_n1, &mut held_leaves);
-        if !held_leaves.is_empty() {
-            let coalesced = coalesce_leaves(&held_leaves);
-            for chunk in coalesced.chunks(FANOUT_MAX) {
-                out_n1.push(TextNode1::from_leaves(chunk.to_vec()));
-            }
+        // From the last edit to the first, so that `head` stays in old coordinates:
+        // `head` is the old text before the edits done, `done` the new text after it.
+        let mut head = self.root.clone();
+        let mut done: Option<Arc<TextNode>> = None;
+        for edit in effective.iter().rev() {
+            let kept_after = head.as_ref().and_then(|node| suffix(node, edit.range.end));
+            let fresh = concat_opt(rope_of(edit.text.as_bytes()), kept_after);
+            done = concat_opt(fresh, done);
+            head = head
+                .as_ref()
+                .and_then(|node| prefix(node, edit.range.start));
         }
 
-        let rebalanced_n1 = rebalance_n1(out_n1);
-        let mut roots = Vec::with_capacity(rebalanced_n1.len().div_ceil(FANOUT_MAX));
-        for chunk in rebalanced_n1.chunks(FANOUT_MAX) {
-            roots.push(TextNode2::from_nodes(chunk.to_vec()));
-        }
-
-        let store = Self::from_roots(roots);
+        let store = Self {
+            root: concat_opt(head, done),
+        };
         let map = PositionMap {
             edits: committed,
             stale_spans,
@@ -869,77 +1042,6 @@ fn shift_offset(base: usize, delta: isize) -> usize {
     } else {
         0
     }
-}
-
-fn chunk_bytes(bytes: &[u8]) -> Vec<Arc<TextLeaf>> {
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(LEAF_AIM));
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let mut end = (start + LEAF_AIM).min(bytes.len());
-        while end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
-            end += 1;
-        }
-        out.push(TextLeaf::new(&bytes[start..end]));
-        start = end;
-    }
-    out
-}
-
-fn coalesce_leaves(leaves: &[Arc<TextLeaf>]) -> Vec<Arc<TextLeaf>> {
-    let mut out: Vec<Arc<TextLeaf>> = Vec::with_capacity(leaves.len());
-    let mut buf: Vec<u8> = Vec::new();
-    for leaf in leaves {
-        if leaf.data.len() >= LEAF_AIM / 2 {
-            if !buf.is_empty() {
-                for c in chunk_bytes(&buf) {
-                    out.push(c);
-                }
-                buf.clear();
-            }
-            out.push(Arc::clone(leaf));
-        } else {
-            buf.extend_from_slice(&leaf.data);
-            if buf.len() >= LEAF_MAX {
-                for c in chunk_bytes(&buf) {
-                    out.push(c);
-                }
-                buf.clear();
-            }
-        }
-    }
-    if !buf.is_empty() {
-        for c in chunk_bytes(&buf) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn rebalance_n1(nodes: Vec<Arc<TextNode1>>) -> Vec<Arc<TextNode1>> {
-    let mut out: Vec<Arc<TextNode1>> = Vec::with_capacity(nodes.len());
-    let mut held: Vec<Arc<TextLeaf>> = Vec::new();
-    for n1 in nodes {
-        if n1.items.len() >= FANOUT_MAX / 4 && held.is_empty() {
-            out.push(n1);
-        } else {
-            held.extend(n1.items.iter().cloned());
-            while held.len() >= FANOUT_MAX {
-                let rest = held.split_off(FANOUT_MAX);
-                out.push(TextNode1::from_leaves(held));
-                held = rest;
-            }
-        }
-    }
-    if !held.is_empty() {
-        let coalesced = coalesce_leaves(&held);
-        for chunk in coalesced.chunks(FANOUT_MAX) {
-            out.push(TextNode1::from_leaves(chunk.to_vec()));
-        }
-    }
-    out
 }
 
 /// Bidirectional byte coordinate map across a committed edit batch.

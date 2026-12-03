@@ -21,7 +21,6 @@ use crate::util::classes::normalize_label;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
 use crate::util::slice::label;
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -39,12 +38,16 @@ pub struct FaultSwitch {
 }
 
 /// Complete immutable state held inside a published [`crate::session::Snapshot`].
+///
+/// Only this module can build one: `_sealed` is private to it, so no other
+/// layer can assemble text, tree and index that no transaction produced.
 #[derive(Clone, Debug)]
 pub(crate) struct DriverState {
-    pub text: TextStore,
-    pub tree: BlockTree,
-    pub relations: RelationIndex,
-    pub doc_span_end: usize,
+    pub(crate) text: TextStore,
+    pub(crate) tree: BlockTree,
+    pub(crate) relations: RelationIndex,
+    pub(crate) doc_span_end: usize,
+    _sealed: (),
 }
 
 /// Monotonic ID allocator owned by [`crate::session::Session`].
@@ -236,6 +239,7 @@ pub(crate) fn commit_transaction(
             tree: BlockTree::default(),
             relations: RelationIndex::default(),
             doc_span_end: 0,
+            _sealed: (),
         };
         let diff = EditDiff {
             base_revision: base_rev,
@@ -977,6 +981,7 @@ pub(crate) fn commit_transaction(
             tree,
             relations,
             doc_span_end,
+            _sealed: (),
         },
         diff,
         counters,
@@ -1134,6 +1139,7 @@ fn rebuild_all_on_text(
                 tree: BlockTree::default(),
                 relations: core::mem::take(relations),
                 doc_span_end,
+                _sealed: (),
             },
             counters,
         );
@@ -1254,6 +1260,7 @@ fn rebuild_all_on_text(
             tree,
             relations: core::mem::take(relations),
             doc_span_end,
+            _sealed: (),
         },
         counters,
     )
@@ -1500,8 +1507,6 @@ fn probe_line_prefix(
         definitions: Definitions::default(),
         profile: Some(profile),
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
     };
     let pt = Point {
         line: 1,
@@ -1624,8 +1629,6 @@ fn scan_tile_at(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
-            max_seen: Cell::new(0),
-            lookup_calls: Cell::new(0),
         };
         let mut tok = Tokenizer::new(
             Point {
@@ -1687,7 +1690,7 @@ fn scan_tile_at(
             state = tok.push((cur, 0), (l_end, 0), state);
             lines_fed += 1;
 
-            if parse_state.max_seen.get() >= window.len() && !win_at_eof {
+            if tok.seen_end() >= window.len() && !win_at_eof {
                 need_wider = true;
                 break;
             }
@@ -1701,7 +1704,7 @@ fn scan_tile_at(
 
             if state == State::Next(StateName::Document(document::Step::FlowEnd)) {
                 state = document::settle_line_end(&mut tok);
-                if parse_state.max_seen.get() >= window.len() && !win_at_eof {
+                if tok.seen_end() >= window.len() && !win_at_eof {
                     need_wider = true;
                     break;
                 }
@@ -1871,7 +1874,7 @@ fn scan_tile_at(
             let _ = document::finish_cut_tile(&mut tok, raw_exit_stack.len(), keep_flow_open);
         }
 
-        let max_seen = parse_state.max_seen.get();
+        let max_seen = tok.seen_end();
         let mut events = tok.events;
 
         let tile_slice = &window[..cut_rel];
@@ -1880,8 +1883,6 @@ fn scan_tile_at(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
-            max_seen: Cell::new(0),
-            lookup_calls: Cell::new(0),
         };
         heading::settle(&mut events, &tile_ps);
         loop {
@@ -2039,8 +2040,6 @@ fn line_indent_after_containers(
         definitions: Definitions::default(),
         profile: tok.parse_state.profile,
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
     };
     let pt = Point {
         line: 1,
@@ -2255,8 +2254,6 @@ fn run_inline_host(
         definitions: Definitions::default(),
         profile: Some(env.profile),
         lookup: Some(env.relations),
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
     };
 
     let head = &env.block_events[head_event_idx];
@@ -2269,22 +2266,23 @@ fn run_inline_host(
     let mut sub_events = tok.events;
     let mut probed_defs = tok.probed_defs;
     let mut custom_tokens = tok.custom_tokens;
-    let mut failed_bytes = tok.failed_bytes;
+    let mut tallies = (tok.failed_bytes, tok.lookups);
 
     resolve_nested_links(
         &mut sub_events,
         &ps,
         &mut probed_defs,
         &mut custom_tokens,
-        &mut failed_bytes,
+        &mut tallies,
     );
+    let (failed_bytes, lookups) = tallies;
 
     let host_bytes: usize = rel_pieces.iter().map(|b| b.end - b.start).sum();
     counters.inline_hosts += 1;
     counters.created_inlines += 1;
     counters.inline_bytes += host_bytes;
     counters.failed_probe_bytes += failed_bytes;
-    counters.ref_lookups += ps.lookup_calls.get();
+    counters.ref_lookups += lookups;
 
     Arc::new(InlineData {
         sub_events,
@@ -2298,7 +2296,7 @@ fn resolve_nested_links(
     ps: &ParseState,
     probed_defs: &mut Vec<DefKey>,
     custom_tokens: &mut Vec<(usize, usize, String, bool)>,
-    failed_bytes: &mut usize,
+    (failed_bytes, lookups): &mut (usize, usize),
 ) {
     loop {
         let mut map = EditMap::new();
@@ -2325,6 +2323,7 @@ fn resolve_nested_links(
                     }
                     custom_tokens.extend(sub_tok.custom_tokens);
                     *failed_bytes += sub_tok.failed_bytes;
+                    *lookups += sub_tok.lookups;
                     done = false;
                     acc = divide_events(&mut map, events, idx, &mut sub_tok.events, acc);
                 }

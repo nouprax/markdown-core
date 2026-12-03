@@ -370,8 +370,9 @@ fn close(tokenizer: &mut Tokenizer) -> State {
 ///        ^
 /// ```
 fn after(tokenizer: &mut Tokenizer) -> State {
+    let at_end = tokenizer.current.is_none() && end(tokenizer);
     match tokenizer.current {
-        None if end(tokenizer) => State::Redo(StateName::BlockIdentifier(Step::Done)),
+        None if at_end => State::Redo(StateName::BlockIdentifier(Step::Done)),
         Some(b'\n') => {
             // Until the line after says, the line may be a paragraph's: what
             // starts there is read as if it interrupts one (`#b#` over `-`
@@ -398,11 +399,12 @@ fn after(tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn follow(tokenizer: &mut Tokenizer) -> State {
+    let at_end = !tokenizer.pierce && tokenizer.current.is_none() && end(tokenizer);
     match tokenizer.current {
         // A line that opens a container is content that follows, even when
         // the input ends in it.
         _ if tokenizer.pierce => State::Nok,
-        None if end(tokenizer) => State::Ok,
+        None if at_end => State::Ok,
         // The end of a container, at a line that closes it or holds no
         // more of it, is content that follows, and so is a line of other
         // containers.
@@ -423,12 +425,11 @@ fn follow(tokenizer: &mut Tokenizer) -> State {
 /// Whether the cursor is at the end of the input, which may stand for the
 /// blank line after an identifier line, rather than at the end of its
 /// container.
-fn end(tokenizer: &Tokenizer) -> bool {
+fn end(tokenizer: &mut Tokenizer) -> bool {
     let at_end = tokenizer.point.index >= tokenizer.parse_state.bytes.len();
     if at_end {
-        tokenizer
-            .parse_state
-            .note_seen(tokenizer.parse_state.bytes.len());
+        let len = tokenizer.parse_state.bytes.len();
+        tokenizer.note_seen(len);
     }
     at_end
 }
