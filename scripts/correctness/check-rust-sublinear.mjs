@@ -7,9 +7,14 @@
 // fails.
 //
 // A shape the example lists as `open` is an edit that costs the size of a
-// line (`wide-table@start`): the first tile of a head row counts the pipes of
-// the head row and of the delimiter row (`editor-integration.md` §9, risk 1).
-// Such a shape is measured and reported as `open`, and does not fail.
+// line still (`write:long-line`): a mark that opens a construct and has
+// nothing to close it ties the rest of its line to it (`editor-integration.md`
+// §9, risk 1). Such a shape is measured and reported as `open`, and does not
+// fail.
+//
+// A shape of one long line (`long-line`) is edited at 16 places from its
+// start to its end, a transaction each, and read a part at a time: where a
+// line is cut turns on what is in it, so one place tells too little.
 //
 // A shape the example lists as `listed` is one whose edit changes a field of
 // a container (a list turns loose, a table's columns change): the diff lists

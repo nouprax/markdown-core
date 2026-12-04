@@ -295,12 +295,16 @@ fn one_line(n: usize, part: &str, tail: &str) -> (String, Edit) {
     (doc, Edit::replace(pos, pos + 5, "XXXXX"))
 }
 
-/// Edits that cost the size of a line: a head row is one with its
-/// delimiter row when the two have as much cells, so an edit in the first
-/// part of a head row reads the two lines for their pipes
+/// Edits that cost the size of a line still: a mark that opens a
+/// construct and has nothing to close it, written in one long line, ties
+/// the rest of the line to it, which is then read as one
 /// (`docs/architecture/editor-integration.md` §9, risk 1). The gate
 /// reports them and does not fail on them.
-pub const OPEN: &[&str] = &["wide-table@start"];
+pub const OPEN: &[&str] = &[
+    "write:long-line",
+    "write:long-line-pipes",
+    "write:long-line-heading",
+];
 
 /// Shapes whose one edit is not in the text of a block: they are edited
 /// where they say alone, not at the start and the end too.
@@ -316,6 +320,15 @@ pub const FIXED: &[&str] = &[
 /// `SPREAD_EDITS` places from its start to its end, a transaction each,
 /// and what is held to the limit is what all of them cost.
 pub const SPREAD: &[&str] = &["long-line", "long-line-pipes", "long-line-heading"];
+
+/// Shapes of one line as long as the shape is big: a tile of it is the
+/// line, so it is read a part at a time, and not whole.
+pub const LINES: &[&str] = &[
+    "wide-table",
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+];
 
 /// How much places a shape of one long line is edited at.
 pub const SPREAD_EDITS: usize = 16;

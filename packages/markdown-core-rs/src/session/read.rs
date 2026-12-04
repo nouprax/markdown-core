@@ -10,8 +10,9 @@ use crate::event::{Name, Sort};
 use crate::session::drive::{
     fuse_text, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver, ScopeSink,
 };
+use crate::session::scope::TileStats;
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::{clone_shifted, Leaf};
+use crate::session::tree::{clone_shifted, Leaf, TileRecord};
 use crate::session::{SessionError, Unit};
 use core::ops::Range;
 
@@ -376,29 +377,27 @@ impl Reader<'_> {
             if seam == 0 || seam == list.len() {
                 continue;
             }
-            let (before, after) = (&list[seam - 1], &list[seam]);
-            let plain = matches!(after.name.sort(), Sort::Content | Sort::Space);
-            if plain
-                && before.name == after.name
-                && before.block == after.block
-                && before.bounds.end == after.bounds.start
-                && after.unit == 0
-                && before.unit == 0
-            {
-                list[seam - 1].bounds.end = after.bounds.end;
+            if list[seam - 1].fuses(&list[seam]) {
+                list[seam - 1].bounds.end = list[seam].bounds.end;
                 list.remove(seam);
             }
         }
         Some(list)
     }
 
-    /// Whether `tile` reads by its own as the tile at `at` of `other` does,
-    /// however each is cut in pieces: its nodes, its share of a fenced
-    /// block and its leaves, each from where its tile starts.
-    pub(crate) fn reads_as(&self, tile: usize, other: &Reader<'_>, at: usize) -> bool {
-        let (Some(here), Some(there)) = (self.pieces(tile), other.pieces(at)) else {
+    /// Whether the pieces `here` of a tile read by their own as the pieces
+    /// `there` of a tile of `other` do, however each stretch is cut: its
+    /// nodes, its share of a fenced block and its leaves, each from where
+    /// the stretch starts.
+    pub(crate) fn reads_as(
+        &self,
+        here: Range<usize>,
+        other: &Reader<'_>,
+        there: Range<usize>,
+    ) -> bool {
+        if here.is_empty() || there.is_empty() {
             return false;
-        };
+        }
         let (Some(one), Some(two)) = (self.plan(here.clone()), other.plan(there.clone())) else {
             return false;
         };
@@ -688,15 +687,50 @@ impl Reader<'_> {
         Some((plan, tokens))
     }
 
+    /// How much tokens are before the first token of the piece `rec`,
+    /// with the pieces of the document read as one: `before` sums up the
+    /// pieces before it.
+    fn tokens_to(before: &TileStats, rec: &TileRecord) -> usize {
+        let own = rec.stats().tokens;
+        before.tokens.count - usize::from(before.tokens.fuses(own))
+    }
+
+    /// Which of the tokens of the tile whose first piece is `first` the
+    /// first token of the piece at `piece` is.
+    fn token_base(&self, first: usize, piece: usize) -> Option<usize> {
+        let (start, head) = self.tree.before(first)?;
+        let (before, rec) = self.tree.before(piece)?;
+        Some(Self::tokens_to(&before, rec) - Self::tokens_to(&start, head))
+    }
+
+    /// The piece of `tile` that holds its token `token`, and which of the
+    /// tokens of the piece, read alone, that one is: the tokens of the
+    /// pieces before it are counted in the summaries of the tree.
+    fn token_piece(&self, tile: usize, token: usize) -> Option<(usize, usize)> {
+        let pieces = self.pieces(tile)?;
+        let (start, head) = self.tree.before(pieces.start)?;
+        let from = Self::tokens_to(&start, head);
+        let (piece, before, rec) = self.tree.past_tokens(from + token)?;
+        let base = Self::tokens_to(&before, rec) - from;
+        (pieces.contains(&piece) && base <= token).then(|| (piece, token - base))
+    }
+
     /// The tile and the token of the delimiter that token `token` of
-    /// `tile` pairs with.
+    /// `tile` pairs with. A delimiter and its partner in the tile are in
+    /// one piece, and the one at the other end of a container is in the
+    /// piece that the container starts or ends in: no other piece is
+    /// read.
     pub(crate) fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
-        let (plan, tokens) = self.read(self.pieces(tile)?)?;
-        let Class::Delimiter(found) = tokens.get(token as usize)?.class else {
+        let (piece, at) = self.token_piece(tile, token as usize)?;
+        let (plan, tokens) = self.read(piece..piece + 1)?;
+        let Class::Delimiter(found) = tokens.get(at)?.class else {
             return None;
         };
         match found.partner? {
-            Partner::Local(other) => Some((tile, other)),
+            Partner::Local(other) => {
+                let base = token as usize - at;
+                Some((tile, narrow_wide(base + other as usize)))
+            }
             Partner::Container(head) => {
                 let head = plan.heads.get(usize::from(head))?;
                 let at = match found.role {
@@ -706,8 +740,9 @@ impl Reader<'_> {
                 };
                 let (piece, _, _) = self.tree.tile_at_byte(at)?;
                 let other = self.tree.tile_of(piece)?;
-                let (far, list) = self.read(self.pieces(other)?)?;
+                let (far, list) = self.read(piece..piece + 1)?;
                 let sort = core::mem::discriminant(&head.shown.shell.kind);
+                let base = self.token_base(self.pieces(other)?.start, piece)?;
                 list.iter()
                     .position(|token| match token.class {
                         Class::Delimiter(Mark {
@@ -722,7 +757,7 @@ impl Reader<'_> {
                         }
                         _ => false,
                     })
-                    .map(|at| (other, narrow_wide(at)))
+                    .map(|at| (other, narrow_wide(base + at)))
             }
         }
     }

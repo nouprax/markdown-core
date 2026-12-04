@@ -11,7 +11,7 @@ use crate::ast::{
 };
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
-use crate::session::scope::{BodyRun, TileStats};
+use crate::session::scope::{BodyRun, Seal, TileStats, TokenRun};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::tokenizer::{Container, FlowState, LinePos, RowSort, SpanEnds};
@@ -419,6 +419,19 @@ impl TileRecord {
         list[from..].sort_by_key(|leaf| leaf.bounds.start);
     }
 
+    /// How much tokens the tile has: one for each of its leaves.
+    fn tokens(&self) -> TokenRun {
+        let mut list = vec![];
+        self.leaves(0, &mut 0, &mut list);
+        let side =
+            |leaf: &Leaf| (leaf.unit == 0 && leaf.plain()).then_some((leaf.name, leaf.block));
+        TokenRun::of(
+            list.len(),
+            list.first().and_then(side),
+            list.last().and_then(side),
+        )
+    }
+
     /// The summary of each of the items.
     #[must_use]
     pub(crate) fn pieces(&self) -> Vec<TileStats> {
@@ -432,7 +445,16 @@ impl TileRecord {
             (self.tile_bytes, self.exit_state.ends_tile()),
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
+            (self.cached_stats.seal, self.cached_stats.tokens),
         )
+    }
+
+    /// The tile with its summary, which is kept with it: each field that
+    /// the summary is of is set.
+    #[must_use]
+    pub(crate) fn summed(mut self) -> Self {
+        self.cached_stats = TileStats::of_tile(&self);
+        self
     }
 }
 
@@ -448,6 +470,25 @@ pub(crate) struct Leaf {
     pub fence: bool,
     /// How much containers with a prefix of their own it is in.
     pub frames: u16,
+}
+
+impl Leaf {
+    /// Whether it is text that goes on with text of its sort: a piece
+    /// that ends in it and the next, which starts with it, have one leaf.
+    pub(crate) fn plain(&self) -> bool {
+        matches!(self.name.sort(), Sort::Content | Sort::Space)
+    }
+
+    /// Whether it and the leaf `next`, which starts where it ends in the
+    /// piece after its own, are one.
+    pub(crate) fn fuses(&self, next: &Self) -> bool {
+        self.plain()
+            && self.name == next.name
+            && self.block == next.block
+            && self.bounds.end == next.bounds.start
+            && self.unit == 0
+            && next.unit == 0
+    }
 }
 
 /// The leaves of `events`, which are relative to `base`.
@@ -669,43 +710,36 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
 }
 
 impl TileStats {
-    /// The summary of one tile.
+    /// The summary of the one tile `rec`.
     #[must_use]
-    pub fn from_tile(
-        tile_bytes: usize,
-        read_ahead_bytes: usize,
-        entry_state: &CheckpointState,
-        exit_state: &CheckpointState,
-        kept_depth: usize,
-        tail_blank_quotes: Option<u16>,
-        items: &[TileItem],
-    ) -> Self {
-        let reach = if read_ahead_bytes > 0 {
-            tile_bytes + read_ahead_bytes
+    fn of_tile(rec: &TileRecord) -> Self {
+        let reach = if rec.read_ahead_bytes > 0 {
+            rec.tile_bytes + rec.read_ahead_bytes
         } else {
             0
         };
-        let entry = entry_state.depth();
+        let entry = rec.entry_state.depth();
         let mut stats = TileStats::level();
-        for piece in pieces(entry, items) {
+        for piece in pieces(entry, &rec.rel_items) {
             stats = stats.combine(piece);
         }
         debug_assert_eq!(
             stats.balance.exit_from(entry),
-            exit_state.depth(),
+            rec.exit_state.depth(),
             "the items of a tile leave open what the tile leaves open"
         );
         // A row that is open where the tile starts and where it ends is
         // kept, as the containers around it are.
         debug_assert_eq!(
             stats.balance.low_from(entry),
-            Some(kept_depth + usize::from(entry_state.in_row() && exit_state.in_row())),
+            Some(rec.kept_depth + usize::from(rec.entry_state.in_row() && rec.exit_state.in_row())),
             "the items of a tile close what the tile closes"
         );
         stats.combine(TileStats::end(
-            (tile_bytes, exit_state.ends_tile()),
+            (rec.tile_bytes, rec.exit_state.ends_tile()),
             reach,
-            tail_blank_quotes,
+            rec.tail_blank_quotes,
+            (Seal::of(rec.tile_bytes, rec.mark()), rec.tokens()),
         ))
     }
 }
@@ -765,6 +799,76 @@ impl TileTree {
             None => 0,
         };
         Some(first..last + 1)
+    }
+
+    /// The summary of the pieces `pieces` (`O(log B)`).
+    #[must_use]
+    pub(crate) fn sum_of(&self, pieces: Range<usize>) -> TileStats {
+        let mut sum = TileStats::default();
+        self.tree.walk(pieces.start, &mut |visit| match visit {
+            Visit::Tree { stats, first } if first + stats.pieces <= pieces.end => {
+                sum = sum.combine(stats);
+                Walk::Pass
+            }
+            Visit::Tree { first, .. } if first < pieces.end => Walk::Open,
+            Visit::Item { item, index } if index < pieces.end => {
+                sum = sum.combine(item.cached_stats);
+                Walk::Pass
+            }
+            _ => Walk::Stop,
+        });
+        sum
+    }
+
+    /// How much of the pieces `here`, from the first on or from the last
+    /// back, are cut and read each by its own as those of `there` of
+    /// `other` are, of `most` at the most (`O(log B)` a step of the
+    /// search, and as much steps as `most` has bits).
+    #[must_use]
+    pub(crate) fn same_run(
+        &self,
+        here: &Range<usize>,
+        (other, there): (&Self, &Range<usize>),
+        (most, back): (usize, bool),
+    ) -> usize {
+        let part = |pieces: &Range<usize>, count: usize| {
+            if back {
+                pieces.end - count..pieces.end
+            } else {
+                pieces.start..pieces.start + count
+            }
+        };
+        let same = |count: usize| {
+            let one = self.sum_of(part(here, count)).seal;
+            one.same(other.sum_of(part(there, count)).seal).1
+        };
+        let (mut least, mut most) = (0, most);
+        while least < most {
+            let mid = (least + most).div_ceil(2);
+            if same(mid) {
+                least = mid;
+            } else {
+                most = mid - 1;
+            }
+        }
+        least
+    }
+
+    /// Piece `piece`, and the summary of the pieces before it
+    /// (`O(log B)`).
+    #[must_use]
+    pub(crate) fn before(&self, piece: usize) -> Option<(TileStats, &Arc<TileRecord>)> {
+        let place = self.tree.place(piece)?;
+        Some((place.before, place.item))
+    }
+
+    /// The first piece with which the pieces up to and with it have more
+    /// than `count` tokens, read as one, and the summary of the pieces
+    /// before it (`O(log B)`).
+    #[must_use]
+    pub(crate) fn past_tokens(&self, count: usize) -> Option<(usize, TileStats, &Arc<TileRecord>)> {
+        let place = self.tree.seek(|stats| stats.tokens.count > count)?;
+        Some((place.index, place.before, place.item))
     }
 
     /// The tile that piece `piece` is of (`O(log B)`).

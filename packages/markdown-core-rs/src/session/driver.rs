@@ -29,6 +29,7 @@ use crate::util::edit_map::EditMap;
 use crate::util::skip;
 use crate::util::slice::label;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
@@ -378,14 +379,18 @@ impl<'a> Half<'a> {
         (part.owner() == owner).then_some(tile)
     }
 
+    /// Where the tile `tile` is, and its pieces.
     fn record(&self, tile: usize) -> Option<(Bounds, Part<'a>)> {
         let tree = &self.state.tree;
         let pieces = tree.tile_pieces(tile)?;
-        let (start, _) = tree.tile_at(pieces.start)?;
-        let list: Vec<&'a Arc<TileRecord>> =
-            tree.records(pieces.start).take(pieces.len()).collect();
-        let bytes: usize = list.iter().map(|rec| rec.tile_bytes).sum();
-        Some((Bounds::new(start, start + bytes), Part(list)))
+        let (start, first) = tree.tile_at(pieces.start)?;
+        let (from, last) = tree.tile_at(pieces.end - 1)?;
+        let part = Part {
+            tree,
+            pieces,
+            ends: [first, last],
+        };
+        Some((Bounds::new(start, from + last.tile_bytes), part))
     }
 
     /// The tile that holds the byte at `offset`.
@@ -405,10 +410,11 @@ impl<'a> Half<'a> {
     }
 
     /// Whether the tile has an identifier line, which gives its identifier
-    /// to what is before it.
+    /// to what is before it: such a line is a piece of its own, the first
+    /// of its tile or the last.
     fn names(&self, tile: usize) -> bool {
         self.record(tile).is_some_and(|(_, part)| {
-            part.0.iter().any(|rec| {
+            part.ends.iter().any(|rec| {
                 rec.rel_items
                     .iter()
                     .any(|item| matches!(item, TileItem::Node(TileNode::AnchorLine { .. })))
@@ -416,89 +422,107 @@ impl<'a> Half<'a> {
         })
     }
 
-    /// The definitions that the hosts of `tile` probed.
-    fn probes(&self, tile: usize, into: &mut BTreeSet<DefKey>) {
-        if let Some((_, part)) = self.record(tile) {
-            for host in part.0.iter().flat_map(|rec| &rec.hosts) {
-                into.extend(host.data.probed_defs.iter().cloned());
-            }
-        }
+    /// Whether the piece at `piece` has a host that probed a definition
+    /// that `moved` tells is another.
+    fn probes(&self, piece: usize, moved: impl Fn(&DefKey) -> bool) -> bool {
+        self.state.tree.tile_at(piece).is_some_and(|(_, rec)| {
+            rec.hosts
+                .iter()
+                .flat_map(|host| &host.data.probed_defs)
+                .any(moved)
+        })
     }
 }
 
-/// The pieces of one tile, in order.
-struct Part<'a>(Vec<&'a Arc<TileRecord>>);
+/// The pieces of one tile, in order: where they are in the tree, and the
+/// first and the last of them. What tells two tiles apart is asked of the
+/// summaries of the tree, so a tile of much pieces is not walked.
+struct Part<'a> {
+    tree: &'a TileTree,
+    pieces: Range<usize>,
+    ends: [&'a Arc<TileRecord>; 2],
+}
 
 impl Part<'_> {
     /// Whose the tile is: its first piece tells.
     fn owner(&self) -> OwnerId {
-        self.0[0].owner_id
+        self.ends[0].owner_id
     }
 
     /// Whether the tile is cut as `other` is, and whether each piece then
     /// reads by its own as the one of `other` does.
     fn same(&self, other: &Self) -> (bool, bool) {
-        let cut = self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(one, two)| one.tile_bytes == two.tile_bytes);
-        let own = cut
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(one, two)| Arc::ptr_eq(one, two) || one.mark() == two.mark());
-        (cut, own)
-    }
-}
-
-impl<'a> Part<'a> {
-    /// Each piece of the tile, which is at `to`, and where it is.
-    fn spans(&self, to: Bounds) -> impl Iterator<Item = (&'a Arc<TileRecord>, Bounds)> + '_ {
-        self.0.iter().scan(to.start, |at, rec| {
-            let start = *at;
-            *at += rec.tile_bytes;
-            Some((*rec, Bounds::new(start, *at)))
-        })
+        let seal = |part: &Self| part.tree.sum_of(part.pieces.clone()).seal;
+        seal(self).same(seal(other))
     }
 
-    /// The pieces of the tile, which is at `to`, that are not as those of
-    /// `old` are: from the first to the last. Where a piece went and each
-    /// other is as it was, those are the pieces it was between.
-    fn differs(&self, old: &Self, to: Bounds) -> Option<Bounds> {
-        let same = |one: &Arc<TileRecord>, two: &Arc<TileRecord>| {
-            Arc::ptr_eq(one, two) || (one.tile_bytes == two.tile_bytes && one.mark() == two.mark())
+    /// How much of the first pieces of the tile, and then of its last, are
+    /// as those of `old` are.
+    fn kept(&self, old: &Self) -> (usize, usize) {
+        let least = self.pieces.len().min(old.pieces.len());
+        let run = |most: usize, back: bool| {
+            self.tree
+                .same_run(&self.pieces, (old.tree, &old.pieces), (most, back))
         };
-        let (here, there) = (&self.0, &old.0);
-        let least = here.len().min(there.len());
-        let lead = (0..least)
-            .take_while(|at| same(here[*at], there[*at]))
-            .count();
-        let tail = (0..least - lead)
-            .take_while(|at| same(here[here.len() - 1 - at], there[there.len() - 1 - at]))
-            .count();
-        if lead + tail == here.len() && here.len() == there.len() {
+        let lead = run(least, false);
+        (lead, run(least - lead, true))
+    }
+
+    /// The pieces of the tile and those of `old` that are not as the
+    /// other has them: those between the first and the last that are.
+    fn middle(&self, old: &Self) -> (Range<usize>, Range<usize>) {
+        let (lead, tail) = self.kept(old);
+        let of = |part: &Self| part.pieces.start + lead..part.pieces.end - tail;
+        (of(self), of(old))
+    }
+
+    /// Where the pieces `pieces` of the tile are.
+    fn span(&self, pieces: Range<usize>) -> Option<Bounds> {
+        let last = pieces
+            .end
+            .checked_sub(1)
+            .filter(|last| pieces.start <= *last)?;
+        let (start, _) = self.tree.tile_at(pieces.start)?;
+        let (from, rec) = self.tree.tile_at(last)?;
+        Some(Bounds::new(start, from + rec.tile_bytes))
+    }
+
+    /// The pieces of the tile that are not as those of `old` are: from
+    /// the first to the last. Where a piece went and each other is as it
+    /// was, those are the pieces it was between.
+    fn differs(&self, old: &Self) -> Option<Bounds> {
+        let (lead, tail) = self.kept(old);
+        let count = self.pieces.len();
+        if lead + tail == count && count == old.pieces.len() {
             return None;
         }
-        let (start, end) = if lead + tail == here.len() {
-            (lead.saturating_sub(1), (lead + 1).min(here.len()))
+        let (start, end) = if lead + tail == count {
+            (lead.saturating_sub(1), (lead + 1).min(count))
         } else {
-            (lead, here.len() - tail)
+            (lead, count - tail)
         };
-        self.spans(to)
-            .skip(start)
-            .take(end - start)
-            .fold(None, |part, (_, bounds)| hull(part, Some(bounds)))
+        self.span(self.pieces.start + start..self.pieces.start + end)
     }
 
     /// The pieces of the tile, which is at `to`, that `bounds` meet or end
     /// at: from the first to the last.
     fn around(&self, bounds: Bounds, to: Bounds) -> Option<Bounds> {
-        self.spans(to)
-            .filter(|(_, piece)| meets_or_abuts(bounds, *piece))
-            .fold(None, |part, (_, piece)| hull(part, Some(piece)))
+        if !meets_or_abuts(bounds, to) {
+            return None;
+        }
+        if to.end == to.start {
+            return Some(to);
+        }
+        let last = self.pieces.end - 1;
+        let at = |offset: usize| {
+            let (piece, _, _) = self.tree.tile_at_byte(offset)?;
+            Some(piece.clamp(self.pieces.start, last))
+        };
+        // The piece that ends at the bounds or past where they start, and
+        // the one that starts where they end or before.
+        let first = at(bounds.start.max(to.start + 1) - 1)?;
+        let last = at(bounds.end.min(to.end - 1))?;
+        self.span(first..last + 1)
     }
 }
 
@@ -564,11 +588,14 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
         return (causes, false);
     };
     // Two tiles that are cut otherwise are told apart by what they read
-    // as: the pieces are not of what a tile is.
-    let own = match left.same(&other) {
-        (true, own) => own,
-        (false, _) => old.reader.reads_as(was, &new.reader, now),
-    };
+    // as: the pieces are not of what a tile is. Those of them that are as
+    // they were read as they did, so the rest tell.
+    let (cut, own) = other.same(&left);
+    let own = cut && own
+        || !cut && {
+            let (here, there) = other.middle(&left);
+            old.reader.reads_as(there, &new.reader, here)
+        };
     let pairs = || before.heads.iter().zip(&after.heads);
     // A head is another where it starts otherwise in the tile.
     let opener = |head: &Head, base: usize| {
@@ -612,7 +639,9 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     // An identifier line is a node of its tile where no block takes its
     // identifier, and the lines of a paragraph are one where it has no
     // line in another tile: which nodes the tile has is of the tiles
-    // around it too.
+    // around it too. The nodes are those of its first piece and of its
+    // last ([`Reader::around`]): they tell two tiles apart that are cut
+    // the same.
     let nodes = |around: &Around, base: usize| -> Vec<(usize, bool)> {
         around
             .nodes
@@ -625,7 +654,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
         || !extents
         || fences
         || named(&before, from.start) != named(&after, to.start)
-        || nodes(&before, from.start) != nodes(&after, to.start)
+        || (cut && nodes(&before, from.start) != nodes(&after, to.start))
     {
         causes = causes.with(Cause::Structure);
     }
@@ -671,7 +700,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
         || !shares
         || fences
         || ends(&before, from) != ends(&after, to)
-        || (own && nodes(&before, from.start) != nodes(&after, to.start));
+        || (cut && own && nodes(&before, from.start) != nodes(&after, to.start));
     (causes, wide)
 }
 
@@ -697,6 +726,11 @@ struct Finder<'a> {
     other_now: BTreeSet<usize>,
     /// The containers whose tiles were each looked at.
     held: BTreeSet<(bool, usize, usize)>,
+    /// The pieces that the transaction told of, by where they were and
+    /// are: each piece that is not as it was, and each that probed a
+    /// definition that is another.
+    hit_was: BTreeSet<usize>,
+    hit_now: BTreeSet<usize>,
     out: BTreeMap<(usize, bool, usize), TileDelta>,
 }
 
@@ -706,26 +740,27 @@ impl Finder<'_> {
         self.old.state.relations.winner(each) != self.new.state.relations.winner(each)
     }
 
-    /// Whether a definition that the tile probed, before or now, is another.
-    fn referred(&self, was: usize, now: usize) -> bool {
-        let mut list = BTreeSet::new();
-        self.old.probes(was, &mut list);
-        self.new.probes(now, &mut list);
-        list.iter().any(|each| self.moved(each))
+    /// Whether a definition that the tile probed, before or now, is
+    /// another: a piece that probed one is one the transaction told of.
+    fn referred(&self, was: &Part<'_>, now: &Part<'_>) -> bool {
+        let moved = |each: &DefKey| self.moved(each);
+        self.hit_was
+            .range(was.pieces.clone())
+            .any(|piece| self.old.probes(*piece, moved))
+            || self
+                .hit_now
+                .range(now.pieces.clone())
+                .any(|piece| self.new.probes(*piece, moved))
     }
 
-    /// The pieces of the tile `now`, which is at `to`, that probe a
-    /// definition that is another: from the first to the last. A piece
-    /// that probed one before and does no more reads otherwise.
-    fn probed(&self, now: &Part<'_>, to: Bounds) -> Option<Bounds> {
-        now.spans(to)
-            .filter(|(rec, _)| {
-                rec.hosts
-                    .iter()
-                    .flat_map(|host| &host.data.probed_defs)
-                    .any(|each| self.moved(each))
-            })
-            .fold(None, |part, (_, bounds)| hull(part, Some(bounds)))
+    /// The pieces of the tile `now` that probe a definition that is
+    /// another: from the first to the last. A piece that probed one
+    /// before and does no more reads otherwise.
+    fn probed(&self, now: &Part<'_>) -> Option<Bounds> {
+        self.hit_now
+            .range(now.pieces.clone())
+            .filter(|piece| self.new.probes(**piece, |each| self.moved(each)))
+            .fold(None, |part, piece| hull(part, now.span(*piece..*piece + 1)))
     }
 
     fn list(&mut self, delta: TileDelta) {
@@ -782,7 +817,7 @@ impl Finder<'_> {
         if touched(self.edits, Some(from), Some(to)) {
             causes = causes.with(Cause::Text);
         }
-        if self.referred(was, now) {
+        if self.referred(&left, &rec) {
             causes = causes.with(Cause::Reference);
         }
         if !causes.is_vacant() {
@@ -795,13 +830,13 @@ impl Finder<'_> {
         let part = if wide {
             to
         } else {
-            let mut part = rec.differs(&left, to);
+            let mut part = rec.differs(&left);
             for edit in self.edits {
                 if meets_or_abuts(edit.new_range, to) {
                     part = hull(part, rec.around(edit.new_range, to));
                 }
             }
-            hull(part, self.probed(&rec, to)).unwrap_or(to)
+            hull(part, self.probed(&rec)).unwrap_or(to)
         };
         self.list(TileDelta {
             owner: rec.owner(),
@@ -926,6 +961,8 @@ fn altered_tiles(
         told_now: BTreeSet::new(),
         other_now: BTreeSet::new(),
         held: BTreeSet::new(),
+        hit_was: BTreeSet::new(),
+        hit_now: BTreeSet::new(),
         out: BTreeMap::new(),
     };
     // The tiles that the pieces the transaction tells of are of.
@@ -936,15 +973,19 @@ fn altered_tiles(
         .chain(effects.remote.iter().map(|(owner, _)| owner));
     let mut before: BTreeSet<usize> = BTreeSet::new();
     let mut after: BTreeSet<usize> = BTreeSet::new();
-    for (owner, _) in &effects.removed {
-        before.extend(finder.old.tile_with(*owner));
+    let went = effects.removed.iter().map(|(owner, _)| owner);
+    let came = effects.inserted.iter().map(|(owner, _)| owner);
+    for owner in went.chain(both.clone()) {
+        if let Some((piece, _)) = finder.old.piece(*owner) {
+            finder.hit_was.insert(piece);
+            before.extend(finder.old.state.tree.tile_of(piece));
+        }
     }
-    for (owner, _) in &effects.inserted {
-        after.extend(finder.new.tile_with(*owner));
-    }
-    for owner in both {
-        before.extend(finder.old.tile_with(*owner));
-        after.extend(finder.new.tile_with(*owner));
+    for owner in came.chain(both) {
+        if let Some((piece, _)) = finder.new.piece(*owner) {
+            finder.hit_now.insert(piece);
+            after.extend(finder.new.state.tree.tile_of(piece));
+        }
     }
     // A tile is on both sides when its first piece is whose it was.
     for (fresh, tiles) in [(false, before), (true, after)] {
@@ -1309,16 +1350,7 @@ fn replace_tiles(
                     } else {
                         let mut rec = (**old).clone();
                         rec.read_ahead_bytes = ahead;
-                        rec.cached_stats = TileStats::from_tile(
-                            rec.tile_bytes,
-                            ahead,
-                            &rec.entry_state,
-                            &rec.exit_state,
-                            rec.kept_depth,
-                            rec.tail_blank_quotes,
-                            &rec.rel_items,
-                        );
-                        Arc::new(rec)
+                        Arc::new(rec.summed())
                     };
                     stretches.push(Stretch {
                         olds: olds..at,
@@ -1643,18 +1675,9 @@ fn replace_tiles(
                     &pt.raw.rules,
                 ),
             );
-            let cached_stats = TileStats::from_tile(
-                pt.raw.tile_bytes,
-                pt.raw.read_ahead_bytes,
-                &pt.raw.entry_state,
-                &pt.raw.exit_state,
-                pt.raw.kept_depth,
-                pt.raw.tail_blank_quotes,
-                &rel_items,
-            );
             counters.created_blocks += 1;
 
-            built_recs.push(Arc::new(TileRecord {
+            let rec = TileRecord {
                 owner_id: pt.owner_id,
                 order_key: pt.order_key,
                 tile_bytes: pt.raw.tile_bytes,
@@ -1673,8 +1696,9 @@ fn replace_tiles(
                 rel_metadata: rel_metadata.map(Arc::new),
                 rel_items: Arc::new(rel_items),
                 united: pt.united.map(|united| united.ends),
-                cached_stats,
-            }));
+                cached_stats: TileStats::default(),
+            };
+            built_recs.push(Arc::new(rec.summed()));
         }
         pieces[piece_idx] = BlockPiece::Records(built_recs);
     }
@@ -1775,21 +1799,11 @@ fn replace_tiles(
                     &rec.rules,
                 ),
             );
-            let cached_stats = TileStats::from_tile(
-                rec.tile_bytes,
-                rec.read_ahead_bytes,
-                &rec.entry_state,
-                &rec.exit_state,
-                rec.kept_depth,
-                rec.tail_blank_quotes,
-                &rel_items,
-            );
             let mut fresh_rec = (**rec).clone();
             fresh_rec.hosts = new_hosts;
             fresh_rec.rel_metadata = rel_metadata.map(Arc::new);
             fresh_rec.rel_items = Arc::new(rel_items);
-            fresh_rec.cached_stats = cached_stats;
-            updates.push((tile_idx, Arc::new(fresh_rec)));
+            updates.push((tile_idx, Arc::new(fresh_rec.summed())));
         }
 
         for (tile_idx, next_rec) in updates {
@@ -2345,19 +2359,10 @@ fn rebuild_all_on_text(
                 &raw.rules,
             ),
         );
-        let cached_stats = TileStats::from_tile(
-            raw.tile_bytes,
-            raw.read_ahead_bytes,
-            &raw.entry_state,
-            &raw.exit_state,
-            raw.kept_depth,
-            raw.tail_blank_quotes,
-            &rel_items,
-        );
         counters.created_blocks += 1;
         cur_byte += raw.tile_bytes;
 
-        records.push(Arc::new(TileRecord {
+        let rec = TileRecord {
             owner_id: owner,
             order_key: ord_key,
             tile_bytes: raw.tile_bytes,
@@ -2376,8 +2381,9 @@ fn rebuild_all_on_text(
             rel_metadata: rel_metadata.map(Arc::new),
             rel_items: Arc::new(rel_items),
             united: None,
-            cached_stats,
-        }));
+            cached_stats: TileStats::default(),
+        };
+        records.push(Arc::new(rec.summed()));
     }
 
     let tree = TileTree::from_records(&records);

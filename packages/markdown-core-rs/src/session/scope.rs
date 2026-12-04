@@ -11,6 +11,7 @@
 //! stretches side by side combine into the summary of both.
 
 use crate::ast::{Kind, Node};
+use crate::event::Name;
 use crate::session::tree::{CloseTail, OpenHead, TileItem, TileNode};
 
 /// What a peer leaves for the peer after it to fuse with: for a container
@@ -504,6 +505,122 @@ impl Balance {
     }
 }
 
+/// What the pieces of a stretch are cut as and read as, each by its own
+/// and in order: two stretches with one seal have pieces of the same
+/// sizes, and with the same marks ([`TileRecord::mark`]). A sum of the
+/// pieces, each times a power of one base, modulo a prime: so the seal of
+/// a stretch is that of its first part and that of the rest.
+///
+/// [`TileRecord::mark`]: crate::session::tree::TileRecord::mark
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Seal {
+    /// The sizes of the pieces.
+    cuts: u64,
+    /// The marks of the pieces.
+    marks: u64,
+    /// The base to the power of how much pieces there are.
+    power: u64,
+}
+
+/// The prime of a seal: `2^61 - 1`.
+const SEAL_PRIME: u64 = (1 << 61) - 1;
+/// The base of a seal.
+const SEAL_BASE: u64 = 0x1F3D_5B79_9A1C_E4D3 % SEAL_PRIME;
+
+/// The product of two numbers under the prime of a seal.
+fn seal_times(one: u64, other: u64) -> u64 {
+    let wide = u128::from(one) * u128::from(other) % u128::from(SEAL_PRIME);
+    u64::try_from(wide).unwrap_or(0)
+}
+
+impl Default for Seal {
+    fn default() -> Self {
+        Self {
+            cuts: 0,
+            marks: 0,
+            power: 1,
+        }
+    }
+}
+
+impl Seal {
+    /// The seal of one piece of `size` bytes with the mark `mark`.
+    #[must_use]
+    pub fn of(size: usize, mark: u64) -> Self {
+        Self {
+            // No piece is a nought: a run of them is told from a shorter.
+            cuts: (size as u64 % (SEAL_PRIME - 1)) + 1,
+            marks: (mark % (SEAL_PRIME - 1)) + 1,
+            power: SEAL_BASE,
+        }
+    }
+
+    /// The seal of a stretch and then the stretch `right`.
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        let sum = |left: u64, next: u64| (seal_times(left, right.power) + next) % SEAL_PRIME;
+        Self {
+            cuts: sum(self.cuts, right.cuts),
+            marks: sum(self.marks, right.marks),
+            power: seal_times(self.power, right.power),
+        }
+    }
+
+    /// Whether the pieces are cut as those of `other` are, and whether
+    /// each then reads by its own as the one of `other` does.
+    #[must_use]
+    pub fn same(self, other: Self) -> (bool, bool) {
+        let cut = self.cuts == other.cuts && self.power == other.power;
+        (cut, cut && self.marks == other.marks)
+    }
+}
+
+/// How much tokens the pieces of a stretch have, read as one: text that
+/// a piece ends in and the next goes on with is one token.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TokenRun {
+    /// The tokens of the stretch.
+    pub count: usize,
+    /// What the first token is, and the last, when it is text that goes
+    /// on with text of its sort: the name of its event, and whether it is
+    /// of the block.
+    first: Option<(Name, bool)>,
+    last: Option<(Name, bool)>,
+}
+
+impl TokenRun {
+    /// The tokens of one piece, which has `count` of them: `first` and
+    /// `last` tell what its first and its last are, when they are text of
+    /// no construct.
+    #[must_use]
+    pub fn of(count: usize, first: Option<(Name, bool)>, last: Option<(Name, bool)>) -> Self {
+        Self { count, first, last }
+    }
+
+    /// Whether the last token of the stretch and the first of the stretch
+    /// `right` are one.
+    #[must_use]
+    pub fn fuses(self, right: Self) -> bool {
+        self.count > 0 && right.count > 0 && self.last.is_some() && self.last == right.first
+    }
+
+    /// The tokens of a stretch and then the stretch `right`.
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        if self.count == 0 {
+            return right;
+        }
+        if right.count == 0 {
+            return self;
+        }
+        Self {
+            count: self.count + right.count - usize::from(self.fuses(right)),
+            first: self.first,
+            last: right.last,
+        }
+    }
+}
+
 /// What a stretch of tiles, or of items of one tile, sums up to: its
 /// size, its depths, and the peers of its least deep scope, with offsets
 /// from the start of its first tile.
@@ -524,6 +641,10 @@ pub struct TileStats {
     /// The containers that it closes and opens: its depths, from where
     /// it starts or from where it ends.
     pub balance: Balance,
+    /// What the pieces that end in it are cut as and read as.
+    pub seal: Seal,
+    /// The tokens of the pieces that end in it.
+    pub tokens: TokenRun,
     /// The count of quote markers on the blank line that the last tile to
     /// end in the stretch ended on, when it ended on one.
     pub last_tail_quotes: Option<u16>,
@@ -581,9 +702,16 @@ impl TileStats {
     /// end, and ended on a blank line of `quotes` quote markers when it
     /// ended on one. `whole` tells that a tile ends with it.
     #[must_use]
-    pub fn end((bytes, whole): (usize, bool), reach: usize, quotes: Option<u16>) -> Self {
+    pub fn end(
+        (bytes, whole): (usize, bool),
+        reach: usize,
+        quotes: Option<u16>,
+        (seal, tokens): (Seal, TokenRun),
+    ) -> Self {
         Self {
             bytes,
+            seal,
+            tokens,
             pieces: 1,
             tiles: usize::from(whole),
             max_reach: reach,
@@ -665,6 +793,8 @@ impl TileStats {
             }),
             live: true,
             balance: self.balance.combine(right.balance),
+            seal: self.seal.combine(right.seal),
+            tokens: self.tokens.combine(right.tokens),
             last_tail_quotes: if right.pieces > 0 {
                 right.last_tail_quotes
             } else {

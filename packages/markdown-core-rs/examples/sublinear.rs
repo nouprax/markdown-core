@@ -19,7 +19,7 @@ use std::hint::black_box;
 
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
-use shapes::{edit_at, spread, BATCH, CASES, FIXED, LISTED, OPEN, SCRIPT, SPREAD};
+use shapes::{edit_at, spread, BATCH, CASES, FIXED, LINES, LISTED, OPEN, SCRIPT, SPREAD};
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -48,10 +48,11 @@ fn run_read(snapshot: &Snapshot, at: usize) -> usize {
     black_box(sum)
 }
 
-/// The readers of the part of a tile around byte `at`: what is counted in
-/// a shape of one long line, where a tile is as long as its line.
+/// The readers of the part of a tile around byte `at`, and the partner of
+/// its token `token`: what is counted in each shape, and all that is in a
+/// shape of one long line, where a tile is as long as its line.
 #[inline(never)]
-fn run_read_part(snapshot: &Snapshot, at: usize) -> usize {
+fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     let tile = snapshot
         .tile_at_byte(black_box(at))
         .expect("expected a tile");
@@ -60,7 +61,11 @@ fn run_read_part(snapshot: &Snapshot, at: usize) -> usize {
     let tokens = snapshot
         .tile_tokens_in(tile, part)
         .expect("expected a part");
-    black_box(nodes.nodes.len() + nodes.path.len() + tokens.len())
+    let mut sum = nodes.nodes.len() + nodes.path.len() + tokens.len();
+    if let Some((far, _)) = snapshot.partner_of(tile, black_box(token)) {
+        sum += far;
+    }
+    black_box(sum)
 }
 
 /// Text-layer shapes: base sizes in bytes.
@@ -135,7 +140,8 @@ fn main() {
                 };
                 println!("{name} {size}{}", sort(name));
                 if SPREAD.contains(name) {
-                    println!("write:{name} {size}");
+                    let each = format!("write:{name}");
+                    println!("{each} {size}{}", sort(&each));
                     println!("read:{name} {size}");
                 } else if !FIXED.contains(name) {
                     for place in ["start", "end"] {
@@ -231,15 +237,27 @@ fn main() {
             }
             if read {
                 let snapshot = session.snapshot();
-                let mut sum = 0;
-                if SPREAD.contains(&name) {
-                    for edit in spread(&source) {
-                        sum += run_read_part(black_box(&snapshot), edit.range.start);
-                    }
+                let places: Vec<usize> = if SPREAD.contains(&name) {
+                    spread(&source)
+                        .iter()
+                        .map(|edit| edit.range.start)
+                        .collect()
                 } else {
-                    for place in ["start", "middle", "end"] {
-                        let at = edit_at(&source, edit.clone(), place).range.start;
-                        sum += run_read(black_box(&snapshot), at);
+                    ["start", "middle", "end"]
+                        .iter()
+                        .map(|place| edit_at(&source, edit.clone(), place).range.start)
+                        .collect()
+                };
+                let mut sum = 0;
+                for (step, at) in places.iter().enumerate() {
+                    // A token of the tile, further on in it at each place.
+                    let tile = snapshot.tile_at_byte(*at).expect("expected a tile");
+                    let count = snapshot.tile_tokens(tile).expect("expected a tile").len();
+                    let token =
+                        u32::try_from(count * step / places.len()).expect("expected a token");
+                    sum += run_read_part(black_box(&snapshot), *at, token);
+                    if !LINES.contains(&name) {
+                        sum += run_read(black_box(&snapshot), *at);
                     }
                 }
                 black_box(sum);

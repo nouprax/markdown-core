@@ -15,7 +15,7 @@
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
 use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
-use crate::session::scope::{DefRun, LeftBorder, ScopeStats, TileStats};
+use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
@@ -103,6 +103,10 @@ pub(crate) struct Head {
 
 /// What takes the containers of a walk.
 pub(crate) trait ScopeSink {
+    /// Whether the sink keeps no node of the pieces of a line between its
+    /// first and its last: the walk then passes them by their summary.
+    const PASSES: bool = false;
+
     /// What the sink keeps of a node.
     type Item;
 
@@ -456,8 +460,12 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         }
         let mut metadata = None;
         let mut base = start;
-        for (offset, rec) in tree.records(tiles.start).take(tiles.len()).enumerate() {
-            let tile = tiles.start + offset;
+        let mut tile = tiles.start;
+        let mut records = tree.records(tile);
+        while tile < tiles.end {
+            let Some(rec) = records.next() else {
+                break;
+            };
             if tile == 0 {
                 if let Some(node) = &rec.rel_metadata {
                     metadata = Some(place(driver.sink, &mut driver.cursor, node, base));
@@ -481,8 +489,45 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             }
             driver.fold(rec.tail());
             base += rec.tile_bytes;
+            tile += 1;
+            if S::PASSES && !rec.exit_state.ends_tile() {
+                if let Some(stop) = driver.pass(tile, tiles.end, &mut base) {
+                    tile = stop;
+                    records = tree.records(tile);
+                }
+            }
         }
         (metadata, driver.finish())
+    }
+
+    /// Pass the pieces from `from` on that are before the last piece of
+    /// their line, and before `end`: they start in the line and end in
+    /// it, so they open and close no container, and their nodes are of
+    /// the innermost scope: they go on with its run or are whole in it. Their summary is summed up, and
+    /// `base` moved past them. Tells where the walk goes on, when a piece
+    /// was passed.
+    fn pass(&mut self, from: usize, end: usize, base: &mut usize) -> Option<usize> {
+        let tree = self.reader.tree;
+        let last = tree.tile_pieces(tree.tile_of(from)?)?.end - 1;
+        let stop = last.min(end);
+        if stop <= from {
+            return None;
+        }
+        let sum = tree.sum_of(from..stop);
+        if sum.balance != Balance::default() {
+            return None;
+        }
+        debug_assert!(
+            tree.records(from).take(stop - from).all(|rec| rec
+                .rel_items
+                .iter()
+                .all(|item| matches!(item, TileItem::Node(_) | TileItem::ItemStep { .. }))),
+            "a piece in a line opens and closes no container"
+        );
+        self.fold(sum);
+        *base += sum.bytes;
+        self.cursor = self.cursor.max(*base);
+        Some(stop)
     }
 
     /// Sum `piece` up in the innermost scope.
@@ -1577,6 +1622,8 @@ struct PathSink {
 }
 
 impl ScopeSink for PathSink {
+    const PASSES: bool = true;
+
     type Item = (usize, bool, bool);
 
     fn map_node(&mut self, rel: &Node, base: usize) -> Self::Item {
