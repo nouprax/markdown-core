@@ -1790,8 +1790,10 @@ fn own_mark(rec: &TileRecord) -> u64 {
     for item in rec.rel_items.iter() {
         match item {
             // A step of an item tells how its list is spaced, which is a
-            // field of the list: the tile reads the same with it.
-            TileItem::ItemStep { .. } => {}
+            // field of the list, and where a container ends in the tile
+            // is of the containers around it, which the walk tells: the
+            // tile reads the same with each.
+            TileItem::ItemStep { .. } | TileItem::Close(_) => {}
             TileItem::Node(TileNode::Block(node)) => {
                 mark.word(2);
                 mark.nodes([node]);
@@ -1894,9 +1896,6 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
-            // Where a container ends in the tile is of the containers
-            // around it: the walk tells.
-            TileItem::Close(_) => {}
         }
     }
     mark.leaves(&rec.leaves(0));

@@ -421,13 +421,13 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
     // What is of a container in the tile is as much of the tile, from where
     // to where: how many containers end in it is of this, and not of its
     // record.
-    let share = |head: &Head, base: usize| {
+    let held = |head: &Head, base: usize| {
         (
             head.extent.start.saturating_sub(base),
             head.extent.end.saturating_sub(base),
         )
     };
-    let shares = pairs().all(|(one, two)| share(one, from.start) == share(two, to.start));
+    let extents = pairs().all(|(one, two)| held(one, from.start) == held(two, to.start));
     // The tile that opens a fenced container has its one fence: closed or
     // not by a fence in another tile.
     let fences = pairs().any(|(one, two)| one.shown.opener.is_some() && one.sealed != two.sealed);
@@ -444,7 +444,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
             })
             .collect()
     };
-    if !own || !shape || !shares || fences || named(&before, from.start) != named(&after, to.start)
+    if !own || !shape || !extents || fences || named(&before, from.start) != named(&after, to.start)
     {
         causes = causes.with(Cause::Structure);
     }
@@ -901,21 +901,29 @@ fn replace_tiles(
         let mut raw_scanned_in_win: Vec<(usize, RawTile, Option<United>)> = Vec::new();
 
         loop {
-            while old_idx < old_tile_count {
-                let (o_start, o_rec) = prior.tree.tile_at(old_idx).expect("valid old tile");
-                let shifted_o_start = pos_map.old_to_new(o_start, Side::Right);
-                if old_idx < win_stop || shifted_o_start < cur_new_pos {
-                    old_removed_in_win.push((o_start, Arc::clone(o_rec)));
-                    old_idx += 1;
-                } else {
+            // The tiles that were where the window read are of it, and a
+            // window that starts in those is one with it: its tiles are of
+            // it too.
+            loop {
+                while old_idx < old_tile_count {
+                    let (o_start, o_rec) = prior.tree.tile_at(old_idx).expect("valid old tile");
+                    let shifted_o_start = pos_map.old_to_new(o_start, Side::Right);
+                    if old_idx < win_stop || shifted_o_start < cur_new_pos {
+                        old_removed_in_win.push((o_start, Arc::clone(o_rec)));
+                        old_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let met = win_cursor;
+                while win_cursor < windows.len() && windows[win_cursor].start_tile <= old_idx {
+                    win_stop = win_stop.max(windows[win_cursor].stop_tile);
+                    req_new_end = req_new_end.max(windows[win_cursor].req_new_end);
+                    win_cursor += 1;
+                }
+                if win_cursor == met {
                     break;
                 }
-            }
-
-            while win_cursor < windows.len() && windows[win_cursor].start_tile <= old_idx {
-                win_stop = win_stop.max(windows[win_cursor].stop_tile);
-                req_new_end = req_new_end.max(windows[win_cursor].req_new_end);
-                win_cursor += 1;
             }
 
             if cur_new_pos >= new_len {

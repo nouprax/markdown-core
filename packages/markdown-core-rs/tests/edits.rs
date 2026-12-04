@@ -2023,6 +2023,24 @@ fn a_line_under_another_underline_reads_as_it_did() {
     diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
+/// What is read for one edit can end where another edit ends: the tile
+/// that the other edit is in is read again too.
+#[test]
+fn a_tile_that_another_edit_is_in_is_read() {
+    let source = "P [id].\n\n[id]: /home\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let edits = [
+        Edit::replace(1, 1, "{.cls # anchor}"),
+        Edit::replace(9, 12, "\n"),
+    ];
+    let (after, diff) = session
+        .submit_edits(before.revision(), &edits)
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
 #[test]
 fn fenced_code_and_formula_line_tiles_and_borders() {
     let mut code_src = String::with_capacity(5_000 * 28 + 64);
