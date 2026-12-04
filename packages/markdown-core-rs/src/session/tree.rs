@@ -429,7 +429,6 @@ impl TileRecord {
     #[must_use]
     pub(crate) fn tail(&self) -> TileStats {
         TileStats::end(
-            self.exit_state.depth(),
             (self.tile_bytes, self.exit_state.ends_tile()),
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
@@ -635,7 +634,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
     let mut depth = entry;
     let mut waits: Vec<(usize, BodyRun)> = Vec::new();
     for item in items {
-        let mut piece = TileStats::of_item(depth, item);
+        let mut piece = TileStats::of_item(item);
         match item {
             TileItem::ItemStep {
                 item_depth,
@@ -649,7 +648,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
                     blank: *has_blank,
                 };
                 if item_depth + 1 == depth {
-                    piece = TileStats::of_body(depth, body);
+                    piece = TileStats::of_body(body);
                 } else {
                     waits.push((item_depth + 1, body));
                 }
@@ -659,7 +658,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
                 depth = depth.saturating_sub(1);
                 if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
                     let (_, body) = waits.swap_remove(at);
-                    piece = piece.combine(TileStats::of_body(depth, body));
+                    piece = piece.combine(TileStats::of_body(body));
                 }
             }
             TileItem::Node(_) => {}
@@ -687,25 +686,23 @@ impl TileStats {
             0
         };
         let entry = entry_state.depth();
-        let mut stats = TileStats::level(entry);
+        let mut stats = TileStats::level();
         for piece in pieces(entry, items) {
             stats = stats.combine(piece);
         }
         debug_assert_eq!(
-            usize::from(stats.exit_depth),
+            stats.balance.exit_from(entry),
             exit_state.depth(),
             "the items of a tile leave open what the tile leaves open"
         );
         // A row that is open where the tile starts and where it ends is
         // kept, as the containers around it are.
         debug_assert_eq!(
-            usize::from(stats.min_depth),
-            kept_depth + usize::from(entry_state.in_row() && exit_state.in_row()),
+            stats.balance.low_from(entry),
+            Some(kept_depth + usize::from(entry_state.in_row() && exit_state.in_row())),
             "the items of a tile close what the tile closes"
         );
-        let depth = exit_state.depth();
         stats.combine(TileStats::end(
-            depth,
             (tile_bytes, exit_state.ends_tile()),
             reach,
             tail_blank_quotes,
@@ -778,7 +775,7 @@ impl TileTree {
 
     #[must_use]
     pub fn ast_block_count(&self) -> usize {
-        self.stats().blocks_at(0).unwrap_or(0)
+        self.stats().blocks_from(0, 0).unwrap_or(0)
     }
 
     #[must_use]
@@ -856,7 +853,7 @@ impl TileTree {
     /// tile and the tile, in `O(log B)`.
     #[must_use]
     pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<TileRecord>)> {
-        let past = |scope: &TileStats| scope.blocks_at(0).is_some_and(|blocks| blocks > index);
+        let past = |scope: &TileStats| scope.blocks_from(0, 0).is_some_and(|blocks| blocks > index);
         if !past(&self.stats()) {
             return None;
         }
@@ -881,10 +878,32 @@ impl TileTree {
         let (spot, base, rec) = self.block_spot(index)?;
         let start = base + rec.rel_items.get(spot.item)?.start()?;
         let run = self.run_ahead(spot, |scope| {
-            scope.blocks_at(0).is_some_and(|blocks| blocks <= 1)
+            scope.blocks_from(0, 0).is_some_and(|blocks| blocks <= 1)
         });
         let end = run.stats.scope.end.map_or(start, |end| run.base + end);
         Some(Bounds::new(start, end.max(start)))
+    }
+
+    /// The depth at the item at `spot`: how many containers are open
+    /// before it. The depth where the tiles end, past the last of them.
+    pub(crate) fn depth_at(&self, spot: Spot) -> usize {
+        let Some((_, rec)) = self.tile_at(spot.tile) else {
+            return self
+                .piece_count()
+                .checked_sub(1)
+                .and_then(|last| self.tile_at(last))
+                .map_or(0, |(_, rec)| rec.exit_state.depth());
+        };
+        let entry = rec.entry_state.depth();
+        if spot.item == 0 {
+            return entry;
+        }
+        rec.pieces()
+            .iter()
+            .take(spot.item)
+            .fold(TileStats::level(), |all, piece| all.combine(*piece))
+            .balance
+            .exit_from(entry)
     }
 
     /// The longest stretch of items from the item at `from` on whose

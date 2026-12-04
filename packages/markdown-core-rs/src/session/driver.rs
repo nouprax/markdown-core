@@ -9,7 +9,7 @@ use crate::parser::ParseState;
 use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
-use crate::session::scope::TileStats;
+use crate::session::scope::{SpanRun, TileStats};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, OpenHead,
@@ -1892,38 +1892,53 @@ fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize,
             .and_then(|(_, rec)| prose_of(rec))
             .map_or(SpanEnds::default(), |prose| prose.ends)
     };
-    let none = |stats: &TileStats| stats.blocks_at(depth) == Some(0);
-    let level = |stats: &TileStats| usize::from(stats.min_depth) == depth;
+    // A stretch of the paragraph: lines of it, and what is in none of
+    // its scope's peers, as far as the lines sum up to what `fits` the
+    // loose ends `ends`.
+    let ahead = |from: Spot, fits: fn(&SpanRun, u32) -> bool, ends: u32| {
+        let entry = tree.depth_at(from);
+        tree.run_ahead(from, |stats| {
+            let low = stats.balance.low_from(entry);
+            stats.blocks_in(low, depth) == Some(0)
+                || (low == Some(depth) && fits(&stats.scope.span, ends))
+        })
+    };
+    let back = |before: Spot, fits: fn(&SpanRun, u32) -> bool, ends: u32| {
+        let exit = tree.depth_at(before);
+        tree.run_back(before, |stats| {
+            let low = stats.balance.low_to(exit);
+            stats.blocks_in(low, depth) == Some(0)
+                || (low == Some(depth) && fits(&stats.scope.span, ends))
+        })
+    };
     let (mut first, mut last) = (first, last);
     let mut ends = (first..=last).fold(SpanEnds::default(), |ends, tile| ends.with(ends_of(tile)));
     loop {
         let mut more = false;
         // The lines of the paragraph after these, and those before them.
-        let after = tree.run_ahead(
+        let after = ahead(
             Spot {
                 tile: last + 1,
                 item: 0,
             },
-            |stats| none(stats) || (level(stats) && stats.scope.span.lead_whole),
+            |span, _| span.lead_whole,
+            0,
         );
         let item = tree
             .tile_at(first)
             .and_then(|(_, rec)| prose_of(rec))
             .map_or(0, |prose| prose.item);
-        let before = tree.run_back(Spot { tile: first, item }, |stats| {
-            none(stats) || (level(stats) && stats.scope.span.tail_whole)
-        });
+        let before = back(Spot { tile: first, item }, |span, _| span.tail_whole, 0);
         // What a line before these offers and a line after them shows
         // ties those two, and these are between them.
         let across = before.stats.scope.span.tail & after.stats.scope.span.lead;
         let (offers, shows) = (ends.offers | across, ends.shows | across);
         // The last tile after these that shows what is opener.
-        let closer = tree.run_back(after.cut, |stats| {
-            none(stats)
-                || (level(stats)
-                    && stats.scope.span.lead_whole
-                    && stats.scope.span.lead & offers == 0)
-        });
+        let closer = back(
+            after.cut,
+            |span, offers| span.lead_whole && span.lead & offers == 0,
+            offers,
+        );
         if let Some(tile) = closer
             .stop
             .map(|(spot, _)| spot.tile)
@@ -1936,12 +1951,11 @@ fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize,
             more = true;
         }
         // The first tile before these that offers what is closer.
-        let opener = tree.run_ahead(before.cut, |stats| {
-            none(stats)
-                || (level(stats)
-                    && stats.scope.span.tail_whole
-                    && stats.scope.span.tail & shows == 0)
-        });
+        let opener = ahead(
+            before.cut,
+            |span, shows| span.tail_whole && span.tail & shows == 0,
+            shows,
+        );
         if let Some(tile) = opener
             .stop
             .map(|(spot, _)| spot.tile)

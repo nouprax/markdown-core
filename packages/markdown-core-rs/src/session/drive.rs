@@ -392,10 +392,6 @@ impl<'a, I> Level<'a, I> {
     }
 }
 
-fn narrow(index: usize) -> u16 {
-    u16::try_from(index).unwrap_or(u16::MAX)
-}
-
 fn narrow_wide(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -539,7 +535,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             .as_ref()
             .is_some_and(|run| match &run.whole {
                 Some((_, until)) => spot < *until,
-                None => run.fold.combine(piece).blocks_at(depth) == Some(1),
+                None => run.fold.combine(piece).blocks_from(depth, depth) == Some(1),
             });
         let mut starts = false;
         if fuses {
@@ -839,7 +835,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let start = frame.base + rel_start;
                 // The item ends before the blank lines that its list has
                 // after it.
-                let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
+                let end = end.unwrap_or_else(|| reader.item_end(frame.open));
                 let head = Head {
                     shown: shown(
                         Kind::ListItem {
@@ -863,7 +859,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let start = frame.base + rel_start;
                 // Whether the stretch has each cell of the row.
                 let whole = frame.local && end.is_some();
-                let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
+                let end = end.unwrap_or_else(|| reader.item_end(frame.open));
                 let head = Head {
                     shown: NodeHead {
                         offset: Some(frame.index),
@@ -919,7 +915,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             return;
         };
         let local = ended && run.whole.is_none();
-        let end = run.fold.scope_at(depth).and_then(|scope| scope.end);
+        let end = run
+            .fold
+            .scope_from(depth, depth)
+            .and_then(|scope| scope.end);
         for held in core::mem::take(&mut run.held) {
             let info = match &run.def {
                 Some(def) if local => Some(DefInfo {
@@ -972,7 +971,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         };
         let whole = match run.whole.take() {
             Some((whole, _)) => Some(whole),
-            None if ended => run.fold.scope_at(depth).and_then(|scope| {
+            None if ended => run.fold.scope_from(depth, depth).and_then(|scope| {
                 let start = run.base + run.item.start()?;
                 let end = scope.end.map_or(start, |end| run.base + end);
                 Some(Whole {
@@ -1255,7 +1254,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             let more = open
                 || self.levels[depth].run.as_ref().is_some_and(|run| {
                     run.fold
-                        .scope_at(depth)
+                        .scope_from(depth, depth)
                         .is_some_and(|scope| scope.last.can_fuse())
                 });
             self.flush(depth, !more);
@@ -1303,14 +1302,14 @@ pub(crate) struct Whole<'a> {
     pub anchor: Option<String>,
 }
 
-/// How the peers of the scope at `depth` in a stretch sort for a
-/// definition list: none when the stretch is all in one of them, and no
-/// answer when the scope ends in the stretch.
-fn sorts(scope: &TileStats, depth: usize) -> Option<DefRun> {
-    scope.blocks_at(depth)?;
+/// How the peers of the scope at `depth` in a stretch whose least depth
+/// is `low` sort for a definition list: none when the stretch is all in
+/// one of them, and no answer when the scope ends in the stretch.
+fn sorts(scope: &TileStats, low: Option<usize>, depth: usize) -> Option<DefRun> {
+    scope.blocks_in(low, depth)?;
     Some(
         scope
-            .scope_at(depth)
+            .scope_in(low, depth)
             .map(|scope| scope.defs)
             .unwrap_or_default(),
     )
@@ -1340,46 +1339,43 @@ impl<'a> Reader<'a> {
     /// The item that opened the container which is open at `depth` where
     /// `tile` starts.
     pub(crate) fn open_of(&self, tile: usize, depth: usize) -> Option<Spot> {
-        let level = narrow(depth);
-        let run = self
-            .tree
-            .run_back(Spot { tile, item: 0 }, |scope| scope.min_depth > level);
+        let before = Spot { tile, item: 0 };
+        let exit = self.tree.depth_at(before);
+        let run = self.tree.run_back(before, |scope| {
+            scope.balance.low_to(exit).is_some_and(|low| low > depth)
+        });
         run.stop.map(|(spot, _)| spot)
     }
 
-    /// The item that closes the container `open` opened in the scope at
-    /// `depth`.
-    fn close_of(&self, open: Spot, depth: usize) -> Option<Spot> {
-        let level = narrow(depth);
+    /// The item that closes the container `open` opened.
+    fn close_of(&self, open: Spot) -> Option<Spot> {
         let from = Spot {
             tile: open.tile,
             item: open.item + 1,
         };
-        let run = self.tree.run_ahead(from, |scope| scope.min_depth > level);
+        // What the container holds starts one level in.
+        let run = self.tree.run_ahead(from, |scope| scope.balance.closes == 0);
         run.stop.map(|(spot, _)| spot)
     }
 
     /// The peer in the scope at `depth` before item `item` of `tile`,
     /// which is in that scope: a node, or what opened a container.
     fn before(&self, tile: usize, item: usize, depth: usize) -> Option<Spot> {
+        let exit = self.tree.depth_at(Spot { tile, item });
         let run = self.tree.run_back(Spot { tile, item }, |scope| {
-            scope.blocks_at(depth) == Some(0)
+            scope.blocks_to(exit, depth) == Some(0)
         });
         let (found, piece) = run.stop?;
         piece
-            .scope_at(depth)
+            .scope_from(self.tree.depth_at(found), depth)
             .is_some_and(ScopeStats::has_peers)
             .then_some(found)
     }
 
-    /// Where the list item or the row that `open` opened in the scope at
-    /// `depth` ends: a list item, before the blank lines that its list has
+    /// Where the list item or the row that `open` opened ends: a list item, before the blank lines that its list has
     /// after it.
-    pub(crate) fn item_end(&self, open: Spot, depth: usize) -> usize {
-        match self
-            .close_of(open, depth)
-            .and_then(|close| self.item(close))
-        {
+    pub(crate) fn item_end(&self, open: Spot) -> usize {
+        match self.close_of(open).and_then(|close| self.item(close)) {
             Some((
                 stop,
                 TileItem::Close(
@@ -1396,21 +1392,31 @@ impl<'a> Reader<'a> {
     /// The run that the peer at `spot` of the scope at `depth` is a part
     /// of with the peers it fuses with, and the item after the run.
     pub(crate) fn peers(&self, spot: Spot, depth: usize) -> Option<(Whole<'a>, Spot)> {
-        let one = |scope: &TileStats| scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1);
         let past = Spot {
             tile: spot.tile,
             item: spot.item + 1,
         };
-        let lead = self.tree.run_back(past, one);
+        let exit = self.tree.depth_at(past);
+        let lead = self.tree.run_back(past, |scope| {
+            scope
+                .blocks_to(exit, depth)
+                .is_some_and(|blocks| blocks <= 1)
+        });
+        let entry = self.tree.depth_at(lead.cut);
         let (first, _) = self
             .tree
-            .run_ahead(lead.cut, |scope| scope.blocks_at(depth) == Some(0))
+            .run_ahead(lead.cut, |scope| scope.blocks_from(entry, depth) == Some(0))
             .stop?;
-        let run = self.tree.run_ahead(first, one);
-        let scope = *run.stats.scope_at(depth)?;
+        // The first of the run is a peer of the scope.
+        let run = self.tree.run_ahead(first, |scope| {
+            scope
+                .blocks_from(depth, depth)
+                .is_some_and(|blocks| blocks <= 1)
+        });
+        let scope = *run.stats.scope_from(depth, depth)?;
         let (base, item) = self.item(first)?;
         let start = base + item.start()?;
-        let open = run.stats.exit_depth > narrow(depth);
+        let open = run.stats.balance.opens > 0;
         let end = if open {
             self.end
         } else {
@@ -1470,31 +1476,36 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Where the last peer of the stretch `run` of the scope at `depth`
-    /// ends.
+    /// Where the last peer of the stretch `run` ends, which starts at a
+    /// peer of the scope at `depth`.
     fn run_end(&self, run: &crate::session::tree::Run, depth: usize) -> Option<usize> {
-        if run.stats.exit_depth > narrow(depth) {
+        if run.stats.balance.exit_from(depth) > depth {
             return Some(self.end);
         }
-        let end = run.stats.scope_at(depth)?.end?;
+        let end = run.stats.scope_from(depth, depth)?.end?;
         Some(run.base + end)
     }
 
     /// The definition that the peer at `spot`, a definition or one more
     /// body of one, is in.
     pub(crate) fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
+        // The peer and the term are of the scope: a stretch that ends at
+        // the one, or starts at the other, is at its depth there.
         let bodies_of = |scope: &TileStats| {
-            sorts(scope, depth).is_some_and(|run| run.terms == 0 && run.others == 0)
+            sorts(scope, scope.balance.low_to(depth), depth)
+                .is_some_and(|run| run.terms == 0 && run.others == 0)
         };
         let one = |scope: &TileStats| {
-            sorts(scope, depth).is_some_and(|run| run.terms <= 1 && run.others == 0)
+            sorts(scope, scope.balance.low_from(depth), depth)
+                .is_some_and(|run| run.terms <= 1 && run.others == 0)
         };
         let (term, between) = match self.def_sort(spot)? {
             DefSort::Term { .. } => (spot, None),
             DefSort::Peer => {
                 let run = self.tree.run_back(spot, bodies_of);
                 let (term, _) = run.stop?;
-                (term, Some(sorts(&run.stats, depth)?.bodies))
+                let low = run.stats.balance.low_to(depth);
+                (term, Some(sorts(&run.stats, low, depth)?.bodies))
             }
         };
         let DefSort::Term { start, compact } = self.def_sort(term)? else {
