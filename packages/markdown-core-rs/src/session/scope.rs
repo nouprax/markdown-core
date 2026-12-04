@@ -507,11 +507,9 @@ impl Balance {
 
 /// What the pieces of a stretch are cut as and read as, each by its own
 /// and in order: two stretches with one seal have pieces of the same
-/// sizes, and with the same marks ([`TileRecord::mark`]). A sum of the
-/// pieces, each times a power of one base, modulo a prime: so the seal of
-/// a stretch is that of its first part and that of the rest.
-///
-/// [`TileRecord::mark`]: crate::session::tree::TileRecord::mark
+/// sizes, and with the same marks. A sum of the pieces, each times a
+/// power of one base, modulo a prime: so the seal of a stretch is that of
+/// its first part and that of the rest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Seal {
     /// The sizes of the pieces.
