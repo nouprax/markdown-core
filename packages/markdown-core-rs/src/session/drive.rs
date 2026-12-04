@@ -121,6 +121,9 @@ pub(crate) struct Head {
     /// How much of the nodes it holds in the stretch are its title, label,
     /// term or head: the first ones.
     pub lead: usize,
+    /// Whether all of it is in the stretch, and it is a node of one tile:
+    /// a row, or lines of a paragraph, that pieces of that tile hold.
+    pub whole: bool,
 }
 
 /// What takes the containers of a walk.
@@ -166,104 +169,115 @@ impl ScopeSink for AstSink {
     }
 
     fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
-        let (Kind::Text { literal: value }, Kind::Text { literal: more }) =
-            (&mut last.kind, &rel.kind)
-        else {
-            return false;
-        };
-        value.push_str(more);
-        last.span.end = base + rel.span.end;
-        true
+        fuse_text(last, rel, base)
     }
 
-    fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
-        let rest = items.split_off(head.lead.min(items.len()));
-        let kind = match head.shown.props {
-            ContainerProps::Callout { variant, collapsed } => Kind::Callout {
-                variant,
-                collapsed,
-                title: (!items.is_empty()).then_some(items),
-                content: rest,
-            },
-            ContainerProps::List {
-                flavor,
-                start,
-                delimiter,
-                tight,
-            } => Kind::List {
-                flavor,
-                start,
-                delimiter,
-                tight,
-                items: rest,
-            },
-            ContainerProps::ListItem { status } => Kind::ListItem {
-                status,
-                content: rest,
-            },
-            ContainerProps::Table { columns } => Kind::Table {
-                columns: columns.to_vec(),
-                head: items,
-                content: rest,
-            },
-            ContainerProps::TableRow { .. } => Kind::TableRow { cells: rest },
-            ContainerProps::CodeBlock {
-                info,
-                language,
-                fenced,
-                closed,
-            } => Kind::CodeBlock {
-                info,
-                language,
-                literal: head.literal.unwrap_or_default(),
-                fenced,
-                closed,
-            },
-            ContainerProps::FormulaBlock => Kind::FormulaBlock {
-                literal: head
-                    .literal
-                    .unwrap_or_default()
-                    .trim_matches(BLOCK_WHITESPACE)
-                    .to_string(),
-            },
-            ContainerProps::Paragraph => Kind::Paragraph { content: rest },
-            ContainerProps::Heading { level } => Kind::Heading {
-                level,
-                content: rest,
-            },
-            ContainerProps::Footnote { label } => Kind::Footnote {
-                label,
-                content: rest,
-            },
-            ContainerProps::Directive { name } => Kind::DirectiveBlock {
-                name,
-                label: items.pop().map(Box::new),
-                content: rest,
-            },
-            ContainerProps::DefinitionList => Kind::DefinitionList { definitions: rest },
-            ContainerProps::Definition {
-                compact,
-                body_index: 0,
-            } => Kind::Definition {
-                term: items,
-                bodies: vec![rest],
-                compact,
-            },
-            ContainerProps::Definition { .. } => {
-                // One more `: ` of the definition before it.
-                if let Some(Kind::Definition { bodies, .. }) =
-                    out.last_mut().map(|node| &mut node.kind)
-                {
-                    bodies.push(rest);
-                }
-                return;
-            }
-        };
-        let mut node = Node::new(kind, head.bounds);
-        node.anchor = head.shown.anchor;
-        node.attributes = head.shown.attributes;
-        out.push(node);
+    fn push_peer(&mut self, head: Head, items: Vec<Node>, out: &mut Vec<Node>) {
+        push_node(head, items, out);
     }
+}
+
+/// Take the text `rel` of a piece that starts at `base` into `last`, the
+/// text before it: tells whether both are text.
+pub(crate) fn fuse_text(last: &mut Node, rel: &Node, base: usize) -> bool {
+    let (Kind::Text { literal: value }, Kind::Text { literal: more }) = (&mut last.kind, &rel.kind)
+    else {
+        return false;
+    };
+    value.push_str(more);
+    last.span.end = base + rel.span.end;
+    true
+}
+
+/// The node that the container `head` is with `items` in it: the nodes of
+/// its head first, then those of its content. It goes to `out`, the nodes
+/// of the scope it is in.
+pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
+    let rest = items.split_off(head.lead.min(items.len()));
+    let kind = match head.shown.props {
+        ContainerProps::Callout { variant, collapsed } => Kind::Callout {
+            variant,
+            collapsed,
+            title: (!items.is_empty()).then_some(items),
+            content: rest,
+        },
+        ContainerProps::List {
+            flavor,
+            start,
+            delimiter,
+            tight,
+        } => Kind::List {
+            flavor,
+            start,
+            delimiter,
+            tight,
+            items: rest,
+        },
+        ContainerProps::ListItem { status } => Kind::ListItem {
+            status,
+            content: rest,
+        },
+        ContainerProps::Table { columns } => Kind::Table {
+            columns: columns.to_vec(),
+            head: items,
+            content: rest,
+        },
+        ContainerProps::TableRow { .. } => Kind::TableRow { cells: rest },
+        ContainerProps::CodeBlock {
+            info,
+            language,
+            fenced,
+            closed,
+        } => Kind::CodeBlock {
+            info,
+            language,
+            literal: head.literal.unwrap_or_default(),
+            fenced,
+            closed,
+        },
+        ContainerProps::FormulaBlock => Kind::FormulaBlock {
+            literal: head
+                .literal
+                .unwrap_or_default()
+                .trim_matches(BLOCK_WHITESPACE)
+                .to_string(),
+        },
+        ContainerProps::Paragraph => Kind::Paragraph { content: rest },
+        ContainerProps::Heading { level } => Kind::Heading {
+            level,
+            content: rest,
+        },
+        ContainerProps::Footnote { label } => Kind::Footnote {
+            label,
+            content: rest,
+        },
+        ContainerProps::Directive { name } => Kind::DirectiveBlock {
+            name,
+            label: items.pop().map(Box::new),
+            content: rest,
+        },
+        ContainerProps::DefinitionList => Kind::DefinitionList { definitions: rest },
+        ContainerProps::Definition {
+            compact,
+            body_index: 0,
+        } => Kind::Definition {
+            term: items,
+            bodies: vec![rest],
+            compact,
+        },
+        ContainerProps::Definition { .. } => {
+            // One more `: ` of the definition before it.
+            if let Some(Kind::Definition { bodies, .. }) = out.last_mut().map(|node| &mut node.kind)
+            {
+                bodies.push(rest);
+            }
+            return;
+        }
+    };
+    let mut node = Node::new(kind, head.bounds);
+    node.anchor = head.shown.anchor;
+    node.attributes = head.shown.attributes;
+    out.push(node);
 }
 
 /// A container that is open in the walk.
@@ -319,6 +333,10 @@ struct Run<'a, I> {
     literal: Option<String>,
     /// The last lines of it in the stretch, when it is a paragraph.
     tail: Option<&'a Node>,
+    /// Whether the stretch has its first line and its last, when it is a
+    /// paragraph: none is before its first lines here, and none after its
+    /// last.
+    ends: (bool, bool),
     def: Option<Def>,
     held: Vec<Held<I>>,
     /// How much of `items` are of the head of the node: the first ones.
@@ -341,6 +359,7 @@ impl<'a, I> Run<'a, I> {
             anchor: None,
             literal: None,
             tail: None,
+            ends: (false, false),
             def: None,
             held: vec![],
             lead: 0,
@@ -728,7 +747,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 *cursor = (*cursor).max(end);
                 run.stretch(start, end);
             }
-            TileNode::Prose { node, seam, .. } => {
+            TileNode::Prose {
+                node,
+                seam,
+                resumed,
+                open,
+                ..
+            } => {
                 // Each line ends with the node of its line ending: no
                 // node of the paragraph has lines in two tiles.
                 let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
@@ -750,6 +775,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 }
                 *cursor = (*cursor).max(base + node.span.end);
                 run.stretch(base + node.span.start, base + node.span.end);
+                if run.tail.is_none() {
+                    run.ends.0 = !*resumed;
+                }
+                run.ends.1 = !*open;
                 run.tail = Some(node);
             }
             TileNode::AnchorLine {
@@ -841,6 +870,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     sealed: false,
                     literal: None,
                     lead: 0,
+                    whole: false,
                 };
                 self.sink.push_peer(head, level.items, &mut run.items);
             }
@@ -865,6 +895,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     sealed: false,
                     literal: None,
                     lead: 0,
+                    whole,
                 };
                 // The head row is the head of its table.
                 if columns.is_some() {
@@ -935,6 +966,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 sealed: false,
                 literal: None,
                 lead: held.heads.map_or(0, |heads| heads as usize),
+                whole: false,
             };
             self.sink.push_peer(head, held.items, &mut run.items);
         }
@@ -974,6 +1006,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let local = whole.first.tile >= self.first;
         let start = whole.bounds.start;
         let scope = whole.scope;
+        let prose = local && matches!(whole.item, TileItem::Node(TileNode::Prose { .. }));
         let (props, anchor, attributes, frame, heads) = match whole.item {
             TileItem::Node(TileNode::Block(_)) if local => {
                 // A complete node: a block identifier line after it gives
@@ -1207,6 +1240,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             sealed: scope.sealed,
             literal: run.literal,
             lead: run.lead.max(if local { heads } else { 0 }),
+            whole: prose && run.ends == (true, true),
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -1539,20 +1573,24 @@ impl ScopeSink for PathSink {
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<usize>, out: &mut Vec<usize>) {
-        self.heads.push(head);
-        out.append(&mut items);
+        if head.whole {
+            out.push(head.bounds.start);
+        } else {
+            self.heads.push(head);
+            out.append(&mut items);
+        }
     }
 }
 
 impl Reader<'_> {
     /// What `tile` reads of the containers around it: no node is made.
     pub(crate) fn around(&self, tile: usize) -> Option<Around> {
-        self.tree.tile_at(tile)?;
+        let pieces = self.tree.tile_pieces(tile)?;
         let mut sink = PathSink {
             heads: vec![],
             names: vec![],
         };
-        let (metadata, content) = ScopeDriver::run(self, tile..tile + 1, &mut sink);
+        let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
         let PathSink { mut heads, names } = sink;
         heads.reverse();
         let lead = usize::from(metadata.is_some());

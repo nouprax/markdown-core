@@ -299,8 +299,11 @@ impl Snapshot {
     /// The index of the tile of `owner`, in `O(log B)`.
     pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize> {
         let order = self.state.relations.owner_order(owner)?;
-        let (tile, _, rec) = self.state.tree.tile_at_order_key(order)?;
-        (rec.owner_id == owner).then_some(tile)
+        let tree = &self.state.tree;
+        let (piece, _, rec) = tree.tile_at_order_key(order)?;
+        let tile = tree.tile_of(piece)?;
+        // A tile is of the owner of its first piece.
+        (rec.owner_id == owner && tree.tile_pieces(tile)?.start == piece).then_some(tile)
     }
 
     /// The tile that holds byte `offset`, in `O(log B)`: the last tile for
@@ -310,8 +313,14 @@ impl Snapshot {
         if offset > self.len_bytes() {
             return None;
         }
-        let (tile, _, _) = self.state.tree.tile_at_byte(offset)?;
-        Some(tile.min(self.tile_count().checked_sub(1)?))
+        let (piece, _, _) = self.state.tree.tile_at_byte(offset)?;
+        let last = self.tile_count().checked_sub(1)?;
+        Some(
+            self.state
+                .tree
+                .tile_of(piece)
+                .map_or(last, |tile| tile.min(last)),
+        )
     }
 
     /// What tile `tile` adds to the document: its complete nodes, and the
@@ -357,11 +366,8 @@ impl Snapshot {
 
     /// Ordered syntax tile owner IDs in this snapshot.
     pub fn block_owners(&self) -> Vec<OwnerId> {
-        self.state
-            .tree
-            .iter_tiles()
-            .into_iter()
-            .map(|(_, r)| r.owner_id)
+        (0..self.tile_count())
+            .filter_map(|tile| self.tile_owner_at(tile))
             .collect()
     }
 
@@ -370,28 +376,48 @@ impl Snapshot {
         self.state.tree.tile_count()
     }
 
+    /// How many pieces the tiles are kept as: a long line is kept in more
+    /// than one, and each is read again by its own.
+    #[doc(hidden)]
+    pub fn piece_count(&self) -> usize {
+        self.state.tree.piece_count()
+    }
+
+    /// Where piece `piece` is, in absolute UTF-8 bytes.
+    #[doc(hidden)]
+    pub fn piece_bounds_at(&self, piece: usize) -> Option<Bounds> {
+        let (start, rec) = self.state.tree.tile_at(piece)?;
+        Some(Bounds::new(start, start + rec.tile_bytes))
+    }
+
     /// Absolute UTF-8 byte [`Bounds`] of syntax tile `tile_index`, computed in `O(log B)`.
     pub fn tile_bounds_at(&self, tile_index: usize) -> Option<Bounds> {
-        let (tile_start, rec) = self.state.tree.tile_at(tile_index)?;
-        Some(Bounds::new(tile_start, tile_start + rec.tile_bytes))
+        let tree = &self.state.tree;
+        let pieces = tree.tile_pieces(tile_index)?;
+        let (start, _) = tree.tile_at(pieces.start)?;
+        let (last, rec) = tree.tile_at(pieces.end - 1)?;
+        Some(Bounds::new(start, last + rec.tile_bytes))
     }
 
     /// Owner of syntax tile `tile_index`, in `O(log B)`: the inverse of
     /// [`Snapshot::tile_index_of`].
     pub fn tile_owner_at(&self, tile_index: usize) -> Option<OwnerId> {
-        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        let first = self.state.tree.tile_pieces(tile_index)?.start;
+        let (_, rec) = self.state.tree.tile_at(first)?;
         Some(rec.owner_id)
     }
 
     /// Shared allocation address of syntax tile `tile_index` in `O(log B)`.
     pub fn shared_tile_addr(&self, tile_index: usize) -> Option<usize> {
-        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        let first = self.state.tree.tile_pieces(tile_index)?.start;
+        let (_, rec) = self.state.tree.tile_at(first)?;
         Some(Arc::as_ptr(rec) as usize)
     }
 
     /// Shared allocation address of the first inline artifact of syntax tile `tile_index` in `O(log B)`.
     pub fn shared_tile_inline_addr(&self, tile_index: usize) -> Option<usize> {
-        let (_, rec) = self.state.tree.tile_at(tile_index)?;
+        let first = self.state.tree.tile_pieces(tile_index)?.start;
+        let (_, rec) = self.state.tree.tile_at(first)?;
         rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
     }
 
@@ -454,7 +480,7 @@ impl Snapshot {
     /// Explicitly materialize the canonical [`Node`] AST (`O(n)` on-demand projection).
     pub fn materialize_ast(&self) -> Node {
         let reader = self.reader();
-        let tiles = 0..self.state.tree.tile_count();
+        let tiles = 0..self.state.tree.piece_count();
         let (metadata, content) = drive::ScopeDriver::run(&reader, tiles, &mut drive::AstSink);
         Node::new(
             Kind::Document {

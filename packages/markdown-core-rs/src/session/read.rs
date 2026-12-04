@@ -8,10 +8,11 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver, ScopeSink,
+    fuse_text, push_node, set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver,
+    ScopeSink,
 };
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::{clone_shifted, TileItem, TileNode, TileRecord};
+use crate::session::tree::{clone_shifted, Leaf};
 use crate::session::{SessionError, Unit};
 
 /// Borrowed, read-only access to the text of one snapshot, with every unit
@@ -217,10 +218,6 @@ pub struct TileNodes {
     pub nodes: Vec<Node>,
     /// The share this tile holds of a fenced block.
     pub piece: Option<LeafPiece>,
-    /// Whether the first node is text that goes on the text that ends the
-    /// tile before this: the tile starts in a line, and the two are one
-    /// text of the document.
-    pub fused: bool,
 }
 
 /// The lines one tile holds of a fenced code or formula block.
@@ -253,9 +250,17 @@ impl ScopeSink for TileSink {
         }
     }
 
+    fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
+        fuse_text(last, rel, base)
+    }
+
     fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
-        self.heads.push(head);
-        out.append(&mut items);
+        if head.whole {
+            push_node(head, items, out);
+        } else {
+            self.heads.push(head);
+            out.append(&mut items);
+        }
     }
 }
 
@@ -265,7 +270,6 @@ pub(crate) struct Plan {
     heads: Vec<Head>,
     nodes: Vec<Node>,
     piece: Option<LeafPiece>,
-    fused: bool,
 }
 
 impl Plan {
@@ -276,7 +280,6 @@ impl Plan {
             path: self.heads.into_iter().map(|head| head.shown).collect(),
             nodes: self.nodes,
             piece: self.piece,
-            fused: self.fused,
         }
     }
 }
@@ -297,9 +300,16 @@ impl Reader<'_> {
 
     /// The nodes and containers of `tile`.
     pub(crate) fn plan(&self, tile: usize) -> Option<Plan> {
-        let (base, rec) = self.tree.tile_at(tile)?;
+        let pieces = self.tree.tile_pieces(tile)?;
+        let (base, _) = self.tree.tile_at(pieces.start)?;
+        let bytes: usize = self
+            .tree
+            .records(pieces.start)
+            .take(pieces.len())
+            .map(|rec| rec.tile_bytes)
+            .sum();
         let mut sink = TileSink { heads: vec![] };
-        let (metadata, content) = ScopeDriver::run(self, tile..tile + 1, &mut sink);
+        let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
         // The containers came innermost first.
         let mut heads = sink.heads;
         heads.reverse();
@@ -313,36 +323,12 @@ impl Reader<'_> {
         });
         set_openers(&mut heads, |at| nodes.get(at).map(|node| node.span.start));
         Some(Plan {
-            bounds: Bounds::new(base, base + rec.tile_bytes),
+            bounds: Bounds::new(base, base + bytes),
             heads,
             nodes,
             piece,
-            fused: fused(rec),
         })
     }
-}
-
-/// Whether the tile of `rec` starts with text that goes on the text before
-/// it. A tile ends in a line after text alone, so text goes before one
-/// that starts in a line.
-fn fused(rec: &TileRecord) -> bool {
-    let first = rec.rel_items.iter().find_map(|item| match item {
-        TileItem::Node(node) => Some(node),
-        _ => None,
-    });
-    let Some(TileNode::Prose {
-        node, seam: true, ..
-    }) = first
-    else {
-        return false;
-    };
-    let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind else {
-        return false;
-    };
-    matches!(
-        content.first().map(|node| &node.kind),
-        Some(Kind::Text { .. })
-    )
 }
 
 /// A node of the forest of a tile: its span, the ordinal after its last
@@ -368,12 +354,91 @@ fn mark(role: MarkRole, state: MarkState, partner: Option<Partner>) -> Class {
 }
 
 impl Reader<'_> {
+    /// The leaf events of `tile`, in source order: those of each of its
+    /// pieces, with text that a piece ends in and the next goes on with as
+    /// one leaf.
+    fn leaves(&self, tile: usize) -> Option<Vec<Leaf>> {
+        let pieces = self.tree.tile_pieces(tile)?;
+        let (mut base, _) = self.tree.tile_at(pieces.start)?;
+        let mut list: Vec<Leaf> = vec![];
+        let mut units = 0;
+        for rec in self.tree.records(pieces.start).take(pieces.len()) {
+            let seam = list.len();
+            rec.leaves(base, &mut units, &mut list);
+            base += rec.tile_bytes;
+            if seam == 0 || seam == list.len() {
+                continue;
+            }
+            let (before, after) = (&list[seam - 1], &list[seam]);
+            let plain = matches!(after.name.sort(), Sort::Content | Sort::Space);
+            if plain
+                && before.name == after.name
+                && before.block == after.block
+                && before.bounds.end == after.bounds.start
+                && after.unit == 0
+                && before.unit == 0
+            {
+                list[seam - 1].bounds.end = after.bounds.end;
+                list.remove(seam);
+            }
+        }
+        Some(list)
+    }
+
+    /// Whether `tile` reads by its own as the tile at `at` of `other` does,
+    /// however each is cut in pieces: its nodes, its share of a fenced
+    /// block and its leaves, each from where its tile starts.
+    pub(crate) fn reads_as(&self, tile: usize, other: &Reader<'_>, at: usize) -> bool {
+        let (Some(one), Some(two)) = (self.plan(tile), other.plan(at)) else {
+            return false;
+        };
+        let (Some(left), Some(right)) = (self.leaves(tile), other.leaves(at)) else {
+            return false;
+        };
+        let (from, to) = (one.bounds.start, two.bounds.start);
+        let share = |plan: &Plan, base: usize| {
+            plan.piece.as_ref().map(|piece| {
+                (
+                    piece.bounds.start - base,
+                    piece.bounds.end - base,
+                    piece.literal.clone(),
+                )
+            })
+        };
+        let leaf = |leaf: &Leaf, base: usize| {
+            (
+                leaf.bounds.start - base,
+                leaf.bounds.end - base,
+                leaf.name,
+                leaf.unit,
+                leaf.block,
+                leaf.fence,
+                leaf.frames,
+            )
+        };
+        // The nodes of the tile that starts first are moved to the other.
+        let moved = |nodes: &[Node], shift: usize| -> Vec<Node> {
+            nodes
+                .iter()
+                .map(|node| clone_shifted(node, shift).0)
+                .collect()
+        };
+        one.bounds.end - from == two.bounds.end - to
+            && share(&one, from) == share(&two, to)
+            && left.len() == right.len()
+            && left
+                .iter()
+                .zip(&right)
+                .all(|(one, two)| leaf(one, from) == leaf(two, to))
+            && moved(&one.nodes, to.saturating_sub(from))
+                == moved(&two.nodes, from.saturating_sub(to))
+    }
+
     /// The plan and the tokens of `tile`.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn read(&self, tile: usize) -> Option<(Plan, Vec<Token>)> {
         let plan = self.plan(tile)?;
-        let (base, rec) = self.tree.tile_at(tile)?;
-        let list = rec.leaves(base);
+        let list = self.leaves(tile)?;
 
         // The forest in pre-order.
         let mut flat: Vec<Flat> = vec![];
@@ -615,7 +680,8 @@ impl Reader<'_> {
                     MarkRole::Close => head.bounds.start,
                     MarkRole::Inner => return None,
                 };
-                let (other, _, _) = self.tree.tile_at_byte(at)?;
+                let (piece, _, _) = self.tree.tile_at_byte(at)?;
+                let other = self.tree.tile_of(piece)?;
                 let (far, list) = self.read(other)?;
                 let sort = core::mem::discriminant(&head.shown.props);
                 list.iter()

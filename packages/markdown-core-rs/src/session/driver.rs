@@ -346,22 +346,46 @@ impl<'a> Half<'a> {
         }
     }
 
-    fn index_of(&self, owner: OwnerId) -> Option<usize> {
+    /// The piece of `owner`, and where it is.
+    fn piece(&self, owner: OwnerId) -> Option<(usize, Bounds)> {
         let order = self.state.relations.owner_order(owner)?;
-        let (tile, _, rec) = self.state.tree.tile_at_order_key(order)?;
-        (rec.owner_id == owner).then_some(tile)
+        let (piece, start, rec) = self.state.tree.tile_at_order_key(order)?;
+        (rec.owner_id == owner).then(|| (piece, Bounds::new(start, start + rec.tile_bytes)))
     }
 
-    fn record(&self, tile: usize) -> Option<(Bounds, &'a Arc<TileRecord>)> {
-        let (start, rec) = self.state.tree.tile_at(tile)?;
-        Some((Bounds::new(start, start + rec.tile_bytes), rec))
+    fn piece_of(&self, owner: OwnerId) -> Option<Bounds> {
+        self.piece(owner).map(|(_, bounds)| bounds)
+    }
+
+    /// The tile that the piece of `owner` is of.
+    fn tile_with(&self, owner: OwnerId) -> Option<usize> {
+        let (piece, _) = self.piece(owner)?;
+        self.state.tree.tile_of(piece)
+    }
+
+    /// The tile of `owner`: the one whose first piece is of it.
+    fn index_of(&self, owner: OwnerId) -> Option<usize> {
+        let tile = self.tile_with(owner)?;
+        let (_, part) = self.record(tile)?;
+        (part.owner() == owner).then_some(tile)
+    }
+
+    fn record(&self, tile: usize) -> Option<(Bounds, Part<'a>)> {
+        let tree = &self.state.tree;
+        let pieces = tree.tile_pieces(tile)?;
+        let (start, _) = tree.tile_at(pieces.start)?;
+        let list: Vec<&'a Arc<TileRecord>> =
+            tree.records(pieces.start).take(pieces.len()).collect();
+        let bytes: usize = list.iter().map(|rec| rec.tile_bytes).sum();
+        Some((Bounds::new(start, start + bytes), Part(list)))
     }
 
     /// The tile that holds the byte at `offset`.
     fn tile_at(&self, offset: usize) -> Option<usize> {
-        let last = self.state.tree.tile_count().checked_sub(1)?;
-        let (tile, _, _) = self.state.tree.tile_at_byte(offset)?;
-        Some(tile.min(last))
+        let tree = &self.state.tree;
+        let last = tree.tile_count().checked_sub(1)?;
+        let (piece, _, _) = tree.tile_at_byte(offset)?;
+        Some(tree.tile_of(piece).map_or(last, |tile| tile.min(last)))
     }
 
     /// Whether the tile at `tile` is in the container at `bounds`.
@@ -374,20 +398,50 @@ impl<'a> Half<'a> {
     /// Whether the tile has an identifier line, which gives its identifier
     /// to what is before it.
     fn names(&self, tile: usize) -> bool {
-        self.state.tree.tile_at(tile).is_some_and(|(_, rec)| {
-            rec.rel_items
-                .iter()
-                .any(|item| matches!(item, TileItem::Node(TileNode::AnchorLine { .. })))
+        self.record(tile).is_some_and(|(_, part)| {
+            part.0.iter().any(|rec| {
+                rec.rel_items
+                    .iter()
+                    .any(|item| matches!(item, TileItem::Node(TileNode::AnchorLine { .. })))
+            })
         })
     }
 
     /// The definitions that the hosts of `tile` probed.
     fn probes(&self, tile: usize, into: &mut BTreeSet<DefKey>) {
-        if let Some((_, rec)) = self.state.tree.tile_at(tile) {
-            for host in &rec.hosts {
+        if let Some((_, part)) = self.record(tile) {
+            for host in part.0.iter().flat_map(|rec| &rec.hosts) {
                 into.extend(host.data.probed_defs.iter().cloned());
             }
         }
+    }
+}
+
+/// The pieces of one tile, in order.
+struct Part<'a>(Vec<&'a Arc<TileRecord>>);
+
+impl Part<'_> {
+    /// Whose the tile is: its first piece tells.
+    fn owner(&self) -> OwnerId {
+        self.0[0].owner_id
+    }
+
+    /// Whether the tile is cut as `other` is, and whether each piece then
+    /// reads by its own as the one of `other` does.
+    fn same(&self, other: &Self) -> (bool, bool) {
+        let cut = self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(one, two)| one.tile_bytes == two.tile_bytes);
+        let own = cut
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(one, two)| Arc::ptr_eq(one, two) || one.mark() == two.mark());
+        (cut, own)
     }
 }
 
@@ -430,7 +484,12 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
     let (Some(before), Some(after)) = (old.reader.around(was), new.reader.around(now)) else {
         return causes;
     };
-    let own = Arc::ptr_eq(left, other) || left.mark() == other.mark();
+    // Two tiles that are cut otherwise are told apart by what they read
+    // as: the pieces are not of what a tile is.
+    let own = match left.same(&other) {
+        (true, own) => own,
+        (false, _) => old.reader.reads_as(was, &new.reader, now),
+    };
     let pairs = || before.heads.iter().zip(&after.heads);
     // A head is another where it starts otherwise in the tile.
     let opener = |head: &Head, base: usize| {
@@ -582,7 +641,7 @@ impl Finder<'_> {
             self.other_now.insert(now);
         }
         self.list(TileDelta {
-            owner: rec.owner_id,
+            owner: rec.owner(),
             old: Some(from),
             new: Some(to),
             causes,
@@ -600,7 +659,7 @@ impl Finder<'_> {
     /// The tile at `tile` of a side on the other side, when it is on both.
     fn other(&self, fresh: bool, tile: usize) -> Option<(usize, usize)> {
         let (_, rec) = self.half(fresh).record(tile)?;
-        let far = self.half(!fresh).index_of(rec.owner_id)?;
+        let far = self.half(!fresh).index_of(rec.owner())?;
         Some(if fresh { (far, tile) } else { (tile, far) })
     }
 
@@ -705,20 +764,36 @@ fn altered_tiles(
         held: BTreeSet::new(),
         out: BTreeMap::new(),
     };
-    for (owner, bounds) in &effects.removed {
-        finder.lone(*owner, Some(*bounds), None);
-    }
-    for (owner, bounds) in &effects.inserted {
-        finder.lone(*owner, None, Some(*bounds));
-    }
-    for owner in effects
+    // The tiles that the pieces the transaction tells of are of.
+    let both = effects
         .replaced
         .iter()
         .map(|(owner, _, _)| owner)
-        .chain(effects.remote.iter().map(|(owner, _)| owner))
-    {
-        if let (Some(was), Some(now)) = (finder.old.index_of(*owner), finder.new.index_of(*owner)) {
-            finder.pair(was, now);
+        .chain(effects.remote.iter().map(|(owner, _)| owner));
+    let mut before: BTreeSet<usize> = BTreeSet::new();
+    let mut after: BTreeSet<usize> = BTreeSet::new();
+    for (owner, _) in &effects.removed {
+        before.extend(finder.old.tile_with(*owner));
+    }
+    for (owner, _) in &effects.inserted {
+        after.extend(finder.new.tile_with(*owner));
+    }
+    for owner in both {
+        before.extend(finder.old.tile_with(*owner));
+        after.extend(finder.new.tile_with(*owner));
+    }
+    // A tile is on both sides when its first piece is whose it was.
+    for (fresh, tiles) in [(false, before), (true, after)] {
+        for tile in tiles {
+            let Some((bounds, part)) = finder.half(fresh).record(tile) else {
+                continue;
+            };
+            let owner = part.owner();
+            match (finder.other(fresh, tile), fresh) {
+                (Some((was, now)), _) => finder.pair(was, now),
+                (None, true) => finder.lone(owner, None, Some(bounds)),
+                (None, false) => finder.lone(owner, Some(bounds), None),
+            }
         }
     }
     if kept {
@@ -817,7 +892,7 @@ fn transact(
         return (state, diff, counters);
     }
 
-    let old_tile_count = prior.tree.tile_count();
+    let old_tile_count = prior.tree.piece_count();
     if old_tile_count == 0 {
         let mut relations = RelationIndex::default();
         let (rebuilt, sub_counters) = rebuild_all_on_text(
@@ -874,7 +949,7 @@ fn replace_tiles(
     counters: &mut Counters,
 ) -> Pass {
     let new_len = new_text.len_bytes();
-    let old_tile_count = prior.tree.tile_count();
+    let old_tile_count = prior.tree.piece_count();
     let mut read: Vec<usize> = Vec::new();
     let mut stale: BTreeSet<usize> = BTreeSet::new();
 
@@ -1877,12 +1952,7 @@ impl Effects {
     /// the same text, did to the tiles of `prior`.
     fn then(&mut self, next: Effects, prior: &DriverState) {
         let prior = Half::new(prior);
-        let was = |owner: OwnerId| {
-            prior
-                .index_of(owner)
-                .and_then(|tile| prior.record(tile))
-                .map(|(bounds, _)| bounds)
-        };
+        let was = |owner: OwnerId| prior.piece_of(owner);
         for (owner, _) in next.removed {
             self.remote.retain(|(other, _)| *other != owner);
             if let Some(at) = self.inserted.iter().position(|(other, _)| *other == owner) {
@@ -2201,7 +2271,7 @@ fn build_rescan_windows(
     profile: &DialectProfile,
     counters: &mut Counters,
 ) -> Vec<RescanWindow> {
-    let tile_count = prior.tree.tile_count();
+    let tile_count = prior.tree.piece_count();
     let new_len = new_text.len_bytes();
     let mut raw_wins: Vec<RescanWindow> = Vec::with_capacity(pos_map.edits.len());
 

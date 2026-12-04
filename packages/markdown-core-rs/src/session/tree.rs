@@ -16,6 +16,7 @@ use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::tokenizer::{Container, FlowState, LinePos, RowSort, SpanEnds};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Active open container descriptor at a tile border.
@@ -132,6 +133,13 @@ impl CheckpointState {
                     ..
                 }
             )
+    }
+
+    /// Whether a tile ends here: a piece that ends in a line does not end
+    /// the tile of that line.
+    #[must_use]
+    pub fn ends_tile(&self) -> bool {
+        self.pos == LinePos::LineStart
     }
 
     /// How much cells of the row that is open here ended before.
@@ -400,16 +408,15 @@ impl TileRecord {
 
     /// The leaf events of the tile, which starts at `base`: those of its
     /// block and of each region of text in it, in source order.
-    #[must_use]
-    pub(crate) fn leaves(&self, base: usize) -> Vec<Leaf> {
-        let mut list = vec![];
-        let mut units = 0;
-        leaves(base, &self.block_events, true, &mut units, &mut list);
+    /// They go to `list`, after the leaves of the pieces before this one
+    /// in its tile, which hold `units` constructs.
+    pub(crate) fn leaves(&self, base: usize, units: &mut u32, list: &mut Vec<Leaf>) {
+        let from = list.len();
+        leaves(base, &self.block_events, true, units, list);
         for host in &self.hosts {
-            leaves(base, &host.data.sub_events, false, &mut units, &mut list);
+            leaves(base, &host.data.sub_events, false, units, list);
         }
-        list.sort_by_key(|leaf| leaf.bounds.start);
-        list
+        list[from..].sort_by_key(|leaf| leaf.bounds.start);
     }
 
     /// The summary of each of the items.
@@ -423,7 +430,7 @@ impl TileRecord {
     pub(crate) fn tail(&self) -> TileStats {
         TileStats::end(
             self.exit_state.depth(),
-            self.tile_bytes,
+            (self.tile_bytes, self.exit_state.ends_tile()),
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
         )
@@ -697,7 +704,12 @@ impl TileStats {
             "the items of a tile close what the tile closes"
         );
         let depth = exit_state.depth();
-        stats.combine(TileStats::end(depth, tile_bytes, reach, tail_blank_quotes))
+        stats.combine(TileStats::end(
+            depth,
+            (tile_bytes, exit_state.ends_tile()),
+            reach,
+            tail_blank_quotes,
+        ))
     }
 }
 
@@ -735,9 +747,33 @@ impl TileTree {
         self.tree.stats()
     }
 
+    /// How many pieces the tree has.
+    #[must_use]
+    pub fn piece_count(&self) -> usize {
+        self.tree.count()
+    }
+
+    /// How many tiles the pieces make: a tile is the pieces of its lines.
     #[must_use]
     pub fn tile_count(&self) -> usize {
-        self.tree.count()
+        self.stats().tiles
+    }
+
+    /// The pieces of tile `tile`: the first, and past the last (`O(log B)`).
+    #[must_use]
+    pub fn tile_pieces(&self, tile: usize) -> Option<Range<usize>> {
+        let last = self.tree.seek(|stats| stats.tiles > tile)?.index;
+        let first = match tile.checked_sub(1) {
+            Some(before) => self.tree.seek(|stats| stats.tiles > before)?.index + 1,
+            None => 0,
+        };
+        Some(first..last + 1)
+    }
+
+    /// The tile that piece `piece` is of (`O(log B)`).
+    #[must_use]
+    pub fn tile_of(&self, piece: usize) -> Option<usize> {
+        Some(self.tree.place(piece)?.before.tiles)
     }
 
     #[must_use]
@@ -779,7 +815,7 @@ impl TileTree {
     #[must_use]
     pub fn reach_tiles(&self, limit_tile: usize, mark_offset: usize) -> (Vec<usize>, usize) {
         let all = self.stats();
-        let cap = limit_tile.min(all.tiles);
+        let cap = limit_tile.min(all.pieces);
         if cap == 0 || all.max_reach == 0 || all.max_reach < mark_offset {
             return (Vec::new(), 1);
         }
@@ -916,7 +952,7 @@ impl TileTree {
         });
         let cut = stop.map_or(
             Spot {
-                tile: self.tile_count(),
+                tile: self.piece_count(),
                 item: 0,
             },
             |(spot, _)| spot,
@@ -936,7 +972,7 @@ impl TileTree {
     pub(crate) fn run_back(&self, before: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
         let mut stats = TileStats::default();
         let mut base = self.total_bytes();
-        let mut limit = self.tile_count();
+        let mut limit = self.piece_count();
         if let Some((start, rec)) = self.tile_at(before.tile) {
             base = start;
             limit = before.tile;
@@ -1034,7 +1070,7 @@ impl TileTree {
         end_tile: usize,
         out: &mut Vec<BlockPiece>,
     ) {
-        let limit = end_tile.min(self.tile_count());
+        let limit = end_tile.min(self.piece_count());
         if start_tile < limit {
             out.push(BlockPiece::Tiles(
                 self.tree.prefix(limit).suffix(start_tile),
@@ -1063,7 +1099,7 @@ impl TileTree {
     /// Iterate all `(tile_start_byte, &Arc<TileRecord>)` pairs in document order.
     #[must_use]
     pub fn iter_tiles(&self) -> Vec<(usize, &Arc<TileRecord>)> {
-        let mut out = Vec::with_capacity(self.tile_count());
+        let mut out = Vec::with_capacity(self.piece_count());
         let mut pos = 0usize;
         for rec in self.tree.items(0) {
             out.push((pos, rec));
@@ -1865,9 +1901,11 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.nodes([node]);
             }
             // The block whose lines these are is a container around
-            // the tile: what the tile holds is its content.
+            // the piece, or a node of its tile: what the piece holds is
+            // its content, from where to where.
             TileItem::Node(TileNode::Prose { node, .. }) => {
                 mark.word(13);
+                mark.bounds(node.span);
                 mark.nodes(node.owned());
             }
             TileItem::Node(TileNode::Definition(node)) => {
@@ -1962,6 +2000,8 @@ fn own_mark(rec: &TileRecord) -> u64 {
             }
         }
     }
-    mark.leaves(&rec.leaves(0));
+    let mut list = vec![];
+    rec.leaves(0, &mut 0, &mut list);
+    mark.leaves(&list);
     mark.0
 }

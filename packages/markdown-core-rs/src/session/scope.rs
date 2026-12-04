@@ -466,7 +466,10 @@ fn anchor_end(item: &TileItem) -> Option<usize> {
 pub struct TileStats {
     /// The bytes of the tiles that end in the stretch.
     pub bytes: usize,
-    /// How many tiles end in the stretch.
+    /// How many pieces end in the stretch.
+    pub pieces: usize,
+    /// How many of them end a tile: one is cut in a line, and the tile of
+    /// the line ends with the last piece of it.
     pub tiles: usize,
     /// How far a tile of the stretch read, from the start of the stretch:
     /// `0` when none read past its end.
@@ -544,12 +547,18 @@ impl TileStats {
     /// The summary of the end of a tile of `bytes` bytes, at `depth`, with
     /// no item: the tile read `reach` bytes from its start when it read
     /// past its end, and ended on a blank line of `quotes` quote markers
-    /// when it ended on one.
+    /// when it ended on one. `whole` tells that a tile ends with it.
     #[must_use]
-    pub fn end(depth: usize, bytes: usize, reach: usize, quotes: Option<u16>) -> Self {
+    pub fn end(
+        depth: usize,
+        (bytes, whole): (usize, bool),
+        reach: usize,
+        quotes: Option<u16>,
+    ) -> Self {
         Self {
             bytes,
-            tiles: 1,
+            pieces: 1,
+            tiles: usize::from(whole),
             max_reach: reach,
             last_tail_quotes: quotes,
             ..Self::level(depth)
@@ -590,6 +599,7 @@ impl TileStats {
         let shift = self.bytes;
         let mut out = Self {
             bytes: self.bytes + right.bytes,
+            pieces: self.pieces + right.pieces,
             tiles: self.tiles + right.tiles,
             max_reach: self.max_reach.max(if right.max_reach > 0 {
                 shift + right.max_reach
@@ -600,7 +610,7 @@ impl TileStats {
             entry_depth: self.entry_depth,
             exit_depth: right.exit_depth,
             min_depth: self.min_depth.min(right.min_depth),
-            last_tail_quotes: if right.tiles > 0 {
+            last_tail_quotes: if right.pieces > 0 {
                 right.last_tail_quotes
             } else {
                 self.last_tail_quotes
@@ -609,7 +619,7 @@ impl TileStats {
             first_anchor_end: self.first_anchor_end,
         };
         let (left, mut next) = (self.scope, right.scope.shifted(shift));
-        if self.tiles > 0 {
+        if self.pieces > 0 {
             // The tile before the identifier line's tile ends in `self`.
             if let LeftBorder::Anchor {
                 quotes,

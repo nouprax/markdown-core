@@ -2030,10 +2030,12 @@ fn a_wide_row_is_cut_at_cells_and_edited_in_place() {
     let mut session = Session::open(&src, DialectProfile::core()).expect("open");
     let first = session.snapshot();
     assert_eq!(first.block_count(), 1);
-    assert!(first.tile_count() >= 4 * (CELLS / 64));
-    for tile in 0..first.tile_count() {
-        let bounds = first.tile_bounds_at(tile).expect("tile");
-        assert!(bounds.end - bounds.start <= 1_024 + 16, "tile {tile}");
+    // Each row is one tile, kept in pieces.
+    assert_eq!(first.tile_count(), 4);
+    assert!(first.piece_count() >= 4 * (CELLS / 64));
+    for piece in 0..first.piece_count() {
+        let bounds = first.piece_bounds_at(piece).expect("piece");
+        assert!(bounds.end - bounds.start <= 1_024 + 16, "piece {piece}");
     }
     assert_eq!(first.materialize_ast(), baseline_parse(&src));
     checks::check_nodes(&src, &first);
