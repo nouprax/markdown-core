@@ -149,6 +149,12 @@ pub fn prepare_tile(
     if flow == FlowState::Paragraph {
         child.interrupt = true;
         tokenizer.document.open = true;
+        // The tile starts in a line of it: that line goes on.
+        if pos == LinePos::MidLine {
+            tokenizer.document.state = Some(State::Next(StateName::Flow(
+                crate::construct::flow::Step::BeforeContent,
+            )));
+        }
     }
     if let FlowState::Fence(fence) = flow {
         child.concrete = true;
@@ -523,6 +529,7 @@ pub fn finish_cut_tile(
     pos: LinePos,
 ) -> Subresult {
     tokenizer.runs_on = runs_on;
+    tokenizer.seams.1 = pos == LinePos::MidLine;
     if pos == LinePos::MidLine {
         // The flow of the last line ends where the tile does: what closes
         // there closes after it.

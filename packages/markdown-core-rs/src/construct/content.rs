@@ -27,7 +27,7 @@ use crate::construct::{definition, paragraph};
 use crate::event::{Content, Kind, Link, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
-use crate::subtokenize::{subtokenize, Subresult};
+use crate::subtokenize::{subtokenize_cut, Subresult};
 use crate::tokenizer::{FlowState, Tokenizer};
 
 /// Before a content chunk.
@@ -125,6 +125,8 @@ fn definition_after(tokenizer: &mut Tokenizer) -> State {
 /// `Content`s that span multiple lines.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Subresult {
     let mut index = 0;
+    // Where a tile cut the content in a line.
+    let cut = tokenizer.seams.1.then_some(tokenizer.point.index);
 
     // Content that goes on after the tile holds the line ending the next
     // line of it follows, as each line of it before does.
@@ -212,15 +214,17 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Subresult {
 
     tokenizer.map.consume(&mut tokenizer.events);
 
-    let mut result = subtokenize(
+    let mut result = subtokenize_cut(
         &mut tokenizer.events,
         tokenizer.parse_state,
         Some(&Content::Content),
+        cut,
     );
-    let mut prose = subtokenize(
+    let mut prose = subtokenize_cut(
         &mut tokenizer.events,
         tokenizer.parse_state,
         Some(&Content::Prose),
+        cut,
     );
     result.done &= prose.done;
     result.unsettled |= prose.unsettled;

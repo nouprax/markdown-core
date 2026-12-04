@@ -671,6 +671,10 @@ pub struct Tokenizer<'a> {
     /// Whether the content at the end of the tile goes on after it: its
     /// last line ending is in it, as the line endings before are.
     pub runs_on: bool,
+    /// Whether the text goes on before where it starts here, and after
+    /// where it ends here: a tile was cut in its line there, so that end
+    /// of it is no end of its line.
+    pub seams: (bool, bool),
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
@@ -737,6 +741,7 @@ impl<'a> Tokenizer<'a> {
             cell: false,
             flow: FlowState::Idle,
             runs_on: false,
+            seams: (false, false),
             resolvers: vec![],
         }
     }

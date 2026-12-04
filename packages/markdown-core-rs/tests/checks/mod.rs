@@ -147,6 +147,8 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
     );
     assert!(snapshot.tile_nodes(snapshot.tile_count()).is_none());
     assert!(snapshot.tile_tokens(snapshot.tile_count()).is_none());
+    // The parts that tiles hold of each text that is in more than one.
+    let mut texts: Vec<(usize, String)> = vec![];
     for (tile, owner) in owners.iter().copied().enumerate() {
         let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
         assert_eq!(
@@ -230,9 +232,31 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
         }
         assert!(roots.len() <= nodes.nodes.len(), "head nodes in {source:?}");
         roots.resize(nodes.nodes.len(), nodes.path.len().checked_sub(1));
-        for (node, root) in nodes.nodes.iter().zip(&roots) {
+        // Text that a tile ends in a line with goes on in the tile after:
+        // the two hold parts of one text.
+        let runs_on = snapshot
+            .tile_nodes(tile + 1)
+            .is_some_and(|after| after.fused);
+        for (at, (node, root)) in nodes.nodes.iter().zip(&roots).enumerate() {
             let outer = root.map_or(&document, |head| found[head]);
-            let inner = outer.owned().into_iter().find(|inner| *inner == node);
+            let part = (at == 0 && nodes.fused) || (at + 1 == nodes.nodes.len() && runs_on);
+            let inner = outer.owned().into_iter().find(|inner| {
+                if !part {
+                    return *inner == node;
+                }
+                matches!(
+                    (&inner.kind, &node.kind),
+                    (Kind::Text { .. }, Kind::Text { .. })
+                ) && inner.span.start <= node.span.start
+                    && node.span.end <= inner.span.end
+            });
+            if let (true, Some(inner), Kind::Text { literal }) = (part, inner, &node.kind) {
+                let whole = core::ptr::from_ref(inner) as usize;
+                match texts.last_mut() {
+                    Some((last, text)) if *last == whole => text.push_str(literal),
+                    _ => texts.push((whole, literal.clone())),
+                }
+            }
             assert!(
                 inner.is_some(),
                 "root {node:?} of tile {tile} is not in {:?} in {source:?}\n{document:#?}",
@@ -268,6 +292,16 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
         }
     }
     assert_eq!(at, source.len(), "tiles cover {source:?}");
+    for (whole, text) in texts {
+        let node = all
+            .iter()
+            .find(|node| core::ptr::from_ref(**node) as usize == whole)
+            .expect("expected a text");
+        assert!(
+            matches!(&node.kind, Kind::Text { literal } if *literal == text),
+            "parts {text:?} of {node:?} in {source:?}"
+        );
+    }
     for node in &all {
         assert!(
             seen.contains(&(core::ptr::from_ref(*node) as usize)),

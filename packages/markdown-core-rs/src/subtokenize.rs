@@ -82,6 +82,17 @@ pub fn subtokenize(
     parse_state: &ParseState,
     filter: Option<&Content>,
 ) -> Subresult {
+    subtokenize_cut(events, parse_state, filter, None)
+}
+
+/// [`subtokenize`], of events that a tile cut at `cut` in a line: content
+/// that ends there goes on after it.
+pub fn subtokenize_cut(
+    events: &mut Vec<Event>,
+    parse_state: &ParseState,
+    filter: Option<&Content>,
+    cut: Option<usize>,
+) -> Subresult {
     let mut map = EditMap::new();
     let mut index = 0;
     let mut value = Subresult {
@@ -105,6 +116,7 @@ pub fn subtokenize(
                 // Subtokenizer.
                 let mut tokenizer = Tokenizer::new(event.point.clone(), parse_state);
                 tokenizer.cell = link.content == Content::Cell;
+                tokenizer.seams.1 = cut.is_some_and(|cut| chain_end(events, index) == cut);
                 debug_assert!(
                     !matches!(link.content, Content::Flow),
                     "cannot use flow as subcontent yet"
@@ -141,6 +153,15 @@ pub fn subtokenize(
     map.consume(events);
 
     value
+}
+
+/// Where the last of the chunks linked from the one at `index` ends.
+fn chain_end(events: &[Event], index: usize) -> usize {
+    let mut last = index;
+    while let Some(next) = events[last].link.as_ref().and_then(|link| link.next) {
+        last = next;
+    }
+    events[last + 1].point.index
 }
 
 /// Pass the chunks linked from the one at `index` in `events`, in order, to

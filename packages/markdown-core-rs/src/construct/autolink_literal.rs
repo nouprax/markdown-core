@@ -137,7 +137,7 @@
 use crate::choice::Starts;
 use crate::event::{Event, Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 use crate::util::{
     char::after_index,
     character_reference::decode_at,
@@ -426,7 +426,11 @@ fn reach(tokenizer: &mut Tokenizer, start: usize, end: usize) -> State {
             tokenizer.consume();
             State::Next(StateName::AutolinkLiteral(Step::Escape { start, end }))
         }
-        Some(_) => {
+        Some(byte) => {
+            // With a label start in text before this, the `]` would end it.
+            if byte == b']' {
+                tokenizer.ends.shows |= SpanEnds::LABEL;
+            }
             tokenizer.consume();
             State::Next(StateName::AutolinkLiteral(Step::Reach { start, end }))
         }

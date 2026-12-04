@@ -102,7 +102,11 @@ fn inside(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None => {
             tokenizer.exit(Name::Data);
-            block_identifier::tail(tokenizer);
+            // A paragraph that a tile cut in a line goes on: what ends it
+            // is not here.
+            if !tokenizer.seams.1 {
+                block_identifier::tail(tokenizer);
+            }
             tokenizer.exit(Name::Paragraph);
             State::Ok
         }

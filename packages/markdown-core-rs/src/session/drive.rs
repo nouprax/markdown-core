@@ -135,6 +135,13 @@ pub(crate) trait ScopeSink {
     /// identifier `id`: the node then has `bounds`.
     fn name_node(&mut self, item: &mut Self::Item, id: &str, bounds: Bounds);
 
+    /// The node `rel` of a tile that starts at `base` is text that goes on
+    /// with `last`, the node before it, which a tile cut in a line: tells
+    /// whether `last` took it in, and else it is a node of its own.
+    fn fuse_text(&mut self, _last: &mut Self::Item, _rel: &Node, _base: usize) -> bool {
+        false
+    }
+
     /// The container `head` holds `items`: the nodes of its head first
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
     /// it is to the scope it is in goes to `out`.
@@ -156,6 +163,17 @@ impl ScopeSink for AstSink {
             item.anchor = Some(id.to_string());
             item.span = bounds;
         }
+    }
+
+    fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
+        let (Kind::Text { literal: value }, Kind::Text { literal: more }) =
+            (&mut last.kind, &rel.kind)
+        else {
+            return false;
+        };
+        value.push_str(more);
+        last.span.end = base + rel.span.end;
+        true
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
@@ -710,13 +728,23 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 *cursor = (*cursor).max(end);
                 run.stretch(start, end);
             }
-            TileNode::Prose { node, .. } => {
+            TileNode::Prose { node, seam, .. } => {
                 // Each line ends with the node of its line ending: no
                 // node of the paragraph has lines in two tiles.
                 let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
                 else {
                     return;
                 };
+                let mut content = content.iter();
+                // The first text of a tile that starts in a line is of
+                // one node with the last text before it.
+                if let (true, Some(last), Some(first)) =
+                    (*seam, run.items.last_mut(), content.as_slice().first())
+                {
+                    if sink.fuse_text(last, first, base) {
+                        content.next();
+                    }
+                }
                 for inner in content {
                     run.items.push(place(*sink, cursor, inner, base));
                 }

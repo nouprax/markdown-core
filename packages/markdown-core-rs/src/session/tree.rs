@@ -262,13 +262,16 @@ pub enum TileNode {
     /// Lines of a paragraph that has lines in other tiles: `node` is the
     /// paragraph of these lines alone, or the heading when an underline
     /// ends them. `resumed` tells that its content started before the
-    /// tile, and `open` that lines of it are after. `ends` are the loose
+    /// tile, and `open` that lines of it are after; `seam`, that the tile
+    /// starts in a line of it, so that the text here goes on with the text
+    /// before it. `ends` are the loose
     /// ends of the lines: what ties them to the lines in other tiles. They
     /// are those of the lines read as one and, in a tile that unites lines
     /// ([`TileRecord::united`]), those of each line read alone.
     Prose {
         node: Node,
         resumed: bool,
+        seam: bool,
         open: bool,
         ends: SpanEnds,
     },

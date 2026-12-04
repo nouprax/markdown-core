@@ -27,7 +27,7 @@ use crate::util::classes::normalize_label;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
 use crate::util::slice::label;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
@@ -40,6 +40,11 @@ const ROW_CELLS: usize = 64;
 /// A row of a table is cut after the first pipe that is this far in a tile
 /// of it: no tile of a row is much larger, but for a cell that is.
 const ROW_BYTES: usize = 1024;
+
+/// How far around a delimiter of a long line of a paragraph the line is
+/// looked at for a better one to cut it at: a tile of such a line has
+/// more than this much bytes, and about twice as much.
+const PROSE_SPAN: usize = 512;
 
 /// Hidden test-only fault switches used to prove tests catch broken invariants (Spec §7.2.G).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -54,6 +59,10 @@ pub struct FaultSwitch {
     /// when not `ROW_CELLS` and `ROW_BYTES`: no fault, but what a wide
     /// row does is then done by a narrow one.
     pub row_tile: Option<(usize, usize)>,
+    /// How far around a delimiter a line of a paragraph is looked at,
+    /// when not `PROSE_SPAN`: no fault, but what a long line does is then
+    /// done by a short one.
+    pub prose_span: Option<usize>,
 }
 
 /// Complete immutable state held inside a published [`crate::session::Snapshot`].
@@ -163,7 +172,7 @@ pub(crate) fn open_initial(
 }
 
 type ReusableMap<'a> =
-    BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>, &'a [Bounds])>;
+    BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>, &'a [Bounds], (bool, bool))>;
 
 /// Inputs to [`commit_transaction`].
 pub(crate) struct CommitInput<'a> {
@@ -1112,7 +1121,17 @@ fn replace_tiles(
                             let abs_new_end = abs_new_start + (abs_old.end - abs_old.start);
                             reusable_old_hosts.insert(
                                 (abs_new_start, abs_new_end, first_p.start, h.in_table_cell),
-                                (h.host_id, Arc::clone(&h.data), h.rel_pieces.as_slice()),
+                                (
+                                    h.host_id,
+                                    Arc::clone(&h.data),
+                                    h.rel_pieces.as_slice(),
+                                    host_seams(
+                                        seams(&o_rec.entry_state, &o_rec.exit_state),
+                                        &h.rel_pieces,
+                                        o_rec.tile_bytes,
+                                        h.in_table_cell,
+                                    ),
+                                ),
                             );
                         }
                     }
@@ -1184,8 +1203,15 @@ fn replace_tiles(
                         (rh.rel_pieces.first(), rh.rel_pieces.last())
                     {
                         // What was read of a host holds of it when each of
-                        // its pieces is where it was in its tile: a line of
-                        // it that starts elsewhere is another text.
+                        // its pieces is where it was in its tile, and the
+                        // tile is cut in its lines as it was: a line of it
+                        // that starts elsewhere is another text.
+                        let cut = host_seams(
+                            seams(&raw.entry_state, &raw.exit_state),
+                            &rh.rel_pieces,
+                            raw.tile_bytes,
+                            rh.in_table_cell,
+                        );
                         reusable_old_hosts
                             .remove(&(
                                 t_start + fp.start,
@@ -1193,8 +1219,10 @@ fn replace_tiles(
                                 fp.start,
                                 rh.in_table_cell,
                             ))
-                            .filter(|(_, _, pieces)| *pieces == rh.rel_pieces.as_slice())
-                            .map(|(hid, data, _)| (hid, data))
+                            .filter(|(_, _, pieces, was)| {
+                                *pieces == rh.rel_pieces.as_slice() && *was == cut
+                            })
+                            .map(|(hid, data, _, _)| (hid, data))
                     } else {
                         None
                     };
@@ -1303,6 +1331,7 @@ fn replace_tiles(
                                 block_events: &pt.raw.block_events,
                                 profile: new_profile,
                                 relations: &relations,
+                                seams: seams(&pt.raw.entry_state, &pt.raw.exit_state),
                             };
                             let mut data = run_inline_host(
                                 &host_env,
@@ -1337,6 +1366,7 @@ fn replace_tiles(
                             block_events: &pt.raw.block_events,
                             profile: new_profile,
                             relations: &relations,
+                            seams: seams(&pt.raw.entry_state, &pt.raw.exit_state),
                         };
                         let mut data = run_inline_host(
                             &host_env,
@@ -1462,6 +1492,7 @@ fn replace_tiles(
                         block_events: &rec.block_events,
                         profile: new_profile,
                         relations: &relations,
+                        seams: seams(&rec.entry_state, &rec.exit_state),
                     };
                     let data = run_inline_host(
                         &host_env,
@@ -2033,6 +2064,7 @@ fn rebuild_all_on_text(
                 block_events: &raw.block_events,
                 profile,
                 relations,
+                seams: seams(&raw.entry_state, &raw.exit_state),
             };
             let data = run_inline_host(
                 &host_env,
@@ -2532,6 +2564,15 @@ fn scan_tile_at(
             Scan::Tile(raw, window) => (*raw, window),
         };
         reach = reach.max(raw.tile_bytes + raw.read_ahead_bytes);
+        if raw.unsettled
+            && raw.exit_state.pos == LinePos::MidLine
+            && raw.exit_state.flow == FlowState::Paragraph
+        {
+            // The content was not settled where its line was cut.
+            floor = raw.tile_bytes + skip;
+            skip = raw.tile_bytes.max(skip * 2);
+            continue;
+        }
         if let Some(Limit {
             at, prose: true, ..
         }) = limit
@@ -2619,7 +2660,10 @@ fn scan_tile_once(
     // The tile starts in a row of a table: it ends with its line at the
     // latest.
     let mid = entry_state.pos == LinePos::MidLine;
+    // It starts in a row of a table, and else in a line of a paragraph.
+    let in_row = matches!(entry_state.flow, FlowState::TableRow { .. });
     let per = switches.row_tile.unwrap_or((ROW_CELLS, ROW_BYTES));
+    let span = switches.prose_span.unwrap_or(PROSE_SPAN);
 
     // Frontmatter is read where the text closes it, and its window is as
     // wide as it is: the tokenizer is not left to look for the close.
@@ -2628,7 +2672,7 @@ fn scan_tile_once(
     } else {
         None
     };
-    let mut win_aim = close.map_or(INIT_WIN_BYTES.max(2 * per.1), |at| {
+    let mut win_aim = close.map_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span), |at| {
         (at + 4 - tile_start.min(at)).max(INIT_WIN_BYTES)
     });
     let mut window: Vec<u8> = Vec::new();
@@ -2701,9 +2745,13 @@ fn scan_tile_once(
         // How much cells of the row that the tile was cut in ended before
         // the cut.
         let mut cut_row: Option<usize> = None;
+        // The tile was cut in a line of a paragraph.
+        let mut cut_line = false;
         // Where the line ends that the tile was cut before: what the cut
         // is turns on it.
         let mut probed = 0usize;
+        // How far the window was read to tell where a line is cut.
+        let mut cut_seen = 0usize;
 
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
@@ -2711,7 +2759,10 @@ fn scan_tile_once(
             let whole = has_break || win_at_eof;
             // The row that goes on here is cut where the window shows a
             // cut of it, and else ends with its line.
-            let resumed = mid && cur == 0;
+            let resumed = mid && in_row && cur == 0;
+            // The line of a paragraph that goes on here needs no end in
+            // the window when it is cut before that.
+            let part = mid && !in_row && cur == 0;
             let mut cut = None;
             if resumed {
                 let cells = match entry_state.flow {
@@ -2727,12 +2778,25 @@ fn scan_tile_once(
                     RowCut::None => limit = Some(l_end),
                 }
             }
-            if cut.is_none() {
+            // Where the line is cut when it is one of a paragraph.
+            let mut split = None;
+            if cut.is_none() && !resumed && (whole || part) && (!whole || l_end - cur > 2 * span) {
+                match prose_cut(&window, cur, floor, span, win_at_eof) {
+                    ProseCut::At(found) => split = Some(found),
+                    ProseCut::Wider => {
+                        need_wider = true;
+                        break;
+                    }
+                    ProseCut::None => {}
+                }
+            }
+            if cut.is_none() && split.is_none() {
                 if !whole {
                     need_wider = true;
                     break;
                 }
                 if profile.has(Feature::DefinitionLists)
+                    && !part
                     && !win_at_eof
                     && lines_available(&window, cur) < 3
                 {
@@ -2745,9 +2809,16 @@ fn scan_tile_once(
             let mut fed = cur;
             // A line that is long or has much pipes may be a row to cut:
             // what the flow is in at its first pipe tells.
-            if !resumed && row_like(&window[cur..l_end], per) {
-                if let Some(pipe) = pipe_from(&window, cur, l_end) {
-                    state = tok.push((cur, 0), (pipe + 1, 0), state);
+            let pipe = (!resumed && row_like(&window[cur..l_end], per))
+                .then(|| pipe_from(&window, cur, l_end))
+                .flatten();
+            // The cut that is first in the line is tried first.
+            let split_first = split.is_some_and(|(at, _)| pipe.is_none_or(|pipe| at <= pipe));
+            let mut content = split_first
+                && split.is_some_and(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
+            if !content {
+                if let Some(pipe) = pipe {
+                    state = tok.push((fed, 0), (pipe + 1, 0), state);
                     fed = pipe + 1;
                     if state == State::Next(StateName::Document(document::Step::FlowInside)) {
                         document::feed_flow(&mut tok);
@@ -2791,8 +2862,33 @@ fn scan_tile_once(
                     tok.document.continued
                 };
                 cut_row = Some(cells);
-                probed = seen;
+                cut_seen = seen;
                 break;
+            }
+            if let Some((at, seen)) = split {
+                content =
+                    content || (!split_first && content_at(&mut tok, &mut state, &mut fed, at));
+                // The line is content as far as it was read: a tile ends
+                // there.
+                if content {
+                    if tok.seen_end() >= window.len() && !win_at_eof {
+                        need_wider = true;
+                        break;
+                    }
+                    lines_fed += 1;
+                    last_line_blank = false;
+                    cut_rel = at;
+                    cut_at_eof = false;
+                    keep_stack_len = tok
+                        .document
+                        .stack
+                        .iter()
+                        .take_while(|frame| frame.resume != Resume::Exited)
+                        .count();
+                    cut_line = true;
+                    cut_seen = seen;
+                    break;
+                }
             }
             state = tok.push((fed, 0), (l_end, 0), state);
             lines_fed += 1;
@@ -2981,7 +3077,7 @@ fn scan_tile_once(
             .iter()
             .take_while(|c| c.resume == Resume::Open)
             .count();
-        let exited = (!cut_at_eof && cut_row.is_none())
+        let exited = (!cut_at_eof && cut_row.is_none() && !cut_line)
             .then(|| {
                 tok.document
                     .stack
@@ -3008,6 +3104,9 @@ fn scan_tile_once(
                     },
                     true,
                 )
+            } else if cut_line {
+                // The line goes on after the cut.
+                (FlowState::Paragraph, true)
             } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
                     if matches!(
@@ -3048,7 +3147,7 @@ fn scan_tile_once(
                 exit_flow
             };
 
-        let exit_pos = if cut_row.is_some() {
+        let exit_pos = if cut_row.is_some() || cut_line {
             LinePos::MidLine
         } else {
             LinePos::LineStart
@@ -3065,7 +3164,7 @@ fn scan_tile_once(
             .unsettled
         };
 
-        let max_seen = tok.seen_end();
+        let max_seen = tok.seen_end().max(cut_seen);
         let rules = tok
             .document
             .child
@@ -3141,6 +3240,149 @@ fn scan_tile_once(
             rules,
         };
         return Scan::Tile(Box::new(raw), window);
+    }
+}
+
+/// Read the line on to `at`, and tell whether the flow is in content
+/// there.
+fn content_at(tok: &mut Tokenizer, state: &mut State, fed: &mut usize, at: usize) -> bool {
+    *state = tok.push((*fed, 0), (at, 0), state.clone());
+    *fed = at;
+    if *state != State::Next(StateName::Document(document::Step::FlowInside)) {
+        return false;
+    }
+    document::feed_flow(tok);
+    tok.document.state == Some(State::Next(StateName::Content(content::Step::ChunkInside)))
+}
+
+/// Where the window shows that a line of a paragraph is cut.
+enum ProseCut {
+    /// At this place, and the bytes up to the last place told so.
+    At((usize, usize)),
+    /// Not in its line.
+    None,
+    /// Where more of the line tells.
+    Wider,
+}
+
+/// What the delimiter before the byte at `at` of `window` is to those
+/// around it, when one is there: the less, the better a line is cut at it.
+/// A delimiter is where a word starts after a space or a tab, or where two
+/// words meet that no space parts; one after the end of a sentence is
+/// better than each that is not. What else it is to the others is told by
+/// the bytes right at it, so that it is the same wherever the line is read
+/// from. `Err` tells that the window ends before those bytes do.
+fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
+    let byte = window[at];
+    if byte.is_ascii() && !byte.is_ascii_alphanumeric() || (0x80..0xC0).contains(&byte) {
+        return Ok(None);
+    }
+    let end = (at + 7).min(window.len());
+    let end = window[at..end]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(end, |more| at + more);
+    if end < at + 7 && end == window.len() && !whole {
+        return Err(());
+    }
+    let letter = |bytes: &[u8]| {
+        core::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.chars().next())
+    };
+    if !byte.is_ascii() {
+        let size = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            _ => 4,
+        };
+        let word = window
+            .get(at..at + size)
+            .and_then(letter)
+            .is_some_and(char::is_alphanumeric);
+        if !word {
+            return Ok(None);
+        }
+    }
+    let before = window[at - 1];
+    let sentence = if matches!(before, b' ' | b'\t') {
+        at >= 2 && matches!(window[at - 2], b'.' | b'!' | b'?')
+    } else if before.is_ascii() || byte.is_ascii() {
+        return Ok(None);
+    } else {
+        let start = (at.saturating_sub(4)..at)
+            .rev()
+            .find(|start| !(0x80..0xC0).contains(&window[*start]));
+        match start.and_then(|start| letter(&window[start..at])) {
+            Some('\u{3002}' | '\u{FF01}' | '\u{FF1F}') => true,
+            Some(other) if other.is_alphanumeric() => false,
+            _ => return Ok(None),
+        }
+    };
+    // FNV-1a over the bytes at the delimiter, mixed once more.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &window[at - 1..end] {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 32;
+    Ok(Some((u64::from(!sentence) << 63) | (hash >> 1)))
+}
+
+/// Where the line of a paragraph that is read from `from` of `window` is
+/// cut: at the first delimiter after `floor` that is better than each
+/// delimiter of the line less than `span` bytes before it, and no worse
+/// than each that is no more than `span` bytes after it. The start of the
+/// line, and where it was cut before, are better than each delimiter, and
+/// so is its end: a tile of a line has more than `span` bytes. Each part
+/// of the rule is of the bytes of the line alone, so a line is cut at the
+/// same places however it came to be, and a change of it moves the cuts
+/// near it alone. `whole` tells that the text ends where the window does.
+fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool) -> ProseCut {
+    // The delimiters of the last `span` bytes that are the best of those
+    // after them so far, in order: the first is the best of all.
+    let mut recent: VecDeque<(usize, u64)> = VecDeque::new();
+    let mut found: Option<(usize, u64)> = None;
+    let mut seen = from;
+    for at in from + 1..window.len() {
+        if matches!(window[at], b'\n' | b'\r') {
+            return ProseCut::None;
+        }
+        if let Some((cut, _)) = found {
+            if at > cut + span {
+                return ProseCut::At((cut, seen.max(at + 1)));
+            }
+        }
+        let Ok(rank) = delimiter(window, at, whole) else {
+            return ProseCut::Wider;
+        };
+        let Some(rank) = rank else {
+            continue;
+        };
+        seen = (at + 7).min(window.len());
+        while recent.front().is_some_and(|(place, _)| place + span < at) {
+            recent.pop_front();
+        }
+        if found.is_some_and(|(_, best)| rank < best) {
+            found = None;
+        }
+        if found.is_none()
+            && at > from + span
+            && at > floor
+            && recent.front().is_none_or(|(_, least)| rank < *least)
+        {
+            found = Some((at, rank));
+        }
+        while recent.back().is_some_and(|(_, other)| *other >= rank) {
+            recent.pop_back();
+        }
+        recent.push_back((at, rank));
+    }
+    if whole {
+        ProseCut::None
+    } else {
+        ProseCut::Wider
     }
 }
 
@@ -3645,6 +3887,33 @@ struct HostEnv<'a> {
     block_events: &'a [Event],
     profile: &'a DialectProfile,
     relations: &'a RelationIndex,
+    /// Whether the tile starts, and whether it ends, in a line of a
+    /// paragraph.
+    seams: (bool, bool),
+}
+
+/// Whether a tile between the states `entry` and `exit` starts, and
+/// whether it ends, in a line of a paragraph.
+fn seams(entry: &CheckpointState, exit: &CheckpointState) -> (bool, bool) {
+    let cut = |state: &CheckpointState| {
+        state.pos == LinePos::MidLine && state.flow == FlowState::Paragraph
+    };
+    (cut(entry), cut(exit))
+}
+
+/// Whether the text of a host goes on before its first piece, and whether
+/// after its last: the text of the line that its tile starts in, or ends
+/// in, where the tile has the `seams` and is `tile_bytes` long.
+fn host_seams(
+    seams: (bool, bool),
+    pieces: &[Bounds],
+    tile_bytes: usize,
+    in_table_cell: bool,
+) -> (bool, bool) {
+    (
+        !in_table_cell && seams.0 && pieces.first().is_some_and(|piece| piece.start == 0),
+        !in_table_cell && seams.1 && pieces.last().is_some_and(|piece| piece.end == tile_bytes),
+    )
 }
 
 /// Run `InlineLevel` (`Content::Text` / `Content::Cell` + nested sublinks) on a single host.
@@ -3665,12 +3934,24 @@ fn run_inline_host(
     let head = &env.block_events[head_event_idx];
     let mut tok = Tokenizer::new(head.point.clone(), &ps);
     tok.cell = in_table_cell;
+    tok.seams = host_seams(env.seams, rel_pieces, env.tile_bytes.len(), in_table_cell);
+    let open = tok.seams.1;
     let init_state = State::Next(StateName::Text(text::Step::Before));
     let end_state = feed(&mut tok, env.block_events, head_event_idx, init_state);
     let _ = tok.flush(end_state, true);
 
     // What the bytes here could close, of what text before left open.
     let mut ends = tok.ends;
+    // What ends where the tile was cut in the line, and is no plain text,
+    // could go on in the text after it.
+    if open
+        && tok
+            .events
+            .last()
+            .is_some_and(|event| event.name != Name::Data)
+    {
+        ends.offers |= SpanEnds::MORE;
+    }
     for piece in rel_pieces {
         ends.shows |= SpanEnds::lexical(&env.tile_bytes[piece.start..piece.end]);
     }
@@ -3822,6 +4103,7 @@ fn compile_tile_events(
                 kept_depth,
                 entry_flow: entry_state.flow,
                 exit_flow: exit_state.flow,
+                entry_mid: entry_state.pos == LinePos::MidLine,
                 exit_mid: exit_state.pos == LinePos::MidLine,
                 exit_frames: &exit_state.containers,
                 rules,
@@ -3861,6 +4143,7 @@ fn compile_tile_events(
             kept_depth,
             entry_flow: entry_state.flow,
             exit_flow: exit_state.flow,
+            entry_mid: entry_state.pos == LinePos::MidLine,
             exit_mid: exit_state.pos == LinePos::MidLine,
             exit_frames: &exit_state.containers,
             rules,

@@ -113,6 +113,9 @@ struct Compiler<'a> {
     script: usize,
     /// Exit event indices of containers that remain open past a tile cut.
     cut_exits: Vec<bool>,
+    /// Whether the line goes on after the end of the bytes: a tile was cut
+    /// in it, and the whitespace before the cut is content.
+    cut_line: bool,
 }
 
 /// Text read in an inline content list and not yet a node.
@@ -237,6 +240,7 @@ impl<'a> Compiler<'a> {
             item_anchor: None,
             script: 0,
             cut_exits: Vec::new(),
+            cut_line: false,
         }
     }
 
@@ -812,7 +816,8 @@ impl<'a> Compiler<'a> {
     fn paragraph(&mut self, index: usize) -> Node {
         let start = self.start(index);
         let from = index + 1;
-        let mut content = self.content_range(from, self.exits[index], true);
+        let whole = !(self.cut_line && self.end(index) == self.bytes.len());
+        let mut content = self.content_range(from, self.exits[index], whole);
         let mut anchor = None;
         if let Some(identifier) = self.child(index, Name::BlockIdentifier) {
             let text = self.text(identifier);
@@ -2524,6 +2529,7 @@ pub(crate) struct TileCompileInput<'a> {
     pub entry_flow: FlowState,
     pub exit_flow: FlowState,
     /// Whether the tile ends in a line: in the row that `exit_flow` tells.
+    pub entry_mid: bool,
     pub exit_mid: bool,
     pub exit_frames: &'a [ContainerFrame],
     /// The alignments of the columns of each table whose head row starts
@@ -2586,6 +2592,7 @@ pub(crate) fn compile_tile_items(
         input.custom_tokens,
         input.profile,
     );
+    compiler.cut_line = input.exit_mid;
     let metadata = compiler.metadata();
     let d_in = input.in_depth;
     let kept = input.kept_depth;
@@ -2957,15 +2964,17 @@ pub(crate) fn compile_tile_items(
                         let resumed = resumed_prose_enter == Some(ch);
                         let open = input.exit_flow == FlowState::Paragraph
                             && ch_name == Name::Paragraph
-                            && compiler
+                            && (compiler
                                 .end(ch)
                                 .checked_sub(1)
                                 .and_then(|at| compiler.bytes.get(at))
-                                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'));
+                                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+                                || (input.exit_mid && compiler.end(ch) == compiler.bytes.len()));
                         if resumed || open {
                             out.push(TileItem::Node(TileNode::Prose {
                                 node,
                                 resumed,
+                                seam: resumed && input.entry_mid,
                                 open,
                                 ends: SpanEnds::default(),
                             }));

@@ -11,7 +11,7 @@ use crate::session::drive::{
     set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver, ScopeSink,
 };
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::clone_shifted;
+use crate::session::tree::{clone_shifted, TileItem, TileNode, TileRecord};
 use crate::session::{SessionError, Unit};
 
 /// Borrowed, read-only access to the text of one snapshot, with every unit
@@ -217,6 +217,10 @@ pub struct TileNodes {
     pub nodes: Vec<Node>,
     /// The share this tile holds of a fenced block.
     pub piece: Option<LeafPiece>,
+    /// Whether the first node is text that goes on the text that ends the
+    /// tile before this: the tile starts in a line, and the two are one
+    /// text of the document.
+    pub fused: bool,
 }
 
 /// The lines one tile holds of a fenced code or formula block.
@@ -261,6 +265,7 @@ pub(crate) struct Plan {
     heads: Vec<Head>,
     nodes: Vec<Node>,
     piece: Option<LeafPiece>,
+    fused: bool,
 }
 
 impl Plan {
@@ -271,6 +276,7 @@ impl Plan {
             path: self.heads.into_iter().map(|head| head.shown).collect(),
             nodes: self.nodes,
             piece: self.piece,
+            fused: self.fused,
         }
     }
 }
@@ -311,8 +317,32 @@ impl Reader<'_> {
             heads,
             nodes,
             piece,
+            fused: fused(rec),
         })
     }
+}
+
+/// Whether the tile of `rec` starts with text that goes on the text before
+/// it. A tile ends in a line after text alone, so text goes before one
+/// that starts in a line.
+fn fused(rec: &TileRecord) -> bool {
+    let first = rec.rel_items.iter().find_map(|item| match item {
+        TileItem::Node(node) => Some(node),
+        _ => None,
+    });
+    let Some(TileNode::Prose {
+        node, seam: true, ..
+    }) = first
+    else {
+        return false;
+    };
+    let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind else {
+        return false;
+    };
+    matches!(
+        content.first().map(|node| &node.kind),
+        Some(Kind::Text { .. })
+    )
 }
 
 /// A node of the forest of a tile: its span, the ordinal after its last

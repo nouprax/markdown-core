@@ -27,6 +27,7 @@ mod diffs;
 fn open(source: &str, profile: DialectProfile, short: bool) -> Session {
     let switches = FaultSwitch {
         row_tile: short.then_some((2, 16)),
+        prose_span: short.then_some(4),
         ..FaultSwitch::default()
     };
     Session::open_with_switches(source, profile, Unit::Utf8, switches).expect("open")
@@ -686,6 +687,7 @@ fn fault_switches_break_invariants_when_active() {
         drop_miss_deps: false,
         weak_fence_check: false,
         row_tile: None,
+        prose_span: None,
     });
     let b10 = s_broken_reuse.snapshot().block_bounds_at(10).expect("b10");
     let (snap_no_reuse, _) = s_broken_reuse
@@ -710,6 +712,7 @@ fn fault_switches_break_invariants_when_active() {
         drop_miss_deps: true,
         weak_fence_check: false,
         row_tile: None,
+        prose_span: None,
     });
     // Replace `[id]` with `[id2]` while `drop_miss_deps` is active so its miss edge is dropped!
     let (s_re, _) = s_broken_miss
@@ -733,6 +736,7 @@ fn fault_switches_break_invariants_when_active() {
         drop_miss_deps: false,
         weak_fence_check: true,
         row_tile: None,
+        prose_span: None,
     });
     let (s_f, _) = s_broken_fence
         .submit_edits(Revision(1), &[Edit::replace(0, 3, "~~~~")])
