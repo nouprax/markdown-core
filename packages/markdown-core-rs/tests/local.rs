@@ -941,3 +941,16 @@ fn held_snapshots_across_the_abi() {
         assert_eq!(ffi::markdown_core_snapshot_tile_count(core::ptr::null()), 0);
     }
 }
+
+/// A block whose lines come to start elsewhere is read again: what a line
+/// of it holds before its text is of where the block is now.
+#[test]
+fn a_block_whose_lines_start_elsewhere_is_read_anew() {
+    let source = "[^x]: body\n    x\n";
+    for profile in profiles() {
+        let mut session = Session::open(source, profile.clone()).expect("expected a session");
+        commit(&mut session, &profile, &[Edit::replace(0, 6, "abc\n: ")]);
+        commit(&mut session, &profile, &[Edit::replace(0, 6, "[^x]: ")]);
+        assert_eq!(session.snapshot().text(), source);
+    }
+}

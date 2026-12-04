@@ -602,7 +602,8 @@ fn areas_hold_codes_and_sessions() {
         assert!(!area.is_null());
         assert_eq!(area as usize % 8, 0, "an area of {size} bytes");
         // SAFETY: the area is of `size.max(1)` zeroed bytes.
-        assert_eq!(unsafe { *area }, 0);
+        let first = unsafe { area.as_ref() };
+        assert_eq!(first, Some(&0));
         // SAFETY: the area is as it was given.
         unsafe { ffi::markdown_core_release(area, size) };
     }

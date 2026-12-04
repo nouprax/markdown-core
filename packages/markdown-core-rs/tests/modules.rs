@@ -121,17 +121,16 @@ fn imports(text: &str) -> Vec<(usize, String)> {
 /// - `text` (L0) knows no syntax: nothing of the parser, the block tree, the
 ///   relation index, the driver or the readers.
 /// - `tree` (L1, L2) and `index` (L3) are below the driver and the readers.
+/// - `drive` (L1) walks the tiles of the block tree and makes nodes of their
+///   items: it reaches no parser, and neither the driver nor the readers.
 /// - `driver` (L4) is never reachable from a reader, and never reaches one.
 /// - `read` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
-/// - `delta` is of the session root: it tells two snapshots apart with the
-///   readers, from what the driver said it did. No layer reaches it, and it
-///   reaches no parser.
 const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/text.rs",
         &[
-            "crate::session::delta",
             "crate::session::tree",
+            "crate::session::drive",
             "crate::session::index",
             "crate::session::driver",
             "crate::session::read",
@@ -151,7 +150,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/tree.rs",
         &[
-            "crate::session::delta",
+            "crate::session::drive",
             "crate::session::driver",
             "crate::session::read",
             "crate::wire",
@@ -161,7 +160,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/index.rs",
         &[
-            "crate::session::delta",
             "crate::session::driver",
             "crate::session::read",
             "crate::wire",
@@ -171,7 +169,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/profile.rs",
         &[
-            "crate::session::delta",
             "crate::session::driver",
             "crate::session::read",
             "crate::session::tree",
@@ -181,18 +178,12 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ),
     (
         "session/driver.rs",
-        &[
-            "crate::session::read",
-            "crate::session::delta",
-            "crate::wire",
-            "crate::ffi",
-        ],
+        &["crate::session::read", "crate::wire", "crate::ffi"],
     ),
     (
         "session/read.rs",
         &[
             "crate::session::driver",
-            "crate::session::delta",
             "crate::parser",
             "crate::tokenizer",
             "crate::construct",
@@ -204,8 +195,11 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "session/delta.rs",
+        "session/drive.rs",
         &[
+            "crate::session::driver",
+            "crate::session::read",
+            "crate::session::index",
             "crate::parser",
             "crate::tokenizer",
             "crate::construct",

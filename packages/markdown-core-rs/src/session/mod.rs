@@ -1,7 +1,6 @@
 //! Versioned document editing session, immutable snapshots, coordinate mapping,
 //! incremental diff notifications, and locality metrics.
 
-mod delta;
 mod drive;
 pub mod driver;
 pub mod features;
@@ -14,16 +13,16 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
+pub use drive::{ContainerHead, ContainerOpener, ContainerProps};
 use driver::{
-    commit_transaction, open_initial, CommitInput, DriverState, Effects, FaultSwitch, IdSource,
+    commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
 };
 pub use profile::{
     Base, CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase,
     ProfileBuilder, ProfileChoice, ProfileError, ProfileId, RuleId, RuleSpec,
 };
 pub use read::{
-    Class, ContainerHead, ContainerOpener, ContainerProps, LeafPiece, Mark, MarkRole, MarkState,
-    Partner, SourceText, TileNodes, Token, TokenOwner,
+    Class, LeafPiece, Mark, MarkRole, MarkState, Partner, SourceText, TileNodes, Token, TokenOwner,
 };
 use std::sync::Arc;
 pub use text::TextChunks;
@@ -293,8 +292,8 @@ impl Snapshot {
         SourceText::new(&self.state.text)
     }
 
-    fn reader(&self) -> read::Reader<'_> {
-        read::Reader::new(&self.state.tree, self.state.doc_span_end)
+    fn reader(&self) -> drive::Reader<'_> {
+        drive::Reader::new(&self.state.tree, self.state.doc_span_end)
     }
 
     /// The index of the tile of `owner`, in `O(log B)`.
@@ -568,7 +567,7 @@ impl Session {
 
         let new_rev = Revision(self.current.revision.0 + 1);
         let new_shared = profile.into_shared();
-        let (state, effects, counters) = commit_transaction(
+        let (state, outcome, counters) = commit_transaction(
             CommitInput {
                 prior: &self.current.state,
                 new_text: self.current.state.text.clone(),
@@ -585,20 +584,19 @@ impl Session {
             state: Arc::new(state),
             counters,
         };
-        let diff = self.settle(&snap, effects);
+        let diff = self.settle(&snap, outcome);
         self.current = snap.clone();
         Ok((snap, diff))
     }
 
     /// The diff from the current snapshot to `next`, of which the driver
-    /// tells `effects`.
-    fn settle(&self, next: &Snapshot, effects: Effects) -> EditDiff {
-        let tiles = delta::tiles(&self.current, next, &effects);
+    /// tells `outcome`.
+    fn settle(&self, next: &Snapshot, outcome: Outcome) -> EditDiff {
         EditDiff {
             base_revision: self.current.revision,
             new_revision: next.revision,
-            text_edits: effects.text_edits,
-            tiles,
+            text_edits: outcome.text_edits,
+            tiles: outcome.tiles,
         }
     }
 
@@ -647,7 +645,7 @@ impl Session {
         };
 
         let new_rev = Revision(base_revision.0 + 1);
-        let (state, effects, counters) = commit_transaction(
+        let (state, outcome, counters) = commit_transaction(
             CommitInput {
                 prior: &self.current.state,
                 new_text,
@@ -664,7 +662,7 @@ impl Session {
             state: Arc::new(state),
             counters,
         };
-        let diff = self.settle(&snap, effects);
+        let diff = self.settle(&snap, outcome);
         self.current = snap.clone();
         Ok((snap, diff))
     }

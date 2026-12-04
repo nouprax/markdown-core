@@ -5,15 +5,18 @@ use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
 use crate::parser::ParseState;
+use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
 use crate::session::scope::TileStats;
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, TileItem,
-    TileRecord, TileTree,
+    TileNode, TileRecord, TileTree,
 };
-use crate::session::{CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side};
+use crate::session::{
+    Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
+};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
@@ -115,7 +118,8 @@ pub(crate) fn open_initial(
     rebuild_all_on_text(text, doc_span_end, profile, &mut relations, ids, switches)
 }
 
-type ReusableMap = BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>)>;
+type ReusableMap<'a> =
+    BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>, &'a [Bounds])>;
 
 /// Inputs to [`commit_transaction`].
 pub(crate) struct CommitInput<'a> {
@@ -151,25 +155,446 @@ enum HeldSlot {
 }
 
 /// The tiles a transaction read again, removed or made, and those whose
-/// hosts a definition elsewhere reached: what the session root makes an
-/// [`EditDiff`][crate::session::EditDiff] of.
+/// hosts a definition elsewhere reached.
 #[derive(Debug, Default)]
-pub(crate) struct Effects {
-    pub text_edits: Vec<CommittedEdit>,
+struct Effects {
+    text_edits: Vec<CommittedEdit>,
     /// Tiles that are no more, with where each was.
-    pub removed: Vec<(OwnerId, Bounds)>,
+    removed: Vec<(OwnerId, Bounds)>,
     /// New tiles, with where each is.
-    pub inserted: Vec<(OwnerId, Bounds)>,
+    inserted: Vec<(OwnerId, Bounds)>,
     /// Tiles read again in place, with where each was and is.
-    pub replaced: Vec<(OwnerId, Bounds, Bounds)>,
+    replaced: Vec<(OwnerId, Bounds, Bounds)>,
     /// Tiles whose bytes are as they were, with a host that probed a
     /// definition which changed.
-    pub remote: Vec<(OwnerId, Bounds)>,
+    remote: Vec<(OwnerId, Bounds)>,
 }
 
-/// Execute the fixed 8-step incremental edit transaction.
-#[allow(clippy::too_many_lines)]
+/// What a transaction changed: what an
+/// [`EditDiff`][crate::session::EditDiff] lists.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    pub text_edits: Vec<CommittedEdit>,
+    /// The tiles that read otherwise, in the order of where each is, then
+    /// was.
+    pub tiles: Vec<TileDelta>,
+}
+
+/// Execute the fixed 8-step incremental edit transaction, and tell what it
+/// changed.
 pub(crate) fn commit_transaction(
+    input: CommitInput<'_>,
+    ids: &mut IdSource,
+    switches: FaultSwitch,
+) -> (DriverState, Outcome, Counters) {
+    let prior = input.prior;
+    // A whole new document has no tile that is as it was.
+    let kept = input.old_profile.id() == input.new_profile.id();
+    let (state, effects, counters) = transact(input, ids, switches);
+    let tiles = altered_tiles(prior, &state, &effects, kept);
+    let outcome = Outcome {
+        text_edits: effects.text_edits,
+        tiles,
+    };
+    (state, outcome, counters)
+}
+
+/// One side of a transaction: the document before it, or after it.
+struct Half<'a> {
+    state: &'a DriverState,
+    reader: Reader<'a>,
+}
+
+impl<'a> Half<'a> {
+    fn new(state: &'a DriverState) -> Self {
+        Self {
+            state,
+            reader: Reader::new(&state.tree, state.doc_span_end),
+        }
+    }
+
+    fn index_of(&self, owner: OwnerId) -> Option<usize> {
+        let order = self.state.relations.owner_order(owner)?;
+        let (tile, _, rec) = self.state.tree.tile_at_order_key(order)?;
+        (rec.owner_id == owner).then_some(tile)
+    }
+
+    fn record(&self, tile: usize) -> Option<(Bounds, &'a Arc<TileRecord>)> {
+        let (start, rec) = self.state.tree.tile_at(tile)?;
+        Some((Bounds::new(start, start + rec.tile_bytes), rec))
+    }
+
+    /// The tile that holds the byte at `offset`.
+    fn tile_at(&self, offset: usize) -> Option<usize> {
+        let last = self.state.tree.tile_count().checked_sub(1)?;
+        let (tile, _, _) = self.state.tree.tile_at_byte(offset)?;
+        Some(tile.min(last))
+    }
+
+    /// Whether the tile at `tile` is in the container at `bounds`.
+    fn holds(&self, tile: usize, bounds: Bounds) -> bool {
+        self.reader
+            .around(tile)
+            .is_some_and(|around| around.heads.iter().any(|head| head.bounds == bounds))
+    }
+
+    /// Whether the tile has an identifier line, which gives its identifier
+    /// to what is before it.
+    fn names(&self, tile: usize) -> bool {
+        self.state.tree.tile_at(tile).is_some_and(|(_, rec)| {
+            rec.rel_items
+                .iter()
+                .any(|item| matches!(item, TileItem::Node(TileNode::AnchorLine { .. })))
+        })
+    }
+
+    /// The definitions that the hosts of `tile` probed.
+    fn probes(&self, tile: usize, into: &mut BTreeSet<DefKey>) {
+        if let Some((_, rec)) = self.state.tree.tile_at(tile) {
+            for host in &rec.hosts {
+                into.extend(host.data.probed_defs.iter().cloned());
+            }
+        }
+    }
+}
+
+fn meets(one: Bounds, other: Bounds) -> bool {
+    one.start < other.end && other.start < one.end
+}
+
+/// Whether an edit changed bytes of a tile that was at `old` and is at `new`.
+fn touched(edits: &[CommittedEdit], old: Option<Bounds>, new: Option<Bounds>) -> bool {
+    edits.iter().any(|edit| {
+        old.is_some_and(|bounds| meets(edit.old_range, bounds))
+            || new.is_some_and(|bounds| meets(edit.new_range, bounds))
+    })
+}
+
+/// Where the old offset `at`, which is at the start of a tile, is now.
+fn mapped(edits: &[CommittedEdit], at: usize) -> usize {
+    let mut out = at;
+    for edit in edits {
+        if edit.old_range.end <= at {
+            out = edit.new_range.end + (at - edit.old_range.end);
+        } else if edit.old_range.start < at {
+            out = edit.new_range.end;
+        }
+    }
+    out
+}
+
+/// The causes that tell the tile at `was` of `old` from the tile at `now`
+/// of `new`, but for the text and for references.
+///
+/// A tile reads as its own record says ([`TileRecord::mark`]) in the
+/// containers around it ([`Reader::around`]): no node and no token is made
+/// to tell two tiles apart.
+fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
+    let mut causes = Causes::default();
+    let (Some((from, left)), Some((to, other))) = (old.record(was), new.record(now)) else {
+        return causes;
+    };
+    let (Some(before), Some(after)) = (old.reader.around(was), new.reader.around(now)) else {
+        return causes;
+    };
+    let own = Arc::ptr_eq(left, other) || left.mark() == other.mark();
+    let pairs = || before.heads.iter().zip(&after.heads);
+    // A head is another where it starts otherwise in the tile.
+    let opener = |head: &Head, base: usize| {
+        head.shown.opener.map(|found| {
+            (
+                found.bounds.start.saturating_sub(base),
+                found.bounds.end.saturating_sub(base),
+                found.head_nodes,
+            )
+        })
+    };
+    let shape = before.heads.len() == after.heads.len()
+        && pairs().all(|(one, two)| opener(one, from.start) == opener(two, to.start));
+    // The tile that opens a fenced container has its one fence: closed or
+    // not by a fence in another tile.
+    let fences = pairs().any(|(one, two)| one.shown.opener.is_some() && one.sealed != two.sealed);
+    let named = |around: &Around, base: usize| -> Vec<(String, usize, usize)> {
+        around
+            .names
+            .iter()
+            .map(|(id, bounds)| {
+                (
+                    id.clone(),
+                    bounds.start.saturating_sub(base),
+                    bounds.end.saturating_sub(base),
+                )
+            })
+            .collect()
+    };
+    if !own || !shape || fences || named(&before, from.start) != named(&after, to.start) {
+        causes = causes.with(Cause::Structure);
+    }
+    if shape
+        && pairs().any(|(one, two)| {
+            one.shown.props != two.shown.props
+                || one.shown.anchor != two.shown.anchor
+                || one.shown.attributes != two.shown.attributes
+        })
+    {
+        causes = causes.with(Cause::Container);
+    }
+    causes
+}
+
+/// The search for the tiles that a transaction changed.
+///
+/// The transaction tells which tiles it read again, removed or made, and
+/// which have a host that a definition elsewhere reached. A tile whose
+/// record is as it was can still read otherwise: through a container it is
+/// in, whose fields the tile that opens or ends the container, or one in
+/// it, decides, and through the identifier line after a block. Those are
+/// found from the tiles that did change.
+struct Finder<'a> {
+    old: Half<'a>,
+    new: Half<'a>,
+    edits: &'a [CommittedEdit],
+    /// The tiles that were looked at, by where they were and are.
+    was: BTreeSet<usize>,
+    now: BTreeSet<usize>,
+    /// The tiles that the transaction told of, by where they were and are.
+    told_was: BTreeSet<usize>,
+    told_now: BTreeSet<usize>,
+    /// The tiles on both sides that read otherwise, by where they are.
+    other_now: BTreeSet<usize>,
+    /// The containers whose tiles were each looked at.
+    held: BTreeSet<(bool, usize, usize)>,
+    out: BTreeMap<(usize, bool, usize), TileDelta>,
+}
+
+impl Finder<'_> {
+    /// Whether a definition that the tile probed, before or now, is another.
+    fn referred(&self, was: usize, now: usize) -> bool {
+        let mut list = BTreeSet::new();
+        self.old.probes(was, &mut list);
+        self.new.probes(now, &mut list);
+        list.iter().any(|each| {
+            self.old.state.relations.winner(each) != self.new.state.relations.winner(each)
+        })
+    }
+
+    fn list(&mut self, delta: TileDelta) {
+        if delta.causes.is_vacant() {
+            return;
+        }
+        let at = match (delta.new, delta.old) {
+            (Some(new), _) => new.start,
+            (None, Some(old)) => mapped(self.edits, old.start),
+            (None, None) => return,
+        };
+        self.out.insert(
+            (
+                at,
+                delta.new.is_some(),
+                delta.old.map_or(0, |old| old.start),
+            ),
+            delta,
+        );
+    }
+
+    /// A tile that is on one side alone.
+    fn lone(&mut self, owner: OwnerId, old: Option<Bounds>, new: Option<Bounds>) {
+        let was = old.and_then(|_| self.old.index_of(owner));
+        let now = new.and_then(|_| self.new.index_of(owner));
+        self.was.extend(was);
+        self.now.extend(now);
+        let mut causes = Causes::default().with(Cause::Structure);
+        if touched(self.edits, old, new) {
+            causes = causes.with(Cause::Text);
+        }
+        // No definition is another for a host that was not, or is no more.
+        self.list(TileDelta {
+            owner,
+            old,
+            new,
+            causes,
+        });
+    }
+
+    /// A tile that is on both sides: at `was` before, and at `now`.
+    fn pair(&mut self, was: usize, now: usize) {
+        let fresh = self.now.insert(now);
+        self.was.insert(was);
+        if !fresh {
+            return;
+        }
+        let (Some((from, _)), Some((to, rec))) = (self.old.record(was), self.new.record(now))
+        else {
+            return;
+        };
+        let mut causes = told(&self.old, was, &self.new, now);
+        if touched(self.edits, Some(from), Some(to)) {
+            causes = causes.with(Cause::Text);
+        }
+        if self.referred(was, now) {
+            causes = causes.with(Cause::Reference);
+        }
+        if !causes.is_vacant() {
+            self.other_now.insert(now);
+        }
+        self.list(TileDelta {
+            owner: rec.owner_id,
+            old: Some(from),
+            new: Some(to),
+            causes,
+        });
+    }
+
+    fn half(&self, fresh: bool) -> &Half<'_> {
+        if fresh {
+            &self.new
+        } else {
+            &self.old
+        }
+    }
+
+    /// The tile at `tile` of a side on the other side, when it is on both.
+    fn other(&self, fresh: bool, tile: usize) -> Option<(usize, usize)> {
+        let (_, rec) = self.half(fresh).record(tile)?;
+        let far = self.half(!fresh).index_of(rec.owner_id)?;
+        Some(if fresh { (far, tile) } else { (tile, far) })
+    }
+
+    /// Whether the tile at `tile` of a side is in `first..=last`, was not
+    /// told of, and reads otherwise on the other side.
+    fn tells(&mut self, fresh: bool, tile: Option<usize>, first: usize, last: usize) -> bool {
+        let Some(tile) = tile.filter(|tile| (first..=last).contains(tile)) else {
+            return false;
+        };
+        let told = if fresh {
+            &self.told_now
+        } else {
+            &self.told_was
+        };
+        if told.contains(&tile) {
+            return false;
+        }
+        let Some((was, now)) = self.other(fresh, tile) else {
+            return false;
+        };
+        self.pair(was, now);
+        self.other_now.contains(&now)
+    }
+
+    /// The tiles that read otherwise through the tile at `tile`, which
+    /// changed: those of each container it is in, when a tile next to it
+    /// tells that the container is another, and an identifier line after
+    /// it. What a tile reads of a container is of the whole container, of
+    /// the share of it before the tile, or of the fence at its other end:
+    /// so of a run of changed tiles the tile before it and the tile after
+    /// it tell of each tile between the fences, and the tiles of the
+    /// fences tell of each other.
+    fn reach(&mut self, fresh: bool, tile: usize) {
+        let heads: Vec<Bounds> = self
+            .half(fresh)
+            .reader
+            .around(tile)
+            .map(|around| around.heads.iter().map(|head| head.bounds).collect())
+            .unwrap_or_default();
+        for bounds in heads {
+            if bounds.end <= bounds.start || self.held.contains(&(fresh, bounds.start, bounds.end))
+            {
+                continue;
+            }
+            let here = self.half(fresh);
+            let (Some(first), Some(mut last)) =
+                (here.tile_at(bounds.start), here.tile_at(bounds.end - 1))
+            else {
+                continue;
+            };
+            let close = last;
+            // The blank lines after a container, and the identifier line
+            // that names it, are in it too.
+            while here.holds(last + 1, bounds) {
+                last += 1;
+            }
+            let near = [
+                tile.checked_sub(1),
+                Some(tile + 1),
+                Some(first),
+                Some(close),
+            ];
+            if !near
+                .into_iter()
+                .any(|each| self.tells(fresh, each, first, last))
+            {
+                continue;
+            }
+            self.held.insert((fresh, bounds.start, bounds.end));
+            for each in first..=last {
+                if let Some((was, now)) = self.other(fresh, each) {
+                    self.pair(was, now);
+                }
+            }
+        }
+        if self.half(fresh).names(tile + 1) {
+            if let Some((was, now)) = self.other(fresh, tile + 1) {
+                self.pair(was, now);
+            }
+        }
+    }
+}
+
+/// The changed tiles of the transaction from `old` to `new`, of which the
+/// transaction tells `effects`: `kept` tells whether a tile can be as it
+/// was.
+fn altered_tiles(
+    old: &DriverState,
+    new: &DriverState,
+    effects: &Effects,
+    kept: bool,
+) -> Vec<TileDelta> {
+    let mut finder = Finder {
+        old: Half::new(old),
+        new: Half::new(new),
+        edits: &effects.text_edits,
+        was: BTreeSet::new(),
+        now: BTreeSet::new(),
+        told_was: BTreeSet::new(),
+        told_now: BTreeSet::new(),
+        other_now: BTreeSet::new(),
+        held: BTreeSet::new(),
+        out: BTreeMap::new(),
+    };
+    for (owner, bounds) in &effects.removed {
+        finder.lone(*owner, Some(*bounds), None);
+    }
+    for (owner, bounds) in &effects.inserted {
+        finder.lone(*owner, None, Some(*bounds));
+    }
+    for owner in effects
+        .replaced
+        .iter()
+        .map(|(owner, _, _)| owner)
+        .chain(effects.remote.iter().map(|(owner, _)| owner))
+    {
+        if let (Some(was), Some(now)) = (finder.old.index_of(*owner), finder.new.index_of(*owner)) {
+            finder.pair(was, now);
+        }
+    }
+    if kept {
+        let was: Vec<usize> = finder.was.iter().copied().collect();
+        let now: Vec<usize> = finder.now.iter().copied().collect();
+        finder.told_was = was.iter().copied().collect();
+        finder.told_now = now.iter().copied().collect();
+        for tile in was {
+            finder.reach(false, tile);
+        }
+        for tile in now {
+            finder.reach(true, tile);
+        }
+    }
+    finder.out.into_values().collect()
+}
+
+/// The transaction itself: the new state, and what was read again.
+#[allow(clippy::too_many_lines)]
+fn transact(
     input: CommitInput<'_>,
     ids: &mut IdSource,
     switches: FaultSwitch,
@@ -465,7 +890,7 @@ pub(crate) fn commit_transaction(
                         let abs_new_end = abs_new_start + (abs_old.end - abs_old.start);
                         reusable_old_hosts.insert(
                             (abs_new_start, abs_new_end, first_p.start, h.in_table_cell),
-                            (h.host_id, Arc::clone(&h.data)),
+                            (h.host_id, Arc::clone(&h.data), h.rel_pieces.as_slice()),
                         );
                     }
                 }
@@ -504,12 +929,18 @@ pub(crate) fn commit_transaction(
             for rh in &raw.raw_hosts {
                 let reused =
                     if let (Some(fp), Some(lp)) = (rh.rel_pieces.first(), rh.rel_pieces.last()) {
-                        reusable_old_hosts.remove(&(
-                            t_start + fp.start,
-                            t_start + lp.end,
-                            fp.start,
-                            rh.in_table_cell,
-                        ))
+                        // What was read of a host holds of it when each of
+                        // its pieces is where it was in its tile: a line of
+                        // it that starts elsewhere is another text.
+                        reusable_old_hosts
+                            .remove(&(
+                                t_start + fp.start,
+                                t_start + lp.end,
+                                fp.start,
+                                rh.in_table_cell,
+                            ))
+                            .filter(|(_, _, pieces)| *pieces == rh.rel_pieces.as_slice())
+                            .map(|(hid, data, _)| (hid, data))
                     } else {
                         None
                     };

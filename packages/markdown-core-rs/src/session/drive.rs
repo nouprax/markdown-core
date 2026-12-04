@@ -14,15 +14,77 @@
 //!
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
-use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
-use crate::session::read::{
-    ContainerHead, ContainerOpener, ContainerProps, DefInfo, Reader, Whole,
+use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Status};
+use crate::session::scope::{DefRun, LeftBorder, ScopeStats, TileStats};
+use crate::session::tree::{
+    anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
-use crate::session::scope::{LeftBorder, TileStats};
-use crate::session::tree::{clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode};
 use core::ops::Range;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
+
+/// A container that reaches past one tile, as that tile sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerHead {
+    /// The fields of the container's node that are not nodes.
+    pub props: ContainerProps,
+    /// The anchor of the container's node.
+    pub anchor: Option<String>,
+    /// The attributes of the container's node.
+    pub attributes: Attributes,
+    /// Present in the tile the container starts in.
+    pub opener: Option<ContainerOpener>,
+}
+
+/// The start of a container, in the tile that holds it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerOpener {
+    /// From the start of the container to its first content in the tile.
+    pub bounds: Bounds,
+    /// How much nodes of [`TileNodes::nodes`][crate::session::TileNodes::nodes] are this container's title,
+    /// label, term or head, not its content.
+    pub head_nodes: u32,
+}
+
+/// The fields of a container's node that are not nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContainerProps {
+    Callout {
+        variant: Option<String>,
+        collapsed: Option<bool>,
+    },
+    List {
+        flavor: Flavor,
+        start: Option<u64>,
+        delimiter: Option<Delimiter>,
+        tight: bool,
+    },
+    ListItem {
+        status: Option<Status>,
+    },
+    Table {
+        columns: Vec<Flow>,
+    },
+    CodeBlock {
+        info: Option<String>,
+        language: Option<String>,
+        fenced: bool,
+        closed: bool,
+    },
+    FormulaBlock,
+    Footnote {
+        label: Option<String>,
+    },
+    Directive {
+        name: String,
+    },
+    DefinitionList,
+    /// One `: ` of a definition: `body_index` is its place among them.
+    Definition {
+        compact: bool,
+        body_index: u32,
+    },
+}
 
 /// A container, as the stretch that was walked sees it.
 pub(crate) struct Head {
@@ -272,7 +334,11 @@ impl<'a, I> Level<'a, I> {
     }
 }
 
-fn narrow(count: usize) -> u32 {
+fn narrow(index: usize) -> u16 {
+    u16::try_from(index).unwrap_or(u16::MAX)
+}
+
+fn narrow_wide(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
@@ -536,7 +602,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     spot,
                     index: 0,
                     extent: Bounds::new(start, end.max(start)),
-                    heads: Some(narrow(term.len())),
+                    heads: Some(narrow_wide(term.len())),
                     items,
                 });
             }
@@ -609,20 +675,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let name = Bounds::new(base + rel_id_span.start, base + rel_id_span.end);
                 if starts {
                     // It gives its identifier to no peer: it is text.
-                    let text = Node::new(
-                        Kind::Text {
-                            literal: format!("#{id}#"),
-                        },
-                        name,
-                    );
-                    let line = Bounds::new(base + rel_line_span.start, base + rel_line_span.end);
-                    let node = Node::new(
-                        Kind::Paragraph {
-                            content: vec![text],
-                        },
-                        line,
-                    );
-                    run.items.push(place(*sink, cursor, &node, 0));
+                    let node = anchor_text(id, *rel_id_span, *rel_line_span);
+                    run.items.push(place(*sink, cursor, &node, base));
                 } else {
                     run.anchor = Some(id.clone());
                     *cursor = (*cursor).max(name.end);
@@ -706,7 +760,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 spot: frame.open,
                 index: frame.index,
                 extent,
-                heads: frame.local.then(|| narrow(rel_term.len())),
+                heads: frame.local.then(|| narrow_wide(rel_term.len())),
                 items: level.items,
             }),
             OpenHead::PeerDefBody { .. } => run.held.push(Held {
@@ -976,7 +1030,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 props,
                 anchor,
                 attributes,
-                opener: local.then(|| opener(start, narrow(heads))),
+                opener: local.then(|| opener(start, narrow_wide(heads))),
             },
             bounds: whole.bounds,
             extent: run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor)),
@@ -1012,5 +1066,311 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             self.leave(level, None);
             open = true;
         }
+    }
+}
+
+/// The definition a peer is in.
+pub(crate) struct DefInfo {
+    /// The definition's node.
+    pub bounds: Bounds,
+    pub compact: bool,
+    /// The place of the peer among the `: ` of the definition.
+    pub index: u32,
+}
+
+/// A definition or one more body of the one before.
+enum DefSort {
+    Term { start: usize, compact: bool },
+    Peer,
+}
+
+/// The node that peers side by side make together: a run.
+pub(crate) struct Whole<'a> {
+    /// The first of them.
+    pub first: Spot,
+    pub item: &'a TileItem,
+    /// The node.
+    pub bounds: Bounds,
+    /// What they sum up to.
+    pub scope: ScopeStats,
+    /// Whether the last of them is open where the tiles run out.
+    pub open: bool,
+    /// The identifier that a block identifier line after them gives.
+    pub anchor: Option<String>,
+}
+
+/// How the peers of the scope at `depth` in a stretch sort for a
+/// definition list: none when the stretch is all in one of them, and no
+/// answer when the scope ends in the stretch.
+fn sorts(scope: &TileStats, depth: usize) -> Option<DefRun> {
+    scope.blocks_at(depth)?;
+    Some(
+        scope
+            .scope_at(depth)
+            .map(|scope| scope.defs)
+            .unwrap_or_default(),
+    )
+}
+
+/// Lookups over the block tree of one snapshot.
+///
+/// Each one is a walk over a stretch of items whose summary fits a rule:
+/// stretches of tiles that fit whole are passed by their summary, so each
+/// lookup is `O(log B)`.
+pub(crate) struct Reader<'a> {
+    pub(crate) tree: &'a TileTree,
+    /// Where the document's node ends.
+    pub(crate) end: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(tree: &'a TileTree, end: usize) -> Self {
+        Self { tree, end }
+    }
+
+    pub(crate) fn item(&self, spot: Spot) -> Option<(usize, &'a TileItem)> {
+        let (base, rec) = self.tree.tile_at(spot.tile)?;
+        rec.rel_items.get(spot.item).map(|item| (base, item))
+    }
+
+    /// The item that opened the container which is open at `depth` where
+    /// `tile` starts.
+    pub(crate) fn open_of(&self, tile: usize, depth: usize) -> Option<Spot> {
+        let level = narrow(depth);
+        let run = self
+            .tree
+            .run_back(Spot { tile, item: 0 }, |scope| scope.min_depth > level);
+        run.stop.map(|(spot, _)| spot)
+    }
+
+    /// The item that closes the container `open` opened in the scope at
+    /// `depth`.
+    fn close_of(&self, open: Spot, depth: usize) -> Option<Spot> {
+        let level = narrow(depth);
+        let from = Spot {
+            tile: open.tile,
+            item: open.item + 1,
+        };
+        let run = self.tree.run_ahead(from, |scope| scope.min_depth > level);
+        run.stop.map(|(spot, _)| spot)
+    }
+
+    /// The peer in the scope at `depth` before item `item` of `tile`,
+    /// which is in that scope: a node, or what opened a container.
+    fn before(&self, tile: usize, item: usize, depth: usize) -> Option<Spot> {
+        let run = self.tree.run_back(Spot { tile, item }, |scope| {
+            scope.blocks_at(depth) == Some(0)
+        });
+        let (found, piece) = run.stop?;
+        piece
+            .scope_at(depth)
+            .is_some_and(ScopeStats::has_peers)
+            .then_some(found)
+    }
+
+    /// Where the list item that `open` opened in the scope at `depth`
+    /// ends: before the blank lines that its list has after it.
+    pub(crate) fn item_end(&self, open: Spot, depth: usize) -> usize {
+        match self
+            .close_of(open, depth)
+            .and_then(|close| self.item(close))
+        {
+            Some((stop, TileItem::Close(CloseTail::ListItem { rel_item_end, .. }))) => {
+                stop + rel_item_end
+            }
+            _ => self.end,
+        }
+    }
+
+    /// The run that the peer at `spot` of the scope at `depth` is a part
+    /// of with the peers it fuses with, and the item after the run.
+    pub(crate) fn peers(&self, spot: Spot, depth: usize) -> Option<(Whole<'a>, Spot)> {
+        let one = |scope: &TileStats| scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1);
+        let past = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        };
+        let lead = self.tree.run_back(past, one);
+        let (first, _) = self
+            .tree
+            .run_ahead(lead.cut, |scope| scope.blocks_at(depth) == Some(0))
+            .stop?;
+        let run = self.tree.run_ahead(first, one);
+        let scope = *run.stats.scope_at(depth)?;
+        let (base, item) = self.item(first)?;
+        let start = base + item.start()?;
+        let open = run.stats.exit_depth > narrow(depth);
+        let end = if open {
+            self.end
+        } else {
+            scope.end.map_or(start, |end| run.base + end)
+        };
+        let anchor = if scope.anchored {
+            let last = self.before(run.cut.tile, run.cut.item, depth)?;
+            match self.item(last)?.1 {
+                TileItem::Node(TileNode::AnchorLine { id, .. }) => Some(id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let whole = Whole {
+            first,
+            item,
+            bounds: Bounds::new(start, end.max(start)),
+            scope,
+            open,
+            anchor,
+        };
+        Some((whole, run.cut))
+    }
+
+    fn def_sort(&self, spot: Spot) -> Option<DefSort> {
+        let (base, item) = self.item(spot)?;
+        match item {
+            TileItem::Node(TileNode::Definition(node)) => {
+                let Kind::Definition { compact, .. } = &node.kind else {
+                    return None;
+                };
+                Some(DefSort::Term {
+                    start: base + node.span.start,
+                    compact: *compact,
+                })
+            }
+            TileItem::Open(OpenHead::Definition {
+                rel_start, compact, ..
+            }) => Some(DefSort::Term {
+                start: base + rel_start,
+                compact: *compact,
+            }),
+            TileItem::Node(TileNode::PeerDefBody { .. })
+            | TileItem::Open(OpenHead::PeerDefBody { .. }) => Some(DefSort::Peer),
+            _ => None,
+        }
+    }
+
+    /// Where the last peer of the stretch `run` of the scope at `depth`
+    /// ends.
+    fn run_end(&self, run: &crate::session::tree::Run, depth: usize) -> Option<usize> {
+        if run.stats.exit_depth > narrow(depth) {
+            return Some(self.end);
+        }
+        let end = run.stats.scope_at(depth)?.end?;
+        Some(run.base + end)
+    }
+
+    /// The definition that the peer at `spot`, a definition or one more
+    /// body of one, is in.
+    pub(crate) fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
+        let bodies_of = |scope: &TileStats| {
+            sorts(scope, depth).is_some_and(|run| run.terms == 0 && run.others == 0)
+        };
+        let one = |scope: &TileStats| {
+            sorts(scope, depth).is_some_and(|run| run.terms <= 1 && run.others == 0)
+        };
+        let (term, between) = match self.def_sort(spot)? {
+            DefSort::Term { .. } => (spot, None),
+            DefSort::Peer => {
+                let run = self.tree.run_back(spot, bodies_of);
+                let (term, _) = run.stop?;
+                (term, Some(sorts(&run.stats, depth)?.bodies))
+            }
+        };
+        let DefSort::Term { start, compact } = self.def_sort(term)? else {
+            return None;
+        };
+        // The term has its first body with it.
+        let index = between.map_or(0, |between| 1 + between);
+        let end = self
+            .run_end(&self.tree.run_ahead(term, one), depth)
+            .map_or(start, |end| end.max(start));
+        Some(DefInfo {
+            bounds: Bounds::new(start, end),
+            compact,
+            index,
+        })
+    }
+}
+
+/// What a tile reads of the containers around it.
+pub(crate) struct Around {
+    /// The containers of the tile: each one is in the one before it.
+    pub heads: Vec<Head>,
+    /// The identifiers that block identifier lines after the tile give to
+    /// nodes of it, each with the bounds its node then has.
+    pub names: Vec<(String, Bounds)>,
+}
+
+/// Set where the opener of each of `heads`, which are a path, ends: at
+/// the first content of its container, which is the container in it, or
+/// the first node that is of no head. `start` tells where a node of the
+/// tile starts, by its place among them.
+pub(crate) fn set_openers(heads: &mut [Head], start: impl Fn(usize) -> Option<usize>) {
+    let count: u32 = heads
+        .iter()
+        .filter_map(|head| head.shown.opener)
+        .map(|opener| opener.head_nodes)
+        .sum();
+    let content = start(count as usize);
+    for at in 0..heads.len() {
+        let Some(found) = heads[at].shown.opener else {
+            continue;
+        };
+        let head = &heads[at];
+        let next = heads
+            .get(at + 1)
+            .map(|other| other.extent.start)
+            .or(content);
+        let end = next.map_or(head.extent.end, |next| next.min(head.extent.end));
+        let from = head.bounds.start;
+        heads[at].shown.opener = Some(ContainerOpener {
+            bounds: Bounds::new(from, end.max(from)),
+            head_nodes: found.head_nodes,
+        });
+    }
+}
+
+/// The sink that lists the containers of a tile, and keeps of each node
+/// where it starts.
+struct PathSink {
+    /// Innermost first.
+    heads: Vec<Head>,
+    names: Vec<(String, Bounds)>,
+}
+
+impl ScopeSink for PathSink {
+    type Item = usize;
+
+    fn map_node(&mut self, rel: &Node, base: usize) -> usize {
+        base + rel.span.start
+    }
+
+    fn name_node(&mut self, _: &mut usize, id: &str, bounds: Bounds) {
+        self.names.push((id.to_string(), bounds));
+    }
+
+    fn push_peer(&mut self, head: Head, mut items: Vec<usize>, out: &mut Vec<usize>) {
+        self.heads.push(head);
+        out.append(&mut items);
+    }
+}
+
+impl Reader<'_> {
+    /// What `tile` reads of the containers around it: no node is made.
+    pub(crate) fn around(&self, tile: usize) -> Option<Around> {
+        self.tree.tile_at(tile)?;
+        let mut sink = PathSink {
+            heads: vec![],
+            names: vec![],
+        };
+        let (metadata, content) = ScopeDriver::run(self, tile..tile + 1, &mut sink);
+        let PathSink { mut heads, names } = sink;
+        heads.reverse();
+        let lead = usize::from(metadata.is_some());
+        set_openers(&mut heads, |at| match at.checked_sub(lead) {
+            None => metadata,
+            Some(at) => content.get(at).copied(),
+        });
+        Some(Around { heads, names })
     }
 }

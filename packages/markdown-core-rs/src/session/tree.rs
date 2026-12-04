@@ -5,13 +5,17 @@
 //! supporting both top-level and container-interior incremental splicing in `O(log B)`
 //! with zero recursive functions or recursive `Clone`/`Drop` instantiations.
 
-use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Note, Referent, Status};
-use crate::event::Event;
+use crate::ast::{
+    Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Item, Kind, Node, Note,
+    Referent, Scalar, Status, Value,
+};
+use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{BodyRun, TileStats};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::tokenizer::{Container, FlowState};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Active open container descriptor at a tile border.
@@ -308,6 +312,30 @@ impl TileRecord {
         self.cached_stats
     }
 
+    /// A number for what the tile reads as by its own: its size, its nodes
+    /// and where its items are, and its events. Two tiles with one mark
+    /// read the same where the containers around them are the same. What
+    /// an item tells of how it fuses is not in the mark: that is of the
+    /// containers.
+    #[must_use]
+    pub(crate) fn mark(&self) -> u64 {
+        own_mark(self)
+    }
+
+    /// The leaf events of the tile, which starts at `base`: those of its
+    /// block and of each region of text in it, in source order.
+    #[must_use]
+    pub(crate) fn leaves(&self, base: usize) -> Vec<Leaf> {
+        let mut list = vec![];
+        let mut units = 0;
+        leaves(base, &self.block_events, true, &mut units, &mut list);
+        for host in &self.hosts {
+            leaves(base, &host.data.sub_events, false, &mut units, &mut list);
+        }
+        list.sort_by_key(|leaf| leaf.bounds.start);
+        list
+    }
+
     /// The summary of each of the items.
     #[must_use]
     pub(crate) fn pieces(&self) -> Vec<TileStats> {
@@ -323,6 +351,83 @@ impl TileRecord {
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
         )
+    }
+}
+
+/// A leaf event of a tile, and where it is in its events.
+pub(crate) struct Leaf {
+    pub bounds: Bounds,
+    pub name: Name,
+    /// The construct it is in; `0` for none.
+    pub unit: u32,
+    /// Whether it is of the block, and not of a region of text in it.
+    pub block: bool,
+    /// Whether it is in a fence of a block.
+    pub fence: bool,
+    /// How much containers with a prefix of their own it is in.
+    pub frames: u16,
+}
+
+/// The leaves of `events`, which are relative to `base`.
+fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mut Vec<Leaf>) {
+    let mut stack: Vec<(u32, bool, u16)> = vec![];
+    let (mut unit, mut fence, mut frames) = (0, false, 0);
+    let mut index = 0;
+    while index < events.len() {
+        let event = &events[index];
+        if event.kind == Step::Exit {
+            if let Some(last) = stack.pop() {
+                (unit, fence, frames) = last;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(exit) = events.get(index + 1).filter(|next| next.kind == Step::Exit) {
+            // A linked leaf of the block events is a share of an inline
+            // region, whose own events hold its bytes.
+            let linked = block && event.link.is_some();
+            if !linked && exit.point.index > event.point.index {
+                list.push(Leaf {
+                    bounds: Bounds::new(base + event.point.index, base + exit.point.index),
+                    name: event.name,
+                    unit,
+                    block,
+                    fence,
+                    frames,
+                });
+            }
+            index += 2;
+            continue;
+        }
+        stack.push((unit, fence, frames));
+        match event.name.sort() {
+            Sort::Whole => {
+                *units += 1;
+                unit = *units;
+                fence = false;
+            }
+            Sort::Part => {
+                fence |= matches!(
+                    event.name,
+                    Name::CodeFencedFence
+                        | Name::FormulaFence
+                        | Name::DirectiveContainerFence
+                        | Name::CommentFence
+                );
+            }
+            _ => {}
+        }
+        if matches!(
+            event.name,
+            Name::BlockQuote
+                | Name::ListItem
+                | Name::FootnoteDefinition
+                | Name::DirectiveContainer
+                | Name::DefinitionBody
+        ) {
+            frames += 1;
+        }
+        index += 1;
     }
 }
 
@@ -1187,4 +1292,588 @@ pub fn clone_shifted(root: &Node, offset: usize) -> (Node, usize) {
     }
 
     (built.pop().expect("expected root node"), count)
+}
+
+/// The paragraph that a block identifier line `#id#` is when it gives its
+/// identifier to no peer: `name` is where the identifier with its markers
+/// is, `line` where the line is.
+#[must_use]
+pub(crate) fn anchor_text(id: &str, name: Bounds, line: Bounds) -> Node {
+    let text = Node::new(
+        Kind::Text {
+            literal: format!("#{id}#"),
+        },
+        name,
+    );
+    Node::new(
+        Kind::Paragraph {
+            content: vec![text],
+        },
+        line,
+    )
+}
+
+/// Content summed up to one number.
+struct Mark(u64);
+
+impl Mark {
+    fn word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn size(&mut self, size: usize) {
+        self.word(size as u64);
+    }
+
+    fn bounds(&mut self, bounds: Bounds) {
+        self.size(bounds.start);
+        self.size(bounds.end);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.size(text.len());
+        for part in text.as_bytes().chunks(8) {
+            let mut word = [0u8; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.word(u64::from_le_bytes(word));
+        }
+    }
+
+    fn option(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) => {
+                self.word(1);
+                self.text(text);
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn destination(&mut self, dest: &Destination) {
+        match dest {
+            Destination::Url(url) => {
+                self.word(1);
+                self.text(url);
+            }
+            Destination::Cross { path, anchor } => {
+                self.word(2);
+                self.text(path);
+                self.option(anchor.as_deref());
+            }
+            Destination::Reference(label) => {
+                self.word(3);
+                self.text(label);
+            }
+        }
+    }
+
+    fn dimensions(&mut self, dimensions: Option<Dimensions>) {
+        match dimensions {
+            Some(found) => {
+                self.word(1 + u64::from(found.width));
+                self.word(found.height.map_or(0, |height| 1 + u64::from(height)));
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn value(&mut self, value: Option<&Value>) {
+        match value {
+            None => self.word(0),
+            Some(Value::Scalar(Scalar::Null)) => self.word(1),
+            Some(Value::Scalar(Scalar::Bool(flag))) => self.word(2 + u64::from(*flag)),
+            Some(Value::Scalar(Scalar::Number(text))) => {
+                self.word(4);
+                self.text(text);
+            }
+            Some(Value::Scalar(Scalar::Text(text))) => {
+                self.word(5);
+                self.text(text);
+            }
+            Some(Value::List(list)) => {
+                self.word(6);
+                self.size(list.len());
+                for item in list {
+                    match item {
+                        Item::Number(text) => {
+                            self.word(1);
+                            self.text(text);
+                        }
+                        Item::Text(text) => {
+                            self.word(2);
+                            self.text(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fields of `kind` that are not nodes, and how the nodes it owns
+    /// are shared out among its fields.
+    #[allow(clippy::too_many_lines)]
+    fn kind(&mut self, kind: &Kind) {
+        match kind {
+            Kind::Document { metadata, content } => {
+                self.word(1);
+                self.word(u64::from(metadata.is_some()));
+                self.size(content.len());
+            }
+            Kind::Callout {
+                variant,
+                collapsed,
+                title,
+                content,
+            } => {
+                self.word(2);
+                self.option(variant.as_deref());
+                self.word(collapsed.map_or(0, |flag| 1 + u64::from(flag)));
+                self.size(title.as_ref().map_or(0, |title| 1 + title.len()));
+                self.size(content.len());
+            }
+            Kind::Paragraph { content } => {
+                self.word(3);
+                self.size(content.len());
+            }
+            Kind::Heading { level, content } => {
+                self.word(4);
+                self.word(u64::from(*level));
+                self.size(content.len());
+            }
+            Kind::ThematicBreak => self.word(5),
+            Kind::List {
+                flavor,
+                start,
+                delimiter,
+                tight,
+                items,
+            } => {
+                self.word(6);
+                self.word(*flavor as u64);
+                self.word(start.map_or(0, |start| start.wrapping_add(1)));
+                self.word(delimiter.map_or(0, |found| 1 + found as u64));
+                self.word(u64::from(*tight));
+                self.size(items.len());
+            }
+            Kind::ListItem { status, content } => {
+                self.word(7);
+                self.word(status.map_or(0, |found| 1 + found as u64));
+                self.size(content.len());
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced,
+                closed,
+            } => {
+                self.word(8);
+                self.option(info.as_deref());
+                self.option(language.as_deref());
+                self.text(literal);
+                self.word(u64::from(*fenced) | u64::from(*closed) << 1);
+            }
+            Kind::HtmlBlock { literal } => {
+                self.word(9);
+                self.text(literal);
+            }
+            Kind::FormulaBlock { literal } => {
+                self.word(10);
+                self.text(literal);
+            }
+            Kind::Table {
+                columns,
+                head,
+                content,
+            } => {
+                self.word(11);
+                self.size(columns.len());
+                for flow in columns {
+                    self.word(*flow as u64);
+                }
+                self.size(head.len());
+                self.size(content.len());
+            }
+            Kind::TableRow { cells } => {
+                self.word(12);
+                self.size(cells.len());
+            }
+            Kind::TableCell { content } => {
+                self.word(13);
+                self.size(content.len());
+            }
+            Kind::DirectiveBlock {
+                name,
+                label,
+                content,
+            } => {
+                self.word(14);
+                self.text(name);
+                self.word(u64::from(label.is_some()));
+                self.size(content.len());
+            }
+            Kind::DirectiveLabel { content } => {
+                self.word(15);
+                self.size(content.len());
+            }
+            Kind::Text { literal } => {
+                self.word(16);
+                self.text(literal);
+            }
+            Kind::SoftBreak => self.word(17),
+            Kind::LineBreak => self.word(18),
+            Kind::Code { literal } => {
+                self.word(19);
+                self.text(literal);
+            }
+            Kind::Html { literal } => {
+                self.word(20);
+                self.text(literal);
+            }
+            Kind::CrossLink { dest, label } => {
+                self.word(21);
+                self.destination(dest);
+                self.option(label.as_deref());
+            }
+            Kind::CrossEmbed {
+                dest,
+                label,
+                dimensions,
+            } => {
+                self.word(22);
+                self.destination(dest);
+                self.option(label.as_deref());
+                self.dimensions(*dimensions);
+            }
+            Kind::Comment { literal } => {
+                self.word(23);
+                self.text(literal);
+            }
+            Kind::Formula { mode, literal } => {
+                self.word(24);
+                self.word(*mode as u64);
+                self.text(literal);
+            }
+            Kind::Emphasis { content } => {
+                self.word(25);
+                self.size(content.len());
+            }
+            Kind::Strong { content } => {
+                self.word(26);
+                self.size(content.len());
+            }
+            Kind::Strikethrough { content } => {
+                self.word(27);
+                self.size(content.len());
+            }
+            Kind::Mark { content } => {
+                self.word(28);
+                self.size(content.len());
+            }
+            Kind::Insertion { content } => {
+                self.word(29);
+                self.size(content.len());
+            }
+            Kind::Span { content } => {
+                self.word(30);
+                self.size(content.len());
+            }
+            Kind::Superscript { content } => {
+                self.word(31);
+                self.size(content.len());
+            }
+            Kind::Subscript { content } => {
+                self.word(32);
+                self.size(content.len());
+            }
+            Kind::Link {
+                dest,
+                title,
+                content,
+            } => {
+                self.word(33);
+                self.destination(dest);
+                self.option(title.as_deref());
+                self.size(content.len());
+            }
+            Kind::Embed {
+                dest,
+                title,
+                dimensions,
+                content,
+            } => {
+                self.word(34);
+                self.destination(dest);
+                self.option(title.as_deref());
+                self.dimensions(*dimensions);
+                self.size(content.len());
+            }
+            Kind::Directive { name, label } => {
+                self.word(35);
+                self.text(name);
+                self.word(u64::from(label.is_some()));
+            }
+            Kind::Cite { citations } => {
+                self.word(36);
+                self.size(citations.len());
+            }
+            Kind::Topic { name } => {
+                self.word(37);
+                self.text(name);
+            }
+            Kind::DefinitionList { definitions } => {
+                self.word(38);
+                self.size(definitions.len());
+            }
+            Kind::Definition {
+                term,
+                bodies,
+                compact,
+            } => {
+                self.word(39);
+                self.word(u64::from(*compact));
+                self.size(term.len());
+                self.size(bodies.len());
+                for each in bodies {
+                    self.size(each.len());
+                }
+            }
+            Kind::Citation {
+                referent,
+                prefix,
+                suffix,
+            } => {
+                self.word(40);
+                match referent {
+                    Referent::Bib { key, mode } => {
+                        self.word(1);
+                        self.text(key);
+                        self.word(*mode as u64);
+                    }
+                    Referent::Footnote(Note::Label(label)) => {
+                        self.word(2);
+                        self.text(label);
+                    }
+                    Referent::Footnote(Note::Inline(_)) => self.word(3),
+                }
+                self.size(prefix.len());
+                self.size(suffix.len());
+            }
+            Kind::Footnote { label, content } => {
+                self.word(41);
+                self.option(label.as_deref());
+                self.size(content.len());
+            }
+            Kind::Metadata { fields } => {
+                self.word(42);
+                for value in [
+                    &fields.name,
+                    &fields.title,
+                    &fields.subtitle,
+                    &fields.time,
+                    &fields.date,
+                    &fields.authors,
+                    &fields.keywords,
+                    &fields.abstract_,
+                    &fields.state,
+                    &fields.comment,
+                ] {
+                    self.value(value.as_ref());
+                }
+            }
+            Kind::Reference { label, dest, title } => {
+                self.word(43);
+                self.text(label);
+                self.destination(dest);
+                self.option(title.as_deref());
+            }
+        }
+    }
+
+    /// `nodes` and each node they own, with no recursion.
+    fn nodes<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>) {
+        let mut left: Vec<&Node> = nodes.into_iter().collect();
+        self.size(left.len());
+        left.reverse();
+        while let Some(node) = left.pop() {
+            self.bounds(node.span);
+            self.option(node.anchor.as_deref());
+            self.size(node.attributes.classes.len());
+            for class in &node.attributes.classes {
+                self.text(class);
+            }
+            self.size(node.attributes.records.len());
+            for record in &node.attributes.records {
+                self.text(&record.name);
+                self.text(&record.value);
+            }
+            self.kind(&node.kind);
+            left.extend(node.owned().into_iter().rev());
+        }
+    }
+
+    /// What the tokens of a tile read of its leaves: where each is, its
+    /// class, and for a delimiter the construct it pairs in, as the place
+    /// of that construct among those that have delimiters.
+    fn leaves(&mut self, leaves: &[Leaf]) {
+        let mut units: BTreeMap<u32, usize> = BTreeMap::new();
+        self.size(leaves.len());
+        for leaf in leaves {
+            self.bounds(leaf.bounds);
+            match leaf.name.sort() {
+                Sort::Content | Sort::Whole | Sort::Part => self.word(1),
+                Sort::Prefix => {
+                    self.word(2);
+                    self.word(u64::from(leaf.frames));
+                }
+                Sort::Space => self.word(3),
+                Sort::Literal => self.word(4),
+                Sort::Lone => self.word(5),
+                Sort::Unclosed => self.word(6),
+                Sort::UnclosedInner => self.word(7),
+                Sort::Unmatched => self.word(8),
+                Sort::UnresolvedOpen => self.word(9),
+                Sort::UnresolvedClose => self.word(10),
+                Sort::Delimiter => {
+                    self.word(11);
+                    let next = units.len() + 1;
+                    let place = if leaf.unit == 0 {
+                        0
+                    } else {
+                        *units.entry(leaf.unit).or_insert(next)
+                    };
+                    self.size(place);
+                    // The fence of a container pairs with the other fence
+                    // of that container.
+                    let fence = match leaf.name {
+                        Name::CodeFencedFenceSequence | Name::FormulaSequence => 1,
+                        Name::DirectiveContainerSequence => 2,
+                        _ => 0,
+                    };
+                    self.word(fence | u64::from(leaf.fence) << 2 | u64::from(leaf.block) << 3);
+                }
+            }
+        }
+    }
+}
+
+/// What [`TileRecord::mark`] tells of `rec`.
+fn own_mark(rec: &TileRecord) -> u64 {
+    let mut mark = Mark(0xCBF2_9CE4_8422_2325);
+    mark.size(rec.tile_bytes);
+    mark.nodes(rec.rel_metadata.as_deref());
+    mark.size(rec.rel_items.len());
+    for item in rec.rel_items.iter() {
+        match item {
+            TileItem::ItemStep { .. } => mark.word(1),
+            TileItem::Node(TileNode::Block(node)) => {
+                mark.word(2);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::ListItem { node, .. }) => {
+                mark.word(3);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::Definition(node)) => {
+                mark.word(4);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::PeerDefBody {
+                rel_end, content, ..
+            }) => {
+                mark.word(5);
+                mark.size(*rel_end);
+                mark.nodes(content);
+            }
+            TileItem::Node(TileNode::TableStart {
+                rel_span,
+                head,
+                rows,
+                ..
+            }) => {
+                mark.word(6);
+                mark.bounds(*rel_span);
+                mark.nodes(head);
+                mark.nodes(rows);
+            }
+            TileItem::Node(TileNode::TableRow { node }) => {
+                mark.word(7);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::CodeFencedStart {
+                rel_span, literal, ..
+            }) => {
+                mark.word(8);
+                mark.bounds(*rel_span);
+                mark.text(literal);
+            }
+            TileItem::Node(TileNode::CodeFencedPiece {
+                rel_end, literal, ..
+            }) => {
+                mark.word(9);
+                mark.size(rel_end.map_or(0, |end| end + 1));
+                mark.text(literal);
+            }
+            TileItem::Node(TileNode::AnchorLine {
+                rel_id_span,
+                rel_line_span,
+                id,
+                ..
+            }) => {
+                // The line reads as the paragraph it is when it gives its
+                // identifier to no peer: whether it does is of the
+                // containers.
+                mark.word(2);
+                mark.nodes([&anchor_text(id, *rel_id_span, *rel_line_span)]);
+            }
+            TileItem::Open(OpenHead::Callout {
+                rel_start,
+                rel_title,
+                ..
+            }) => {
+                mark.word(11);
+                mark.size(*rel_start);
+                mark.nodes(rel_title.iter().flatten());
+            }
+            TileItem::Open(OpenHead::ListItem { rel_start, .. }) => {
+                mark.word(12);
+                mark.size(*rel_start);
+            }
+            TileItem::Open(OpenHead::Directive {
+                rel_start,
+                rel_label,
+                ..
+            }) => {
+                mark.word(13);
+                mark.size(*rel_start);
+                mark.nodes(rel_label.as_deref());
+            }
+            TileItem::Open(OpenHead::Footnote { rel_start, .. }) => {
+                mark.word(14);
+                mark.size(*rel_start);
+            }
+            TileItem::Open(OpenHead::Definition {
+                rel_start,
+                rel_term,
+                ..
+            }) => {
+                mark.word(15);
+                mark.size(*rel_start);
+                mark.nodes(rel_term);
+            }
+            TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
+            TileItem::Close(tail) => {
+                mark.word(17);
+                mark.size(match tail {
+                    CloseTail::Callout { rel_end }
+                    | CloseTail::Directive { rel_end, .. }
+                    | CloseTail::Footnote { rel_end }
+                    | CloseTail::DefBody { rel_end } => *rel_end,
+                    CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
+                });
+            }
+        }
+    }
+    mark.leaves(&rec.leaves(0));
+    mark.0
 }
