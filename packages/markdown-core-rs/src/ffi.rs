@@ -72,7 +72,7 @@ pub unsafe extern "C" fn markdown_core_wire_free(wire: *mut u8) {
 const AREA_ALIGN: usize = 8;
 
 /// The layout of an area of `size` bytes, or `None` for a size no area has.
-fn area_layout(size: usize) -> Option<Layout> {
+fn area_fit(size: usize) -> Option<Layout> {
     Layout::from_size_align(size.max(1), AREA_ALIGN).ok()
 }
 
@@ -82,9 +82,9 @@ fn area_layout(size: usize) -> Option<Layout> {
 /// there is no room for it.
 #[no_mangle]
 pub extern "C" fn markdown_core_alloc(size: usize) -> *mut u8 {
-    match area_layout(size) {
-        // SAFETY: the layout has a size of at least one byte.
-        Some(layout) => unsafe { alloc_zeroed(layout) },
+    match area_fit(size) {
+        // SAFETY: the fit has a size of at least one byte.
+        Some(fit) => unsafe { alloc_zeroed(fit) },
         None => core::ptr::null_mut(),
     }
 }
@@ -100,9 +100,9 @@ pub unsafe extern "C" fn markdown_core_release(area: *mut u8, size: usize) {
     if area.is_null() {
         return;
     }
-    if let Some(layout) = area_layout(size) {
-        // SAFETY: the area was made with this layout.
-        unsafe { dealloc(area, layout) };
+    if let Some(fit) = area_fit(size) {
+        // SAFETY: the area was made with this fit.
+        unsafe { dealloc(area, fit) };
     }
 }
 
