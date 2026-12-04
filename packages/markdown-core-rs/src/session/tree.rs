@@ -337,6 +337,17 @@ pub struct InlineData {
     pub probed_defs: Vec<DefKey>,
     /// The loose ends of the text of this host.
     pub(crate) ends: SpanEnds,
+    /// Where each outermost construct starts that a scan stopped in at
+    /// the end of the text, and what the scan is for: the text after the
+    /// tile is asked for it, and not read as one with the tile.
+    pub(crate) stops: Vec<(usize, u64)>,
+    /// Those of them that the text after refused, which the host was then
+    /// read without, and those that it leaves as they were read.
+    pub(crate) bars: Vec<(usize, u64)>,
+    pub(crate) kept: Vec<usize>,
+    /// How much tiles after the first that shows what a scan is for were
+    /// read to tell so.
+    pub(crate) follows: usize,
 }
 
 /// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].

@@ -156,12 +156,12 @@ impl DefRun {
 pub struct SpanRun {
     /// What the lines here show of the paragraph that has lines before
     /// the stretch.
-    pub lead: u32,
+    pub lead: u64,
     /// Each peer here is lines of that paragraph.
     pub lead_whole: bool,
     /// What the lines here offer of the paragraph that has lines after
     /// the stretch.
-    pub tail: u32,
+    pub tail: u64,
     /// Each peer here is lines of that paragraph.
     pub tail_whole: bool,
 }

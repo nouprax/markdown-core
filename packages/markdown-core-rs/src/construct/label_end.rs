@@ -733,6 +733,11 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
         .into_iter()
         .filter(|at| resource && missed.is_some() && *at > byte);
     let unclosed = missed.is_some_and(|missed| missed.miss == Miss::Exhausted);
+    // What the end of the text stopped waits for what could end it, but
+    // for what scans, which waits for what it scans for alone.
+    if missed.is_some_and(|missed| missed.miss == Miss::Exhausted && !missed.scans) {
+        tokenizer.ends.offers |= SpanEnds::waits(b']');
+    }
     if unclosed {
         tokenizer.mark(
             byte,

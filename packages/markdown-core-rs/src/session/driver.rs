@@ -13,7 +13,7 @@ use crate::session::scope::{SpanRun, TileStats};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, OpenHead,
-    Spot, TileItem, TileNode, TileRecord, TileTree,
+    Run, Spot, TileItem, TileNode, TileRecord, TileTree,
 };
 use crate::session::{
     Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
@@ -284,6 +284,9 @@ struct Pass {
     /// Where each tile starts that unites lines and has a host that a
     /// definition elsewhere reached: what ties its lines may be other.
     stale: BTreeSet<usize>,
+    /// Where each stretch of tiles that was read starts: a scan before it
+    /// that the text after it settled could be settled otherwise.
+    fronts: Vec<usize>,
 }
 
 enum HeldSlot {
@@ -351,7 +354,7 @@ impl<'a> Half<'a> {
     fn new(state: &'a DriverState) -> Self {
         Self {
             state,
-            reader: Reader::new(&state.tree, state.doc_span_end),
+            reader: Reader::new(&state.tree, &state.text, state.doc_span_end),
         }
     }
 
@@ -1157,6 +1160,7 @@ fn replace_tiles(
     let old_tile_count = prior.tree.piece_count();
     let mut read: Vec<usize> = Vec::new();
     let mut stale: BTreeSet<usize> = BTreeSet::new();
+    let mut fronts: Vec<usize> = Vec::new();
 
     let mut pieces: Vec<BlockPiece> = Vec::new();
     let mut cur_new_pos = 0usize;
@@ -1333,11 +1337,15 @@ fn replace_tiles(
         };
 
         // The stretches: the tiles that were, the tiles that are, and the
-        // tile that kept after them.
+        // tile that kept after them. Where one that has tiles starts is
+        // told.
         let mut stretches: Vec<Stretch> = Vec::new();
         let mut olds = 0;
         let mut news = Vec::new();
         for (item, same) in raw_scanned_in_win.into_iter().zip(same) {
+            if news.is_empty() && same.is_none_or(|at| olds < at) {
+                fronts.push(item.0);
+            }
             match same {
                 None => news.push(item),
                 Some(at) => {
@@ -1360,6 +1368,9 @@ fn replace_tiles(
                     olds = at + 1;
                 }
             }
+        }
+        if news.is_empty() && olds < old_removed_in_win.len() {
+            fronts.push(cur_new_pos);
         }
         stretches.push(Stretch {
             olds: olds..old_removed_in_win.len(),
@@ -1608,7 +1619,7 @@ fn replace_tiles(
                                 &host_env,
                                 prior_slot.head_event_idx,
                                 prior_slot.in_table_cell,
-                                &prior_slot.rel_pieces,
+                                (&prior_slot.rel_pieces, &[]),
                                 counters,
                             );
                             if let Some(united) = &pt.united {
@@ -1643,7 +1654,7 @@ fn replace_tiles(
                             &host_env,
                             head_event_idx,
                             in_table_cell,
-                            &rel_pieces,
+                            (&rel_pieces, &[]),
                             counters,
                         );
                         if let Some(united) = &pt.united {
@@ -1761,7 +1772,7 @@ fn replace_tiles(
                         &host_env,
                         h.head_event_idx,
                         h.in_table_cell,
-                        &h.rel_pieces,
+                        (&h.rel_pieces, &[]),
                         counters,
                     );
                     let stored = filter_probes(&data.probed_defs, &relations, switches);
@@ -1828,6 +1839,7 @@ fn replace_tiles(
         },
         read,
         stale,
+        fronts,
     }
 }
 
@@ -1903,63 +1915,509 @@ fn reads_on(rec: &TileRecord) -> bool {
     })
 }
 
+/// A walk over the lines of one paragraph, whose scope is at `depth`.
+#[derive(Clone, Copy)]
+struct Lines<'a> {
+    tree: &'a TileTree,
+    depth: usize,
+}
+
+impl Lines<'_> {
+    /// The stretch from `from` on of lines of the paragraph, and of what
+    /// is in none of its scope's peers, as far as `fits` tells of the
+    /// lines.
+    fn ahead(&self, from: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+        let entry = self.tree.depth_at(from);
+        self.tree.run_ahead(from, |stats| {
+            let low = stats.balance.low_from(entry);
+            stats.blocks_in(low, self.depth) == Some(0)
+                || (low == Some(self.depth) && fits(&stats.scope.span))
+        })
+    }
+
+    /// The stretch before `before`, likewise.
+    fn back(&self, before: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+        let exit = self.tree.depth_at(before);
+        self.tree.run_back(before, |stats| {
+            let low = stats.balance.low_to(exit);
+            stats.blocks_in(low, self.depth) == Some(0)
+                || (low == Some(self.depth) && fits(&stats.scope.span))
+        })
+    }
+
+    /// The first tile after `tile` whose lines of the paragraph show
+    /// `sort`.
+    fn shower(&self, tile: usize, sort: u64) -> Option<usize> {
+        let from = Spot {
+            tile: tile + 1,
+            item: 0,
+        };
+        self.ahead(from, |span| span.lead_whole && span.lead & sort == 0)
+            .stop
+            .filter(|(_, stats)| stats.scope.span.lead & sort != 0)
+            .map(|(spot, _)| spot.tile)
+    }
+
+    /// The lines before `before` that show none of `sort`, and the item
+    /// before them when that shows it. The first line of them is the one
+    /// that shows it, or the first of the paragraph.
+    fn since(&self, before: Spot, sort: u64) -> (Spot, Option<Spot>) {
+        let run = self.back(before, |span| span.lead_whole && span.lead & sort == 0);
+        match run.stop {
+            Some((spot, stats)) if stats.scope.span.lead & sort != 0 => (spot, Some(spot)),
+            Some((spot, stats)) if stats.scope.span.tail_whole => (spot, None),
+            _ => (run.cut, None),
+        }
+    }
+
+    /// Each tile from `from` to before the tile `end` whose lines of the
+    /// paragraph offer `sort`, and whose host `fits`.
+    fn offerers(
+        &self,
+        (from, end): (Spot, usize),
+        sort: u64,
+        fits: impl Fn(&InlineData) -> bool,
+        out: &mut BTreeSet<usize>,
+    ) {
+        let mut from = from;
+        loop {
+            let run = self.ahead(from, |span| span.tail_whole && span.tail & sort == 0);
+            let Some((spot, stats)) = run.stop else {
+                return;
+            };
+            if spot.tile >= end || stats.scope.span.tail & sort == 0 {
+                return;
+            }
+            let host = self
+                .tree
+                .tile_at(spot.tile)
+                .and_then(|(_, rec)| line_host(rec, spot.item));
+            if host.is_some_and(|(_, host)| fits(&host.data)) {
+                out.insert(spot.tile);
+            }
+            from = Spot {
+                tile: spot.tile + 1,
+                item: 0,
+            };
+        }
+    }
+}
+
+/// The host of the lines of a paragraph in `rec`, which are its item
+/// `item`, and which of its hosts that is.
+fn line_host(rec: &TileRecord, item: usize) -> Option<(usize, &InlineHostSlot)> {
+    let TileItem::Node(TileNode::Prose { node, .. }) = rec.rel_items.get(item)? else {
+        return None;
+    };
+    rec.hosts
+        .iter()
+        .enumerate()
+        .find(|(_, host)| hosted(node, host))
+}
+
+/// What the text after a tile makes of a scan that the end of the tile
+/// stopped.
+enum Verdict {
+    /// The construct forms: the last tile that was read to tell so, and
+    /// how much tiles after the first that shows what it scans for.
+    Formed(usize, usize),
+    /// The text refuses it: this much tiles after the first that shows
+    /// what it scans for told so.
+    Refused(usize),
+    /// It is as the tile reads it alone, by as much tiles.
+    Kept(usize),
+}
+
+/// Add the text of the lines of a paragraph in the tile `tile`, lines
+/// that go on from tiles before, to `scratch`, and where each piece of it
+/// is there to `parts`: whether the paragraph has lines after them.
+fn append(
+    state: &DriverState,
+    tile: usize,
+    scratch: &mut Vec<u8>,
+    parts: &mut Vec<Bounds>,
+) -> bool {
+    let Some((at, rec)) = state.tree.tile_at(tile) else {
+        return false;
+    };
+    let Some(prose) = prose_of(rec).filter(|prose| prose.resumed) else {
+        return false;
+    };
+    if let Some((_, host)) = line_host(rec, prose.item) {
+        for piece in &host.rel_pieces {
+            let from = scratch.len();
+            state
+                .text
+                .read_into(Bounds::new(at + piece.start, at + piece.end), scratch);
+            parts.push(Bounds::new(from, scratch.len()));
+        }
+    }
+    prose.open
+}
+
+/// Whether a construct of `events` that holds the byte at `start` goes on
+/// past `seam`.
+fn crosses(events: &[Event], start: usize, seam: usize) -> bool {
+    let mut open: Vec<usize> = Vec::new();
+    for event in events {
+        if event.kind == EventKind::Enter {
+            open.push(event.point.index);
+        } else if let Some(from) = open.pop() {
+            if event.name != Name::Data && from <= start && event.point.index > seam {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Ask the text after the tile `tile` for the scan `stop` that the end of
+/// the tile stopped, where the host of its lines was read without the
+/// scans `bars`. A scan reads each byte but what it scans for as it is,
+/// so the text of the tile is read with the first tile after it that shows
+/// that, and with those after that one for as far as what is tried goes
+/// on: the lines between are not read.
+fn ask(
+    state: &DriverState,
+    profile: &DialectProfile,
+    tile: usize,
+    (start, sort): (usize, u64),
+    bars: &[(usize, u64)],
+    counters: &mut Counters,
+) -> Verdict {
+    let tree = &state.tree;
+    let Some((at, rec)) = tree.tile_at(tile) else {
+        return Verdict::Kept(0);
+    };
+    let Some((prose, (_, host))) =
+        prose_of(rec).and_then(|prose| Some((prose, line_host(rec, prose.item)?)))
+    else {
+        return Verdict::Kept(0);
+    };
+    let lines = Lines {
+        tree,
+        depth: prose.depth,
+    };
+    let Some(first) = lines.shower(tile, sort) else {
+        return Verdict::Kept(0);
+    };
+    let mut scratch = Vec::new();
+    state
+        .text
+        .read_into(Bounds::new(at, at + rec.tile_bytes), &mut scratch);
+    let seam = scratch.len();
+    let mut parts: Vec<Bounds> = Vec::new();
+    let mut last = first;
+    let mut follows = 0;
+    let mut open = append(state, last, &mut scratch, &mut parts);
+    loop {
+        counters.inline_hosts += 1;
+        counters.inline_bytes += scratch.len();
+        let ps = ParseState {
+            bytes: &scratch,
+            definitions: Definitions::default(),
+            profile: Some(profile),
+            lookup: Some(&state.relations),
+            store: None,
+        };
+        let mut tok = Tokenizer::new(rec.block_events[host.head_event_idx].point.clone(), &ps);
+        let before = host_seams(
+            seams(&rec.entry_state, &rec.exit_state),
+            &host.rel_pieces,
+            rec.tile_bytes,
+            false,
+        )
+        .0;
+        tok.seams = (before, open);
+        tok.bars = bars.iter().map(|(start, _)| *start).collect();
+        tok.seam = seam;
+        let mut step = feed(
+            &mut tok,
+            &rec.block_events,
+            host.head_event_idx,
+            State::Next(StateName::Text(text::Step::Before)),
+        );
+        for part in parts.iter().filter(|part| part.start < part.end) {
+            step = tok.push((part.start, 0), (part.end, 0), step);
+        }
+        // What is tried from in the tile goes on: the tile after tells.
+        if open && tok.outer().is_some_and(|from| from < seam) {
+            last += 1;
+            follows += 1;
+            open = append(state, last, &mut scratch, &mut parts);
+            continue;
+        }
+        let _ = tok.flush(step, true);
+        return if crosses(&tok.events, start, seam) {
+            Verdict::Formed(last, follows)
+        } else if tok.stops.iter().any(|(from, _)| *from == start) {
+            Verdict::Kept(follows)
+        } else {
+            Verdict::Refused(follows)
+        };
+    }
+}
+
+/// Read the host `slot` of the tile `tile` again, without the scans
+/// `bars`, which the text after the tile refuses and `follows` tiles told
+/// of.
+fn rehost(
+    state: &mut DriverState,
+    (tile, slot): (usize, usize),
+    (bars, follows): (&[(usize, u64)], usize),
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) {
+    let Some((at, rec)) = state.tree.tile_at(tile) else {
+        return;
+    };
+    let rec = Arc::clone(rec);
+    let mut bytes = Vec::new();
+    state
+        .text
+        .read_into(Bounds::new(at, at + rec.tile_bytes), &mut bytes);
+    let at_doc_end = at + rec.tile_bytes == state.text.len_bytes();
+    let host = &rec.hosts[slot];
+    let env = HostEnv {
+        tile_bytes: &bytes,
+        block_events: &rec.block_events,
+        profile,
+        relations: &state.relations,
+        seams: seams(&rec.entry_state, &rec.exit_state),
+    };
+    let mut data = run_inline_host(
+        &env,
+        host.head_event_idx,
+        host.in_table_cell,
+        (&host.rel_pieces, bars),
+        counters,
+    );
+    {
+        // The host asks for what it asked for before too: what the lines
+        // that it unites did.
+        let data = Arc::make_mut(&mut data);
+        data.follows = follows;
+        for each in &host.data.probed_defs {
+            if !data.probed_defs.contains(each) {
+                data.probed_defs.push(each.clone());
+            }
+        }
+    }
+    let stored = filter_probes(&data.probed_defs, &state.relations, switches);
+    state
+        .relations
+        .record_host_probes(host.host_id, rec.order_key.clone(), stored);
+    let mut hosts = rec.hosts.clone();
+    hosts[slot].data = data;
+    let (rel_metadata, rel_items) = compile_block_record(
+        &rec.block_events,
+        (&hosts, rec.united),
+        &bytes,
+        at_doc_end,
+        profile,
+        (
+            &rec.entry_state,
+            rec.kept_depth,
+            &rec.exit_state,
+            &rec.rules,
+        ),
+    );
+    let mut next = (*rec).clone();
+    next.hosts = hosts;
+    next.rel_metadata = rel_metadata.map(Arc::new);
+    next.rel_items = Arc::new(rel_items);
+    state.tree = state.tree.replace_tile(tile, &Arc::new(next.summed()));
+}
+
+/// Settle each scan that the end of the tile `tile` stopped, by the text
+/// after the tile. What was settled before is asked again, in the order
+/// it was settled in: the tile is read again from the first scan on that
+/// the text settles otherwise now, and is left as it is when there is
+/// none. Tells the last tile of a construct that forms, which the tile is
+/// then read as one with, and whether the tile was read again.
+fn settle(
+    state: &mut DriverState,
+    tile: usize,
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> (Option<usize>, bool) {
+    let mut reread = false;
+    let mut afresh = true;
+    loop {
+        let Some((_, rec)) = state.tree.tile_at(tile) else {
+            return (None, reread);
+        };
+        let rec = Arc::clone(rec);
+        let Some((prose, (slot, host))) =
+            prose_of(&rec).and_then(|prose| Some((prose, line_host(&rec, prose.item)?)))
+        else {
+            return (None, reread);
+        };
+        let data = &host.data;
+        let keep = |state: &mut DriverState, kept: &[usize], follows: usize| {
+            if data.kept != kept || data.follows != follows {
+                let mut next = (*rec).clone();
+                let data = Arc::make_mut(&mut next.hosts[slot].data);
+                data.kept = kept.to_vec();
+                data.follows = follows;
+                state.tree = state.tree.replace_tile(tile, &Arc::new(next));
+            }
+        };
+        let mut follows = data.follows;
+        let mut kept = data.kept.clone();
+        if afresh {
+            afresh = false;
+            follows = 0;
+            kept.clear();
+            let mut held = 0;
+            while let Some(Verdict::Refused(more)) = data
+                .bars
+                .get(held)
+                .filter(|_| prose.open)
+                .map(|bar| ask(state, profile, tile, *bar, &data.bars[..held], counters))
+            {
+                follows = follows.max(more);
+                held += 1;
+            }
+            if held < data.bars.len() {
+                let bars = (&data.bars[..held], follows);
+                rehost(state, (tile, slot), bars, profile, switches, counters);
+                reread = true;
+                continue;
+            }
+        }
+        let stop = data
+            .stops
+            .iter()
+            .copied()
+            .find(|(start, _)| !kept.contains(start))
+            .filter(|_| prose.open);
+        let Some(stop) = stop else {
+            keep(state, &kept, follows);
+            return (None, reread);
+        };
+        match ask(state, profile, tile, stop, &data.bars, counters) {
+            Verdict::Formed(last, more) => {
+                keep(state, &kept, follows.max(more));
+                return (Some(last), reread);
+            }
+            Verdict::Kept(more) => {
+                kept.push(stop.0);
+                keep(state, &kept, follows.max(more));
+            }
+            Verdict::Refused(more) => {
+                let mut bars = data.bars.clone();
+                bars.push(stop);
+                let bars = (bars.as_slice(), follows.max(more));
+                rehost(state, (tile, slot), bars, profile, switches, counters);
+                reread = true;
+            }
+        }
+    }
+}
+
+/// The tiles with a scan that the text after them settled, and that the
+/// tiles that were read could settle otherwise: `read` tells where each
+/// starts, and `fronts` where each stretch of them does. A scan turns on
+/// the first tile after it that shows what it scans for, and on as much
+/// tiles after that one as were read. So it turns on a tile that shows it
+/// with no such tile between, on a tile near after the first one that
+/// shows it, and on a stretch with no such tile before it, where tiles
+/// that showed it could have been, or lines after that are no more lines
+/// of the paragraph, or are lines of it now.
+fn dependents(tree: &TileTree, read: &[usize], fronts: &[usize]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let starts = read
+        .iter()
+        .map(|start| (*start, false))
+        .chain(fronts.iter().map(|start| (*start, true)));
+    for (start, spot) in starts {
+        let (tile, here) = match tree.tile_at_byte(start) {
+            Some((tile, at, rec)) if at == start => (tile, Some(rec)),
+            Some(_) => continue,
+            None => (tree.piece_count(), None),
+        };
+        // The paragraph that has lines before the tile.
+        let Some(depth) = tile
+            .checked_sub(1)
+            .and_then(|before| tree.tile_at(before))
+            .and_then(|(_, before)| prose_of(before))
+            .filter(|prose| prose.open)
+            .map(|prose| prose.depth)
+        else {
+            continue;
+        };
+        let lines = Lines { tree, depth };
+        let here = here
+            .and_then(|rec| prose_of(rec))
+            .filter(|prose| prose.resumed);
+        let item = here.map_or(0, |prose| prose.item);
+        let shows = if spot {
+            SpanEnds::SCANS
+        } else {
+            here.map_or(0, |prose| prose.ends.shows)
+        };
+        let sorts = (0..u64::BITS)
+            .map(|bit| 1u64 << bit)
+            .filter(|sort| SpanEnds::SCANS & sort != 0);
+        for sort in sorts {
+            let (from, near) = lines.since(Spot { tile, item }, sort);
+            if shows & sort != 0 {
+                lines.offerers((from, tile), sort, |_| true, &mut out);
+            }
+            if let Some(near) = near {
+                let (from, _) = lines.since(near, sort);
+                let reach = tile - near.tile;
+                lines.offerers(
+                    (from, near.tile),
+                    sort,
+                    |data| data.follows >= reach,
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
 /// The tiles from `first` to `last` hold lines of one paragraph, whose
 /// scope is at `depth`: those and each tile of the paragraph that a loose
 /// end of them ties them to, and the ends of all of them. Lines are tied
 /// when what the one before offers meets what the one after shows.
 fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize, usize) {
+    let lines = Lines { tree, depth };
     let ends_of = |tile: usize| {
         tree.tile_at(tile)
             .and_then(|(_, rec)| prose_of(rec))
             .map_or(SpanEnds::default(), |prose| prose.ends)
     };
-    // A stretch of the paragraph: lines of it, and what is in none of
-    // its scope's peers, as far as the lines sum up to what `fits` the
-    // loose ends `ends`.
-    let ahead = |from: Spot, fits: fn(&SpanRun, u32) -> bool, ends: u32| {
-        let entry = tree.depth_at(from);
-        tree.run_ahead(from, |stats| {
-            let low = stats.balance.low_from(entry);
-            stats.blocks_in(low, depth) == Some(0)
-                || (low == Some(depth) && fits(&stats.scope.span, ends))
-        })
-    };
-    let back = |before: Spot, fits: fn(&SpanRun, u32) -> bool, ends: u32| {
-        let exit = tree.depth_at(before);
-        tree.run_back(before, |stats| {
-            let low = stats.balance.low_to(exit);
-            stats.blocks_in(low, depth) == Some(0)
-                || (low == Some(depth) && fits(&stats.scope.span, ends))
-        })
-    };
+    // What scans is asked of the text after it, and ties no lines.
+    let ties = !SpanEnds::SCANS;
     let (mut first, mut last) = (first, last);
     let mut ends = (first..=last).fold(SpanEnds::default(), |ends, tile| ends.with(ends_of(tile)));
     loop {
         let mut more = false;
         // The lines of the paragraph after these, and those before them.
-        let after = ahead(
+        let after = lines.ahead(
             Spot {
                 tile: last + 1,
                 item: 0,
             },
-            |span, _| span.lead_whole,
-            0,
+            |span| span.lead_whole,
         );
         let item = tree
             .tile_at(first)
             .and_then(|(_, rec)| prose_of(rec))
             .map_or(0, |prose| prose.item);
-        let before = back(Spot { tile: first, item }, |span, _| span.tail_whole, 0);
+        let before = lines.back(Spot { tile: first, item }, |span| span.tail_whole);
         // What a line before these offers and a line after them shows
         // ties those two, and these are between them.
         let across = before.stats.scope.span.tail & after.stats.scope.span.lead;
-        let (offers, shows) = (ends.offers | across, ends.shows | across);
+        let (offers, shows) = ((ends.offers | across) & ties, (ends.shows | across) & ties);
         // The last tile after these that shows what is opener.
-        let closer = back(
-            after.cut,
-            |span, offers| span.lead_whole && span.lead & offers == 0,
-            offers,
-        );
+        let closer = lines.back(after.cut, |span| span.lead_whole && span.lead & offers == 0);
         if let Some(tile) = closer
             .stop
             .map(|(spot, _)| spot.tile)
@@ -1972,11 +2430,7 @@ fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize,
             more = true;
         }
         // The first tile before these that offers what is closer.
-        let opener = ahead(
-            before.cut,
-            |span, shows| span.tail_whole && span.tail & shows == 0,
-            shows,
-        );
+        let opener = lines.ahead(before.cut, |span| span.tail_whole && span.tail & shows == 0);
         if let Some(tile) = opener
             .stop
             .map(|(spot, _)| spot.tile)
@@ -2000,7 +2454,8 @@ fn lines(tree: &TileTree, first: usize, last: usize) -> SpanEnds {
     (first..=last).filter_map(|tile| tree.tile_at(tile)).fold(
         SpanEnds::default(),
         |ends, (_, rec)| {
-            let own = prose_of(rec).map_or(SpanEnds::default(), |prose| prose.ends);
+            let mut own = prose_of(rec).map_or(SpanEnds::default(), |prose| prose.ends);
+            own.offers &= !SpanEnds::SCANS;
             ends.with(rec.united.unwrap_or(own))
         },
     )
@@ -2008,7 +2463,12 @@ fn lines(tree: &TileTree, first: usize, last: usize) -> SpanEnds {
 
 /// The tiles to read as one, of the tiles that start at `read`, and those
 /// of `apart` to read line by line again.
-fn hulls(state: &DriverState, read: &[usize], apart: &BTreeSet<usize>) -> Vec<Hull> {
+fn hulls(
+    state: &DriverState,
+    read: &[usize],
+    apart: &BTreeSet<usize>,
+    formed: &[(usize, usize)],
+) -> Vec<Hull> {
     let tree = &state.tree;
     let mut out: Vec<Hull> = Vec::new();
     let mut starts: Vec<usize> = read.to_vec();
@@ -2036,6 +2496,16 @@ fn hulls(state: &DriverState, read: &[usize], apart: &BTreeSet<usize>) -> Vec<Hu
             continue;
         };
         let (mut first, mut last) = tied(tree, (tile, tile), prose.depth);
+        // A construct that the text after the tile forms goes on to its
+        // last tile. A tile that is tied to others is asked as one with
+        // them, when they are read so: what ties them could hold what the
+        // tile alone tries.
+        if let Some((_, wide)) = formed
+            .iter()
+            .find(|(from, _)| *from == tile && first == last)
+        {
+            (first, last) = tied(tree, (tile, *wide), prose.depth);
+        }
         // A tile that reads on is read with the lines after it: as much
         // of them as it holds, so that each such step reads twice as much.
         if first == last && prose.open && reads_on(rec) {
@@ -2102,11 +2572,92 @@ fn unite(
         mut effects,
         mut read,
         mut stale,
+        mut fronts,
     } = pass;
+    // The tiles that a pass read, which the text after has not settled as
+    // they are now: a tile is read as what it was, and could hold what was
+    // settled then.
+    let mut passed = read.clone();
+    // The tiles that this united: each is of lines that were read alone
+    // in the text as it is, and is read with what ties to it as it is.
+    let mut made: BTreeSet<usize> = BTreeSet::new();
     loop {
-        let list = hulls(&state, &read, &stale);
+        // What a scan waits for is asked of the text after its tile: of
+        // each tile that a pass read, and of each before those that what
+        // was read could settle otherwise.
+        let mut asked: BTreeSet<usize> = BTreeSet::new();
+        if prior.is_some() {
+            for tile in dependents(&state.tree, &read, &fronts) {
+                asked.insert(tile);
+            }
+        }
+        for start in &passed {
+            if let Some((tile, at, _)) = state.tree.tile_at_byte(*start) {
+                if at == *start {
+                    asked.insert(tile);
+                }
+            }
+        }
+        let mut formed: Vec<(usize, usize)> = Vec::new();
+        for tile in asked {
+            let (last, reread) = settle(&mut state, tile, profile, switches, counters);
+            let Some((at, rec)) = state.tree.tile_at(tile) else {
+                continue;
+            };
+            if reread || last.is_some() {
+                read.push(at);
+            }
+            if let (true, Some(prior)) = (reread, prior) {
+                let bounds = Bounds::new(at, at + rec.tile_bytes);
+                let next = Effects {
+                    replaced: vec![(rec.owner_id, bounds, bounds)],
+                    ..Effects::default()
+                };
+                effects.then(next, prior);
+            }
+            if let Some(last) = last {
+                formed.push((tile, last));
+            }
+        }
+        // A tile to read line by line again is read so first: what ties
+        // its lines, and ties lines to them, is told by each line alone.
+        let apart = |stale: &BTreeSet<usize>| {
+            let starts: Vec<usize> = stale.iter().copied().collect();
+            hulls(&state, &starts, stale, &[])
+        };
+        let list = if stale.is_empty() {
+            let list = hulls(&state, &read, &stale, &formed);
+            // So is a tile that united lines before this, and that lines
+            // before it are tied to now: with those, what united its lines
+            // could be no more, and its lines alone tell.
+            for hull in &list {
+                for tile in hull.first + 1..=hull.last {
+                    if let Some((at, _)) = state
+                        .tree
+                        .tile_at(tile)
+                        .filter(|(at, rec)| rec.united.is_some() && !made.contains(at))
+                    {
+                        stale.insert(at);
+                    }
+                }
+            }
+            if stale.is_empty() {
+                list
+            } else {
+                apart(&stale)
+            }
+        } else {
+            apart(&stale)
+        };
         if list.is_empty() {
             return (state, effects);
+        }
+        for hull in &list {
+            if hull.united.is_some() {
+                made.insert(hull.bounds.start);
+            } else {
+                made.remove(&hull.bounds.start);
+            }
         }
         let windows = list
             .iter()
@@ -2134,8 +2685,13 @@ fn unite(
             effects.then(next.effects, prior);
         }
         state = next.state;
-        read = next.read;
+        if stale.is_empty() {
+            read.clear();
+        }
+        passed.clone_from(&next.read);
+        read.extend(next.read);
         stale = next.stale;
+        fronts = next.fronts;
     }
 }
 
@@ -2332,7 +2888,7 @@ fn rebuild_all_on_text(
                 &host_env,
                 rh.head_event_idx,
                 rh.in_table_cell,
-                &rh.rel_pieces,
+                (&rh.rel_pieces, &[]),
                 &mut counters,
             );
             let stored = filter_probes(&data.probed_defs, relations, switches);
@@ -2405,6 +2961,7 @@ fn rebuild_all_on_text(
         effects: Effects::default(),
         read,
         stale: BTreeSet::new(),
+        fronts: Vec::new(),
     };
     let (state, _) = unite(pass, None, profile, ids, switches, &mut counters);
     (state, counters)
@@ -4200,7 +4757,7 @@ fn run_inline_host(
     env: &HostEnv<'_>,
     head_event_idx: usize,
     in_table_cell: bool,
-    rel_pieces: &[Bounds],
+    (rel_pieces, bars): (&[Bounds], &[(usize, u64)]),
     counters: &mut Counters,
 ) -> Arc<InlineData> {
     let ps = ParseState {
@@ -4215,6 +4772,7 @@ fn run_inline_host(
     let mut tok = Tokenizer::new(head.point.clone(), &ps);
     tok.cell = in_table_cell;
     tok.seams = host_seams(env.seams, rel_pieces, env.tile_bytes.len(), in_table_cell);
+    tok.bars = bars.iter().map(|(start, _)| *start).collect();
     let open = tok.seams.1;
     let init_state = State::Next(StateName::Text(text::Step::Before));
     let end_state = feed(&mut tok, env.block_events, head_event_idx, init_state);
@@ -4222,6 +4780,12 @@ fn run_inline_host(
 
     // What the bytes here could close, of what text before left open.
     let mut ends = tok.ends;
+    // A scan that the text after refused waits for what it scans for
+    // still: text that shows it could let it go on.
+    for (_, sort) in bars {
+        ends.offers |= sort;
+    }
+    let stops = core::mem::take(&mut tok.stops);
     // What ends where the tile was cut in the line, and is no plain text,
     // could go on in the text after it.
     if open
@@ -4272,6 +4836,10 @@ fn run_inline_host(
         custom_tokens,
         probed_defs,
         ends,
+        stops,
+        bars: bars.to_vec(),
+        kept: Vec::new(),
+        follows: 0,
     })
 }
 

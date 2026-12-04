@@ -227,11 +227,12 @@ fn sequence_open(tokenizer: &mut Tokenizer, mut fence: Fence) -> State {
 
 /// Whether the rest of the line holds a grave accent: the info string of a
 /// grave accent fence, attributes included, holds none (`CommonMark` 4.5).
-fn ticked(tokenizer: &Tokenizer) -> bool {
-    tokenizer.parse_state.bytes[tokenizer.point.index..]
-        .iter()
-        .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
-        .any(|byte| *byte == b'`')
+/// The line is asked to its end, which the read then turns on.
+fn ticked(tokenizer: &mut Tokenizer) -> bool {
+    let from = tokenizer.point.index;
+    let end = tokenizer.parse_state.line_end(from);
+    tokenizer.note_far(end);
+    tokenizer.parse_state.row(from, end).ticked()
 }
 
 /// In opening fence, after the sequence (and optional whitespace), before info.

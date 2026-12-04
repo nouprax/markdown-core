@@ -30,6 +30,8 @@ pub struct RowScan {
     lone: bool,
     /// Whether a colon is in the stretch.
     colon: bool,
+    /// Whether a backtick is in the stretch.
+    ticks: bool,
     /// The first byte of the stretch and its last, when it has one.
     ends: Option<(u8, u8)>,
 }
@@ -95,6 +97,7 @@ impl Default for RowScan {
             last: Mark::Vacant,
             lone: false,
             colon: false,
+            ticks: false,
             ends: None,
         }
     }
@@ -126,6 +129,7 @@ impl RowScan {
                 marks += 1;
             }
             out.colon |= *byte == b':';
+            out.ticks |= *byte == b'`';
             kept = *byte == b'\\';
         }
         out.lone = marks == 1;
@@ -157,6 +161,7 @@ impl RowScan {
             },
             lone: (self.lone && vacant(&right)) || (vacant(&self) && right.lone),
             colon: self.colon || right.colon,
+            ticks: self.ticks || right.ticks,
             ends: match (self.ends, right.ends) {
                 (Some((first, _)), Some((_, last))) => Some((first, last)),
                 (ends, None) | (None, ends) => ends,
@@ -179,6 +184,12 @@ impl RowScan {
         }
         let sides = u32::from(self.first == Mark::Pipe) + u32::from(self.last == Mark::Pipe);
         Some((self.pipes + 1 - sides) as usize)
+    }
+
+    /// Whether a backtick is in the stretch.
+    #[must_use]
+    pub fn ticked(&self) -> bool {
+        self.ticks
     }
 
     /// Whether the stretch is a pipe alone between spaces and tabs: a
@@ -311,7 +322,7 @@ mod tests {
     /// sum of the summaries of its two parts, wherever it is cut.
     #[test]
     fn a_row_scan_sums_up_to_what_the_row_reads_as() {
-        let marks = *b" |-:\\a";
+        let marks = *b" |-:\\`";
         let mut row = vec![];
         for size in 0..=7u32 {
             for mut number in 0..marks.len().pow(size) {

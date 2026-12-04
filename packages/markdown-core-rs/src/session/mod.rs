@@ -299,7 +299,7 @@ impl Snapshot {
     }
 
     fn reader(&self) -> drive::Reader<'_> {
-        drive::Reader::new(&self.state.tree, self.state.doc_span_end)
+        drive::Reader::new(&self.state.tree, &self.state.text, self.state.doc_span_end)
     }
 
     /// The index of the tile of `owner`, in `O(log B)`.

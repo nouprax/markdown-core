@@ -16,6 +16,7 @@
 
 use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
+use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
@@ -887,7 +888,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                             status: *status,
                             content: vec![],
                         },
-                        anchor.clone(),
+                        anchor
+                            .clone()
+                            .or_else(|| reader.name_of(frame.open).map(str::to_string)),
                         Attributes::default(),
                         frame.local.then(|| opener(start, 0)),
                     ),
@@ -1241,7 +1244,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     },
                     _ => Kind::Paragraph { content: vec![] },
                 };
-                (kind, tail.anchor.clone(), tail.attributes.clone(), false, 0)
+                // An identifier on the first line of a list item, in its
+                // first block, names the item.
+                let lent = matches!(kind, Kind::Paragraph { .. })
+                    && tail.anchor.is_some()
+                    && self.reader.named(whole.first, whole.bounds.end).is_some();
+                let anchor = tail.anchor.clone().filter(|_| !lent);
+                (kind, anchor, tail.attributes.clone(), false, 0)
             }
             TileItem::Node(TileNode::CodeFencedPiece { .. } | TileNode::TableRule { .. })
             | TileItem::Open(OpenHead::TableRow { columns: None, .. })
@@ -1367,13 +1376,65 @@ fn sorts(scope: &TileStats, low: Option<usize>, depth: usize) -> Option<DefRun> 
 /// lookup is `O(log B)`.
 pub(crate) struct Reader<'a> {
     pub(crate) tree: &'a TileTree,
+    /// The text of the tiles: it tells where a line ends.
+    text: &'a TextStore,
     /// Where the document's node ends.
     pub(crate) end: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(tree: &'a TileTree, end: usize) -> Self {
-        Self { tree, end }
+    pub(crate) fn new(tree: &'a TileTree, text: &'a TextStore, end: usize) -> Self {
+        Self { tree, text, end }
+    }
+
+    /// The list item that the identifier of the paragraph whose first
+    /// lines are at `first` or after the item steps there, and that ends
+    /// at `end`, names: the one whose first block the paragraph is, when
+    /// the identifier is on the first line of the item and the item has
+    /// none of its own. The paragraph starts in the tile of the item then.
+    fn named(&self, first: Spot, end: usize) -> Option<(Spot, Spot)> {
+        let (base, rec) = self.tree.tile_at(first.tile)?;
+        let step = |item: &TileItem| matches!(item, TileItem::ItemStep { .. });
+        let lines = first.item
+            + rec.rel_items[first.item..]
+                .iter()
+                .position(|item| !step(item))?;
+        let open = rec.rel_items[..first.item]
+            .iter()
+            .rposition(|item| !step(item))?;
+        let (
+            TileItem::Open(OpenHead::ListItem {
+                rel_start,
+                anchor: None,
+                ..
+            }),
+            TileItem::Node(TileNode::Prose { resumed: false, .. }),
+        ) = (&rec.rel_items[open], &rec.rel_items[lines])
+        else {
+            return None;
+        };
+        let spot = |item: usize| Spot {
+            tile: first.tile,
+            item,
+        };
+        (self.text.line_end_from(base + rel_start) >= end).then_some((spot(open), spot(lines)))
+    }
+
+    /// The identifier that names the list item that `open` opened, and
+    /// that is not in its tile: that of the paragraph that is its first
+    /// block, on the first line of the item.
+    fn name_of(&self, open: Spot) -> Option<&'a str> {
+        let after = Spot {
+            tile: open.tile,
+            item: open.item + 1,
+        };
+        let (_, lines) = self.named(after, 0)?;
+        let (whole, _) = self.peers(lines, self.tree.depth_at(lines))?;
+        let tail = whole
+            .tail
+            .filter(|tail| matches!(tail.kind, Kind::Paragraph { .. }))?;
+        let id = tail.anchor.as_deref()?;
+        (!whole.open && self.named(after, whole.bounds.end).is_some()).then_some(id)
     }
 
     pub(crate) fn item(&self, spot: Spot) -> Option<(usize, &'a TileItem)> {

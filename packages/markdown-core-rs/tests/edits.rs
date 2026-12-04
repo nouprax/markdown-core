@@ -814,6 +814,12 @@ const PIECES: &[&str] = &[
     "~",
     "`",
     "[id]",
+    "[t](u \"",
+    "\" ",
+    "\")",
+    "\\\"",
+    "'",
+    "(u 'a",
     "\n\n[id]: /url \"title\"\n\n",
     "[[Wiki|Alias]]",
     "![[embed.png]]",
@@ -2510,4 +2516,167 @@ fn lines_that_another_tile_takes_in_are_a_structure_cause() {
         let steps = [FuzzStep::Lone(Edit::replace(4, 6, "- x"))];
         check_trace(":::box\ninn{.cls # anchor}:\n", &steps, short).unwrap();
     }
+}
+
+/// A text, and edits of it in turn: each replaces the bytes from the
+/// first offset to the second.
+type Trace<'a> = (&'a str, &'a [(usize, usize, &'a str)]);
+
+/// Each text of `cases` reads as the oracle reads it, in lines and in
+/// short pieces, and so after each of its edits.
+fn check_traces(cases: &[Trace]) {
+    for (source, edits) in cases {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(source));
+            checks::check_nodes(source, &snapshot);
+            let steps: Vec<FuzzStep> = edits
+                .iter()
+                .map(|(start, end, text)| FuzzStep::Lone(Edit::replace(*start, *end, *text)))
+                .collect();
+            check_trace(source, &steps, short)
+                .unwrap_or_else(|(step, what)| panic!("{source:?} step {step}: {what}"));
+        }
+    }
+}
+
+/// A title that the end of a line stops is asked of the text after it:
+/// it forms, is refused, or stays as the line reads it alone, and reads
+/// again when that text settles it otherwise, wherever the edit is: at
+/// what closes it, after that, between the two, or where the paragraph is
+/// cut or goes on.
+#[test]
+fn a_title_that_a_line_stops_reads_as_the_text_after_settles_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a [t](u \"x\nb c\")\nd\n",
+            &[(14, 15, ""), (14, 14, "\""), (15, 15, " e"), (15, 17, "")],
+        ),
+        // The end comes, is kept by a backslash, and is refused.
+        (
+            "a [t](u \"x\nb c\nd\n",
+            &[(14, 14, "\")"), (14, 14, "\\"), (14, 15, ""), (15, 15, "e")],
+        ),
+        // A line between shows no end and tells nothing.
+        (
+            "[t](u 'x\nb\nc' )\n",
+            &[(9, 10, "bb"), (9, 11, "'"), (9, 10, "(")],
+        ),
+        // The paragraph is cut before the end, and goes on to it again.
+        (
+            "[t](u \"x\nb\nc\")\n",
+            &[(10, 10, "\n"), (10, 11, ""), (9, 9, "- "), (9, 11, "")],
+        ),
+        // An end that goes, where the line with the title stays.
+        ("a\n[t](u \"x\n~~\"\nb\n", &[(13, 14, ""), (13, 13, "\")")]),
+        // Two titles, the one in the other's reach.
+        (
+            "[t](u \"x\n[s](v \"y\nz\")\n",
+            &[(20, 21, ""), (20, 20, "\""), (9, 9, "\")"), (9, 11, "")],
+        ),
+        // The title is in lines that a code span unites, and lines that a
+        // bracket unites hold its end.
+        (
+            "`\n`[t](u \"\n![[e\ned.\")ng]]\n",
+            &[(11, 12, ""), (11, 11, "!"), (22, 22, "x"), (0, 1, "")],
+        ),
+        // A code span that lines unite holds the start: the end that comes
+        // forms no title.
+        ("a\n`[t](u \"x\n` b\nc\n", &[(17, 17, "\")")]),
+        // The title starts before lines that a code span united.
+        ("x\n`a\nb`\nc\")\n", &[(0, 0, "[t](u \""), (0, 1, "")]),
+        // A title in parentheses.
+        (
+            "[t](u (x\nb)) c\n",
+            &[(10, 11, ""), (10, 10, ")"), (8, 8, " (")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A title that no text after closes costs what its line costs: the text
+/// between it and the first that shows what could close it is not read,
+/// however long the line.
+#[test]
+fn a_title_with_no_end_reads_no_more_of_a_wide_line() {
+    let cost = |words: usize, end: bool| {
+        let mut source: String = (0..words).map(|word| format!("word {word:05} ")).collect();
+        let at = source.len() / 2;
+        if end {
+            source.push_str("\" x)");
+        }
+        source.push('\n');
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut most = 0;
+        for (count, text) in ["[", "t", "]", "(", "u", " ", "\"", "x", "y"]
+            .iter()
+            .enumerate()
+        {
+            let rev = session.snapshot().revision();
+            let (snapshot, _) = session
+                .submit_edits(rev, &[Edit::insert(at + count, *text)])
+                .expect("edit");
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(&snapshot.text()));
+            most = most.max(snapshot.counters().inline_bytes);
+        }
+        most
+    };
+    for end in [false, true] {
+        for words in [4_000, 32_000] {
+            let most = cost(words, end);
+            assert!(most <= 16 << 10, "end {end}: {most} bytes of {words} words");
+        }
+    }
+}
+
+/// The fence of a line with a backtick after it is no fence: the first
+/// piece of a long line reads otherwise when that backtick goes or comes,
+/// far in the line.
+#[test]
+fn a_fence_line_turns_on_a_backtick_far_in_it() {
+    for short in [false, true] {
+        let steps = [
+            FuzzStep::Lone(Edit::replace(28, 29, "")),
+            FuzzStep::Lone(Edit::replace(20, 20, "`")),
+        ];
+        check_trace("a\n\n```one two three four fi`e six\nb\n", &steps, short).unwrap();
+    }
+}
+
+/// An identifier on the first line of a list item, in its first block,
+/// names the item, in whatever piece of the line it is: it names the
+/// paragraph when a line before it is of the paragraph too, and when the
+/// item has other content first.
+#[test]
+fn an_identifier_far_in_the_first_line_of_an_item_names_the_item() {
+    let cases: &[Trace] = &[
+        (
+            "- one two three four five six seven #id#
+
+after
+",
+            &[
+                (36, 40, ""),
+                (35, 35, " #id#"),
+                (
+                    10, 10, "\
+  ",
+                ),
+                (10, 14, ""),
+            ],
+        ),
+        (
+            "- - one two three four five six seven #id#
+",
+            &[(2, 4, ""), (2, 2, "> "), (2, 4, "- ")],
+        ),
+        (
+            "1. one two three four
+   five six seven eight #id#
+",
+            &[(21, 25, " "), (21, 22, "\n   ")],
+        ),
+    ];
+    check_traces(cases);
 }

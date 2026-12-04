@@ -40,7 +40,7 @@ use crate::construct::parts::space_or_tab_eol::{space_or_tab_eol_with_options, O
 use crate::event::{Content, Link, Name};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::link;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 
 /// Event names a caller gives a title.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,6 +160,9 @@ fn lead(tokenizer: &mut Tokenizer, title: Title) -> State {
 ///      ^
 /// ```
 fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
+    if tokenizer.barred() {
+        return fail(tokenizer, title);
+    }
     if let Some(byte) = tokenizer.current {
         if byte == title.close {
             tokenizer.exit(title.names.text);
@@ -198,9 +201,21 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
 }
 
 /// The title fails: leave the escaped closing markers read for [`rerun`].
+///
+/// A title that the end of the input stopped scans for what closes it. One
+/// whose scan the text after refuses is no title, and has no marker that
+/// closes it instead.
 fn fail(tokenizer: &mut Tokenizer, title: Title) -> State {
+    if tokenizer.barred() {
+        tokenizer.mark = 0;
+        return tokenizer.stop();
+    }
     tokenizer.mark = title.escapes;
-    tokenizer.stop()
+    if tokenizer.current.is_none() {
+        tokenizer.exhaust_in(SpanEnds::title(title.close))
+    } else {
+        tokenizer.stop()
+    }
 }
 
 /// In title, after whitespace.
@@ -222,6 +237,10 @@ fn after_eol(mut title: Title) -> State {
 ///      ^
 /// ```
 fn inside(tokenizer: &mut Tokenizer, title: Title) -> State {
+    if tokenizer.barred() {
+        tokenizer.exit(Name::Data);
+        return fail(tokenizer, title);
+    }
     if tokenizer.current == Some(title.close) || matches!(tokenizer.current, None | Some(b'\n')) {
         tokenizer.exit(Name::Data);
         State::Redo(StateName::Title(Step::AtBreak(title)))
