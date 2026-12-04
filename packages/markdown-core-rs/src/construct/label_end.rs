@@ -566,47 +566,38 @@ fn call(tokenizer: &mut Tokenizer, end: usize) -> State {
 ///        ^
 /// ```
 fn reference_not_full(tokenizer: &mut Tokenizer, end: usize) -> State {
-    // A shortcut reference is not followed by `[]` or a link label
-    // (CommonMark 6.3): a `[` that opens no label leaves it one.
-    let bytes = tokenizer.parse_state.bytes;
-    let after = if label_follows(bytes, tokenizer.point.index) {
-        StateName::LabelEnd(Step::Nok)
-    } else {
-        StateName::LabelEnd(Step::Ok { end })
-    };
     tokenizer.attempt(
         State::Next(StateName::LabelEnd(Step::Ok { end })),
-        State::Next(after),
+        State::Next(StateName::LabelEnd(Step::ReferenceShortcut { end })),
     );
     State::Redo(StateName::LabelEnd(Step::ReferenceCollapsed))
 }
 
-/// Whether a link label (`[`, at most 999 characters with no unescaped bracket
-/// and not all whitespace, and `]`) starts at `at`.
-fn label_follows(bytes: &[u8], at: usize) -> bool {
-    let mut index = at + 1;
-    let mut filled = false;
-    // Characters before `index`: continuation bytes add none.
-    let mut size = 0;
-    while index < bytes.len() && size <= LINK_REFERENCE_SIZE_MAX {
-        if bytes[index] & 0xC0 != 0x80 {
-            size += 1;
-        }
-        match bytes[index] {
-            b'\\' => {
-                filled = true;
-                index += 2;
-            }
-            b'[' => return false,
-            b']' => return filled,
-            b'\t' | b'\n' | b'\r' | b' ' => index += 1,
-            _ => {
-                filled = true;
-                index += 1;
-            }
-        }
-    }
-    false
+/// After `]`, at `[`, but at no full or collapsed reference.
+///
+/// A shortcut reference is not followed by a link label (`CommonMark` 6.3),
+/// whatever that label names: a `[` that opens no label in this content
+/// leaves it one. The label is read as each label is, so it ends where the
+/// content does.
+///
+/// ```markdown
+/// > | [a][b] c
+///        ^
+/// > | [a][b
+///        ^
+/// ```
+fn reference_shortcut(tokenizer: &mut Tokenizer, end: usize) -> State {
+    tokenizer.check(
+        State::Next(StateName::LabelEnd(Step::Nok)),
+        State::Next(StateName::LabelEnd(Step::Ok { end })),
+    );
+    State::Redo(StateName::Label(parts::label::Step::Start(
+        parts::label::Names {
+            whole: Name::Reference,
+            marker: Name::ReferenceMarker,
+            text: Name::ReferenceText,
+        },
+    )))
 }
 
 /// Done, we found something.
@@ -1321,6 +1312,9 @@ pub enum Step {
     ReferenceNotFull {
         end: usize,
     },
+    ReferenceShortcut {
+        end: usize,
+    },
     Call {
         end: usize,
     },
@@ -1364,6 +1358,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::ReferenceFull => reference_full(tokenizer),
         Step::ReferenceFullAfter => reference_full_after(tokenizer),
         Step::ReferenceNotFull { end } => reference_not_full(tokenizer, end),
+        Step::ReferenceShortcut { end } => reference_shortcut(tokenizer, end),
         Step::Call { end } => call(tokenizer, end),
         Step::Unspan { end, kind } => unspan(tokenizer, end, kind),
         Step::Cite { end, tail, defined } => cite(tokenizer, end, tail, defined),

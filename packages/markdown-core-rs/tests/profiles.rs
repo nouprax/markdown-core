@@ -2,8 +2,8 @@
 //! what a choice of base and features is refused for, in Rust and across
 //! the C ABI, and what the dialect reads with one feature off.
 //!
-//! `RENEW_FEATURE_OFF=1` writes the dumps of
-//! `specs/profiles/feature-off.txt` as the parser reads them now.
+//! `RENEW_PROFILES=1` writes the dumps of `specs/profiles/*.txt` as the
+//! parser reads them now.
 
 use markdown_core::ast::{Kind, Node, Note, Referent};
 use markdown_core::dump::dump;
@@ -258,8 +258,8 @@ fn without(feature: Feature) -> DialectProfile {
 
 /// Whether `node` is one that only `feature` makes. A feature that makes
 /// no node of its own (`AutolinkLiteral` makes a `Link`, `BlockIdentifiers`
-/// an anchor, `LooseFlanks` a pairing) is none here; its section of
-/// `feature-off.txt` states what it reads without it.
+/// an anchor, `LooseFlanks` a pairing) is none here; its file of
+/// `specs/profiles` states what it reads without it.
 fn made_of(feature: Feature, node: &Node) -> bool {
     match (feature, &node.kind) {
         (Feature::Tables, Kind::Table { .. } | Kind::TableRow { .. } | Kind::TableCell { .. })
@@ -303,45 +303,31 @@ fn made_of(feature: Feature, node: &Node) -> bool {
 struct Example {
     line: usize,
     markdown: String,
-    expected: String,
 }
 
-/// The examples of a fixture file, each with the `## ` section it is in.
-fn load(text: &str) -> Vec<(String, Example)> {
+/// The inputs of a fixture file.
+fn load(text: &str) -> Vec<Example> {
     let mut examples = vec![];
-    let mut section = String::new();
     let mut state = 0;
     let mut start = 0;
     let mut markdown = String::new();
-    let mut expected = String::new();
     for (index, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches(['\r', ' ', '\t']);
-        if state == 0 && line.starts_with("## ") {
-            section = line[3..].to_string();
-        } else if line.len() >= 40 && line.starts_with(FENCE) && line[32..].starts_with(" example")
-        {
+        if line.len() >= 40 && line.starts_with(FENCE) && line[32..].starts_with(" example") {
             state = 1;
             start = index + 1;
         } else if line == FENCE && state != 0 {
-            examples.push((
-                section.clone(),
-                Example {
-                    line: start,
-                    markdown: markdown.replace('\u{2192}', "\t"),
-                    expected: expected.replace('\u{2192}', "\t"),
-                },
-            ));
+            examples.push(Example {
+                line: start,
+                markdown: markdown.replace('\u{2192}', "\t"),
+            });
             markdown.clear();
-            expected.clear();
             state = 0;
         } else if state != 0 && line == "." {
             state = 2;
         } else if state == 1 {
             markdown.push_str(raw);
             markdown.push('\n');
-        } else if state == 2 {
-            expected.push_str(raw);
-            expected.push('\n');
         }
     }
     examples
@@ -368,7 +354,7 @@ fn a_feature_off_makes_none_of_its_nodes() {
                 .expect("expected a name")
                 .to_string_lossy()
                 .into_owned();
-            for (_, example) in load(&text) {
+            for example in load(&text) {
                 inputs.push((name.clone(), example));
             }
         }
@@ -419,62 +405,189 @@ fn a_feature_off_makes_none_of_its_nodes() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// A8.2: each feature's section of `specs/profiles/feature-off.txt` reads,
-/// with the core profile less that feature, as the section states: as
-/// `CommonMark` and the features left.
+/// One example of a file of `specs/profiles`: the words after `example` on
+/// its fence, which choose its profile, and the lines its dump is on.
+struct Chosen {
+    line: usize,
+    words: String,
+    markdown: String,
+    expected: String,
+    from: usize,
+    to: usize,
+}
+
+/// The examples of a file of `specs/profiles`.
+fn load_chosen(text: &str) -> Vec<Chosen> {
+    let mut examples = vec![];
+    let mut state = 0;
+    let mut start = 0;
+    let mut from = 0;
+    let mut words = String::new();
+    let mut markdown = String::new();
+    let mut expected = String::new();
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = raw.trim_end_matches(['\r', ' ', '\t']);
+        if state == 0
+            && line.len() >= 40
+            && line.starts_with(FENCE)
+            && line[32..].starts_with(" example")
+        {
+            state = 1;
+            start = index + 1;
+            words = line[40..].trim().to_string();
+        } else if line == FENCE && state != 0 {
+            examples.push(Chosen {
+                line: start,
+                words: core::mem::take(&mut words),
+                markdown: markdown.replace('\u{2192}', "\t"),
+                expected: expected.replace('\u{2192}', "\t"),
+                from,
+                to: index,
+            });
+            markdown.clear();
+            expected.clear();
+            state = 0;
+        } else if state == 1 && line == "." {
+            state = 2;
+            from = index + 1;
+        } else if state == 1 {
+            markdown.push_str(raw);
+            markdown.push('\n');
+        } else if state == 2 {
+            expected.push_str(raw);
+            expected.push('\n');
+        }
+    }
+    examples
+}
+
+/// The profile that the words of an example choose: a base (`core` or
+/// `commonmark`), then each feature turned on (`+Name`) or off (`-Name`).
+fn chosen(words: &str) -> Option<DialectProfile> {
+    let mut parts = words.split(' ');
+    let mut choice = ProfileChoice::of(match parts.next()? {
+        "core" => Base::Core,
+        "commonmark" => Base::CommonMark,
+        _ => return None,
+    });
+    for part in parts {
+        let name = part.get(1..)?;
+        let feature = Feature::ALL
+            .into_iter()
+            .find(|feature| format!("{feature:?}") == name)?;
+        match part.as_bytes()[0] {
+            b'+' => choice.enable.insert(feature),
+            b'-' => choice.disable.insert(feature),
+            _ => return None,
+        };
+    }
+    DialectProfile::from_choice(&choice).ok()
+}
+
+/// `TaskList` as `task-list`.
+fn kebab(name: &str) -> String {
+    let mut out = String::new();
+    for (index, letter) in name.chars().enumerate() {
+        if letter.is_ascii_uppercase() && index > 0 {
+            out.push('-');
+        }
+        out.push(letter.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The words of the four profiles that each input of the file of `feature`
+/// is read with: the core profile, and that less the feature and each
+/// feature that requires it; `CommonMark` with the feature and each feature
+/// it requires, and `CommonMark` alone.
+fn readers(feature: Feature) -> [String; 4] {
+    let mut less = String::from("core");
+    let mut with = String::from("commonmark");
+    for one in Feature::ALL {
+        if one == feature || one.requires().contains(&feature) {
+            less.push_str(&format!(" -{one:?}"));
+        }
+        if one == feature || feature.requires().contains(&one) {
+            with.push_str(&format!(" +{one:?}"));
+        }
+    }
+    [String::from("core"), less, with, String::from("commonmark")]
+}
+
+/// A8.2: each feature has a file of `specs/profiles`, and each input of it
+/// is read four times: with the feature on and off in the core profile, and
+/// on and off over `CommonMark`. Each reads as the file states, and the
+/// feature shows in the inputs: on and off read otherwise.
 #[test]
-fn feature_off_sections() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/profiles/feature-off.txt");
-    let text = fs::read_to_string(&path).expect("expected the sections");
-    let examples = load(&text);
-    let renew = env::var("RENEW_FEATURE_OFF").is_ok();
-    let mut renewed = text.clone();
+fn features_on_and_off() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/profiles");
+    let renew = env::var("RENEW_PROFILES").is_ok();
     let mut failed = vec![];
+    let mut names = vec![];
     for feature in Feature::ALL {
-        let name = format!("{feature:?}");
-        let profile = without(feature);
-        let mut count = 0;
-        for (_, example) in examples.iter().filter(|(section, _)| *section == name) {
-            count += 1;
-            let document = read(&example.markdown, &profile);
-            let found = dump(&document, &example.markdown);
-            // Each example shows the feature: the core profile reads it
-            // otherwise.
-            let whole = read(&example.markdown, &DialectProfile::core());
-            assert_ne!(
-                dump(&whole, &example.markdown),
-                found,
-                "{name}, line {}: the feature does nothing here",
-                example.line
-            );
-            if found != example.expected {
-                if renew {
-                    let old = format!("{}.\n{}{FENCE}", example.markdown, example.expected);
-                    let new = format!("{}.\n{found}{FENCE}", example.markdown);
-                    assert!(renewed.contains(&old), "{name}, line {}", example.line);
-                    renewed = renewed.replacen(&old, &new, 1);
-                } else {
-                    failed.push(format!(
-                        "{name}, line {}:\n{found}\nexpected:\n{}",
-                        example.line, example.expected
-                    ));
+        let name = format!("{}.txt", kebab(&format!("{feature:?}")));
+        let path = directory.join(&name);
+        let text = fs::read_to_string(&path).unwrap_or_else(|_| panic!("no file {name}"));
+        let examples = load_chosen(&text);
+        let readers = readers(feature);
+        assert_eq!(examples.len() % 4, 0, "{name}: an input is read four times");
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let mut shows = 0;
+        for input in examples.chunks(4).rev() {
+            let mut found = vec![];
+            for (example, words) in input.iter().zip(&readers).rev() {
+                assert_eq!(
+                    (&example.words, &example.markdown),
+                    (words, &input[0].markdown),
+                    "{name}, line {}: the input of line {} is read with {readers:?}, in turn",
+                    example.line,
+                    input[0].line
+                );
+                let profile = chosen(words).unwrap_or_else(|| panic!("no profile {words}"));
+                let document = read(&example.markdown, &profile);
+                let dumped = dump(&document, &example.markdown);
+                if dumped != example.expected {
+                    if renew {
+                        let fresh = dumped.replace('\t', "\u{2192}");
+                        lines.splice(example.from..example.to, fresh.lines().map(str::to_string));
+                    } else {
+                        failed.push(format!(
+                            "{name}, line {} ({words}):\n{dumped}\nexpected:\n{}",
+                            example.line, example.expected
+                        ));
+                    }
                 }
+                found.push(dumped);
+            }
+            // `found` is in the turn of `readers`, backwards.
+            if found[3] != found[2] || found[1] != found[0] {
+                shows += 1;
             }
         }
-        assert!(count > 0, "no section for {name}");
+        if shows < 3 {
+            failed.push(format!(
+                "{name}: {shows} inputs read otherwise with {feature:?} on and off"
+            ));
+        }
+        if renew {
+            let renewed = lines.join("\n");
+            if renewed != text {
+                fs::write(&path, renewed).expect("expected to write the file");
+            }
+        }
+        names.push(name);
     }
-    assert_eq!(
-        examples
-            .iter()
-            .filter(|(section, _)| Feature::ALL
-                .into_iter()
-                .all(|feature| format!("{feature:?}") != *section))
-            .count(),
-        0,
-        "an example in no feature's section"
-    );
-    if renew && renewed != text {
-        fs::write(&path, renewed).expect("expected to write the sections");
+    // No file is left unread.
+    for item in fs::read_dir(&directory).expect("expected the files") {
+        let name = item
+            .expect("expected a file")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !name.ends_with(".txt") || names.contains(&name),
+            "{name} is the file of no feature"
+        );
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -1,0 +1,182 @@
+# AutolinkLiteral
+
+Bare links.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -AutolinkLiteral`
+- `commonmark +AutolinkLiteral`
+- `commonmark`
+
+A bare URL and a bare `www.` address.
+
+```````````````````````````````` example core
+See https://example.com and www.example.com.
+.
+Document scope=1:1..1:44 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:44 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="See " children=0
+    ├── Link scope=1:5..1:23 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:5..1:23 anchor=null attributes={} literal="https://example.com" children=0
+    ├── Text scope=1:24..1:28 anchor=null attributes={} literal=" and " children=0
+    ├── Link scope=1:29..1:43 anchor=null attributes={} dest=url("http://www.example.com") title=null children=1
+    │   └── Text scope=1:29..1:43 anchor=null attributes={} literal="www.example.com" children=0
+    └── Text scope=1:44..1:44 anchor=null attributes={} literal="." children=0
+````````````````````````````````
+
+```````````````````````````````` example core -AutolinkLiteral
+See https://example.com and www.example.com.
+.
+Document scope=1:1..1:44 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:44 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:44 anchor=null attributes={} literal="See https://example.com and www.example.com." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +AutolinkLiteral
+See https://example.com and www.example.com.
+.
+Document scope=1:1..1:44 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:44 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="See " children=0
+    ├── Link scope=1:5..1:23 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:5..1:23 anchor=null attributes={} literal="https://example.com" children=0
+    ├── Text scope=1:24..1:28 anchor=null attributes={} literal=" and " children=0
+    ├── Link scope=1:29..1:43 anchor=null attributes={} dest=url("http://www.example.com") title=null children=1
+    │   └── Text scope=1:29..1:43 anchor=null attributes={} literal="www.example.com" children=0
+    └── Text scope=1:44..1:44 anchor=null attributes={} literal="." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+See https://example.com and www.example.com.
+.
+Document scope=1:1..1:44 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:44 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:44 anchor=null attributes={} literal="See https://example.com and www.example.com." children=0
+````````````````````````````````
+
+A bare e-mail address.
+
+```````````````````````````````` example core
+Mail me@example.com now.
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="Mail " children=0
+    ├── Link scope=1:6..1:19 anchor=null attributes={} dest=url("mailto:me@example.com") title=null children=1
+    │   └── Text scope=1:6..1:19 anchor=null attributes={} literal="me@example.com" children=0
+    └── Text scope=1:20..1:24 anchor=null attributes={} literal=" now." children=0
+````````````````````````````````
+
+```````````````````````````````` example core -AutolinkLiteral
+Mail me@example.com now.
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:24 anchor=null attributes={} literal="Mail me@example.com now." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +AutolinkLiteral
+Mail me@example.com now.
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="Mail " children=0
+    ├── Link scope=1:6..1:19 anchor=null attributes={} dest=url("mailto:me@example.com") title=null children=1
+    │   └── Text scope=1:6..1:19 anchor=null attributes={} literal="me@example.com" children=0
+    └── Text scope=1:20..1:24 anchor=null attributes={} literal=" now." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+Mail me@example.com now.
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:24 anchor=null attributes={} literal="Mail me@example.com now." children=0
+````````````````````````````````
+
+Trailing punctuation and a closing parenthesis are left out.
+
+```````````````````````````````` example core
+(https://example.com/a_b).
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Link scope=1:2..1:24 anchor=null attributes={} dest=url("https://example.com/a_b") title=null children=1
+    │   └── Text scope=1:2..1:24 anchor=null attributes={} literal="https://example.com/a_b" children=0
+    └── Text scope=1:25..1:26 anchor=null attributes={} literal=")." children=0
+````````````````````````````````
+
+```````````````````````````````` example core -AutolinkLiteral
+(https://example.com/a_b).
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:26 anchor=null attributes={} literal="(https://example.com/a_b)." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +AutolinkLiteral
+(https://example.com/a_b).
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Link scope=1:2..1:24 anchor=null attributes={} dest=url("https://example.com/a_b") title=null children=1
+    │   └── Text scope=1:2..1:24 anchor=null attributes={} literal="https://example.com/a_b" children=0
+    └── Text scope=1:25..1:26 anchor=null attributes={} literal=")." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+(https://example.com/a_b).
+.
+Document scope=1:1..1:26 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:26 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:26 anchor=null attributes={} literal="(https://example.com/a_b)." children=0
+````````````````````````````````
+
+An autolink in angle brackets is CommonMark's.
+
+```````````````````````````````` example core
+<https://example.com> and https://example.org/?q=1&x=2
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=3
+    ├── Link scope=1:1..1:21 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:2..1:20 anchor=null attributes={} literal="https://example.com" children=0
+    ├── Text scope=1:22..1:26 anchor=null attributes={} literal=" and " children=0
+    └── Link scope=1:27..1:54 anchor=null attributes={} dest=url("https://example.org/?q=1&x=2") title=null children=1
+        └── Text scope=1:27..1:54 anchor=null attributes={} literal="https://example.org/?q=1&x=2" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -AutolinkLiteral
+<https://example.com> and https://example.org/?q=1&x=2
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=2
+    ├── Link scope=1:1..1:21 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:2..1:20 anchor=null attributes={} literal="https://example.com" children=0
+    └── Text scope=1:22..1:54 anchor=null attributes={} literal=" and https://example.org/?q=1&x=2" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +AutolinkLiteral
+<https://example.com> and https://example.org/?q=1&x=2
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=3
+    ├── Link scope=1:1..1:21 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:2..1:20 anchor=null attributes={} literal="https://example.com" children=0
+    ├── Text scope=1:22..1:26 anchor=null attributes={} literal=" and " children=0
+    └── Link scope=1:27..1:54 anchor=null attributes={} dest=url("https://example.org/?q=1&x=2") title=null children=1
+        └── Text scope=1:27..1:54 anchor=null attributes={} literal="https://example.org/?q=1&x=2" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+<https://example.com> and https://example.org/?q=1&x=2
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=2
+    ├── Link scope=1:1..1:21 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │   └── Text scope=1:2..1:20 anchor=null attributes={} literal="https://example.com" children=0
+    └── Text scope=1:22..1:54 anchor=null attributes={} literal=" and https://example.org/?q=1&x=2" children=0
+````````````````````````````````

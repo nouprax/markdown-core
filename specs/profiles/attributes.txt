@@ -1,0 +1,232 @@
+# Attributes
+
+Attributes.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Spans -Attributes`
+- `commonmark +Attributes`
+- `commonmark`
+
+On a heading, on emphasis and on a span.
+
+```````````````````````````````` example core
+# Head {#id .class}
+
+*em*{.c} and [text]{.class}
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:19 anchor="id" attributes={.class} level=1 children=1
+│   └── Text scope=1:3..1:6 anchor=null attributes={} literal="Head" children=0
+└── Paragraph scope=3:1..3:27 anchor=null attributes={} children=3
+    ├── Emphasis scope=3:1..3:4 anchor=null attributes={} children=1
+    │   └── Text scope=3:2..3:3 anchor=null attributes={} literal="em" children=0
+    ├── Text scope=3:5..3:13 anchor=null attributes={} literal="{.c} and " children=0
+    └── Span scope=3:14..3:27 anchor=null attributes={.class} children=1
+        └── Text scope=3:15..3:18 anchor=null attributes={} literal="text" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Spans -Attributes
+# Head {#id .class}
+
+*em*{.c} and [text]{.class}
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:19 anchor=null attributes={} level=1 children=3
+│   ├── Text scope=1:3..1:8 anchor=null attributes={} literal="Head {" children=0
+│   ├── Topic scope=1:9..1:11 anchor=null attributes={} name="id" children=0
+│   └── Text scope=1:12..1:19 anchor=null attributes={} literal=" .class}" children=0
+└── Paragraph scope=3:1..3:27 anchor=null attributes={} children=2
+    ├── Emphasis scope=3:1..3:4 anchor=null attributes={} children=1
+    │   └── Text scope=3:2..3:3 anchor=null attributes={} literal="em" children=0
+    └── Text scope=3:5..3:27 anchor=null attributes={} literal="{.c} and [text]{.class}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Attributes
+# Head {#id .class}
+
+*em*{.c} and [text]{.class}
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:19 anchor="id" attributes={.class} level=1 children=1
+│   └── Text scope=1:3..1:6 anchor=null attributes={} literal="Head" children=0
+└── Paragraph scope=3:1..3:27 anchor=null attributes={} children=2
+    ├── Emphasis scope=3:1..3:4 anchor=null attributes={} children=1
+    │   └── Text scope=3:2..3:3 anchor=null attributes={} literal="em" children=0
+    └── Text scope=3:5..3:27 anchor=null attributes={} literal="{.c} and [text]{.class}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+# Head {#id .class}
+
+*em*{.c} and [text]{.class}
+.
+Document scope=1:1..3:27 anchor=null attributes={} children=2
+├── Heading scope=1:1..1:19 anchor=null attributes={} level=1 children=1
+│   └── Text scope=1:3..1:19 anchor=null attributes={} literal="Head {#id .class}" children=0
+└── Paragraph scope=3:1..3:27 anchor=null attributes={} children=2
+    ├── Emphasis scope=3:1..3:4 anchor=null attributes={} children=1
+    │   └── Text scope=3:2..3:3 anchor=null attributes={} literal="em" children=0
+    └── Text scope=3:5..3:27 anchor=null attributes={} literal="{.c} and [text]{.class}" children=0
+````````````````````````````````
+
+On a fenced code block.
+
+```````````````````````````````` example core
+``` rust {.numbered}
+code
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={.numbered} info="rust" language="rust" literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Spans -Attributes
+``` rust {.numbered}
+code
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info="rust {.numbered}" language="rust" literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Attributes
+``` rust {.numbered}
+code
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={.numbered} info="rust" language="rust" literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+``` rust {.numbered}
+code
+```
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info="rust {.numbered}" language="rust" literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+On an image, with a record.
+
+```````````````````````````````` example core
+![alt](u){width=10}
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:19 anchor=null attributes={width="10"} dest=url("u") title=null dimensions=null children=1
+        └── Text scope=1:3..1:5 anchor=null attributes={} literal="alt" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Spans -Attributes
+![alt](u){width=10}
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+    ├── Embed scope=1:1..1:9 anchor=null attributes={} dest=url("u") title=null dimensions=null children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="alt" children=0
+    └── Text scope=1:10..1:19 anchor=null attributes={} literal="{width=10}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Attributes
+![alt](u){width=10}
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=1
+    └── Embed scope=1:1..1:19 anchor=null attributes={width="10"} dest=url("u") title=null dimensions=null children=1
+        └── Text scope=1:3..1:5 anchor=null attributes={} literal="alt" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+![alt](u){width=10}
+.
+Document scope=1:1..1:19 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:19 anchor=null attributes={} children=2
+    ├── Embed scope=1:1..1:9 anchor=null attributes={} dest=url("u") title=null dimensions=null children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="alt" children=0
+    └── Text scope=1:10..1:19 anchor=null attributes={} literal="{width=10}" children=0
+````````````````````````````````
+
+On a link and on code.
+
+```````````````````````````````` example core
+[a](b){.x} and `c`{.y}
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=3
+    ├── Link scope=1:1..1:10 anchor=null attributes={.x} dest=url("b") title=null children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:11..1:15 anchor=null attributes={} literal=" and " children=0
+    └── Code scope=1:16..1:22 anchor=null attributes={.y} literal="c" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Spans -Attributes
+[a](b){.x} and `c`{.y}
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=4
+    ├── Link scope=1:1..1:6 anchor=null attributes={} dest=url("b") title=null children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:7..1:15 anchor=null attributes={} literal="{.x} and " children=0
+    ├── Code scope=1:16..1:18 anchor=null attributes={} literal="c" children=0
+    └── Text scope=1:19..1:22 anchor=null attributes={} literal="{.y}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Attributes
+[a](b){.x} and `c`{.y}
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=3
+    ├── Link scope=1:1..1:10 anchor=null attributes={.x} dest=url("b") title=null children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:11..1:15 anchor=null attributes={} literal=" and " children=0
+    └── Code scope=1:16..1:22 anchor=null attributes={.y} literal="c" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[a](b){.x} and `c`{.y}
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=4
+    ├── Link scope=1:1..1:6 anchor=null attributes={} dest=url("b") title=null children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:7..1:15 anchor=null attributes={} literal="{.x} and " children=0
+    ├── Code scope=1:16..1:18 anchor=null attributes={} literal="c" children=0
+    └── Text scope=1:19..1:22 anchor=null attributes={} literal="{.y}" children=0
+````````````````````````````````
+
+Braces that hold no attribute.
+
+```````````````````````````````` example core
+text {not attributes}
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:21 anchor=null attributes={} literal="text {not attributes}" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Spans -Attributes
+text {not attributes}
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:21 anchor=null attributes={} literal="text {not attributes}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Attributes
+text {not attributes}
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:21 anchor=null attributes={} literal="text {not attributes}" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+text {not attributes}
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:21 anchor=null attributes={} literal="text {not attributes}" children=0
+````````````````````````````````

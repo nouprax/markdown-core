@@ -3,11 +3,15 @@
 This directory is the single source of truth for parser correctness fixtures.
 Each tracked `.txt` file uses the CommonMark 32-backtick example format:
 Markdown input, a `.` separator, and the reviewed canonical AST dump the one
-dialect produces. Every example parses exactly as a consumer's document does:
-the dialect has no switch, and neither does the runner. A fence tag (`table`,
-`footnotes`, `directive`, ...) classifies the example and selects nothing;
-`disabled` is the one tag the runner acts on. The Rust fixture suite
+dialect produces. Every example is read with the core profile, as a
+consumer's document is by default, and the runner has no switch. A fence tag
+(`table`, `footnotes`, `directive`, ...) classifies the example and selects
+nothing; `disabled` is the one tag the runner acts on. The Rust fixture suite
 (`packages/markdown-core-rs/tests/fixtures.rs`) runs every example.
+
+What a document reads with a feature turned off, or with CommonMark and one
+feature, is stated in `specs/profiles`: one file a feature, each input read
+with the feature on and off.
 
 Inputs write a tab as `→` (U+2192), NUL as `␀` (U+2400), and a carriage
 return as `␍` (U+240D). A `␃` (U+2403) ending the last input line means the

@@ -835,7 +835,7 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
     for (idx, step) in steps.iter().enumerate() {
         let before = session.snapshot();
         let rev = before.revision();
-        let (_, diff) = match step {
+        let (made, diff) = match step {
             FuzzStep::Lone(ed) => session
                 .submit_edits(rev, std::slice::from_ref(ed))
                 .expect("valid lone fuzz edit"),
@@ -876,10 +876,13 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
             checks::check_tokens(&cur_text, &snap);
             checks::check_same(&cur_text, &snap, &fresh_snap);
             diffs::check_diff(&cur_text, &before, &snap, &diff);
-            // A4.3: a whole pass is for a new profile alone.
+            // A4.3: a whole pass is for a new profile alone. The counters
+            // are those of this step: one that changes nothing makes no
+            // snapshot, and the session's is still what the step before
+            // left.
             assert!(
                 matches!(step, FuzzStep::SwitchProfile(_))
-                    || snap.counters().fallback_reasons.is_empty(),
+                    || made.counters().fallback_reasons.is_empty(),
                 "a fallback with no new profile"
             );
         })) {

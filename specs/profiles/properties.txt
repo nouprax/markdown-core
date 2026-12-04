@@ -1,0 +1,224 @@
+# Properties
+
+Front matter properties.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Properties`
+- `commonmark +Properties`
+- `commonmark`
+
+Properties before the body.
+
+```````````````````````````````` example core
+---
+title: T
+---
+
+Body
+.
+Document scope=1:1..5:4 anchor=null attributes={} children=1
+├── Metadata scope=1:1..3:3 anchor=null attributes={} name=null title=scalar(text("T")) subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+└── Paragraph scope=5:1..5:4 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:4 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Properties
+---
+title: T
+---
+
+Body
+.
+Document scope=1:1..5:4 anchor=null attributes={} children=3
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+├── Heading scope=2:1..3:3 anchor=null attributes={} level=2 children=1
+│   └── Text scope=2:1..2:8 anchor=null attributes={} literal="title: T" children=0
+└── Paragraph scope=5:1..5:4 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:4 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Properties
+---
+title: T
+---
+
+Body
+.
+Document scope=1:1..5:4 anchor=null attributes={} children=1
+├── Metadata scope=1:1..3:3 anchor=null attributes={} name=null title=scalar(text("T")) subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+└── Paragraph scope=5:1..5:4 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:4 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+---
+title: T
+---
+
+Body
+.
+Document scope=1:1..5:4 anchor=null attributes={} children=3
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+├── Heading scope=2:1..3:3 anchor=null attributes={} level=2 children=1
+│   └── Text scope=2:1..2:8 anchor=null attributes={} literal="title: T" children=0
+└── Paragraph scope=5:1..5:4 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:4 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+A list value.
+
+```````````````````````````````` example core
+---
+tags: [a, b]
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=0
+└── Metadata scope=1:1..3:3 anchor=null attributes={} name=null title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Properties
+---
+tags: [a, b]
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+└── Heading scope=2:1..3:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=2:1..2:12 anchor=null attributes={} literal="tags: [a, b]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Properties
+---
+tags: [a, b]
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=0
+└── Metadata scope=1:1..3:3 anchor=null attributes={} name=null title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+---
+tags: [a, b]
+---
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=2
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+└── Heading scope=2:1..3:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=2:1..2:12 anchor=null attributes={} literal="tags: [a, b]" children=0
+````````````````````````````````
+
+No property.
+
+```````````````````````````````` example core
+---
+---
+
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=1
+├── Metadata scope=1:1..2:3 anchor=null attributes={} name=null title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Properties
+---
+---
+
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=3
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+├── ThematicBreak scope=2:1..3:0 anchor=null attributes={} children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Properties
+---
+---
+
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=1
+├── Metadata scope=1:1..2:3 anchor=null attributes={} name=null title=null subtitle=null time=null date=null authors=null keywords=null abstract=null state=null comment=null children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+---
+---
+
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=3
+├── ThematicBreak scope=1:1..1:3 anchor=null attributes={} children=0
+├── ThematicBreak scope=2:1..3:0 anchor=null attributes={} children=0
+└── Paragraph scope=4:1..4:1 anchor=null attributes={} children=1
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+Not on the first line.
+
+```````````````````````````````` example core
+x
+
+---
+title: T
+---
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+├── ThematicBreak scope=3:1..3:3 anchor=null attributes={} children=0
+└── Heading scope=4:1..5:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=4:1..4:8 anchor=null attributes={} literal="title: T" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Properties
+x
+
+---
+title: T
+---
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+├── ThematicBreak scope=3:1..3:3 anchor=null attributes={} children=0
+└── Heading scope=4:1..5:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=4:1..4:8 anchor=null attributes={} literal="title: T" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Properties
+x
+
+---
+title: T
+---
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+├── ThematicBreak scope=3:1..3:3 anchor=null attributes={} children=0
+└── Heading scope=4:1..5:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=4:1..4:8 anchor=null attributes={} literal="title: T" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+x
+
+---
+title: T
+---
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+├── ThematicBreak scope=3:1..3:3 anchor=null attributes={} children=0
+└── Heading scope=4:1..5:3 anchor=null attributes={} level=2 children=1
+    └── Text scope=4:1..4:8 anchor=null attributes={} literal="title: T" children=0
+````````````````````````````````

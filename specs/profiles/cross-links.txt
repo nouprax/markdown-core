@@ -1,0 +1,188 @@
+# CrossLinks
+
+Cross links and embeds.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -CrossLinks`
+- `commonmark +CrossLinks`
+- `commonmark`
+
+A link with a heading and a label, and an embed.
+
+```````````````````````````````` example core
+[[Page#Head|label]] and ![[image.png]]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:19 anchor=null attributes={} dest=cross(path="Page",anchor="Head") label="label" children=0
+    ├── Text scope=1:20..1:24 anchor=null attributes={} literal=" and " children=0
+    └── CrossEmbed scope=1:25..1:38 anchor=null attributes={} dest=cross(path="image.png",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+```````````````````````````````` example core -CrossLinks
+[[Page#Head|label]] and ![[image.png]]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:38 anchor=null attributes={} literal="[[Page#Head|label]] and ![[image.png]]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +CrossLinks
+[[Page#Head|label]] and ![[image.png]]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:19 anchor=null attributes={} dest=cross(path="Page",anchor="Head") label="label" children=0
+    ├── Text scope=1:20..1:24 anchor=null attributes={} literal=" and " children=0
+    └── CrossEmbed scope=1:25..1:38 anchor=null attributes={} dest=cross(path="image.png",anchor=null) label=null dimensions=null children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[[Page#Head|label]] and ![[image.png]]
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:38 anchor=null attributes={} literal="[[Page#Head|label]] and ![[image.png]]" children=0
+````````````````````````````````
+
+A bare page.
+
+```````````````````````````````` example core
+[[Page]]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:8 anchor=null attributes={} dest=cross(path="Page",anchor=null) label=null children=0
+````````````````````````````````
+
+```````````````````````````````` example core -CrossLinks
+[[Page]]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="[[Page]]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +CrossLinks
+[[Page]]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── CrossLink scope=1:1..1:8 anchor=null attributes={} dest=cross(path="Page",anchor=null) label=null children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[[Page]]
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="[[Page]]" children=0
+````````````````````````````````
+
+A block of another page, embedded.
+
+```````````````````````````````` example core
+![[note#^block]]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:16 anchor=null attributes={} dest=cross(path="note",anchor="block") label=null dimensions=null children=0
+````````````````````````````````
+
+```````````````````````````````` example core -CrossLinks
+![[note#^block]]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="![[note#^block]]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +CrossLinks
+![[note#^block]]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── CrossEmbed scope=1:1..1:16 anchor=null attributes={} dest=cross(path="note",anchor="block") label=null dimensions=null children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+![[note#^block]]
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="![[note#^block]]" children=0
+````````````````````````````````
+
+Two links in one paragraph.
+
+```````````````````````````````` example core
+[[a|b]] then [[c#d]]
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:7 anchor=null attributes={} dest=cross(path="a",anchor=null) label="b" children=0
+    ├── Text scope=1:8..1:13 anchor=null attributes={} literal=" then " children=0
+    └── CrossLink scope=1:14..1:20 anchor=null attributes={} dest=cross(path="c",anchor="d") label=null children=0
+````````````````````````````````
+
+```````````````````````````````` example core -CrossLinks
+[[a|b]] then [[c#d]]
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="[[a|b]] then [[c#d]]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +CrossLinks
+[[a|b]] then [[c#d]]
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=3
+    ├── CrossLink scope=1:1..1:7 anchor=null attributes={} dest=cross(path="a",anchor=null) label="b" children=0
+    ├── Text scope=1:8..1:13 anchor=null attributes={} literal=" then " children=0
+    └── CrossLink scope=1:14..1:20 anchor=null attributes={} dest=cross(path="c",anchor="d") label=null children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[[a|b]] then [[c#d]]
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="[[a|b]] then [[c#d]]" children=0
+````````````````````````````````
+
+Brackets that do not close are text.
+
+```````````````````````````````` example core
+[[open
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="[[open" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -CrossLinks
+[[open
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="[[open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +CrossLinks
+[[open
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="[[open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[[open
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="[[open" children=0
+````````````````````````````````

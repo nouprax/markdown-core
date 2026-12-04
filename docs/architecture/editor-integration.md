@@ -816,8 +816,10 @@ middle and end, and inside the deepest container.
   in `docs/specs/dialect/*.md` (`tests/upstream.rs` run once per base).
 - A8.2 For each `Feature`, `Core` minus that feature produces no node kind,
   token or event that the feature owns on every fixture, and its fixtures
-  parse as plain CommonMark plus the remaining features (a per-feature fixture
-  section states the expected output).
+  parse as plain CommonMark plus the remaining features. Each feature has a
+  fixture file in `specs/profiles` that states each of its inputs four times:
+  with the feature on and off in `Core`, and on and off over `CommonMark`
+  (`specs/profiles/README.md`).
 - A8.3 Every invalid `ProfileChoice` or FFI payload (`AbsentFeature`,
   `ContradictedFeature`, `UnknownFeature`, `UnknownBase`) is rejected with the
   same `ProfileError` variant and feature codes in Rust, through the C ABI and
