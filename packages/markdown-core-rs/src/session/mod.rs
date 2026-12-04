@@ -7,6 +7,7 @@ pub mod features;
 pub mod index;
 pub mod profile;
 pub mod read;
+pub mod sum;
 pub mod text;
 pub mod tree;
 

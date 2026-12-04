@@ -65,34 +65,36 @@
             "functions": ["core::slice::sort::"]
         },
         {
-            "id": "text-rope-drop",
+            "id": "sum-tree-drop",
             "status": "bounded",
-            "why": "Dropping a rope node drops its items, one tier lower. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
-            "functions": ["core::ptr::drop_glue::<markdown_core::session::text::TextNode>"]
+            "why": "Dropping a tree node drops its children, one tier lower. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": [
+                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::text::TextLeaf>>"
+            ]
         },
         {
-            "id": "text-rope-concat",
+            "id": "sum-tree-concat",
             "status": "bounded",
-            "why": "concat calls itself on one edge item of the taller rope, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
-            "functions": ["markdown_core::session::text::concat"]
+            "why": "concat calls itself on one edge child of the taller tree, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::concat::"]
         },
         {
-            "id": "text-rope-prefix",
+            "id": "sum-tree-prefix",
             "status": "bounded",
-            "why": "prefix calls itself on the one item the cut falls in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
-            "functions": ["markdown_core::session::text::prefix"]
+            "why": "prefix calls itself on the one child the cut falls in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::prefix::"]
         },
         {
-            "id": "text-rope-suffix",
+            "id": "sum-tree-suffix",
             "status": "bounded",
-            "why": "suffix calls itself on the one item the cut falls in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
-            "functions": ["markdown_core::session::text::suffix"]
+            "why": "suffix calls itself on the one child the cut falls in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::suffix::"]
         },
         {
-            "id": "text-rope-rule",
+            "id": "sum-tree-walk",
             "status": "bounded",
-            "why": "rule_in calls itself on items of the branch it is in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
-            "functions": ["markdown_core::session::text::rule_in"]
+            "why": "walk_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::walk_in::"]
         }
     ]
 }
