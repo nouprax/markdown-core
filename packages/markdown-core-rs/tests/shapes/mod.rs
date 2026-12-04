@@ -269,7 +269,31 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle cell");
         (doc, Edit::replace(pos, pos + 6, "cXXXXX"))
     }),
+    ("long-line", 4_000, |n| one_line(n, "word", "\n\nafter\n")),
+    // A line of pipes that the line after makes no head row of.
+    ("long-line-pipes", 4_000, |n| {
+        one_line(n, "| cell", "\n| - | - |\n\nafter\n")
+    }),
+    // A line that the line after makes a heading.
+    ("long-line-heading", 4_000, |n| {
+        one_line(n, "word", "\n===\n\nafter\n")
+    }),
 ];
+
+/// A document of one line of `n` numbered parts that start with `part`,
+/// with `tail` after it, and the edit of its middle part.
+fn one_line(n: usize, part: &str, tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 16 + 64);
+    doc.push_str("lead\n\n");
+    for idx in 0..n {
+        doc.push_str(&format!("{part} {idx:05} "));
+    }
+    doc.push_str("end");
+    doc.push_str(tail);
+    let needle = format!("{part} {:05}", n / 2);
+    let pos = doc.find(&needle).expect("expected middle part") + part.len() + 1;
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
 
 /// Edits that cost the size of a line: a head row is one with its
 /// delimiter row when the two have as much cells, so an edit in the first
@@ -286,6 +310,36 @@ pub const FIXED: &[&str] = &[
     "remote-reference",
     "ten-dependents",
 ];
+
+/// Shapes of one long line: where a line is cut turns on what is in it,
+/// so what one edit costs turns on where it is. Such a shape is edited at
+/// `SPREAD_EDITS` places from its start to its end, a transaction each,
+/// and what is held to the limit is what all of them cost.
+pub const SPREAD: &[&str] = &["long-line", "long-line-pipes", "long-line-heading"];
+
+/// How much places a shape of one long line is edited at.
+pub const SPREAD_EDITS: usize = 16;
+
+/// The edits of a shape of one long line: each replaces a digit of a
+/// number, from the first of the document to the last.
+pub fn spread(source: &str) -> Vec<Edit> {
+    let bytes = source.as_bytes();
+    let number = |at: &usize| bytes[*at..].iter().take(5).all(u8::is_ascii_digit);
+    let first = (0..bytes.len() - 5)
+        .find(number)
+        .expect("expected a number");
+    let last = (0..bytes.len() - 5)
+        .rev()
+        .find(number)
+        .expect("expected a number");
+    (0..SPREAD_EDITS)
+        .map(|step| {
+            let from = first + (last - first) * step / (SPREAD_EDITS - 1);
+            let at = (from..=last).find(number).expect("expected a number");
+            Edit::replace(at, at + 1, "X")
+        })
+        .collect()
+}
 
 /// Shapes whose one edit changes a field of a container: each tile of the
 /// container is listed, so the edit costs those tiles. What is held to

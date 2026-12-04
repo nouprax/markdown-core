@@ -317,10 +317,9 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
 fn start(tokenizer: &mut Tokenizer) -> State {
     // A line in a paragraph is the paragraph’s, one after a table row the
     // table’s, and one a body marker is near may be a term.
-    if tokenizer.interrupt
-        || table::open(tokenizer)
-        || definition_term::near(tokenizer.parse_state.bytes, tokenizer.point.index)
-    {
+    let (near, _, reach) = definition_term::near(tokenizer.parse_state, tokenizer.point.index);
+    tokenizer.note_far(reach);
+    if tokenizer.interrupt || table::open(tokenizer) || near {
         return State::Nok;
     }
     tokenizer.enter(Name::BlockIdentifierLine);

@@ -230,10 +230,11 @@ use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::construct::{document, flow};
 use crate::event::{Content, Event, Kind, Link, Name, Point};
+use crate::parser::ParseState;
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{FlowState, RowSort, Tokenizer};
+use crate::tokenizer::{ContainerState, Definitions, FlowState, RowSort, Tokenizer};
 use crate::util::{constant::TAB_SIZE, skip::opt_back as skip_opt_back};
 use std::sync::Arc;
 
@@ -296,30 +297,34 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 /// the row has cells, and the line after it, in the containers of this
 /// one, is a delimiter row of as much cells. The alignments that the
 /// delimiter row tells are kept ([`Tokenizer::rules`]).
+///
+/// What the two lines are is asked of the text ([`ParseState::row`]): a
+/// line that is no head row is told so from where it starts, however long
+/// it is.
 fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
-    let bytes = tokenizer.parse_state.bytes;
+    let text = tokenizer.parse_state;
     let index = tokenizer.point.index;
-    let eol = line_end(bytes, index);
-    let next = eol
-        + if bytes[eol..].starts_with(b"\r\n") {
-            2
-        } else {
-            1
-        };
+    let len = text.end();
+    let eol = text.line_end(index);
     // The line ending tells that the row ended.
-    tokenizer.note_seen((eol + 1).min(bytes.len()));
-    let cells = head_cells(bytes, &tokenizer.point, eol, tokenizer.interrupt)?;
-    if next >= bytes.len() {
+    tokenizer.note_far((eol + 1).min(len));
+    // A line that the text ends in has no delimiter row after it.
+    if eol >= len {
         return None;
     }
-    let end = line_end(bytes, next);
-    tokenizer.note_seen((end + 1).min(bytes.len()));
-    let start = Point {
-        line: tokenizer.point.line + 1,
-        column: 1,
-        index: next,
-        vs: 0,
-    };
+    // A row that goes on with content takes any indentation.
+    let (_, columns) = indent(text, &tokenizer.point, eol);
+    if !tokenizer.interrupt && columns >= TAB_SIZE {
+        return None;
+    }
+    let cells = text.row(index, eol).cells()?;
+    let next =
+        eol + 1 + usize::from(text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n'));
+    if next >= len {
+        return None;
+    }
+    let end = text.line_end(next);
+    tokenizer.note_far((end + 1).min(len));
     // A lax line that goes on with content is in each container that is
     // open, as that content is; one that does not closes those it does not
     // continue.
@@ -328,45 +333,90 @@ fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
     } else {
         &tokenizer.ahead.stack[..tokenizer.ahead.count]
     };
-    // The containers of the line are read as after a head row: what may
-    // interrupt content may start there.
-    let lead = document::lead(
-        tokenizer.parse_state,
-        &start,
-        stack,
-        (true, true, false),
-        end,
-    );
-    let child = lead.document.child.as_ref()?;
-    if child.lazy || child.pierce {
+    let start = Point {
+        line: tokenizer.point.line + 1,
+        column: 1,
+        index: next,
+        vs: 0,
+    };
+    let from = flow_start(text, &start, stack, end)?;
+    let (_, columns) = indent(text, &from, end);
+    if columns >= TAB_SIZE || text.row(from.index, end).rule_cells() != Some(cells) {
         return None;
     }
-    let from = &lead.events[lead.document.data?].point;
-    let flows = rule_flows(bytes, from, end)?;
-    if flows.len() != cells {
-        return None;
-    }
+    let flows = rule_flows(&text.far(from.index, end));
+    debug_assert_eq!(flows.len(), cells, "expected a flow for each cell");
     tokenizer.rules.push((index, Arc::from(flows)));
     Some(cells)
 }
 
-/// The end of the line at `index`.
-fn line_end(bytes: &[u8], index: usize) -> usize {
-    bytes[index..]
-        .iter()
-        .position(|byte| matches!(byte, b'\n' | b'\r'))
-        .map_or(bytes.len(), |at| index + at)
+/// Where the flow of the line at `start` starts, which ends at `end`, when
+/// the line is in the containers `stack` and opens none: the containers
+/// of the line are read as after a head row, where what may interrupt
+/// content may start. A line that the window does not hold is read from
+/// the text, as much of it as its containers take.
+fn flow_start(
+    text: &ParseState,
+    start: &Point,
+    stack: &[ContainerState],
+    end: usize,
+) -> Option<Point> {
+    let found = |lead: &Tokenizer| {
+        let child = lead.document.child.as_ref()?;
+        if child.lazy || child.pierce {
+            return None;
+        }
+        Some(lead.events[lead.document.data?].point.clone())
+    };
+    if end <= text.bytes.len() {
+        return found(&document::lead(
+            text,
+            start,
+            stack,
+            (true, true, false),
+            end,
+        ));
+    }
+    let mut size = LEAD_SIZE;
+    loop {
+        let to = (start.index + size).min(end);
+        let bytes = text.far(start.index, to);
+        let part = ParseState {
+            bytes: &bytes,
+            definitions: Definitions::default(),
+            profile: text.profile,
+            lookup: None,
+            store: None,
+        };
+        let first = Point {
+            index: 0,
+            ..start.clone()
+        };
+        let lead = document::lead(&part, &first, stack, (true, true, false), bytes.len());
+        // The flow starts in the part, or the part is all of the line.
+        if lead.document.data.is_some() || to == end {
+            return found(&lead).map(|point| Point {
+                index: start.index + point.index,
+                ..point
+            });
+        }
+        size *= 2;
+    }
 }
 
-/// Where the spaces and tabs from `point` end, and how much columns they
-/// take.
-fn indent(bytes: &[u8], point: &Point, end: usize) -> (usize, usize) {
+/// How much bytes of a line past the window are read first for its
+/// containers.
+const LEAD_SIZE: usize = 64;
+
+/// Where the spaces and tabs from `point` end, before `end`, and how much
+/// columns they take.
+fn indent(text: &ParseState, point: &Point, end: usize) -> (usize, usize) {
     let mut index = point.index;
     let mut column = point.column;
     while index < end {
-        match bytes[index] {
-            b' ' => column += 1,
-            b'\t' => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
+        match text.at(index) {
+            Some(b' ') => column += 1,
+            Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
             _ => break,
         }
         index += 1;
@@ -378,111 +428,22 @@ fn blank(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ')
 }
 
-/// How much cells the line from `point` to its line ending at `eol` has as
-/// the head row of a table, when it can be one: a row that goes on with
-/// content (`lax`) takes any indentation, and a pipe alone is no row.
-fn head_cells(bytes: &[u8], point: &Point, eol: usize, lax: bool) -> Option<usize> {
-    // A line that the text ends in has no delimiter row after it.
-    if eol >= bytes.len() {
-        return None;
-    }
-    let (mut index, columns) = indent(bytes, point, eol);
-    if !lax && columns >= TAB_SIZE {
-        return None;
-    }
-    // Whether a cell is open that has nothing in it yet.
-    let mut seen = index < eol && bytes[index] != b'|';
-    // The parts of the row: its pipes and its words. A first part that is
-    // no pipe counts twice.
-    let mut parts = usize::from(seen);
-    let mut cells = 0;
-    while index < eol {
-        if blank(bytes[index]) {
-            index += 1;
-            continue;
-        }
-        parts += 1;
-        if seen {
-            seen = false;
-            cells += 1;
-        }
-        if bytes[index] == b'|' {
-            seen = true;
-            index += 1;
-            continue;
-        }
-        // A word: a backslash keeps the pipe after it in the cell.
-        while index < eol && !blank(bytes[index]) && bytes[index] != b'|' {
-            let escape = bytes[index] == b'\\';
-            index += 1;
-            if escape && index < eol && bytes[index] == b'|' {
-                index += 1;
-            }
-        }
-    }
-    (parts > 1).then_some(cells)
-}
-
-/// The alignments that the line from `point` to its end at `end` tells as
-/// the delimiter row of a table, when it is one: cells of `-` with an
-/// optional `:` at either end, between pipes, with a pipe or a colon in
-/// the row.
-fn rule_flows(bytes: &[u8], point: &Point, end: usize) -> Option<Vec<Flow>> {
-    let (mut index, columns) = indent(bytes, point, end);
-    if columns >= TAB_SIZE {
-        return None;
-    }
-    let byte = |index: usize| (index < end).then(|| bytes[index]);
-    let mut seen = false;
-    let mut flows = vec![];
-    loop {
-        match byte(index) {
-            Some(b'-' | b':') => {}
-            Some(b'|') => {
-                seen = true;
-                index += 1;
-                while byte(index).is_some_and(blank) {
-                    index += 1;
-                }
-            }
-            _ => return None,
-        }
-        let left = match byte(index) {
-            None => break,
-            Some(b':') => {
-                index += 1;
-                true
-            }
-            Some(b'-') => false,
-            Some(_) => return None,
-        };
-        if byte(index) != Some(b'-') {
-            return None;
-        }
-        while byte(index) == Some(b'-') {
-            index += 1;
-        }
-        let right = byte(index) == Some(b':');
-        if right {
-            index += 1;
-        }
-        seen |= left || right;
-        flows.push(match (left, right) {
-            (false, false) => Flow::None,
-            (true, false) => Flow::Left,
-            (false, true) => Flow::Right,
-            (true, true) => Flow::Center,
-        });
-        while byte(index).is_some_and(blank) {
-            index += 1;
-        }
-        match byte(index) {
-            None => break,
-            Some(b'|') => {}
-            Some(_) => return None,
-        }
-    }
-    seen.then_some(flows)
+/// The alignments that `row` tells, which is a delimiter row from where
+/// its flow starts to its end: each cell is a run of `-` with an optional
+/// `:` at either end.
+fn rule_flows(row: &[u8]) -> Vec<Flow> {
+    row.split(|byte| *byte == b'|')
+        .filter_map(|cell| {
+            let first = cell.iter().position(|byte| !blank(*byte))?;
+            let last = cell.iter().rposition(|byte| !blank(*byte))?;
+            Some(match (cell[first] == b':', cell[last] == b':') {
+                (false, false) => Flow::None,
+                (true, false) => Flow::Left,
+                (false, true) => Flow::Right,
+                (true, true) => Flow::Center,
+            })
+        })
+        .collect()
 }
 
 /// Before a row after the head of a table.
@@ -513,20 +474,11 @@ fn body_start(tokenizer: &mut Tokenizer) -> State {
 /// Whether the line from here is a pipe alone between spaces and tabs: a
 /// row of no cells, which is no row (as cmark-gfm reads it).
 fn celless(tokenizer: &mut Tokenizer) -> bool {
-    let bytes = tokenizer.parse_state.bytes;
-    let mut found = 0;
-    let mut index = tokenizer.point.index;
-    while index < bytes.len() && !matches!(bytes[index], b'\n' | b'\r') {
-        if !blank(bytes[index]) {
-            found += 1;
-            if bytes[index] != b'|' || found > 1 {
-                return false;
-            }
-        }
-        index += 1;
-    }
-    tokenizer.note_seen((index + 1).min(bytes.len()));
-    found == 1
+    let text = tokenizer.parse_state;
+    let index = tokenizer.point.index;
+    let eol = text.line_end(index);
+    tokenizer.note_far((eol + 1).min(text.end()));
+    text.row(index, eol).celless()
 }
 
 /// Where a tile starts in a row of a table that is open, after a pipe of

@@ -11,6 +11,7 @@
 //! and every unit conversion and line lookup, on `<size>` bytes. Their base
 //! sizes step from 64 KiB to 16 MiB, so the gate covers 64 KiB up to 64 MiB.
 
+use markdown_core::ast::Bounds;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{DialectProfile, Edit, EditDiff, Revision, Session, Snapshot, Unit};
 use std::env;
@@ -18,7 +19,7 @@ use std::hint::black_box;
 
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
-use shapes::{edit_at, BATCH, CASES, FIXED, LISTED, OPEN, SCRIPT};
+use shapes::{edit_at, spread, BATCH, CASES, FIXED, LISTED, OPEN, SCRIPT, SPREAD};
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -45,6 +46,21 @@ fn run_read(snapshot: &Snapshot, at: usize) -> usize {
     let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
     sum += snapshot.tile_index_of(owner).expect("expected a tile");
     black_box(sum)
+}
+
+/// The readers of the part of a tile around byte `at`: what is counted in
+/// a shape of one long line, where a tile is as long as its line.
+#[inline(never)]
+fn run_read_part(snapshot: &Snapshot, at: usize) -> usize {
+    let tile = snapshot
+        .tile_at_byte(black_box(at))
+        .expect("expected a tile");
+    let part = Bounds::new(at, at + 1);
+    let nodes = snapshot.tile_nodes_in(tile, part).expect("expected a part");
+    let tokens = snapshot
+        .tile_tokens_in(tile, part)
+        .expect("expected a part");
+    black_box(nodes.nodes.len() + nodes.path.len() + tokens.len())
 }
 
 /// Text-layer shapes: base sizes in bytes.
@@ -118,7 +134,10 @@ fn main() {
                     }
                 };
                 println!("{name} {size}{}", sort(name));
-                if !FIXED.contains(name) {
+                if SPREAD.contains(name) {
+                    println!("write:{name} {size}");
+                    println!("read:{name} {size}");
+                } else if !FIXED.contains(name) {
                     for place in ["start", "end"] {
                         let each = format!("{name}@{place}");
                         println!("{each} {size}{}", sort(&each));
@@ -177,23 +196,51 @@ fn main() {
                 Session::open(&source, DialectProfile::core()).expect("expected open session");
             if write {
                 // A3.4: a script, a character a transaction.
-                let at = edit_at(&source, edit, "middle").range.start;
-                for count in 0..SCRIPT.len() {
-                    let edit = Edit::insert(at + count, &SCRIPT[count..=count]);
+                // In one long line the script is written at four places,
+                // the last first, so that each place is where it was.
+                let places: Vec<usize> = if SPREAD.contains(&name) {
+                    let all = spread(&source);
+                    (0..4)
+                        .map(|step| all[(all.len() - 1) * (3 - step) / 3].range.start)
+                        .collect()
+                } else {
+                    vec![edit_at(&source, edit, "middle").range.start]
+                };
+                for at in places {
+                    for count in 0..SCRIPT.len() {
+                        let edit = Edit::insert(at + count, &SCRIPT[count..=count]);
+                        let out = run(
+                            black_box(&mut session),
+                            black_box(std::slice::from_ref(&edit)),
+                        );
+                        drop(black_box(out));
+                    }
+                }
+                return;
+            }
+            if SPREAD.contains(&name) && !read {
+                for edit in spread(&source) {
                     let out = run(
                         black_box(&mut session),
                         black_box(std::slice::from_ref(&edit)),
                     );
                     drop(black_box(out));
                 }
+                println!("1");
                 return;
             }
             if read {
                 let snapshot = session.snapshot();
                 let mut sum = 0;
-                for place in ["start", "middle", "end"] {
-                    let at = edit_at(&source, edit.clone(), place).range.start;
-                    sum += run_read(black_box(&snapshot), at);
+                if SPREAD.contains(&name) {
+                    for edit in spread(&source) {
+                        sum += run_read_part(black_box(&snapshot), edit.range.start);
+                    }
+                } else {
+                    for place in ["start", "middle", "end"] {
+                        let at = edit_at(&source, edit.clone(), place).range.start;
+                        sum += run_read(black_box(&snapshot), at);
+                    }
                 }
                 black_box(sum);
             } else {

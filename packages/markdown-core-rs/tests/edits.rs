@@ -28,6 +28,7 @@ fn open(source: &str, profile: DialectProfile, short: bool) -> Session {
     let switches = FaultSwitch {
         row_tile: short.then_some((2, 16)),
         prose_span: short.then_some(4),
+        window: short.then_some(24),
         ..FaultSwitch::default()
     };
     Session::open_with_switches(source, profile, Unit::Utf8, switches).expect("open")
@@ -688,6 +689,7 @@ fn fault_switches_break_invariants_when_active() {
         weak_fence_check: false,
         row_tile: None,
         prose_span: None,
+        window: None,
     });
     let b10 = s_broken_reuse.snapshot().block_bounds_at(10).expect("b10");
     let (snap_no_reuse, _) = s_broken_reuse
@@ -713,6 +715,7 @@ fn fault_switches_break_invariants_when_active() {
         weak_fence_check: false,
         row_tile: None,
         prose_span: None,
+        window: None,
     });
     // Replace `[id]` with `[id2]` while `drop_miss_deps` is active so its miss edge is dropped!
     let (s_re, _) = s_broken_miss
@@ -737,6 +740,7 @@ fn fault_switches_break_invariants_when_active() {
         weak_fence_check: true,
         row_tile: None,
         prose_span: None,
+        window: None,
     });
     let (s_f, _) = s_broken_fence
         .submit_edits(Revision(1), &[Edit::replace(0, 3, "~~~~")])
@@ -2135,6 +2139,62 @@ fn a_line_is_cut_in_no_attributes_that_could_end_it() {
         .expect("insert");
     assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
     diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// What a line longer than the window of its first piece is, is asked
+/// of the text: a head row of a table, a term of a definition, and a line
+/// that is neither read as the whole text does, and an edit of the line
+/// after turns the one into the other.
+#[test]
+fn a_line_wider_than_its_window_is_what_the_text_tells() {
+    let cells = "cell | ".repeat(900);
+    let words = "word ".repeat(1200);
+    let rule = "- | ".repeat(900);
+    for (line, next, other) in [
+        (
+            format!("| {cells}"),
+            format!("| {rule}"),
+            "| - |".to_string(),
+        ),
+        (
+            format!("{cells}end"),
+            format!("{rule}-"),
+            "para".to_string(),
+        ),
+        (
+            format!("> | {cells}"),
+            format!("> | {rule}"),
+            format!("| {rule}"),
+        ),
+        (
+            format!("- {cells}end"),
+            format!("  {rule}-"),
+            format!(" {rule}-"),
+        ),
+        (words.clone(), ": body".to_string(), "body".to_string()),
+        (words.clone(), "===".to_string(), "= =".to_string()),
+        (
+            format!("{words}| a"),
+            "-|-".to_string(),
+            "-|-|-".to_string(),
+        ),
+    ] {
+        for (first, then) in [(&next, &other), (&other, &next)] {
+            let source = format!("lead\n\n{line}\n{first}\n\nafter\n");
+            let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+            let before = session.snapshot();
+            assert_eq!(before.materialize_ast(), baseline_parse(&source));
+            let at = "lead\n\n".len() + line.len() + 1;
+            let (after, diff) = session
+                .submit_edits(
+                    before.revision(),
+                    &[Edit::replace(at, at + first.len(), then.as_str())],
+                )
+                .expect("replace");
+            assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+            diffs::check_diff(&after.text(), &before, &after, &diff);
+        }
+    }
 }
 
 /// A tile that is cut in other pieces and reads the same is as it was:

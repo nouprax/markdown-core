@@ -12,6 +12,7 @@
 use crate::ast::Bounds;
 use crate::session::sum::{Items, SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{CommittedEdit, Edit, Position, Revision, Scope, SessionError, Side, Unit};
+use crate::util::row::RowScan;
 use std::sync::Arc;
 
 const LEAF_MIN: usize = 512;
@@ -37,6 +38,9 @@ pub struct TextStats {
     pub tail_len: usize,
     /// How many lines that start and end in the slice are exactly `---`.
     pub rules: usize,
+    /// What the bytes before the first line end are to a table: all of
+    /// the slice when no line ends in it.
+    pub row: RowScan,
 }
 
 /// A run of bytes of a line that is no part of a `---` line.
@@ -116,6 +120,7 @@ impl TextStats {
             ),
             _ => (rule_run(slice), rule_run(slice), slice.len(), 0),
         };
+        let row = RowScan::of(&slice[..first.unwrap_or(slice.len())]);
         Self {
             bytes: slice.len(),
             utf16,
@@ -127,6 +132,7 @@ impl TextStats {
             tail,
             tail_len,
             rules,
+            row,
         }
     }
 
@@ -165,6 +171,11 @@ impl TextStats {
             rules: self.rules
                 + right.rules
                 + usize::from(self.fed && right.fed && rule_fuse(self.tail, right.head) == 3),
+            row: if self.fed {
+                self.row
+            } else {
+                self.row.then(right.row)
+            },
         }
     }
 }
@@ -527,6 +538,56 @@ impl TextStore {
         found.or((run == 3).then_some(line))
     }
 
+    /// What the bytes of `bounds`, which no line ends in, are to a table,
+    /// in `O(log n)`: a chunk that the bounds end in is read, and what is
+    /// between two such chunks is summed up.
+    pub fn row(&self, bounds: Bounds) -> RowScan {
+        let end = bounds.end.min(self.len_bytes());
+        let mut out = RowScan::default();
+        let Some(place) = self.tree.seek(|sum| sum.bytes > bounds.start) else {
+            return out;
+        };
+        let mut base = place.before.bytes;
+        self.tree.walk(place.index, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if base < bounds.start || base + stats.bytes > end {
+                    return Walk::Open;
+                }
+                out = out.then(stats.row);
+                base += stats.bytes;
+                Walk::Pass
+            }
+            Visit::Item { item, .. } => {
+                if base >= end {
+                    return Walk::Stop;
+                }
+                let from = bounds.start.saturating_sub(base);
+                let to = (end - base).min(item.data.len());
+                out = out.then(if from == 0 && to == item.data.len() {
+                    item.stats.row
+                } else {
+                    RowScan::of(&item.data[from.min(to)..to])
+                });
+                base += item.data.len();
+                Walk::Pass
+            }
+        });
+        out
+    }
+
+    /// Where the line that holds the scalar border `offset` ends, before
+    /// its line ending, in `O(log n)`.
+    pub fn line_end_from(&self, offset: usize) -> usize {
+        let next = self.next_line_end(offset);
+        let ending =
+            |back: usize, byte: u8| next >= back && self.byte_at(next - back) == Some(byte);
+        if ending(1, b'\n') {
+            next - 1 - usize::from(ending(2, b'\r'))
+        } else {
+            next - usize::from(ending(1, b'\r'))
+        }
+    }
+
     /// Borrow `bounds` as text chunks without copying (`O(log n)` to the first chunk).
     ///
     /// # Errors
@@ -577,25 +638,15 @@ impl TextStore {
         self.slice_str(Bounds::new(0, self.len_bytes()))
     }
 
-    /// Find the byte offset immediately after the physical line ending starting at or after `from`.
+    /// The offset after the line ending of the line that holds `from`,
+    /// in `O(log n)`.
     pub fn next_line_end(&self, from: usize) -> usize {
         let len = self.len_bytes();
-        let mut at = from;
-        let mut saw_cr = false;
-        let mut chunks = self.raw_chunks(from, len);
-        while let Some(piece) = chunks.next_bytes() {
-            for &b in piece {
-                if saw_cr {
-                    return if b == b'\n' { at + 1 } else { at };
-                }
-                if b == b'\n' {
-                    return at + 1;
-                }
-                saw_cr = b == b'\r';
-                at += 1;
-            }
+        let line = self.line_of(from.min(len));
+        if line + 1 >= self.line_count() {
+            return len;
         }
-        len
+        self.start_of_line(line + 1)
     }
 
     /// Compute prefix summary over `[0, offset)` in `O(log n)`.

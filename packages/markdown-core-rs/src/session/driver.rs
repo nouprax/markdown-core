@@ -46,6 +46,8 @@ const ROW_BYTES: usize = 1024;
 /// looked at for a better one to cut it at: a tile of such a line has
 /// more than this much bytes, and about twice as much.
 const PROSE_SPAN: usize = 512;
+/// How much of a line is read to tell what it starts with.
+const PROBE_BYTES: usize = 256;
 
 /// Hidden test-only fault switches used to prove tests catch broken invariants (Spec §7.2.G).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -64,6 +66,11 @@ pub struct FaultSwitch {
     /// when not `PROSE_SPAN`: no fault, but what a long line does is then
     /// done by a short one.
     pub prose_span: Option<usize>,
+    /// How much of the text a tile is first read in, and how much more at
+    /// the least when that was short, when not `INIT_WIN_BYTES`: no
+    /// fault, but what a tile wider than its window does is then done by
+    /// a small one.
+    pub window: Option<usize>,
 }
 
 /// Complete immutable state held inside a published [`crate::session::Snapshot`].
@@ -2575,29 +2582,15 @@ fn frontmatter_close(store: &TextStore, profile: &DialectProfile) -> Option<usiz
 }
 
 fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
-    if at_byte >= store.len_bytes() {
-        return false;
-    }
-    let l_end = store.next_line_end(at_byte);
-    let mut line = Vec::new();
-    store.read_into(Bounds::new(at_byte, l_end.min(at_byte + 256)), &mut line);
-    crate::construct::definition_body::marks(&line, 0)
+    at_byte < store.len_bytes()
+        && crate::construct::definition_body::marks(|at| store.byte_at(at), at_byte)
 }
 
 fn line_after_blank_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
-    let len = store.len_bytes();
-    if at_byte >= len {
-        return false;
-    }
-    let l1_end = store.next_line_end(at_byte);
-    if l1_end >= len {
-        return false;
-    }
-    let l2_end = store.next_line_end(l1_end);
-    let mut buf = Vec::new();
-    store.read_into(Bounds::new(at_byte, l2_end.min(at_byte + 512)), &mut buf);
-    crate::construct::definition_body::blank_at(&buf, 0)
-        .is_some_and(|after| crate::construct::definition_body::marks(&buf, after))
+    let at = |at: usize| store.byte_at(at);
+    at_byte < store.len_bytes()
+        && crate::construct::definition_body::blank_at(at, at_byte)
+            .is_some_and(|after| crate::construct::definition_body::marks(at, after))
 }
 
 fn predecessor_cut_broken(
@@ -2619,12 +2612,16 @@ fn predecessor_cut_broken(
         return !p_rec.built_at_eof;
     }
 
-    let next_end = store.next_line_end(p_new_end);
+    // The line is read as far as its containers and its first bytes go:
+    // what a longer line is past that is asked of the text.
+    let line_end = store.next_line_end(p_new_end);
+    let next_end = line_end.min(p_new_end + PROBE_BYTES);
+    let part = next_end < line_end;
     let mut next_line = Vec::new();
     store.read_into(Bounds::new(p_new_end, next_end), &mut next_line);
 
     if profile.has(Feature::DefinitionLists)
-        && (crate::construct::definition_body::marks(&next_line, 0)
+        && (crate::construct::definition_body::marks(|at| next_line.get(at).copied(), 0)
             || line_after_blank_has_def_marker(store, p_new_end))
     {
         return true;
@@ -2637,6 +2634,10 @@ fn predecessor_cut_broken(
         .iter()
         .take_while(|byte| matches!(byte, b' ' | b'\t' | b'>'))
         .count();
+    // Prefixes that the part read does not end: the cut is read again.
+    if part && lead == next_line.len() {
+        return true;
+    }
     let deep = next_line[..lead].contains(&b'\t')
         || next_line[..lead].windows(4).any(|part| part == b"    ");
     if deep && lead < next_line.len() && !matches!(next_line[lead], b'\n' | b'\r') {
@@ -2659,9 +2660,15 @@ fn predecessor_cut_broken(
 
     // If `next_line` became blank, a directive closer `:::`, or changed how many `pre_cut_containers` continue,
     // `p_rec`'s cut boundary or `exit_state` changed!
-    probe.is_flow_blank
-        || probe.is_directive_closer
-        || probe.continued_in != p_rec.exit_state.containers.len()
+    if part && probe.has_no_flow_bytes {
+        return true;
+    }
+    let blank = probe.is_flow_blank
+        && (!part
+            || store
+                .row(Bounds::new(next_end, store.line_end_from(p_new_end)))
+                .blank());
+    blank || probe.is_directive_closer || probe.continued_in != p_rec.exit_state.containers.len()
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -2686,6 +2693,7 @@ fn probe_line_prefix(
         definitions: Definitions::default(),
         profile: Some(profile),
         lookup: None,
+        store: None,
     };
     let start = Point {
         line: 1,
@@ -2913,19 +2921,18 @@ fn scan_tile_once(
     } else {
         None
     };
-    let mut win_aim = close.map_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span), |at| {
-        (at + 4 - tile_start.min(at)).max(INIT_WIN_BYTES)
-    });
+    let step = switches.window.unwrap_or(INIT_WIN_BYTES);
+    let first = switches
+        .window
+        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span));
+    let mut win_aim = close.map_or(first, |at| (at + 4 - tile_start.min(at)).max(step));
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
 
     loop {
-        let mut aim_end = (tile_start + win_aim).min(doc_len);
-        // A tile that starts at a line is read from whole lines; one that
-        // starts in a row, from as much as holds a cut of the row.
-        if aim_end < doc_len && !mid {
-            aim_end = store.next_line_end(aim_end);
-        }
+        // The window ends where it does: a line that is cut needs no end
+        // in it, and what such a line is past it is asked of the text.
+        let aim_end = (tile_start + win_aim).min(doc_len);
         if aim_end > loaded_end {
             store.read_into(Bounds::new(loaded_end, aim_end), &mut window);
             loaded_end = aim_end;
@@ -2937,6 +2944,7 @@ fn scan_tile_once(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
+            store: Some((store, tile_start)),
         };
         let mut tok = Tokenizer::new(
             Point {
@@ -3027,7 +3035,7 @@ fn scan_tile_once(
             }
             // Where the line is cut when it is one of a paragraph.
             let mut split = None;
-            if cut.is_none() && !resumed && (whole || part) && (!whole || l_end - cur > 2 * span) {
+            if cut.is_none() && !resumed && (!whole || l_end - cur > 2 * span) {
                 match prose_cut(&window, cur, floor, span, win_at_eof) {
                     ProseCut::At(found) => split = Some(found),
                     ProseCut::Wider => {
@@ -3137,6 +3145,11 @@ fn scan_tile_once(
                     break;
                 }
             }
+            // A line that is not cut is read to its end.
+            if !whole {
+                need_wider = true;
+                break;
+            }
             state = tok.push((fed, 0), (l_end, 0), state);
             lines_fed += 1;
 
@@ -3174,7 +3187,7 @@ fn scan_tile_once(
                 if let Some(at) = runs_on(&tok, &lines, &mut looked, floor) {
                     return Scan::Prose {
                         at,
-                        seen: tok.seen_end().max(l_end),
+                        seen: tok.reach_end().max(l_end),
                     };
                 }
             }
@@ -3307,7 +3320,7 @@ fn scan_tile_once(
             } else {
                 doc_len
             };
-            win_aim = doubled.max(window.len() + INIT_WIN_BYTES);
+            win_aim = doubled.max(window.len() + step);
             continue;
         }
 
@@ -3422,7 +3435,7 @@ fn scan_tile_once(
                 attributes::line_open(&tok, line, cut_rel)
             });
 
-        let max_seen = tok.seen_end().max(cut_seen);
+        let max_seen = tok.reach_end().max(cut_seen);
         let rules = tok
             .document
             .child
@@ -3451,6 +3464,7 @@ fn scan_tile_once(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
+            store: None,
         };
         heading::settle(&mut events, &tile_ps);
         loop {
@@ -3952,6 +3966,7 @@ fn line_indent_after_containers(
         definitions: Definitions::default(),
         profile: tok.parse_state.profile,
         lookup: None,
+        store: None,
     };
     let start = Point {
         line: 1,
@@ -4187,6 +4202,7 @@ fn run_inline_host(
         definitions: Definitions::default(),
         profile: Some(env.profile),
         lookup: Some(env.relations),
+        store: None,
     };
 
     let head = &env.block_events[head_event_idx];

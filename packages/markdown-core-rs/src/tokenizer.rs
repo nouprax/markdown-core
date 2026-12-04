@@ -629,6 +629,10 @@ pub struct Tokenizer<'a> {
     /// Furthest byte offset a lookahead of this tokenizer inspected. Not
     /// rolled back with a failed attempt: what was read was read.
     pub seen: usize,
+    /// How far the text was asked what a line is ([`ParseState::line_end`],
+    /// [`ParseState::row`]): what was read turns on the bytes up to there,
+    /// and none of them was needed in the window.
+    pub far: usize,
     /// Count of definition lookups this tokenizer made.
     pub lookups: usize,
     /// Markers that are text in bytes the text has not come to, by where
@@ -734,6 +738,7 @@ impl<'a> Tokenizer<'a> {
             custom_tokens: vec![],
             failed_bytes: 0,
             seen: 0,
+            far: 0,
             lookups: 0,
             marks: BTreeMap::new(),
             missed: None,
@@ -815,6 +820,21 @@ impl<'a> Tokenizer<'a> {
     /// Record that a lookahead inspected the input up to `end_offset`.
     pub fn note_seen(&mut self, end_offset: usize) {
         self.seen = self.seen.max(end_offset);
+    }
+
+    /// Record that what a line is was asked of the text up to `end`.
+    pub fn note_far(&mut self, end: usize) {
+        self.far = self.far.max(end);
+    }
+
+    /// How far what this tokenizer or the flow tokenizer it owns read
+    /// turns on the text: what it inspected, and what it asked.
+    pub fn reach_end(&self) -> usize {
+        let own = self.seen.max(self.far);
+        self.document
+            .child
+            .as_ref()
+            .map_or(own, |child| own.max(child.seen).max(child.far))
     }
 
     /// Furthest offset this tokenizer or the flow tokenizer it owns inspected.
