@@ -18,6 +18,7 @@ use crate::subtokenize::Subresult;
 
 use crate::util::{constant::TAB_SIZE, edit_map::EditMap};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// Containers.
 ///
@@ -56,7 +57,7 @@ pub enum Resume {
 /// Info used to tokenize a container.
 ///
 /// Practically, these fields are only used for list items.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ContainerState {
     /// Kind.
     pub kind: Container,
@@ -492,6 +493,18 @@ pub struct Document<'a> {
     pub open: bool,
 }
 
+/// What a line is to its containers, as the document told.
+#[derive(Clone, Debug)]
+struct LineMarks {
+    lazy: bool,
+    pierce: bool,
+    closing: bool,
+    /// [`Ahead::count`] of the line.
+    count: usize,
+    /// [`Ahead::stack`] of the line.
+    stack: Rc<[ContainerState]>,
+}
+
 /// State of a lookahead over later lines ([`ahead`][crate::ahead]).
 #[derive(Debug, Default)]
 pub struct Ahead {
@@ -564,9 +577,10 @@ pub struct Tokenizer<'a> {
     column_start: Vec<(usize, usize)>,
     /// What each line is to its containers, as the document told when it
     /// fed the line ([`Tokenizer::lazy`], [`Tokenizer::pierce`],
-    /// [`Tokenizer::closing`]), by its offset from the first line: an
-    /// attempt that reverts to a line is at what that line is again.
-    line_marks: Vec<Option<(bool, bool, bool)>>,
+    /// [`Tokenizer::closing`], and the containers of [`Tokenizer::ahead`]),
+    /// by its offset from the first line: an attempt that reverts to a
+    /// line is at what that line is again.
+    line_marks: Vec<Option<LineMarks>>,
     // First line where this tokenizer starts.
     first_line: usize,
     /// Current point after the last line ending (excluding jump).
@@ -1111,7 +1125,23 @@ impl<'a> Tokenizer<'a> {
         if at >= self.line_marks.len() {
             self.line_marks.resize(at + 1, None);
         }
-        self.line_marks[at] = Some((self.lazy, self.pierce, self.closing));
+        // Lines in the same containers share them.
+        let stack = at
+            .checked_sub(1)
+            .and_then(|before| self.line_marks[before].as_ref())
+            .or(self.line_marks[at].as_ref())
+            .filter(|marks| marks.stack[..] == self.ahead.stack[..])
+            .map_or_else(
+                || Rc::from(&self.ahead.stack[..]),
+                |marks| Rc::clone(&marks.stack),
+            );
+        self.line_marks[at] = Some(LineMarks {
+            lazy: self.lazy,
+            pierce: self.pierce,
+            closing: self.closing,
+            count: self.ahead.count,
+            stack,
+        });
     }
 
     /// Keep what the line that the tokenizer is at is to its containers,
@@ -1124,17 +1154,22 @@ impl<'a> Tokenizer<'a> {
     pub fn pierced(&self, line: usize) -> bool {
         line.checked_sub(self.first_line)
             .and_then(|at| self.line_marks.get(at))
-            .is_some_and(|marks| marks.is_some_and(|(_, pierce, _)| pierce))
+            .is_some_and(|marks| marks.as_ref().is_some_and(|marks| marks.pierce))
     }
 
     /// Hold what the line that the tokenizer is at is to its containers,
     /// when that was told.
     fn marks_load(&mut self) {
         let at = self.point.line - self.first_line;
-        if let Some(Some((lazy, pierce, closing))) = self.line_marks.get(at) {
-            self.lazy = *lazy;
-            self.pierce = *pierce;
-            self.closing = *closing;
+        if let Some(Some(marks)) = self.line_marks.get(at) {
+            self.lazy = marks.lazy;
+            self.pierce = marks.pierce;
+            self.closing = marks.closing;
+            self.ahead.count = marks.count;
+            if self.ahead.stack[..] != marks.stack[..] {
+                self.ahead.stack.clear();
+                self.ahead.stack.extend_from_slice(&marks.stack);
+            }
         }
     }
 

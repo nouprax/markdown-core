@@ -460,6 +460,21 @@ fn containers_after(tokenizer: &mut Tokenizer) -> State {
     if child.lazy && tokenizer.document.open {
         child.interrupt = true;
     }
+    // The containers of this line, which a lookahead continues, kept with
+    // the line (an attempt that reverts to it looks ahead from it again): a lax line
+    // that does not continue a paragraph closes the ones that did not
+    // continue.
+    child.ahead.count = if child.lazy {
+        tokenizer.document.continued
+    } else {
+        tokenizer.document.stack.len()
+    };
+    child.ahead.stack.clear();
+    child
+        .ahead
+        .stack
+        .extend_from_slice(&tokenizer.document.stack);
+
     child.define_skip(tokenizer.point.clone());
 
     if tokenizer.current.is_none() {
@@ -644,20 +659,6 @@ fn feed(tokenizer: &mut Tokenizer) -> State {
         .state
         .take()
         .unwrap_or(State::Next(StateName::Flow(flow::Step::Start)));
-
-    // The containers of this line, which a lookahead continues: a lax line
-    // that does not continue a paragraph closes the ones that did not
-    // continue.
-    child.ahead.count = if child.lazy {
-        tokenizer.document.continued
-    } else {
-        tokenizer.document.stack.len()
-    };
-    child.ahead.stack.clear();
-    child
-        .ahead
-        .stack
-        .extend_from_slice(&tokenizer.document.stack);
 
     child.push(
         (child.point.index, child.point.vs),
