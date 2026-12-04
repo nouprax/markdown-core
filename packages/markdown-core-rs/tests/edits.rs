@@ -2362,3 +2362,34 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(held(&dl_diff).len(), 3, "{dl_diff:?}");
     diffs::check_diff(deep_lead, &dl_s0, &dl_s1, &dl_diff);
 }
+
+/// An identifier line is a paragraph where no block takes its identifier,
+/// and none of its own where one does: the tile of the line reads
+/// otherwise when the block before it comes or goes.
+#[test]
+fn anchor_line_that_attaches_is_a_structure_cause() {
+    for short in [false, true] {
+        let steps = [FuzzStep::Lone(Edit::replace(1, 8, ":::\n"))];
+        check_trace("> a\n:::a\n#id#\n", &steps, short).unwrap();
+    }
+}
+
+/// The tile of the frontmatter ends with the line that closes it: the
+/// metadata is in no container, whatever the line after it opens.
+#[test]
+fn metadata_is_in_no_container_of_a_path() {
+    for source in [
+        "---\n---\n- ",
+        "---\n---\n\n- ",
+        "---\n---\n1. ",
+        "---\na: b\n---\n- ",
+        "---\n---\n> ",
+    ] {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            checks::check_nodes(source, &snapshot);
+            checks::check_tokens(source, &snapshot);
+            assert_eq!(snapshot.tile_count(), 2, "tiles of {source:?}");
+        }
+    }
+}

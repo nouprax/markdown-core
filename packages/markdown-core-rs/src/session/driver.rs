@@ -529,7 +529,21 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
             })
             .collect()
     };
-    if !own || !shape || !extents || fences || named(&before, from.start) != named(&after, to.start)
+    // An identifier line is a node of its tile where no block takes its
+    // identifier: which nodes the tile has is of the blocks before it too.
+    let nodes = |around: &Around, base: usize| -> Vec<usize> {
+        around
+            .nodes
+            .iter()
+            .map(|start| start.saturating_sub(base))
+            .collect()
+    };
+    if !own
+        || !shape
+        || !extents
+        || fences
+        || named(&before, from.start) != named(&after, to.start)
+        || nodes(&before, from.start) != nodes(&after, to.start)
     {
         causes = causes.with(Cause::Structure);
     }
@@ -2833,6 +2847,12 @@ fn scan_tile_once(
             // The line of a paragraph that goes on here needs no end in
             // the window when it is cut before that.
             let part = mid && !in_row && cur == 0;
+            // The tile of the frontmatter ends with the line that closes
+            // it: what is after it is in the document, and it alone is
+            // before each block.
+            if close == Some(tile_start + cur) {
+                limit = Some(limit.map_or(l_end, |at| at.min(l_end)));
+            }
             let mut cut = None;
             if resumed {
                 let cells = match entry_state.flow {
