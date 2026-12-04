@@ -710,9 +710,7 @@ impl<'a> Compiler<'a> {
                     .and_then(|prefix| self.child(prefix, Name::FootnoteDefinitionLabel))
                     .and_then(|label| self.child(label, Name::FootnoteDefinitionLabelText))
                     .map(|string| self.label(string));
-                let (last, content_end) = self.last(index);
-                let end = self.blank_tail(last).unwrap_or(content_end);
-                let runs = Self::whole(self.lead(index), end);
+                let runs = Self::whole(self.lead(index), self.note_end(index));
                 let content = self.block_content(index);
                 Node::new(Kind::Footnote { label, content }, runs)
             }
@@ -3345,14 +3343,34 @@ impl Compiler<'_> {
                     fence_closed: has_close_fence,
                 }
             }
-            Container::FootnoteDefinition => {
-                let (last, content_end) = self.last(enter);
-                let rel_end = self.blank_tail(last).unwrap_or(content_end);
-                CloseTail::Footnote { rel_end }
-            }
-            Container::DefinitionBody => CloseTail::DefBody {
-                rel_end: self.last(enter).1,
+            Container::FootnoteDefinition => CloseTail::Footnote {
+                rel_end: self.note_end(enter),
             },
+            Container::DefinitionBody => CloseTail::DefBody {
+                rel_end: self.body_end(enter),
+            },
+        }
+    }
+
+    /// Where the footnote definition at `index` ends: after its last
+    /// block, or after the blank lines it holds past that.
+    fn note_end(&self, index: usize) -> usize {
+        let (last, content_end) = self.last(index);
+        self.blank_tail(last).unwrap_or(content_end)
+    }
+
+    /// Where the last block of the definition body at `index` ends. A
+    /// footnote definition holds the line ending after its last line, and
+    /// ends before it: a body whose last block is one ends where it does.
+    fn body_end(&self, index: usize) -> usize {
+        let found = self
+            .inside(index)
+            .into_iter()
+            .rfind(|child| !between(self.name(*child)));
+        match found {
+            Some(child) if self.name(child) == Name::FootnoteDefinition => self.note_end(child),
+            Some(child) => self.stop(child),
+            None => self.start(index),
         }
     }
 
