@@ -657,51 +657,6 @@ impl Fields<'_> {
         let size = self.number(4);
         self.cursor += size;
     }
-
-    fn text_if(&mut self) {
-        if self.flag() {
-            self.text();
-        }
-    }
-
-    /// Pass `size` more when the flag before it is set.
-    fn pass_if(&mut self, size: usize) {
-        if self.flag() {
-            self.cursor += size;
-        }
-    }
-
-    /// Pass the fields of a container that are not nodes.
-    fn props(&mut self) {
-        match self.number(1) {
-            0 => {
-                self.text_if();
-                self.pass_if(1);
-            }
-            1 => {
-                self.cursor += 1;
-                self.pass_if(8);
-                self.pass_if(1);
-                self.cursor += 1;
-            }
-            2 => self.pass_if(1),
-            3 => {
-                let count = self.number(4);
-                self.cursor += count;
-            }
-            4 => {
-                self.text_if();
-                self.text_if();
-                self.cursor += 2;
-            }
-            5 | 8 | 10 => {}
-            11 => self.cursor += 1,
-            6 => self.text_if(),
-            7 => self.text(),
-            9 => self.cursor += 5,
-            other => panic!("container {other} is none"),
-        }
-    }
 }
 
 /// A7.2: in a session whose unit is UTF-16, each offset of the tile token
@@ -776,13 +731,15 @@ fn token_and_node_offsets_in_wide_units() {
             assert_eq!(fields.number(4), nodes.path.len());
             for head in &nodes.path {
                 heads += 1;
-                fields.props();
-                fields.text_if();
-                for width in [1, 2] {
-                    for _ in 0..fields.number(4) * width {
-                        fields.text();
-                    }
+                assert_eq!(fields.number(4), head.slot as usize);
+                assert_eq!(fields.flag(), head.offset.is_some());
+                if let Some(offset) = head.offset {
+                    assert_eq!(fields.number(4), offset as usize);
                 }
+                assert_eq!(
+                    fields.number(1),
+                    head.closed.map_or(0, |closed| 1 + usize::from(closed))
+                );
                 assert_eq!(fields.flag(), head.opener.is_some());
                 if let Some(opener) = head.opener {
                     assert_eq!(fields.bounds(), want(opener.bounds));
@@ -795,9 +752,11 @@ fn token_and_node_offsets_in_wide_units() {
                 assert_eq!(fields.bounds(), want(piece.bounds));
                 fields.text();
             }
-            // The nodes are the records of a document whose content they
-            // are, with each span counted here.
+            // The nodes of the tile and then the nodes of the heads are the
+            // records of a document whose content they are, with each span
+            // counted here.
             let mut content = nodes.nodes;
+            content.extend(nodes.path.into_iter().map(|head| head.shell));
             let mut left: Vec<&mut Node> = content.iter_mut().collect();
             while let Some(node) = left.pop() {
                 let (start, end) = want(node.span);

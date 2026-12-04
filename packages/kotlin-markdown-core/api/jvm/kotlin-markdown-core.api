@@ -134,23 +134,6 @@ public final class com/nouprax/markdown/core/CommittedEdit {
 	public fun toString ()Ljava/lang/String;
 }
 
-public final class com/nouprax/markdown/core/ContainerHead {
-	public fun <init> (Lcom/nouprax/markdown/core/ContainerProps;Ljava/lang/String;Lcom/nouprax/markdown/core/Attributes;Lcom/nouprax/markdown/core/ContainerOpener;)V
-	public final fun component1 ()Lcom/nouprax/markdown/core/ContainerProps;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()Lcom/nouprax/markdown/core/Attributes;
-	public final fun component4 ()Lcom/nouprax/markdown/core/ContainerOpener;
-	public final fun copy (Lcom/nouprax/markdown/core/ContainerProps;Ljava/lang/String;Lcom/nouprax/markdown/core/Attributes;Lcom/nouprax/markdown/core/ContainerOpener;)Lcom/nouprax/markdown/core/ContainerHead;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerHead;Lcom/nouprax/markdown/core/ContainerProps;Ljava/lang/String;Lcom/nouprax/markdown/core/Attributes;Lcom/nouprax/markdown/core/ContainerOpener;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerHead;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getAnchor ()Ljava/lang/String;
-	public final fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;
-	public final fun getOpener ()Lcom/nouprax/markdown/core/ContainerOpener;
-	public final fun getProps ()Lcom/nouprax/markdown/core/ContainerProps;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
 public final class com/nouprax/markdown/core/ContainerOpener {
 	public fun <init> (Lcom/nouprax/markdown/core/Bounds;I)V
 	public final fun component1 ()Lcom/nouprax/markdown/core/Bounds;
@@ -160,158 +143,6 @@ public final class com/nouprax/markdown/core/ContainerOpener {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getBounds ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getHeadNodes ()I
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public abstract interface class com/nouprax/markdown/core/ContainerProps {
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Callout : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Ljava/lang/String;Ljava/lang/Boolean;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()Ljava/lang/Boolean;
-	public final fun copy (Ljava/lang/String;Ljava/lang/Boolean;)Lcom/nouprax/markdown/core/ContainerProps$Callout;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Callout;Ljava/lang/String;Ljava/lang/Boolean;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Callout;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getCollapsed ()Ljava/lang/Boolean;
-	public final fun getVariant ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$CodeBlock : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZ)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun component2 ()Ljava/lang/String;
-	public final fun component3 ()Z
-	public final fun component4 ()Z
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZZ)Lcom/nouprax/markdown/core/ContainerProps$CodeBlock;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$CodeBlock;Ljava/lang/String;Ljava/lang/String;ZZILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$CodeBlock;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getClosed ()Z
-	public final fun getFenced ()Z
-	public final fun getInfo ()Ljava/lang/String;
-	public final fun getLanguage ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Definition : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (ZI)V
-	public final fun component1 ()Z
-	public final fun component2 ()I
-	public final fun copy (ZI)Lcom/nouprax/markdown/core/ContainerProps$Definition;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Definition;ZIILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Definition;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getBodyIndex ()I
-	public final fun getCompact ()Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$DefinitionList : com/nouprax/markdown/core/ContainerProps {
-	public static final field INSTANCE Lcom/nouprax/markdown/core/ContainerProps$DefinitionList;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$DirectiveBlock : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Ljava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;)Lcom/nouprax/markdown/core/ContainerProps$DirectiveBlock;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$DirectiveBlock;Ljava/lang/String;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$DirectiveBlock;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getName ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Footnote : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Ljava/lang/String;)V
-	public final fun component1 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;)Lcom/nouprax/markdown/core/ContainerProps$Footnote;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Footnote;Ljava/lang/String;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Footnote;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getLabel ()Ljava/lang/String;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$FormulaBlock : com/nouprax/markdown/core/ContainerProps {
-	public static final field INSTANCE Lcom/nouprax/markdown/core/ContainerProps$FormulaBlock;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Heading : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (I)V
-	public final fun component1 ()I
-	public final fun copy (I)Lcom/nouprax/markdown/core/ContainerProps$Heading;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Heading;IILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Heading;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getLevel ()I
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$List : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Lcom/nouprax/markdown/core/ListFlavor;Ljava/lang/Long;Lcom/nouprax/markdown/core/OrderedListDelimiter;Z)V
-	public final fun component1 ()Lcom/nouprax/markdown/core/ListFlavor;
-	public final fun component2 ()Ljava/lang/Long;
-	public final fun component3 ()Lcom/nouprax/markdown/core/OrderedListDelimiter;
-	public final fun component4 ()Z
-	public final fun copy (Lcom/nouprax/markdown/core/ListFlavor;Ljava/lang/Long;Lcom/nouprax/markdown/core/OrderedListDelimiter;Z)Lcom/nouprax/markdown/core/ContainerProps$List;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$List;Lcom/nouprax/markdown/core/ListFlavor;Ljava/lang/Long;Lcom/nouprax/markdown/core/OrderedListDelimiter;ZILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$List;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getDelimiter ()Lcom/nouprax/markdown/core/OrderedListDelimiter;
-	public final fun getFlavor ()Lcom/nouprax/markdown/core/ListFlavor;
-	public final fun getStart ()Ljava/lang/Long;
-	public final fun getTight ()Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$ListItem : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Lcom/nouprax/markdown/core/TaskStatus;)V
-	public final fun component1 ()Lcom/nouprax/markdown/core/TaskStatus;
-	public final fun copy (Lcom/nouprax/markdown/core/TaskStatus;)Lcom/nouprax/markdown/core/ContainerProps$ListItem;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$ListItem;Lcom/nouprax/markdown/core/TaskStatus;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$ListItem;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getStatus ()Lcom/nouprax/markdown/core/TaskStatus;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Paragraph : com/nouprax/markdown/core/ContainerProps {
-	public static final field INSTANCE Lcom/nouprax/markdown/core/ContainerProps$Paragraph;
-	public fun equals (Ljava/lang/Object;)Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$Table : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (Ljava/util/List;)V
-	public final fun component1 ()Ljava/util/List;
-	public final fun copy (Ljava/util/List;)Lcom/nouprax/markdown/core/ContainerProps$Table;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Table;Ljava/util/List;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Table;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getColumns ()Ljava/util/List;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
-public final class com/nouprax/markdown/core/ContainerProps$TableRow : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (ZI)V
-	public final fun component1 ()Z
-	public final fun component2 ()I
-	public final fun copy (ZI)Lcom/nouprax/markdown/core/ContainerProps$TableRow;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$TableRow;ZIILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$TableRow;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getColumn ()I
-	public final fun getHead ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -939,6 +770,25 @@ public final class com/nouprax/markdown/core/MetadataValue$Scalar : com/nouprax/
 	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/MetadataValue$Scalar;Lcom/nouprax/markdown/core/MetadataScalar;ILjava/lang/Object;)Lcom/nouprax/markdown/core/MetadataValue$Scalar;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getValue ()Lcom/nouprax/markdown/core/MetadataScalar;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/nouprax/markdown/core/NodeHead {
+	public fun <init> (Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;Ljava/lang/Boolean;Lcom/nouprax/markdown/core/ContainerOpener;)V
+	public final fun component1 ()Lcom/nouprax/markdown/core/Markup;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/Boolean;
+	public final fun component5 ()Lcom/nouprax/markdown/core/ContainerOpener;
+	public final fun copy (Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;Ljava/lang/Boolean;Lcom/nouprax/markdown/core/ContainerOpener;)Lcom/nouprax/markdown/core/NodeHead;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/NodeHead;Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;Ljava/lang/Boolean;Lcom/nouprax/markdown/core/ContainerOpener;ILjava/lang/Object;)Lcom/nouprax/markdown/core/NodeHead;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getClosed ()Ljava/lang/Boolean;
+	public final fun getOffset ()Ljava/lang/Integer;
+	public final fun getOpener ()Lcom/nouprax/markdown/core/ContainerOpener;
+	public final fun getShell ()Lcom/nouprax/markdown/core/Markup;
+	public final fun getSlot ()I
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

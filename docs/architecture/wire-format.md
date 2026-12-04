@@ -148,27 +148,19 @@ a reader that received only a pointer knows where the message ends.
   `u32` pre-order ordinal that follows, `1` the container at the `u32` index
   of the tile's path that follows, `2` the tile. The tokens are in source
   order and partition the tile.
-- Status 5 is what one tile adds to the document: the tile's `Bounds`; its
-  path, a `u32` count of containers, outermost first, each written as its
-  fields that are not nodes (below), `String?` anchor, `Attributes`, `Bool`
-  then the opener's `Bounds` and `u32` head node count when the container
-  starts in this tile, and `Bool` then the `u32` index in the path of the
-  container it is in; a `u32` count of nodes and per node `Bool` then the
-  `u32` index in the path of the container it is in; `Bool` then the `Bounds`
-  and `String` literal of the lines the tile holds of a fenced block; then
-  the tile's nodes as the body of a status `0` message: the records, in
-  post-order, of a `Document` whose content they are and whose span is the
-  tile, and its tables. A node's pre-order ordinal among the tile's nodes,
-  which a token's owner names, is its id less 2.
-
-  A container's fields are `u8` which container, then its fields as its
-  node's record writes them: `0` Callout (`variant`, `collapsed`), `1` List
-  (`flavor`, `start`, `delimiter`, `tight`), `2` ListItem (`status`), `3`
-  Table (`columns`), `4` CodeBlock (`info`, `language`, `fenced`, `closed`),
-  `5` FormulaBlock, `6` Footnote (`label`), `7` DirectiveBlock (`name`), `8`
-  DefinitionList, `9` one body of a Definition (`Bool compact`, `u32` its
-  place among the bodies), `10` a Paragraph whose lines are in more than one
-  tile, `11` a setext Heading whose lines are (`u8 level`).
+- Status 5 is what one tile, or a part of one, adds to the document: the
+  `Bounds` that were read; its path, a `u32` count of heads, outermost first,
+  each written as what it tells beside its node: `u32` slot, `Bool` then the
+  `u32` offset where the node counts one, `u8` closed (`0` no fence closes
+  such a node, `1` the fence is not there, `2` it is), and `Bool` then the
+  opener's `Bounds` and `u32` head node count when the node starts in what
+  was read; `Bool` then the `Bounds` and `String` literal of the lines the
+  tile holds of a fenced block; then the body of a status `0` message: the
+  records, in post-order, of a `Document` whose span is what was read, and
+  its tables. The content of that document is the nodes that were read and,
+  after them, the node of each head in the order of the path, as the record
+  of that node with no node in it. A node's pre-order ordinal among the
+  nodes that were read, which a token's owner names, is its id less 2.
 
 Every offset of a status `2`, `4` or `5` message, a node's span in status `5`
 included, is in the session's unit. A status `0` message is in UTF-8 bytes.

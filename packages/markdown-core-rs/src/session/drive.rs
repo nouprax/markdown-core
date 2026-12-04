@@ -14,7 +14,7 @@
 //!
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
-use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Status};
+use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
 use crate::session::scope::{DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
@@ -24,16 +24,30 @@ use std::sync::Arc;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
-/// A container that reaches past one tile, as that tile sees it.
+/// A node that reaches past what was read of a tile, as that read sees
+/// it: a container that holds nodes of the read, or a node of the tile
+/// that the read is a part of.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ContainerHead {
-    /// The fields of the container's node that are not nodes.
-    pub props: ContainerProps,
-    /// The anchor of the container's node.
-    pub anchor: Option<String>,
-    /// The attributes of the container's node.
-    pub attributes: Attributes,
-    /// Present in the tile the container starts in.
+pub struct NodeHead {
+    /// The node, with its fields and none of the nodes it holds. Its span
+    /// is its share of what was read: the whole of it is asked for
+    /// ([`Snapshot::container_bounds`][crate::session::Snapshot::container_bounds]).
+    pub shell: Node,
+    /// Which of the lists of nodes that `shell` holds takes what the read
+    /// has of it after the nodes of its head
+    /// ([`ContainerOpener::head_nodes`]), by its place among them: the
+    /// title of a callout, the head of a table, the label of a directive
+    /// and the term of a definition are `0` and the content after them
+    /// `1`, each `: ` of a definition is one more, and a node that holds
+    /// one list has `0`.
+    pub slot: u32,
+    /// How much nodes of that list are before the read, where the node
+    /// counts them: the column of the first cell, in a row of a table.
+    pub offset: Option<u32>,
+    /// Whether the fence that closes the node is there, where a fence
+    /// does: a fenced code block, a formula block, a directive.
+    pub closed: Option<bool>,
+    /// Present in the read that the node starts in.
     pub opener: Option<ContainerOpener>,
 }
 
@@ -47,75 +61,36 @@ pub struct ContainerOpener {
     pub head_nodes: u32,
 }
 
-/// The fields of a container's node that are not nodes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ContainerProps {
-    Callout {
-        variant: Option<String>,
-        collapsed: Option<bool>,
-    },
-    List {
-        flavor: Flavor,
-        start: Option<u64>,
-        delimiter: Option<Delimiter>,
-        tight: bool,
-    },
-    ListItem {
-        status: Option<Status>,
-    },
-    /// `columns` are the alignments of the columns that the tile has
-    /// cells in: each column of the table, but in a tile that holds no
-    /// whole row of it. A part of one row is in the columns from
-    /// [`ContainerProps::TableRow::column`] on.
-    Table {
-        columns: Arc<[Flow]>,
-    },
-    /// A row of a table that is in more than one tile: `head` tells the
-    /// head row, and `column` the column of its first cell in the tile.
-    TableRow {
-        head: bool,
-        column: u32,
-    },
-    CodeBlock {
-        info: Option<String>,
-        language: Option<String>,
-        fenced: bool,
-        closed: bool,
-    },
-    FormulaBlock,
-    /// A paragraph whose lines are in more than one tile.
-    Paragraph,
-    /// A heading that an underline makes of such lines.
-    Heading {
-        level: u8,
-    },
-    Footnote {
-        label: Option<String>,
-    },
-    Directive {
-        name: String,
-    },
-    DefinitionList,
-    /// One `: ` of a definition: `body_index` is its place among them.
-    Definition {
-        compact: bool,
-        body_index: u32,
-    },
+/// The head of a node that is `kind` with nothing in it.
+fn shown(
+    kind: Kind,
+    anchor: Option<String>,
+    attributes: Attributes,
+    opener: Option<ContainerOpener>,
+) -> NodeHead {
+    let mut shell = Node::new(kind, Bounds::new(0, 0));
+    shell.anchor = anchor;
+    shell.attributes = attributes;
+    NodeHead {
+        shell,
+        slot: 0,
+        offset: None,
+        closed: None,
+        opener,
+    }
 }
 
 /// A container, as the stretch that was walked sees it.
 pub(crate) struct Head {
     /// Its fields, with those of the whole container: also of what is of
     /// it outside the stretch.
-    pub shown: ContainerHead,
+    pub shown: NodeHead,
     /// The whole container.
     pub bounds: Bounds,
     /// Its share of the stretch.
     pub extent: Bounds,
     /// Whether it is a container with a prefix of its own on each line.
     pub frame: bool,
-    /// Whether a fence closes it.
-    pub sealed: bool,
     /// The lines the stretch holds of it, when it is a fenced block.
     pub literal: Option<String>,
     /// How much of the nodes it holds in the stretch are its title, label,
@@ -194,18 +169,24 @@ pub(crate) fn fuse_text(last: &mut Node, rel: &Node, base: usize) -> bool {
 /// of the scope it is in.
 pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
     let rest = items.split_off(head.lead.min(items.len()));
-    let kind = match head.shown.props {
-        ContainerProps::Callout { variant, collapsed } => Kind::Callout {
+    let NodeHead {
+        mut shell, slot, ..
+    } = head.shown;
+    let kind = match core::mem::replace(&mut shell.kind, Kind::ThematicBreak) {
+        Kind::Callout {
+            variant, collapsed, ..
+        } => Kind::Callout {
             variant,
             collapsed,
             title: (!items.is_empty()).then_some(items),
             content: rest,
         },
-        ContainerProps::List {
+        Kind::List {
             flavor,
             start,
             delimiter,
             tight,
+            ..
         } => Kind::List {
             flavor,
             start,
@@ -213,21 +194,22 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
             tight,
             items: rest,
         },
-        ContainerProps::ListItem { status } => Kind::ListItem {
+        Kind::ListItem { status, .. } => Kind::ListItem {
             status,
             content: rest,
         },
-        ContainerProps::Table { columns } => Kind::Table {
-            columns: columns.to_vec(),
+        Kind::Table { columns, .. } => Kind::Table {
+            columns,
             head: items,
             content: rest,
         },
-        ContainerProps::TableRow { .. } => Kind::TableRow { cells: rest },
-        ContainerProps::CodeBlock {
+        Kind::TableRow { .. } => Kind::TableRow { cells: rest },
+        Kind::CodeBlock {
             info,
             language,
             fenced,
             closed,
+            ..
         } => Kind::CodeBlock {
             info,
             language,
@@ -235,37 +217,34 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
             fenced,
             closed,
         },
-        ContainerProps::FormulaBlock => Kind::FormulaBlock {
+        Kind::FormulaBlock { .. } => Kind::FormulaBlock {
             literal: head
                 .literal
                 .unwrap_or_default()
                 .trim_matches(BLOCK_WHITESPACE)
                 .to_string(),
         },
-        ContainerProps::Paragraph => Kind::Paragraph { content: rest },
-        ContainerProps::Heading { level } => Kind::Heading {
+        Kind::Paragraph { .. } => Kind::Paragraph { content: rest },
+        Kind::Heading { level, .. } => Kind::Heading {
             level,
             content: rest,
         },
-        ContainerProps::Footnote { label } => Kind::Footnote {
+        Kind::Footnote { label, .. } => Kind::Footnote {
             label,
             content: rest,
         },
-        ContainerProps::Directive { name } => Kind::DirectiveBlock {
+        Kind::DirectiveBlock { name, .. } => Kind::DirectiveBlock {
             name,
             label: items.pop().map(Box::new),
             content: rest,
         },
-        ContainerProps::DefinitionList => Kind::DefinitionList { definitions: rest },
-        ContainerProps::Definition {
-            compact,
-            body_index: 0,
-        } => Kind::Definition {
+        Kind::DefinitionList { .. } => Kind::DefinitionList { definitions: rest },
+        Kind::Definition { compact, .. } if slot <= 1 => Kind::Definition {
             term: items,
             bodies: vec![rest],
             compact,
         },
-        ContainerProps::Definition { .. } => {
+        Kind::Definition { .. } => {
             // One more `: ` of the definition before it.
             if let Some(Kind::Definition { bodies, .. }) = out.last_mut().map(|node| &mut node.kind)
             {
@@ -273,11 +252,11 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
             }
             return;
         }
+        other => other,
     };
-    let mut node = Node::new(kind, head.bounds);
-    node.anchor = head.shown.anchor;
-    node.attributes = head.shown.attributes;
-    out.push(node);
+    shell.kind = kind;
+    shell.span = head.bounds;
+    out.push(shell);
 }
 
 /// A container that is open in the walk.
@@ -344,6 +323,9 @@ struct Run<'a, I> {
     /// The columns that the rows in `items` have cells in, from the first
     /// to past the last, when it is a table.
     columns: Option<(usize, usize)>,
+    /// Whether the stretch has each cell of the head row, when that row is
+    /// in more than one piece and the node is its table.
+    row: Option<bool>,
 }
 
 impl<'a, I> Run<'a, I> {
@@ -364,6 +346,7 @@ impl<'a, I> Run<'a, I> {
             held: vec![],
             lead: 0,
             columns: None,
+            row: None,
         }
     }
 
@@ -858,16 +841,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 // after it.
                 let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
                 let head = Head {
-                    shown: ContainerHead {
-                        props: ContainerProps::ListItem { status: *status },
-                        anchor: anchor.clone(),
-                        attributes: Attributes::default(),
-                        opener: frame.local.then(|| opener(start, 0)),
-                    },
+                    shown: shown(
+                        Kind::ListItem {
+                            status: *status,
+                            content: vec![],
+                        },
+                        anchor.clone(),
+                        Attributes::default(),
+                        frame.local.then(|| opener(start, 0)),
+                    ),
                     bounds: Bounds::new(start, end.max(start)),
                     extent,
                     frame: true,
-                    sealed: false,
                     literal: None,
                     lead: 0,
                     whole: false,
@@ -880,19 +865,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let whole = frame.local && end.is_some();
                 let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
                 let head = Head {
-                    shown: ContainerHead {
-                        props: ContainerProps::TableRow {
-                            head: columns.is_some(),
-                            column: frame.index,
-                        },
-                        anchor: None,
-                        attributes: Attributes::default(),
-                        opener: frame.local.then(|| opener(start, 0)),
+                    shown: NodeHead {
+                        offset: Some(frame.index),
+                        ..shown(
+                            Kind::TableRow { cells: vec![] },
+                            None,
+                            Attributes::default(),
+                            frame.local.then(|| opener(start, 0)),
+                        )
                     },
                     bounds: Bounds::new(start, end.max(start)),
                     extent,
                     frame: false,
-                    sealed: false,
                     literal: None,
                     lead: 0,
                     whole,
@@ -900,6 +884,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 // The head row is the head of its table.
                 if columns.is_some() {
                     run.lead = 1;
+                    run.row = Some(whole);
                 }
                 if whole {
                     run.span(0, usize::MAX);
@@ -951,19 +936,22 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 continue;
             };
             let head = Head {
-                shown: ContainerHead {
-                    props: ContainerProps::Definition {
-                        compact: info.compact,
-                        body_index: info.index,
-                    },
-                    anchor: None,
-                    attributes: Attributes::default(),
-                    opener: held.heads.map(|heads| opener(info.bounds.start, heads)),
+                shown: NodeHead {
+                    slot: 1 + info.index,
+                    ..shown(
+                        Kind::Definition {
+                            term: vec![],
+                            bodies: vec![],
+                            compact: info.compact,
+                        },
+                        None,
+                        Attributes::default(),
+                        held.heads.map(|heads| opener(info.bounds.start, heads)),
+                    )
                 },
                 bounds: info.bounds,
                 extent: held.extent,
                 frame: true,
-                sealed: false,
                 literal: None,
                 lead: held.heads.map_or(0, |heads| heads as usize),
                 whole: false,
@@ -1007,7 +995,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let start = whole.bounds.start;
         let scope = whole.scope;
         let prose = local && matches!(whole.item, TileItem::Node(TileNode::Prose { .. }));
-        let (props, anchor, attributes, frame, heads) = match whole.item {
+        let mut table: Option<Arc<[Flow]>> = None;
+        let bare = || Kind::Table {
+            columns: vec![],
+            head: vec![],
+            content: vec![],
+        };
+        let (mut kind, anchor, attributes, frame, heads) = match whole.item {
             TileItem::Node(TileNode::Block(_)) if local => {
                 // A complete node: a block identifier line after it gives
                 // it its identifier.
@@ -1026,12 +1020,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             TileItem::Node(TileNode::Block(node)) => {
                 // The node is in a tile before the stretch, which holds
                 // the block identifier line after it.
-                let props = match &node.kind {
+                let kind = match &node.kind {
                     Kind::Callout {
                         variant, collapsed, ..
-                    } => ContainerProps::Callout {
+                    } => Kind::Callout {
                         variant: variant.clone(),
                         collapsed: *collapsed,
+                        title: None,
+                        content: vec![],
                     },
                     Kind::List {
                         flavor,
@@ -1039,18 +1035,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         delimiter,
                         tight,
                         ..
-                    } => ContainerProps::List {
+                    } => Kind::List {
                         flavor: *flavor,
                         start: *start,
                         delimiter: *delimiter,
                         tight: *tight,
+                        items: vec![],
                     },
-                    Kind::Table { columns, .. } => ContainerProps::Table {
-                        columns: columns.as_slice().into(),
-                    },
+                    Kind::Table { columns, .. } => {
+                        table = Some(columns.as_slice().into());
+                        bare()
+                    }
                     _ => return,
                 };
-                (props, whole.anchor, node.attributes.clone(), false, 0)
+                (kind, whole.anchor, node.attributes.clone(), false, 0)
             }
             TileItem::Open(OpenHead::Callout {
                 variant,
@@ -1060,9 +1058,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 attributes,
                 ..
             }) => (
-                ContainerProps::Callout {
+                Kind::Callout {
                     variant: variant.clone(),
                     collapsed: *collapsed,
+                    title: None,
+                    content: vec![],
                 },
                 anchor.clone().or(whole.anchor),
                 attributes.clone(),
@@ -1076,15 +1076,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 attributes,
                 ..
             }) => (
-                ContainerProps::Directive { name: name.clone() },
+                Kind::DirectiveBlock {
+                    name: name.clone(),
+                    label: None,
+                    content: vec![],
+                },
                 anchor.clone(),
                 attributes.clone(),
                 true,
                 usize::from(rel_label.is_some()),
             ),
             TileItem::Open(OpenHead::Footnote { label, .. }) => (
-                ContainerProps::Footnote {
+                Kind::Footnote {
                     label: label.clone(),
+                    content: vec![],
                 },
                 None,
                 Attributes::default(),
@@ -1103,11 +1108,12 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 delimiter,
                 ..
             }) => (
-                ContainerProps::List {
+                Kind::List {
                     flavor: *flavor,
                     start: *start_value,
                     delimiter: *delimiter,
                     tight: !(scope.loose || whole.open && scope.tail_body.loose),
+                    items: vec![],
                 },
                 whole.anchor,
                 Attributes::default(),
@@ -1116,49 +1122,34 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             ),
             TileItem::Open(OpenHead::Definition { .. } | OpenHead::PeerDefBody { .. })
             | TileItem::Node(TileNode::Definition(_) | TileNode::PeerDefBody { .. }) => (
-                ContainerProps::DefinitionList,
+                Kind::DefinitionList {
+                    definitions: vec![],
+                },
                 None,
                 Attributes::default(),
                 false,
                 0,
             ),
-            TileItem::Node(TileNode::TableStart { columns, .. }) => (
-                ContainerProps::Table {
-                    columns: columns.clone(),
-                },
-                whole.anchor,
-                Attributes::default(),
-                false,
-                1,
-            ),
+            TileItem::Node(TileNode::TableStart { columns, .. }) => {
+                table = Some(columns.clone());
+                (bare(), whole.anchor, Attributes::default(), false, 1)
+            }
             // The head row is in more than one tile: its cells are in it.
             TileItem::Open(OpenHead::TableRow {
                 columns: Some(columns),
                 ..
-            }) => (
-                ContainerProps::Table {
-                    columns: columns.clone(),
-                },
-                whole.anchor,
-                Attributes::default(),
-                false,
-                0,
-            ),
+            }) => {
+                table = Some(columns.clone());
+                (bare(), whole.anchor, Attributes::default(), false, 0)
+            }
             TileItem::Node(TileNode::TableRow { node }) => {
                 // A row with no table before it is a table of its own.
                 let cells = match &node.kind {
                     Kind::TableRow { cells } => cells.len(),
                     _ => 0,
                 };
-                (
-                    ContainerProps::Table {
-                        columns: vec![Flow::None; cells].into(),
-                    },
-                    whole.anchor,
-                    Attributes::default(),
-                    false,
-                    0,
-                )
+                table = Some(vec![Flow::None; cells].into());
+                (bare(), whole.anchor, Attributes::default(), false, 0)
             }
             TileItem::Node(TileNode::CodeFencedStart {
                 info,
@@ -1170,7 +1161,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             }) => {
                 if *is_formula {
                     (
-                        ContainerProps::FormulaBlock,
+                        Kind::FormulaBlock {
+                            literal: String::new(),
+                        },
                         None,
                         Attributes::default(),
                         false,
@@ -1178,9 +1171,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     )
                 } else {
                     (
-                        ContainerProps::CodeBlock {
+                        Kind::CodeBlock {
                             info: info.clone(),
                             language: language.clone(),
+                            literal: String::new(),
                             fenced: true,
                             closed: scope.sealed,
                         },
@@ -1196,48 +1190,52 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let Some(tail) = whole.tail.or(run.tail) else {
                     return;
                 };
-                let props = match &tail.kind {
-                    Kind::Heading { level, .. } => ContainerProps::Heading { level: *level },
-                    _ => ContainerProps::Paragraph,
+                let kind = match &tail.kind {
+                    Kind::Heading { level, .. } => Kind::Heading {
+                        level: *level,
+                        content: vec![],
+                    },
+                    _ => Kind::Paragraph { content: vec![] },
                 };
-                (
-                    props,
-                    tail.anchor.clone(),
-                    tail.attributes.clone(),
-                    false,
-                    0,
-                )
+                (kind, tail.anchor.clone(), tail.attributes.clone(), false, 0)
             }
             TileItem::Node(TileNode::CodeFencedPiece { .. } | TileNode::TableRule { .. })
             | TileItem::Open(OpenHead::TableRow { columns: None, .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
         };
-        let props = match (props, run.columns) {
-            (ContainerProps::Table { columns }, share) => {
-                let (from, to) = share.unwrap_or((0, 0));
-                let (from, to) = (from.min(columns.len()), to.min(columns.len()));
-                ContainerProps::Table {
-                    columns: if to - from == columns.len() {
-                        columns
-                    } else {
-                        columns[from..to].into()
-                    },
-                }
-            }
-            (props, _) => props,
+        // A table shows the columns that the stretch has cells in.
+        if let (Kind::Table { columns, .. }, Some(all)) = (&mut kind, table) {
+            let (from, to) = run.columns.unwrap_or((0, 0));
+            let (from, to) = (from.min(all.len()), to.min(all.len()));
+            *columns = all[from..to].to_vec();
+        }
+        // The cells of a head row that is no node of the stretch are in
+        // the head of the table, and the row is its head where it is one.
+        let slot = match &kind {
+            Kind::Callout { .. } | Kind::DirectiveBlock { .. } => 1,
+            Kind::Table { .. } => u32::from(run.row != Some(false)),
+            _ => 0,
         };
+        let heads = heads.max(usize::from(run.row == Some(true)));
+        let fenced = matches!(
+            kind,
+            Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
+        );
         let head = Head {
-            shown: ContainerHead {
-                props,
-                anchor,
-                attributes,
-                opener: local.then(|| opener(start, narrow_wide(heads))),
+            shown: NodeHead {
+                slot,
+                closed: fenced.then_some(scope.sealed),
+                ..shown(
+                    kind,
+                    anchor,
+                    attributes,
+                    local.then(|| opener(start, narrow_wide(heads))),
+                )
             },
             bounds: whole.bounds,
             extent: run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor)),
             frame,
-            sealed: scope.sealed,
             literal: run.literal,
             lead: run.lead.max(if local { heads } else { 0 }),
             whole: prose && run.ends == (true, true),

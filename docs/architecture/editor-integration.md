@@ -298,8 +298,8 @@ pub enum Cause { Text, Structure, Reference, Container }
   `nodes` and `tile_tokens` stay identical because `Kind::Link` stores
   `Destination::Reference`, so `Reference` appears without `Structure`)
   changed for one of its hosts.
-- `Container`: an inherited `ContainerHead` field in `tile_nodes(...).path`
-  changed (`ContainerProps`, `anchor` or `attributes`—including list `tight`,
+- `Container`: an inherited `NodeHead` field in `tile_nodes(...).path`
+  changed (a field of `shell` but its `span`, `slot`, `offset` or `closed`—including list `tight`,
   table `columns`, fence `closed`, opener attributes, or a standalone `#id#`
   block identifier attaching to or detaching from an enclosing `List`,
   `Callout` or `Table`), without the tile's own bytes changing.
@@ -327,7 +327,7 @@ diff message changes accordingly (decision D2).
 ```rust
 pub struct TileNodes {
     pub bounds: Bounds,
-    pub path: Vec<ContainerHead>,          // enclosing containers, outermost first
+    pub path: Vec<NodeHead>,               // the nodes that reach past the read, outermost first
     pub nodes: Vec<Node>,                  // complete nodes this tile contributes, absolute spans
     pub piece: Option<LeafPiece>,          // this tile's share of a leaf split across tiles
 }
@@ -337,11 +337,12 @@ pub struct LeafPiece {
     pub literal: String,                   // those lines after container prefixes and fence indentation
 }
 
-pub struct ContainerHead {
-    pub props: ContainerProps,             // typed state the tile needs to render
-    pub anchor: Option<String>,            // the container node's anchor
-    pub attributes: Attributes,            // the container node's attributes
-    pub opener: Option<ContainerOpener>,   // present when this tile opens it
+pub struct NodeHead {
+    pub shell: Node,                       // the node with none of the nodes it holds
+    pub slot: u32,                         // which list of `shell` takes what the read has of it
+    pub offset: Option<u32>,               // nodes of that list before the read, where counted
+    pub closed: Option<bool>,              // the fence that closes it is there, where a fence does
+    pub opener: Option<ContainerOpener>,   // present when this read opens it
 }
 
 pub struct ContainerOpener {
@@ -351,32 +352,35 @@ pub struct ContainerOpener {
                                            // `Definition::term`, or `Table::head` rather than `content`
 }
 
-pub enum ContainerProps {
-    Callout { variant: Option<String>, collapsed: Option<bool> },
-    List { flavor: Flavor, start: Option<u64>, delimiter: Option<Delimiter>, tight: bool },
-    ListItem { status: Option<Status> },
-    Table { columns: Vec<Flow> },
-    CodeBlock { info: Option<String>, language: Option<String>, fenced: bool, closed: bool },
-    FormulaBlock,
-    Footnote { label: Option<String> },
-    Directive { name: String },
-    DefinitionList,
-    Definition { compact: bool, body_index: u32 },
-    Paragraph,
-    Heading { level: u8 },
-}
-
 impl Snapshot {
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds>; // O(log B)
 }
 ```
 
+There is one form for what holds a read and one law for what goes where. A
+node whose span is inside the bounds that were read is a complete node of
+`nodes`; a node that meets them and reaches past them is a `NodeHead` of
+`path`; a literal that they cut is the `piece`. A whole tile and a part of one
+(§2.3) are read by that law, so a row of a table is a node of its tile and a
+head of a part of it, and the same holds for any node of a line.
+
+`shell.span` is the node's share of what was read, not the node's span: the
+whole is `container_bounds`, and no head of an inner tile changes when its
+container grows or moves. `slot` is `0` for the title of a callout, the head
+of a table, the label of a directive and the term of a definition, `1` for the
+content after them, `1 + k` for the `k`-th `: ` of a definition, and `0` in a
+node that holds one list. `offset` is told where the node counts it in bounded
+time: the column of the first cell that a part of a row holds, with the
+`columns` of the `Table` head around it cut to the columns of those cells, so
+cell `i` of `nodes` is in column `i` of `columns`. `closed` is `Some` for a
+fenced code block, a formula block and a directive.
+
 Fenced code blocks (`CodeFenced`) and fenced formula blocks (`$$` / `\[`
 `FormulaFlow` as well as ```` ```formula ````) are leaves in the canonical AST,
 but the block tree splits both into one tile per line (`FlowState` +
 `CodeFencedStart` / `CodeFencedPiece`, extended to `FormulaFlow`). In the tile
-reading they appear as the innermost `ContainerHead` (`CodeBlock` with
-`fenced: true` or `FormulaBlock`) plus a `LeafPiece` holding only that tile's
+reading they appear as the innermost `NodeHead` (a `CodeBlock` shell with
+`fenced: true`, or a `FormulaBlock` shell) plus a `LeafPiece` holding only that tile's
 untrimmed lines, so an interior tile is redrawn in `O(log B + tile)` without
 materializing the whole block. Concatenating `LeafPiece::literal` in order
 equals the canonical `CodeBlock::literal`, and trimming outer block whitespace
@@ -389,7 +393,7 @@ tile.
 A paragraph, and a setext heading, of more than one line is split the same
 way: one tile per line, or per group of lines that an inline construct could
 span (`incremental-engine.md` §3.2.1 and §3.3). In the tile reading it is the
-innermost `ContainerHead` (`Paragraph`, or `Heading` with its `level`), whose
+innermost `NodeHead` (a `Paragraph` shell, or a `Heading` with its `level`), whose
 `anchor` and `attributes` are those of the whole node, and `nodes` holds the
 inline nodes of the tile's lines, each line ending included as the `SoftBreak`
 or `LineBreak` that it is. Putting the `nodes` of its tiles side to side gives
@@ -401,21 +405,22 @@ owned by the opener's named header slot (`Callout::title`,
 `DirectiveBlock::label`, `Definition::term`, `Table::head`) appear first in
 `TileNodes::nodes` in canonical walk order, counted by
 `ContainerOpener::head_nodes`, before `content` nodes; interior tiles have
-`opener: None` and never clone opener subtrees. `Definition::body_index` names
-which peer `: body` inside `Definition::bodies` the tile contributes to,
-nested inside `ContainerProps::DefinitionList`. When a standalone `#id#` tile
+`opener: None` and never clone opener subtrees. The `slot` of a `Definition`
+head names which peer `: body` inside `Definition::bodies` the tile contributes
+to (`1 + k`), nested inside a `DefinitionList` head. When a standalone `#id#` tile
 (`TileNode::AnchorLine`) attaches to a preceding `List`, `Callout` or `Table`,
-that container appears as the innermost `ContainerHead` in the `#id#` tile's
+that container appears as the innermost `NodeHead` in the `#id#` tile's
 `path` with `nodes` empty, matching its canonical `span`.
 
-`ContainerProps`, `anchor` and `attributes` together carry the non-child fields
-of the matching canonical node (for example a fence's
+The `shell` of a head is the canonical node itself with each list of nodes and
+each literal it holds left empty, so it carries the non-child fields of that
+node (for example a fence's
 `.numberLines startFrom="10"` or a directive's `.box role="note"`), so a tile
 reported with `Cause::Container` (list `tight` flipped, table columns
 realigned, fence closed, opener attributes edited, or a trailing `#id#`
 attached or detached) can be redrawn from `tile_nodes` alone. A tile's own
 `nodes`, `piece` and `opener` come from `TileRecord::rel_items` and its
-hosts; inherited `ContainerHead` fields and `container_bounds` come from
+hosts; inherited `NodeHead` fields and `container_bounds` come from
 `TileTree` opener/tail lookups and the one associative summary of the peers
 of a scope at any depth (`TileStats` and `ScopeStats` in `session/scope.rs`,
 fused by the single rule `peer_fuses`) in `O(log B)`. The projection layer
@@ -773,7 +778,7 @@ middle and end, and inside the deepest container.
   instead: their tile count equals the tiles whose parse really changed.
 - A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
   alone reproduces the tile's rendering state from a fresh parse
-  (`ContainerProps`, `anchor` and `attributes` equal), with no
+  (each head equal but for the `span` of its `shell`), with no
   whole-document materialization; editing an opener's attributes or attaching /
   detaching a trailing standalone `#id#` on a `List`, `Callout` or `Table`
   reports every affected tile of that container with `Cause::Container`.
@@ -904,7 +909,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | --- | --- | --- |
 | 1 | Height-generic `TextStore`, `SourceText` (superseding `Snapshot::len_utf16`), public conversions, remove `Cell` from `ParseState` | A6.2, A6.3, A7.1, A7.3, A0.* |
 | 2 | Event classification, `MarkState` events in L2 (`Miss` in `Tokenizer` + `resolve`), AST joining | Internal leaf-event partition & `MarkState` unit tests, A0.7 |
-| 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`ContainerOpener`, `ContainerProps`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A3.2a, A3.3, A6.1 (Rust), A0.5 |
+| 3 | `tile_index_of`, `tile_at_byte`, `tile_tokens`, `tile_nodes` (`NodeHead`, `ContainerOpener`, `LeafPiece`), `container_bounds`, `partner_of`, per-line `FormulaFlow` tiling | A1.1–A1.5, A2.2b, A2.3, A2.3a, A3.2a, A3.3, A6.1 (Rust), A0.5 |
 | 4 | Unified `EditDiff`, MCB4 diff message (`status = 2`) with coordinated decoder updates in Swift, Kotlin and ES, remove `RootEnvelope` fallback | A2.1, A2.2, A2.2a, A3.1, A3.2, A3.4 (except risk-1 shapes), A4.*, A7.2 (diff), `conformance:*` |
 | 5 | `Feature::LooseFlanks` enabled in `DialectProfile::core()`, fixture/spec updates, rebuild native binding parser artifacts | A5.*, `conformance:*` |
 | 6 | `ProfileChoice`, feature requirements and codes, FFI `Snapshot` handle, C ABI and MCB4 profile/token/tile-node messages | A7.2 (tokens, tile nodes), A8.1–A8.3 (Rust, C ABI), A8.5 |

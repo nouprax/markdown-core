@@ -14,7 +14,7 @@ import type { TableCell, TableColumn, TableRow } from "../markup/table.js";
 import type { Definition } from "../markup/definition-list.js";
 import { MarkdownCoreError, type ErrorCode, type ProfileRefusal } from "../common/markdown-core-error.js";
 import { featureNames, type Feature } from "../feature.js";
-import type { ContainerHead, ContainerProps, TileNodes } from "../tiles.js";
+import type { NodeHead, TileNodes } from "../tiles.js";
 import { MarkupDumper } from "../visitor/markup-dumper.js";
 import { nodeAt, scopeOf } from "../visitor/document-queries.js";
 import type {
@@ -133,10 +133,11 @@ export class Decoder {
     decodeTile(): TileNodes {
         this.header();
         const bounds = this.bounds();
-        const path = this.list((): ContainerHead => ({
-            props: this.props(),
-            anchor: this.optional(() => this.string()),
-            attributes: this.attributes(),
+        const closes: readonly (boolean | null)[] = [null, false, true];
+        const heads = this.list(() => ({
+            slot: this.u32(),
+            offset: this.optional(() => this.u32()),
+            closed: closes[this.u8()] ?? null,
             opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
         }));
         const piece = this.optional(() => ({ bounds: this.bounds(), literal: this.string() }));
@@ -145,60 +146,15 @@ export class Decoder {
             this.stack.push(root);
             root = this.record();
         }
-        return { bounds, path, nodes: root.content, piece };
+        // The node of each head is a record of the document: the last ones
+        // of its content, in the order of the path.
+        const count = root.content.length - heads.length;
+        const path = heads.map((head, place): NodeHead => ({ shell: root.content[count + place]!, ...head }));
+        return { bounds, path, nodes: root.content.slice(0, count), piece };
     }
 
     private bounds(): { start: number; end: number } {
         return { start: this.u32(), end: this.u32() };
-    }
-
-    /** The fields of a container that are not nodes, as its node's record
-     * writes them. */
-    private props(): ContainerProps {
-        switch (this.branch()) {
-            case 0:
-                return {
-                    kind: "callout",
-                    variant: this.optional(() => this.string()),
-                    collapsed: this.optional(() => this.bool())
-                };
-            case 1:
-                return {
-                    kind: "list",
-                    flavor: this.index(flavors),
-                    start: this.optional(() => this.int()),
-                    delimiter: this.optional(() => this.index(delimiters)),
-                    tight: this.bool()
-                };
-            case 2:
-                return { kind: "listItem", status: this.optional(() => this.index(statuses)) };
-            case 3:
-                return { kind: "table", columns: this.list(() => this.index(flows)) };
-            case 4:
-                return {
-                    kind: "codeBlock",
-                    info: this.optional(() => this.string()),
-                    language: this.optional(() => this.string()),
-                    fenced: this.bool(),
-                    closed: this.bool()
-                };
-            case 5:
-                return { kind: "formulaBlock" };
-            case 6:
-                return { kind: "footnote", label: this.optional(() => this.string()) };
-            case 7:
-                return { kind: "directiveBlock", name: this.string() };
-            case 8:
-                return { kind: "definitionList" };
-            case 9:
-                return { kind: "definition", compact: this.bool(), bodyIndex: this.u32() };
-            case 10:
-                return { kind: "paragraph" };
-            case 11:
-                return { kind: "heading", level: this.u8() };
-            default:
-                return { kind: "tableRow", head: this.bool(), column: this.u32() };
-        }
     }
 
     // ---- Records -----------------------------------------------------------

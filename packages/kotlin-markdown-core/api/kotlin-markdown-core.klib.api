@@ -336,183 +336,6 @@ sealed interface com.nouprax.markdown.core/CitationReferent { // com.nouprax.mar
     }
 }
 
-sealed interface com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps|null[0]
-    final class Callout : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Callout|null[0]
-        constructor <init>(kotlin/String?, kotlin/Boolean?) // com.nouprax.markdown.core/ContainerProps.Callout.<init>|<init>(kotlin.String?;kotlin.Boolean?){}[0]
-
-        final val collapsed // com.nouprax.markdown.core/ContainerProps.Callout.collapsed|{}collapsed[0]
-            final fun <get-collapsed>(): kotlin/Boolean? // com.nouprax.markdown.core/ContainerProps.Callout.collapsed.<get-collapsed>|<get-collapsed>(){}[0]
-        final val variant // com.nouprax.markdown.core/ContainerProps.Callout.variant|{}variant[0]
-            final fun <get-variant>(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.Callout.variant.<get-variant>|<get-variant>(){}[0]
-
-        final fun component1(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.Callout.component1|component1(){}[0]
-        final fun component2(): kotlin/Boolean? // com.nouprax.markdown.core/ContainerProps.Callout.component2|component2(){}[0]
-        final fun copy(kotlin/String? = ..., kotlin/Boolean? = ...): com.nouprax.markdown.core/ContainerProps.Callout // com.nouprax.markdown.core/ContainerProps.Callout.copy|copy(kotlin.String?;kotlin.Boolean?){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Callout.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Callout.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Callout.toString|toString(){}[0]
-    }
-
-    final class CodeBlock : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.CodeBlock|null[0]
-        constructor <init>(kotlin/String?, kotlin/String?, kotlin/Boolean, kotlin/Boolean) // com.nouprax.markdown.core/ContainerProps.CodeBlock.<init>|<init>(kotlin.String?;kotlin.String?;kotlin.Boolean;kotlin.Boolean){}[0]
-
-        final val closed // com.nouprax.markdown.core/ContainerProps.CodeBlock.closed|{}closed[0]
-            final fun <get-closed>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.CodeBlock.closed.<get-closed>|<get-closed>(){}[0]
-        final val fenced // com.nouprax.markdown.core/ContainerProps.CodeBlock.fenced|{}fenced[0]
-            final fun <get-fenced>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.CodeBlock.fenced.<get-fenced>|<get-fenced>(){}[0]
-        final val info // com.nouprax.markdown.core/ContainerProps.CodeBlock.info|{}info[0]
-            final fun <get-info>(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.CodeBlock.info.<get-info>|<get-info>(){}[0]
-        final val language // com.nouprax.markdown.core/ContainerProps.CodeBlock.language|{}language[0]
-            final fun <get-language>(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.CodeBlock.language.<get-language>|<get-language>(){}[0]
-
-        final fun component1(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.CodeBlock.component1|component1(){}[0]
-        final fun component2(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.CodeBlock.component2|component2(){}[0]
-        final fun component3(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.CodeBlock.component3|component3(){}[0]
-        final fun component4(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.CodeBlock.component4|component4(){}[0]
-        final fun copy(kotlin/String? = ..., kotlin/String? = ..., kotlin/Boolean = ..., kotlin/Boolean = ...): com.nouprax.markdown.core/ContainerProps.CodeBlock // com.nouprax.markdown.core/ContainerProps.CodeBlock.copy|copy(kotlin.String?;kotlin.String?;kotlin.Boolean;kotlin.Boolean){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.CodeBlock.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.CodeBlock.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.CodeBlock.toString|toString(){}[0]
-    }
-
-    final class Definition : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Definition|null[0]
-        constructor <init>(kotlin/Boolean, kotlin/Int) // com.nouprax.markdown.core/ContainerProps.Definition.<init>|<init>(kotlin.Boolean;kotlin.Int){}[0]
-
-        final val bodyIndex // com.nouprax.markdown.core/ContainerProps.Definition.bodyIndex|{}bodyIndex[0]
-            final fun <get-bodyIndex>(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Definition.bodyIndex.<get-bodyIndex>|<get-bodyIndex>(){}[0]
-        final val compact // com.nouprax.markdown.core/ContainerProps.Definition.compact|{}compact[0]
-            final fun <get-compact>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Definition.compact.<get-compact>|<get-compact>(){}[0]
-
-        final fun component1(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Definition.component1|component1(){}[0]
-        final fun component2(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Definition.component2|component2(){}[0]
-        final fun copy(kotlin/Boolean = ..., kotlin/Int = ...): com.nouprax.markdown.core/ContainerProps.Definition // com.nouprax.markdown.core/ContainerProps.Definition.copy|copy(kotlin.Boolean;kotlin.Int){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Definition.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Definition.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Definition.toString|toString(){}[0]
-    }
-
-    final class DirectiveBlock : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.DirectiveBlock|null[0]
-        constructor <init>(kotlin/String) // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.<init>|<init>(kotlin.String){}[0]
-
-        final val name // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.name|{}name[0]
-            final fun <get-name>(): kotlin/String // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.name.<get-name>|<get-name>(){}[0]
-
-        final fun component1(): kotlin/String // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.component1|component1(){}[0]
-        final fun copy(kotlin/String = ...): com.nouprax.markdown.core/ContainerProps.DirectiveBlock // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.copy|copy(kotlin.String){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.DirectiveBlock.toString|toString(){}[0]
-    }
-
-    final class Footnote : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Footnote|null[0]
-        constructor <init>(kotlin/String?) // com.nouprax.markdown.core/ContainerProps.Footnote.<init>|<init>(kotlin.String?){}[0]
-
-        final val label // com.nouprax.markdown.core/ContainerProps.Footnote.label|{}label[0]
-            final fun <get-label>(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.Footnote.label.<get-label>|<get-label>(){}[0]
-
-        final fun component1(): kotlin/String? // com.nouprax.markdown.core/ContainerProps.Footnote.component1|component1(){}[0]
-        final fun copy(kotlin/String? = ...): com.nouprax.markdown.core/ContainerProps.Footnote // com.nouprax.markdown.core/ContainerProps.Footnote.copy|copy(kotlin.String?){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Footnote.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Footnote.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Footnote.toString|toString(){}[0]
-    }
-
-    final class Heading : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Heading|null[0]
-        constructor <init>(kotlin/Int) // com.nouprax.markdown.core/ContainerProps.Heading.<init>|<init>(kotlin.Int){}[0]
-
-        final val level // com.nouprax.markdown.core/ContainerProps.Heading.level|{}level[0]
-            final fun <get-level>(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.level.<get-level>|<get-level>(){}[0]
-
-        final fun component1(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.component1|component1(){}[0]
-        final fun copy(kotlin/Int = ...): com.nouprax.markdown.core/ContainerProps.Heading // com.nouprax.markdown.core/ContainerProps.Heading.copy|copy(kotlin.Int){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Heading.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Heading.toString|toString(){}[0]
-    }
-
-    final class List : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.List|null[0]
-        constructor <init>(com.nouprax.markdown.core/ListFlavor, kotlin/Long?, com.nouprax.markdown.core/OrderedListDelimiter?, kotlin/Boolean) // com.nouprax.markdown.core/ContainerProps.List.<init>|<init>(com.nouprax.markdown.core.ListFlavor;kotlin.Long?;com.nouprax.markdown.core.OrderedListDelimiter?;kotlin.Boolean){}[0]
-
-        final val delimiter // com.nouprax.markdown.core/ContainerProps.List.delimiter|{}delimiter[0]
-            final fun <get-delimiter>(): com.nouprax.markdown.core/OrderedListDelimiter? // com.nouprax.markdown.core/ContainerProps.List.delimiter.<get-delimiter>|<get-delimiter>(){}[0]
-        final val flavor // com.nouprax.markdown.core/ContainerProps.List.flavor|{}flavor[0]
-            final fun <get-flavor>(): com.nouprax.markdown.core/ListFlavor // com.nouprax.markdown.core/ContainerProps.List.flavor.<get-flavor>|<get-flavor>(){}[0]
-        final val start // com.nouprax.markdown.core/ContainerProps.List.start|{}start[0]
-            final fun <get-start>(): kotlin/Long? // com.nouprax.markdown.core/ContainerProps.List.start.<get-start>|<get-start>(){}[0]
-        final val tight // com.nouprax.markdown.core/ContainerProps.List.tight|{}tight[0]
-            final fun <get-tight>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.List.tight.<get-tight>|<get-tight>(){}[0]
-
-        final fun component1(): com.nouprax.markdown.core/ListFlavor // com.nouprax.markdown.core/ContainerProps.List.component1|component1(){}[0]
-        final fun component2(): kotlin/Long? // com.nouprax.markdown.core/ContainerProps.List.component2|component2(){}[0]
-        final fun component3(): com.nouprax.markdown.core/OrderedListDelimiter? // com.nouprax.markdown.core/ContainerProps.List.component3|component3(){}[0]
-        final fun component4(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.List.component4|component4(){}[0]
-        final fun copy(com.nouprax.markdown.core/ListFlavor = ..., kotlin/Long? = ..., com.nouprax.markdown.core/OrderedListDelimiter? = ..., kotlin/Boolean = ...): com.nouprax.markdown.core/ContainerProps.List // com.nouprax.markdown.core/ContainerProps.List.copy|copy(com.nouprax.markdown.core.ListFlavor;kotlin.Long?;com.nouprax.markdown.core.OrderedListDelimiter?;kotlin.Boolean){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.List.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.List.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.List.toString|toString(){}[0]
-    }
-
-    final class ListItem : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.ListItem|null[0]
-        constructor <init>(com.nouprax.markdown.core/TaskStatus?) // com.nouprax.markdown.core/ContainerProps.ListItem.<init>|<init>(com.nouprax.markdown.core.TaskStatus?){}[0]
-
-        final val status // com.nouprax.markdown.core/ContainerProps.ListItem.status|{}status[0]
-            final fun <get-status>(): com.nouprax.markdown.core/TaskStatus? // com.nouprax.markdown.core/ContainerProps.ListItem.status.<get-status>|<get-status>(){}[0]
-
-        final fun component1(): com.nouprax.markdown.core/TaskStatus? // com.nouprax.markdown.core/ContainerProps.ListItem.component1|component1(){}[0]
-        final fun copy(com.nouprax.markdown.core/TaskStatus? = ...): com.nouprax.markdown.core/ContainerProps.ListItem // com.nouprax.markdown.core/ContainerProps.ListItem.copy|copy(com.nouprax.markdown.core.TaskStatus?){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.ListItem.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.ListItem.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.ListItem.toString|toString(){}[0]
-    }
-
-    final class Table : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Table|null[0]
-        constructor <init>(kotlin.collections/List<com.nouprax.markdown.core/Flow>) // com.nouprax.markdown.core/ContainerProps.Table.<init>|<init>(kotlin.collections.List<com.nouprax.markdown.core.Flow>){}[0]
-
-        final val columns // com.nouprax.markdown.core/ContainerProps.Table.columns|{}columns[0]
-            final fun <get-columns>(): kotlin.collections/List<com.nouprax.markdown.core/Flow> // com.nouprax.markdown.core/ContainerProps.Table.columns.<get-columns>|<get-columns>(){}[0]
-
-        final fun component1(): kotlin.collections/List<com.nouprax.markdown.core/Flow> // com.nouprax.markdown.core/ContainerProps.Table.component1|component1(){}[0]
-        final fun copy(kotlin.collections/List<com.nouprax.markdown.core/Flow> = ...): com.nouprax.markdown.core/ContainerProps.Table // com.nouprax.markdown.core/ContainerProps.Table.copy|copy(kotlin.collections.List<com.nouprax.markdown.core.Flow>){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Table.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Table.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Table.toString|toString(){}[0]
-    }
-
-    final class TableRow : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.TableRow|null[0]
-        constructor <init>(kotlin/Boolean, kotlin/Int) // com.nouprax.markdown.core/ContainerProps.TableRow.<init>|<init>(kotlin.Boolean;kotlin.Int){}[0]
-
-        final val column // com.nouprax.markdown.core/ContainerProps.TableRow.column|{}column[0]
-            final fun <get-column>(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.column.<get-column>|<get-column>(){}[0]
-        final val head // com.nouprax.markdown.core/ContainerProps.TableRow.head|{}head[0]
-            final fun <get-head>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.head.<get-head>|<get-head>(){}[0]
-
-        final fun component1(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.component1|component1(){}[0]
-        final fun component2(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.component2|component2(){}[0]
-        final fun copy(kotlin/Boolean = ..., kotlin/Int = ...): com.nouprax.markdown.core/ContainerProps.TableRow // com.nouprax.markdown.core/ContainerProps.TableRow.copy|copy(kotlin.Boolean;kotlin.Int){}[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.TableRow.toString|toString(){}[0]
-    }
-
-    final object DefinitionList : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.DefinitionList|null[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.DefinitionList.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.DefinitionList.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.DefinitionList.toString|toString(){}[0]
-    }
-
-    final object FormulaBlock : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.FormulaBlock|null[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.FormulaBlock.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.FormulaBlock.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.FormulaBlock.toString|toString(){}[0]
-    }
-
-    final object Paragraph : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Paragraph|null[0]
-        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Paragraph.equals|equals(kotlin.Any?){}[0]
-        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Paragraph.hashCode|hashCode(){}[0]
-        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Paragraph.toString|toString(){}[0]
-    }
-}
-
 sealed interface com.nouprax.markdown.core/Destination { // com.nouprax.markdown.core/Destination|null[0]
     final class Cross : com.nouprax.markdown.core/Destination { // com.nouprax.markdown.core/Destination.Cross|null[0]
         final val anchor // com.nouprax.markdown.core/Destination.Cross.anchor|{}anchor[0]
@@ -932,28 +755,6 @@ final class com.nouprax.markdown.core/CommittedEdit { // com.nouprax.markdown.co
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/CommittedEdit.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/CommittedEdit.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/CommittedEdit.toString|toString(){}[0]
-}
-
-final class com.nouprax.markdown.core/ContainerHead { // com.nouprax.markdown.core/ContainerHead|null[0]
-    constructor <init>(com.nouprax.markdown.core/ContainerProps, kotlin/String?, com.nouprax.markdown.core/Attributes, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/ContainerHead.<init>|<init>(com.nouprax.markdown.core.ContainerProps;kotlin.String?;com.nouprax.markdown.core.Attributes;com.nouprax.markdown.core.ContainerOpener?){}[0]
-
-    final val anchor // com.nouprax.markdown.core/ContainerHead.anchor|{}anchor[0]
-        final fun <get-anchor>(): kotlin/String? // com.nouprax.markdown.core/ContainerHead.anchor.<get-anchor>|<get-anchor>(){}[0]
-    final val attributes // com.nouprax.markdown.core/ContainerHead.attributes|{}attributes[0]
-        final fun <get-attributes>(): com.nouprax.markdown.core/Attributes // com.nouprax.markdown.core/ContainerHead.attributes.<get-attributes>|<get-attributes>(){}[0]
-    final val opener // com.nouprax.markdown.core/ContainerHead.opener|{}opener[0]
-        final fun <get-opener>(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/ContainerHead.opener.<get-opener>|<get-opener>(){}[0]
-    final val props // com.nouprax.markdown.core/ContainerHead.props|{}props[0]
-        final fun <get-props>(): com.nouprax.markdown.core/ContainerProps // com.nouprax.markdown.core/ContainerHead.props.<get-props>|<get-props>(){}[0]
-
-    final fun component1(): com.nouprax.markdown.core/ContainerProps // com.nouprax.markdown.core/ContainerHead.component1|component1(){}[0]
-    final fun component2(): kotlin/String? // com.nouprax.markdown.core/ContainerHead.component2|component2(){}[0]
-    final fun component3(): com.nouprax.markdown.core/Attributes // com.nouprax.markdown.core/ContainerHead.component3|component3(){}[0]
-    final fun component4(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/ContainerHead.component4|component4(){}[0]
-    final fun copy(com.nouprax.markdown.core/ContainerProps = ..., kotlin/String? = ..., com.nouprax.markdown.core/Attributes = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/ContainerHead // com.nouprax.markdown.core/ContainerHead.copy|copy(com.nouprax.markdown.core.ContainerProps;kotlin.String?;com.nouprax.markdown.core.Attributes;com.nouprax.markdown.core.ContainerOpener?){}[0]
-    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerHead.equals|equals(kotlin.Any?){}[0]
-    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerHead.hashCode|hashCode(){}[0]
-    final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerHead.toString|toString(){}[0]
 }
 
 final class com.nouprax.markdown.core/ContainerOpener { // com.nouprax.markdown.core/ContainerOpener|null[0]
@@ -1455,6 +1256,31 @@ final class com.nouprax.markdown.core/Metadata : com.nouprax.markdown.core/Marku
         final fun <get-title>(): com.nouprax.markdown.core/MetadataValue? // com.nouprax.markdown.core/Metadata.title.<get-title>|<get-title>(){}[0]
 }
 
+final class com.nouprax.markdown.core/NodeHead { // com.nouprax.markdown.core/NodeHead|null[0]
+    constructor <init>(com.nouprax.markdown.core/Markup, kotlin/Int, kotlin/Int?, kotlin/Boolean?, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/NodeHead.<init>|<init>(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean?;com.nouprax.markdown.core.ContainerOpener?){}[0]
+
+    final val closed // com.nouprax.markdown.core/NodeHead.closed|{}closed[0]
+        final fun <get-closed>(): kotlin/Boolean? // com.nouprax.markdown.core/NodeHead.closed.<get-closed>|<get-closed>(){}[0]
+    final val offset // com.nouprax.markdown.core/NodeHead.offset|{}offset[0]
+        final fun <get-offset>(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.offset.<get-offset>|<get-offset>(){}[0]
+    final val opener // com.nouprax.markdown.core/NodeHead.opener|{}opener[0]
+        final fun <get-opener>(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.opener.<get-opener>|<get-opener>(){}[0]
+    final val shell // com.nouprax.markdown.core/NodeHead.shell|{}shell[0]
+        final fun <get-shell>(): com.nouprax.markdown.core/Markup // com.nouprax.markdown.core/NodeHead.shell.<get-shell>|<get-shell>(){}[0]
+    final val slot // com.nouprax.markdown.core/NodeHead.slot|{}slot[0]
+        final fun <get-slot>(): kotlin/Int // com.nouprax.markdown.core/NodeHead.slot.<get-slot>|<get-slot>(){}[0]
+
+    final fun component1(): com.nouprax.markdown.core/Markup // com.nouprax.markdown.core/NodeHead.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // com.nouprax.markdown.core/NodeHead.component2|component2(){}[0]
+    final fun component3(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean? // com.nouprax.markdown.core/NodeHead.component4|component4(){}[0]
+    final fun component5(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.component5|component5(){}[0]
+    final fun copy(com.nouprax.markdown.core/Markup = ..., kotlin/Int = ..., kotlin/Int? = ..., kotlin/Boolean? = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/NodeHead // com.nouprax.markdown.core/NodeHead.copy|copy(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean?;com.nouprax.markdown.core.ContainerOpener?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/NodeHead.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/NodeHead.toString|toString(){}[0]
+}
+
 final class com.nouprax.markdown.core/Paragraph : com.nouprax.markdown.core/Markup { // com.nouprax.markdown.core/Paragraph|null[0]
     final val anchor // com.nouprax.markdown.core/Paragraph.anchor|{}anchor[0]
         final fun <get-anchor>(): kotlin/String? // com.nouprax.markdown.core/Paragraph.anchor.<get-anchor>|<get-anchor>(){}[0]
@@ -1775,22 +1601,22 @@ final class com.nouprax.markdown.core/TileDelta { // com.nouprax.markdown.core/T
 }
 
 final class com.nouprax.markdown.core/TileNodes { // com.nouprax.markdown.core/TileNodes|null[0]
-    constructor <init>(com.nouprax.markdown.core/Bounds, kotlin.collections/List<com.nouprax.markdown.core/ContainerHead>, kotlin.collections/List<com.nouprax.markdown.core/Markup>, com.nouprax.markdown.core/LeafPiece?) // com.nouprax.markdown.core/TileNodes.<init>|<init>(com.nouprax.markdown.core.Bounds;kotlin.collections.List<com.nouprax.markdown.core.ContainerHead>;kotlin.collections.List<com.nouprax.markdown.core.Markup>;com.nouprax.markdown.core.LeafPiece?){}[0]
+    constructor <init>(com.nouprax.markdown.core/Bounds, kotlin.collections/List<com.nouprax.markdown.core/NodeHead>, kotlin.collections/List<com.nouprax.markdown.core/Markup>, com.nouprax.markdown.core/LeafPiece?) // com.nouprax.markdown.core/TileNodes.<init>|<init>(com.nouprax.markdown.core.Bounds;kotlin.collections.List<com.nouprax.markdown.core.NodeHead>;kotlin.collections.List<com.nouprax.markdown.core.Markup>;com.nouprax.markdown.core.LeafPiece?){}[0]
 
     final val bounds // com.nouprax.markdown.core/TileNodes.bounds|{}bounds[0]
         final fun <get-bounds>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/TileNodes.bounds.<get-bounds>|<get-bounds>(){}[0]
     final val nodes // com.nouprax.markdown.core/TileNodes.nodes|{}nodes[0]
         final fun <get-nodes>(): kotlin.collections/List<com.nouprax.markdown.core/Markup> // com.nouprax.markdown.core/TileNodes.nodes.<get-nodes>|<get-nodes>(){}[0]
     final val path // com.nouprax.markdown.core/TileNodes.path|{}path[0]
-        final fun <get-path>(): kotlin.collections/List<com.nouprax.markdown.core/ContainerHead> // com.nouprax.markdown.core/TileNodes.path.<get-path>|<get-path>(){}[0]
+        final fun <get-path>(): kotlin.collections/List<com.nouprax.markdown.core/NodeHead> // com.nouprax.markdown.core/TileNodes.path.<get-path>|<get-path>(){}[0]
     final val piece // com.nouprax.markdown.core/TileNodes.piece|{}piece[0]
         final fun <get-piece>(): com.nouprax.markdown.core/LeafPiece? // com.nouprax.markdown.core/TileNodes.piece.<get-piece>|<get-piece>(){}[0]
 
     final fun component1(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/TileNodes.component1|component1(){}[0]
-    final fun component2(): kotlin.collections/List<com.nouprax.markdown.core/ContainerHead> // com.nouprax.markdown.core/TileNodes.component2|component2(){}[0]
+    final fun component2(): kotlin.collections/List<com.nouprax.markdown.core/NodeHead> // com.nouprax.markdown.core/TileNodes.component2|component2(){}[0]
     final fun component3(): kotlin.collections/List<com.nouprax.markdown.core/Markup> // com.nouprax.markdown.core/TileNodes.component3|component3(){}[0]
     final fun component4(): com.nouprax.markdown.core/LeafPiece? // com.nouprax.markdown.core/TileNodes.component4|component4(){}[0]
-    final fun copy(com.nouprax.markdown.core/Bounds = ..., kotlin.collections/List<com.nouprax.markdown.core/ContainerHead> = ..., kotlin.collections/List<com.nouprax.markdown.core/Markup> = ..., com.nouprax.markdown.core/LeafPiece? = ...): com.nouprax.markdown.core/TileNodes // com.nouprax.markdown.core/TileNodes.copy|copy(com.nouprax.markdown.core.Bounds;kotlin.collections.List<com.nouprax.markdown.core.ContainerHead>;kotlin.collections.List<com.nouprax.markdown.core.Markup>;com.nouprax.markdown.core.LeafPiece?){}[0]
+    final fun copy(com.nouprax.markdown.core/Bounds = ..., kotlin.collections/List<com.nouprax.markdown.core/NodeHead> = ..., kotlin.collections/List<com.nouprax.markdown.core/Markup> = ..., com.nouprax.markdown.core/LeafPiece? = ...): com.nouprax.markdown.core/TileNodes // com.nouprax.markdown.core/TileNodes.copy|copy(com.nouprax.markdown.core.Bounds;kotlin.collections.List<com.nouprax.markdown.core.NodeHead>;kotlin.collections.List<com.nouprax.markdown.core.Markup>;com.nouprax.markdown.core.LeafPiece?){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/TileNodes.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/TileNodes.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/TileNodes.toString|toString(){}[0]

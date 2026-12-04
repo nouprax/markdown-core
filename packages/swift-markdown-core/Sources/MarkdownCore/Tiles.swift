@@ -78,39 +78,6 @@ public struct Token: Sendable, Hashable {
     public let owner: TokenOwner
 }
 
-/// The fields of a container's node that are not nodes.
-public enum ContainerProps: Sendable, Hashable {
-    /// A block quote or callout.
-    case callout(variant: String?, collapsed: Bool?)
-    /// A list.
-    case list(flavor: ListFlavor, start: Int64?, delimiter: OrderedListDelimiter?, tight: Bool)
-    /// A list item.
-    case listItem(status: TaskStatus?)
-    /// A table: `columns` are the columns that the tile has cells in, which
-    /// are each column of the table, but in a tile that holds no whole row
-    /// of it. A part of one row is in the columns from `tableRow.column` on.
-    case table(columns: [TableColumn])
-    /// A row of a table that is in more than one tile: `head` tells the head
-    /// row, and `column` the column of its first cell in the tile.
-    case tableRow(head: Bool, column: Int)
-    /// A fenced code block.
-    case codeBlock(info: String?, language: String?, fenced: Bool, closed: Bool)
-    /// A formula block.
-    case formulaBlock
-    /// A footnote definition.
-    case footnote(label: String?)
-    /// A container directive.
-    case directiveBlock(name: String)
-    /// A definition list.
-    case definitionList
-    /// One `: ` of a definition: `bodyIndex` is its place among them.
-    case definition(compact: Bool, bodyIndex: Int)
-    /// A paragraph that has lines in more than one tile.
-    case paragraph
-    /// A setext heading that has lines in more than one tile.
-    case heading(level: Int)
-}
-
 /// The start of a container, in the tile that holds it.
 public struct ContainerOpener: Sendable, Hashable {
     /// From the start of the container to its first content in the tile.
@@ -120,16 +87,44 @@ public struct ContainerOpener: Sendable, Hashable {
     public let headNodes: Int
 }
 
-/// A container that reaches past one tile, as that tile sees it.
-public struct ContainerHead: Sendable, Hashable {
-    /// The fields of the container's node that are not nodes.
-    public let props: ContainerProps
-    /// The explicit anchor, absent when none was attached.
-    public let anchor: String?
-    /// Ordered classes and records, including duplicates.
-    public let attributes: Attributes
-    /// The container's start; present in the tile the container starts in.
+/// A node that reaches past what was read of a tile, as that read sees it:
+/// a container that holds nodes of the read, or a node of the tile that the
+/// read is a part of.
+public struct NodeHead: Sendable, Hashable {
+    /// The node, with its fields and none of the nodes it holds. Its span
+    /// is its share of what was read: the whole of it is asked for
+    /// (``Snapshot/containerBounds(inTile:depth:)``).
+    public let shell: any Markup
+    /// Which of the lists of nodes that ``shell`` holds takes what the read
+    /// has of it after the nodes of its head
+    /// (``ContainerOpener/headNodes``): the title of a callout, the head of
+    /// a table, the label of a directive and the term of a definition are
+    /// `0` and the content after them `1`, each `: ` of a definition is one
+    /// more, and a node that holds one list has `0`.
+    public let slot: Int
+    /// How many nodes of that list are before the read, where the node
+    /// counts them: the column of the first cell, in a row of a table.
+    public let offset: Int?
+    /// Whether the fence that closes the node is there, where a fence
+    /// does: a fenced code block, a formula block, a directive.
+    public let closed: Bool?
+    /// The node's start; present in the read that the node starts in.
     public let opener: ContainerOpener?
+
+    /// Whether two heads tell the same of nodes that are the same.
+    public static func == (one: NodeHead, other: NodeHead) -> Bool {
+        AnyHashable(one.shell) == AnyHashable(other.shell) && one.slot == other.slot
+            && one.offset == other.offset && one.closed == other.closed && one.opener == other.opener
+    }
+
+    /// Hashes what ``==`` tells apart.
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(AnyHashable(shell))
+        hasher.combine(slot)
+        hasher.combine(offset)
+        hasher.combine(closed)
+        hasher.combine(opener)
+    }
 }
 
 /// The lines one tile holds of a fenced code or formula block, without
@@ -141,24 +136,28 @@ public struct LeafPiece: Sendable, Hashable {
     public let literal: String
 }
 
-/// What one tile adds to the document. Every offset, each node's span
-/// included, is in the session's ``TextUnit``.
+/// What one tile, or a part of one, adds to the document. Every offset,
+/// each node's span included, is in the session's ``TextUnit``.
 public struct TileNodes: Sendable, Hashable {
-    /// The tile.
+    /// What was read: the tile, or the part of it.
     public let bounds: Bounds
-    /// The containers around the tile's nodes that reach past the tile,
-    /// outermost first: each one is in the one before it.
-    public let path: [ContainerHead]
+    /// The nodes that reach past what was read, outermost first, each one
+    /// in the one before it: the containers of the tile, and after them
+    /// each node of the tile that a part of it is inside.
+    public let path: [NodeHead]
     /// The share the tile holds of a fenced block.
     public let piece: LeafPiece?
-    /// The document the message wrote around the tile's nodes.
+    /// The document the message wrote around the tile's nodes and the
+    /// nodes of the heads.
     let document: Document
 
     /// The tile's complete nodes in source order: for each container of
     /// ``path`` that starts here, the nodes of its head
     /// (``ContainerOpener/headNodes``), and then the nodes in the last
     /// container of ``path``, or in the document when ``path`` is empty.
-    public var nodes: MarkupCollection<any Markup> { document.content }
+    public var nodes: MarkupCollection<any Markup> {
+        document.record.collection(0..<document.record.children.count - path.count)
+    }
 }
 
 /// A token of a revision: the index of its tile, and its index among that

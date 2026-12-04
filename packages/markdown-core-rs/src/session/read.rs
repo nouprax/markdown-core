@@ -8,8 +8,7 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    fuse_text, push_node, set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver,
-    ScopeSink,
+    fuse_text, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver, ScopeSink,
 };
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, Leaf};
@@ -207,10 +206,11 @@ pub enum TokenOwner {
 pub struct TileNodes {
     /// The tile, in absolute UTF-8 bytes.
     pub bounds: Bounds,
-    /// The containers that hold nodes of this tile and reach past it, or
-    /// that this tile is a share of: each one is in the one before it,
-    /// outermost first.
-    pub path: Vec<ContainerHead>,
+    /// The nodes that reach past what was read: the containers that hold
+    /// nodes of this tile and reach past it or that this tile is a share
+    /// of, and after them each node of the tile that a part of it is
+    /// inside. Each one is in the one before it, outermost first.
+    pub path: Vec<NodeHead>,
     /// The complete nodes of this tile, in source order, with absolute
     /// spans: for each container of `path` that starts here, the nodes of
     /// its head ([`crate::session::ContainerOpener::head_nodes`]), and then the nodes in
@@ -278,7 +278,15 @@ impl Plan {
     pub(crate) fn into_nodes(self) -> TileNodes {
         TileNodes {
             bounds: self.bounds,
-            path: self.heads.into_iter().map(|head| head.shown).collect(),
+            path: self
+                .heads
+                .into_iter()
+                .map(|head| {
+                    let mut shown = head.shown;
+                    shown.shell.span = head.extent;
+                    shown
+                })
+                .collect(),
             nodes: self.nodes,
             piece: self.piece,
         }
@@ -567,13 +575,13 @@ impl Reader<'_> {
                         Name::CodeFencedFenceSequence | Name::FormulaSequence if leaf.fence => {
                             inner(|head| {
                                 matches!(
-                                    head.shown.props,
-                                    ContainerProps::CodeBlock { .. } | ContainerProps::FormulaBlock
+                                    head.shown.shell.kind,
+                                    Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
                                 )
                             })
                         }
                         Name::DirectiveContainerSequence if leaf.fence => inner(|head| {
-                            matches!(head.shown.props, ContainerProps::Directive { .. })
+                            matches!(head.shown.shell.kind, Kind::DirectiveBlock { .. })
                         }),
                         _ => None,
                     };
@@ -646,7 +654,7 @@ impl Reader<'_> {
                 } else {
                     MarkRole::Close
                 };
-                tokens[first].class = if found.sealed {
+                tokens[first].class = if found.shown.closed == Some(true) {
                     mark(role, MarkState::Paired, Some(Partner::Container(head)))
                 } else {
                     mark(role, MarkState::Unclosed, None)
@@ -687,7 +695,7 @@ impl Reader<'_> {
                 let (piece, _, _) = self.tree.tile_at_byte(at)?;
                 let other = self.tree.tile_of(piece)?;
                 let (far, list) = self.read(self.pieces(other)?)?;
-                let sort = core::mem::discriminant(&head.shown.props);
+                let sort = core::mem::discriminant(&head.shown.shell.kind);
                 list.iter()
                     .position(|token| match token.class {
                         Class::Delimiter(Mark {
@@ -698,7 +706,7 @@ impl Reader<'_> {
                             let mate = &far.heads[usize::from(at)];
                             role != found.role
                                 && mate.bounds == head.bounds
-                                && core::mem::discriminant(&mate.shown.props) == sort
+                                && core::mem::discriminant(&mate.shown.shell.kind) == sort
                         }
                         _ => false,
                     })

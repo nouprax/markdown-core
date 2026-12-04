@@ -13,8 +13,8 @@ use crate::ast::{
     Placement, Referent, Scalar, Status, Value,
 };
 use crate::session::{
-    Class, ContainerProps, Edit, EditDiff, MarkRole, MarkState, Partner, ProfileError,
-    SessionError, SourceText, TileNodes, Token, TokenOwner, Unit,
+    Class, Edit, EditDiff, MarkRole, MarkState, Partner, ProfileError, SessionError, SourceText,
+    TileNodes, Token, TokenOwner, Unit,
 };
 use crate::util::classes::normalize_label;
 
@@ -154,22 +154,35 @@ pub fn encode_tile_tokens(
 }
 
 /// Encode what a tile adds to the document into an `MCB4` message
-/// (`status = 5`), each offset in `unit`: the tile, its containers, where
-/// each node is, its share of a fenced block, then its nodes as the records
-/// and tables of a document whose content they are.
+/// (`status = 5`), each offset in `unit`: the tile, what each head of its
+/// path tells beside its node, its share of a fenced block, then the nodes
+/// of the tile and the nodes of the heads as the records and tables of a
+/// document whose content they are, in that order.
 pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) -> Vec<u8> {
     let mut out = Out::new(NODES);
     out.bounds(tile.bounds, text, unit);
     out.count(tile.path.len());
-    for head in &tile.path {
-        out.props(&head.props);
-        out.opt_text(head.anchor.as_deref());
-        out.attributes(&head.attributes);
+    // The node of each head is a record of the document: the last ones of
+    // its content, in the order of the path, so that the place of a node
+    // of the tile among the records is what it is with no head.
+    let mut content = core::mem::take(&mut tile.nodes);
+    for head in tile.path {
+        out.u32(head.slot);
+        out.bool(head.offset.is_some());
+        if let Some(offset) = head.offset {
+            out.u32(offset);
+        }
+        out.u8(match head.closed {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
         out.bool(head.opener.is_some());
         if let Some(opener) = head.opener {
             out.bounds(opener.bounds, text, unit);
             out.u32(opener.head_nodes);
         }
+        content.push(head.shell);
     }
     out.bool(tile.piece.is_some());
     if let Some(piece) = &tile.piece {
@@ -178,7 +191,7 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
     }
     // The spans of the nodes, in `unit`.
     let mut over = false;
-    let mut left: Vec<&mut Node> = tile.nodes.iter_mut().collect();
+    let mut left: Vec<&mut Node> = content.iter_mut().collect();
     while let Some(node) = left.pop() {
         match text.bounds_in(node.span, unit) {
             Ok(span) => node.span = span,
@@ -193,7 +206,7 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
         attributes: crate::ast::Attributes::default(),
         kind: Kind::Document {
             metadata: None,
-            content: core::mem::take(&mut tile.nodes),
+            content,
         },
     };
     out.over |= over;
@@ -644,81 +657,6 @@ impl Out {
                 Flow::Center => 2,
                 Flow::Right => 3,
             });
-        }
-    }
-
-    /// The fields of a container that are not nodes: `u8` which container,
-    /// then its fields as its node's record writes them.
-    fn props(&mut self, props: &ContainerProps) {
-        match props {
-            ContainerProps::Callout { variant, collapsed } => {
-                self.u8(0);
-                self.opt_text(variant.as_deref());
-                self.bool(collapsed.is_some());
-                if let Some(collapsed) = collapsed {
-                    self.bool(*collapsed);
-                }
-            }
-            ContainerProps::List {
-                flavor,
-                start,
-                delimiter,
-                tight,
-            } => {
-                self.u8(1);
-                self.flavor(*flavor);
-                self.opt_int(start.map(|start| i64::try_from(start).unwrap_or(i64::MAX)));
-                self.delimiter(*delimiter);
-                self.bool(*tight);
-            }
-            ContainerProps::ListItem { status } => {
-                self.u8(2);
-                self.status(*status);
-            }
-            ContainerProps::Table { columns } => {
-                self.u8(3);
-                self.columns(columns);
-            }
-            ContainerProps::CodeBlock {
-                info,
-                language,
-                fenced,
-                closed,
-            } => {
-                self.u8(4);
-                self.opt_text(info.as_deref());
-                self.opt_text(language.as_deref());
-                self.bool(*fenced);
-                self.bool(*closed);
-            }
-            ContainerProps::FormulaBlock => self.u8(5),
-            ContainerProps::Footnote { label } => {
-                self.u8(6);
-                self.opt_text(label.as_deref());
-            }
-            ContainerProps::Directive { name } => {
-                self.u8(7);
-                self.text(name);
-            }
-            ContainerProps::DefinitionList => self.u8(8),
-            ContainerProps::Definition {
-                compact,
-                body_index,
-            } => {
-                self.u8(9);
-                self.bool(*compact);
-                self.u32(*body_index);
-            }
-            ContainerProps::Paragraph => self.u8(10),
-            ContainerProps::Heading { level } => {
-                self.u8(11);
-                self.u8(*level);
-            }
-            ContainerProps::TableRow { head, column } => {
-                self.u8(12);
-                self.bool(*head);
-                self.u32(*column);
-            }
         }
     }
 

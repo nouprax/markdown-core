@@ -586,7 +586,8 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     let extents = pairs().all(|(one, two)| held(one, from.start) == held(two, to.start));
     // The tile that opens a fenced container has its one fence: closed or
     // not by a fence in another tile.
-    let fences = pairs().any(|(one, two)| one.shown.opener.is_some() && one.sealed != two.sealed);
+    let fences = pairs()
+        .any(|(one, two)| one.shown.opener.is_some() && one.shown.closed != two.shown.closed);
     let named = |around: &Around, base: usize| -> Vec<(String, usize, usize)> {
         around
             .names
@@ -622,9 +623,13 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     }
     let fields = shape
         && pairs().any(|(one, two)| {
-            one.shown.props != two.shown.props
-                || one.shown.anchor != two.shown.anchor
-                || one.shown.attributes != two.shown.attributes
+            // The fields of a head hold no node: each is told at once.
+            one.shown.shell.kind != two.shown.shell.kind
+                || one.shown.shell.anchor != two.shown.shell.anchor
+                || one.shown.shell.attributes != two.shown.shell.attributes
+                || one.shown.slot != two.shown.slot
+                || one.shown.offset != two.shown.offset
+                || one.shown.closed != two.shown.closed
         });
     if fields {
         causes = causes.with(Cause::Container);

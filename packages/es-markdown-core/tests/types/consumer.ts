@@ -16,7 +16,7 @@ import {
     type Token,
     type TokenOwner,
     type TileNodes,
-    type ContainerProps,
+    type NodeHead,
     Attributes,
     type Record,
     type MetadataValue,
@@ -82,12 +82,13 @@ const snapshot: Snapshot = chosen.snapshot();
 const tileTokens: readonly Token[] = snapshot.tileTokens(0);
 const tokenOwner: TokenOwner | undefined = tileTokens[0]?.owner;
 const tileNodes: TileNodes = snapshot.tileNodes(0);
-const tileProps: ContainerProps | undefined = tileNodes.path[0]?.props;
+const tileHead: NodeHead | undefined = tileNodes.path[0];
+const tileShell: Markup | undefined = tileHead?.shell;
 const tileMarkup: readonly Markup[] = tileNodes.nodes;
 const tileIndex: number | null = snapshot.tileAt(0);
 const switched: EditDiff = chosen.setProfile(Profile.core);
 const refusal: ProfileRefusal | null = new MarkdownCoreError("invalidProfile").refusal;
-void [base, enabled, tokenOwner, tileProps, tileMarkup, tileIndex, switched, refusal];
+void [base, enabled, tokenOwner, tileShell, tileMarkup, tileIndex, switched, refusal];
 snapshot.close();
 chosen.close();
 const dump: string = document.dump("# typed");

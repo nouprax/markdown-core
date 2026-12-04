@@ -62,19 +62,24 @@ extension WireDecoder {
         var reader = WireDecoder(data: message(wire), unit: unit)
         if reader.data[8] == 1 { throw failure(reader.data) }
         let bounds = reader.bounds()
-        let path = reader.list { $0.head() }
+        let heads = reader.list { $0.head() }
         let piece = reader.optional { LeafPiece(bounds: $0.bounds(), literal: $0.text()) }
-        // The nodes are the content of the message's document, whose record
-        // is the last.
+        // The content of the message's document, whose record is the last:
+        // the nodes, then the node of each head, in the order of the path.
         while true {
-            if let document = reader.record() as? DocumentRecord {
-                return TileNodes(
-                    bounds: bounds,
-                    path: path,
-                    piece: piece,
-                    document: Document(record: document)
+            guard let record = reader.record() as? DocumentRecord else { continue }
+            let document = Document(record: record)
+            let count = document.content.count - heads.count
+            let path = heads.enumerated().map { place, head in
+                NodeHead(
+                    shell: document.content[count + place],
+                    slot: head.slot,
+                    offset: head.offset,
+                    closed: head.closed,
+                    opener: head.opener
                 )
             }
+            return TileNodes(bounds: bounds, path: path, piece: piece, document: document)
         }
     }
 
@@ -107,58 +112,19 @@ extension WireDecoder {
         return Token(bounds: bounds, tokenClass: tokenClass, mark: mark, owner: owner)
     }
 
-    private mutating func head() -> ContainerHead {
-        let props = props()
-        let anchor = optional { $0.text() }
-        let attributes = attributes()
+    /// What a head of a path tells beside its node.
+    private struct Head {
+        let slot: Int
+        let offset: Int?
+        let closed: Bool?
+        let opener: ContainerOpener?
+    }
+
+    private mutating func head() -> Head {
+        let slot = count()
+        let offset = optional { $0.count() }
+        let fence = u8()
         let opener = optional { ContainerOpener(bounds: $0.bounds(), headNodes: $0.count()) }
-        return ContainerHead(
-            props: props,
-            anchor: anchor,
-            attributes: attributes,
-            opener: opener
-        )
-    }
-
-    /// The fields of a container that are not nodes, as its node's record
-    /// writes them.
-    private mutating func props() -> ContainerProps {
-        let tag = u8()
-        switch tag {
-        case 0:
-            let variant = optional { $0.text() }
-            return .callout(variant: variant, collapsed: optional { $0.bool() })
-        case 1:
-            let flavor = index(Self.flavors)
-            let first = optional { $0.i64() }
-            let delimiter = optional { $0.index(Self.delimiters) }
-            return .list(flavor: flavor, start: first, delimiter: delimiter, tight: bool())
-        case 2: return .listItem(status: optional { $0.index(Self.statuses) })
-        case 3: return .table(columns: list { TableColumn(flow: $0.index(Self.flows)) })
-        case 4:
-            let info = optional { $0.text() }
-            let language = optional { $0.text() }
-            let fenced = bool()
-            return .codeBlock(info: info, language: language, fenced: fenced, closed: bool())
-        default: return plainProps(tag)
-        }
-    }
-
-    /// The fields of a container whose tag is after that of a code block.
-    private mutating func plainProps(_ tag: UInt8) -> ContainerProps {
-        switch tag {
-        case 5: return .formulaBlock
-        case 6: return .footnote(label: optional { $0.text() })
-        case 7: return .directiveBlock(name: text())
-        case 8: return .definitionList
-        case 9:
-            let compact = bool()
-            return .definition(compact: compact, bodyIndex: count())
-        case 10: return .paragraph
-        case 11: return .heading(level: Int(u8()))
-        default:
-            let head = bool()
-            return .tableRow(head: head, column: count())
-        }
+        return Head(slot: slot, offset: offset, closed: fence == 0 ? nil : fence == 2, opener: opener)
     }
 }

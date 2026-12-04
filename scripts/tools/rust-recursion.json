@@ -28,7 +28,7 @@
         {
             "id": "ast-alike",
             "status": "bounded",
-            "why": "Node::alike is the one caller: it takes the nodes that each of two nodes owns onto a heap list and leaves a thematic break for each, so the equality it calls is of two nodes that own leaves: two levels, whatever the tree's depth.",
+            "why": "Two callers. Node::alike takes the nodes that each of two nodes owns onto a heap list and leaves a thematic break for each, so the equality it calls is of two nodes that own leaves. The diff of two paths (session::driver::told) calls it on the shells of two NodeHeads, which own no node. Two levels at most, whatever the tree's depth.",
             "functions": ["<markdown_core::ast::Node as core::cmp::PartialEq>::eq"]
         },
         {

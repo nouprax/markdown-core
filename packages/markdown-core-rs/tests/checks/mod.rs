@@ -3,8 +3,7 @@
 
 use markdown_core::ast::{Bounds, Kind, Node};
 use markdown_core::session::{
-    Class, ContainerHead, ContainerProps, Mark, MarkRole, MarkState, Partner, Snapshot, TileNodes,
-    Token, TokenOwner,
+    Class, Mark, MarkRole, MarkState, NodeHead, Partner, Snapshot, TileNodes, Token, TokenOwner,
 };
 
 fn narrow(index: usize) -> u16 {
@@ -19,50 +18,42 @@ fn holds(outer: Bounds, inner: Bounds) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-fn sort_name(kind: &Kind) -> String {
-    let text = format!("{kind:?}");
-    let end = text.find([' ', '{', '(']).unwrap_or(text.len());
-    text[..end].to_string()
-}
-
-fn head_name(props: &ContainerProps) -> &'static str {
-    match props {
-        ContainerProps::Callout { .. } => "Callout",
-        ContainerProps::List { .. } => "List",
-        ContainerProps::ListItem { .. } => "ListItem",
-        ContainerProps::Table { .. } => "Table",
-        ContainerProps::CodeBlock { .. } => "CodeBlock",
-        ContainerProps::FormulaBlock => "FormulaBlock",
-        ContainerProps::Footnote { .. } => "Footnote",
-        ContainerProps::Directive { .. } => "DirectiveBlock",
-        ContainerProps::DefinitionList => "DefinitionList",
-        ContainerProps::Definition { .. } => "Definition",
-        ContainerProps::Paragraph => "Paragraph",
-        ContainerProps::Heading { .. } => "Heading",
-        ContainerProps::TableRow { .. } => "TableRow",
-    }
-}
-
-/// Whether `head` has the fields of `node`.
-fn same(head: &ContainerHead, node: &Node) -> bool {
-    if head.anchor != node.anchor || head.attributes != node.attributes {
+/// Whether `head` has the fields of `node`, and holds none of its nodes.
+fn same(head: &NodeHead, node: &Node) -> bool {
+    let shell = &head.shell;
+    if shell.anchor != node.anchor
+        || shell.attributes != node.attributes
+        || !shell.owned().is_empty()
+    {
         return false;
     }
-    match (&head.props, &node.kind) {
+    let lone = head.slot == 0 && head.offset.is_none();
+    // A fence closes a fenced code block, a formula block and a directive.
+    let fenced = matches!(
+        shell.kind,
+        Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
+    );
+    if head.closed.is_some() != fenced {
+        return false;
+    }
+    match (&shell.kind, &node.kind) {
         (
-            ContainerProps::Callout { variant, collapsed },
+            Kind::Callout {
+                variant, collapsed, ..
+            },
             Kind::Callout {
                 variant: other,
                 collapsed: folded,
                 ..
             },
-        ) => variant == other && collapsed == folded,
+        ) => variant == other && collapsed == folded && head.slot == 1,
         (
-            ContainerProps::List {
+            Kind::List {
                 flavor,
                 start,
                 delimiter,
                 tight,
+                ..
             },
             Kind::List {
                 flavor: one,
@@ -71,22 +62,26 @@ fn same(head: &ContainerHead, node: &Node) -> bool {
                 tight: four,
                 ..
             },
-        ) => flavor == one && start == two && delimiter == three && tight == four,
-        (ContainerProps::ListItem { status }, Kind::ListItem { status: other, .. }) => {
-            status == other
+        ) => flavor == one && start == two && delimiter == three && tight == four && lone,
+        (Kind::ListItem { status, .. }, Kind::ListItem { status: other, .. }) => {
+            status == other && lone
         }
-        // The columns that the tile has cells in: a row in it tells which.
-        (ContainerProps::Table { columns }, Kind::Table { columns: other, .. }) => {
-            columns.is_empty()
-                || other
-                    .windows(columns.len())
-                    .any(|part| part == &columns[..])
+        // The columns that the read has cells in: a row in it tells which.
+        (Kind::Table { columns, .. }, Kind::Table { columns: other, .. }) => {
+            head.slot <= 1
+                && (columns.is_empty()
+                    || other
+                        .windows(columns.len())
+                        .any(|part| part == &columns[..]))
         }
-        (ContainerProps::TableRow { .. }, Kind::TableRow { .. }) => true,
+        (Kind::TableRow { .. }, Kind::TableRow { cells }) => {
+            head.slot == 0 && head.offset.is_some_and(|from| from as usize <= cells.len())
+        }
         (
-            ContainerProps::CodeBlock {
+            Kind::CodeBlock {
                 info,
                 language,
+                literal,
                 fenced,
                 closed,
             },
@@ -97,26 +92,33 @@ fn same(head: &ContainerHead, node: &Node) -> bool {
                 closed: four,
                 ..
             },
-        ) => info == one && language == two && fenced == three && closed == four,
-        (ContainerProps::FormulaBlock, Kind::FormulaBlock { .. })
-        | (ContainerProps::DefinitionList, Kind::DefinitionList { .. })
-        | (ContainerProps::Paragraph, Kind::Paragraph { .. }) => true,
-        (ContainerProps::Heading { level }, Kind::Heading { level: other, .. }) => level == other,
-        (ContainerProps::Footnote { label }, Kind::Footnote { label: other, .. }) => label == other,
-        (ContainerProps::Directive { name }, Kind::DirectiveBlock { name: other, .. }) => {
-            name == other
+        ) => {
+            info == one
+                && language == two
+                && fenced == three
+                && closed == four
+                && head.closed == Some(*closed)
+                && literal.is_empty()
+                && lone
+        }
+        (Kind::FormulaBlock { literal }, Kind::FormulaBlock { .. }) => literal.is_empty() && lone,
+        (Kind::DefinitionList { .. }, Kind::DefinitionList { .. })
+        | (Kind::Paragraph { .. }, Kind::Paragraph { .. }) => lone,
+        (Kind::Heading { level, .. }, Kind::Heading { level: other, .. }) => level == other && lone,
+        (Kind::Footnote { label, .. }, Kind::Footnote { label: other, .. }) => {
+            label == other && lone
+        }
+        (Kind::DirectiveBlock { name, .. }, Kind::DirectiveBlock { name: other, .. }) => {
+            name == other && head.slot == 1
         }
         (
-            ContainerProps::Definition {
-                compact,
-                body_index,
-            },
+            Kind::Definition { compact, .. },
             Kind::Definition {
                 compact: other,
                 bodies,
                 ..
             },
-        ) => compact == other && (*body_index as usize) < bodies.len(),
+        ) => compact == other && (1..=bodies.len()).contains(&(head.slot as usize)),
         _ => false,
     }
 }
@@ -164,10 +166,15 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
             let bounds = snapshot
                 .container_bounds(tile, narrow(index))
                 .expect("expected a container");
-            let name = head_name(&head.props);
-            let node = all.iter().copied().find(|node| {
-                node.span == bounds && sort_name(&node.kind) == name && same(head, node)
-            });
+            let node = all
+                .iter()
+                .copied()
+                .find(|node| node.span == bounds && same(head, node));
+            // The span of a head is its share of what was read.
+            assert!(
+                holds(bounds, head.shell.span) && holds(nodes.bounds, head.shell.span),
+                "span of head {index} {head:?} of tile {tile} in {source:?}"
+            );
             assert!(
                 node.is_some(),
                 "no node for head {index} {head:?} at {bounds:?} of tile {tile} in {source:?}\n{document:#?}"
@@ -181,40 +188,6 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                     .any(|inner| core::ptr::eq(*inner, node.unwrap())),
                 "head {index} of tile {tile} is not in the one before in {source:?}"
             );
-            // A part of a row: the cells of the tile are those of the row
-            // from its column on, and the columns those of these cells.
-            if let ContainerProps::TableRow {
-                head: first,
-                column,
-            } = head.props
-            {
-                let (Kind::Table { columns, head, .. }, Kind::TableRow { cells }) =
-                    (&outer.kind, &node.unwrap().kind)
-                else {
-                    panic!("expected a row in a table in {source:?}");
-                };
-                assert_eq!(
-                    head.iter().any(|row| core::ptr::eq(row, node.unwrap())),
-                    first,
-                    "head row of tile {tile} in {source:?}"
-                );
-                // A cell past the columns of the table is no cell of it.
-                let from = (column as usize).min(cells.len());
-                let to = from + nodes.nodes.len();
-                assert_eq!(
-                    cells.get(from..to),
-                    Some(&nodes.nodes[..]),
-                    "cells of tile {tile} in {source:?}"
-                );
-                let ContainerProps::Table { columns: part } = &nodes.path[index - 1].props else {
-                    panic!("expected a table around a row in {source:?}");
-                };
-                assert_eq!(
-                    columns.get(from..to),
-                    Some(&part[..]),
-                    "columns of tile {tile} in {source:?}"
-                );
-            }
             found.push(node.unwrap());
             seen.insert(core::ptr::from_ref(node.unwrap()) as usize);
             if let Some(opener) = head.opener {
@@ -254,8 +227,8 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 .rev()
                 .find(|(_, head)| {
                     matches!(
-                        head.props,
-                        ContainerProps::CodeBlock { .. } | ContainerProps::FormulaBlock
+                        head.shell.kind,
+                        Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
                     )
                 })
                 .expect("expected a fenced block for a piece");
@@ -468,6 +441,34 @@ fn check_parts(
             nodes.path.len() >= whole.path.len() && nodes.path.len() <= whole.path.len() + 2,
             "path of {part:?} of tile {tile} in {source:?}"
         );
+        // A row is a head of a part of it alone: its cells are the nodes,
+        // the table before it shows their columns, and tells whether the
+        // row is its head, as the tile does with the row whole.
+        let row = nodes
+            .path
+            .iter()
+            .position(|head| matches!(head.shell.kind, Kind::TableRow { .. }));
+        assert!(
+            whole
+                .path
+                .iter()
+                .all(|head| !matches!(head.shell.kind, Kind::TableRow { .. })),
+            "a row around tile {tile} in {source:?}"
+        );
+        if let Some(at) = row {
+            let table = &nodes.path[at - 1];
+            let Kind::Table { columns, .. } = &table.shell.kind else {
+                panic!("expected a table around a row in {source:?}");
+            };
+            assert!(columns.len() <= nodes.nodes.len(), "columns in {source:?}");
+            assert_eq!(
+                table.slot == 0,
+                whole.path[at - 1]
+                    .opener
+                    .is_some_and(|opener| opener.head_nodes == 1),
+                "head row of {part:?} of tile {tile} in {source:?}"
+            );
+        }
         // A node starts in the part: one that an identifier line names
         // ends with that line.
         for node in &nodes.nodes {

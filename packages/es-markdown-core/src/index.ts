@@ -12,13 +12,12 @@ export type {
 } from "./session.js";
 export type { Feature } from "./feature.js";
 export type {
-    ContainerHead,
     ContainerOpener,
-    ContainerProps,
     DelimiterMark,
     LeafPiece,
     MarkRole,
     MarkState,
+    NodeHead,
     Partner,
     TileNodes,
     Token,

@@ -2051,13 +2051,23 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
     const held = session.snapshot();
     const paths = [];
     for (let tile = 0; tile < held.tileCount; tile += 1) {
-        paths.push(held.tileNodes(tile).path.map((head) => [head.props, head.opener !== null]));
+        const { bounds, path } = held.tileNodes(tile);
+        paths.push(path.map(({ shell, opener }) => [shell.kind, shell.level ?? null, opener !== null]));
+        // The node of a head holds no node, and spans its share of the tile:
+        // the lines, without the blank line after them.
+        for (const { shell, slot, offset, closed } of path) {
+            assert.deepEqual(
+                [shell.content, shell.span.start, slot, offset, closed],
+                [[], bounds.start, 0, null, null]
+            );
+            assert.ok(shell.span.start < shell.span.end && shell.span.end <= bounds.end);
+        }
     }
     assert.deepEqual(paths, [
-        [[{ kind: "paragraph" }, true]],
-        [[{ kind: "paragraph" }, false]],
-        [[{ kind: "heading", level: 1 }, true]],
-        [[{ kind: "heading", level: 1 }, false]]
+        [["paragraph", null, true]],
+        [["paragraph", null, false]],
+        [["heading", 1, true]],
+        [["heading", 1, false]]
     ]);
     session.close();
 });
@@ -2072,7 +2082,7 @@ test("api: a part of a wide row of a table is read alone and names its part of t
         // A tile is a whole line: the row is one node of it.
         const whole = held.tileNodes(tile);
         assert.deepEqual(
-            whole.path.map((head) => head.props.kind),
+            whole.path.map((head) => head.shell.kind),
             ["table"]
         );
         assert.deepEqual(held.tileNodesIn(tile, whole.bounds), whole);
@@ -2082,7 +2092,8 @@ test("api: a part of a wide row of a table is read alone and names its part of t
             const { bounds, path, nodes } = held.tileNodesIn(tile, { start: at, end: at });
             assert.equal(bounds.start, at);
             const [table, part] = path;
-            parts.push([table.props.columns.length, part?.props ?? null, nodes.length]);
+            const row = part ? [part.shell.kind, table.slot, part.offset] : null;
+            parts.push([table.shell.columns.length, row, nodes.length]);
             tokens.push(...held.tileTokensIn(tile, bounds).map((token) => token.bounds));
             at = bounds.end;
         }
@@ -2097,12 +2108,12 @@ test("api: a part of a wide row of a table is read alone and names its part of t
         assert.throws(() => held.tileTokensIn(tile, { start: -1, end: 0 }), outside);
     }
     assert.deepEqual(parts, [
-        [64, { kind: "tableRow", head: true, column: 0 }, 64],
-        [6, { kind: "tableRow", head: true, column: 64 }, 6],
+        [64, ["tableRow", 0, 0], 64],
+        [6, ["tableRow", 0, 64], 6],
         [0, null, 0],
         [0, null, 0],
-        [64, { kind: "tableRow", head: false, column: 0 }, 64],
-        [6, { kind: "tableRow", head: false, column: 64 }, 6]
+        [64, ["tableRow", 1, 0], 64],
+        [6, ["tableRow", 1, 64], 6]
     ]);
     session.close();
 });
@@ -2161,7 +2172,12 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
         assert.equal(nodes.path.length, byteNodes.path.length);
         nodes.path.forEach((head, depth) => {
             heads += 1;
-            assert.deepEqual(head.props, byteNodes.path[depth].props);
+            const other = byteNodes.path[depth];
+            assert.deepEqual(
+                [head.shell.kind, head.slot, head.offset, head.closed],
+                [other.shell.kind, other.slot, other.offset, other.closed]
+            );
+            assert.deepEqual(head.shell.span, convert(other.shell.span));
             if (head.opener) assert.deepEqual(head.opener.bounds, convert(byteNodes.path[depth].opener.bounds));
             const whole = held.containerBounds(tile, depth);
             assert.deepEqual(whole, convert(exact.containerBounds(tile, depth)));

@@ -199,7 +199,12 @@ class SnapshotTest {
                 nodes.path.forEachIndexed { depth, head ->
                     heads += 1
                     val other = byteNodes.path[depth]
-                    assertEquals(other.props, head.props)
+                    assertEquals(other.shell::class, head.shell::class)
+                    assertEquals(convert(other.shell.span), head.shell.span)
+                    assertEquals(
+                        Triple(other.slot, other.offset, other.closed),
+                        Triple(head.slot, head.offset, head.closed),
+                    )
                     assertEquals(other.opener?.let { it.copy(bounds = convert(it.bounds)) }, head.opener)
                     val whole = assertNotNull(held.containerBounds(tile, depth))
                     assertEquals(convert(assertNotNull(exact.containerBounds(tile, depth))), whole)
@@ -267,18 +272,23 @@ class SnapshotTest {
                         read.flatMap { part -> held.tileTokensIn(tile, part.bounds).map { it.bounds } },
                     )
                     read.map { part ->
-                        val table = part.path[0].props as ContainerProps.Table
-                        Triple(table.columns.size, part.path.getOrNull(1)?.props, part.nodes.size)
+                        val table = part.path[0]
+                        val row = part.path.getOrNull(1)?.also { assertIs<TableRow>(it.shell) }
+                        Triple(
+                            (table.shell as Table).columns.size,
+                            row?.let { table.slot to it.offset },
+                            part.nodes.size,
+                        )
                     }
                 }
             assertEquals(
                 listOf(
-                    Triple(64, ContainerProps.TableRow(true, 0), 64),
-                    Triple(6, ContainerProps.TableRow(true, 64), 6),
+                    Triple(64, 0 to 0, 64),
+                    Triple(6, 0 to 64, 6),
                     Triple(0, null, 0),
                     Triple(0, null, 0),
-                    Triple(64, ContainerProps.TableRow(false, 0), 64),
-                    Triple(6, ContainerProps.TableRow(false, 64), 6),
+                    Triple(64, 1 to 0, 64),
+                    Triple(6, 1 to 64, 6),
                 ),
                 parts,
             )
@@ -311,14 +321,32 @@ class SnapshotTest {
         try {
             val paths =
                 (0 until held.tileCount).map { tile ->
-                    held.tileNodes(tile).path.map { it.props to (it.opener != null) }
+                    val nodes = held.tileNodes(tile)
+                    nodes.path.map { head ->
+                        // The node of a head spans its share of the tile, the lines without
+                        // the blank line after them, and tells no more.
+                        assertEquals(nodes.bounds.start, head.shell.span.start)
+                        assertTrue(head.shell.span.start < head.shell.span.end)
+                        assertTrue(head.shell.span.end <= nodes.bounds.end)
+                        assertEquals(
+                            Triple<Int, Int?, Boolean?>(0, null, null),
+                            Triple(head.slot, head.offset, head.closed),
+                        )
+                        val level =
+                            when (val shell = head.shell) {
+                                is Paragraph -> 0.also { assertTrue(shell.content.isEmpty()) }
+                                is Heading -> shell.level.also { assertTrue(shell.content.isEmpty()) }
+                                else -> -1
+                            }
+                        level to (head.opener != null)
+                    }
                 }
             assertEquals(
                 listOf(
-                    listOf(ContainerProps.Paragraph to true),
-                    listOf(ContainerProps.Paragraph to false),
-                    listOf(ContainerProps.Heading(1) to true),
-                    listOf(ContainerProps.Heading(1) to false),
+                    listOf(0 to true),
+                    listOf(0 to false),
+                    listOf(1 to true),
+                    listOf(1 to false),
                 ),
                 paths,
             )

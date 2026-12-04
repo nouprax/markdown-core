@@ -163,7 +163,7 @@ fn blank_text_and_attached_identifiers() {
             panic!("expected a container to own the marker in {source:?}");
         };
         let head = &nodes.path[usize::from(head)];
-        assert!(head.anchor.is_some(), "in {source:?}");
+        assert!(head.shell.anchor.is_some(), "in {source:?}");
     }
 }
 
@@ -901,7 +901,6 @@ fn loose_ends_take_lines_in_and_free_them() {
 /// their own, before the next item).
 #[test]
 fn a_list_is_as_loose_in_each_tile() {
-    use markdown_core::session::ContainerProps;
     let lists = [
         ("- a\n  b\n  c\n\n- d\n", false),
         ("- a\n  b\n  c\n- d\n", true),
@@ -923,7 +922,7 @@ fn a_list_is_as_loose_in_each_tile() {
                     continue;
                 }
                 for head in &nodes.path {
-                    if let ContainerProps::List { tight: found, .. } = head.props {
+                    if let Kind::List { tight: found, .. } = head.shell.kind {
                         assert_eq!(found, tight, "tile {tile} of {source:?}");
                         seen += 1;
                     }

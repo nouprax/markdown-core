@@ -198,40 +198,37 @@ internal object WireDecoder {
             offset = STATUS_OFFSET
             if (u8() == FAILURE) throw failure()
             val bounds = bounds()
-            val path =
+            val heads =
                 list {
-                    ContainerHead(
-                        props = props(),
-                        anchor = optional { string() },
-                        attributes = attributes(),
+                    Head(
+                        slot = count(),
+                        offset = optional { count() },
+                        closed = u8().let { if (it == 0) null else it == 2 },
                         opener = optional { ContainerOpener(bounds(), count()) },
                     )
                 }
             val piece = optional { LeafPiece(bounds(), string()) }
-            // The nodes are the content of the message's document, whose record is the last.
+            // The content of the message's document, whose record is the last: the nodes, and then
+            // the node of each head, in the order of the path.
             while (offset < bytes.size) record()
-            return TileNodes(bounds, path, (nodes[0] as Document).content, piece)
+            val content = (nodes[0] as Document).content
+            val count = content.size - heads.size
+            val path =
+                heads.mapIndexed { place, head ->
+                    NodeHead(content[count + place], head.slot, head.offset, head.closed, head.opener)
+                }
+            return TileNodes(bounds, path, content.take(count), piece)
         }
 
         private fun bounds(): Bounds = Bounds(u32(), u32())
 
-        /** The fields of a container that are not nodes, as its node's record writes them. */
-        private fun props(): ContainerProps =
-            when (u8()) {
-                0 -> ContainerProps.Callout(optional { string() }, optional { bool() })
-                1 -> ContainerProps.List(index(flavors), optional { int() }, optional { index(delimiters) }, bool())
-                2 -> ContainerProps.ListItem(optional { index(statuses) })
-                3 -> ContainerProps.Table(list { index(flows) })
-                4 -> ContainerProps.CodeBlock(optional { string() }, optional { string() }, bool(), bool())
-                5 -> ContainerProps.FormulaBlock
-                6 -> ContainerProps.Footnote(optional { string() })
-                7 -> ContainerProps.DirectiveBlock(string())
-                8 -> ContainerProps.DefinitionList
-                9 -> ContainerProps.Definition(bool(), count())
-                10 -> ContainerProps.Paragraph
-                11 -> ContainerProps.Heading(u8())
-                else -> ContainerProps.TableRow(bool(), count())
-            }
+        /** What a head of a path tells beside its node. */
+        private class Head(
+            val slot: Int,
+            val offset: Int?,
+            val closed: Boolean?,
+            val opener: ContainerOpener?,
+        )
 
         /**
          * A failure's body is its `u32` status code, and for a refused profile

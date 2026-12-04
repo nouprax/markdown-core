@@ -13,7 +13,7 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
-pub use drive::{ContainerHead, ContainerOpener, ContainerProps};
+pub use drive::{ContainerOpener, NodeHead};
 use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
 };

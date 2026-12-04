@@ -9,14 +9,26 @@ import Testing
         let session = try Session("one\ntwo\n\nhead\nmore\n===\n")
         defer { session.close() }
         let held = try session.snapshot()
-        var props: [[ContainerProps]] = []
+        var levels: [[Int]] = []
         var opens: [[Bool]] = []
         for tile in 0..<held.tileCount {
-            let path = try held.nodes(inTile: tile).path
-            props.append(path.map(\.props))
-            opens.append(path.map { $0.opener != nil })
+            let read = try held.nodes(inTile: tile)
+            // The node of a head holds no node, spans its share of the tile,
+            // the lines without the blank line after them, and tells no more.
+            for head in read.path {
+                let span = head.shell.span
+                #expect(span.start == read.bounds.start && span.start < span.end && span.end <= read.bounds.end)
+                #expect(head.slot == 0 && head.offset == nil && head.closed == nil)
+            }
+            levels.append(
+                read.path.map { head in
+                    if let lines = head.shell as? Paragraph { return lines.content.isEmpty ? 0 : -1 }
+                    if let lines = head.shell as? Heading { return lines.content.isEmpty ? Int(lines.level) : -1 }
+                    return -1
+                })
+            opens.append(read.path.map { $0.opener != nil })
         }
-        #expect(props == [[.paragraph], [.paragraph], [.heading(level: 1)], [.heading(level: 1)]])
+        #expect(levels == [[0], [0], [1], [1]])
         #expect(opens == [[true], [false], [true], [false]])
     }
 
@@ -28,7 +40,7 @@ import Testing
         let held = try session.snapshot()
         #expect(held.tileCount == 3)
         var widths: [Int] = []
-        var parts: [ContainerProps?] = []
+        var parts: [[Int]?] = []
         var counts: [Int] = []
         for tile in 0..<held.tileCount {
             // A tile is a whole line: the row is one node of it.
@@ -44,12 +56,12 @@ import Testing
             while place < whole.bounds.end {
                 let part = try held.nodes(inTile: tile, around: Bounds(start: place, end: place))
                 #expect(part.bounds.start == place)
-                guard case .table(let columns) = try #require(part.path.first).props else {
-                    Issue.record("expected a table")
-                    return
-                }
-                widths.append(columns.count)
-                parts.append(part.path.count > 1 ? part.path[1].props : nil)
+                let head = try #require(part.path.first)
+                let table = try #require(head.shell as? Table)
+                widths.append(table.columns.count)
+                let row = part.path.count > 1 ? part.path[1] : nil
+                #expect(row == nil || row?.shell is TableRow)
+                parts.append(row.map { [head.slot, $0.offset ?? -1] })
                 counts.append(part.nodes.count)
                 read += try held.tokens(inTile: tile, around: part.bounds).map(\.bounds)
                 place = part.bounds.end
@@ -60,8 +72,8 @@ import Testing
         #expect(widths == [64, 6, 0, 0, 64, 6])
         #expect(
             parts == [
-                .tableRow(head: true, column: 0), .tableRow(head: true, column: 64), nil, nil,
-                .tableRow(head: false, column: 0), .tableRow(head: false, column: 64),
+                [0, 0], [0, 64], nil, nil,
+                [1, 0], [1, 64],
             ])
         #expect(counts == [64, 6, 0, 0, 64, 6])
     }

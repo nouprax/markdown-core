@@ -325,7 +325,9 @@ private struct Units {
         #expect(nodes.path.count == byteNodes.path.count)
         for (depth, head) in nodes.path.enumerated() {
             let other = byteNodes.path[depth]
-            #expect(head.props == other.props)
+            #expect(type(of: head.shell) == type(of: other.shell))
+            #expect(head.shell.span == convert(other.shell.span))
+            #expect(head.slot == other.slot && head.offset == other.offset && head.closed == other.closed)
             #expect(head.opener?.bounds == other.opener.map { convert($0.bounds) })
             #expect(head.opener?.headNodes == other.opener?.headNodes)
             let whole = try #require(held.containerBounds(inTile: tile, depth: depth))

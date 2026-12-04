@@ -93,76 +93,6 @@ public data class Token(
     public val owner: TokenOwner,
 )
 
-/** The fields of a container's node that are not nodes. */
-public sealed interface ContainerProps {
-    public data class Callout(
-        public val variant: String?,
-        public val collapsed: Boolean?,
-    ) : ContainerProps
-
-    public data class List(
-        public val flavor: ListFlavor,
-        public val start: Long?,
-        public val delimiter: OrderedListDelimiter?,
-        public val tight: Boolean,
-    ) : ContainerProps
-
-    public data class ListItem(
-        public val status: TaskStatus?,
-    ) : ContainerProps
-
-    /**
-     * [columns] are the alignments of the columns that the tile has cells
-     * in: each column of the table, but in a tile that holds no whole row of
-     * it. A part of one row is in the columns from [TableRow.column] on.
-     */
-    public data class Table(
-        public val columns: kotlin.collections.List<Flow>,
-    ) : ContainerProps
-
-    /**
-     * A row of a table that is in more than one tile: [head] tells the head
-     * row, and [column] the column of its first cell in the tile.
-     */
-    public data class TableRow(
-        public val head: Boolean,
-        public val column: Int,
-    ) : ContainerProps
-
-    public data class CodeBlock(
-        public val info: String?,
-        public val language: String?,
-        public val fenced: Boolean,
-        public val closed: Boolean,
-    ) : ContainerProps
-
-    public data object FormulaBlock : ContainerProps
-
-    public data class Footnote(
-        public val label: String?,
-    ) : ContainerProps
-
-    public data class DirectiveBlock(
-        public val name: String,
-    ) : ContainerProps
-
-    public data object DefinitionList : ContainerProps
-
-    /** One `: ` of a definition: [bodyIndex] is its place among them. */
-    public data class Definition(
-        public val compact: Boolean,
-        public val bodyIndex: Int,
-    ) : ContainerProps
-
-    /** A paragraph of more than one tile: the tile holds lines of it. */
-    public data object Paragraph : ContainerProps
-
-    /** A setext heading of more than one tile: the tile holds lines of it. */
-    public data class Heading(
-        public val level: Int,
-    ) : ContainerProps
-}
-
 /**
  * The start of a container, in the tile that holds it: [bounds] runs from the
  * start of the container to its first content in the tile, and [headNodes] of
@@ -175,13 +105,28 @@ public data class ContainerOpener(
 )
 
 /**
- * A container that reaches past one tile, as that tile sees it. [opener] is
- * present in the tile the container starts in.
+ * A node that reaches past what was read of a tile, as that read sees it: a
+ * container that holds nodes of the read, or a node of the tile that the read
+ * is a part of.
+ *
+ * [shell] is the node, with its fields and none of the nodes it holds; its
+ * span is its share of what was read, and the whole of it is asked for
+ * ([Snapshot.containerBounds]). [slot] tells which of the lists of nodes that
+ * [shell] holds takes what the read has of it after the nodes of its head
+ * ([ContainerOpener.headNodes]): the title of a callout, the head of a table,
+ * the label of a directive and the term of a definition are `0` and the
+ * content after them `1`, each `: ` of a definition is one more, and a node
+ * that holds one list has `0`. [offset] tells how many nodes of that list are
+ * before the read, where the node counts them: the column of the first cell,
+ * in a row of a table. [closed] tells whether the fence that closes the node
+ * is there, where a fence does: a fenced code block, a formula block, a
+ * directive. [opener] is present in the read that the node starts in.
  */
-public data class ContainerHead(
-    public val props: ContainerProps,
-    public val anchor: String?,
-    public val attributes: Attributes,
+public data class NodeHead(
+    public val shell: Markup,
+    public val slot: Int,
+    public val offset: Int?,
+    public val closed: Boolean?,
     public val opener: ContainerOpener?,
 )
 
@@ -195,8 +140,10 @@ public data class LeafPiece(
 )
 
 /**
- * What one tile adds to the document: the containers that reach past the tile
- * ([path], outermost first, each one in the one before it), its complete
+ * What one tile, or a part of one, adds to the document: the nodes that reach
+ * past what was read ([path], outermost first, each one in the one before it:
+ * the containers of the tile, and after them each node of the tile that a
+ * part of it is inside), its complete
  * [nodes] in source order, and the share the tile holds of a fenced block
  * ([piece]). The nodes are, for each container of the path that starts here,
  * the nodes of its head ([ContainerOpener.headNodes]), and then the nodes in
@@ -205,7 +152,7 @@ public data class LeafPiece(
  */
 public data class TileNodes(
     public val bounds: Bounds,
-    public val path: kotlin.collections.List<ContainerHead>,
+    public val path: kotlin.collections.List<NodeHead>,
     public val nodes: kotlin.collections.List<Markup>,
     public val piece: LeafPiece?,
 )

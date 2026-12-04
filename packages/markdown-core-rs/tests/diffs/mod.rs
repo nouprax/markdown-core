@@ -2,7 +2,7 @@
 //! (`docs/architecture/editor-integration.md` A2.1).
 
 use markdown_core::ast::{Bounds, Kind, Node};
-use markdown_core::session::{Class, ContainerProps, EditDiff, Snapshot, TokenOwner};
+use markdown_core::session::{Class, EditDiff, Snapshot, TokenOwner};
 
 /// Where a container head starts, when it does in the tile: the span of
 /// its opener, and how much nodes are of its head.
@@ -10,9 +10,12 @@ type Place = Option<(Bounds, u32)>;
 
 /// What a container head shows a tile inside it.
 type Head = (
-    ContainerProps,
+    Kind,
     Option<String>,
     markdown_core::ast::Attributes,
+    u32,
+    Option<u32>,
+    Option<bool>,
 );
 
 /// What a tile reads as, with offsets from its start.
@@ -68,9 +71,12 @@ fn look(snapshot: &Snapshot, tile: usize) -> Look {
             .iter()
             .map(|head| {
                 (
-                    head.props.clone(),
-                    head.anchor.clone(),
-                    head.attributes.clone(),
+                    head.shell.kind.clone(),
+                    head.shell.anchor.clone(),
+                    head.shell.attributes.clone(),
+                    head.slot,
+                    head.offset,
+                    head.closed,
                 )
             })
             .collect(),
