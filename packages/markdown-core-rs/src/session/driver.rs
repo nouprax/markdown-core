@@ -277,7 +277,7 @@ pub(crate) fn commit_transaction(
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
 
-    let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
+    let mut pieces: Vec<BlockPiece> = Vec::new();
     let mut cur_new_pos = 0usize;
     let mut old_idx = 0usize;
     let mut win_cursor = 0usize;
@@ -417,7 +417,7 @@ pub(crate) fn commit_transaction(
         }
 
         if !lead_reused.is_empty() {
-            pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
+            pieces.push(BlockPiece::Records(lead_reused));
         }
 
         let left_key = last_piece_order_key(&pieces).or_else(|| {
@@ -560,12 +560,12 @@ pub(crate) fn commit_transaction(
 
         if !held_tiles.is_empty() {
             let slot_idx = pieces.len();
-            pieces.push(Arc::new(BlockPiece::Records(Vec::new())));
+            pieces.push(BlockPiece::Records(Vec::new()));
             held_batches.push((slot_idx, held_tiles));
         }
 
         if !tail_reused.is_empty() {
-            pieces.push(Arc::new(BlockPiece::Records(tail_reused)));
+            pieces.push(BlockPiece::Records(tail_reused));
         }
     }
 
@@ -704,7 +704,7 @@ pub(crate) fn commit_transaction(
                 cached_stats,
             }));
         }
-        pieces[piece_idx] = Arc::new(BlockPiece::Records(built_recs));
+        pieces[piece_idx] = BlockPiece::Records(built_recs);
     }
 
     let mut tree = BlockTree::assemble(pieces);
@@ -878,15 +878,15 @@ fn events_equal(left: &[Event], right: &[Event]) -> bool {
     true
 }
 
-fn last_piece_order_key(pieces: &[Arc<BlockPiece>]) -> Option<OrderKey> {
+fn last_piece_order_key(pieces: &[BlockPiece]) -> Option<OrderKey> {
     for piece in pieces.iter().rev() {
-        match piece.as_ref() {
+        match piece {
             BlockPiece::Records(recs) => {
                 if let Some(last) = recs.last() {
                     return Some(last.order_key.clone());
                 }
             }
-            BlockPiece::Leaf(_) | BlockPiece::Node1(_) => return None,
+            BlockPiece::Tiles(_) => return None,
         }
     }
     None
@@ -1073,8 +1073,7 @@ fn filter_probes(
 
 fn piece_bytes(piece: &BlockPiece) -> usize {
     match piece {
-        BlockPiece::Node1(n1) => n1.bytes(),
-        BlockPiece::Leaf(leaf) => leaf.bytes(),
+        BlockPiece::Tiles(tiles) => tiles.stats().bytes,
         BlockPiece::Records(recs) => recs.iter().map(|r| r.tile_bytes).sum(),
     }
 }

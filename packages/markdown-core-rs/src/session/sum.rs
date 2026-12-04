@@ -302,6 +302,17 @@ fn total_in<T: TreeItem>(node: &TreeNode<T>, from: usize, to: usize, sum: T::Sta
     sum
 }
 
+/// The last item of `node`.
+fn last_of<T: TreeItem>(node: &TreeNode<T>) -> &T {
+    let mut node = node;
+    loop {
+        match &node.kids {
+            Kids::Items(items) => return &items[items.len() - 1],
+            Kids::Nodes { list, .. } => node = list[list.len() - 1].as_ref(),
+        }
+    }
+}
+
 /// What a walk does at a subtree or an item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Walk {
@@ -559,6 +570,41 @@ impl<T: TreeItem> SumTree<T> {
                     });
                 }
                 Kids::Nodes { list, .. } => node = list[child].as_ref(),
+            }
+        }
+    }
+
+    /// The item that `order` finds equal, among items in rising order:
+    /// `order` tells how an item stands to the one sought. At each tier
+    /// the last items of the children are compared, so `O(log² n)`.
+    pub fn search(&self, order: impl Fn(&T) -> core::cmp::Ordering) -> Option<Place<'_, T>> {
+        let mut node = self.root.as_ref()?.as_ref();
+        let mut before = T::Stats::default();
+        let mut index = 0usize;
+        loop {
+            match &node.kids {
+                Kids::Items(items) => {
+                    let child =
+                        items.partition_point(|item| order(item) == core::cmp::Ordering::Less);
+                    if child == items.len() || order(&items[child]) != core::cmp::Ordering::Equal {
+                        return None;
+                    }
+                    return Some(Place {
+                        item: &items[child],
+                        index: index + child,
+                        before: before.combine(node.before(child)),
+                    });
+                }
+                Kids::Nodes { list, .. } => {
+                    let child = list
+                        .partition_point(|kid| order(last_of(kid)) == core::cmp::Ordering::Less);
+                    if child == list.len() {
+                        return None;
+                    }
+                    index += node.count_before(child);
+                    before = before.combine(node.before(child));
+                    node = list[child].as_ref();
+                }
             }
         }
     }

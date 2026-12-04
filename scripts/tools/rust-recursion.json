@@ -69,7 +69,8 @@
             "status": "bounded",
             "why": "Dropping a tree node drops its children, one tier lower. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
             "functions": [
-                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::text::TextLeaf>>"
+                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::text::TextLeaf>>",
+                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::tree::BlockRecord>>"
             ]
         },
         {
@@ -95,6 +96,18 @@
             "status": "bounded",
             "why": "walk_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
             "functions": ["markdown_core::session::sum::walk_in::"]
+        },
+        {
+            "id": "sum-tree-walk-back",
+            "status": "bounded",
+            "why": "walk_back_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::walk_back_in::"]
+        },
+        {
+            "id": "sum-tree-total",
+            "status": "bounded",
+            "why": "total_in calls itself on the children the ends of the stretch fall in, one tier lower each time. A tree node holds 32 to 64 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 12 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::session::sum::total_in::"]
         }
     ]
 }
