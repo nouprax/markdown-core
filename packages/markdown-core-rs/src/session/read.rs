@@ -415,12 +415,23 @@ impl Reader<'_> {
                 )
             })
         };
+        // A construct is told by its first leaf: how the constructs of a
+        // tile are counted turns on how the tile is cut.
+        let firsts = |list: &[Leaf]| -> Vec<Option<usize>> {
+            let mut seen = std::collections::BTreeMap::new();
+            list.iter()
+                .enumerate()
+                .map(|(index, leaf)| {
+                    (leaf.unit > 0).then(|| *seen.entry(leaf.unit).or_insert(index))
+                })
+                .collect()
+        };
+        let (ones, twos) = (firsts(&left), firsts(&right));
         let leaf = |leaf: &Leaf, base: usize| {
             (
                 leaf.bounds.start - base,
                 leaf.bounds.end - base,
                 leaf.name,
-                leaf.unit,
                 leaf.block,
                 leaf.fence,
                 leaf.frames,
@@ -436,6 +447,7 @@ impl Reader<'_> {
         one.bounds.end - from == two.bounds.end - to
             && share(&one, from) == share(&two, to)
             && left.len() == right.len()
+            && ones == twos
             && left
                 .iter()
                 .zip(&right)

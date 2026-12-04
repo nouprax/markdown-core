@@ -2137,6 +2137,23 @@ fn a_line_is_cut_in_no_attributes_that_could_end_it() {
     diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
+/// A tile that is cut in other pieces and reads the same is as it was:
+/// how its constructs are counted turns on its cuts, and is no part of
+/// what it reads as.
+#[test]
+fn a_tile_cut_in_other_pieces_that_reads_the_same_is_not_told() {
+    let source = "1.  b || d \\| e | f |\n:   Def\n";
+    let mut session = open(source, DialectProfile::core(), true);
+    let before = session.snapshot();
+    let at = source.find(':').expect("a marker") + 1;
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(at, at, "*")])
+        .expect("insert");
+    assert_ne!(before.piece_count(), after.piece_count());
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
 /// What is read for one edit can end where another edit ends: the tile
 /// that the other edit is in is read again too.
 #[test]
