@@ -223,10 +223,12 @@ fn start(tokenizer: &mut Tokenizer, line: bool) -> State {
     if tokenizer.has_feature(crate::session::profile::Feature::Attributes)
         && tokenizer.current == Some(b'{')
     {
+        let start = tokenizer.point.index;
         tokenizer.enter(Name::Attributes);
         tokenizer.enter(Name::AttributesMarker);
         tokenizer.consume();
         tokenizer.exit(Name::AttributesMarker);
+        tokenizer.opened_as(start, start + 1);
         State::Next(StateName::Attributes(Step::Between { eol: line, line }))
     } else {
         State::Nok
@@ -270,7 +272,7 @@ fn between(tokenizer: &mut Tokenizer, eol: bool, line: bool) -> State {
             State::Next(StateName::Attributes(Step::Marked { first: true, line }))
         }
         byte if name_byte(byte) => State::Redo(StateName::Attributes(Step::NameStart { line })),
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -302,7 +304,7 @@ fn marked(tokenizer: &mut Tokenizer, first: bool, line: bool) -> State {
         tokenizer.consume();
         State::Next(StateName::Attributes(Step::Marked { first: false, line }))
     } else if first {
-        State::Nok
+        tokenizer.stop()
     } else {
         let name = tokenizer.events[tokenizer.events.len() - 1].name;
         tokenizer.exit(name);
@@ -344,7 +346,7 @@ fn name_inside(tokenizer: &mut Tokenizer, line: bool) -> State {
         tokenizer.exit(Name::AttributeRecord);
         State::Redo(StateName::Attributes(Step::Between { eol: line, line }))
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 
@@ -379,8 +381,8 @@ fn value_start(tokenizer: &mut Tokenizer, line: bool) -> State {
 /// ```
 fn quoted(tokenizer: &mut Tokenizer, quote: u8, line: bool) -> State {
     match tokenizer.current {
-        None => State::Nok,
-        Some(b'\n') if line => State::Nok,
+        None => tokenizer.stop(),
+        Some(b'\n') if line => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();

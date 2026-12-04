@@ -45,7 +45,7 @@
 
 use crate::choice::Starts;
 use crate::construct::{autolink, html_text, raw_text};
-use crate::event::{Event, Kind, Name, Point};
+use crate::event::{Event, Inline, Kind, Name, Point, Role};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{Label, LabelKind, Shut, Tokenizer};
 use crate::util::char::{after_index, before_index};
@@ -428,8 +428,13 @@ pub fn sections(
         }
         let exit = exit_of(events, index);
         match events[index].name {
-            Name::Data => {
+            name if name.role() == Role::Inline(Inline::Data) => {
                 let first = events[index].point.index;
+                // A backslash that escapes none is a marker of its own
+                // before the data.
+                let slash = index > 0
+                    && events[index - 1].name == Name::MarkerLiteral
+                    && bytes[first - 1] == b'\\';
                 let from = resume.take().unwrap_or(first);
                 let to = events[exit].point.index;
                 for at in from..to {
@@ -446,7 +451,8 @@ pub fn sections(
                         // A space after a backslash is content (a nonbreaking
                         // space in Pandoc); a tab is not.
                         b'\t' => {}
-                        b' ' if at == first || bytes[at - 1] != b'\\' => {}
+                        b' ' if at == first && !slash => {}
+                        b' ' if at > first && bytes[at - 1] != b'\\' => {}
                         byte => {
                             if byte == b']' && depth > 0 {
                                 depth -= 1;
@@ -564,7 +570,7 @@ fn held(
                             | Name::FootnoteCallLabel
                     )
                     || end.kind != Kind::Enter
-                    || end.name != Name::Data
+                    || end.name.role() != Role::Inline(Inline::Data)
                     || end.point.index != item.byte
                     || bytes.get(item.byte) != Some(&b']')
                 {
@@ -796,13 +802,13 @@ fn place(tokenizer: &mut Tokenizer, inserts: &[(Cursor, Vec<Event>)], nested: &[
             );
             list.push(Event {
                 kind: Kind::Enter,
-                name: Name::Data,
+                name: enter.name,
                 point: from,
                 link: None,
             });
             list.push(Event {
                 kind: Kind::Exit,
-                name: Name::Data,
+                name: enter.name,
                 point: point.clone(),
                 link: None,
             });
@@ -812,7 +818,7 @@ fn place(tokenizer: &mut Tokenizer, inserts: &[(Cursor, Vec<Event>)], nested: &[
         }
         list.push(Event {
             kind: Kind::Enter,
-            name: Name::Data,
+            name: enter.name,
             point: from,
             link: None,
         });

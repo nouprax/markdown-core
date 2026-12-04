@@ -557,9 +557,9 @@ fn shriek(tokenizer: &mut Tokenizer, index: usize) {
         Name::LabelImageMarker,
         "expected its `!`"
     );
-    events[enter].name = Name::Data;
+    events[enter].name = Name::MarkerLiteral;
     events[enter + 1].kind = Kind::Exit;
-    events[enter + 1].name = Name::Data;
+    events[enter + 1].name = Name::MarkerLiteral;
     events[enter + 1].point = events[enter + 2].point.clone();
     events[enter + 2].kind = Kind::Enter;
     events[enter + 2].name = Name::LabelLink;
@@ -726,15 +726,14 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
     // The `(` of a resource and the `{` of the attributes of a span go
     // with the `]`.
     let opens = matches!(tokenizer.parse_state.bytes.get(byte + 1), Some(b'(' | b'{'));
-    let (from, to) = start_bounds(&tokenizer.events, &start);
     // The markers of the title of a resource that did not form have the
     // state of its `(`.
     let quotes = core::mem::take(&mut tokenizer.labels.quotes);
     let quotes = quotes
         .into_iter()
         .filter(|at| resource && missed.is_some() && *at > byte);
-    if missed.is_some_and(|missed| missed.miss == Miss::Exhausted) {
-        tokenizer.mark(from, to, Name::MarkerUnclosed);
+    let unclosed = missed.is_some_and(|missed| missed.miss == Miss::Exhausted);
+    if unclosed {
         tokenizer.mark(
             byte,
             byte + 1 + usize::from(opens),
@@ -744,7 +743,6 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
             tokenizer.mark(at, at + 1, Name::MarkerUnclosedInner);
         }
     } else {
-        tokenizer.mark(from, to, Name::MarkerUnresolvedOpen);
         tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
         if resource && missed.is_some() {
             tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
@@ -758,7 +756,16 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
         end,
         byte,
     });
-    tokenizer.labels.loose.push(start);
+    // The start is behind: what it is goes with it, to where the labels
+    // are resolved.
+    tokenizer.labels.loose.push((
+        start,
+        if unclosed {
+            Name::MarkerUnclosed
+        } else {
+            Name::MarkerUnresolvedOpen
+        },
+    ));
     State::Nok
 }
 
@@ -776,6 +783,7 @@ fn resource_start(tokenizer: &mut Tokenizer) -> State {
             tokenizer.enter(Name::ResourceMarker);
             tokenizer.consume();
             tokenizer.exit(Name::ResourceMarker);
+            tokenizer.opened();
             State::Next(StateName::LabelEnd(Step::ResourceBefore))
         }
         _ => unreachable!("expected `(`"),
@@ -905,7 +913,7 @@ fn resource_end(tokenizer: &mut Tokenizer) -> State {
             tokenizer.exit(Name::Resource);
             State::Ok
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -998,7 +1006,7 @@ fn reference_collapsed_open(tokenizer: &mut Tokenizer) -> State {
             tokenizer.exit(Name::Reference);
             State::Ok
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -1011,13 +1019,17 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut labels = tokenizer.labels.pairs.split_off(0);
     let dropped = settle(tokenizer, &mut labels);
     insert_labels(tokenizer, &labels);
-    mark_as_data(tokenizer, &dropped, Some(Name::MarkerUnresolvedOpen));
+    for start in &dropped {
+        mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen);
+    }
     // Handle loose starts: one that no `]` followed is unclosed, and what
     // one that a `]` followed is was recorded at that `]`.
-    let starts = tokenizer.labels.starts.split_off(0);
-    mark_as_data(tokenizer, &starts, Some(Name::MarkerUnclosed));
-    let starts = tokenizer.labels.loose.split_off(0);
-    mark_as_data(tokenizer, &starts, None);
+    for start in tokenizer.labels.starts.split_off(0) {
+        mark_as_text(tokenizer, &start, Name::MarkerUnclosed);
+    }
+    for (start, name) in tokenizer.labels.loose.split_off(0) {
+        mark_as_text(tokenizer, &start, name);
+    }
     tokenizer.labels.shut.clear();
 
     tokenizer.map.consume(&mut tokenizer.events);
@@ -1115,13 +1127,13 @@ fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label]) {
             let mark = vec![
                 Event {
                     kind: Kind::Enter,
-                    name: Name::Data,
+                    name: Name::MarkerLiteral,
                     point: tokenizer.events[label.start.0].point.clone(),
                     link: None,
                 },
                 Event {
                     kind: Kind::Exit,
-                    name: Name::Data,
+                    name: Name::MarkerLiteral,
                     point: tokenizer.events[label.start.0 + 2].point.clone(),
                     link: None,
                 },
@@ -1248,67 +1260,49 @@ fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
     (events[start.start.0].point.index, events[exit].point.index)
 }
 
-/// Remove loose label starts, which are markers with the state `state`
-/// where that was not recorded before.
-fn mark_as_data(tokenizer: &mut Tokenizer, events: &[LabelStart], state: Option<Name>) {
-    let mut index = 0;
-
-    while index < events.len() {
-        if let Some(name) = state {
-            let (from, to) = start_bounds(&tokenizer.events, &events[index]);
-            let name = if tokenizer.parse_state.bytes[from] == b']' {
-                Name::MarkerUnresolvedClose
-            } else {
-                name
-            };
-            tokenizer.mark(from, to, name);
-        }
-        let data_enter_index = events[index].start.0;
-        let data_exit_index = events[index].start.1;
-        // The caret of a footnote start is text, where it may be attention.
-        let caret = tokenizer.events[data_enter_index].name == Name::FootnoteCallLabel;
-        let data_end = if caret {
-            data_exit_index - 2
-        } else {
-            data_exit_index
-        };
-        let mut list = vec![
-            Event {
-                kind: Kind::Enter,
-                name: Name::Data,
-                point: tokenizer.events[data_enter_index].point.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Exit,
-                name: Name::Data,
-                point: tokenizer.events[data_end].point.clone(),
-                link: None,
-            },
-        ];
-        if caret {
-            list.push(Event {
-                kind: Kind::Enter,
-                name: Name::AttentionSequence,
-                point: tokenizer.events[data_exit_index - 2].point.clone(),
-                link: None,
-            });
-            list.push(Event {
-                kind: Kind::Exit,
-                name: Name::AttentionSequence,
-                point: tokenizer.events[data_exit_index].point.clone(),
-                link: None,
-            });
-        }
-
-        tokenizer.map.add(
-            data_enter_index,
-            data_exit_index - data_enter_index + 1,
-            list,
-        );
-
-        index += 1;
+/// Make the loose label start `start` text: a marker named `name`, which
+/// tells what it could have been.
+fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
+    let (from, _) = start_bounds(&tokenizer.events, start);
+    let name = if tokenizer.parse_state.bytes[from] == b']' {
+        Name::MarkerUnresolvedClose
+    } else {
+        name
+    };
+    let enter = start.start.0;
+    let exit = start.start.1;
+    // The caret of a footnote start is text, where it may be attention.
+    let caret = tokenizer.events[enter].name == Name::FootnoteCallLabel;
+    let end = if caret { exit - 2 } else { exit };
+    let mut list = vec![
+        Event {
+            kind: Kind::Enter,
+            name,
+            point: tokenizer.events[enter].point.clone(),
+            link: None,
+        },
+        Event {
+            kind: Kind::Exit,
+            name,
+            point: tokenizer.events[end].point.clone(),
+            link: None,
+        },
+    ];
+    if caret {
+        list.push(Event {
+            kind: Kind::Enter,
+            name: Name::AttentionSequence,
+            point: tokenizer.events[exit - 2].point.clone(),
+            link: None,
+        });
+        list.push(Event {
+            kind: Kind::Exit,
+            name: Name::AttentionSequence,
+            point: tokenizer.events[exit].point.clone(),
+            link: None,
+        });
     }
+    tokenizer.map.add(enter, exit - enter + 1, list);
 }
 
 /// Steps of this construct.

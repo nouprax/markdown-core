@@ -144,6 +144,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
         tokenizer.enter(Name::AutolinkMarker);
         tokenizer.consume();
         tokenizer.exit(Name::AutolinkMarker);
+        tokenizer.opened();
         tokenizer.enter(Name::AutolinkProtocol);
         State::Next(StateName::Autolink(Step::Open))
     } else {
@@ -237,7 +238,7 @@ fn url_inside(tokenizer: &mut Tokenizer) -> State {
             )))
         }
         // ASCII control, space, or `<`.
-        None | Some(b'\0'..=0x1F | b' ' | b'<' | 0x7F) => State::Nok,
+        None | Some(b'\0'..=0x1F | b' ' | b'<' | 0x7F) => tokenizer.stop(),
         Some(_) => {
             tokenizer.consume();
             State::Next(StateName::Autolink(Step::UrlInside))
@@ -289,7 +290,7 @@ fn email_atext(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::Autolink(Step::EmailAtext))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -305,7 +306,7 @@ fn email_at_mark_or_dot(tokenizer: &mut Tokenizer) -> State {
         Some(b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z') => {
             State::Redo(StateName::Autolink(Step::EmailValue { size: 0 }))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -359,7 +360,7 @@ fn email_value(tokenizer: &mut Tokenizer, size: usize) -> State {
             tokenizer.consume();
             State::Next(name)
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 

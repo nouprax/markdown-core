@@ -53,10 +53,17 @@
 
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::space_or_tab;
-use crate::event::Name;
+use crate::event::{Event, Kind, Name, Point};
+use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::constant::HTML_CDATA_PREFIX;
+
+/// The size of the `<!--` of a comment.
+const HTML_COMMENT_OPEN_SIZE: usize = 4;
+
+/// The size of the `-->` of a comment.
+const HTML_COMMENT_CLOSE_SIZE: usize = 3;
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Bytes(b"<");
@@ -72,6 +79,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
         tokenizer.enter(Name::HtmlText);
         tokenizer.enter(Name::HtmlTextData);
         tokenizer.consume();
+        tokenizer.opened();
         State::Next(StateName::HtmlText(Step::Open))
     } else {
         State::Nok
@@ -107,7 +115,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::TagOpen))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -136,7 +144,7 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::CdataOpenInside { size: 0 }))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -150,9 +158,11 @@ fn comment_open_inside(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'-') => {
             tokenizer.consume();
+            // The opener of a comment is all of `<!--`.
+            tokenizer.opened();
             State::Next(StateName::HtmlText(Step::CommentEnd))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -164,7 +174,7 @@ fn comment_open_inside(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn comment(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlText(Step::Comment)), State::Nok);
             State::Redo(StateName::HtmlText(Step::LineEndingBefore))
@@ -227,7 +237,7 @@ fn cdata_open_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
             }))
         }
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 
@@ -239,7 +249,7 @@ fn cdata_open_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn cdata(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlText(Step::Cdata)), State::Nok);
             State::Redo(StateName::HtmlText(Step::LineEndingBefore))
@@ -316,7 +326,7 @@ fn declaration(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn instruction(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.attempt(
                 State::Next(StateName::HtmlText(Step::Instruction)),
@@ -361,7 +371,7 @@ fn tag_close_start(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::TagClose))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -421,7 +431,7 @@ fn tag_open(tokenizer: &mut Tokenizer) -> State {
         Some(b'\t' | b'\n' | b' ' | b'/' | b'>') => {
             State::Redo(StateName::HtmlText(Step::TagOpenBetween))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -511,7 +521,7 @@ fn tag_open_attribute_name_after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn tag_open_attribute_value_before(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'<' | b'=' | b'>' | b'`') => State::Nok,
+        None | Some(b'<' | b'=' | b'>' | b'`') => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.attempt(
                 State::Next(StateName::HtmlText(Step::TagOpenAttributeValueBefore)),
@@ -549,7 +559,7 @@ fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer, marker: u8) -> Sta
         State::Next(StateName::HtmlText(Step::TagOpenAttributeValueQuotedAfter))
     } else {
         match tokenizer.current {
-            None => State::Nok,
+            None => tokenizer.stop(),
             Some(b'\n') => {
                 tokenizer.attempt(
                     State::Next(StateName::HtmlText(Step::TagOpenAttributeValueQuoted {
@@ -577,7 +587,7 @@ fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer, marker: u8) -> Sta
 /// ```
 fn tag_open_attribute_value_unquoted(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'"' | b'\'' | b'<' | b'=' | b'`') => State::Nok,
+        None | Some(b'"' | b'\'' | b'<' | b'=' | b'`') => tokenizer.stop(),
         // `/` may be in an unquoted value (CommonMark 6.6).
         Some(b'\t' | b'\n' | b' ' | b'>') => State::Redo(StateName::HtmlText(Step::TagOpenBetween)),
         Some(_) => {
@@ -599,7 +609,7 @@ fn tag_open_attribute_value_quoted_after(tokenizer: &mut Tokenizer) -> State {
         Some(b'\t' | b'\n' | b' ' | b'/' | b'>') => {
             State::Redo(StateName::HtmlText(Step::TagOpenBetween))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -614,11 +624,79 @@ fn end(tokenizer: &mut Tokenizer) -> State {
         Some(b'>') => {
             tokenizer.consume();
             tokenizer.exit(Name::HtmlTextData);
+            sequences(tokenizer);
             tokenizer.exit(Name::HtmlText);
             State::Ok
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
+}
+
+/// Where comments are a feature, the `<!--` and the `-->` (the `>` or
+/// `->` of an empty one) of the HTML that ends here, when it is a comment,
+/// are its sequences, and what is between them its data.
+fn sequences(tokenizer: &mut Tokenizer) {
+    if !tokenizer.has_feature(Feature::Comments) {
+        return;
+    }
+    let bytes = tokenizer.parse_state.bytes;
+    let mut first = tokenizer.events.len() - 2;
+    while tokenizer.events[first - 1].name != Name::HtmlText {
+        first -= 1;
+    }
+    let start = tokenizer.events[first].point.index;
+    let end = tokenizer.point.index;
+    if !bytes[start..end].starts_with(b"<!--") {
+        return;
+    }
+    let open = start + HTML_COMMENT_OPEN_SIZE;
+    let close = open.max(end - HTML_COMMENT_CLOSE_SIZE);
+    let last = tokenizer.events.len() - 2;
+    let part = |name: Name, from: &Point, to: &Point| {
+        [
+            Event {
+                kind: Kind::Enter,
+                name,
+                point: from.clone(),
+                link: None,
+            },
+            Event {
+                kind: Kind::Exit,
+                name,
+                point: to.clone(),
+                link: None,
+            },
+        ]
+    };
+    let head = tokenizer.events[first].point.clone();
+    let opened = head.shift_to(bytes, open);
+    let head_end = tokenizer.events[first + 1].point.clone();
+    let tail = tokenizer.events[last].point.clone();
+    debug_assert!(tail.index <= close, "expected the closer on one line");
+    let closes = if tail.index < close {
+        tail.shift_to(bytes, close)
+    } else {
+        tail.clone()
+    };
+    let tail_end = tokenizer.events[last + 1].point.clone();
+    let mut events = Vec::with_capacity(tokenizer.events.len() - first + 4);
+    events.extend(part(Name::HtmlCommentSequence, &head, &opened));
+    if first == last {
+        if open < close {
+            events.extend(part(Name::HtmlTextData, &opened, &closes));
+        }
+    } else {
+        if open < head_end.index {
+            events.extend(part(Name::HtmlTextData, &opened, &head_end));
+        }
+        events.extend(tokenizer.events[first + 2..last].iter().cloned());
+        if tail.index < close {
+            events.extend(part(Name::HtmlTextData, &tail, &closes));
+        }
+    }
+    events.extend(part(Name::HtmlCommentSequence, &closes, &tail_end));
+    tokenizer.events.truncate(first);
+    tokenizer.events.extend(events);
 }
 
 /// At eol.

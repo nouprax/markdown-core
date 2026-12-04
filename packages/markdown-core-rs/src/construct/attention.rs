@@ -403,26 +403,24 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         }
     }
 
-    // Mark remaining sequences as data: those taken out have no markers
-    // left.
+    // The remaining sequences are text, and each says what it could have
+    // been: those taken out have no markers left.
     // A sequence that could open is unclosed: the end of the text stopped
     // it. One that could only close found no partner, and one that could
     // do neither is literal.
     for sequence in sequences.iter().filter(|sequence| sequence.size > 0) {
-        let state = if sequence.open {
+        let state = if !rule_enabled(tokenizer, sequence.rule) {
+            // A sequence of a feature that is off is text, and no marker.
+            Name::Data
+        } else if sequence.open {
             Name::MarkerUnclosed
         } else if sequence.close {
             Name::MarkerUnmatched
         } else {
             Name::MarkerLiteral
         };
-        tokenizer.mark(
-            tokenizer.events[sequence.index].point.index,
-            tokenizer.events[sequence.index + 1].point.index,
-            state,
-        );
-        tokenizer.events[sequence.index].name = Name::Data;
-        tokenizer.events[sequence.index + 1].name = Name::Data;
+        tokenizer.events[sequence.index].name = state;
+        tokenizer.events[sequence.index + 1].name = state;
     }
 
     tokenizer.map.consume(&mut tokenizer.events);
@@ -533,9 +531,15 @@ fn spaces(parse_state: &ParseState, events: &[Event], index: usize, lookups: &mu
         Name::Data => {
             let end = events[index + 1].point.index;
             let bytes = &parse_state.bytes[event.point.index..end];
+            // A backslash that escapes none is a marker of its own
+            // before the data.
+            let slash = index > 0
+                && events[index - 1].name == Name::MarkerLiteral
+                && parse_state.bytes[event.point.index - 1] == b'\\';
             usize::from(bytes.iter().enumerate().any(|(at, byte)| match byte {
                 b'\t' | b'\n' => true,
-                b' ' => at == 0 || bytes[at - 1] != b'\\',
+                b' ' if at == 0 => !slash,
+                b' ' => bytes[at - 1] != b'\\',
                 _ => false,
             }))
         }

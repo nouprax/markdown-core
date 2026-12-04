@@ -135,7 +135,7 @@
 //! [html_a]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
 
 use crate::choice::Starts;
-use crate::event::{Event, Kind, Name};
+use crate::event::{Event, Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::{
@@ -604,10 +604,13 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 
 /// Whether a token of `name` is a piece of the text an address is read in.
 fn piece(name: Name) -> bool {
-    matches!(
-        name,
-        Name::Data | Name::CharacterEscape | Name::CharacterReference
-    )
+    data(name) || matches!(name, Name::CharacterEscape | Name::CharacterReference)
+}
+
+/// Whether a token of `name` is data: text that is its bytes, a marker
+/// that is text too.
+fn data(name: Name) -> bool {
+    name.role() == Role::Inline(Inline::Data)
 }
 
 /// A piece of a run of text.
@@ -624,6 +627,8 @@ struct Piece {
     at: usize,
     /// Whether it is data, whose text is its bytes.
     data: bool,
+    /// Its name: outside an address, its bytes keep it.
+    name: Name,
 }
 
 /// Link the addresses in the run of text pieces whose first enter event is
@@ -647,7 +652,7 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
         let end = events[last].point.index;
         let at = text.len();
         match name {
-            Name::Data => text.extend_from_slice(&bytes[start..end]),
+            name if data(name) => text.extend_from_slice(&bytes[start..end]),
             Name::CharacterEscape => text.push(bytes[end - 1]),
             _ => {
                 let value = core::str::from_utf8(&bytes[start..end])
@@ -667,7 +672,8 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
             start,
             end,
             at,
-            data: name == Name::Data,
+            data: data(name),
+            name,
         });
         index = last + 1;
     }
@@ -701,6 +707,8 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
 
     let mut replace = Vec::new();
     let mut cut = 0;
+    // How many addresses are open: a marker in one is its data.
+    let mut open = 0usize;
     let mut point = events[first].point.clone();
 
     for piece in &pieces {
@@ -709,20 +717,26 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
         while cut < cuts.len() && cuts[cut].0 < piece.end {
             let (place, kind, name) = cuts[cut].clone();
             if piece.data && place > at {
+                let part = if open > 0 { Name::Data } else { piece.name };
                 replace.push(Event {
                     kind: Kind::Enter,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
                 point = point.shift_to(bytes, place);
                 replace.push(Event {
                     kind: Kind::Exit,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
                 at = place;
+            }
+            if kind == Kind::Enter {
+                open += 1;
+            } else {
+                open -= 1;
             }
             replace.push(Event {
                 kind,
@@ -735,13 +749,16 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
 
         if piece.data {
             if at < piece.end {
+                let part = if open > 0 { Name::Data } else { piece.name };
                 replace.push(Event {
                     kind: Kind::Enter,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
-                replace.push(events[piece.last].clone());
+                let mut exit = events[piece.last].clone();
+                exit.name = part;
+                replace.push(exit);
             }
         } else {
             replace.extend_from_slice(&events[piece.first..=piece.last]);

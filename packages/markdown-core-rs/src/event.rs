@@ -1474,6 +1474,24 @@ pub enum Name {
     ///       ^^ ^^
     /// ```
     CommentSequence,
+    /// The sequence that opens or closes an HTML comment, where comments
+    /// are a feature.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`HtmlText`][Name::HtmlText],
+    ///   [`HtmlFlow`][Name::HtmlFlow]
+    /// * **Content model**:
+    ///   void
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a <!--b--> c
+    ///       ^^^^ ^^^
+    /// ```
+    HtmlCommentSequence,
     /// Comment text.
     ///
     /// ## Info
@@ -4187,6 +4205,7 @@ impl Name {
             | Name::TopicText
             | Name::CommentFence
             | Name::CommentSequence
+            | Name::HtmlCommentSequence
             | Name::CommentText
             | Name::Content
             | Name::DefinitionItem
@@ -4300,7 +4319,7 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 101] = [
+pub const VOID_EVENTS: [Name; 102] = [
     Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
@@ -4388,6 +4407,7 @@ pub const VOID_EVENTS: [Name; 101] = [
     Name::TopicMarker,
     Name::TopicText,
     Name::CommentSequence,
+    Name::HtmlCommentSequence,
     Name::CommentText,
     Name::ReferenceMarker,
     Name::ResourceMarker,
@@ -4519,6 +4539,7 @@ impl Name {
             | Name::CrossLinkSeparator
             | Name::TopicMarker
             | Name::CommentSequence
+            | Name::HtmlCommentSequence
             | Name::ReferenceMarker
             | Name::ResourceMarker
             | Name::ResourceTitleMarker

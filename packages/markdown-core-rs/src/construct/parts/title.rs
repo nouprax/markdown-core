@@ -91,7 +91,7 @@ fn start(tokenizer: &mut Tokenizer, names: Names) -> State {
 /// ```
 fn rerun(tokenizer: &mut Tokenizer, names: Names) -> State {
     match tokenizer.mark {
-        0 => State::Nok,
+        0 => tokenizer.stop(),
         stop => State::Redo(StateName::Title(Step::Open(names, stop))),
     }
 }
@@ -119,7 +119,7 @@ fn open(tokenizer: &mut Tokenizer, names: Names, stop: usize) -> State {
                 stop,
             })))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -200,7 +200,7 @@ fn at_break(tokenizer: &mut Tokenizer, mut title: Title) -> State {
 /// The title fails: leave the escaped closing markers read for [`rerun`].
 fn fail(tokenizer: &mut Tokenizer, title: Title) -> State {
     tokenizer.mark = title.escapes;
-    State::Nok
+    tokenizer.stop()
 }
 
 /// In title, after whitespace.

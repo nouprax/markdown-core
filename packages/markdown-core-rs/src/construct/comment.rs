@@ -84,6 +84,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'%') {
         tokenizer.consume();
         tokenizer.exit(Name::CommentSequence);
+        tokenizer.opened();
         State::Next(StateName::Comment(Step::Between))
     } else {
         State::Nok
@@ -98,7 +99,8 @@ fn open(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        // The text ended with the comment open.
+        None => tokenizer.exhaust(),
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();

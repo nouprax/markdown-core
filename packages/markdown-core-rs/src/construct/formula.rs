@@ -45,9 +45,9 @@ use crate::choice::Starts;
 use crate::construct::parts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::raw_flow::Fence;
-use crate::event::{Kind, Name};
+use crate::event::{Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::{FlowState, Tokenizer};
+use crate::tokenizer::{FlowState, Miss, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes a formula can start at.
@@ -184,7 +184,7 @@ fn dollars(tokenizer: &Tokenizer) -> usize {
     let mut index = events.len();
     while index >= 2
         && events[index - 1].kind == Kind::Exit
-        && events[index - 1].name == Name::Data
+        && events[index - 1].name.role() == Role::Inline(Inline::Data)
         && events[index - 1].point.index == start
         && events[index - 2].kind == Kind::Enter
     {
@@ -210,15 +210,22 @@ fn dollar(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'$') {
         tokenizer.consume();
         tokenizer.exit(Name::FormulaSequence);
+        tokenizer.opened();
         State::Next(StateName::Formula(Step::Body {
             form: Form::Dollars,
             seen: Seen::default(),
             open: false,
         }))
-    } else if tokenizer.current.is_none() || white(tokenizer.current) {
+    } else if tokenizer.current.is_none() {
+        // The `$` is whole, and what it opens before is to come.
+        tokenizer.opened();
+        tokenizer.exhaust()
+    } else if white(tokenizer.current) {
+        // A `$` opens before what is no whitespace.
         State::Nok
     } else {
         tokenizer.exit(Name::FormulaSequence);
+        tokenizer.opened();
         State::Redo(StateName::Formula(Step::Body {
             form: Form::Dollar,
             seen: Seen::default(),
@@ -256,6 +263,7 @@ fn bracket(tokenizer: &mut Tokenizer) -> State {
     };
     tokenizer.consume();
     tokenizer.exit(Name::FormulaSequence);
+    tokenizer.opened();
     State::Next(StateName::Formula(Step::Body {
         form,
         seen: Seen::default(),
@@ -298,8 +306,9 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     }
     match tokenizer.current {
         None => {
-            tokenizer.barren(key(form, seen.tick));
-            State::Nok
+            // The text ended with the formula open.
+            tokenizer.barren(key(form, seen.tick), Miss::Exhausted);
+            tokenizer.exhaust()
         }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);

@@ -36,7 +36,6 @@ use crate::construct::{
     label_start_footnote, label_start_image, label_start_link, label_start_note, parts, raw_text,
     topic,
 };
-use crate::event::{Event, Inline, Kind, Name, Role};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -174,78 +173,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     }
 
     tokenizer.map.consume(&mut tokenizer.events);
-    split_marks(tokenizer);
     None
-}
-
-/// Split the data at the markers recorded in it, so that each marker that
-/// is text is an event of its own, whose name tells what it could have
-/// been. A marker that is not whole in one data event, or is in a literal
-/// autolink, is in a construct that formed over it, and is none.
-fn split_marks(tokenizer: &mut Tokenizer) {
-    let marks = std::mem::take(&mut tokenizer.marks);
-    if marks.is_empty() {
-        return;
-    }
-    let bytes = tokenizer.parse_state.bytes;
-    let mut index = 0;
-    // How many literal autolinks are open: their text is an address.
-    let mut literals = 0usize;
-    while index + 1 < tokenizer.events.len() {
-        let enter = &tokenizer.events[index];
-        if enter.name.role() == Role::Inline(Inline::Literal) {
-            if enter.kind == Kind::Enter {
-                literals += 1;
-            } else {
-                literals -= 1;
-            }
-        }
-        if enter.kind != Kind::Enter || enter.name != Name::Data || literals > 0 {
-            index += 1;
-            continue;
-        }
-        let start = enter.point.index;
-        let end = tokenizer.events[index + 1].point.index;
-        let mut pieces = vec![];
-        let mut point = enter.point.clone();
-        for (&from, &(to, name)) in marks.range(start..end) {
-            if to > end || from < point.index {
-                continue;
-            }
-            if from > point.index {
-                let next = point.shift_to(bytes, from);
-                pieces.push((Name::Data, point, next.clone()));
-                point = next;
-            }
-            let next = point.shift_to(bytes, to);
-            pieces.push((name, point, next.clone()));
-            point = next;
-        }
-        if !pieces.is_empty() {
-            if point.index < end {
-                let last = tokenizer.events[index + 1].point.clone();
-                pieces.push((Name::Data, point, last));
-            }
-            let mut list = Vec::with_capacity(pieces.len() * 2);
-            for (name, from, to) in pieces {
-                list.push(Event {
-                    kind: Kind::Enter,
-                    name,
-                    point: from,
-                    link: None,
-                });
-                list.push(Event {
-                    kind: Kind::Exit,
-                    name,
-                    point: to,
-                    link: None,
-                });
-            }
-            tokenizer.map.add(index, 2, list);
-        }
-        index += 2;
-    }
-    tokenizer.map.consume(&mut tokenizer.events);
 }
 
 /// Steps of this construct.

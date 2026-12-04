@@ -12,6 +12,7 @@ use crate::ast::{
     Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note,
     Placement, Record, Referent, Status,
 };
+use crate::construct::html_flow;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
 use crate::tokenizer::{Container, FlowState};
@@ -618,10 +619,11 @@ impl<'a> Compiler<'a> {
                 self.span(self.lead(index), self.stop(index)),
             ),
             Block::HtmlFlow => {
-                let literal = self.literal_lines(index, Name::HtmlFlowData);
-                let kind = match comment_block_literal(&literal) {
-                    Some(inner) if self.has_comments => Kind::Comment {
-                        literal: inner.to_string(),
+                let literal =
+                    self.literal_lines(index, &[Name::HtmlFlowData, Name::HtmlCommentSequence]);
+                let kind = match html_flow::comment(&literal) {
+                    Some((open, close)) if self.has_comments => Kind::Comment {
+                        literal: literal[open.end..close.start].to_string(),
                     },
                     _ => Kind::HtmlBlock { literal },
                 };
@@ -862,14 +864,14 @@ impl<'a> Compiler<'a> {
         (variant, collapsed, title)
     }
 
-    fn literal_lines(&self, index: usize, data: Name) -> String {
+    fn literal_lines(&self, index: usize, data: &[Name]) -> String {
         let mut literal = String::new();
         let mut line = String::new();
         let mut open = false;
         let mut start = None;
         for child in self.inside(index) {
             let name = self.name(child);
-            if name == data {
+            if data.contains(&name) {
                 line.push_str(&self.value(child));
                 open = true;
             } else if name == Name::LineEnding {
@@ -889,7 +891,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn code_block_indented(&self, index: usize) -> Node {
-        let mut literal = self.literal_lines(index, Name::CodeFlowChunk);
+        let mut literal = self.literal_lines(index, &[Name::CodeFlowChunk]);
         // Blank lines at the end are not the code's.
         while literal.ends_with('\n') {
             let body = &literal[..literal.len() - 1];
@@ -1714,11 +1716,11 @@ impl<'a> Compiler<'a> {
             Inline::Formula => self.formula(index),
             Inline::HtmlText => {
                 let literal = self.merged_literal(index, Name::HtmlTextData);
-                match comment_literal(&literal) {
-                    Some(inner) if self.has_comments => Kind::Comment {
-                        literal: inner.to_string(),
-                    },
-                    _ => Kind::Html { literal },
+                // Its sequences are apart where it is a comment.
+                if self.child(index, Name::HtmlCommentSequence).is_some() {
+                    Kind::Comment { literal }
+                } else {
+                    Kind::Html { literal }
                 }
             }
             Inline::Comment => {
@@ -2448,34 +2450,6 @@ fn dimension(text: &str) -> Option<u32> {
     text.parse::<i32>()
         .ok()
         .and_then(|value| u32::try_from(value).ok())
-}
-
-/// The body of the HTML comment `html`, if it is one: the bytes between
-/// `<!--` and `-->`, where `<!-->` and `<!--->` are empty.
-fn comment_literal(html: &str) -> Option<&str> {
-    let rest = html.strip_prefix("<!--")?;
-    if rest == ">" || rest == "->" {
-        Some("")
-    } else {
-        rest.strip_suffix("-->")
-    }
-}
-
-/// The body of the HTML block `html`, if it holds one comment that its own
-/// `-->` closes, with only whitespace after that closer.
-fn comment_block_literal(html: &str) -> Option<&str> {
-    let html = html.trim_start_matches([' ', '\t']);
-    if !html.starts_with("<!--") {
-        return None;
-    }
-    let close = html[2..].find("-->")? + 2;
-    if !html[close + 3..]
-        .trim_end_matches([' ', '\t', '\n'])
-        .is_empty()
-    {
-        return None;
-    }
-    Some(if close < 4 { "" } else { &html[4..close] })
 }
 
 /// Add text to the pending text.

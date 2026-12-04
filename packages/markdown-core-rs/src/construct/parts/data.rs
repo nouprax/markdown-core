@@ -10,7 +10,7 @@ use crate::choice::List;
 use crate::event::{Kind, Name};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{Miss, Tokenizer};
+use crate::tokenizer::Tokenizer;
 
 fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
     list.choice().marks(byte)
@@ -28,19 +28,16 @@ fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
 ///     ^
 /// ```
 fn start(tokenizer: &mut Tokenizer, list: List) -> State {
-    // At a byte that can start a construct, none did: eat it as data.
+    // At a byte that can start a construct, none did: eat it as data, or
+    // as the marker that a construct which read it says it is.
     if let Some(byte) = tokenizer.current {
-        let marks = marks_token(tokenizer, list, byte);
-        // A byte that starts no construct of the text can still be where
-        // one was tried: the `{` of attributes after another construct.
-        if marks
-            || tokenizer
-                .missed
-                .is_some_and(|missed| missed.start == tokenizer.point.index)
-        {
-            note(tokenizer, list, byte);
+        if list == List::Text {
+            if let Some((end, name)) = tokenizer.marker_here() {
+                tokenizer.enter(name);
+                return State::Redo(StateName::Data(Step::Marker { list, end, name }));
+            }
         }
-        if marks {
+        if marks_token(tokenizer, list, byte) {
             tokenizer.enter(Name::Data);
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));
@@ -50,20 +47,19 @@ fn start(tokenizer: &mut Tokenizer, list: List) -> State {
     State::Redo(StateName::Data(Step::AtBreak { list }))
 }
 
-/// Record what the marker byte here, which starts no construct, is: the
-/// opener of a construct that the end of the text stopped, or a byte that
-/// was refused.
-fn note(tokenizer: &mut Tokenizer, list: List, byte: u8) {
-    let at = tokenizer.point.index;
-    if list != List::Text || !byte.is_ascii_punctuation() || tokenizer.marked(at) {
-        return;
+/// In a marker that is text: it ends at `end`, or where its line does.
+///
+/// ```markdown
+/// > | a `b
+///       ^
+/// ```
+fn marker(tokenizer: &mut Tokenizer, list: List, end: usize, name: Name) -> State {
+    if tokenizer.point.index < end && !matches!(tokenizer.current, None | Some(b'\n')) {
+        tokenizer.consume();
+        return State::Next(StateName::Data(Step::Marker { list, end, name }));
     }
-    match tokenizer.missed.filter(|missed| missed.start == at) {
-        Some(missed) if missed.miss == Miss::Exhausted => {
-            tokenizer.mark(at, missed.end, Name::MarkerUnclosed);
-        }
-        _ => tokenizer.mark(at, at + 1, Name::MarkerLiteral),
-    }
+    tokenizer.exit(name);
+    State::Redo(StateName::Data(Step::AtBreak { list }))
 }
 
 /// Before something.
@@ -74,6 +70,9 @@ fn note(tokenizer: &mut Tokenizer, list: List, byte: u8) {
 /// ```
 fn at_break(tokenizer: &mut Tokenizer, list: List) -> State {
     if let Some(byte) = tokenizer.current {
+        if list == List::Text && tokenizer.marked_here() {
+            return State::Redo(StateName::Data(Step::Start { list }));
+        }
         if !marks_token(tokenizer, list, byte) {
             if byte == b'\n' {
                 tokenizer.enter(Name::LineEnding);
@@ -97,7 +96,10 @@ fn at_break(tokenizer: &mut Tokenizer, list: List) -> State {
 /// ```
 fn inside(tokenizer: &mut Tokenizer, list: List) -> State {
     if let Some(byte) = tokenizer.current {
-        if byte != b'\n' && !marks_token(tokenizer, list, byte) {
+        if byte != b'\n'
+            && !marks_token(tokenizer, list, byte)
+            && !(list == List::Text && tokenizer.marked_here())
+        {
             tokenizer.consume();
             return State::Next(StateName::Data(Step::Inside { list }));
         }
@@ -150,6 +152,7 @@ pub enum Step {
     Start { list: List },
     Inside { list: List },
     AtBreak { list: List },
+    Marker { list: List, end: usize, name: Name },
 }
 
 impl From<Step> for StateName {
@@ -164,5 +167,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Start { list } => start(tokenizer, list),
         Step::Inside { list } => inside(tokenizer, list),
         Step::AtBreak { list } => at_break(tokenizer, list),
+        Step::Marker { list, end, name } => marker(tokenizer, list, end, name),
     }
 }

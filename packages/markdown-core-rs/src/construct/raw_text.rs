@@ -132,6 +132,7 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
         State::Next(StateName::RawText(Step::SequenceOpen { size: size + 1 }))
     } else {
         tokenizer.exit(Name::CodeTextSequence);
+        tokenizer.opened();
         State::Redo(StateName::RawText(Step::Between { size }))
     }
 }
@@ -144,7 +145,8 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer, size: usize) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        // The text ended with no sequence as long as the opening one.
+        None => tokenizer.exhaust(),
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();

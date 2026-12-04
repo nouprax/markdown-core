@@ -116,31 +116,35 @@ fn one_character_lists_two_tiles_at_most() {
     }
 }
 
-/// The inline scripts of A3.1, each with its marker bytes (`m`).
-const INLINE: &[(&str, &str)] = &[
-    ("*x*", "m.m"),
-    ("**x**", "mm.mm"),
-    ("_x_", "m.m"),
-    ("__x__", "mm.mm"),
-    ("~~x~~", "mm.mm"),
-    ("~x~", "m.m"),
-    ("^x^", "m.m"),
-    ("==x==", "mm.mm"),
-    ("++x++", "mm.mm"),
-    ("`x`", "m.m"),
-    ("``x``", "mm.mm"),
-    ("[x](u \"t\")", "m.mm..m.mm"),
-    ("![x](u)", "mm.mm.m"),
-    ("[x][r]", "m.mm.m"),
-    ("[^n]", "mm.m"),
-    ("^[n]", "mm.m"),
-    ("[[x]]", "mm.mm"),
-    ("$x$", "m.m"),
-    ("$$x$$", "mm.mm"),
-    ("<https://x>", "m.........m"),
-    ("%%x%%", "mm.mm"),
-    ("<!--x-->", "........"),
-    ("[x]{.c}", "m.mm..m"),
+/// The inline scripts of A3.1, each with its marker bytes (`m`) in the core
+/// dialect, and with those that are left with no feature on, where the
+/// rest is content (`.`) and a `?` is not asked of. The dashes that close
+/// an HTML comment are its text until its `>` is written: no construct
+/// starts at them.
+const INLINE: &[(&str, &str, &str)] = &[
+    ("*x*", "m.m", "m.m"),
+    ("**x**", "mm.mm", "mm.mm"),
+    ("_x_", "m.m", "m.m"),
+    ("__x__", "mm.mm", "mm.mm"),
+    ("~~x~~", "mm.mm", "....."),
+    ("~x~", "m.m", "..."),
+    ("^x^", "m.m", "..."),
+    ("==x==", "mm.mm", "....."),
+    ("++x++", "mm.mm", "....."),
+    ("`x`", "m.m", "m.m"),
+    ("``x``", "mm.mm", "mm.mm"),
+    ("[x](u \"t\")", "m.mm..m.mm", "m.mm..m.mm"),
+    ("![x](u)", "mm.mm.m", "mm.mm.m"),
+    ("[x][r]", "m.mm.m", "m.mm.m"),
+    ("[^n]", "mm.m", "m..m"),
+    ("^[n]", "mm.m", ".m.m"),
+    ("[[x]]", "mm.mm", "mm.mm"),
+    ("$x$", "m.m", "..."),
+    ("$$x$$", "mm.mm", "....."),
+    ("<https://x>", "m.........m", "m.........m"),
+    ("%%x%%", "mm.mm", "....."),
+    ("<!--x-->", "mmmm...m", "????...?"),
+    ("[x]{.c}", "m.mm..m", "m.m...."),
 ];
 
 /// The block openers of A3.1.
@@ -149,6 +153,11 @@ const OPENERS: &[&str] = &["```\n", "~~~\n", "$$\n", ":::\n", "> [!note]\n", "--
 /// Shapes whose numbers are in the lines of a code or formula block: what
 /// is written there is the block's text, and marks nothing.
 const VERBATIM: &[&str] = &["fenced-code", "list-fenced-code", "formula-block"];
+
+/// Shapes whose numbers are in inline text only where a feature is on:
+/// with none on, a footnote definition is a link definition, and its
+/// number is in a destination.
+const FEATURED: &[&str] = &["footnote-blocks", "definition-blocks"];
 
 /// The class of the token of `snapshot` that holds the byte at `at`.
 fn class_at(snapshot: &Snapshot, at: usize) -> Class {
@@ -173,7 +182,7 @@ fn inline_scripts_in_each_shape() {
         for (name, _, build) in local_shapes() {
             let (source, _) = build(SIZE);
             let places = numbers(&source);
-            for (script, marks) in INLINE {
+            for (script, marks, plain) in INLINE {
                 let at = places[dice.roll(places.len())];
                 let mut session =
                     Session::open(&source, profile.clone()).expect("expected a session");
@@ -192,14 +201,24 @@ fn inline_scripts_in_each_shape() {
                         &script[..=count],
                         diff.tiles
                     );
-                    // The marks of the scripts are those of the core dialect.
-                    if VERBATIM.contains(name) || profile.id() != DialectProfile::core().id() {
+                    let core = profile.id() == DialectProfile::core().id();
+                    if VERBATIM.contains(name) || (!core && FEATURED.contains(name)) {
                         continue;
                     }
+                    // What marks in the core dialect, and what is left of
+                    // that with no feature on: a marker of a feature that
+                    // is off is content (A8.2).
+                    let marks = if core { marks } else { plain };
                     for (index, mark) in marks.bytes().take(count + 1).enumerate() {
                         let class = class_at(&snapshot, at + index);
+                        let marker = matches!(class, Class::Delimiter(_) | Class::Literal);
                         assert!(
-                            mark != b'm' || matches!(class, Class::Delimiter(_) | Class::Literal),
+                            match (core, mark) {
+                                (true, b'm') => marker,
+                                (false, b'm') => marker,
+                                (false, b'.') => !marker,
+                                _ => true,
+                            },
                             "{name}: byte {index} of {:?} of {script:?} is {class:?}",
                             &script[..=count]
                         );
