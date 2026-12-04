@@ -106,6 +106,20 @@ uint8_t *markdown_core_snapshot_tile_tokens(const markdown_core_snapshot *snapsh
  * (status 5), or a failure message (status 1) where there is no such tile. */
 uint8_t *markdown_core_snapshot_tile_nodes(const markdown_core_snapshot *snapshot, uint32_t tile);
 
+/* Returns the tokens of the part of tile `tile` that is read for the offsets
+ * `start` to `end`, in the session's unit, as one MCB4 tile token message
+ * (status 4) whose bounds are those of that part, or a failure message
+ * (status 1) where there is no such tile or the offsets are not in it. */
+uint8_t *markdown_core_snapshot_tile_tokens_in(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                               uint32_t start, uint32_t end);
+
+/* Returns what the part of tile `tile` that is read for the offsets `start` to
+ * `end`, in the session's unit, adds to the document, as one MCB4 tile node
+ * message (status 5) whose bounds are those of that part, or a failure message
+ * (status 1) where there is no such tile or the offsets are not in it. */
+uint8_t *markdown_core_snapshot_tile_nodes_in(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                              uint32_t start, uint32_t end);
+
 /* Returns the delimiter that token `token` of tile `tile` pairs with: its tile
  * in the upper 32 bits and its token index in the lower, or UINT64_MAX when it
  * pairs with none or `snapshot` is NULL. */
