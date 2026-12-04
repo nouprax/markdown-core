@@ -530,12 +530,14 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Causes {
             .collect()
     };
     // An identifier line is a node of its tile where no block takes its
-    // identifier: which nodes the tile has is of the blocks before it too.
-    let nodes = |around: &Around, base: usize| -> Vec<usize> {
+    // identifier, and the lines of a paragraph are one where it has no
+    // line in another tile: which nodes the tile has is of the tiles
+    // around it too.
+    let nodes = |around: &Around, base: usize| -> Vec<(usize, bool)> {
         around
             .nodes
             .iter()
-            .map(|start| start.saturating_sub(base))
+            .map(|(start, cut)| (start.saturating_sub(base), *cut))
             .collect()
     };
     if !own

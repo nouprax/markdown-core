@@ -1479,9 +1479,11 @@ pub(crate) struct Around {
     /// The identifiers that block identifier lines after the tile give to
     /// nodes of it, each with the bounds its node then has.
     pub names: Vec<(String, Bounds)>,
-    /// Where each node of the tile starts: an identifier line is a node
-    /// of it where no block before it takes the identifier.
-    pub nodes: Vec<usize>,
+    /// Where each node of the tile starts, and whether it is a block cut
+    /// in pieces that the tile has each of: an identifier line is a node
+    /// where no block before it takes the identifier, and the lines of a
+    /// paragraph are one where no line of it is in another tile.
+    pub nodes: Vec<(usize, bool)>,
 }
 
 /// Set where the opener of each of `heads`, which are a path, ends: at
@@ -1514,7 +1516,8 @@ pub(crate) fn set_openers(heads: &mut [Head], start: impl Fn(usize) -> Option<us
 }
 
 /// The sink that lists the containers of a tile, and keeps of each node
-/// where it starts, and whether it is text.
+/// where it starts, whether it is text, and whether it is a block cut in
+/// pieces.
 struct PathSink {
     /// Innermost first.
     heads: Vec<Head>,
@@ -1522,10 +1525,14 @@ struct PathSink {
 }
 
 impl ScopeSink for PathSink {
-    type Item = (usize, bool);
+    type Item = (usize, bool, bool);
 
     fn map_node(&mut self, rel: &Node, base: usize) -> Self::Item {
-        (base + rel.span.start, matches!(rel.kind, Kind::Text { .. }))
+        (
+            base + rel.span.start,
+            matches!(rel.kind, Kind::Text { .. }),
+            false,
+        )
     }
 
     fn name_node(&mut self, _: &mut Self::Item, id: &str, bounds: Bounds) {
@@ -1538,7 +1545,7 @@ impl ScopeSink for PathSink {
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
         if head.whole {
-            out.push((head.bounds.start, false));
+            out.push((head.bounds.start, false, true));
         } else {
             self.heads.push(head);
             out.append(&mut items);
@@ -1546,7 +1553,7 @@ impl ScopeSink for PathSink {
     }
 
     fn push_row(&mut self, bounds: Bounds, _: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
-        out.push((bounds.start, false));
+        out.push((bounds.start, false, true));
     }
 }
 
@@ -1561,12 +1568,12 @@ impl Reader<'_> {
         let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
         let PathSink { mut heads, names } = sink;
         heads.reverse();
-        let nodes: Vec<usize> = metadata
+        let nodes: Vec<(usize, bool)> = metadata
             .into_iter()
             .chain(content)
-            .map(|(start, _)| start)
+            .map(|(start, _, cut)| (start, cut))
             .collect();
-        set_openers(&mut heads, |at| nodes.get(at).copied());
+        set_openers(&mut heads, |at| nodes.get(at).map(|(start, _)| *start));
         Some(Around {
             heads,
             names,

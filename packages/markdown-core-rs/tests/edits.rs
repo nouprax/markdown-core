@@ -2393,3 +2393,14 @@ fn metadata_is_in_no_container_of_a_path() {
         }
     }
 }
+
+/// The lines of a paragraph that a tile has each of are a node of it, and
+/// those of a paragraph with a line in another tile are in a container: a
+/// tile reads otherwise when the line before it takes its lines in.
+#[test]
+fn lines_that_another_tile_takes_in_are_a_structure_cause() {
+    for short in [false, true] {
+        let steps = [FuzzStep::Lone(Edit::replace(4, 6, "- x"))];
+        check_trace(":::box\ninn{.cls # anchor}:\n", &steps, short).unwrap();
+    }
+}
