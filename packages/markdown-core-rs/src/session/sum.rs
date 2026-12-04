@@ -1,16 +1,21 @@
 //! Persistent B-tree of items under associative summaries (`SumTree`).
 //!
 //! The one tree of the session: the text is a `SumTree` of chunks and the
-//! tiles are a `SumTree` of records. A node holds `32..=64` children (a root
+//! tiles are a `SumTree` of records. A node holds `4..=8` children (a root
 //! holds what there is) and, per child, the summary of the children up to
 //! and including it, so a lookup picks its child by binary search and a
 //! scan passes a whole subtree by its summary. Trees share every subtree
 //! that an edit does not touch; a clone is one pointer.
+//!
+//! A walk that sums up a stretch from a place inside the tree asks each
+//! sibling it passes, at each tier: with few children a node, that is a
+//! few summaries a tier, whatever the size of the tree, and an edit sums
+//! up as few again along its path.
 
 use std::sync::Arc;
 
-const FANOUT_MIN: usize = 32;
-const FANOUT_MAX: usize = 64;
+const FANOUT_MIN: usize = 4;
+const FANOUT_MAX: usize = 8;
 
 /// A summary of a run of items: `combine` is associative, and the default
 /// is the summary of no items.
@@ -278,28 +283,6 @@ fn suffix<T: TreeItem>(node: &Arc<TreeNode<T>>, at: usize) -> Option<Arc<TreeNod
             concat_opt(suffix(&list[index], at - before), whole)
         }
     }
-}
-
-/// The summary of items `from..to` of `node`, after `sum`.
-fn total_in<T: TreeItem>(node: &TreeNode<T>, from: usize, to: usize, sum: T::Stats) -> T::Stats {
-    if from == 0 && to >= node.count() {
-        return sum.combine(node.stats());
-    }
-    let (first, _) = node.child_at(from);
-    let mut sum = sum;
-    for index in first..node.width() {
-        let base = node.count_before(index);
-        if base >= to {
-            break;
-        }
-        match &node.kids {
-            Kids::Items(items) => sum = sum.combine(items[index].stats()),
-            Kids::Nodes { list, .. } => {
-                sum = total_in(&list[index], from.saturating_sub(base), to - base, sum);
-            }
-        }
-    }
-    sum
 }
 
 /// The last item of `node`.
@@ -609,17 +592,6 @@ impl<T: TreeItem> SumTree<T> {
         }
     }
 
-    /// The summary of items `from..to` (`O(log n)`).
-    #[must_use]
-    pub fn total(&self, from: usize, to: usize) -> T::Stats {
-        match self.root.as_ref() {
-            Some(root) if from < to && from < root.count() => {
-                total_in(root, from, to, T::Stats::default())
-            }
-            _ => T::Stats::default(),
-        }
-    }
-
     /// Walk the items from item `from` on, in order: `visit` is asked at
     /// each whole subtree whether to pass it by its summary or to open
     /// it, and at each item that is reached.
@@ -638,63 +610,6 @@ impl<T: TreeItem> SumTree<T> {
                 walk_back_in(root, 0, before.min(root.count()), visit);
             }
         }
-    }
-
-    /// The first item at or after `from` that `fits`, where a subtree whose
-    /// summary does not fit `holds` has no such item.
-    pub fn find(
-        &self,
-        from: usize,
-        holds: impl Fn(&T::Stats) -> bool,
-        fits: impl Fn(&T) -> bool,
-    ) -> Option<usize> {
-        let mut found = None;
-        self.walk(from, &mut |visit| match visit {
-            Visit::Tree { stats, .. } => {
-                if holds(&stats) {
-                    Walk::Open
-                } else {
-                    Walk::Pass
-                }
-            }
-            Visit::Item { item, index } => {
-                if fits(item) {
-                    found = Some(index);
-                    Walk::Stop
-                } else {
-                    Walk::Pass
-                }
-            }
-        });
-        found
-    }
-
-    /// The last item before `before` that `fits`, likewise.
-    pub fn find_back(
-        &self,
-        before: usize,
-        holds: impl Fn(&T::Stats) -> bool,
-        fits: impl Fn(&T) -> bool,
-    ) -> Option<usize> {
-        let mut found = None;
-        self.walk_back(before, &mut |visit| match visit {
-            Visit::Tree { stats, .. } => {
-                if holds(&stats) {
-                    Walk::Open
-                } else {
-                    Walk::Pass
-                }
-            }
-            Visit::Item { item, index } => {
-                if fits(item) {
-                    found = Some(index);
-                    Walk::Stop
-                } else {
-                    Walk::Pass
-                }
-            }
-        });
-        found
     }
 
     /// The tree of the first `count` items.

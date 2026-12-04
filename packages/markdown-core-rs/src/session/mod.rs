@@ -4,6 +4,7 @@
 mod delta;
 pub mod driver;
 pub mod features;
+pub mod floor;
 pub mod index;
 pub mod profile;
 pub mod read;
@@ -406,13 +407,13 @@ impl Snapshot {
 
     /// Shared allocation address of top-level block `index` for subtree-sharing verification.
     pub fn shared_block_addr(&self, index: usize) -> Option<usize> {
-        let (_, _, rec, _, _, _) = self.state.tree.ast_block_head(index)?;
+        let (_, _, rec) = self.state.tree.block_spot(index)?;
         Some(Arc::as_ptr(rec) as usize)
     }
 
     /// Shared allocation address of the inline artifact of top-level block `index`.
     pub fn shared_inline_addr(&self, index: usize) -> Option<usize> {
-        let (_, _, rec, _, _, _) = self.state.tree.ast_block_head(index)?;
+        let (_, _, rec) = self.state.tree.block_spot(index)?;
         rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
     }
 
@@ -430,7 +431,7 @@ impl Snapshot {
 
     /// Physical UTF-8 byte segments of the first inline host of top-level block `index`.
     pub fn host_pieces_at(&self, index: usize) -> Vec<Bounds> {
-        let Some((_, tile_start, rec, _, _, _)) = self.state.tree.ast_block_head(index) else {
+        let Some((_, tile_start, rec)) = self.state.tree.block_spot(index) else {
             return Vec::new();
         };
         rec.hosts

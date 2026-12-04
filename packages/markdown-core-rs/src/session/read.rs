@@ -7,10 +7,10 @@
 
 use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Status};
 use crate::event::{Event, Kind as Step, Name, Sort};
+use crate::session::floor::{DefRun, FloorStats, ScopeStats};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{
-    clone_shifted, BlockRecord, BlockTree, CloseTail, OpenHead, OuterListSpan, PeerRun, TileItem,
-    TileNode,
+    clone_shifted, BlockRecord, BlockTree, CloseTail, OpenHead, Spot, TileItem, TileNode,
 };
 use crate::session::{SessionError, Unit};
 
@@ -294,13 +294,6 @@ pub enum ContainerProps {
     },
 }
 
-/// An item of a tile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Spot {
-    tile: usize,
-    item: usize,
-}
-
 /// A container head and what the reader keeps of it.
 struct Head {
     shown: ContainerHead,
@@ -398,7 +391,42 @@ fn entry_depth(rec: &BlockRecord) -> usize {
     rec.entry_state.containers.len()
 }
 
+/// The fields, anchor, attributes and node bounds of a container.
+type Fields = (ContainerProps, Option<String>, Attributes, Bounds);
+
+/// The node that peers side by side make together: a list, a table, a
+/// fenced block.
+struct Peers {
+    /// The first of them.
+    first: Spot,
+    /// The node.
+    bounds: Bounds,
+    /// What they sum up to.
+    floor: FloorStats,
+    /// Whether the last of them is open where the tiles run out.
+    open: bool,
+    /// The identifier that a block identifier line after them gives.
+    anchor: Option<String>,
+}
+
+/// How the peers of the scope at `depth` in a stretch sort for a
+/// definition list: none when the stretch is all in one of them, and no
+/// answer when the scope ends in the stretch.
+fn sorts(scope: &ScopeStats, depth: usize) -> Option<DefRun> {
+    scope.blocks_at(depth)?;
+    Some(
+        scope
+            .floor_at(depth)
+            .map(|floor| floor.defs)
+            .unwrap_or_default(),
+    )
+}
+
 /// Lookups over the block tree of one snapshot.
+///
+/// Each one is a walk over a stretch of items whose summary fits a rule:
+/// stretches of tiles that fit whole are passed by their summary, so each
+/// lookup is `O(log B)`.
 pub(crate) struct Reader<'a> {
     tree: &'a BlockTree,
     /// Where the document's node ends.
@@ -418,189 +446,70 @@ impl<'a> Reader<'a> {
     /// The item that opened the container which is open at `depth` where
     /// `tile` starts.
     fn open_of(&self, tile: usize, depth: usize) -> Option<Spot> {
-        let from = self.tree.last_tile_below(tile, depth)?;
-        let (_, rec) = self.tree.tile_at(from)?;
-        let mut level = entry_depth(rec);
-        let mut found = None;
-        for (index, item) in rec.rel_items.iter().enumerate() {
-            match item {
-                TileItem::Open(_) => {
-                    if level == depth {
-                        found = Some(index);
-                    }
-                    level += 1;
-                }
-                TileItem::Close(_) => level = level.saturating_sub(1),
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        found.map(|item| Spot { tile: from, item })
+        let level = narrow(depth);
+        let run = self
+            .tree
+            .run_back(Spot { tile, item: 0 }, |scope| scope.min_depth > level);
+        run.stop.map(|(spot, _)| spot)
     }
 
     /// The item that closes the container `open` opened in the scope at
     /// `depth`.
     fn close_of(&self, open: Spot, depth: usize) -> Option<Spot> {
-        let (_, rec) = self.tree.tile_at(open.tile)?;
-        let mut level = depth + 1;
-        for (index, item) in rec.rel_items.iter().enumerate().skip(open.item + 1) {
-            match item {
-                TileItem::Open(_) => level += 1,
-                TileItem::Close(_) => {
-                    level = level.saturating_sub(1);
-                    if level == depth {
-                        return Some(Spot {
-                            tile: open.tile,
-                            item: index,
-                        });
-                    }
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        let tile = self.tree.first_tile_below(open.tile + 1, depth)?;
-        let (_, rec) = self.tree.tile_at(tile)?;
-        let mut level = entry_depth(rec);
-        for (index, item) in rec.rel_items.iter().enumerate() {
-            match item {
-                TileItem::Open(_) => level += 1,
-                TileItem::Close(_) => {
-                    level = level.saturating_sub(1);
-                    if level == depth {
-                        return Some(Spot { tile, item: index });
-                    }
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        None
-    }
-
-    /// The last item of the peer at `spot`: the node itself, or what closes
-    /// the container.
-    fn tail_of(&self, spot: Spot, depth: usize) -> Option<Spot> {
-        match self.item(spot)?.1 {
-            TileItem::Open(_) => self.close_of(spot, depth),
-            _ => Some(spot),
-        }
+        let level = narrow(depth);
+        let from = Spot {
+            tile: open.tile,
+            item: open.item + 1,
+        };
+        let run = self.tree.run_ahead(from, |scope| scope.min_depth > level);
+        run.stop.map(|(spot, _)| spot)
     }
 
     /// The next peer in the scope at `depth` after the item at `spot`,
     /// which is the last one of a peer.
     fn after(&self, spot: Spot, depth: usize) -> Option<Spot> {
-        let (mut tile, mut from) = (spot.tile, spot.item + 1);
-        loop {
-            let (_, rec) = self.tree.tile_at(tile)?;
-            if from == 0 && entry_depth(rec) != depth {
-                return None;
-            }
-            for (index, item) in rec.rel_items.iter().enumerate().skip(from) {
-                match item {
-                    TileItem::ItemStep { .. } => {}
-                    TileItem::Close(_) => return None,
-                    TileItem::Open(_) | TileItem::Node(_) => {
-                        return Some(Spot { tile, item: index })
-                    }
-                }
-            }
-            tile += 1;
-            from = 0;
-        }
+        let from = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        };
+        let run = self
+            .tree
+            .run_ahead(from, |scope| scope.blocks_at(depth) == Some(0));
+        let (found, piece) = run.stop?;
+        piece
+            .floor_at(depth)
+            .is_some_and(FloorStats::has_peers)
+            .then_some(found)
     }
 
     /// The peer in the scope at `depth` before item `item` of `tile`,
     /// which is in that scope: a node, or what opened a container.
     fn before(&self, tile: usize, item: usize, depth: usize) -> Option<Spot> {
-        let (mut tile, mut limit) = (tile, item);
-        loop {
-            let (_, rec) = self.tree.tile_at(tile)?;
-            let entry = entry_depth(rec);
-            let mut level = entry;
-            let mut last = None;
-            let mut fresh = false;
-            for (index, item) in rec.rel_items.iter().enumerate().take(limit) {
-                match item {
-                    TileItem::Open(_) => {
-                        if level == depth {
-                            last = Some(index);
-                        } else if level + 1 == depth {
-                            last = None;
-                            fresh = true;
-                        }
-                        level += 1;
-                    }
-                    TileItem::Close(_) => {
-                        level = level.saturating_sub(1);
-                        if level < depth {
-                            last = None;
-                            fresh = false;
-                        }
-                    }
-                    TileItem::Node(_) => {
-                        if level == depth {
-                            last = Some(index);
-                        }
-                    }
-                    TileItem::ItemStep { .. } => {}
-                }
-            }
-            if let Some(item) = last {
-                return Some(Spot { tile, item });
-            }
-            if fresh {
-                return None;
-            }
-            if entry > depth {
-                return self.open_of(tile, depth);
-            }
-            if entry < depth || tile == 0 {
-                return None;
-            }
-            tile -= 1;
-            limit = usize::MAX;
-        }
+        let run = self.tree.run_back(Spot { tile, item }, |scope| {
+            scope.blocks_at(depth) == Some(0)
+        });
+        let (found, piece) = run.stop?;
+        piece
+            .floor_at(depth)
+            .is_some_and(FloorStats::has_peers)
+            .then_some(found)
     }
 
     /// The peer that the block identifier line at `spot` gives its
     /// identifier to: a list, callout or table with no anchor right before
     /// it, after a blank line.
     fn attaches(&self, spot: Spot, depth: usize) -> Option<Spot> {
-        let (_, rec) = self.tree.tile_at(spot.tile)?;
-        let TileItem::Node(TileNode::AnchorLine {
-            quotes_before,
-            local_blank_before,
-            ..
-        }) = rec.rel_items.get(spot.item)?
-        else {
-            return None;
+        let past = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
         };
-        let blank = local_blank_before.unwrap_or_else(|| {
-            spot.tile > 0
-                && self
-                    .tree
-                    .tile_at(spot.tile - 1)
-                    .and_then(|(_, last)| last.tail_blank_quotes)
-                    .is_some_and(|quotes| quotes <= *quotes_before)
+        let run = self.tree.run_back(past, |scope| {
+            scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1)
         });
-        if !blank {
+        if !run.stats.floor_at(depth)?.anchored {
             return None;
         }
-        let peer = self.before(spot.tile, spot.item, depth)?;
-        let fits = match self.item(peer)?.1 {
-            TileItem::Node(TileNode::Block(node)) => {
-                node.anchor.is_none()
-                    && matches!(
-                        node.kind,
-                        Kind::List { .. } | Kind::Callout { .. } | Kind::Table { .. }
-                    )
-            }
-            TileItem::Node(
-                TileNode::ListItem { .. } | TileNode::TableStart { .. } | TileNode::TableRow { .. },
-            )
-            | TileItem::Open(OpenHead::ListItem { .. }) => true,
-            TileItem::Open(OpenHead::Callout { anchor, .. }) => anchor.is_none(),
-            _ => false,
-        };
-        fits.then_some(peer)
+        self.before(spot.tile, spot.item, depth)
     }
 
     /// The identifier, and its end, of a block identifier line that comes
@@ -618,99 +527,61 @@ impl<'a> Reader<'a> {
         Some((id.clone(), base + rel_id_span.end))
     }
 
-    /// Where the node ends that the peer at `spot` is the last part of in
-    /// its scope: for a list item, its list.
-    fn end_of(&self, spot: Spot, depth: usize) -> usize {
-        let (mut spot, mut depth, mut floor) = (spot, depth, 0);
-        loop {
-            let Some((base, item)) = self.item(spot) else {
-                return floor;
-            };
-            let open = match item {
-                TileItem::ItemStep { .. } | TileItem::Close(_) => return floor,
-                TileItem::Node(node) => {
-                    let end = match node {
-                        TileNode::Block(node)
-                        | TileNode::Definition(node)
-                        | TileNode::TableRow { node } => node.span.end,
-                        TileNode::ListItem {
-                            node, rel_list_end, ..
-                        } => node.span.end.max(*rel_list_end),
-                        TileNode::PeerDefBody { rel_end, content } => {
-                            content.last().map_or(*rel_end, Node::end).max(*rel_end)
-                        }
-                        TileNode::TableStart { rel_span, rows, .. } => rows
-                            .last()
-                            .map_or(rel_span.end, Node::end)
-                            .max(rel_span.end),
-                        TileNode::CodeFencedStart { rel_span, .. } => rel_span.end,
-                        TileNode::CodeFencedPiece { rel_end, .. } => rel_end.unwrap_or(0),
-                        TileNode::AnchorLine {
-                            rel_id_span,
-                            rel_line_span,
-                            ..
-                        } => {
-                            if self.attaches(spot, depth).is_some() {
-                                rel_id_span.end
-                            } else {
-                                rel_line_span.end
-                            }
-                        }
-                    };
-                    return floor.max(base + end);
-                }
-                TileItem::Open(open) => open,
-            };
-            let Some(close) = self.close_of(spot, depth) else {
-                return floor.max(self.end);
-            };
-            let Some((stop, TileItem::Close(tail))) = self.item(close) else {
-                return floor;
-            };
-            let rest = match (open, tail) {
-                (OpenHead::Callout { .. }, CloseTail::Callout { rel_end })
-                | (OpenHead::Directive { .. }, CloseTail::Directive { rel_end })
-                | (OpenHead::Footnote { .. }, CloseTail::Footnote { rel_end }) => {
-                    return floor.max(stop + rel_end)
-                }
-                (
-                    OpenHead::ListItem { rel_start, .. },
-                    CloseTail::ListItem {
-                        rel_item_end,
-                        rel_list_end,
-                        ..
-                    },
-                ) => {
-                    return floor
-                        .max(base + rel_start)
-                        .max(stop + rel_item_end.max(rel_list_end))
-                }
-                (
-                    OpenHead::Definition {
-                        rel_start,
-                        rel_min_end,
-                        ..
-                    },
-                    CloseTail::DefBody { rel_end },
-                ) => {
-                    floor = floor.max(base + rel_start).max(base + rel_min_end);
-                    stop + rel_end
-                }
-                (OpenHead::PeerDefBody { rel_min_end }, CloseTail::DefBody { rel_end }) => {
-                    floor = floor.max(base + rel_min_end);
-                    stop + rel_end
-                }
-                _ => return floor,
-            };
-            // A definition's body ends where its last node does.
-            match self.before(close.tile, close.item, depth + 1) {
-                Some(last) => {
-                    spot = last;
-                    depth += 1;
-                }
-                None => return floor.max(rest),
+    /// Where the container that `open` opened in the scope at `depth`
+    /// ends, whether a fence of its own closes it, and the item that
+    /// closes it: what opens and what closes it tell, with nothing of
+    /// what is between.
+    fn closing(&self, open: Spot, depth: usize) -> Option<(usize, bool, Option<Spot>)> {
+        let (base, item) = self.item(open)?;
+        let Some(close) = self.close_of(open, depth) else {
+            return Some((self.end, false, None));
+        };
+        let (stop, tail) = self.item(close)?;
+        let whole = ScopeStats::of_item(depth, item)
+            .combine(ScopeStats::of_item(depth + 1, tail), stop - base);
+        let end = whole.floor.end.map_or(self.end, |end| base + end);
+        Some((end, whole.floor.sealed, Some(close)))
+    }
+
+    /// The node that the peer at `spot` of the scope at `depth` is a part
+    /// of with the peers it fuses with.
+    fn peers(&self, spot: Spot, depth: usize) -> Option<Peers> {
+        let one = |scope: &ScopeStats| scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1);
+        let past = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        };
+        let lead = self.tree.run_back(past, one);
+        let (first, _) = self
+            .tree
+            .run_ahead(lead.cut, |scope| scope.blocks_at(depth) == Some(0))
+            .stop?;
+        let run = self.tree.run_ahead(first, one);
+        let floor = *run.stats.floor_at(depth)?;
+        let (base, item) = self.item(first)?;
+        let start = base + item.start()?;
+        let open = run.stats.exit_depth > narrow(depth);
+        let end = if open {
+            self.end
+        } else {
+            floor.end.map_or(start, |end| run.base + end)
+        };
+        let anchor = if floor.anchored {
+            let last = self.before(run.cut.tile, run.cut.item, depth)?;
+            match self.item(last)?.1 {
+                TileItem::Node(TileNode::AnchorLine { id, .. }) => Some(id.clone()),
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
+        Some(Peers {
+            first,
+            bounds: Bounds::new(start, end.max(start)),
+            floor,
+            open,
+            anchor,
+        })
     }
 
     fn def_sort(&self, spot: Spot) -> Option<DefSort> {
@@ -745,129 +616,63 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The first peer of the scope at `depth` that starts in `tile`.
-    fn first_in(&self, tile: usize, depth: usize) -> Option<Spot> {
-        let (_, rec) = self.tree.tile_at(tile)?;
-        let mut level = entry_depth(rec);
-        for (index, item) in rec.rel_items.iter().enumerate() {
-            match item {
-                TileItem::Open(_) | TileItem::Node(_) if level == depth => {
-                    return Some(Spot { tile, item: index })
-                }
-                TileItem::Open(_) => level += 1,
-                TileItem::Close(_) => level = level.saturating_sub(1),
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
+    /// Where the last peer of the stretch `run` of the scope at `depth`
+    /// ends.
+    fn run_end(&self, run: &crate::session::tree::Run, depth: usize) -> Option<usize> {
+        if run.stats.exit_depth > narrow(depth) {
+            return Some(self.end);
         }
-        None
-    }
-
-    /// One step back from the peer at `at` in the scope at `depth`, and
-    /// how many further bodies of definitions it went over. The tiles
-    /// before this one that have no peer `stops` minds are one step, to the
-    /// first peer in them.
-    fn back(&self, at: Spot, depth: usize, stops: fn(&PeerRun) -> bool) -> Option<(Spot, u32)> {
-        let last = self.before(at.tile, at.item, depth)?;
-        if last.tile == at.tile {
-            return Some((last, 0));
-        }
-        let from = self
-            .tree
-            .last_peer_stop(at.tile, depth, stops)
-            .map_or(0, |stop| stop + 1);
-        let first = self
-            .tree
-            .first_tile_below(from, depth)
-            .filter(|tile| *tile < last.tile)
-            .and_then(|tile| self.first_in(tile, depth));
-        Some(match first {
-            Some(first) => {
-                let over = self.tree.extras_between(first.tile, at.tile, depth);
-                (first, over.saturating_sub(1))
-            }
-            None => (last, 0),
-        })
-    }
-
-    /// One step on from the peer at `at` in the scope at `depth`. The
-    /// tiles after the one it ends in that have no peer `stops` minds are
-    /// one step, to the last peer in them.
-    fn ahead(&self, at: Spot, depth: usize, stops: fn(&PeerRun) -> bool) -> Option<Spot> {
-        let tail = self.tail_of(at, depth)?;
-        let next = self.after(tail, depth)?;
-        if next.tile == tail.tile {
-            return Some(next);
-        }
-        let last = match self.tree.first_peer_stop(tail.tile + 1, depth, stops) {
-            Some(stop) => self.before(stop, 0, depth),
-            None => self.before(self.tree.tile_count().checked_sub(1)?, usize::MAX, depth),
-        };
-        Some(last.filter(|last| last.tile > next.tile).unwrap_or(next))
+        let end = run.stats.floor_at(depth)?.end?;
+        Some(run.base + end)
     }
 
     /// The definition that the peer at `spot`, a definition or one more
-    /// body of one, is in. Each walk over the peers of its definition list
-    /// takes the tiles that cannot end it in one step.
+    /// body of one, is in.
     fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
-        let mut term = spot;
-        let mut extra = 0u32;
-        let (start, compact, bodies) = loop {
-            match self.def_sort(term)? {
-                DefSort::Term {
-                    start,
-                    compact,
-                    bodies,
-                } => break (start, compact, bodies),
-                DefSort::Peer => {
-                    let (last, over) = self.back(term, depth, PeerRun::ends_definition)?;
-                    extra += over + 1;
-                    term = last;
-                }
+        let bodies_of = |scope: &ScopeStats| {
+            sorts(scope, depth).is_some_and(|run| run.terms == 0 && run.others == 0)
+        };
+        let one = |scope: &ScopeStats| {
+            sorts(scope, depth).is_some_and(|run| run.terms <= 1 && run.others == 0)
+        };
+        let list = |scope: &ScopeStats| sorts(scope, depth).is_some_and(|run| run.others == 0);
+        let (term, between) = match self.def_sort(spot)? {
+            DefSort::Term { .. } => (spot, None),
+            DefSort::Peer => {
+                let run = self.tree.run_back(spot, bodies_of);
+                let (term, _) = run.stop?;
+                (term, Some(sorts(&run.stats, depth)?.bodies))
             }
         };
-        let index = if extra == 0 { 0 } else { bodies + extra - 1 };
-        let mut first = start;
-        let mut at = term;
-        while let Some((last, _)) = self.back(at, depth, PeerRun::ends_definitions) {
-            match self.def_sort(last) {
-                Some(DefSort::Term { start, .. }) => first = start,
-                Some(DefSort::Peer) => {}
-                None => break,
+        let DefSort::Term {
+            start,
+            compact,
+            bodies,
+        } = self.def_sort(term)?
+        else {
+            return None;
+        };
+        let index = between.map_or(0, |between| bodies + between);
+        let end = self
+            .run_end(&self.tree.run_ahead(term, one), depth)
+            .map_or(start, |end| end.max(start));
+        // The list starts at its first definition: a body before that one
+        // is of no definition.
+        let lead = self.tree.run_back(term, list);
+        let first = if sorts(&lead.stats, depth).is_some_and(|run| run.terms > 0) {
+            let run = self.tree.run_ahead(lead.cut, |scope| {
+                sorts(scope, depth).is_some_and(|run| run.terms == 0)
+            });
+            match self.def_sort(run.stop?.0)? {
+                DefSort::Term { start, .. } => start,
+                DefSort::Peer => return None,
             }
-            at = last;
-        }
-        // The list starts at its first definition, which a step back over
-        // whole tiles may have landed before.
-        if !matches!(self.def_sort(at), Some(DefSort::Term { .. })) {
-            let mut on = at;
-            while let Some(next) = self.ahead(on, depth, PeerRun::ends_definition) {
-                match self.def_sort(next) {
-                    Some(DefSort::Term { start, .. }) => {
-                        first = start;
-                        break;
-                    }
-                    Some(DefSort::Peer) => on = next,
-                    None => break,
-                }
-            }
-        }
-        let mut end = self.end_of(term, depth).max(start);
-        let mut at = term;
-        while let Some(next) = self.ahead(at, depth, PeerRun::ends_definition) {
-            if !matches!(self.def_sort(next), Some(DefSort::Peer)) {
-                break;
-            }
-            end = end.max(self.end_of(next, depth));
-            at = next;
-        }
-        let mut whole = end;
-        while let Some(next) = self.ahead(at, depth, PeerRun::ends_definitions) {
-            if self.def_sort(next).is_none() {
-                break;
-            }
-            whole = whole.max(self.end_of(next, depth));
-            at = next;
-        }
+        } else {
+            start
+        };
+        let whole = self
+            .run_end(&self.tree.run_ahead(term, list), depth)
+            .map_or(end, |whole| whole.max(end));
         Some(DefInfo {
             bounds: Bounds::new(start, end),
             compact,
@@ -877,260 +682,86 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The identifier of the block identifier line of the scope at `depth`
-    /// that ends at `end` and attaches to what is before it.
-    fn anchor_at(&self, end: usize, depth: usize) -> Option<String> {
-        let (tile, base, rec) = self.tree.tile_at_byte(end.checked_sub(1)?)?;
-        let mut level = entry_depth(rec);
-        for (index, item) in rec.rel_items.iter().enumerate() {
-            match item {
-                TileItem::Open(_) => level += 1,
-                TileItem::Close(_) => level = level.saturating_sub(1),
-                TileItem::Node(TileNode::AnchorLine {
-                    rel_id_span, id, ..
-                }) if level == depth && base + rel_id_span.end == end => {
-                    let spot = Spot { tile, item: index };
-                    return self.attaches(spot, depth).map(|_| id.clone());
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        None
-    }
-
-    /// The fields and anchor of the list `span`.
-    fn list_head(
-        &self,
-        span: &OuterListSpan,
-        depth: usize,
-        marker: u8,
-    ) -> Option<(ContainerProps, Option<String>)> {
-        // The list's first item starts where the list does.
-        let (_, base, rec) = self.tree.tile_at_byte(span.span.start)?;
-        let mut level = entry_depth(rec);
-        let mut found = None;
-        for item in rec.rel_items.iter() {
-            let fits = level == depth && found.is_none();
-            match item {
-                TileItem::Open(open) => {
-                    if let OpenHead::ListItem {
-                        rel_start,
-                        marker: other,
-                        flavor,
-                        start_value,
-                        delimiter,
-                        ..
-                    } = open
-                    {
-                        if fits && *other == marker && base + rel_start == span.span.start {
-                            found = Some((*flavor, *start_value, *delimiter));
-                        }
-                    }
-                    level += 1;
-                }
-                TileItem::Close(_) => level = level.saturating_sub(1),
-                TileItem::Node(TileNode::ListItem {
-                    marker: other,
-                    flavor,
-                    start_value,
-                    delimiter,
-                    node,
-                    ..
-                }) => {
-                    if fits && *other == marker && base + node.span.start == span.span.start {
-                        found = Some((*flavor, *start_value, *delimiter));
-                    }
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        let (flavor, start, delimiter) = found?;
-        Some((
-            ContainerProps::List {
+    /// The fields of the list `found`.
+    fn list_fields(&self, found: &Peers) -> Option<ContainerProps> {
+        let (flavor, start, delimiter) = match self.item(found.first)?.1 {
+            TileItem::Open(OpenHead::ListItem {
                 flavor,
-                start,
+                start_value,
                 delimiter,
-                tight: span.tight,
-            },
-            self.anchor_at(span.span.end, depth),
-        ))
-    }
-
-    /// The columns and node bounds of the table that holds the row at
-    /// `item` of `tile`, in the scope at `depth`: the table that starts
-    /// last in the items up to `item`, or else the one that is open where
-    /// the tile starts.
-    fn table_at(&self, tile: usize, item: usize, depth: usize) -> Option<(Vec<Flow>, Bounds)> {
-        let (base, rec) = self.tree.tile_at(tile)?;
-        let mut level = entry_depth(rec);
-        let mut found = None;
-        let mut later = false;
-        for (index, each) in rec.rel_items.iter().enumerate() {
-            match each {
-                TileItem::Open(_) => level += 1,
-                TileItem::Close(_) => level = level.saturating_sub(1),
-                TileItem::Node(TileNode::TableStart {
-                    rel_span,
-                    columns,
-                    rows,
-                    ..
-                }) if level == depth => {
-                    if index > item {
-                        later = true;
-                        continue;
-                    }
-                    let end = rows
-                        .last()
-                        .map_or(rel_span.end, Node::end)
-                        .max(rel_span.end);
-                    found = Some((
-                        columns.clone(),
-                        Bounds::new(base + rel_span.start, base + end),
-                    ));
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-        // The table goes on past the tile when it is the last to start in
-        // it and a table is open where the tile ends; one that started
-        // before the tile is open where the tile starts.
-        let exits = found.is_some() && !later && rec.leaves_table();
-        if exits || (found.is_none() && rec.enters_table()) {
-            let (_, _, columns) = self.tree.table_head_at(tile, exits)?;
-            let (_, _, _, bounds) = self.tree.outer_table_span(tile, exits)?;
-            return Some((columns.to_vec(), bounds));
-        }
-        found
-    }
-
-    /// The fields, anchor, attributes and node bounds of the fenced block
-    /// that is open where `tile` starts or ends, and whether a fence closes
-    /// it.
-    fn code_at(
-        &self,
-        tile: usize,
-    ) -> Option<(ContainerProps, Option<String>, Attributes, Bounds, bool)> {
-        let (_, first, last, bounds) = self.tree.outer_code_span(tile)?;
-        let (_, rec) = self.tree.tile_at(first)?;
-        let start = rec.rel_items.iter().rev().find_map(|item| match item {
-            TileItem::Node(TileNode::CodeFencedStart {
-                info,
-                language,
-                is_formula,
-                finishes: false,
-                anchor,
-                attributes,
                 ..
-            }) => Some((info, language, *is_formula, anchor, attributes)),
+            })
+            | TileItem::Node(TileNode::ListItem {
+                flavor,
+                start_value,
+                delimiter,
+                ..
+            }) => (*flavor, *start_value, *delimiter),
+            _ => return None,
+        };
+        let loose = found.floor.loose || found.open && found.floor.tail_body.loose;
+        Some(ContainerProps::List {
+            flavor,
+            start,
+            delimiter,
+            tight: !loose,
+        })
+    }
+
+    /// The columns of the table `found`.
+    fn columns(&self, found: &Peers) -> Option<Vec<Flow>> {
+        match self.item(found.first)?.1 {
+            TileItem::Node(TileNode::TableStart { columns, .. }) => Some(columns.clone()),
+            TileItem::Node(TileNode::TableRow { node }) => {
+                let cells = match &node.kind {
+                    Kind::TableRow { cells } => cells.len(),
+                    _ => 0,
+                };
+                Some(vec![Flow::None; cells])
+            }
             _ => None,
-        })?;
-        let (_, rec) = self.tree.tile_at(last)?;
-        let closed = last != first
-            && rec.rel_items.iter().any(|item| {
-                matches!(
-                    item,
-                    TileItem::Node(TileNode::CodeFencedPiece {
-                        finishes: true,
-                        fence_closed: true,
-                        ..
-                    })
-                )
-            });
-        let (info, language, formula, anchor, attributes) = start;
-        Some(if formula {
-            (
-                ContainerProps::FormulaBlock,
-                None,
-                Attributes::default(),
-                bounds,
-                closed,
-            )
+        }
+    }
+
+    /// The fields, anchor and attributes of the fenced block `found`.
+    fn code_fields(&self, found: &Peers) -> Option<(ContainerProps, Option<String>, Attributes)> {
+        let TileItem::Node(TileNode::CodeFencedStart {
+            info,
+            language,
+            is_formula,
+            anchor,
+            attributes,
+            ..
+        }) = self.item(found.first)?.1
+        else {
+            return None;
+        };
+        Some(if *is_formula {
+            (ContainerProps::FormulaBlock, None, Attributes::default())
         } else {
             (
                 ContainerProps::CodeBlock {
                     info: info.clone(),
                     language: language.clone(),
                     fenced: true,
-                    closed,
+                    closed: found.floor.sealed,
                 },
                 anchor.clone(),
                 attributes.clone(),
-                bounds,
-                closed,
             )
         })
     }
 
-    /// Whether a fence of its own closes the directive that `open` opened.
-    fn sealed(&self, open: Spot, depth: usize) -> bool {
-        let Some(close) = self.close_of(open, depth) else {
-            return false;
-        };
-        let Some((_, rec)) = self.tree.tile_at(close.tile) else {
-            return false;
-        };
-        let Some(TileItem::Close(CloseTail::Directive { rel_end })) = rec.rel_items.get(close.item)
-        else {
-            return false;
-        };
-        // A fence closes the innermost directive that is open. Each directive
-        // that ends at the fence exits after it, the innermost first, and
-        // each one around this one closes later in the tile: the fence is
-        // this directive's when no other exit is left for a directive inside.
-        let around = rec.rel_items[close.item + 1..]
-            .iter()
-            .filter(|item| {
-                matches!(item, TileItem::Close(CloseTail::Directive { rel_end: end }) if end == rel_end)
-            })
-            .count();
-        let events = &rec.block_events;
-        let mut index = events.len();
-        while index > 0 {
-            index -= 1;
-            let event = &events[index];
-            if event.kind == Step::Exit
-                && event.name == Name::DirectiveContainerFence
-                && event.point.index == *rel_end
-            {
-                let exits = events[index..]
-                    .iter()
-                    .filter(|other| {
-                        other.kind == Step::Exit
-                            && other.name == Name::DirectiveContainer
-                            && other.point.index == *rel_end
-                    })
-                    .count();
-                if exits != around + 1 {
-                    return false;
-                }
-                // The fence that opens has a name, the one that closes none.
-                let mut inner = index;
-                while inner > 0 {
-                    inner -= 1;
-                    match events[inner].name {
-                        Name::DirectiveContainerFence => return true,
-                        Name::DirectiveNameText => return false,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// The fields, anchor, attributes and node bounds of the callout, list
     /// item, directive or footnote that `open` opened in the scope at
-    /// `depth`.
-    fn frame(
-        &self,
-        open: Spot,
-        depth: usize,
-    ) -> Option<(ContainerProps, Option<String>, Attributes, Bounds)> {
+    /// `depth`, and whether a fence of its own closes it.
+    fn frame(&self, open: Spot, depth: usize) -> Option<(Fields, bool)> {
         let (base, item) = self.item(open)?;
         let TileItem::Open(head) = item else {
             return None;
         };
-        Some(match head {
+        let (mut end, sealed, close) = self.closing(open, depth)?;
+        let (start, props, anchor, attributes) = match head {
             OpenHead::Callout {
                 rel_start,
                 variant,
@@ -1139,26 +770,22 @@ impl<'a> Reader<'a> {
                 attributes,
                 ..
             } => {
-                let start = base + rel_start;
-                let mut end = self.end_of(open, depth);
                 let mut anchor = anchor.clone();
                 if anchor.is_none() {
-                    if let Some((id, stop)) = self
-                        .close_of(open, depth)
-                        .and_then(|close| self.tail_anchor(close, depth))
+                    if let Some((id, stop)) = close.and_then(|close| self.tail_anchor(close, depth))
                     {
                         anchor = Some(id);
                         end = stop;
                     }
                 }
                 (
+                    base + rel_start,
                     ContainerProps::Callout {
                         variant: variant.clone(),
                         collapsed: *collapsed,
                     },
                     anchor,
                     attributes.clone(),
-                    Bounds::new(start, end.max(start)),
                 )
             }
             OpenHead::ListItem {
@@ -1167,21 +794,18 @@ impl<'a> Reader<'a> {
                 anchor,
                 ..
             } => {
-                let start = base + rel_start;
-                let end = match self
-                    .close_of(open, depth)
-                    .and_then(|close| self.item(close))
+                // The item ends before the blank lines that its list has
+                // after it.
+                if let Some((stop, TileItem::Close(CloseTail::ListItem { rel_item_end, .. }))) =
+                    close.and_then(|close| self.item(close))
                 {
-                    Some((stop, TileItem::Close(CloseTail::ListItem { rel_item_end, .. }))) => {
-                        stop + rel_item_end
-                    }
-                    _ => self.end,
-                };
+                    end = stop + rel_item_end;
+                }
                 (
+                    base + rel_start,
                     ContainerProps::ListItem { status: *status },
                     anchor.clone(),
                     Attributes::default(),
-                    Bounds::new(start, end.max(start)),
                 )
             }
             OpenHead::Directive {
@@ -1190,28 +814,31 @@ impl<'a> Reader<'a> {
                 anchor,
                 attributes,
                 ..
-            } => {
-                let start = base + rel_start;
-                (
-                    ContainerProps::Directive { name: name.clone() },
-                    anchor.clone(),
-                    attributes.clone(),
-                    Bounds::new(start, self.end_of(open, depth).max(start)),
-                )
-            }
-            OpenHead::Footnote { rel_start, label } => {
-                let start = base + rel_start;
-                (
-                    ContainerProps::Footnote {
-                        label: label.clone(),
-                    },
-                    None,
-                    Attributes::default(),
-                    Bounds::new(start, self.end_of(open, depth).max(start)),
-                )
-            }
+            } => (
+                base + rel_start,
+                ContainerProps::Directive { name: name.clone() },
+                anchor.clone(),
+                attributes.clone(),
+            ),
+            OpenHead::Footnote { rel_start, label } => (
+                base + rel_start,
+                ContainerProps::Footnote {
+                    label: label.clone(),
+                },
+                None,
+                Attributes::default(),
+            ),
             OpenHead::Definition { .. } | OpenHead::PeerDefBody { .. } => return None,
-        })
+        };
+        Some((
+            (
+                props,
+                anchor,
+                attributes,
+                Bounds::new(start, end.max(start)),
+            ),
+            sealed,
+        ))
     }
 
     /// The nodes and containers of `tile`.
@@ -1230,7 +857,6 @@ impl<'a> Reader<'a> {
                 piece: None,
             },
             scopes: vec![Scope::default()],
-            lists: vec![],
             cursor: base,
             closed: vec![],
         };
@@ -1269,8 +895,6 @@ struct Work<'a, 'b> {
     rec: &'a BlockRecord,
     plan: Plan,
     scopes: Vec<Scope>,
-    /// The lists looked up from their first item in the tile.
-    lists: Vec<(usize, u8)>,
     /// Where the last item ended.
     cursor: usize,
     /// The closed containers that no content came after.
@@ -1284,7 +908,7 @@ impl Work<'_, '_> {
 
     fn head(
         &mut self,
-        fields: (ContainerProps, Option<String>, Attributes, Bounds),
+        fields: Fields,
         outer: Option<u16>,
         extent: Bounds,
         heads: Option<u32>,
@@ -1339,27 +963,21 @@ impl Work<'_, '_> {
         self.scopes.last_mut().expect("expected a scope")
     }
 
-    /// The head of the list of `marker` that the item at `at` in the
+    /// The head of the list of `marker` that the item at `at` of the
     /// current scope is in.
-    fn list(&mut self, at: usize, marker: u8, from: usize) -> Option<u16> {
+    fn list(&mut self, at: Spot, marker: u8, from: usize) -> Option<u16> {
         if let Some(Group::List(other, head)) = self.scope().group {
             if other == marker {
                 return Some(head);
             }
         }
         let depth = self.scopes.len() - 1;
-        let tree = self.reader.tree;
-        let span = if self.lists.contains(&(depth, marker)) {
-            tree.list_span_from_item(self.tile, at, depth, marker)
-        } else {
-            self.lists.push((depth, marker));
-            tree.list_span_for_marker(self.tile, self.rec, depth, marker)
-        }?;
-        let (props, anchor) = self.reader.list_head(&span, depth, marker)?;
-        let local = span.span.start >= self.base && span.span.start < self.stop();
+        let found = self.reader.peers(at, depth)?;
+        let props = self.reader.list_fields(&found)?;
+        let local = found.first.tile == self.tile;
         let outer = self.scope().frame;
         let head = self.head(
-            (props, anchor, Attributes::default(), span.span),
+            (props, found.anchor, Attributes::default(), found.bounds),
             outer,
             Bounds::new(from, from),
             local.then_some(0),
@@ -1458,7 +1076,7 @@ impl Work<'_, '_> {
             OpenHead::Callout { rel_title, .. } => {
                 self.scope().group = None;
                 let outer = self.scope().frame;
-                let Some(fields) = reader.frame(open, depth) else {
+                let Some((fields, _)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
                 let titles = rel_title.as_ref().map_or(0, Vec::len);
@@ -1478,7 +1096,7 @@ impl Work<'_, '_> {
             OpenHead::Directive { rel_label, .. } => {
                 self.scope().group = None;
                 let outer = self.scope().frame;
-                let Some(fields) = reader.frame(open, depth) else {
+                let Some((fields, sealed)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
                 let labels = usize::from(rel_label.is_some());
@@ -1488,7 +1106,7 @@ impl Work<'_, '_> {
                     Bounds::new(from, stop),
                     local.then_some(narrow_wide(labels)),
                 );
-                self.plan.heads[usize::from(head)].sealed = reader.sealed(open, depth);
+                self.plan.heads[usize::from(head)].sealed = sealed;
                 if local {
                     if let Some(node) = rel_label {
                         self.root(node, Some(head));
@@ -1499,14 +1117,14 @@ impl Work<'_, '_> {
             OpenHead::Footnote { .. } => {
                 self.scope().group = None;
                 let outer = self.scope().frame;
-                let Some(fields) = reader.frame(open, depth) else {
+                let Some((fields, _)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
                 self.head(fields, outer, Bounds::new(from, stop), local.then_some(0))
             }
             OpenHead::ListItem { marker, .. } => {
-                let list = self.list(open.item, *marker, from);
-                let (Some(list), Some(fields)) = (list, reader.frame(open, depth)) else {
+                let list = self.list(open, *marker, from);
+                let (Some(list), Some((fields, _))) = (list, reader.frame(open, depth)) else {
                     return self.scopes.push(Scope::default());
                 };
                 self.stretch(list, from, from);
@@ -1591,20 +1209,31 @@ impl Work<'_, '_> {
         });
     }
 
-    /// The table or fenced block that is open where the tile starts.
+    /// The table or fenced block that is open where the tile starts: the
+    /// node that the last peer before the tile is a part of.
     fn carried(&mut self) {
+        let reader = self.reader;
+        let (table, code) = (self.rec.enters_table(), self.rec.enters_code());
+        if !table && !code {
+            return;
+        }
         let depth = self.scopes.len() - 1;
         let outer = self.scope().frame;
         let start = Bounds::new(self.base, self.base);
-        if self.rec.enters_table() {
-            if let Some((columns, bounds)) = self.reader.table_at(self.tile, 0, depth) {
-                let anchor = self.reader.anchor_at(bounds.end, depth);
+        let Some(found) = reader
+            .before(self.tile, 0, depth)
+            .and_then(|last| reader.peers(last, depth))
+        else {
+            return;
+        };
+        if table {
+            if let Some(columns) = reader.columns(&found) {
                 let head = self.head(
                     (
                         ContainerProps::Table { columns },
-                        anchor,
+                        found.anchor,
                         Attributes::default(),
-                        bounds,
+                        found.bounds,
                     ),
                     outer,
                     start,
@@ -1614,16 +1243,17 @@ impl Work<'_, '_> {
                 scope.group = Some(Group::Table(head));
                 scope.last = Some(head);
             }
-        } else if self.rec.enters_code() {
-            if let Some((props, anchor, attributes, bounds, sealed)) =
-                self.reader.code_at(self.tile)
-            {
-                let head = self.head((props, anchor, attributes, bounds), outer, start, None);
-                self.plan.heads[usize::from(head)].sealed = sealed;
-                let scope = self.scope();
-                scope.group = Some(Group::Code(head));
-                scope.last = Some(head);
-            }
+        } else if let Some((props, anchor, attributes)) = reader.code_fields(&found) {
+            let head = self.head(
+                (props, anchor, attributes, found.bounds),
+                outer,
+                start,
+                None,
+            );
+            self.plan.heads[usize::from(head)].sealed = found.floor.sealed;
+            let scope = self.scope();
+            scope.group = Some(Group::Code(head));
+            scope.last = Some(head);
         }
     }
 
@@ -1636,7 +1266,7 @@ impl Work<'_, '_> {
         let end = self.base
             + match tail {
                 CloseTail::Callout { rel_end }
-                | CloseTail::Directive { rel_end }
+                | CloseTail::Directive { rel_end, .. }
                 | CloseTail::Footnote { rel_end }
                 | CloseTail::DefBody { rel_end } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
@@ -1706,7 +1336,7 @@ impl Work<'_, '_> {
                 if !matches!(self.scope().group, Some(Group::List(..))) {
                     self.scope().group = None;
                 }
-                let list = self.list(index, *marker, from);
+                let list = self.list(spot, *marker, from);
                 self.root(node, list.or(frame));
                 if let Some(list) = list {
                     self.stretch(list, from, self.base + node.span.end);
@@ -1787,14 +1417,19 @@ impl Work<'_, '_> {
                         .last()
                         .map_or(rel_span.end, Node::end)
                         .max(rel_span.end);
+                let (bounds, anchor) = reader
+                    .peers(spot, depth)
+                    .map_or((Bounds::new(start, end), None), |found| {
+                        (found.bounds, found.anchor)
+                    });
                 let table = self.head(
                     (
                         ContainerProps::Table {
                             columns: columns.clone(),
                         },
-                        None,
+                        anchor,
                         Attributes::default(),
-                        Bounds::new(start, end),
+                        bounds,
                     ),
                     frame,
                     Bounds::new(start, end),
@@ -1813,18 +1448,20 @@ impl Work<'_, '_> {
                 let table = if let Some(Group::Table(table)) = self.scope().group {
                     table
                 } else {
-                    let cells = match &node.kind {
-                        Kind::TableRow { cells } => cells.len(),
-                        _ => 0,
-                    };
+                    // A row with no table before it is a table of its own.
+                    let found = reader.peers(spot, depth);
+                    let columns = found.as_ref().and_then(|found| reader.columns(found));
+                    let (bounds, anchor) = found.map_or((Bounds::new(start, end), None), |found| {
+                        (found.bounds, found.anchor)
+                    });
                     let table = self.head(
                         (
                             ContainerProps::Table {
-                                columns: vec![Flow::None; cells],
+                                columns: columns.unwrap_or_default(),
                             },
-                            None,
+                            anchor,
                             Attributes::default(),
-                            Bounds::new(start, end),
+                            bounds,
                         ),
                         frame,
                         Bounds::new(start, end),
@@ -1835,10 +1472,6 @@ impl Work<'_, '_> {
                 };
                 self.root(node, Some(table));
                 self.stretch(table, start, end);
-                let head = &mut self.plan.heads[usize::from(table)];
-                if head.shown.opener.is_some() {
-                    head.bounds = Bounds::new(head.bounds.start, head.bounds.end.max(end));
-                }
                 self.scope().last = Some(table);
             }
             TileNode::CodeFencedStart {
@@ -1853,12 +1486,22 @@ impl Work<'_, '_> {
                 literal,
             } => {
                 let bounds = Bounds::new(self.base + rel_span.start, self.base + rel_span.end);
+                // A block that goes on past the tile ends, and is closed,
+                // where its last lines are.
+                let found = if *finishes {
+                    None
+                } else {
+                    reader.peers(spot, depth)
+                };
+                let (whole, sealed) = found.map_or((bounds, *fence_closed), |found| {
+                    (found.bounds, found.floor.sealed)
+                });
                 let fields = if *is_formula {
                     (
                         ContainerProps::FormulaBlock,
                         None,
                         Attributes::default(),
-                        bounds,
+                        whole,
                     )
                 } else {
                     (
@@ -1866,15 +1509,15 @@ impl Work<'_, '_> {
                             info: info.clone(),
                             language: language.clone(),
                             fenced: true,
-                            closed: *fence_closed,
+                            closed: sealed,
                         },
                         anchor.clone(),
                         attributes.clone(),
-                        bounds,
+                        whole,
                     )
                 };
                 let code = self.head(fields, frame, bounds, Some(0));
-                self.plan.heads[usize::from(code)].sealed = *fence_closed;
+                self.plan.heads[usize::from(code)].sealed = sealed;
                 self.plan.piece = Some(LeafPiece {
                     bounds,
                     literal: literal.clone(),
@@ -1983,22 +1626,25 @@ impl Work<'_, '_> {
                         Bounds::new(from, end.max(from)),
                     ))
                 }
-                TileItem::Node(TileNode::ListItem { marker, .. })
-                | TileItem::Open(OpenHead::ListItem { marker, .. }) => {
-                    let span = reader.tree.list_span_of_tail(peer.tile, depth, *marker)?;
-                    let (props, anchor) = reader.list_head(&span, depth, *marker)?;
-                    Some((props, anchor, Attributes::default(), span.span))
+                TileItem::Node(TileNode::ListItem { .. })
+                | TileItem::Open(OpenHead::ListItem { .. }) => {
+                    let found = reader.peers(peer, depth)?;
+                    let props = reader.list_fields(&found)?;
+                    Some((props, found.anchor, Attributes::default(), found.bounds))
                 }
                 TileItem::Node(TileNode::TableStart { .. } | TileNode::TableRow { .. }) => {
-                    let (columns, bounds) = reader.table_at(peer.tile, peer.item, depth)?;
+                    let found = reader.peers(peer, depth)?;
+                    let columns = reader.columns(&found)?;
                     Some((
                         ContainerProps::Table { columns },
-                        Some(id.to_string()),
+                        found.anchor,
                         Attributes::default(),
-                        Bounds::new(bounds.start, bounds.end.max(end)),
+                        found.bounds,
                     ))
                 }
-                TileItem::Open(OpenHead::Callout { .. }) => reader.frame(peer, depth),
+                TileItem::Open(OpenHead::Callout { .. }) => {
+                    reader.frame(peer, depth).map(|(fields, _)| fields)
+                }
                 _ => None,
             });
             fields.map(|fields| self.head(fields, frame, Bounds::new(start, end), None))
@@ -2016,51 +1662,8 @@ impl Work<'_, '_> {
 
     /// The plan, with what the end of the tile settles.
     fn done(mut self) -> Plan {
-        let reader = self.reader;
         let stop = self.stop();
         self.settle(stop);
-        // A table that starts here and goes on, and the anchor of one that
-        // ends here.
-        let depth = self.scopes.len() - 1;
-        if let Some(Group::Table(table)) = self.scope().group {
-            let at = usize::from(table);
-            if self.plan.heads[at].shown.opener.is_some() {
-                if self.rec.leaves_table() {
-                    if let Some((_, bounds)) =
-                        reader.table_at(self.tile, self.rec.rel_items.len(), depth)
-                    {
-                        self.plan.heads[at].bounds = bounds;
-                        self.plan.heads[at].shown.anchor = reader.anchor_at(bounds.end, depth);
-                    }
-                } else if self.plan.heads[at].shown.anchor.is_none() {
-                    let last = self.rec.rel_items.len().saturating_sub(1);
-                    let spot = Spot {
-                        tile: self.tile,
-                        item: last,
-                    };
-                    if let Some((id, end)) = reader.tail_anchor(spot, depth) {
-                        let head = &mut self.plan.heads[at];
-                        head.shown.anchor = Some(id);
-                        head.bounds = Bounds::new(head.bounds.start, end.max(head.bounds.start));
-                    }
-                }
-            }
-        }
-        // A fenced block that starts here and goes on.
-        if let Some(Group::Code(code)) = self.scope().group {
-            let at = usize::from(code);
-            if self.plan.heads[at].shown.opener.is_some() && self.rec.leaves_code() {
-                if let Some((props, anchor, attributes, bounds, sealed)) = reader.code_at(self.tile)
-                {
-                    let head = &mut self.plan.heads[at];
-                    head.shown.props = props;
-                    head.shown.anchor = anchor;
-                    head.shown.attributes = attributes;
-                    head.bounds = bounds;
-                    head.sealed = sealed;
-                }
-            }
-        }
         // What is open where the tile ends holds the rest of it.
         for index in 1..self.scopes.len() {
             let Some(frame) = self.scopes[index].frame else {
@@ -2111,6 +1714,8 @@ struct Leaf {
     name: Name,
     /// The construct it is in; `0` for none.
     unit: u32,
+    /// Whether it is of the block, and not of a region of text in it.
+    block: bool,
     /// Whether it is in a fence of a block.
     fence: bool,
     /// How much containers with a prefix of their own it is in.
@@ -2150,6 +1755,7 @@ fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mu
                     bounds: Bounds::new(base + event.point.index, base + exit.point.index),
                     name: event.name,
                     unit,
+                    block,
                     fence,
                     frames,
                 });
@@ -2217,12 +1823,15 @@ impl Reader<'_> {
 
         // The forest in pre-order.
         let mut flat: Vec<Flat> = vec![];
+        // Which of them are text: what the block presents as it is.
+        let mut texts: Vec<bool> = vec![];
         let mut left: Vec<Visit> = plan.nodes.iter().rev().map(Visit::Enter).collect();
         while let Some(visit) = left.pop() {
             match visit {
                 Visit::Enter(node) => {
                     left.push(Visit::Leave(flat.len()));
                     flat.push((node.span, 0, node.span));
+                    texts.push(matches!(node.kind, Kind::Text { .. }));
                     left.extend(node.owned().into_iter().rev().map(Visit::Enter));
                 }
                 Visit::Leave(at) => {
@@ -2267,11 +1876,12 @@ impl Reader<'_> {
                 }
             }
             let sort = leaf.name.sort();
-            let node = open
+            let within = open
                 .iter()
                 .rev()
                 .find(|at| holds(flat[**at].0, bounds))
-                .map(|at| TokenOwner::Node(narrow_wide(*at)));
+                .copied();
+            let node = within.map(|at| TokenOwner::Node(narrow_wide(at)));
             let inner = |fits: fn(&Head) -> bool| {
                 plan.heads
                     .iter()
@@ -2310,16 +1920,11 @@ impl Reader<'_> {
                 .or(node)
                 .or_else(|| inner(|_| true).map(TokenOwner::Container))
                 .unwrap_or(TokenOwner::Tile);
-            // A block identifier that no block takes is the text of a
-            // paragraph: the node whose span is the identifier's own.
-            let shown = leaf.name == Name::BlockIdentifier
-                && open
-                    .iter()
-                    .rev()
-                    .find(|at| holds(flat[**at].0, bounds))
-                    .is_some_and(|at| flat[*at].0 == bounds);
+            // A delimiter of the block in a text of it formed nothing: the
+            // block refused it, and presents its bytes.
+            let refused = leaf.block && within.is_some_and(|at| texts[at]);
             let class = match sort {
-                _ if shown => Class::Content,
+                Sort::Delimiter if refused => Class::Literal,
                 Sort::Content | Sort::Whole | Sort::Part => Class::Content,
                 Sort::Prefix => Class::Prefix,
                 Sort::Space => Class::Space,

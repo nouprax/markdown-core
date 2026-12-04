@@ -1,0 +1,610 @@
+//! What the peers of one scope make together, as a summary that combines.
+//!
+//! A scope is the content of one container, or of the document: its peers
+//! are the items right in it. Peers side by side make one node when they
+//! fuse: the items of a list, the definitions of a definition list, the rows
+//! of a table, the pieces of a fenced block, a block and the identifier line
+//! after it. [`peer_fuses`] is the one rule for that, at each depth.
+//!
+//! A stretch of items goes down to a least depth and up from it: its floor.
+//! [`FloorStats`] sums up the peers a stretch has at its floor, so that two
+//! stretches side by side combine into the summary of both.
+
+use crate::ast::{Kind, Node};
+use crate::session::tree::{CloseTail, OpenHead, TileItem, TileNode};
+
+/// What a peer leaves for the peer after it to fuse with: for a container
+/// that is still open, what it leaves once it closes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RightBorder {
+    /// No peer.
+    #[default]
+    Vacant,
+    /// A node that takes no further peer, but an identifier line when
+    /// `accepts_anchor`.
+    Plain { accepts_anchor: bool },
+    /// A list item of `marker`.
+    List { marker: u8 },
+    /// A definition, or one more of its bodies.
+    Defs,
+    /// A table that takes rows.
+    Table,
+    /// A fenced block that takes lines.
+    Fence,
+}
+
+/// What a peer is to the peer before it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LeftBorder {
+    /// No peer.
+    #[default]
+    Vacant,
+    /// A node of its own.
+    Plain,
+    /// A list item of `marker`.
+    List { marker: u8 },
+    /// A definition.
+    DefTerm,
+    /// One more of the bodies of a definition.
+    DefBody,
+    /// A row of a table.
+    TableRow,
+    /// Lines of a fenced block.
+    FencePiece,
+    /// A block identifier line under `quotes` quote markers. `blank` tells
+    /// whether a blank line is before it: its tile tells, or else the end
+    /// of the tile before, once that is in the stretch.
+    Anchor { quotes: u16, blank: Option<bool> },
+}
+
+/// Whether the peer `right` is part of the node that the peer before it,
+/// which left `left`, is part of.
+#[must_use]
+pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
+    match (left, right) {
+        (RightBorder::List { marker: one }, LeftBorder::List { marker: other }) => one == other,
+        (RightBorder::Defs, LeftBorder::DefTerm | LeftBorder::DefBody)
+        | (RightBorder::Table, LeftBorder::TableRow)
+        | (RightBorder::Fence, LeftBorder::FencePiece) => true,
+        (
+            RightBorder::Plain {
+                accepts_anchor: true,
+            }
+            | RightBorder::List { .. }
+            | RightBorder::Table,
+            LeftBorder::Anchor { blank, .. },
+        ) => blank == Some(true),
+        _ => false,
+    }
+}
+
+/// What the lines of a list item's content do to its list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BodyRun {
+    /// The item is loose.
+    pub loose: bool,
+    /// A block is in it.
+    pub block: bool,
+    /// A blank line is in it.
+    pub blank: bool,
+}
+
+impl BodyRun {
+    /// The lines of `self` and then those of `next`: a block after a blank
+    /// line makes the item loose.
+    #[must_use]
+    pub fn then(self, next: Self) -> Self {
+        Self {
+            loose: self.loose || next.loose || (self.blank && next.block),
+            block: self.block || next.block,
+            blank: self.blank || next.blank,
+        }
+    }
+}
+
+/// How many of the peers of a scope are definitions, how many are further
+/// bodies of a definition, and how many are neither.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DefRun {
+    pub terms: u32,
+    pub bodies: u32,
+    pub others: u32,
+}
+
+impl DefRun {
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        Self {
+            terms: self.terms.saturating_add(right.terms),
+            bodies: self.bodies.saturating_add(right.bodies),
+            others: self.others.saturating_add(right.others),
+        }
+    }
+}
+
+/// The peers a stretch of items has at its floor.
+///
+/// Offsets are from the start of the first tile of the stretch. The fields
+/// of a list, a fenced block or a definition are those of the node the
+/// peers make when they make one: a reader asks for them over a stretch
+/// that is one node.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FloorStats {
+    /// How many nodes the peers that start here make, when nothing is
+    /// before them.
+    pub blocks: usize,
+    /// The first peer that starts here.
+    pub first: LeftBorder,
+    /// What the last peer that starts here leaves.
+    pub last: RightBorder,
+    /// Where the last peer that ends here ends.
+    pub end: Option<usize>,
+    /// `end` is where the container that is open where the stretch starts
+    /// closes: what opened it may set a later end.
+    pub end_leads: bool,
+    /// The least end of the container that is open where the stretch ends.
+    pub open_least_end: Option<usize>,
+    /// An identifier line here gave its identifier to the peer before it.
+    pub anchored: bool,
+    /// A blank line between two list items, or a loose item.
+    pub loose: bool,
+    /// The last list item that closed here left a blank line after it.
+    pub tail_blank: bool,
+    /// The content lines here of the list item that is open where the
+    /// stretch starts.
+    pub lead_body: BodyRun,
+    /// The content lines here of the list item that is open where the
+    /// stretch ends.
+    pub tail_body: BodyRun,
+    /// The content lines here of the list item the floor is the content of.
+    pub outer_body: BodyRun,
+    /// A fence closes the fenced block, or the directive, that ends here.
+    pub sealed: bool,
+    /// The peers that start here, as a definition list sorts them.
+    pub defs: DefRun,
+}
+
+impl FloorStats {
+    /// Whether a peer starts here.
+    #[must_use]
+    pub fn has_peers(&self) -> bool {
+        self.first != LeftBorder::Vacant
+    }
+
+    /// The summary with its offsets moved `shift` on.
+    fn shifted(mut self, shift: usize) -> Self {
+        self.end = self.end.map(|end| end + shift);
+        self.open_least_end = self.open_least_end.map(|end| end + shift);
+        self
+    }
+
+    /// The peer that `head` opens.
+    fn of_open(head: &OpenHead) -> Self {
+        let (first, last) = match head {
+            OpenHead::Callout { anchor, .. } => (
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: anchor.is_none(),
+                },
+            ),
+            OpenHead::ListItem { marker, .. } => (
+                LeftBorder::List { marker: *marker },
+                RightBorder::List { marker: *marker },
+            ),
+            OpenHead::Definition { .. } => (LeftBorder::DefTerm, RightBorder::Defs),
+            OpenHead::PeerDefBody { .. } => (LeftBorder::DefBody, RightBorder::Defs),
+            OpenHead::Directive { .. } | OpenHead::Footnote { .. } => (
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: false,
+                },
+            ),
+        };
+        let open_least_end = match head {
+            OpenHead::Definition {
+                rel_start,
+                rel_min_end,
+                ..
+            } => Some((*rel_min_end).max(*rel_start)),
+            OpenHead::PeerDefBody { rel_min_end } => Some(*rel_min_end),
+            _ => None,
+        };
+        let mut defs = DefRun::default();
+        match head {
+            OpenHead::Definition { .. } => defs.terms = 1,
+            OpenHead::PeerDefBody { .. } => defs.bodies = 1,
+            _ => defs.others = 1,
+        }
+        Self {
+            blocks: 1,
+            first,
+            last,
+            open_least_end,
+            defs,
+            ..Self::default()
+        }
+    }
+
+    /// What `tail` closes, seen from the scope it is a peer of.
+    fn of_close(tail: &CloseTail) -> Self {
+        let (end, tail_blank, sealed) = match tail {
+            CloseTail::Callout { rel_end }
+            | CloseTail::Footnote { rel_end }
+            | CloseTail::DefBody { rel_end } => (*rel_end, false, false),
+            CloseTail::Directive {
+                rel_end,
+                fence_closed,
+            } => (*rel_end, false, *fence_closed),
+            CloseTail::ListItem {
+                rel_item_end,
+                rel_list_end,
+                tail_blank,
+            } => ((*rel_item_end).max(*rel_list_end), *tail_blank, false),
+        };
+        Self {
+            end: Some(end),
+            end_leads: true,
+            tail_blank,
+            sealed,
+            ..Self::default()
+        }
+    }
+
+    /// The peer that `node` is.
+    fn of_node(node: &TileNode) -> Self {
+        let plain = RightBorder::Plain {
+            accepts_anchor: false,
+        };
+        let mut out = Self {
+            blocks: 1,
+            ..Self::default()
+        };
+        out.defs.others = 1;
+        match node {
+            TileNode::Block(node) => {
+                out.first = LeftBorder::Plain;
+                out.last = RightBorder::Plain {
+                    accepts_anchor: node.anchor.is_none()
+                        && matches!(
+                            node.kind,
+                            Kind::List { .. } | Kind::Callout { .. } | Kind::Table { .. }
+                        ),
+                };
+                out.end = Some(node.span.end);
+            }
+            TileNode::ListItem {
+                marker,
+                item_loose,
+                tail_blank,
+                rel_list_end,
+                node,
+                ..
+            } => {
+                out.first = LeftBorder::List { marker: *marker };
+                out.last = RightBorder::List { marker: *marker };
+                out.end = Some(node.span.end.max(*rel_list_end));
+                out.loose = *item_loose;
+                out.tail_blank = *tail_blank;
+            }
+            TileNode::Definition(node) => {
+                out.first = LeftBorder::DefTerm;
+                out.last = RightBorder::Defs;
+                out.end = Some(node.span.end);
+                out.defs = DefRun {
+                    terms: 1,
+                    ..DefRun::default()
+                };
+            }
+            TileNode::PeerDefBody { rel_end, content } => {
+                out.first = LeftBorder::DefBody;
+                out.last = RightBorder::Defs;
+                out.end = Some(content.last().map_or(*rel_end, Node::end).max(*rel_end));
+                out.defs = DefRun {
+                    bodies: 1,
+                    ..DefRun::default()
+                };
+            }
+            TileNode::TableStart { rel_span, rows, .. } => {
+                out.first = LeftBorder::Plain;
+                out.last = RightBorder::Table;
+                out.end = Some(
+                    rows.last()
+                        .map_or(rel_span.end, Node::end)
+                        .max(rel_span.end),
+                );
+            }
+            TileNode::TableRow { node } => {
+                out.first = LeftBorder::TableRow;
+                out.last = RightBorder::Table;
+                out.end = Some(node.span.end);
+            }
+            TileNode::CodeFencedStart {
+                rel_span,
+                finishes,
+                fence_closed,
+                ..
+            } => {
+                out.first = LeftBorder::Plain;
+                out.last = if *finishes { plain } else { RightBorder::Fence };
+                out.end = Some(rel_span.end);
+                out.sealed = *fence_closed;
+            }
+            TileNode::CodeFencedPiece {
+                rel_end,
+                finishes,
+                fence_closed,
+                ..
+            } => {
+                out.first = LeftBorder::FencePiece;
+                out.last = if *finishes { plain } else { RightBorder::Fence };
+                out.end = *rel_end;
+                out.sealed = *fence_closed;
+            }
+            TileNode::AnchorLine {
+                rel_line_span,
+                quotes_before,
+                local_blank_before,
+                ..
+            } => {
+                out.first = LeftBorder::Anchor {
+                    quotes: *quotes_before,
+                    blank: *local_blank_before,
+                };
+                out.last = plain;
+                out.end = Some(rel_line_span.end);
+            }
+        }
+        out
+    }
+}
+
+/// Where an identifier line that gives its identifier away ends: at its
+/// identifier, not at its line.
+fn anchor_end(item: &TileItem) -> Option<usize> {
+    match item {
+        TileItem::Node(TileNode::AnchorLine { rel_id_span, .. }) => Some(rel_id_span.end),
+        _ => None,
+    }
+}
+
+/// The depths of a stretch and its floor.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScopeStats {
+    /// Whether the stretch has an item or a tile: the default has none.
+    pub live: bool,
+    /// The depth where the stretch starts.
+    pub entry_depth: u16,
+    /// The depth where it ends.
+    pub exit_depth: u16,
+    /// The least depth in it.
+    pub min_depth: u16,
+    /// Whether a tile ends in the stretch.
+    pub ended: bool,
+    /// The count of quote markers on the blank line that the last tile to
+    /// end in the stretch ended on, when it ended on one.
+    pub last_tail_quotes: Option<u16>,
+    /// The peers at `min_depth`.
+    pub floor: FloorStats,
+    /// Where the identifier of the first peer ends, when that peer is an
+    /// identifier line.
+    first_anchor_end: Option<usize>,
+}
+
+fn narrow(depth: usize) -> u16 {
+    u16::try_from(depth).unwrap_or(u16::MAX)
+}
+
+impl ScopeStats {
+    /// The summary of a stretch with no item, at `depth`.
+    #[must_use]
+    pub fn level(depth: usize) -> Self {
+        let depth = narrow(depth);
+        Self {
+            live: true,
+            entry_depth: depth,
+            exit_depth: depth,
+            min_depth: depth,
+            ..Self::default()
+        }
+    }
+
+    /// The summary of the lines `body` of the list item whose content is
+    /// the scope at `depth`.
+    #[must_use]
+    pub fn of_body(depth: usize, body: BodyRun) -> Self {
+        let mut out = Self::level(depth);
+        out.floor.outer_body = body;
+        out
+    }
+
+    /// The summary of the one item `item`, which is at `depth`. What an
+    /// item step tells is of the scope it names: [`ScopeStats::of_body`].
+    #[must_use]
+    pub fn of_item(depth: usize, item: &TileItem) -> Self {
+        let mut out = Self::level(depth);
+        match item {
+            TileItem::ItemStep { .. } => {}
+            TileItem::Open(head) => {
+                out.exit_depth = narrow(depth + 1);
+                out.floor = FloorStats::of_open(head);
+            }
+            TileItem::Close(tail) => {
+                let below = narrow(depth.saturating_sub(1));
+                out.exit_depth = below;
+                out.min_depth = below;
+                out.floor = FloorStats::of_close(tail);
+            }
+            TileItem::Node(node) => {
+                out.floor = FloorStats::of_node(node);
+                out.first_anchor_end = anchor_end(item);
+            }
+        }
+        out
+    }
+
+    /// The summary of the stretch up to the end of its tile, which ended on
+    /// a blank line of `quotes` quote markers when it ended on one.
+    #[must_use]
+    pub fn closed(mut self, quotes: Option<u16>) -> Self {
+        self.ended = true;
+        self.last_tail_quotes = quotes;
+        self
+    }
+
+    /// The peers of the scope at `depth`, when that is the floor.
+    #[must_use]
+    pub fn floor_at(&self, depth: usize) -> Option<&FloorStats> {
+        (self.live && self.min_depth == narrow(depth)).then_some(&self.floor)
+    }
+
+    /// How many nodes the peers of the scope at `depth` make here: none
+    /// when the stretch is all in a container of that scope, and no count
+    /// when the scope ends in the stretch.
+    #[must_use]
+    pub fn blocks_at(&self, depth: usize) -> Option<usize> {
+        let depth = narrow(depth);
+        if !self.live || self.min_depth > depth {
+            Some(0)
+        } else if self.min_depth == depth {
+            Some(self.floor.blocks)
+        } else {
+            None
+        }
+    }
+
+    /// The summary of the stretch of `self` and then that of `right`,
+    /// whose first tile starts `shift` after the first tile of `self`.
+    #[must_use]
+    pub fn combine(self, right: Self, shift: usize) -> Self {
+        if !self.live {
+            return right.moved(shift);
+        }
+        if !right.live {
+            return self;
+        }
+        let mut out = Self {
+            live: true,
+            entry_depth: self.entry_depth,
+            exit_depth: right.exit_depth,
+            min_depth: self.min_depth.min(right.min_depth),
+            ended: self.ended || right.ended,
+            last_tail_quotes: if right.ended {
+                right.last_tail_quotes
+            } else {
+                self.last_tail_quotes
+            },
+            floor: self.floor,
+            first_anchor_end: self.first_anchor_end,
+        };
+        let (left, mut next) = (self.floor, right.floor.shifted(shift));
+        if self.ended {
+            // The tile before the identifier line's tile ends in `self`.
+            if let LeftBorder::Anchor {
+                quotes,
+                blank: None,
+            } = next.first
+            {
+                let blank = self.last_tail_quotes.is_some_and(|before| before <= quotes);
+                next.first = LeftBorder::Anchor {
+                    quotes,
+                    blank: Some(blank),
+                };
+            }
+        }
+        if self.min_depth < right.min_depth {
+            // `right` is in the container that is open where `self` ends.
+            if right.min_depth == self.min_depth + 1 {
+                out.floor.tail_body = left.tail_body.then(next.outer_body);
+            }
+            return out;
+        }
+        if self.min_depth > right.min_depth {
+            // `self` is in the container that `right` closes first.
+            out.floor = next;
+            out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
+            if self.min_depth == right.min_depth + 1 {
+                out.floor.lead_body = left.outer_body.then(next.lead_body);
+            }
+            return out;
+        }
+        let across = self.exit_depth > self.min_depth;
+        let fused = left.has_peers() && next.has_peers() && peer_fuses(left.last, next.first);
+        let anchors = fused && matches!(next.first, LeftBorder::Anchor { .. });
+        let mut floor = FloorStats {
+            blocks: left.blocks + next.blocks - usize::from(fused),
+            first: if left.has_peers() {
+                left.first
+            } else {
+                next.first
+            },
+            last: if next.has_peers() {
+                next.last
+            } else {
+                left.last
+            },
+            end: left.end,
+            end_leads: left.end_leads,
+            open_least_end: if right.exit_depth > right.min_depth {
+                next.open_least_end
+            } else {
+                None
+            },
+            anchored: left.anchored || next.anchored || anchors,
+            loose: left.loose || next.loose,
+            tail_blank: left.tail_blank,
+            lead_body: left.lead_body,
+            tail_body: next.tail_body,
+            outer_body: left.outer_body.then(next.outer_body),
+            sealed: left.sealed || next.sealed,
+            defs: left.defs.combine(next.defs),
+        };
+        if !left.has_peers() {
+            out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
+        }
+        // The end of an identifier line that fuses is the end of its
+        // identifier.
+        let next_end = if anchors && next.blocks == 1 {
+            right.first_anchor_end.map(|end| end + shift)
+        } else {
+            next.end
+        };
+        if across {
+            // One container is open from `self` into `right`.
+            if next.end_leads {
+                floor.end = next_end.max(left.open_least_end).or(left.end);
+            } else if next_end.is_some() {
+                floor.end = next_end;
+            }
+            floor.end_leads = false;
+            floor.loose |= left.tail_body.then(next.lead_body).loose;
+            floor.tail_blank = next.tail_blank;
+        } else {
+            if next_end.is_some() {
+                floor.end = if fused {
+                    next_end.max(left.end)
+                } else {
+                    next_end
+                };
+                floor.end_leads = false;
+            }
+            if next.has_peers() {
+                // A blank line after a list item and before the next one
+                // of its list.
+                floor.loose |=
+                    fused && left.tail_blank && matches!(next.first, LeftBorder::List { .. });
+                floor.tail_blank = next.tail_blank;
+            }
+        }
+        out.floor = floor;
+        out
+    }
+
+    /// The summary as one that starts `shift` after where offsets count
+    /// from.
+    fn moved(mut self, shift: usize) -> Self {
+        self.floor = self.floor.shifted(shift);
+        self.first_anchor_end = self.first_anchor_end.map(|end| end + shift);
+        self
+    }
+}

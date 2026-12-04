@@ -2107,6 +2107,13 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         "> ```\n> a\n>\n\n#id#\n",
         "- > ```\n\n#id#\n",
         "\n#id#\n",
+        // A list that took an identifier line takes no further item.
+        "- a\n\n#id#\n- b\n",
+        "- a\n\n#id#\n\n- b\n",
+        "- a\n- b\n\n#id#\n- c\n\n#k#\n",
+        "> [!note]\n> x\n\n#id#\n- b\n",
+        "| a |\n| - |\n| 1 |\n\n#id#\n| 2 |\n",
+        "- a\n\n  x\n\n#id#\n- b\n\n  y\n",
     ] {
         let sess = Session::open(sample, DialectProfile::core()).expect("open container fence");
         let snap = sess.snapshot();

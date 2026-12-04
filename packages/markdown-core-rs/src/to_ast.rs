@@ -3293,7 +3293,10 @@ impl Compiler<'_> {
                 } else {
                     self.stop(enter)
                 };
-                CloseTail::Directive { rel_end }
+                CloseTail::Directive {
+                    rel_end,
+                    fence_closed: has_close_fence,
+                }
             }
             Container::FootnoteDefinition => {
                 let (last, content_end) = self.last(enter);

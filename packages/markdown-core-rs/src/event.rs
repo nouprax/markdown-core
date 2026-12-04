@@ -3265,7 +3265,8 @@ pub enum Name {
     /// * **Context**:
     ///   [`Paragraph`][Name::Paragraph]
     /// * **Content model**:
-    ///   void
+    ///   [`BlockIdentifierMarker`][Name::BlockIdentifierMarker],
+    ///   [`BlockIdentifierValue`][Name::BlockIdentifierValue]
     /// * **Construct**:
     ///   [`block_identifier`][crate::construct::block_identifier]
     ///
@@ -3276,6 +3277,42 @@ pub enum Name {
     ///       ^^^
     /// ```
     BlockIdentifier,
+    /// Block identifier marker: a `#` around the value.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`BlockIdentifier`][Name::BlockIdentifier]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`block_identifier`][crate::construct::block_identifier]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a #b#
+    ///       ^ ^
+    /// ```
+    BlockIdentifierMarker,
+    /// Block identifier value: the name between the markers.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`BlockIdentifier`][Name::BlockIdentifier]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`block_identifier`][crate::construct::block_identifier]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a #b#
+    ///        ^
+    /// ```
+    BlockIdentifierValue,
     /// Block identifier tail: what a block identifier cut from the end of a
     /// paragraph, itself and the whitespace around it.
     ///
@@ -4282,6 +4319,8 @@ impl Name {
             | Name::ListItemPrefix
             | Name::ListItemValue
             | Name::BlockIdentifier
+            | Name::BlockIdentifierMarker
+            | Name::BlockIdentifierValue
             | Name::BlockIdentifierTail
             | Name::FormulaFence
             | Name::FormulaSequence
@@ -4319,7 +4358,7 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 102] = [
+pub const VOID_EVENTS: [Name; 103] = [
     Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
@@ -4382,7 +4421,8 @@ pub const VOID_EVENTS: [Name; 102] = [
     Name::LineEnding,
     Name::ListItemMarker,
     Name::ListItemValue,
-    Name::BlockIdentifier,
+    Name::BlockIdentifierMarker,
+    Name::BlockIdentifierValue,
     Name::BlockIdentifierTail,
     Name::FormulaSequence,
     Name::FormulaChunk,
@@ -4494,6 +4534,7 @@ impl Name {
             | Name::CrossLinkDest
             | Name::TopicText
             | Name::CommentText
+            | Name::BlockIdentifierValue
             | Name::CustomToken => Sort::Content,
             Name::AttributesMarker
             | Name::AttributeEquals
@@ -4544,10 +4585,10 @@ impl Name {
             | Name::ResourceMarker
             | Name::ResourceTitleMarker
             | Name::StrongSequence
+            | Name::BlockIdentifierMarker
             | Name::ResourceDestinationLiteralMarker => Sort::Delimiter,
             Name::HardBreakEscape
             | Name::HardBreakTail
-            | Name::BlockIdentifier
             | Name::TableCellDivider
             | Name::TableDelimiterMarker
             | Name::TableDelimiterFiller
@@ -4665,6 +4706,7 @@ impl Name {
             | Name::ListOrdered
             | Name::ListUnordered
             | Name::BlockIdentifierLine
+            | Name::BlockIdentifier
             | Name::Formula
             | Name::FormulaFlow
             | Name::Paragraph

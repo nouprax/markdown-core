@@ -2,7 +2,7 @@
 //!
 //! Stores document UTF-8 bytes in shared immutable leaf chunks (`512..=2048` bytes,
 //! each a whole number of scalars) under a persistent B-tree of any tier count
-//! (`32..=64` children per branch) with associative `(bytes, utf16, breaks,
+//! (`4..=8` children per branch) with associative `(bytes, utf16, breaks,
 //! starts_lf, ends_cr)` summaries. Every lookup and unit conversion walks one
 //! root-to-leaf path (`O(log n)`), and a commit of `k` edits splits and
 //! concatenates along `O(k)` such paths, sharing every untouched subtree.

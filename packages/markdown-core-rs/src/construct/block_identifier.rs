@@ -25,6 +25,8 @@
 //! ## Tokens
 //!
 //! * [`BlockIdentifier`][Name::BlockIdentifier]
+//! * [`BlockIdentifierMarker`][Name::BlockIdentifierMarker]
+//! * [`BlockIdentifierValue`][Name::BlockIdentifierValue]
 //! * [`BlockIdentifierLine`][Name::BlockIdentifierLine]
 //! * [`BlockIdentifierTail`][Name::BlockIdentifierTail]
 //!
@@ -34,7 +36,7 @@
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::{definition_term, table};
-use crate::event::{Content, Event, Kind, Link, Name};
+use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
@@ -208,27 +210,41 @@ pub fn tail(tokenizer: &mut Tokenizer) {
         tails.push((pair[0].point.clone(), pair[1].point.clone()));
     }
     // The tail around the identifier is whitespace: each stretch of it is
-    // an event, and the identifier is one between them.
+    // an event, and the identifier is one between them, around its markers
+    // and its value.
+    let open = advance(bytes, &start, start.index + 1);
+    let close = advance(bytes, &open, end.index - 1);
+    let mut push = |kind, name, point: &Point| {
+        tokenizer.events.push(Event {
+            kind,
+            name,
+            point: point.clone(),
+            link: None,
+        });
+    };
     for (from, to) in tails {
         let holds = from.index <= start.index && end.index <= to.index;
-        let mut pieces = Vec::with_capacity(3);
-        if holds {
-            pieces.push((Name::BlockIdentifierTail, from, start.clone()));
-            pieces.push((Name::BlockIdentifier, start.clone(), end.clone()));
-            pieces.push((Name::BlockIdentifierTail, end.clone(), to));
+        let spaces = if holds {
+            [(&from, &start), (&end, &to)]
         } else {
-            pieces.push((Name::BlockIdentifierTail, from, to));
-        }
-        for (name, from, to) in pieces {
-            if from.index < to.index {
-                for (kind, point) in [(Kind::Enter, from), (Kind::Exit, to)] {
-                    tokenizer.events.push(Event {
-                        kind,
-                        name,
-                        point,
-                        link: None,
-                    });
+            [(&from, &to), (&to, &to)]
+        };
+        for (at, (from, to)) in spaces.into_iter().enumerate() {
+            if at == 1 && holds {
+                push(Kind::Enter, Name::BlockIdentifier, &start);
+                for (name, from, to) in [
+                    (Name::BlockIdentifierMarker, &start, &open),
+                    (Name::BlockIdentifierValue, &open, &close),
+                    (Name::BlockIdentifierMarker, &close, &end),
+                ] {
+                    push(Kind::Enter, name, from);
+                    push(Kind::Exit, name, to);
                 }
+                push(Kind::Exit, Name::BlockIdentifier, &end);
+            }
+            if from.index < to.index {
+                push(Kind::Enter, Name::BlockIdentifierTail, from);
+                push(Kind::Exit, Name::BlockIdentifierTail, to);
             }
         }
     }
@@ -237,38 +253,46 @@ pub fn tail(tokenizer: &mut Tokenizer) {
 /// Give the paragraph from `enter` to `exit` its identifier back, as data:
 /// a setext heading has no identifier.
 pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
-    let mut last: Option<usize> = None;
+    // The data before: where it enters and where it exits.
+    let mut last: Option<(usize, usize)> = None;
     let mut index = enter + 1;
     while index < exit {
-        // The identifier is a stretch of the tail as the others are.
-        let name = if tokenizer.events[index].name == Name::BlockIdentifier {
-            Name::BlockIdentifierTail
-        } else {
-            tokenizer.events[index].name
-        };
-        // A tail right after the data it was cut from joins it again.
-        let touches = name == Name::BlockIdentifierTail
-            && tokenizer.events[index].kind == Kind::Enter
-            && matches!(last, Some(previous) if tokenizer.events[previous + 1].point.index
-                == tokenizer.events[index].point.index);
-        if let (true, Some(previous)) = (touches, last) {
-            tokenizer.events[previous + 1].point = tokenizer.events[index + 1].point.clone();
-            tokenizer.map.add(index, 2, vec![]);
-            index += 2;
+        let name = tokenizer.events[index].name;
+        if tokenizer.events[index].kind == Kind::Exit {
+            index += 1;
             continue;
         }
-        if name == Name::BlockIdentifierTail {
+        // The identifier is a stretch of the tail as the others are: its
+        // markers and its value are no events.
+        let close = if name == Name::BlockIdentifier {
+            tokenizer.map.add(index + 1, 6, vec![]);
+            index + 7
+        } else {
+            index + 1
+        };
+        let tail = matches!(name, Name::BlockIdentifier | Name::BlockIdentifierTail);
+        // A tail right after the data it was cut from joins it again.
+        let touches = tail
+            && matches!(last, Some((_, previous)) if tokenizer.events[previous].point.index
+                == tokenizer.events[index].point.index);
+        if let (true, Some((_, previous))) = (touches, last) {
+            tokenizer.events[previous].point = tokenizer.events[close].point.clone();
+            tokenizer.map.add(index, 1, vec![]);
+            tokenizer.map.add(close, 1, vec![]);
+            index = close + 1;
+            continue;
+        }
+        if tail {
             tokenizer.events[index].name = Name::Data;
-            tokenizer.events[index + 1].name = Name::Data;
+            tokenizer.events[close].name = Name::Data;
             tokenizer.events[index].link = Some(Link {
-                previous: last,
+                previous: None,
                 next: None,
                 content: Content::Text,
             });
         }
-        if tokenizer.events[index].name == Name::Data && tokenizer.events[index].kind == Kind::Enter
-        {
-            if let Some(previous) = last {
+        if tokenizer.events[index].name == Name::Data {
+            if let Some((previous, _)) = last {
                 if let Some(link) = tokenizer.events[previous].link.as_mut() {
                     link.next = Some(index);
                 }
@@ -276,9 +300,9 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
                     link.previous = Some(previous);
                 }
             }
-            last = Some(index);
+            last = Some((index, close));
         }
-        index += 1;
+        index = close + 1;
     }
 }
 
@@ -320,7 +344,9 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 fn before(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'#') {
         tokenizer.enter(Name::BlockIdentifier);
+        tokenizer.enter(Name::BlockIdentifierMarker);
         tokenizer.consume();
+        tokenizer.exit(Name::BlockIdentifierMarker);
         State::Next(StateName::BlockIdentifier(Step::Inside { size: 0 }))
     } else {
         State::Nok
@@ -336,11 +362,17 @@ fn before(tokenizer: &mut Tokenizer) -> State {
 fn inside(tokenizer: &mut Tokenizer, size: usize) -> State {
     match tokenizer.current {
         Some(byte) if inner(byte) => {
+            if size == 0 {
+                tokenizer.enter(Name::BlockIdentifierValue);
+            }
             tokenizer.consume();
             State::Next(StateName::BlockIdentifier(Step::Inside { size: size + 1 }))
         }
         Some(b'#') if size > 0 => {
+            tokenizer.exit(Name::BlockIdentifierValue);
+            tokenizer.enter(Name::BlockIdentifierMarker);
             tokenizer.consume();
+            tokenizer.exit(Name::BlockIdentifierMarker);
             State::Next(StateName::BlockIdentifier(Step::Close))
         }
         _ => State::Nok,

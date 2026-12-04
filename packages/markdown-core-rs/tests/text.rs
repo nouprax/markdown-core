@@ -230,9 +230,10 @@ fn rope_adds_tiers_with_size_and_remains_shallow() {
     let small = TextStore::from_text(&line.repeat(64));
     let wide = TextStore::from_text(&line.repeat(1 << 18));
     assert!(small.tier_count() <= 1);
-    // 16 MiB over 1 KiB leaves and 32..=64-way branches: three tiers of branches, four at most.
+    // 16 MiB over 1 KiB leaves and 4..=8-way branches: five tiers of
+    // branches when each is full, eight when each is half full.
     assert!(
-        (3..=4).contains(&wide.tier_count()),
+        (5..=8).contains(&wide.tier_count()),
         "{}",
         wide.tier_count()
     );
@@ -248,7 +249,7 @@ fn rope_adds_tiers_with_size_and_remains_shallow() {
             .expect("a change");
         store = next;
     }
-    assert!(store.tier_count() <= 5, "{}", store.tier_count());
+    assert!(store.tier_count() <= 8, "{}", store.tier_count());
     assert_eq!(store.line_count(), (1 << 18) + 1);
 }
 

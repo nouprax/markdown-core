@@ -3,8 +3,8 @@
 
 use markdown_core::ast::{Bounds, Kind};
 use markdown_core::session::{
-    Base, Class, DialectProfile, Edit, Feature, MarkState, ProfileChoice, Session, Snapshot,
-    TokenOwner,
+    Base, Class, DialectProfile, Edit, Feature, MarkRole, MarkState, ProfileChoice, Session,
+    Snapshot, TokenOwner,
 };
 use std::{env, fs, path::Path, thread};
 
@@ -214,10 +214,10 @@ fn two_tables_in_one_tile() {
     }
 }
 
-/// A1.1a: an identifier line that attaches to nothing is the content of
-/// its paragraph, as the tree has it.
+/// A1.1a: an identifier line that attaches to nothing is the text of its
+/// paragraph, as the tree has it: its markers are refused.
 #[test]
-fn lone_identifier_lines_are_content() {
+fn lone_identifier_lines_are_text() {
     for source in ["#id#\n", "a\n\n#id#\n", "> #id#\n"] {
         let snapshot = open(source).snapshot();
         checks::check_nodes(source, &snapshot);
@@ -225,12 +225,55 @@ fn lone_identifier_lines_are_content() {
         let at = source.find('#').expect("expected a marker");
         let tile = snapshot.tile_at_byte(at).expect("expected a tile");
         let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
-        let token = tokens
+        // The markers formed nothing, and the value between them is text.
+        let found: Vec<_> = tokens
             .iter()
-            .find(|token| token.bounds.start <= at && at < token.bounds.end)
+            .filter(|token| at <= token.bounds.start && token.bounds.end <= at + 4)
+            .collect();
+        let classes: Vec<_> = found.iter().map(|token| token.class).collect();
+        assert_eq!(
+            classes,
+            [Class::Literal, Class::Content, Class::Literal],
+            "in {source:?}"
+        );
+        for token in found {
+            assert!(matches!(token.owner, TokenOwner::Node(_)), "in {source:?}");
+        }
+    }
+}
+
+/// A1.1a: an identifier that names a block is two markers that pair around
+/// its value.
+#[test]
+fn identifiers_are_markers_around_a_value() {
+    for source in ["a #id#\n", "- a\n\n#id#\n", "- #id#\n"] {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        let at = source.find('#').expect("expected a marker");
+        let tile = snapshot.tile_at_byte(at).expect("expected a tile");
+        let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+        let first = tokens
+            .iter()
+            .position(|token| token.bounds.start == at)
             .expect("expected a token");
-        assert_eq!(token.class, Class::Content, "in {source:?}");
-        assert!(matches!(token.owner, TokenOwner::Node(_)), "in {source:?}");
+        let marks: Vec<_> = tokens[first..first + 3]
+            .iter()
+            .map(|token| match token.class {
+                Class::Delimiter(mark) => Some((mark.role, mark.state, mark.partner.is_some())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                Some((MarkRole::Open, MarkState::Paired, true)),
+                None,
+                Some((MarkRole::Close, MarkState::Paired, true)),
+            ],
+            "in {source:?}"
+        );
+        assert_eq!(tokens[first + 1].class, Class::Content, "in {source:?}");
     }
 }
 
