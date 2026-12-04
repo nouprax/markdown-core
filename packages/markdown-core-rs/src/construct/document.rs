@@ -140,7 +140,11 @@ pub fn prepare_tile(
         tokenizer.point.clone(),
         tokenizer.parse_state,
     ));
-    child.flow = flow;
+    if flow == crate::tokenizer::FlowState::Interrupt {
+        child.interrupt = true;
+    } else {
+        child.flow = flow;
+    }
     if let crate::tokenizer::FlowState::Fence(fence) = flow {
         child.concrete = true;
         tokenizer.document.state = Some(State::Next(

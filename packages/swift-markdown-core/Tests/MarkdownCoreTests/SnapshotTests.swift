@@ -321,13 +321,11 @@ private struct Units {
         let byteNodes = try exact.nodes(inTile: tile)
         #expect(nodes.bounds == convert(byteNodes.bounds))
         #expect(held.tile(at: Int(nodes.bounds.start)) == tile)
-        #expect(nodes.roots.count == nodes.nodes.count)
-        #expect(nodes.roots == byteNodes.roots)
+        #expect(nodes.path.reduce(0) { $0 + ($1.opener?.headNodes ?? 0) } <= nodes.nodes.count)
         #expect(nodes.path.count == byteNodes.path.count)
         for (depth, head) in nodes.path.enumerated() {
             let other = byteNodes.path[depth]
             #expect(head.props == other.props)
-            #expect(head.outer == other.outer)
             #expect(head.opener?.bounds == other.opener.map { convert($0.bounds) })
             #expect(head.opener?.headNodes == other.opener?.headNodes)
             let whole = try #require(held.containerBounds(inTile: tile, depth: depth))
@@ -393,7 +391,7 @@ private func read(_ snapshot: Snapshot) throws -> [String] {
     for tile in 0..<snapshot.tileCount {
         let nodes = try snapshot.nodes(inTile: tile)
         all.append("\(try snapshot.tokens(inTile: tile))")
-        all.append("\(nodes.bounds) \(nodes.path) \(nodes.roots) \(String(describing: nodes.piece)) \(spans(nodes))")
+        all.append("\(nodes.bounds) \(nodes.path) \(String(describing: nodes.piece)) \(spans(nodes))")
     }
     return all
 }

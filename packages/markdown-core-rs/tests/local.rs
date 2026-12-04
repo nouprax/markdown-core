@@ -767,17 +767,6 @@ fn token_and_node_offsets_in_wide_units() {
                     assert_eq!(fields.bounds(), want(opener.bounds));
                     assert_eq!(fields.number(4), opener.head_nodes as usize);
                 }
-                assert_eq!(fields.flag(), head.outer.is_some());
-                if let Some(outer) = head.outer {
-                    assert_eq!(fields.number(4), usize::from(outer));
-                }
-            }
-            assert_eq!(fields.number(4), nodes.roots.len());
-            for root in &nodes.roots {
-                assert_eq!(fields.flag(), root.is_some());
-                if let Some(root) = root {
-                    assert_eq!(fields.number(4), usize::from(*root));
-                }
             }
             assert_eq!(fields.flag(), nodes.piece.is_some());
             if let Some(piece) = &nodes.piece {

@@ -194,14 +194,12 @@ class SnapshotTest {
                 assertEquals(convert(byteNodes.bounds), nodes.bounds)
                 assertEquals(at, nodes.bounds.end)
                 assertEquals(tile, held.tileAt(nodes.bounds.start))
-                assertEquals(nodes.nodes.size, nodes.roots.size)
-                assertEquals(byteNodes.roots, nodes.roots)
+                assertTrue(nodes.path.sumOf { it.opener?.headNodes ?: 0 } <= nodes.nodes.size)
                 assertEquals(byteNodes.path.size, nodes.path.size)
                 nodes.path.forEachIndexed { depth, head ->
                     heads += 1
                     val other = byteNodes.path[depth]
                     assertEquals(other.props, head.props)
-                    assertEquals(other.outer, head.outer)
                     assertEquals(other.opener?.let { it.copy(bounds = convert(it.bounds)) }, head.opener)
                     val whole = assertNotNull(held.containerBounds(tile, depth))
                     assertEquals(convert(assertNotNull(exact.containerBounds(tile, depth))), whole)
@@ -242,7 +240,7 @@ class SnapshotTest {
         listOf(snapshot.revision, snapshot.text(), snapshot.document()) +
             (0 until snapshot.tileCount).map { tile ->
                 val nodes = snapshot.tileNodes(tile)
-                listOf(snapshot.tileTokens(tile), nodes.bounds, nodes.path, nodes.nodes, nodes.roots, nodes.piece)
+                listOf(snapshot.tileTokens(tile), nodes.bounds, nodes.path, nodes.nodes, nodes.piece)
             }
 
     @Test

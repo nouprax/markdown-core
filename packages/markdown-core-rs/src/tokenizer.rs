@@ -83,6 +83,9 @@ pub enum FlowState {
     },
     /// Open fenced code or fenced formula block.
     Fence(crate::construct::raw_flow::Fence),
+    /// A paragraph ended at the border with no blank line after it: what
+    /// starts after the border is read as what interrupts that paragraph.
+    Interrupt,
 }
 
 /// How to handle a byte.

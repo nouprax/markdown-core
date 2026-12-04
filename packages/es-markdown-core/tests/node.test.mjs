@@ -2095,8 +2095,9 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
         assert.deepEqual(nodes.bounds, convert(byteNodes.bounds));
         assert.equal(nodes.bounds.end, at);
         assert.equal(held.tileAt(nodes.bounds.start), tile);
-        assert.equal(nodes.roots.length, nodes.nodes.length);
-        assert.deepEqual(nodes.roots, byteNodes.roots);
+        assert.ok(
+            nodes.path.reduce((sum, head) => sum + (head.opener?.headNodes ?? 0), 0) <= nodes.nodes.length
+        );
         assert.equal(nodes.path.length, byteNodes.path.length);
         nodes.path.forEach((head, depth) => {
             heads += 1;

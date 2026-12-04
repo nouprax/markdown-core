@@ -380,9 +380,22 @@ realigned, fence closed, opener attributes edited, or a trailing `#id#`
 attached or detached) can be redrawn from `tile_nodes` alone. A tile's own
 `nodes`, `piece` and `opener` come from `BlockRecord::rel_items` and its
 hosts; inherited `ContainerHead` fields and `container_bounds` come from
-`BlockTree` opener/tail lookups and associative summaries (`ListRun`,
-`outer_list_span`, `outer_table_span`, `outer_code_span`) in `O(log B)`. The
-projection layer redraws exactly the tiles in `EditDiff::tiles`.
+`BlockTree` opener/tail lookups and the one associative summary of the peers
+of a scope at any depth (`ScopeStats` and `FloorStats` in `session/floor.rs`,
+fused by the single rule `peer_fuses`) in `O(log B)`. The projection layer
+redraws exactly the tiles in `EditDiff::tiles`.
+
+`path` is a chain because a tile holds one chain of containers: it opens
+containers, each in the one before; has peers in the innermost one, which are
+complete blocks, or the rows of one table, or one part of a list, a
+definition list or a fenced block; and closes containers. The cutter ends a
+tile before the first item that would leave that chain
+(`session::tree::chain_break`), at the line that item starts on. A definition
+is its term with its first body, and each further body is a peer of it
+(`PeerDefBody`), so a tile holds one body. Where such a cut ends a paragraph
+with no blank line after it, the next tile starts in
+`FlowState::Interrupt`: what starts there is read as it is read after that
+paragraph, which it interrupts.
 
 `OwnerId → OrderKey` lives in L3 as a persistent map updated only for created
 and removed owners, so `tile_index_of` is `O(log B)`.

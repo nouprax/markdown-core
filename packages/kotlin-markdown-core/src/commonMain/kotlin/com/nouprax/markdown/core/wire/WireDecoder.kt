@@ -203,14 +203,12 @@ internal object WireDecoder {
                         anchor = optional { string() },
                         attributes = attributes(),
                         opener = optional { ContainerOpener(bounds(), count()) },
-                        outer = optional { count() },
                     )
                 }
-            val roots = list { optional { count() } }
             val piece = optional { LeafPiece(bounds(), string()) }
             // The nodes are the content of the message's document, whose record is the last.
             while (offset < bytes.size) record()
-            return TileNodes(bounds, path, (nodes[0] as Document).content, roots, piece)
+            return TileNodes(bounds, path, (nodes[0] as Document).content, piece)
         }
 
         private fun bounds(): Bounds = Bounds(u32(), u32())

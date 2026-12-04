@@ -2835,17 +2835,14 @@ pub(crate) fn compile_tile_items(
                                     open_def_map.iter().find(|&&(item_idx, _)| item_idx == di)
                                 {
                                     let ob_exit = compiler.exits[open_body];
-                                    out.push(TileItem::Open(
-                                        compiler.build_open_definition(di, open_body),
-                                    ));
+                                    compiler.definition_items(di, Some(open_body), &mut out);
                                     tasks.push(SpineTask::ScopeSlice {
                                         from: open_body + 1,
                                         to: ob_exit,
                                     });
                                     break;
                                 }
-                                let def_node = compiler.definition(di);
-                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                                compiler.definition_items(di, None, &mut out);
                             }
                             break;
                         }
@@ -2877,8 +2874,7 @@ pub(crate) fn compile_tile_items(
                     } else if ch_name == Name::DefinitionList {
                         for di in compiler.inside(ch) {
                             if compiler.name(di) == Name::DefinitionItem {
-                                let def_node = compiler.definition(di);
-                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                                compiler.definition_items(di, None, &mut out);
                             }
                         }
                     } else if ch_name == Name::DefinitionBody {
@@ -3136,45 +3132,56 @@ impl Compiler<'_> {
             .map_or(fallback, |space| self.end(*space))
     }
 
-    fn build_open_definition(&mut self, def_item: usize, open_body: usize) -> OpenHead {
+    /// The items of the definition at `item`: its term with its first
+    /// body, and each body after that as a peer of it; `open` is the body
+    /// that goes on past the tile, which the items end with.
+    fn definition_items(&mut self, item: usize, open: Option<usize>, out: &mut Vec<TileItem>) {
         let mut rel_term = Vec::new();
-        let mut prior_items = Vec::new();
         let mut compact = true;
-        let mut rel_start = self.start(def_item);
-        let mut rel_min_end = rel_start;
-
-        for ch in self.inside(def_item) {
-            if ch == open_body {
-                let lead = self.def_body_lead_end(open_body, rel_min_end);
-                rel_min_end = rel_min_end.max(lead);
-                break;
-            }
-            match self.name(ch) {
+        let mut rel_start = self.start(item);
+        let mut end = rel_start;
+        let mut first = true;
+        for child in self.inside(item) {
+            match self.name(child) {
                 Name::DefinitionTerm => {
-                    rel_start = self.lead(ch);
-                    rel_min_end = self.end(ch);
-                    rel_term = self.content(ch);
+                    rel_start = self.lead(child);
+                    end = self.end(child);
+                    rel_term = self.content(child);
                 }
-                Name::BlankLineEnding if prior_items.is_empty() => {
-                    compact = false;
+                Name::BlankLineEnding if first => compact = false,
+                Name::DefinitionBody if first => {
+                    first = false;
+                    if open == Some(child) {
+                        let lead = self.def_body_lead_end(child, end);
+                        out.push(TileItem::Open(OpenHead::Definition {
+                            rel_start,
+                            rel_min_end: end.max(lead),
+                            rel_term: core::mem::take(&mut rel_term),
+                            compact,
+                        }));
+                        return;
+                    }
+                    let content = self.block_content(child);
+                    let last = content.last().map_or_else(|| self.last(child).1, Node::end);
+                    let lead = self.def_body_lead_end(child, last);
+                    out.push(TileItem::Node(TileNode::Definition(Node::new(
+                        Kind::Definition {
+                            term: core::mem::take(&mut rel_term),
+                            bodies: vec![content],
+                            compact,
+                        },
+                        Self::whole(rel_start, end.max(last).max(lead)),
+                    ))));
                 }
                 Name::DefinitionBody => {
-                    let content = self.block_content(ch);
-                    let last = content.last().map_or_else(|| self.last(ch).1, Node::end);
-                    let lead = self.def_body_lead_end(ch, last);
-                    rel_min_end = rel_min_end.max(last).max(lead);
-                    prior_items.push(content);
+                    if open == Some(child) {
+                        out.push(TileItem::Open(self.build_direct_open_head(child)));
+                        return;
+                    }
+                    out.push(TileItem::Node(self.build_peer_def_body_node(child)));
                 }
                 _ => {}
             }
-        }
-
-        OpenHead::Definition {
-            rel_start,
-            rel_min_end,
-            rel_term,
-            compact,
-            prior_items,
         }
     }
 
@@ -3185,6 +3192,7 @@ impl Compiler<'_> {
             .map_or_else(|| self.last(body_enter).1, Node::end);
         let lead = self.def_body_lead_end(body_enter, last);
         TileNode::PeerDefBody {
+            rel_start: self.start(body_enter),
             rel_end: last.max(lead),
             content,
         }
@@ -3252,7 +3260,10 @@ impl Compiler<'_> {
             Name::DefinitionBody => {
                 let fallback = self.last(enter).1;
                 let rel_min_end = self.def_body_lead_end(enter, fallback);
-                OpenHead::PeerDefBody { rel_min_end }
+                OpenHead::PeerDefBody {
+                    rel_start: self.start(enter),
+                    rel_min_end,
+                }
             }
             other => unreachable!("unexpected open container event: {:?}", other),
         }

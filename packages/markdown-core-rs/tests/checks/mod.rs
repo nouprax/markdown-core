@@ -146,7 +146,6 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
         assert_eq!(snapshot.tile_at_byte(nodes.bounds.end - 1), Some(tile));
         assert_eq!(nodes.bounds.start, at, "tile start in {source:?}");
         at = nodes.bounds.end;
-        assert_eq!(nodes.nodes.len(), nodes.roots.len());
         let mut found = vec![];
         for (index, head) in nodes.path.iter().enumerate() {
             let bounds = snapshot
@@ -160,21 +159,15 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 node.is_some(),
                 "no node for head {index} {head:?} at {bounds:?} of tile {tile} in {source:?}\n{document:#?}"
             );
-            if let Some(outer) = head.outer {
-                assert!(usize::from(outer) < index, "outer after in {source:?}");
-                let outer: &Node = found[usize::from(outer)];
-                if !matches!(head.props, ContainerProps::Definition { .. })
-                    || !matches!(outer.kind, Kind::Definition { .. })
-                {
-                    assert!(
-                        outer
-                            .owned()
-                            .iter()
-                            .any(|inner| core::ptr::eq(*inner, node.unwrap())),
-                        "head {index} of tile {tile} is not in its outer in {source:?}"
-                    );
-                }
-            }
+            // The path is a chain: each container is in the one before.
+            let outer: &Node = found.last().copied().unwrap_or(&document);
+            assert!(
+                outer
+                    .owned()
+                    .iter()
+                    .any(|inner| core::ptr::eq(*inner, node.unwrap())),
+                "head {index} of tile {tile} is not in the one before in {source:?}"
+            );
             found.push(node.unwrap());
             seen.insert(core::ptr::from_ref(node.unwrap()) as usize);
             if let Some(opener) = head.opener {
@@ -182,13 +175,22 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 assert!(opener.bounds.end <= nodes.bounds.end);
             }
         }
-        for (node, root) in nodes.nodes.iter().zip(&nodes.roots) {
-            let outer = root.map_or(&document, |head| found[usize::from(head)]);
+        // The nodes are the head nodes of each container that starts
+        // here, and then the nodes in the last container.
+        let mut roots = vec![];
+        for (index, head) in nodes.path.iter().enumerate() {
+            let count = head.opener.map_or(0, |opener| opener.head_nodes as usize);
+            roots.extend(core::iter::repeat_n(Some(index), count));
+        }
+        assert!(roots.len() <= nodes.nodes.len(), "head nodes in {source:?}");
+        roots.resize(nodes.nodes.len(), nodes.path.len().checked_sub(1));
+        for (node, root) in nodes.nodes.iter().zip(&roots) {
+            let outer = root.map_or(&document, |head| found[head]);
             let inner = outer.owned().into_iter().find(|inner| *inner == node);
             assert!(
                 inner.is_some(),
                 "root {node:?} of tile {tile} is not in {:?} in {source:?}\n{document:#?}",
-                root.map(|head| &nodes.path[usize::from(head)])
+                root.map(|head| &nodes.path[head])
             );
             let mut list = vec![];
             walk(inner.unwrap(), &mut list);

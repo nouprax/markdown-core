@@ -126,8 +126,8 @@ export class Decoder {
     }
 
     /**
-     * What one tile adds to the document (status 5): its containers, where
-     * each node is, its share of a fenced block, then its nodes, which are
+     * What one tile adds to the document (status 5): its containers, its
+     * share of a fenced block, then its nodes, which are
      * the content of the message's `Document`.
      */
     decodeTile(): TileNodes {
@@ -137,17 +137,15 @@ export class Decoder {
             props: this.props(),
             anchor: this.optional(() => this.string()),
             attributes: this.attributes(),
-            opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() })),
-            outer: this.optional(() => this.u32())
+            opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
         }));
-        const roots = this.list(() => this.optional(() => this.u32()));
         const piece = this.optional(() => ({ bounds: this.bounds(), literal: this.string() }));
         let root = this.record();
         while (root.kind !== "document") {
             this.stack.push(root);
             root = this.record();
         }
-        return { bounds, path, nodes: root.content, roots, piece };
+        return { bounds, path, nodes: root.content, piece };
     }
 
     private bounds(): { start: number; end: number } {

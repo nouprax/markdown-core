@@ -242,6 +242,42 @@ fn lone_identifier_lines_are_text() {
     }
 }
 
+/// §4.2: a tile holds one chain of containers, so the tile ends before the
+/// item that would leave it, and the tree is the one the whole text reads as.
+#[test]
+fn tiles_end_before_what_leaves_their_chain() {
+    let cases: [(&str, &[&str]); 8] = [
+        ("a\n```\nx\n", &["a\n", "```\n", "x\n"]),
+        ("x\n    o|p\n-|-\n", &["x\n", "    o|p\n-|-\n"]),
+        ("t\n: a\n: b\n", &["t\n: a\n", ": b\n"]),
+        (
+            "a\n| h |\n| - |\n| 1 |\nb\n",
+            &["a\n", "| h |\n| - |\n", "| 1 |\n", "b\n"],
+        ),
+        ("- a\n\n  b\n# h\n", &["- a\n\n", "  b\n", "# h\n"]),
+        ("a\n$$\nx\n$$\n", &["a\n", "$$\n", "x\n", "$$\n"]),
+        ("a\n# b\n", &["a\n# b\n"]),
+        ("- a\n\n#id#\n\nb\n", &["- a\n\n", "#id#\n\n", "b\n"]),
+    ];
+    for (source, tiles) in cases {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        assert_eq!(
+            snapshot.materialize_ast(),
+            markdown_core::oracle::baseline_parse(source),
+            "in {source:?}"
+        );
+        let found: Vec<&str> = (0..snapshot.tile_count())
+            .map(|tile| {
+                let bounds = snapshot.tile_bounds_at(tile).expect("expected a tile");
+                &source[bounds.start..bounds.end]
+            })
+            .collect();
+        assert_eq!(found, tiles, "in {source:?}");
+    }
+}
+
 /// A1.1a: an identifier that names a block is two markers that pair around
 /// its value.
 #[test]

@@ -207,7 +207,7 @@ impl FloorStats {
                 rel_min_end,
                 ..
             } => Some((*rel_min_end).max(*rel_start)),
-            OpenHead::PeerDefBody { rel_min_end } => Some(*rel_min_end),
+            OpenHead::PeerDefBody { rel_min_end, .. } => Some(*rel_min_end),
             _ => None,
         };
         let mut defs = DefRun::default();
@@ -296,7 +296,9 @@ impl FloorStats {
                     ..DefRun::default()
                 };
             }
-            TileNode::PeerDefBody { rel_end, content } => {
+            TileNode::PeerDefBody {
+                rel_end, content, ..
+            } => {
                 out.first = LeftBorder::DefBody;
                 out.last = RightBorder::Defs;
                 out.end = Some(content.last().map_or(*rel_end, Node::end).max(*rel_end));

@@ -149,9 +149,9 @@ pub enum OpenHead {
         rel_min_end: usize,
         rel_term: Vec<Node>,
         compact: bool,
-        prior_items: Vec<Vec<Node>>,
     },
     PeerDefBody {
+        rel_start: usize,
         rel_min_end: usize,
     },
 }
@@ -172,6 +172,7 @@ pub enum TileNode {
     },
     Definition(Node),
     PeerDefBody {
+        rel_start: usize,
         rel_end: usize,
         content: Vec<Node>,
     },
@@ -309,18 +310,6 @@ impl BlockRecord {
         self.cached_stats
     }
 
-    /// Whether a table is open where this tile starts.
-    #[must_use]
-    pub(crate) fn enters_table(&self) -> bool {
-        matches!(self.entry_state.flow, FlowState::Table { .. })
-    }
-
-    /// Whether a fenced block is open where this tile starts.
-    #[must_use]
-    pub(crate) fn enters_code(&self) -> bool {
-        matches!(self.entry_state.flow, FlowState::Fence(_))
-    }
-
     /// The summary of each of the items.
     #[must_use]
     pub(crate) fn pieces(&self) -> Vec<ScopeStats> {
@@ -357,6 +346,53 @@ pub(crate) struct Run {
     pub cut: Spot,
 }
 
+/// What the peers of the innermost scope of a tile are, so far.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Chain {
+    /// No peer.
+    Vacant,
+    /// Complete blocks, each a node of the scope.
+    Plain,
+    /// Rows of one table.
+    Table,
+    /// One peer that is a part of a node of more tiles.
+    Sole,
+    /// A container closed: the scope is an outer one, and holds no more.
+    Closed,
+}
+
+/// Where the first item of `items` starts that is not on the one chain of
+/// containers that a tile holds, from the start of the tile.
+///
+/// A tile opens containers, each in the one before; has peers in the
+/// innermost one, which are complete blocks, or the rows of one table, or
+/// one part of a list, a definition list or a fenced block; and closes
+/// containers. So the containers of a tile are a path, and its nodes are in
+/// the last of them.
+pub(crate) fn chain_break(items: &[TileItem]) -> Option<usize> {
+    let mut chain = Chain::Vacant;
+    for item in items {
+        let next = match item {
+            TileItem::ItemStep { .. } => continue,
+            TileItem::Close(_) => Some(Chain::Closed),
+            TileItem::Open(_) => (chain == Chain::Vacant).then_some(Chain::Vacant),
+            TileItem::Node(node) => match (chain, node) {
+                (Chain::Vacant | Chain::Plain, TileNode::Block(_))
+                | (Chain::Plain, TileNode::AnchorLine { .. }) => Some(Chain::Plain),
+                (Chain::Vacant, TileNode::TableStart { .. })
+                | (Chain::Vacant | Chain::Table, TileNode::TableRow { .. }) => Some(Chain::Table),
+                (Chain::Vacant, _) => Some(Chain::Sole),
+                _ => None,
+            },
+        };
+        match next {
+            Some(next) => chain = next,
+            None => return item.start(),
+        }
+    }
+    None
+}
+
 impl TileItem {
     /// Where the peer that this item starts does, from the start of the
     /// tile, when the item tells.
@@ -368,8 +404,10 @@ impl TileItem {
                 | OpenHead::ListItem { rel_start, .. }
                 | OpenHead::Directive { rel_start, .. }
                 | OpenHead::Footnote { rel_start, .. }
-                | OpenHead::Definition { rel_start, .. },
-            ) => Some(*rel_start),
+                | OpenHead::Definition { rel_start, .. }
+                | OpenHead::PeerDefBody { rel_start, .. },
+            )
+            | TileItem::Node(TileNode::PeerDefBody { rel_start, .. }) => Some(*rel_start),
             TileItem::Node(
                 TileNode::Block(node)
                 | TileNode::Definition(node)
@@ -380,8 +418,7 @@ impl TileItem {
                 TileNode::TableStart { rel_span, .. } | TileNode::CodeFencedStart { rel_span, .. },
             ) => Some(rel_span.start),
             TileItem::Node(TileNode::AnchorLine { rel_line_span, .. }) => Some(rel_line_span.start),
-            TileItem::Open(OpenHead::PeerDefBody { .. })
-            | TileItem::Node(TileNode::PeerDefBody { .. } | TileNode::CodeFencedPiece { .. })
+            TileItem::Node(TileNode::CodeFencedPiece { .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => None,
         }
@@ -998,30 +1035,20 @@ impl BlockTree {
                                 rel_min_end,
                                 rel_term,
                                 compact,
-                                prior_items,
                             } => {
                                 parent.flush_non_def_list(&mut node_count);
                                 let term = clone_vec_shifted(rel_term, byte_pos, &mut node_count);
-                                let mut p_out = Vec::with_capacity(prior_items.len());
-                                for body_vec in prior_items {
-                                    p_out.push(clone_vec_shifted(
-                                        body_vec,
-                                        byte_pos,
-                                        &mut node_count,
-                                    ));
-                                }
                                 stack.push(ScopeFrame::new(
                                     FrameKind::Definition {
                                         abs_start: byte_pos + *rel_start,
                                         abs_min_end: byte_pos + *rel_min_end,
                                         term,
                                         compact: *compact,
-                                        prior_items: p_out,
                                     },
                                     4,
                                 ));
                             }
-                            OpenHead::PeerDefBody { rel_min_end } => {
+                            OpenHead::PeerDefBody { rel_min_end, .. } => {
                                 parent.flush_non_def_list(&mut node_count);
                                 stack.push(ScopeFrame::new(
                                     FrameKind::PeerDefBody {
@@ -1103,7 +1130,9 @@ impl BlockTree {
                                 node_count += count;
                                 top.push_definition(shifted, &mut node_count);
                             }
-                            TileNode::PeerDefBody { rel_end, content } => {
+                            TileNode::PeerDefBody {
+                                rel_end, content, ..
+                            } => {
                                 let shifted_body =
                                     clone_vec_shifted(content, byte_pos, &mut node_count);
                                 top.push_peer_def_body(
@@ -1294,7 +1323,6 @@ enum FrameKind {
         abs_min_end: usize,
         term: Vec<Node>,
         compact: bool,
-        prior_items: Vec<Vec<Node>>,
     },
     PeerDefBody {
         abs_min_end: usize,
@@ -1770,17 +1798,15 @@ fn finalize_closed_frame(
                 abs_min_end,
                 term,
                 compact,
-                mut prior_items,
             },
             CloseTail::DefBody { rel_end },
         ) => {
             *node_count += 1;
             let last_end = (tile_byte + rel_end).max(abs_min_end).max(abs_start);
-            prior_items.push(finished.nodes);
             let def_node = Node::new(
                 Kind::Definition {
                     term,
-                    bodies: prior_items,
+                    bodies: vec![finished.nodes],
                     compact,
                 },
                 Bounds::new(abs_start, last_end),

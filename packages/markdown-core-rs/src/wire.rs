@@ -170,11 +170,6 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
             out.bounds(opener.bounds, text, unit);
             out.u32(opener.head_nodes);
         }
-        out.opt_index(head.outer);
-    }
-    out.count(tile.roots.len());
-    for root in &tile.roots {
-        out.opt_index(*root);
     }
     out.bool(tile.piece.is_some());
     if let Some(piece) = &tile.piece {
@@ -595,14 +590,6 @@ impl Out {
             }
         }
         tables.write(self);
-    }
-
-    /// The index of a container, when there is one.
-    fn opt_index(&mut self, index: Option<u16>) {
-        self.bool(index.is_some());
-        if let Some(index) = index {
-            self.u32(u32::from(index));
-        }
     }
 
     fn attributes(&mut self, attributes: &crate::ast::Attributes) {

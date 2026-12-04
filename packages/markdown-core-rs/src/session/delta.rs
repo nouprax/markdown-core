@@ -74,12 +74,11 @@ fn told(old: &Look, new: &Look) -> Causes {
             .path
             .iter()
             .zip(&right.path)
-            .all(|(one, other)| one.outer == other.outer && one.opener == other.opener);
+            .all(|(one, other)| one.opener == other.opener);
     let mut causes = Causes::default();
     if !shape
         || left.bounds != right.bounds
         || left.nodes != right.nodes
-        || left.roots != right.roots
         || left.piece != right.piece
         || old.tokens != new.tokens
     {

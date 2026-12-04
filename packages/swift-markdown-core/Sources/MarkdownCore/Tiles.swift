@@ -121,8 +121,6 @@ public struct ContainerHead: Sendable, Hashable {
     public let attributes: Attributes
     /// The container's start; present in the tile the container starts in.
     public let opener: ContainerOpener?
-    /// The index in the path of the container this one is in.
-    public let outer: Int?
 }
 
 /// The lines one tile holds of a fenced code or formula block, without
@@ -140,17 +138,17 @@ public struct TileNodes: Sendable, Hashable {
     /// The tile.
     public let bounds: Bounds
     /// The containers around the tile's nodes that reach past the tile,
-    /// outermost first.
+    /// outermost first: each one is in the one before it.
     public let path: [ContainerHead]
-    /// For each of ``nodes``, the index in ``path`` of the container it is
-    /// in.
-    public let roots: [Int?]
     /// The share the tile holds of a fenced block.
     public let piece: LeafPiece?
     /// The document the message wrote around the tile's nodes.
     let document: Document
 
-    /// The tile's complete nodes in source order.
+    /// The tile's complete nodes in source order: for each container of
+    /// ``path`` that starts here, the nodes of its head
+    /// (``ContainerOpener/headNodes``), and then the nodes in the last
+    /// container of ``path``, or in the document when ``path`` is empty.
     public var nodes: MarkupCollection<any Markup> { document.content }
 }
 

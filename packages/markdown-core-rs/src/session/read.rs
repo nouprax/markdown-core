@@ -206,15 +206,15 @@ pub struct TileNodes {
     /// The tile, in absolute UTF-8 bytes.
     pub bounds: Bounds,
     /// The containers that hold nodes of this tile and reach past it, or
-    /// that this tile is a share of: each one after the one it is in
-    /// ([`ContainerHead::outer`]), outermost first.
+    /// that this tile is a share of: each one is in the one before it,
+    /// outermost first.
     pub path: Vec<ContainerHead>,
     /// The complete nodes of this tile, in source order, with absolute
-    /// spans.
+    /// spans: for each container of `path` that starts here, the nodes of
+    /// its head ([`ContainerOpener::head_nodes`]), and then the nodes in
+    /// the last container of `path`, or in the document when `path` is
+    /// empty.
     pub nodes: Vec<Node>,
-    /// For each node of `nodes`, the index in `path` of the container it is
-    /// in, when it is in one.
-    pub roots: Vec<Option<u16>>,
     /// The share this tile holds of a fenced block.
     pub piece: Option<LeafPiece>,
 }
@@ -239,8 +239,6 @@ pub struct ContainerHead {
     pub attributes: Attributes,
     /// Present in the tile the container starts in.
     pub opener: Option<ContainerOpener>,
-    /// The index in [`TileNodes::path`] of the container this one is in.
-    pub outer: Option<u16>,
 }
 
 /// The start of a container, in the tile that holds it.
@@ -248,9 +246,8 @@ pub struct ContainerHead {
 pub struct ContainerOpener {
     /// From the start of the container to its first content in the tile.
     pub bounds: Bounds,
-    /// How much of the first of this container's nodes in
-    /// [`TileNodes::nodes`] are its title, label, term or head, not its
-    /// content.
+    /// How much nodes of [`TileNodes::nodes`] are this container's title,
+    /// label, term or head, not its content.
     pub head_nodes: u32,
 }
 
@@ -315,7 +312,6 @@ pub(crate) struct Plan {
     bounds: Bounds,
     heads: Vec<Head>,
     nodes: Vec<Node>,
-    roots: Vec<Option<u16>>,
     piece: Option<LeafPiece>,
 }
 
@@ -326,7 +322,6 @@ impl Plan {
             bounds: self.bounds,
             path: self.heads.into_iter().map(|head| head.shown).collect(),
             nodes: self.nodes,
-            roots: self.roots,
             piece: self.piece,
         }
     }
@@ -371,11 +366,7 @@ struct DefInfo {
 
 /// A definition or one more body of the one before.
 enum DefSort {
-    Term {
-        start: usize,
-        compact: bool,
-        bodies: u32,
-    },
+    Term { start: usize, compact: bool },
     Peer,
 }
 
@@ -588,27 +579,19 @@ impl<'a> Reader<'a> {
         let (base, item) = self.item(spot)?;
         match item {
             TileItem::Node(TileNode::Definition(node)) => {
-                let Kind::Definition {
-                    bodies, compact, ..
-                } = &node.kind
-                else {
+                let Kind::Definition { compact, .. } = &node.kind else {
                     return None;
                 };
                 Some(DefSort::Term {
                     start: base + node.span.start,
                     compact: *compact,
-                    bodies: narrow_wide(bodies.len()),
                 })
             }
             TileItem::Open(OpenHead::Definition {
-                rel_start,
-                compact,
-                prior_items,
-                ..
+                rel_start, compact, ..
             }) => Some(DefSort::Term {
                 start: base + rel_start,
                 compact: *compact,
-                bodies: narrow_wide(prior_items.len() + 1),
             }),
             TileItem::Node(TileNode::PeerDefBody { .. })
             | TileItem::Open(OpenHead::PeerDefBody { .. }) => Some(DefSort::Peer),
@@ -644,15 +627,11 @@ impl<'a> Reader<'a> {
                 (term, Some(sorts(&run.stats, depth)?.bodies))
             }
         };
-        let DefSort::Term {
-            start,
-            compact,
-            bodies,
-        } = self.def_sort(term)?
-        else {
+        let DefSort::Term { start, compact } = self.def_sort(term)? else {
             return None;
         };
-        let index = between.map_or(0, |between| bodies + between);
+        // The term has its first body with it.
+        let index = between.map_or(0, |between| 1 + between);
         let end = self
             .run_end(&self.tree.run_ahead(term, one), depth)
             .map_or(start, |end| end.max(start));
@@ -853,7 +832,6 @@ impl<'a> Reader<'a> {
                 bounds: Bounds::new(base, base + rec.tile_bytes),
                 heads: vec![],
                 nodes: vec![],
-                roots: vec![],
                 piece: None,
             },
             scopes: vec![Scope::default()],
@@ -862,7 +840,7 @@ impl<'a> Reader<'a> {
         };
         if tile == 0 {
             if let Some(node) = &rec.rel_metadata {
-                work.root(node, None);
+                work.root(node);
             }
         }
         for depth in 0..entry_depth(rec) {
@@ -871,7 +849,6 @@ impl<'a> Reader<'a> {
             };
             work.enter(open, depth);
         }
-        work.carried();
         for (index, item) in rec.rel_items.iter().enumerate() {
             match item {
                 TileItem::Open(_) => {
@@ -906,13 +883,8 @@ impl Work<'_, '_> {
         self.base + self.rec.tile_bytes
     }
 
-    fn head(
-        &mut self,
-        fields: Fields,
-        outer: Option<u16>,
-        extent: Bounds,
-        heads: Option<u32>,
-    ) -> u16 {
+    /// One more container, in the last one.
+    fn head(&mut self, fields: Fields, extent: Bounds, heads: Option<u32>) -> u16 {
         let (props, anchor, attributes, bounds) = fields;
         self.plan.heads.push(Head {
             shown: ContainerHead {
@@ -923,7 +895,6 @@ impl Work<'_, '_> {
                     bounds: Bounds::new(bounds.start, bounds.start),
                     head_nodes,
                 }),
-                outer,
             },
             bounds,
             extent,
@@ -934,12 +905,18 @@ impl Work<'_, '_> {
         narrow(self.plan.heads.len() - 1)
     }
 
-    fn root(&mut self, node: &Node, head: Option<u16>) -> usize {
+    fn root(&mut self, node: &Node) -> usize {
         let (node, _) = clone_shifted(node, self.base);
         self.cursor = self.cursor.max(node.span.end);
         self.plan.nodes.push(node);
-        self.plan.roots.push(head);
         self.plan.nodes.len() - 1
+    }
+
+    /// The container that `head` is in, when that one groups peers: a
+    /// list, a definition list.
+    fn group_of(&self, head: u16) -> Option<u16> {
+        let outer = head.checked_sub(1)?;
+        (!self.plan.heads[usize::from(outer)].frame).then_some(outer)
     }
 
     /// Widen the share of the tile that `head` holds.
@@ -975,10 +952,8 @@ impl Work<'_, '_> {
         let found = self.reader.peers(at, depth)?;
         let props = self.reader.list_fields(&found)?;
         let local = found.first.tile == self.tile;
-        let outer = self.scope().frame;
         let head = self.head(
             (props, found.anchor, Attributes::default(), found.bounds),
-            outer,
             Bounds::new(from, from),
             local.then_some(0),
         );
@@ -997,7 +972,6 @@ impl Work<'_, '_> {
             return Some((head, info));
         }
         let local = spot.tile == self.tile && info.first && info.index == 0;
-        let outer = self.scope().frame;
         let head = self.head(
             (
                 ContainerProps::DefinitionList,
@@ -1005,7 +979,6 @@ impl Work<'_, '_> {
                 Attributes::default(),
                 info.list,
             ),
-            outer,
             Bounds::new(from, from),
             local.then_some(0),
         );
@@ -1034,7 +1007,6 @@ impl Work<'_, '_> {
                 Attributes::default(),
                 info.bounds,
             ),
-            Some(list),
             extent,
             heads,
         );
@@ -1075,52 +1047,47 @@ impl Work<'_, '_> {
         let frame = match item {
             OpenHead::Callout { rel_title, .. } => {
                 self.scope().group = None;
-                let outer = self.scope().frame;
                 let Some((fields, _)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
                 let titles = rel_title.as_ref().map_or(0, Vec::len);
                 let head = self.head(
                     fields,
-                    outer,
                     Bounds::new(from, stop),
                     local.then_some(narrow_wide(titles)),
                 );
                 if local {
                     for node in rel_title.iter().flatten() {
-                        self.root(node, Some(head));
+                        self.root(node);
                     }
                 }
                 head
             }
             OpenHead::Directive { rel_label, .. } => {
                 self.scope().group = None;
-                let outer = self.scope().frame;
                 let Some((fields, sealed)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
                 let labels = usize::from(rel_label.is_some());
                 let head = self.head(
                     fields,
-                    outer,
                     Bounds::new(from, stop),
                     local.then_some(narrow_wide(labels)),
                 );
                 self.plan.heads[usize::from(head)].sealed = sealed;
                 if local {
                     if let Some(node) = rel_label {
-                        self.root(node, Some(head));
+                        self.root(node);
                     }
                 }
                 head
             }
             OpenHead::Footnote { .. } => {
                 self.scope().group = None;
-                let outer = self.scope().frame;
                 let Some((fields, _)) = reader.frame(open, depth) else {
                     return self.scopes.push(Scope::default());
                 };
-                self.head(fields, outer, Bounds::new(from, stop), local.then_some(0))
+                self.head(fields, Bounds::new(from, stop), local.then_some(0))
             }
             OpenHead::ListItem { marker, .. } => {
                 let list = self.list(open, *marker, from);
@@ -1128,68 +1095,28 @@ impl Work<'_, '_> {
                     return self.scopes.push(Scope::default());
                 };
                 self.stretch(list, from, from);
-                self.head(
-                    fields,
-                    Some(list),
-                    Bounds::new(from, stop),
-                    local.then_some(0),
-                )
+                self.head(fields, Bounds::new(from, stop), local.then_some(0))
             }
-            OpenHead::Definition {
-                rel_term,
-                prior_items,
-                ..
-            } => {
+            OpenHead::Definition { rel_term, .. } => {
                 if !matches!(self.scope().group, Some(Group::Definitions(_))) {
                     self.scope().group = None;
                 }
                 let Some((list, info)) = self.definitions(open, from) else {
                     return self.scopes.push(Scope::default());
                 };
-                let mut heads = local.then_some(narrow_wide(rel_term.len()));
+                let head = self.body(
+                    &info,
+                    0,
+                    list,
+                    Bounds::new(from, stop),
+                    local.then_some(narrow_wide(rel_term.len())),
+                );
                 if local {
-                    let mut at = from;
-                    for (index, nodes) in prior_items.iter().enumerate() {
-                        let end = nodes.last().map_or(at, |node| self.base + node.span.end);
-                        let head = self.body(
-                            &info,
-                            narrow_wide(index),
-                            list,
-                            Bounds::new(at, end.max(at)),
-                            heads.take(),
-                        );
-                        if index == 0 {
-                            for node in rel_term {
-                                self.root(node, Some(head));
-                            }
-                        }
-                        for node in nodes {
-                            self.root(node, Some(head));
-                        }
-                        at = end.max(at);
+                    for node in rel_term {
+                        self.root(node);
                     }
-                    let head = self.body(
-                        &info,
-                        narrow_wide(prior_items.len()),
-                        list,
-                        Bounds::new(at, stop),
-                        heads.take(),
-                    );
-                    if prior_items.is_empty() {
-                        for node in rel_term {
-                            self.root(node, Some(head));
-                        }
-                    }
-                    head
-                } else {
-                    self.body(
-                        &info,
-                        narrow_wide(prior_items.len()),
-                        list,
-                        Bounds::new(from, stop),
-                        heads.take(),
-                    )
                 }
+                head
             }
             OpenHead::PeerDefBody { .. } => {
                 if !matches!(self.scope().group, Some(Group::Definitions(_))) {
@@ -1207,54 +1134,6 @@ impl Work<'_, '_> {
             group: None,
             last: None,
         });
-    }
-
-    /// The table or fenced block that is open where the tile starts: the
-    /// node that the last peer before the tile is a part of.
-    fn carried(&mut self) {
-        let reader = self.reader;
-        let (table, code) = (self.rec.enters_table(), self.rec.enters_code());
-        if !table && !code {
-            return;
-        }
-        let depth = self.scopes.len() - 1;
-        let outer = self.scope().frame;
-        let start = Bounds::new(self.base, self.base);
-        let Some(found) = reader
-            .before(self.tile, 0, depth)
-            .and_then(|last| reader.peers(last, depth))
-        else {
-            return;
-        };
-        if table {
-            if let Some(columns) = reader.columns(&found) {
-                let head = self.head(
-                    (
-                        ContainerProps::Table { columns },
-                        found.anchor,
-                        Attributes::default(),
-                        found.bounds,
-                    ),
-                    outer,
-                    start,
-                    None,
-                );
-                let scope = self.scope();
-                scope.group = Some(Group::Table(head));
-                scope.last = Some(head);
-            }
-        } else if let Some((props, anchor, attributes)) = reader.code_fields(&found) {
-            let head = self.head(
-                (props, anchor, attributes, found.bounds),
-                outer,
-                start,
-                None,
-            );
-            self.plan.heads[usize::from(head)].sealed = found.floor.sealed;
-            let scope = self.scope();
-            scope.group = Some(Group::Code(head));
-            scope.last = Some(head);
-        }
     }
 
     /// Close the innermost container.
@@ -1281,8 +1160,7 @@ impl Work<'_, '_> {
         head.extent = Bounds::new(start, end.max(start));
         head.reach = head.extent;
         self.closed.push(frame);
-        let outer = head.shown.outer;
-        let member = outer.filter(|outer| !self.plan.heads[usize::from(*outer)].frame);
+        let member = self.group_of(frame);
         if let Some(group) = member {
             self.stretch(group, start, end);
         }
@@ -1298,7 +1176,6 @@ impl Work<'_, '_> {
             tile: self.tile,
             item: index,
         };
-        let frame = self.scope().frame;
         let from = match node {
             TileNode::Block(node)
             | TileNode::Definition(node)
@@ -1317,7 +1194,7 @@ impl Work<'_, '_> {
             TileNode::Block(node) => {
                 self.scope().group = None;
                 self.scope().last = None;
-                let at = self.root(node, frame);
+                let at = self.root(node);
                 let fits = node.anchor.is_none()
                     && matches!(
                         node.kind,
@@ -1337,7 +1214,7 @@ impl Work<'_, '_> {
                     self.scope().group = None;
                 }
                 let list = self.list(spot, *marker, from);
-                self.root(node, list.or(frame));
+                self.root(node);
                 if let Some(list) = list {
                     self.stretch(list, from, self.base + node.span.end);
                     self.scope().last = Some(list);
@@ -1354,36 +1231,23 @@ impl Work<'_, '_> {
                 let Some((list, info)) = self.definitions(spot, from) else {
                     return;
                 };
-                let mut heads = Some(narrow_wide(term.len()));
-                let mut at = from;
-                for (index, nodes) in bodies.iter().enumerate() {
-                    let final_one = index + 1 == bodies.len();
-                    let end = if final_one {
-                        self.base + node.span.end
-                    } else {
-                        nodes.last().map_or(at, |node| self.base + node.span.end)
-                    };
-                    let head = self.body(
-                        &info,
-                        narrow_wide(index),
-                        list,
-                        Bounds::new(at, end.max(at)),
-                        heads.take(),
-                    );
-                    if index == 0 {
-                        for node in term {
-                            self.root(node, Some(head));
-                        }
-                    }
-                    for node in nodes {
-                        self.root(node, Some(head));
-                    }
-                    at = end.max(at);
+                let end = self.base + node.span.end;
+                self.body(
+                    &info,
+                    0,
+                    list,
+                    Bounds::new(from, end.max(from)),
+                    Some(narrow_wide(term.len())),
+                );
+                for node in term.iter().chain(bodies.iter().flatten()) {
+                    self.root(node);
                 }
                 self.cursor = self.cursor.max(self.base + node.span.end);
                 self.scope().last = Some(list);
             }
-            TileNode::PeerDefBody { rel_end, content } => {
+            TileNode::PeerDefBody {
+                rel_end, content, ..
+            } => {
                 if !matches!(self.scope().group, Some(Group::Definitions(_))) {
                     self.scope().group = None;
                 }
@@ -1392,7 +1256,7 @@ impl Work<'_, '_> {
                     return;
                 };
                 let end = self.base + content.last().map_or(*rel_end, Node::end).max(*rel_end);
-                let head = self.body(
+                self.body(
                     &info,
                     info.index,
                     list,
@@ -1400,7 +1264,7 @@ impl Work<'_, '_> {
                     None,
                 );
                 for node in content {
-                    self.root(node, Some(head));
+                    self.root(node);
                 }
                 self.cursor = self.cursor.max(end);
                 self.scope().last = Some(list);
@@ -1431,12 +1295,11 @@ impl Work<'_, '_> {
                         Attributes::default(),
                         bounds,
                     ),
-                    frame,
                     Bounds::new(start, end),
                     Some(narrow_wide(head.len())),
                 );
                 for node in head.iter().chain(rows) {
-                    self.root(node, Some(table));
+                    self.root(node);
                 }
                 self.cursor = self.cursor.max(end);
                 let scope = self.scope();
@@ -1448,9 +1311,13 @@ impl Work<'_, '_> {
                 let table = if let Some(Group::Table(table)) = self.scope().group {
                     table
                 } else {
-                    // A row with no table before it is a table of its own.
+                    // The table started in a tile before this one; a row
+                    // with no table before it is a table of its own.
                     let found = reader.peers(spot, depth);
                     let columns = found.as_ref().and_then(|found| reader.columns(found));
+                    let local = found
+                        .as_ref()
+                        .is_none_or(|found| found.first.tile == self.tile);
                     let (bounds, anchor) = found.map_or((Bounds::new(start, end), None), |found| {
                         (found.bounds, found.anchor)
                     });
@@ -1463,14 +1330,13 @@ impl Work<'_, '_> {
                             Attributes::default(),
                             bounds,
                         ),
-                        frame,
                         Bounds::new(start, end),
-                        Some(0),
+                        local.then_some(0),
                     );
                     self.scope().group = Some(Group::Table(table));
                     table
                 };
-                self.root(node, Some(table));
+                self.root(node);
                 self.stretch(table, start, end);
                 self.scope().last = Some(table);
             }
@@ -1516,7 +1382,7 @@ impl Work<'_, '_> {
                         whole,
                     )
                 };
-                let code = self.head(fields, frame, bounds, Some(0));
+                let code = self.head(fields, bounds, Some(0));
                 self.plan.heads[usize::from(code)].sealed = sealed;
                 self.plan.piece = Some(LeafPiece {
                     bounds,
@@ -1533,8 +1399,24 @@ impl Work<'_, '_> {
                 literal,
                 ..
             } => {
-                let Some(Group::Code(code)) = self.scope().group else {
-                    return;
+                let code = if let Some(Group::Code(code)) = self.scope().group {
+                    code
+                } else {
+                    // The block started in a tile before this one.
+                    let found = reader.peers(spot, depth);
+                    let fields = found.as_ref().and_then(|found| {
+                        let (props, anchor, attributes) = reader.code_fields(found)?;
+                        Some((props, anchor, attributes, found.bounds))
+                    });
+                    let (Some(found), Some(fields)) = (found, fields) else {
+                        return;
+                    };
+                    let code = self.head(fields, Bounds::new(self.base, self.base), None);
+                    self.plan.heads[usize::from(code)].sealed = found.floor.sealed;
+                    let scope = self.scope();
+                    scope.group = Some(Group::Code(code));
+                    scope.last = Some(code);
+                    code
                 };
                 let start = self.plan.heads[usize::from(code)].extent.start;
                 let end = rel_end
@@ -1564,7 +1446,6 @@ impl Work<'_, '_> {
     fn anchor(&mut self, spot: Spot, name: Bounds, line: Bounds, id: &str) {
         let reader = self.reader;
         let depth = self.scopes.len() - 1;
-        let frame = self.scope().frame;
         let (start, end) = (self.base + name.start, self.base + name.end);
         self.scope().group = None;
         let Some(peer) = reader.attaches(spot, depth) else {
@@ -1580,7 +1461,7 @@ impl Work<'_, '_> {
                 },
                 line,
             );
-            self.root(&node, frame);
+            self.root(&node);
             self.scope().last = None;
             return;
         };
@@ -1647,7 +1528,7 @@ impl Work<'_, '_> {
                 }
                 _ => None,
             });
-            fields.map(|fields| self.head(fields, frame, Bounds::new(start, end), None))
+            fields.map(|fields| self.head(fields, Bounds::new(start, end), None))
         };
         if let Some(head) = head {
             self.stretch(head, start, end);
@@ -1669,35 +1550,37 @@ impl Work<'_, '_> {
             let Some(frame) = self.scopes[index].frame else {
                 continue;
             };
-            let head = &self.plan.heads[usize::from(frame)];
-            let start = head.extent.start;
-            if let Some(outer) = head.shown.outer {
-                if !self.plan.heads[usize::from(outer)].frame {
-                    self.stretch(outer, start, stop);
-                }
+            let start = self.plan.heads[usize::from(frame)].extent.start;
+            if let Some(group) = self.group_of(frame) {
+                self.stretch(group, start, stop);
             }
         }
-        // Each opener runs to the first content of its container.
+        // Each opener runs to the first content of its container: the
+        // container in it, or the first node that is of no head.
+        let heads: u32 = self
+            .plan
+            .heads
+            .iter()
+            .filter_map(|head| head.shown.opener)
+            .map(|opener| opener.head_nodes)
+            .sum();
+        let content = self
+            .plan
+            .nodes
+            .get(heads as usize)
+            .map(|node| node.span.start);
         for at in 0..self.plan.heads.len() {
             let Some(opener) = self.plan.heads[at].shown.opener else {
                 continue;
             };
             let head = &self.plan.heads[at];
-            let mut end = head.extent.end;
-            let mut seen = 0;
-            for (node, root) in self.plan.nodes.iter().zip(&self.plan.roots) {
-                if *root == Some(narrow(at)) {
-                    if seen >= opener.head_nodes {
-                        end = end.min(node.span.start);
-                    }
-                    seen += 1;
-                }
-            }
-            for other in &self.plan.heads {
-                if other.shown.outer == Some(narrow(at)) {
-                    end = end.min(other.extent.start);
-                }
-            }
+            let next = self
+                .plan
+                .heads
+                .get(at + 1)
+                .map(|other| other.extent.start)
+                .or(content);
+            let end = next.map_or(head.extent.end, |next| next.min(head.extent.end));
             let start = head.bounds.start;
             self.plan.heads[at].shown.opener = Some(ContainerOpener {
                 bounds: Bounds::new(start, end.max(start)),

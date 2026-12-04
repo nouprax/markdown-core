@@ -94,14 +94,12 @@ export interface ContainerOpener {
 }
 
 /** A container that reaches past one tile, as that tile sees it. `opener` is
- * present in the tile the container starts in; `outer` is the index in the
- * path of the container this one is in. */
+ * present in the tile the container starts in. */
 export interface ContainerHead {
     readonly props: ContainerProps;
     readonly anchor: string | null;
     readonly attributes: Attributes;
     readonly opener: ContainerOpener | null;
-    readonly outer: number | null;
 }
 
 /** The lines one tile holds of a fenced code or formula block, without
@@ -112,16 +110,17 @@ export interface LeafPiece {
 }
 
 /**
- * What one tile adds to the document: its complete nodes in source order,
- * the containers around them that reach past the tile (outermost first), for
- * each node the index in `path` of the container it is in, and the share the
- * tile holds of a fenced block. Every offset, each node's `span` included, is
- * in the session's `TextUnit`.
+ * What one tile adds to the document: the containers that reach past the
+ * tile (`path`, outermost first, each one in the one before it), its complete
+ * nodes in source order, and the share the tile holds of a fenced block. The
+ * nodes are, for each container of the path that starts here, the nodes of
+ * its head (`ContainerOpener.headNodes`), and then the nodes in the last
+ * container of the path, or in the document when the path is empty. Every
+ * offset, each node's `span` included, is in the session's `TextUnit`.
  */
 export interface TileNodes {
     readonly bounds: Bounds;
     readonly path: readonly ContainerHead[];
     readonly nodes: readonly Markup[];
-    readonly roots: readonly (number | null)[];
     readonly piece: LeafPiece | null;
 }

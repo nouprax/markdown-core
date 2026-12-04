@@ -9,8 +9,8 @@ use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationInde
 use crate::session::profile::{DialectProfile, Feature};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, TileItem,
+    chain_break, BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame,
+    InlineData, InlineHostSlot, TileItem,
 };
 use crate::session::{CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side};
 use crate::state::{Name as StateName, State};
@@ -372,7 +372,7 @@ pub(crate) fn commit_transaction(
                 &new_text,
                 new_profile,
                 cur_new_pos,
-                cur_cp,
+                &cur_cp,
                 switches,
                 &mut counters,
             );
@@ -935,7 +935,7 @@ fn rebuild_all_on_text(
     let mut pos = 0usize;
     let mut cur_cp = CheckpointState::doc_start(profile.id());
     while pos < doc_len {
-        let raw = scan_tile_at(&text, profile, pos, cur_cp, switches, &mut counters);
+        let raw = scan_tile_at(&text, profile, pos, &cur_cp, switches, &mut counters);
         cur_cp = raw.exit_state.clone();
         cur_cp.at_doc_start = false;
         pos += raw.tile_bytes;
@@ -1427,16 +1427,73 @@ fn tok_stack_to_frames(
     out
 }
 
-/// Scan a single self-contained top-level or container-interior tile starting at `tile_start` in `store`.
-#[allow(clippy::too_many_lines)]
+/// Scan the tile that starts at `tile_start` in `store`.
+///
+/// The tile ends at the first line where the text can be cut, and before
+/// that where its items would leave the one chain of containers a tile
+/// holds ([`chain_break`]): the line that starts the item which does is
+/// where the tile is cut instead. What the cut depends on is all that the
+/// scans read.
 fn scan_tile_at(
     store: &TextStore,
     profile: &DialectProfile,
     tile_start: usize,
-    entry_state: CheckpointState,
+    entry_state: &CheckpointState,
     switches: FaultSwitch,
     counters: &mut Counters,
 ) -> RawTile {
+    let mut limit = None;
+    let mut reach = 0;
+    loop {
+        let (mut raw, window) = scan_tile_once(
+            store,
+            profile,
+            tile_start,
+            entry_state.clone(),
+            limit,
+            switches,
+            counters,
+        );
+        reach = reach.max(raw.tile_bytes + raw.read_ahead_bytes);
+        let slice = &window[..raw.tile_bytes];
+        let (_, items) = compile_block_record(
+            &raw.block_events,
+            &[],
+            slice,
+            raw.built_at_eof,
+            profile,
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+        );
+        // The line of the item: its containers start the line.
+        let cut = chain_break(&items).map(|at| {
+            slice[..at.min(slice.len())]
+                .iter()
+                .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                .map_or(0, |end| end + 1)
+        });
+        match cut {
+            Some(at) if at > 0 && limit.is_none_or(|limit| at < limit) => limit = Some(at),
+            _ => {
+                debug_assert!(cut.is_none(), "expected one chain of containers");
+                raw.read_ahead_bytes = reach - raw.tile_bytes;
+                return raw;
+            }
+        }
+    }
+}
+
+/// Scan one tile from `tile_start`, which ends at `limit` at the latest: a
+/// line start in it, from `tile_start`.
+#[allow(clippy::too_many_lines)]
+fn scan_tile_once(
+    store: &TextStore,
+    profile: &DialectProfile,
+    tile_start: usize,
+    entry_state: CheckpointState,
+    limit: Option<usize>,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> (RawTile, Vec<u8>) {
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
 
@@ -1510,6 +1567,7 @@ fn scan_tile_at(
         let mut cut_at_eof = win_at_eof;
         let mut keep_stack_len = 0usize;
         let mut cut_pierced = false;
+        let mut cut_interrupt = false;
 
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
@@ -1555,7 +1613,7 @@ fn scan_tile_at(
                 saw_filled = true;
             }
 
-            if !saw_filled {
+            if !saw_filled && limit != Some(l_end) {
                 cur = l_end;
                 continue;
             }
@@ -1600,7 +1658,9 @@ fn scan_tile_at(
                         profile,
                     );
 
-                    if probe.is_flow_blank
+                    let forced = limit == Some(l_end);
+                    if !forced
+                        && probe.is_flow_blank
                         && tok.document.closer.is_none()
                         && tok
                             .document
@@ -1628,13 +1688,17 @@ fn scan_tile_at(
                         continue;
                     }
 
-                    if let Some(keep_len) =
+                    let keep = if forced {
+                        Some(probe.continued_in)
+                    } else {
                         decide_cut_at(&tok, &probe, &window, l_end, next_end, switches)
-                    {
+                    };
+                    if let Some(keep_len) = keep {
                         cut_rel = l_end;
                         cut_at_eof = false;
                         keep_stack_len = keep_len;
                         cut_pierced = probe.pierced;
+                        cut_interrupt = child_interrupt;
                         done_scan = true;
                     } else {
                         cur = l_end;
@@ -1710,6 +1774,14 @@ fn scan_tile_at(
                 (FlowState::Idle, false)
             };
 
+        // What the cut ends a paragraph before, and no container pierced
+        // it, is read as it was: as what interrupts the paragraph.
+        let exit_flow = if exit_flow == FlowState::Idle && cut_interrupt && !cut_pierced {
+            FlowState::Interrupt
+        } else {
+            exit_flow
+        };
+
         if cut_at_eof {
             let _ = tok.flush(state, true);
         } else {
@@ -1749,7 +1821,7 @@ fn scan_tile_at(
         let raw_hosts = extract_raw_hosts(&events);
         let read_ahead_bytes = max_seen.saturating_sub(cut_rel);
 
-        return RawTile {
+        let raw = RawTile {
             tile_bytes: cut_rel,
             read_ahead_bytes,
             entry_state,
@@ -1763,6 +1835,7 @@ fn scan_tile_at(
             raw_hosts,
             defs,
         };
+        return (raw, window);
     }
 }
 

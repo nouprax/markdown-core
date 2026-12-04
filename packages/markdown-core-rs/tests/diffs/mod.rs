@@ -4,8 +4,9 @@
 use markdown_core::ast::{Bounds, Kind, Node};
 use markdown_core::session::{Class, ContainerProps, EditDiff, Snapshot, TokenOwner};
 
-/// Where a container head is: its ordinal, and its span and depth.
-type Place = (Option<u16>, Option<(Bounds, u32)>);
+/// Where a container head starts, when it does in the tile: the span of
+/// its opener, and how much nodes are of its head.
+type Place = Option<(Bounds, u32)>;
 
 /// What a container head shows a tile inside it.
 type Head = (
@@ -21,7 +22,6 @@ struct Look {
     shape: Vec<Place>,
     heads: Vec<Head>,
     nodes: Vec<Node>,
-    roots: Vec<Option<u16>>,
     piece: Option<(Bounds, String)>,
     tokens: Vec<(Bounds, Class, TokenOwner)>,
     labels: Vec<String>,
@@ -59,11 +59,8 @@ fn look(snapshot: &Snapshot, tile: usize) -> Look {
             .path
             .iter()
             .map(|head| {
-                (
-                    head.outer,
-                    head.opener
-                        .map(|opener| (local(opener.bounds, base), opener.head_nodes)),
-                )
+                head.opener
+                    .map(|opener| (local(opener.bounds, base), opener.head_nodes))
             })
             .collect(),
         heads: nodes
@@ -78,7 +75,6 @@ fn look(snapshot: &Snapshot, tile: usize) -> Look {
             })
             .collect(),
         nodes: list,
-        roots: nodes.roots,
         piece: nodes
             .piece
             .map(|piece| (local(piece.bounds, base), piece.literal)),
@@ -168,7 +164,6 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
                 if !shape
                     || before.size != after.size
                     || before.nodes != after.nodes
-                    || before.roots != after.roots
                     || before.piece != after.piece
                     || before.tokens != after.tokens
                 {

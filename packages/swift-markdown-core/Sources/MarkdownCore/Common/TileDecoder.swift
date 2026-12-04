@@ -63,7 +63,6 @@ extension WireDecoder {
         if reader.data[8] == 1 { throw failure(reader.data) }
         let bounds = reader.bounds()
         let path = reader.list { $0.head() }
-        let roots = reader.list { $0.optional { $0.count() } }
         let piece = reader.optional { LeafPiece(bounds: $0.bounds(), literal: $0.text()) }
         // The nodes are the content of the message's document, whose record
         // is the last.
@@ -72,7 +71,6 @@ extension WireDecoder {
                 return TileNodes(
                     bounds: bounds,
                     path: path,
-                    roots: roots,
                     piece: piece,
                     document: Document(record: document)
                 )
@@ -118,8 +116,7 @@ extension WireDecoder {
             props: props,
             anchor: anchor,
             attributes: attributes,
-            opener: opener,
-            outer: optional { $0.count() }
+            opener: opener
         )
     }
 
