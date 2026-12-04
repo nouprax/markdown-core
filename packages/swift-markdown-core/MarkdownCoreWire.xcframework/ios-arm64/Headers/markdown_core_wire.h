@@ -22,11 +22,13 @@ uint8_t *markdown_core_wire_parse(const uint8_t *source, size_t size);
 /* Releases a message any function here returned, or nothing for NULL. */
 void markdown_core_wire_free(uint8_t *message);
 
-/* An area of `size` bytes in the parser's heap, for a host with no allocator
- * of its own there (WebAssembly) to write a source or edit buffer into. */
+/* An area of `size` zeroed bytes in the parser's heap, aligned to 8, for a
+ * host with no allocator of its own there (WebAssembly) to write a source, an
+ * edit buffer or feature codes into, or to be given a session in. Null when
+ * there is no room. */
 uint8_t *markdown_core_alloc(size_t size);
 
-/* Releases an area markdown_core_alloc(size) returned. */
+/* Releases an area markdown_core_alloc(size) returned, or nothing for null. */
 void markdown_core_release(uint8_t *area, size_t size);
 
 /* Opens an incremental editing session over `size` UTF-8 bytes at `source`
