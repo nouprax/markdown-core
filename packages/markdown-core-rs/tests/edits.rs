@@ -2107,6 +2107,36 @@ fn a_line_under_another_underline_reads_as_it_did() {
     diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
+/// The attributes that end the last line of a setext heading are read
+/// from where they start: a line is cut in none that could end it, so the
+/// underline that comes after finds them whole.
+#[test]
+fn a_line_is_cut_in_no_attributes_that_could_end_it() {
+    for source in [
+        "a {n] anc |}\n=",
+        "word one two {.cls key=val more} \n=\n",
+        "word one {a} two three {b=c four five}\n-\n",
+        "word one \\{a two three four five six}\n=\n",
+    ] {
+        let session = open(source, DialectProfile::core(), true);
+        assert_eq!(
+            session.snapshot().materialize_ast(),
+            baseline_parse(source),
+            "{source:?}"
+        );
+    }
+    let words = "word ".repeat(300);
+    let source = format!("{words}{{.cls {words}key=val}}\n\nafter\n");
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let at = source.len() - "\nafter\n".len();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(at, at, "===\n")])
+        .expect("insert");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
 /// What is read for one edit can end where another edit ends: the tile
 /// that the other edit is in is read again too.
 #[test]

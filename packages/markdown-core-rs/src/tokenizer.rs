@@ -949,6 +949,12 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Whether the `State::Nok` that ended a run is of a construct that
+    /// the end of the input stopped: more input could form it.
+    pub fn exhausted(&self) -> bool {
+        self.miss == Some(Miss::Exhausted)
+    }
+
     /// The `State::Nok` returned now is final: more input does not form
     /// what was tried, though a part of it ran out of input.
     pub fn refuse(&mut self) {

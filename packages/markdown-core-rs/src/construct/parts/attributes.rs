@@ -167,6 +167,46 @@ pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Po
     None
 }
 
+/// Whether attributes that end a line could start in `start..end` of it,
+/// where the line goes on after `end`: at a brace, not escaped, whose
+/// attributes the end of the bytes stops, or which end there. What the
+/// line is after `end` then tells whether they end it.
+pub fn line_open(tokenizer: &Tokenizer, start: usize, end: usize) -> bool {
+    if !tokenizer.has_feature(crate::session::profile::Feature::Attributes) {
+        return false;
+    }
+    let bytes = tokenizer.parse_state.bytes;
+    let mut at = start;
+    while at < end {
+        match bytes[at] {
+            b'\\' if at + 1 < end && bytes[at + 1].is_ascii_punctuation() => {
+                at += 2;
+                continue;
+            }
+            b'{' => {
+                let point = Point {
+                    line: 1,
+                    column: 1,
+                    index: at,
+                    vs: 0,
+                };
+                let mut scratch = Tokenizer::new(point, tokenizer.parse_state);
+                let state = scratch.run(
+                    (at, 0),
+                    (end, 0),
+                    State::Next(StateName::Attributes(Step::Tail)),
+                );
+                if state == State::Ok || scratch.exhausted() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
 /// At attributes that end a block's line, but for spaces and tabs.
 ///
 /// ```markdown

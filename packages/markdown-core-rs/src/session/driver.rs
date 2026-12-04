@@ -2,6 +2,7 @@
 //! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
 use crate::ast::{Bounds, Destination, Flow, Kind, Node};
+use crate::construct::parts::attributes;
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
 use crate::parser::ParseState;
@@ -3395,6 +3396,17 @@ fn scan_tile_once(
             )
             .unsettled
         };
+
+        // Attributes that end the line of a setext heading are read from
+        // the last of its line: no line is cut in what could be those.
+        let unsettled = unsettled
+            || (cut_line && {
+                let line = window[..cut_rel]
+                    .iter()
+                    .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                    .map_or(0, |end| end + 1);
+                attributes::line_open(&tok, line, cut_rel)
+            });
 
         let max_seen = tok.seen_end().max(cut_seen);
         let rules = tok
