@@ -8,8 +8,8 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    fuse_text, push_node, set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver,
-    ScopeSink,
+    fuse_text, push_node, row_node, set_openers, ContainerHead, ContainerProps, Head, Reader,
+    ScopeDriver, ScopeSink,
 };
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, Leaf};
@@ -261,6 +261,10 @@ impl ScopeSink for TileSink {
             self.heads.push(head);
             out.append(&mut items);
         }
+    }
+
+    fn push_row(&mut self, bounds: Bounds, cells: Vec<Node>, out: &mut Vec<Node>) {
+        out.push(row_node(bounds, cells));
     }
 }
 

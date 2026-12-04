@@ -712,11 +712,6 @@ impl Out {
                 self.u8(11);
                 self.u8(*level);
             }
-            ContainerProps::TableRow { head, column } => {
-                self.u8(12);
-                self.bool(*head);
-                self.u32(*column);
-            }
         }
     }
 

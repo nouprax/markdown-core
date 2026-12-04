@@ -303,19 +303,6 @@ public final class com/nouprax/markdown/core/ContainerProps$Table : com/nouprax/
 	public fun toString ()Ljava/lang/String;
 }
 
-public final class com/nouprax/markdown/core/ContainerProps$TableRow : com/nouprax/markdown/core/ContainerProps {
-	public fun <init> (ZI)V
-	public final fun component1 ()Z
-	public final fun component2 ()I
-	public final fun copy (ZI)Lcom/nouprax/markdown/core/ContainerProps$TableRow;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$TableRow;ZIILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$TableRow;
-	public fun equals (Ljava/lang/Object;)Z
-	public final fun getColumn ()I
-	public final fun getHead ()Z
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
 public final class com/nouprax/markdown/core/CrossEmbed : com/nouprax/markdown/core/Markup {
 	public fun getAnchor ()Ljava/lang/String;
 	public fun getAttributes ()Lcom/nouprax/markdown/core/Attributes;

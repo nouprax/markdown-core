@@ -194,10 +194,8 @@ export class Decoder {
                 return { kind: "definition", compact: this.bool(), bodyIndex: this.u32() };
             case 10:
                 return { kind: "paragraph" };
-            case 11:
-                return { kind: "heading", level: this.u8() };
             default:
-                return { kind: "tableRow", head: this.bool(), column: this.u32() };
+                return { kind: "heading", level: this.u8() };
         }
     }
 

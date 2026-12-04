@@ -86,13 +86,8 @@ public enum ContainerProps: Sendable, Hashable {
     case list(flavor: ListFlavor, start: Int64?, delimiter: OrderedListDelimiter?, tight: Bool)
     /// A list item.
     case listItem(status: TaskStatus?)
-    /// A table: `columns` are the columns that the tile has cells in, which
-    /// are each column of the table, but in a tile that holds no whole row
-    /// of it. A part of one row is in the columns from `tableRow.column` on.
+    /// A table.
     case table(columns: [TableColumn])
-    /// A row of a table that is in more than one tile: `head` tells the head
-    /// row, and `column` the column of its first cell in the tile.
-    case tableRow(head: Bool, column: Int)
     /// A fenced code block.
     case codeBlock(info: String?, language: String?, fenced: Bool, closed: Bool)
     /// A formula block.

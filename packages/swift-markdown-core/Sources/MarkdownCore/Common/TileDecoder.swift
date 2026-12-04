@@ -155,10 +155,7 @@ extension WireDecoder {
             let compact = bool()
             return .definition(compact: compact, bodyIndex: count())
         case 10: return .paragraph
-        case 11: return .heading(level: Int(u8()))
-        default:
-            let head = bool()
-            return .tableRow(head: head, column: count())
+        default: return .heading(level: Int(u8()))
         }
     }
 }

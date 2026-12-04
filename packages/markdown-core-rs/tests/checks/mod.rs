@@ -38,7 +38,6 @@ fn head_name(props: &ContainerProps) -> &'static str {
         ContainerProps::Definition { .. } => "Definition",
         ContainerProps::Paragraph => "Paragraph",
         ContainerProps::Heading { .. } => "Heading",
-        ContainerProps::TableRow { .. } => "TableRow",
     }
 }
 
@@ -74,14 +73,9 @@ fn same(head: &ContainerHead, node: &Node) -> bool {
         (ContainerProps::ListItem { status }, Kind::ListItem { status: other, .. }) => {
             status == other
         }
-        // The columns that the tile has cells in: a row in it tells which.
         (ContainerProps::Table { columns }, Kind::Table { columns: other, .. }) => {
-            columns.is_empty()
-                || other
-                    .windows(columns.len())
-                    .any(|part| part == &columns[..])
+            columns[..] == other[..]
         }
-        (ContainerProps::TableRow { .. }, Kind::TableRow { .. }) => true,
         (
             ContainerProps::CodeBlock {
                 info,
@@ -180,40 +174,6 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                     .any(|inner| core::ptr::eq(*inner, node.unwrap())),
                 "head {index} of tile {tile} is not in the one before in {source:?}"
             );
-            // A part of a row: the cells of the tile are those of the row
-            // from its column on, and the columns those of these cells.
-            if let ContainerProps::TableRow {
-                head: first,
-                column,
-            } = head.props
-            {
-                let (Kind::Table { columns, head, .. }, Kind::TableRow { cells }) =
-                    (&outer.kind, &node.unwrap().kind)
-                else {
-                    panic!("expected a row in a table in {source:?}");
-                };
-                assert_eq!(
-                    head.iter().any(|row| core::ptr::eq(row, node.unwrap())),
-                    first,
-                    "head row of tile {tile} in {source:?}"
-                );
-                // A cell past the columns of the table is no cell of it.
-                let from = (column as usize).min(cells.len());
-                let to = from + nodes.nodes.len();
-                assert_eq!(
-                    cells.get(from..to),
-                    Some(&nodes.nodes[..]),
-                    "cells of tile {tile} in {source:?}"
-                );
-                let ContainerProps::Table { columns: part } = &nodes.path[index - 1].props else {
-                    panic!("expected a table around a row in {source:?}");
-                };
-                assert_eq!(
-                    columns.get(from..to),
-                    Some(&part[..]),
-                    "columns of tile {tile} in {source:?}"
-                );
-            }
             found.push(node.unwrap());
             seen.insert(core::ptr::from_ref(node.unwrap()) as usize);
             if let Some(opener) = head.opener {

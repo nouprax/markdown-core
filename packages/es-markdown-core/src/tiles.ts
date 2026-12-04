@@ -71,13 +71,7 @@ export type ContainerProps =
           readonly tight: boolean;
       }
     | { readonly kind: "listItem"; readonly status: TaskStatus | null }
-    /** `columns` are the alignments of the columns that the tile has cells
-     * in: each column of the table, but in a tile that holds no whole row of
-     * it. A part of one row is in the columns from `tableRow.column` on. */
     | { readonly kind: "table"; readonly columns: readonly Flow[] }
-    /** A row of a table that is in more than one tile: `head` tells the head
-     * row, and `column` the column of its first cell in the tile. */
-    | { readonly kind: "tableRow"; readonly head: boolean; readonly column: number }
     | {
           readonly kind: "codeBlock";
           readonly info: string | null;

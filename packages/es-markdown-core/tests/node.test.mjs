@@ -2061,28 +2061,6 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
     session.close();
 });
 
-test("api: a row of a table in more than one tile names its part of the columns", () => {
-    const row = (cell) => `${cell.repeat(70)}|\n`;
-    const session = new Session(row("|h") + row("|-") + row("|c"));
-    const held = session.snapshot();
-    const paths = [];
-    for (let tile = 0; tile < held.tileCount; tile += 1) {
-        const { path, nodes } = held.tileNodes(tile);
-        const [table, part] = path;
-        assert.equal(table.props.kind, "table");
-        paths.push([table.props.columns.length, part?.props ?? null, nodes.length]);
-    }
-    assert.deepEqual(paths, [
-        [64, { kind: "tableRow", head: true, column: 0 }, 64],
-        [6, { kind: "tableRow", head: true, column: 64 }, 6],
-        [0, null, 0],
-        [0, null, 0],
-        [64, { kind: "tableRow", head: false, column: 0 }, 64],
-        [6, { kind: "tableRow", head: false, column: 64 }, 6]
-    ]);
-    session.close();
-});
-
 /** UTF-16 code units of `source` before UTF-8 byte `at`. */
 function wideOffset(source, at) {
     return new TextDecoder().decode(new TextEncoder().encode(source).subarray(0, at)).length;
