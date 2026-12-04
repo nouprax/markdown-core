@@ -108,23 +108,23 @@ fn main() {
     match arguments.as_slice() {
         [] => {
             for (name, size, _) in CASES {
-                let open = if OPEN.contains(name) {
-                    " open"
-                } else if LISTED.contains(name) {
-                    " listed"
-                } else {
-                    ""
-                };
-                println!("{name} {size}{open}");
-                if !FIXED.contains(name) {
-                    println!("{name}@start {size}{open}");
-                    println!("{name}@end {size}{open}");
-                    println!("write:{name} {size}{open}");
-                    // The readers cost the tile, which in an open shape is
-                    // the document: `examples/linear.rs` holds those.
-                    if open.is_empty() {
-                        println!("read:{name} {size}");
+                let sort = |name: &str| {
+                    if OPEN.contains(&name) {
+                        " open"
+                    } else if LISTED.contains(&name) {
+                        " listed"
+                    } else {
+                        ""
                     }
+                };
+                println!("{name} {size}{}", sort(name));
+                if !FIXED.contains(name) {
+                    for place in ["start", "end"] {
+                        let each = format!("{name}@{place}");
+                        println!("{each} {size}{}", sort(&each));
+                    }
+                    println!("write:{name} {size}{}", sort(name));
+                    println!("read:{name} {size}");
                 }
             }
             println!("{} {}", BATCH.0, BATCH.1);

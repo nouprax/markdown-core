@@ -14,7 +14,7 @@ use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{BodyRun, TileStats};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Container, FlowState, SpanEnds};
+use crate::tokenizer::{Container, FlowState, LinePos, RowSort, SpanEnds};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -58,6 +58,8 @@ pub struct CheckpointState {
     pub at_doc_start: bool,
     pub exited: Option<Container>,
     pub flow: FlowState,
+    /// Where in its line the border is.
+    pub pos: LinePos,
     pub containers: Arc<[ContainerFrame]>,
     pub containers_hash: u64,
 }
@@ -68,6 +70,7 @@ impl PartialEq for CheckpointState {
             && self.at_doc_start == other.at_doc_start
             && self.exited == other.exited
             && self.flow == other.flow
+            && self.pos == other.pos
             && self.containers_hash == other.containers_hash
             && (Arc::ptr_eq(&self.containers, &other.containers)
                 || *self.containers == *other.containers)
@@ -85,18 +88,20 @@ impl CheckpointState {
             at_doc_start: true,
             exited: None,
             flow: FlowState::Idle,
+            pos: LinePos::LineStart,
             containers: vacant_frames(),
             containers_hash: hash_frames(&[]),
         }
     }
 
-    /// Construct a checkpoint state with explicit open container stack `frames` and `flow`.
+    /// Construct a checkpoint state with explicit open container stack
+    /// `frames` and `flow`, at `pos` of its line.
     #[must_use]
     pub fn new(
         profile_id: ProfileId,
         at_doc_start: bool,
         exited: Option<Container>,
-        flow: FlowState,
+        (flow, pos): (FlowState, LinePos),
         frames: &[ContainerFrame],
     ) -> Self {
         let containers = if frames.is_empty() {
@@ -109,9 +114,40 @@ impl CheckpointState {
             at_doc_start,
             exited,
             flow,
+            pos,
             containers,
             containers_hash: hash_frames(frames),
         }
+    }
+
+    /// Whether a row of a table is open here, in its line: the scope here
+    /// is that row, and its peers are its cells.
+    #[must_use]
+    pub fn in_row(&self) -> bool {
+        self.pos == LinePos::MidLine
+            && matches!(
+                self.flow,
+                FlowState::TableRow {
+                    sort: RowSort::Head | RowSort::Body,
+                    ..
+                }
+            )
+    }
+
+    /// How much cells of the row that is open here ended before.
+    #[must_use]
+    pub fn cells(&self) -> usize {
+        match self.flow {
+            FlowState::TableRow { cells, .. } if self.in_row() => cells,
+            _ => 0,
+        }
+    }
+
+    /// How deep the scope here is: in each container that is open, and in
+    /// the row that is.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.containers.len() + usize::from(self.in_row())
     }
 }
 
@@ -156,6 +192,12 @@ pub enum OpenHead {
         rel_start: usize,
         rel_min_end: usize,
     },
+    /// A row of a table that is cut in its line: its cells are the nodes
+    /// in it. `columns` are those of its table when it is the head row.
+    TableRow {
+        rel_start: usize,
+        columns: Option<Arc<[Flow]>>,
+    },
 }
 
 /// Complete tile-relative block or sibling construct item inside the active container scope.
@@ -178,11 +220,17 @@ pub enum TileNode {
         rel_end: usize,
         content: Vec<Node>,
     },
+    /// The head row of a table, and its delimiter row as far as the tile
+    /// has it.
     TableStart {
         rel_span: Bounds,
-        columns: Vec<Flow>,
-        head: Vec<Node>,
-        rows: Vec<Node>,
+        columns: Arc<[Flow]>,
+        head: Node,
+    },
+    /// The delimiter row of a table whose head row is in a tile before,
+    /// or a part of it: it makes no node.
+    TableRule {
+        rel_span: Bounds,
     },
     TableRow {
         node: Node,
@@ -248,6 +296,9 @@ pub enum CloseTail {
     DefBody {
         rel_end: usize,
     },
+    TableRow {
+        rel_end: usize,
+    },
 }
 
 /// Bracketed AST construction operation emitted by a [`TileRecord`].
@@ -303,6 +354,9 @@ pub struct TileRecord {
     pub pre_cut_containers: Arc<[ContainerFrame]>,
     /// Number of `entry_state.containers` that survived unbroken through this entire tile.
     pub kept_depth: usize,
+    /// The alignments of the columns of each table whose head row starts
+    /// in the tile, by where that row starts.
+    pub rules: Vec<(usize, Arc<[Flow]>)>,
     /// True if this tile ended on a blank continuation line.
     pub ended_with_blank: bool,
     /// Quote marker count on the final physical line if that line held only spaces/tabs/`>`.
@@ -358,14 +412,14 @@ impl TileRecord {
     /// The summary of each of the items.
     #[must_use]
     pub(crate) fn pieces(&self) -> Vec<TileStats> {
-        pieces(self.entry_state.containers.len(), &self.rel_items)
+        pieces(self.entry_state.depth(), &self.rel_items)
     }
 
     /// The summary of the end of the tile, with no item.
     #[must_use]
     pub(crate) fn tail(&self) -> TileStats {
         TileStats::end(
-            self.exit_state.containers.len(),
+            self.exit_state.depth(),
             self.tile_bytes,
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
@@ -507,7 +561,10 @@ pub(crate) fn chain_break(items: &[TileItem]) -> Option<usize> {
                 (Chain::Vacant | Chain::Plain, TileNode::Block(_))
                 | (Chain::Plain, TileNode::AnchorLine { .. }) => Some(Chain::Plain),
                 (Chain::Vacant, TileNode::TableStart { .. })
-                | (Chain::Vacant | Chain::Table, TileNode::TableRow { .. }) => Some(Chain::Table),
+                | (
+                    Chain::Vacant | Chain::Table,
+                    TileNode::TableRow { .. } | TileNode::TableRule { .. },
+                ) => Some(Chain::Table),
                 (Chain::Vacant, _) => Some(Chain::Sole),
                 _ => None,
             },
@@ -532,7 +589,8 @@ impl TileItem {
                 | OpenHead::Directive { rel_start, .. }
                 | OpenHead::Footnote { rel_start, .. }
                 | OpenHead::Definition { rel_start, .. }
-                | OpenHead::PeerDefBody { rel_start, .. },
+                | OpenHead::PeerDefBody { rel_start, .. }
+                | OpenHead::TableRow { rel_start, .. },
             )
             | TileItem::Node(TileNode::PeerDefBody { rel_start, .. }) => Some(*rel_start),
             TileItem::Node(
@@ -543,7 +601,9 @@ impl TileItem {
                 | TileNode::Prose { node, .. },
             ) => Some(node.span.start),
             TileItem::Node(
-                TileNode::TableStart { rel_span, .. } | TileNode::CodeFencedStart { rel_span, .. },
+                TileNode::TableStart { rel_span, .. }
+                | TileNode::TableRule { rel_span }
+                | TileNode::CodeFencedStart { rel_span, .. },
             ) => Some(rel_span.start),
             TileItem::Node(TileNode::AnchorLine { rel_line_span, .. }) => Some(rel_line_span.start),
             TileItem::Node(TileNode::CodeFencedPiece { .. })
@@ -616,22 +676,24 @@ impl TileStats {
         } else {
             0
         };
-        let entry = entry_state.containers.len();
+        let entry = entry_state.depth();
         let mut stats = TileStats::level(entry);
         for piece in pieces(entry, items) {
             stats = stats.combine(piece);
         }
         debug_assert_eq!(
             usize::from(stats.exit_depth),
-            exit_state.containers.len(),
+            exit_state.depth(),
             "the items of a tile leave open what the tile leaves open"
         );
+        // A row that is open where the tile starts and where it ends is
+        // kept, as the containers around it are.
         debug_assert_eq!(
             usize::from(stats.min_depth),
-            kept_depth,
+            kept_depth + usize::from(entry_state.in_row() && exit_state.in_row()),
             "the items of a tile close what the tile closes"
         );
-        let depth = exit_state.containers.len();
+        let depth = exit_state.depth();
         stats.combine(TileStats::end(depth, tile_bytes, reach, tail_blank_quotes))
     }
 }
@@ -707,22 +769,20 @@ impl TileTree {
         Some((place.index, place.before.bytes, place.item))
     }
 
-    /// Find the earliest tile in `0..limit_tile` whose `read_ahead_bytes > 0` reaches `>= mark_offset`,
-    /// pruning entire subtrees whose `max_reach` falls short in `O(log B)`. Returns `(tile_idx, visited_steps)`.
+    /// Each tile in `0..limit_tile` that read as far as `mark_offset`
+    /// (`read_ahead_bytes > 0`), in order, and how much steps finding them
+    /// took: a subtree whose `max_reach` falls short is passed, so a tile
+    /// costs `O(log B)`.
     #[must_use]
-    pub fn first_reach_tile(
-        &self,
-        limit_tile: usize,
-        mark_offset: usize,
-    ) -> (Option<usize>, usize) {
+    pub fn reach_tiles(&self, limit_tile: usize, mark_offset: usize) -> (Vec<usize>, usize) {
         let all = self.stats();
         let cap = limit_tile.min(all.tiles);
         if cap == 0 || all.max_reach == 0 || all.max_reach < mark_offset {
-            return (None, 1);
+            return (Vec::new(), 1);
         }
         let mut steps = 0usize;
         let mut byte_pos = 0usize;
-        let mut found = None;
+        let mut found = Vec::new();
         self.tree.walk(0, &mut |visit| {
             steps += 1;
             match visit {
@@ -743,8 +803,7 @@ impl TileTree {
                     if item.read_ahead_bytes > 0
                         && byte_pos + item.tile_bytes + item.read_ahead_bytes >= mark_offset
                     {
-                        found = Some(index);
-                        return Walk::Stop;
+                        found.push(index);
                     }
                     byte_pos += item.tile_bytes;
                     Walk::Pass
@@ -1819,16 +1878,14 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.size(*rel_end);
                 mark.nodes(content);
             }
-            TileItem::Node(TileNode::TableStart {
-                rel_span,
-                head,
-                rows,
-                ..
-            }) => {
+            TileItem::Node(TileNode::TableStart { rel_span, head, .. }) => {
                 mark.word(6);
                 mark.bounds(*rel_span);
-                mark.nodes(head);
-                mark.nodes(rows);
+                mark.nodes([head]);
+            }
+            TileItem::Node(TileNode::TableRule { rel_span }) => {
+                mark.word(17);
+                mark.bounds(*rel_span);
             }
             TileItem::Node(TileNode::TableRow { node }) => {
                 mark.word(7);
@@ -1896,6 +1953,10 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
+            TileItem::Open(OpenHead::TableRow { rel_start, .. }) => {
+                mark.word(18);
+                mark.size(*rel_start);
+            }
         }
     }
     mark.leaves(&rec.leaves(0));

@@ -168,6 +168,10 @@ fn barren(tokenizer: &Tokenizer) -> bool {
             Name::Content if events[index].kind == Kind::Exit => {
                 index -= 1;
                 enters.push(index);
+                // A line that opens a container starts its content.
+                if tokenizer.pierced(events[index].point.line) {
+                    break;
+                }
             }
             _ => break,
         }

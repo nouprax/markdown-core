@@ -41,7 +41,7 @@ pub fn ahead(tokenizer: &mut Tokenizer, test: StateName, lines: usize) -> bool {
     scratch
         .document
         .stack
-        .extend_from_slice(&tokenizer.ahead.stack);
+        .extend_from_slice(&tokenizer.ahead.stack[..tokenizer.ahead.count]);
     scratch.ahead.test = Some(test);
     scratch.ahead.lines = lines;
     // Whether found or not, the lookahead ends well.

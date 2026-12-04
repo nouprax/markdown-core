@@ -55,7 +55,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     // Only where a block quote starts on this line, as its first flow.
     let quote = tokenizer.pierce
         && matches!(
-            tokenizer.ahead.stack.last(),
+            tokenizer.ahead.stack[..tokenizer.ahead.count].last(),
             Some(container) if container.kind == Container::BlockQuote
         );
     if !quote {

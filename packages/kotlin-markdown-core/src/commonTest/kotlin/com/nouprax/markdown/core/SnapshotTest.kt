@@ -244,6 +244,35 @@ class SnapshotTest {
             }
 
     @Test
+    fun aRowOfATableInMoreThanOneTileNamesItsPartOfTheColumns() {
+        val row = { cell: String -> cell.repeat(70) + "|\n" }
+        val session = Session.open(row("|h") + row("|-") + row("|c"))
+        val held = session.snapshot()
+        try {
+            val paths =
+                (0 until held.tileCount).map { tile ->
+                    val nodes = held.tileNodes(tile)
+                    val table = nodes.path[0].props as ContainerProps.Table
+                    Triple(table.columns.size, nodes.path.getOrNull(1)?.props, nodes.nodes.size)
+                }
+            assertEquals(
+                listOf(
+                    Triple(64, ContainerProps.TableRow(true, 0), 64),
+                    Triple(6, ContainerProps.TableRow(true, 64), 6),
+                    Triple(0, null, 0),
+                    Triple(0, null, 0),
+                    Triple(64, ContainerProps.TableRow(false, 0), 64),
+                    Triple(6, ContainerProps.TableRow(false, 64), 6),
+                ),
+                paths,
+            )
+        } finally {
+            session.close()
+            held.close()
+        }
+    }
+
+    @Test
     fun theLinesOfAParagraphAndOfASetextHeadingNameTheBlockTheyAreLinesOf() {
         val session = Session.open("one\ntwo\n\nhead\nmore\n===\n")
         val held = session.snapshot()

@@ -478,6 +478,22 @@ sealed interface com.nouprax.markdown.core/ContainerProps { // com.nouprax.markd
         final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Table.toString|toString(){}[0]
     }
 
+    final class TableRow : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.TableRow|null[0]
+        constructor <init>(kotlin/Boolean, kotlin/Int) // com.nouprax.markdown.core/ContainerProps.TableRow.<init>|<init>(kotlin.Boolean;kotlin.Int){}[0]
+
+        final val column // com.nouprax.markdown.core/ContainerProps.TableRow.column|{}column[0]
+            final fun <get-column>(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.column.<get-column>|<get-column>(){}[0]
+        final val head // com.nouprax.markdown.core/ContainerProps.TableRow.head|{}head[0]
+            final fun <get-head>(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.head.<get-head>|<get-head>(){}[0]
+
+        final fun component1(): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.component1|component1(){}[0]
+        final fun component2(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.component2|component2(){}[0]
+        final fun copy(kotlin/Boolean = ..., kotlin/Int = ...): com.nouprax.markdown.core/ContainerProps.TableRow // com.nouprax.markdown.core/ContainerProps.TableRow.copy|copy(kotlin.Boolean;kotlin.Int){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.TableRow.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.TableRow.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.TableRow.toString|toString(){}[0]
+    }
+
     final object DefinitionList : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.DefinitionList|null[0]
         final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.DefinitionList.equals|equals(kotlin.Any?){}[0]
         final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.DefinitionList.hashCode|hashCode(){}[0]

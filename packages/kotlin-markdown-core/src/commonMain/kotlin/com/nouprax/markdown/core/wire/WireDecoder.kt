@@ -227,7 +227,8 @@ internal object WireDecoder {
                 8 -> ContainerProps.DefinitionList
                 9 -> ContainerProps.Definition(bool(), count())
                 10 -> ContainerProps.Paragraph
-                else -> ContainerProps.Heading(u8())
+                11 -> ContainerProps.Heading(u8())
+                else -> ContainerProps.TableRow(bool(), count())
             }
 
         /**

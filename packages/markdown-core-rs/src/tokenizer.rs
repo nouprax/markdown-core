@@ -81,11 +81,46 @@ pub enum FlowState {
         /// Column count established by the table header and delimiter rows.
         columns: usize,
     },
+    /// A row of a table is open: the head row or the delimiter row of a
+    /// table that formed, or a row after them. At a border in a line, the
+    /// row goes on after it; at the start of a line, the delimiter row is
+    /// that line.
+    TableRow {
+        /// The columns of the table.
+        columns: usize,
+        /// Which row it is.
+        sort: RowSort,
+        /// How much cells the row has before the border.
+        cells: usize,
+    },
     /// Open fenced code or fenced formula block.
     Fence(crate::construct::raw_flow::Fence),
     /// Content is open at the border: the line after the border goes on
     /// with its paragraph, or is read as what interrupts it.
     Paragraph,
+}
+
+/// A row of a table, by its place in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowSort {
+    /// The row of the column names.
+    Head,
+    /// The delimiter row under it.
+    Rule,
+    /// A row after those.
+    Body,
+}
+
+/// Where in a line a border between tiles is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LinePos {
+    /// At the start of the document or after a line ending: the line
+    /// after the border starts with what continues its containers.
+    #[default]
+    LineStart,
+    /// In a line: what is after the border goes on with the flow that is
+    /// open, in the containers of the line.
+    MidLine,
 }
 
 /// How to handle a byte.
@@ -460,9 +495,12 @@ pub struct Document<'a> {
 /// State of a lookahead over later lines ([`ahead`][crate::ahead]).
 #[derive(Debug, Default)]
 pub struct Ahead {
-    /// Containers around the flow of the current line, set by the document
-    /// before it feeds the line to its flow.
+    /// The containers that are open at the current line, set by the
+    /// document before it feeds the line to its flow.
     pub stack: Vec<ContainerState>,
+    /// How much of them are around the flow of the current line, when it
+    /// does not go on with content: a lax line closes the others then.
+    pub count: usize,
     /// State a later line is tested with, in a lookahead tokenizer.
     pub test: Option<StateName>,
     /// Whether a later line passed the test, in a lookahead tokenizer.
@@ -524,6 +562,11 @@ impl Definitions {
 pub struct Tokenizer<'a> {
     /// Jump between line endings.
     column_start: Vec<(usize, usize)>,
+    /// What each line is to its containers, as the document told when it
+    /// fed the line ([`Tokenizer::lazy`], [`Tokenizer::pierce`],
+    /// [`Tokenizer::closing`]), by its offset from the first line: an
+    /// attempt that reverts to a line is at what that line is again.
+    line_marks: Vec<Option<(bool, bool, bool)>>,
     // First line where this tokenizer starts.
     first_line: usize,
     /// Current point after the last line ending (excluding jump).
@@ -609,6 +652,13 @@ pub struct Tokenizer<'a> {
     ///
     /// Used when tokenizing [document content][crate::construct::document].
     pub term: Option<usize>,
+    /// Whether the first row of a table in the events goes on a row before
+    /// them, after a pipe of it: the document of a tile that starts there.
+    pub resumed: bool,
+    /// The alignments of the columns of each table that formed, by where
+    /// its head row starts: its delimiter row tells them, which is read
+    /// before the head row is.
+    pub rules: Vec<(usize, std::sync::Arc<[crate::ast::Flow]>)>,
     /// An index a construct's check or failed attempt leaves for the attempt
     /// after it: where the check found its construct ends, or what the
     /// attempt read.
@@ -646,6 +696,7 @@ impl<'a> Tokenizer<'a> {
             current: None,
             // To do: reserve size when feeding?
             column_start: vec![],
+            line_marks: vec![],
             first_line: point.line,
             line_start: point.clone(),
             consumed: true,
@@ -656,6 +707,8 @@ impl<'a> Tokenizer<'a> {
             parse_state,
             document: Document::default(),
             ahead: Ahead::default(),
+            resumed: false,
+            rules: vec![],
             labels: Labels::default(),
             definitions: Definitions::default(),
             probed_defs: vec![],
@@ -1022,6 +1075,7 @@ impl<'a> Tokenizer<'a> {
 
         let at = point.line - self.first_line;
         self.line_set(at, (point.index, point.vs));
+        self.marks_set(at);
 
         // A tokenizer first fed at a later line moves to it.
         if self.point.line < point.line {
@@ -1043,6 +1097,39 @@ impl<'a> Tokenizer<'a> {
         } else {
             self.column_start.resize(at, (0, 0));
             self.column_start.push(info);
+        }
+    }
+
+    /// Keep what the line `at` lines after the first is to its containers:
+    /// what the tokenizer holds now.
+    fn marks_set(&mut self, at: usize) {
+        if at >= self.line_marks.len() {
+            self.line_marks.resize(at + 1, None);
+        }
+        self.line_marks[at] = Some((self.lazy, self.pierce, self.closing));
+    }
+
+    /// Keep what the line that the tokenizer is at is to its containers,
+    /// after a change to it.
+    pub fn mark_line(&mut self) {
+        self.marks_set(self.point.line - self.first_line);
+    }
+
+    /// Whether `line` opens a container, as the document told.
+    pub fn pierced(&self, line: usize) -> bool {
+        line.checked_sub(self.first_line)
+            .and_then(|at| self.line_marks.get(at))
+            .is_some_and(|marks| marks.is_some_and(|(_, pierce, _)| pierce))
+    }
+
+    /// Hold what the line that the tokenizer is at is to its containers,
+    /// when that was told.
+    fn marks_load(&mut self) {
+        let at = self.point.line - self.first_line;
+        if let Some(Some((lazy, pierce, closing))) = self.line_marks.get(at) {
+            self.lazy = *lazy;
+            self.pierce = *pierce;
+            self.closing = *closing;
         }
     }
 
@@ -1104,6 +1191,7 @@ impl<'a> Tokenizer<'a> {
                     }
 
                     self.line_start = self.point.clone();
+                    self.marks_load();
 
                     self.account_for_potential_skip();
                 } else if !continues(byte) {
@@ -1191,6 +1279,7 @@ impl<'a> Tokenizer<'a> {
         self.current = previous.current;
         self.point = previous.point;
         self.line_start = previous.line_start;
+        self.marks_load();
         debug_assert!(
             self.events.len() >= previous.events_len,
             "expected to restore less events than before"

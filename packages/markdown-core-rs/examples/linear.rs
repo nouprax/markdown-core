@@ -84,14 +84,6 @@ const SHAPES: &[Shape] = &[
 
 /// Shapes of one tile of a size.
 const TILES: &[Shape] = &[
-    ("read:wide-table", 1_000, |n| {
-        format!(
-            "{}|\n{}|\n{}|\n",
-            "| h ".repeat(n),
-            "| - ".repeat(n),
-            "| *c* ".repeat(n)
-        )
-    }),
     ("read:html-block", 1_000, |n| {
         format!("<div>\n{}</div>\n", "<b>line</b>\n".repeat(n))
     }),

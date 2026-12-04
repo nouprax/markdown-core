@@ -261,6 +261,11 @@ impl ScopeStats {
                     accepts_anchor: false,
                 },
             ),
+            // The head row starts its table.
+            OpenHead::TableRow {
+                columns: Some(_), ..
+            } => (LeftBorder::Plain, RightBorder::Table),
+            OpenHead::TableRow { columns: None, .. } => (LeftBorder::TableRow, RightBorder::Table),
         };
         let open_least_end = match head {
             OpenHead::Definition {
@@ -292,7 +297,8 @@ impl ScopeStats {
         let (end, tail_blank, sealed) = match tail {
             CloseTail::Callout { rel_end }
             | CloseTail::Footnote { rel_end }
-            | CloseTail::DefBody { rel_end } => (*rel_end, false, false),
+            | CloseTail::DefBody { rel_end }
+            | CloseTail::TableRow { rel_end } => (*rel_end, false, false),
             CloseTail::Directive {
                 rel_end,
                 fence_closed,
@@ -368,14 +374,15 @@ impl ScopeStats {
                     ..DefRun::default()
                 };
             }
-            TileNode::TableStart { rel_span, rows, .. } => {
+            TileNode::TableStart { rel_span, .. } => {
                 out.first = LeftBorder::Plain;
                 out.last = RightBorder::Table;
-                out.end = Some(
-                    rows.last()
-                        .map_or(rel_span.end, Node::end)
-                        .max(rel_span.end),
-                );
+                out.end = Some(rel_span.end);
+            }
+            TileNode::TableRule { rel_span } => {
+                out.first = LeftBorder::TableRow;
+                out.last = RightBorder::Table;
+                out.end = Some(rel_span.end);
             }
             TileNode::TableRow { node } => {
                 out.first = LeftBorder::TableRow;

@@ -271,11 +271,12 @@ pub const CASES: &[Case] = &[
     }),
 ];
 
-/// Shapes whose one tile grows with the size: an inline host is read again
-/// in full, so these cost its size until a line has checkpoints of its own
+/// Edits that cost the size of a line: a head row is one with its
+/// delimiter row when the two have as much cells, so an edit in the first
+/// part of a head row reads the two lines for their pipes
 /// (`docs/architecture/editor-integration.md` §9, risk 1). The gate
 /// reports them and does not fail on them.
-pub const OPEN: &[&str] = &["wide-table"];
+pub const OPEN: &[&str] = &["wide-table@start"];
 
 /// Shapes whose one edit is not in the text of a block: they are edited
 /// where they say alone, not at the start and the end too.

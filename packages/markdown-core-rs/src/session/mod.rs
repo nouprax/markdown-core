@@ -504,9 +504,24 @@ impl Session {
         profile: DialectProfile,
         unit: Unit,
     ) -> Result<Self, SessionError> {
+        Self::open_with_switches(source, profile, unit, FaultSwitch::default())
+    }
+
+    /// Open a session that reads with test-only `switches` from its first
+    /// revision on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if initialization fails.
+    #[doc(hidden)]
+    pub fn open_with_switches(
+        source: &str,
+        profile: DialectProfile,
+        unit: Unit,
+        switches: FaultSwitch,
+    ) -> Result<Self, SessionError> {
         let shared_profile = profile.into_shared();
         let mut ids = IdSource::default();
-        let switches = FaultSwitch::default();
         let (state, counters) = open_initial(source, &shared_profile, &mut ids, switches);
         let current = Snapshot {
             revision: Revision(1),

@@ -765,7 +765,8 @@ middle and end, and inside the deepest container.
 - A2.3a `tile_nodes` and `tile_tokens` are output-sensitive: in shapes where the
   tile size is fixed and `N` grows (paragraphs, lines of a long paragraph,
   lists, tables, fenced code, fenced formulas, …) they pass the sublinear
-  gate; in `wide-table` and unsplit `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
+  gate, `wide-table` among them (a row is cut at its cells); in unsplit
+  `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
   `Comment`, `Metadata`), where one tile grows with `N`, instructions per
   output byte stay within 1.5× at `4N` (the linear harness of
   `check-rust-linear.mjs`). A bounded-slice query over part of one huge inline
@@ -791,8 +792,9 @@ middle and end, and inside the deepest container.
 - A3.3 A table of expected states per prefix (`specs/editor/mark-states.json`)
   covers each script once, so the states are reviewed, not just consistent.
 - A3.4 Per-keystroke instructions pass the sublinear gate in every shape,
-  including `long-paragraph`; `wide-table` is exempt until a row can be cut
-  (see §9, risk 1).
+  including `long-paragraph` and `wide-table`. One edit is exempt:
+  `wide-table@start`, in the first tile of a head row, which counts the pipes
+  of the head row and of the delimiter row (see §9, risk 1).
 
 ### 7.5 R4 non-local
 
@@ -885,8 +887,8 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted readers | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
-`examples/sublinear.rs`; `long-paragraph` is gated by A3.4, and `wide-table`
-remains exempt until risk 1 is resolved.
+`examples/sublinear.rs`; both are gated by A3.4, but for `wide-table@start`
+(risk 1).
 
 ## 9. Risks and open items
 
@@ -898,11 +900,14 @@ remains exempt until risk 1 is resolved.
    A construct that the end of its line stops (a half-typed link
    destination or title, an HTML tag) is tied to the last line that shows a
    byte that could close it, whether or not that byte does, and to the rest
-   of the paragraph when its first byte does not tell what closes it. A host is still reparsed in full, so one very long line or
-   a very wide table row costs the whole line or row: `wide-table` stays red
-   in A3.4, and a single line of 100 KB does too. Meeting those needs
-   checkpoints inside a line (`LinePos` cuts), which this design does not
-   have.
+   of the paragraph when its first byte does not tell what closes it. A host is still reparsed in full, so one very long line
+   costs the whole line: a single line of 100 KB stays red in A3.4. A row
+   of a table is cut in its line (`LinePos::MidLine`, after the pipe that
+   closes each 64th cell or 1 KiB), so `wide-table` passes; what remains
+   of it is that the first tile of a head row counts the pipes of the head
+   row and of the delimiter row, which an edit in either row costs
+   (`wide-table@start`), and that a pipe typed or deleted in a row reads
+   the tiles of the row after it again.
 2. **Token gaps.** If A1.1 finds bytes no leaf event covers, the owning
    construct is fixed; the number of constructs affected is unknown until the
    test runs.

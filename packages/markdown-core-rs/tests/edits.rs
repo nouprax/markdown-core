@@ -22,6 +22,16 @@ use std::{env, fs, path::Path, thread};
 mod checks;
 mod diffs;
 
+/// A session over `source`: one that cuts the rows of a table short when
+/// `short`, so that the rows here do what wide ones do.
+fn open(source: &str, profile: DialectProfile, short: bool) -> Session {
+    let switches = FaultSwitch {
+        row_tile: short.then_some((2, 16)),
+        ..FaultSwitch::default()
+    };
+    Session::open_with_switches(source, profile, Unit::Utf8, switches).expect("open")
+}
+
 const FENCE: &str = "````````````````````````````````";
 
 struct CaseItem {
@@ -348,82 +358,84 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.file, case.number, src
         );
 
-        let fresh_sess = Session::open(src, DialectProfile::core()).expect("open fresh");
-        let fresh_snap = fresh_sess.snapshot();
-        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
-            panic!(
-                "{} example {} fresh bounds: {detail}",
-                case.file, case.number
-            );
-        }
-        checks::check_nodes(src, &fresh_snap);
-        checks::check_tokens(src, &fresh_snap);
+        for short in [false, true] {
+            let fresh_sess = open(src, DialectProfile::core(), short);
+            let fresh_snap = fresh_sess.snapshot();
+            if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
+                panic!(
+                    "{} example {} fresh bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            checks::check_nodes(src, &fresh_snap);
+            checks::check_tokens(src, &fresh_snap);
 
-        // Incremental build & edit-restore check on the same fixture!
-        let split = mid_char_split(src);
-        let mut session = Session::open(&src[..split], DialectProfile::core()).expect("open half");
-        let mut rev = session.snapshot().revision();
-        if split < src.len() {
-            let (s1, _) = session
-                .submit_edits(rev, &[Edit::insert(split, &src[split..])])
-                .expect("append second half");
-            rev = s1.revision();
-        }
-        let inc_snap = session.snapshot();
-        let inc_ast = inc_snap.materialize_ast();
-        assert_eq!(
-            inc_ast, full_ast,
-            "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
-            case.file, case.number, src
-        );
-        if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
-            panic!(
-                "{} example {} two-step bounds: {detail}",
-                case.file, case.number
+            // Incremental build & edit-restore check on the same fixture!
+            let split = mid_char_split(src);
+            let mut session = open(&src[..split], DialectProfile::core(), short);
+            let mut rev = session.snapshot().revision();
+            if split < src.len() {
+                let (s1, _) = session
+                    .submit_edits(rev, &[Edit::insert(split, &src[split..])])
+                    .expect("append second half");
+                rev = s1.revision();
+            }
+            let inc_snap = session.snapshot();
+            let inc_ast = inc_snap.materialize_ast();
+            assert_eq!(
+                inc_ast, full_ast,
+                "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
+                case.file, case.number, src
             );
-        }
-        checks::check_same(src, &inc_snap, &fresh_snap);
+            if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
+                panic!(
+                    "{} example {} two-step bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            checks::check_same(src, &inc_snap, &fresh_snap);
 
-        // Perturb at `split` and undo back to `src`, verifying exact convergence!
-        let (s_mut, _) = session
-            .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
-            .expect("insert perturbation");
-        let mut_text = s_mut.text();
-        let mut_ast = s_mut.materialize_ast();
-        assert_eq!(
-            mut_ast,
-            parse_oneshot(&mut_text),
-            "{} example {}: perturbed incremental AST differs from oneshot",
-            case.file,
-            case.number
-        );
-        checks::check_nodes(&mut_text, &s_mut);
-        checks::check_tokens(&mut_text, &s_mut);
-        if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
-            panic!(
-                "{} example {} perturbed bounds: {detail}",
-                case.file, case.number
+            // Perturb at `split` and undo back to `src`, verifying exact convergence!
+            let (s_mut, _) = session
+                .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
+                .expect("insert perturbation");
+            let mut_text = s_mut.text();
+            let mut_ast = s_mut.materialize_ast();
+            assert_eq!(
+                mut_ast,
+                parse_oneshot(&mut_text),
+                "{} example {}: perturbed incremental AST differs from oneshot",
+                case.file,
+                case.number
             );
-        }
-        let (s_restored, _) = session
-            .submit_edits(
-                s_mut.revision(),
-                &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
-            )
-            .expect("undo perturbation");
-        assert_eq!(
-            s_restored.materialize_ast(),
-            full_ast,
-            "{} example {}: restored incremental AST differs from new_full\nsrc: {:?}",
-            case.file,
-            case.number,
-            src
-        );
-        if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
-            panic!(
-                "{} example {} restored bounds: {detail}",
-                case.file, case.number
+            checks::check_nodes(&mut_text, &s_mut);
+            checks::check_tokens(&mut_text, &s_mut);
+            if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
+                panic!(
+                    "{} example {} perturbed bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            let (s_restored, _) = session
+                .submit_edits(
+                    s_mut.revision(),
+                    &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
+                )
+                .expect("undo perturbation");
+            assert_eq!(
+                s_restored.materialize_ast(),
+                full_ast,
+                "{} example {}: restored incremental AST differs from new_full\nsrc: {:?}",
+                case.file,
+                case.number,
+                src
             );
+            if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
+                panic!(
+                    "{} example {} restored bounds: {detail}",
+                    case.file, case.number
+                );
+            }
         }
     }
 }
@@ -673,6 +685,7 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: true,
         drop_miss_deps: false,
         weak_fence_check: false,
+        row_tile: None,
     });
     let b10 = s_broken_reuse.snapshot().block_bounds_at(10).expect("b10");
     let (snap_no_reuse, _) = s_broken_reuse
@@ -696,6 +709,7 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: false,
         drop_miss_deps: true,
         weak_fence_check: false,
+        row_tile: None,
     });
     // Replace `[id]` with `[id2]` while `drop_miss_deps` is active so its miss edge is dropped!
     let (s_re, _) = s_broken_miss
@@ -718,6 +732,7 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: false,
         drop_miss_deps: false,
         weak_fence_check: true,
+        row_tile: None,
     });
     let (s_f, _) = s_broken_fence
         .submit_edits(Revision(1), &[Edit::replace(0, 3, "~~~~")])
@@ -804,6 +819,10 @@ const PIECES: &[&str] = &[
     ":::box\ninner\n:::\n",
     "::: box\ninner\n:::\n",
     "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+    "|",
+    " | x",
+    "| a | b || d \\| e | f |\n",
+    "|:-|-:|:-:|-|-|\n",
     "#id#\n",
     "> ```\n",
     "- > ```\n",
@@ -829,31 +848,35 @@ fn profile_for_mode(mode: u8) -> DialectProfile {
     DialectProfile::from_choice(&choice).expect("expected a profile")
 }
 
-fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
-    let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
+fn check_trace(initial: &str, steps: &[FuzzStep], short: bool) -> Result<(), (usize, String)> {
+    let mut session = open(initial, DialectProfile::core(), short);
     let mut mode_minimal = 0u8;
     for (idx, step) in steps.iter().enumerate() {
         let before = session.snapshot();
         let rev = before.revision();
-        let (made, diff) = match step {
+        // A step that panics fails as one that reads wrong does: its trace
+        // is shrunk too.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match step {
             FuzzStep::Lone(ed) => session
                 .submit_edits(rev, std::slice::from_ref(ed))
                 .expect("valid lone fuzz edit"),
             FuzzStep::Dual(e1, e2) => session
                 .submit_edits(rev, &[e1.clone(), e2.clone()])
                 .expect("valid dual fuzz edit"),
-            FuzzStep::SwitchProfile(min) => {
-                mode_minimal = *min;
-                session
-                    .set_profile(rev, profile_for_mode(mode_minimal))
-                    .expect("valid profile switch")
-            }
+            FuzzStep::SwitchProfile(min) => session
+                .set_profile(rev, profile_for_mode(*min))
+                .expect("valid profile switch"),
+        }));
+        let Ok((made, diff)) = done else {
+            return Err((idx, format!("step {idx} panicked on {:?}", before.text())));
         };
+        if let FuzzStep::SwitchProfile(min) = step {
+            mode_minimal = *min;
+        }
 
         let snap = session.snapshot();
         let cur_text = snap.text();
-        let fresh_session =
-            Session::open(&cur_text, profile_for_mode(mode_minimal)).expect("fresh session");
+        let fresh_session = open(&cur_text, profile_for_mode(mode_minimal), short);
         let fresh_snap = fresh_session.snapshot();
         let inc_ast = snap.materialize_ast();
         let fresh_ast = fresh_snap.materialize_ast();
@@ -962,10 +985,10 @@ fn hull(list: &[(OwnerId, Bounds)]) -> Option<Bounds> {
     Some(Bounds::new(list.first()?.1.start, list.last()?.1.end))
 }
 
-fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
+fn shrink_steps(initial: &str, bad_trace: &[FuzzStep], short: bool) -> Vec<FuzzStep> {
     let mut cur = bad_trace.to_vec();
     // Truncate suffix past first broken step.
-    if let Err((fail_at, _)) = check_trace(initial, &cur) {
+    if let Err((fail_at, _)) = check_trace(initial, &cur, short) {
         cur.truncate(fail_at + 1);
     }
     // Delta-remove unneeded intermediate steps whenever remaining trace remains valid and still fails!
@@ -973,7 +996,9 @@ fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
     while idx + 1 < cur.len() {
         let mut candidate = cur.clone();
         candidate.remove(idx);
-        if valid_step_sequence(initial, &candidate) && check_trace(initial, &candidate).is_err() {
+        if valid_step_sequence(initial, &candidate)
+            && check_trace(initial, &candidate, short).is_err()
+        {
             cur = candidate;
         } else {
             idx += 1;
@@ -1021,6 +1046,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
         "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
         "Line 1\r\nLine 2\r\n\r\n猫🦀 text",
         &"word ".repeat(300),
+        "| a | b | c | d | e | f | g |\n|-|-|-|-|-|-|-|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |\n> | h | i | j |\n> |:-|-|-:|\n> | 8 | 9 | 0 |\n",
     ];
 
     for seed in 1..=seed_count {
@@ -1095,12 +1121,14 @@ fn seeded_random_edit_sessions_with_shrinker() {
             }
         }
 
-        if let Err((_, detail)) = check_trace(init, &steps) {
-            let minimal_steps = shrink_steps(init, &steps);
+        // Each other seed cuts the rows of a table short.
+        let short = seed % 2 == 0;
+        if let Err((_, detail)) = check_trace(init, &steps, short) {
+            let minimal_steps = shrink_steps(init, &steps, short);
             let (_, shrunk_detail) =
-                check_trace(init, &minimal_steps).expect_err("shrunk trace must still fail");
+                check_trace(init, &minimal_steps, short).expect_err("shrunk trace must still fail");
             panic!(
-                "Seed {seed} failed!\nOriginal failure: {detail}\nShrunk ({} -> {} steps): {shrunk_detail}\nMinimal replay init={init:?}\nsteps={minimal_steps:#?}",
+                "Seed {seed} (short rows: {short}) failed!\nOriginal failure: {detail}\nShrunk ({} -> {} steps): {shrunk_detail}\nMinimal replay init={init:?}\nsteps={minimal_steps:#?}",
                 steps.len(),
                 minimal_steps.len()
             );
@@ -1979,6 +2007,56 @@ fn table_row_tiles_alignment_flip_and_anchor() {
     assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
     assert_eq!(held(&ll_diff).len(), 3, "{ll_diff:?}");
     diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
+}
+
+/// A row of much cells is in more than one tile, each of a bound size, and
+/// reads as the row of the whole document does; an edit in a cell of the
+/// head row, of the delimiter row or of a body row reads again no more
+/// than the tile it is in and the first tile of the head row, which told
+/// that the two rows make a table.
+#[test]
+fn a_wide_row_is_cut_at_cells_and_edited_in_place() {
+    const CELLS: usize = 1_000;
+    let mut src = String::new();
+    for cell in ["| h00000 ", "| ------ ", "| c00000 ", "| d00000 "] {
+        src.push_str(&cell.repeat(CELLS));
+        src.push_str("|\n");
+    }
+    let line = src.len() / 4;
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open");
+    let first = session.snapshot();
+    assert_eq!(first.block_count(), 1);
+    assert!(first.tile_count() >= 4 * (CELLS / 64));
+    for tile in 0..first.tile_count() {
+        let bounds = first.tile_bounds_at(tile).expect("tile");
+        assert!(bounds.end - bounds.start <= 1_024 + 16, "tile {tile}");
+    }
+    assert_eq!(first.materialize_ast(), baseline_parse(&src));
+    checks::check_nodes(&src, &first);
+    checks::check_tokens(&src, &first);
+
+    // The middle cell of each row, and then the first cell of the head row.
+    let places = [line / 2, line + line / 2, 2 * line + line / 2, 3];
+    for (step, at) in places.into_iter().enumerate() {
+        let before = session.snapshot();
+        let at = at / 9 * 9 + 3;
+        let text = if step == 1 { "-" } else { "x" };
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::replace(at, at + 1, text)])
+            .expect("edit a cell");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 3 * 1_024,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+    }
 }
 
 /// Two bytes that change side by side, one at the end of a word of the

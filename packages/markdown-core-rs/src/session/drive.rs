@@ -20,6 +20,7 @@ use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
 use core::ops::Range;
+use std::sync::Arc;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
@@ -62,8 +63,18 @@ pub enum ContainerProps {
     ListItem {
         status: Option<Status>,
     },
+    /// `columns` are the alignments of the columns that the tile has
+    /// cells in: each column of the table, but in a tile that holds no
+    /// whole row of it. A part of one row is in the columns from
+    /// [`ContainerProps::TableRow::column`] on.
     Table {
-        columns: Vec<Flow>,
+        columns: Arc<[Flow]>,
+    },
+    /// A row of a table that is in more than one tile: `head` tells the
+    /// head row, and `column` the column of its first cell in the tile.
+    TableRow {
+        head: bool,
+        column: u32,
     },
     CodeBlock {
         info: Option<String>,
@@ -107,6 +118,9 @@ pub(crate) struct Head {
     pub sealed: bool,
     /// The lines the stretch holds of it, when it is a fenced block.
     pub literal: Option<String>,
+    /// How much of the nodes it holds in the stretch are its title, label,
+    /// term or head: the first ones.
+    pub lead: usize,
 }
 
 /// What takes the containers of a walk.
@@ -145,12 +159,7 @@ impl ScopeSink for AstSink {
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
-        let heads = head
-            .shown
-            .opener
-            .map_or(0, |opener| opener.head_nodes as usize)
-            .min(items.len());
-        let rest = items.split_off(heads);
+        let rest = items.split_off(head.lead.min(items.len()));
         let kind = match head.shown.props {
             ContainerProps::Callout { variant, collapsed } => Kind::Callout {
                 variant,
@@ -175,10 +184,11 @@ impl ScopeSink for AstSink {
                 content: rest,
             },
             ContainerProps::Table { columns } => Kind::Table {
-                columns,
+                columns: columns.to_vec(),
                 head: items,
                 content: rest,
             },
+            ContainerProps::TableRow { .. } => Kind::TableRow { cells: rest },
             ContainerProps::CodeBlock {
                 info,
                 language,
@@ -248,7 +258,8 @@ struct Frame<'a> {
     from: usize,
     /// Whether it opened in the stretch.
     local: bool,
-    /// Its place among the `: ` of its definition, when the walk knows.
+    /// Its place among the `: ` of its definition, when the walk knows;
+    /// the column of its first cell in the stretch, when it is a row.
     index: u32,
 }
 
@@ -292,6 +303,11 @@ struct Run<'a, I> {
     tail: Option<&'a Node>,
     def: Option<Def>,
     held: Vec<Held<I>>,
+    /// How much of `items` are of the head of the node: the first ones.
+    lead: usize,
+    /// The columns that the rows in `items` have cells in, from the first
+    /// to past the last, when it is a table.
+    columns: Option<(usize, usize)>,
 }
 
 impl<'a, I> Run<'a, I> {
@@ -309,7 +325,15 @@ impl<'a, I> Run<'a, I> {
             tail: None,
             def: None,
             held: vec![],
+            lead: 0,
+            columns: None,
         }
+    }
+
+    /// The rows in `items` have cells in the columns `from..to`.
+    fn span(&mut self, from: usize, to: usize) {
+        let (first, last) = self.columns.unwrap_or((from, to));
+        self.columns = Some((first.min(from), last.max(to)));
     }
 
     /// Widen its share of the stretch.
@@ -396,7 +420,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let (start, entry) = tree
             .tile_at(tiles.start)
             .map_or((tree.total_bytes(), 0), |(start, rec)| {
-                (start, rec.entry_state.containers.len())
+                (start, rec.entry_state.depth())
             });
         let stop = tree
             .tile_at(tiles.end)
@@ -468,13 +492,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let level = self.levels.last_mut()?;
         level.run = Some(Run::new(open, base, item, Some(whole)));
         level.lead = false;
+        // The cells of a row that are before the stretch.
+        let index = match (head, self.reader.tree.tile_at(self.first)) {
+            (OpenHead::TableRow { .. }, Some((_, rec))) => narrow_wide(rec.entry_state.cells()),
+            _ => 0,
+        };
         let frame = Frame {
             open,
             base,
             head,
             from: start,
             local: false,
-            index: 0,
+            index,
         };
         self.levels.push(Level::new(Some(frame), true));
         Some(())
@@ -522,7 +551,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             | OpenHead::ListItem { rel_start, .. }
             | OpenHead::Directive { rel_start, .. }
             | OpenHead::Footnote { rel_start, .. }
-            | OpenHead::Definition { rel_start, .. } => base + rel_start,
+            | OpenHead::Definition { rel_start, .. }
+            | OpenHead::TableRow { rel_start, .. } => base + rel_start,
             // One more `: ` starts where the one before it ended.
             OpenHead::PeerDefBody { .. } => self.cursor,
         };
@@ -587,9 +617,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         };
         match node {
             TileNode::Block(node) => run.items.push(place(*sink, cursor, node, base)),
-            TileNode::ListItem { node, .. } | TileNode::TableRow { node } => {
+            TileNode::ListItem { node, .. } => {
                 run.stretch(base + node.span.start, base + node.span.end);
                 run.items.push(place(*sink, cursor, node, base));
+            }
+            TileNode::TableRow { node } => {
+                run.stretch(base + node.span.start, base + node.span.end);
+                run.items.push(place(*sink, cursor, node, base));
+                run.span(0, usize::MAX);
             }
             TileNode::Definition(node) => {
                 let Kind::Definition {
@@ -645,21 +680,16 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     items,
                 });
             }
-            TileNode::TableStart {
-                rel_span,
-                head,
-                rows,
-                ..
-            } => {
-                let end = rows
-                    .last()
-                    .map_or(rel_span.end, Node::end)
-                    .max(rel_span.end);
-                for node in head.iter().chain(rows) {
-                    run.items.push(place(*sink, cursor, node, base));
-                }
-                *cursor = (*cursor).max(base + end);
-                run.stretch(base + rel_span.start, base + end);
+            TileNode::TableStart { rel_span, head, .. } => {
+                run.items.push(place(*sink, cursor, head, base));
+                run.lead = 1;
+                run.span(0, usize::MAX);
+                *cursor = (*cursor).max(base + rel_span.end);
+                run.stretch(base + rel_span.start, base + rel_span.end);
+            }
+            TileNode::TableRule { rel_span } => {
+                *cursor = (*cursor).max(base + rel_span.end);
+                run.stretch(base + rel_span.start, base + rel_span.end);
             }
             TileNode::CodeFencedStart {
                 rel_span, literal, ..
@@ -729,7 +759,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 CloseTail::Callout { rel_end }
                 | CloseTail::Directive { rel_end, .. }
                 | CloseTail::Footnote { rel_end }
-                | CloseTail::DefBody { rel_end } => *rel_end,
+                | CloseTail::DefBody { rel_end }
+                | CloseTail::TableRow { rel_end } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
             };
         let total = level.total.combine(piece);
@@ -781,7 +812,42 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     frame: true,
                     sealed: false,
                     literal: None,
+                    lead: 0,
                 };
+                self.sink.push_peer(head, level.items, &mut run.items);
+            }
+            OpenHead::TableRow { rel_start, columns } => {
+                let start = frame.base + rel_start;
+                // Whether the stretch has each cell of the row.
+                let whole = frame.local && end.is_some();
+                let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
+                let head = Head {
+                    shown: ContainerHead {
+                        props: ContainerProps::TableRow {
+                            head: columns.is_some(),
+                            column: frame.index,
+                        },
+                        anchor: None,
+                        attributes: Attributes::default(),
+                        opener: frame.local.then(|| opener(start, 0)),
+                    },
+                    bounds: Bounds::new(start, end.max(start)),
+                    extent,
+                    frame: false,
+                    sealed: false,
+                    literal: None,
+                    lead: 0,
+                };
+                // The head row is the head of its table.
+                if columns.is_some() {
+                    run.lead = 1;
+                }
+                if whole {
+                    run.span(0, usize::MAX);
+                } else {
+                    let from = frame.index as usize;
+                    run.span(from, from + level.items.len());
+                }
                 self.sink.push_peer(head, level.items, &mut run.items);
             }
             OpenHead::Definition { rel_term, .. } => run.held.push(Held {
@@ -840,6 +906,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 frame: true,
                 sealed: false,
                 literal: None,
+                lead: held.heads.map_or(0, |heads| heads as usize),
             };
             self.sink.push_peer(head, held.items, &mut run.items);
         }
@@ -918,7 +985,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         tight: *tight,
                     },
                     Kind::Table { columns, .. } => ContainerProps::Table {
-                        columns: columns.clone(),
+                        columns: columns.as_slice().into(),
                     },
                     _ => return,
                 };
@@ -994,14 +1061,27 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 false,
                 0,
             ),
-            TileItem::Node(TileNode::TableStart { columns, head, .. }) => (
+            TileItem::Node(TileNode::TableStart { columns, .. }) => (
                 ContainerProps::Table {
                     columns: columns.clone(),
                 },
                 whole.anchor,
                 Attributes::default(),
                 false,
-                head.len(),
+                1,
+            ),
+            // The head row is in more than one tile: its cells are in it.
+            TileItem::Open(OpenHead::TableRow {
+                columns: Some(columns),
+                ..
+            }) => (
+                ContainerProps::Table {
+                    columns: columns.clone(),
+                },
+                whole.anchor,
+                Attributes::default(),
+                false,
+                0,
             ),
             TileItem::Node(TileNode::TableRow { node }) => {
                 // A row with no table before it is a table of its own.
@@ -1011,7 +1091,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 };
                 (
                     ContainerProps::Table {
-                        columns: vec![Flow::None; cells],
+                        columns: vec![Flow::None; cells].into(),
                     },
                     whole.anchor,
                     Attributes::default(),
@@ -1067,9 +1147,24 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     0,
                 )
             }
-            TileItem::Node(TileNode::CodeFencedPiece { .. })
+            TileItem::Node(TileNode::CodeFencedPiece { .. } | TileNode::TableRule { .. })
+            | TileItem::Open(OpenHead::TableRow { columns: None, .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
+        };
+        let props = match (props, run.columns) {
+            (ContainerProps::Table { columns }, share) => {
+                let (from, to) = share.unwrap_or((0, 0));
+                let (from, to) = (from.min(columns.len()), to.min(columns.len()));
+                ContainerProps::Table {
+                    columns: if to - from == columns.len() {
+                        columns
+                    } else {
+                        columns[from..to].into()
+                    },
+                }
+            }
+            (props, _) => props,
         };
         let head = Head {
             shown: ContainerHead {
@@ -1083,6 +1178,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             frame,
             sealed: scope.sealed,
             literal: run.literal,
+            lead: run.lead.max(if local { heads } else { 0 }),
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -1216,16 +1312,23 @@ impl<'a> Reader<'a> {
             .then_some(found)
     }
 
-    /// Where the list item that `open` opened in the scope at `depth`
-    /// ends: before the blank lines that its list has after it.
+    /// Where the list item or the row that `open` opened in the scope at
+    /// `depth` ends: a list item, before the blank lines that its list has
+    /// after it.
     pub(crate) fn item_end(&self, open: Spot, depth: usize) -> usize {
         match self
             .close_of(open, depth)
             .and_then(|close| self.item(close))
         {
-            Some((stop, TileItem::Close(CloseTail::ListItem { rel_item_end, .. }))) => {
-                stop + rel_item_end
-            }
+            Some((
+                stop,
+                TileItem::Close(
+                    CloseTail::ListItem {
+                        rel_item_end: end, ..
+                    }
+                    | CloseTail::TableRow { rel_end: end },
+                ),
+            )) => stop + end,
             _ => self.end,
         }
     }

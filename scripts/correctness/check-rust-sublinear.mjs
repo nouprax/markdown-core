@@ -6,10 +6,10 @@
 // A linear `O(N)` scan would cost ~4x at `4 * N`; more than `LIMIT` (1.5x)
 // fails.
 //
-// A shape the example lists as `open` is one whose single tile grows with the
-// size (`wide-table`): an inline host is read again in full until a line has
-// checkpoints of its own (`editor-integration.md` §9, risk 1). Such a shape
-// is measured and reported as `open`, and does not fail.
+// A shape the example lists as `open` is an edit that costs the size of a
+// line (`wide-table@start`): the first tile of a head row counts the pipes of
+// the head row and of the delimiter row (`editor-integration.md` §9, risk 1).
+// Such a shape is measured and reported as `open`, and does not fail.
 //
 // A shape the example lists as `listed` is one whose edit changes a field of
 // a container (a list turns loose, a table's columns change): the diff lists

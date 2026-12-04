@@ -111,8 +111,22 @@ public sealed interface ContainerProps {
         public val status: TaskStatus?,
     ) : ContainerProps
 
+    /**
+     * [columns] are the alignments of the columns that the tile has cells
+     * in: each column of the table, but in a tile that holds no whole row of
+     * it. A part of one row is in the columns from [TableRow.column] on.
+     */
     public data class Table(
         public val columns: kotlin.collections.List<Flow>,
+    ) : ContainerProps
+
+    /**
+     * A row of a table that is in more than one tile: [head] tells the head
+     * row, and [column] the column of its first cell in the tile.
+     */
+    public data class TableRow(
+        public val head: Boolean,
+        public val column: Int,
     ) : ContainerProps
 
     public data class CodeBlock(

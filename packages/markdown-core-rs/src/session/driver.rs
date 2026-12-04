@@ -1,7 +1,7 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
 //! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
-use crate::ast::{Bounds, Destination, Kind, Node};
+use crate::ast::{Bounds, Destination, Flow, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
 use crate::parser::ParseState;
@@ -11,8 +11,8 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::scope::TileStats;
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, Spot,
-    TileItem, TileNode, TileRecord, TileTree,
+    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, OpenHead,
+    Spot, TileItem, TileNode, TileRecord, TileTree,
 };
 use crate::session::{
     Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
@@ -21,7 +21,7 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
 use crate::tokenizer::{
-    Container, ContainerState, Definitions, FlowState, Resume, SpanEnds, Tokenizer,
+    Container, ContainerState, Definitions, FlowState, LinePos, Resume, SpanEnds, Tokenizer,
 };
 use crate::util::classes::normalize_label;
 use crate::util::edit_map::EditMap;
@@ -32,6 +32,15 @@ use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
 
+/// A row of a table is cut after the pipe that closes each cell whose
+/// count in the row is a multiple of this: where the row is cut turns on
+/// its cells, so that bytes written in a cell move no cut after it.
+const ROW_CELLS: usize = 64;
+
+/// A row of a table is cut after the first pipe that is this far in a tile
+/// of it: no tile of a row is much larger, but for a cell that is.
+const ROW_BYTES: usize = 1024;
+
 /// Hidden test-only fault switches used to prove tests catch broken invariants (Spec §7.2.G).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FaultSwitch {
@@ -41,6 +50,10 @@ pub struct FaultSwitch {
     pub drop_miss_deps: bool,
     /// Ignore open fenced-code state at blank-line tile checkpoints.
     pub weak_fence_check: bool,
+    /// How much cells and how much bytes a tile of a row of a table has,
+    /// when not `ROW_CELLS` and `ROW_BYTES`: no fault, but what a wide
+    /// row does is then done by a narrow one.
+    pub row_tile: Option<(usize, usize)>,
 }
 
 /// Complete immutable state held inside a published [`crate::session::Snapshot`].
@@ -108,6 +121,9 @@ struct RawTile {
     /// Whether content in the tile could be read otherwise with more
     /// lines of it: no paragraph of it is cut then.
     unsettled: bool,
+    /// The alignments of the columns of each table whose head row starts
+    /// in the tile, by where that row starts.
+    rules: Vec<(usize, Arc<[Flow]>)>,
 }
 
 /// Where a scan is told to end its tile.
@@ -118,8 +134,9 @@ struct Limit {
     /// Whether the line there goes on with the paragraph before it, which
     /// kept open; else what is there starts another chain of containers.
     prose: bool,
-    /// Whether a paragraph starts there: where content is open before
-    /// it, that is the definitions its content starts with.
+    /// Whether a paragraph or a table starts there: where content is open
+    /// before it, the line is one of that content, or interrupts it from
+    /// where it is.
     starts: bool,
 }
 
@@ -1350,7 +1367,12 @@ fn replace_tiles(
                 &tile_buf,
                 at_doc_end,
                 new_profile,
-                (&pt.raw.entry_state, pt.raw.kept_depth, &pt.raw.exit_state),
+                (
+                    &pt.raw.entry_state,
+                    pt.raw.kept_depth,
+                    &pt.raw.exit_state,
+                    &pt.raw.rules,
+                ),
             );
             let cached_stats = TileStats::from_tile(
                 pt.raw.tile_bytes,
@@ -1372,6 +1394,7 @@ fn replace_tiles(
                 exit_state: pt.raw.exit_state,
                 pre_cut_containers: pt.raw.pre_cut_containers,
                 kept_depth: pt.raw.kept_depth,
+                rules: pt.raw.rules,
                 ended_with_blank: pt.raw.ended_with_blank,
                 tail_blank_quotes: pt.raw.tail_blank_quotes,
                 built_at_eof: pt.raw.built_at_eof,
@@ -1475,7 +1498,12 @@ fn replace_tiles(
                 &tile_buf,
                 at_doc_end,
                 new_profile,
-                (&rec.entry_state, rec.kept_depth, &rec.exit_state),
+                (
+                    &rec.entry_state,
+                    rec.kept_depth,
+                    &rec.exit_state,
+                    &rec.rules,
+                ),
             );
             let cached_stats = TileStats::from_tile(
                 rec.tile_bytes,
@@ -1872,6 +1900,7 @@ fn is_identical_reused_tile(
         && raw.exit_state == o_rec.exit_state
         && raw.kept_depth == o_rec.kept_depth
         && raw.built_at_eof == o_rec.built_at_eof
+        && raw.rules == o_rec.rules
         && events_equal(&raw.block_events, &o_rec.block_events)
 }
 
@@ -2029,7 +2058,12 @@ fn rebuild_all_on_text(
             &tile_buf,
             at_doc_end,
             profile,
-            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+            (
+                &raw.entry_state,
+                raw.kept_depth,
+                &raw.exit_state,
+                &raw.rules,
+            ),
         );
         let cached_stats = TileStats::from_tile(
             raw.tile_bytes,
@@ -2052,6 +2086,7 @@ fn rebuild_all_on_text(
             exit_state: raw.exit_state,
             pre_cut_containers: raw.pre_cut_containers,
             kept_depth: raw.kept_depth,
+            rules: raw.rules,
             ended_with_blank: raw.ended_with_blank,
             tail_blank_quotes: raw.tail_blank_quotes,
             built_at_eof: raw.built_at_eof,
@@ -2215,14 +2250,17 @@ fn build_rescan_windows(
             }
         }
 
-        // Prune subtrees in O(log B) via `max_reach` to find any earlier wide-lookahead tile crossing `o_s`.
-        if start_tile > 0 {
-            let (reach_hit, steps) = prior.tree.first_reach_tile(start_tile, o_s);
-            counters.tree_steps += steps;
-            if let Some(idx) = reach_hit {
-                start_tile = idx;
-            }
-        }
+        // A tile before those that read as far as the edit is read again
+        // alone: what is between it and the edit read none of it. The
+        // summaries tell each such tile (`max_reach`), in `O(log B)` a
+        // tile.
+        let (reached, steps) = prior.tree.reach_tiles(start_tile, o_s);
+        counters.tree_steps += steps;
+        raw_wins.extend(reached.into_iter().map(|tile| RescanWindow {
+            start_tile: tile,
+            stop_tile: tile + 1,
+            req_new_end: 0,
+        }));
 
         stop_tile = stop_tile.max(start_tile);
         raw_wins.push(RescanWindow {
@@ -2232,6 +2270,7 @@ fn build_rescan_windows(
         });
     }
 
+    raw_wins.sort_by_key(|win| (win.start_tile, win.stop_tile));
     let mut fused: Vec<RescanWindow> = Vec::with_capacity(raw_wins.len());
     for win in raw_wins {
         if let Some(last) = fused.last_mut() {
@@ -2375,37 +2414,23 @@ fn probe_line_prefix(
         profile: Some(profile),
         lookup: None,
     };
-    let pt = Point {
+    let start = Point {
         line: 1,
         column: 1,
         index: line_start,
         vs: 0,
     };
-    let mut scratch = Tokenizer::new(pt.clone(), &ps);
-    let mut child = Tokenizer::new(pt, &ps);
-    child.interrupt = interrupt;
-    child.concrete = concrete;
-    scratch.document.child = Some(Box::new(child));
-    scratch.document.open = open;
-    scratch.document.exits.push(None);
-
-    for f in frames_in {
-        scratch.stack.push(f.kind.name());
-        scratch.document.stack.push(ContainerState {
-            kind: f.kind,
-            blank_initial: f.blank_initial,
-            size: f.size,
-            closed: f.closed,
+    let stack: Vec<ContainerState> = frames_in
+        .iter()
+        .map(|frame| ContainerState {
+            kind: frame.kind,
+            blank_initial: frame.blank_initial,
+            size: frame.size,
+            closed: frame.closed,
             resume: Resume::Open,
-        });
-    }
-
-    let init = State::Next(StateName::Document(if frames_in.is_empty() {
-        document::Step::ContainerNewBefore
-    } else {
-        document::Step::ContainerOldBefore
-    }));
-    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+        })
+        .collect();
+    let scratch = document::lead(&ps, &start, &stack, (open, interrupt, concrete), line_end);
 
     let is_directive_closer = scratch
         .document
@@ -2528,7 +2553,12 @@ fn scan_tile_at(
             slice,
             raw.built_at_eof,
             profile,
-            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+            (
+                &raw.entry_state,
+                raw.kept_depth,
+                &raw.exit_state,
+                &raw.rules,
+            ),
         );
         // The line of the item: its containers start the line.
         let broke = chain_break(&items);
@@ -2538,9 +2568,19 @@ fn scan_tile_at(
                 .rposition(|byte| matches!(byte, b'\n' | b'\r'))
                 .map_or(0, |end| end + 1)
         });
+        // A paragraph or a table starts at the line: with content open
+        // before it, the line is one of that content, or interrupts it
+        // from where it is.
         let starts = items.iter().any(|item| {
-            matches!(item, TileItem::Node(TileNode::Prose { resumed: false, .. }))
-                && item.start() == broke
+            matches!(
+                item,
+                TileItem::Node(
+                    TileNode::Prose { resumed: false, .. } | TileNode::TableStart { .. }
+                ) | TileItem::Open(OpenHead::TableRow {
+                    columns: Some(_),
+                    ..
+                })
+            ) && item.start() == broke
         });
         match cut {
             Some(at) if at > 0 && limit.is_none_or(|limit| at < limit.at) => {
@@ -2573,9 +2613,13 @@ fn scan_tile_once(
 ) -> Scan {
     let in_prose = limit.is_some_and(|limit| limit.prose);
     let starts = limit.is_some_and(|limit| limit.starts);
-    let limit = limit.map(|limit| limit.at);
+    let mut limit = limit.map(|limit| limit.at);
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
+    // The tile starts in a row of a table: it ends with its line at the
+    // latest.
+    let mid = entry_state.pos == LinePos::MidLine;
+    let per = switches.row_tile.unwrap_or((ROW_CELLS, ROW_BYTES));
 
     // Frontmatter is read where the text closes it, and its window is as
     // wide as it is: the tokenizer is not left to look for the close.
@@ -2584,7 +2628,7 @@ fn scan_tile_once(
     } else {
         None
     };
-    let mut win_aim = close.map_or(INIT_WIN_BYTES, |at| {
+    let mut win_aim = close.map_or(INIT_WIN_BYTES.max(2 * per.1), |at| {
         (at + 4 - tile_start.min(at)).max(INIT_WIN_BYTES)
     });
     let mut window: Vec<u8> = Vec::new();
@@ -2592,7 +2636,9 @@ fn scan_tile_once(
 
     loop {
         let mut aim_end = (tile_start + win_aim).min(doc_len);
-        if aim_end < doc_len {
+        // A tile that starts at a line is read from whole lines; one that
+        // starts in a row, from as much as holds a cut of the row.
+        if aim_end < doc_len && !mid {
             aim_end = store.next_line_end(aim_end);
         }
         if aim_end > loaded_end {
@@ -2636,7 +2682,8 @@ fn scan_tile_once(
                 resume: Resume::Exited,
             });
         }
-        let mut state = document::prepare_tile(&mut tok, close.is_some(), entry_state.flow);
+        let mut state =
+            document::prepare_tile(&mut tok, close.is_some(), entry_state.flow, entry_state.pos);
 
         let mut cur = 0usize;
         let mut lines: Vec<(usize, usize)> = Vec::new();
@@ -2651,6 +2698,9 @@ fn scan_tile_once(
         let mut cut_pierced = false;
         let mut cut_content = false;
         let mut cut_prose = false;
+        // How much cells of the row that the tile was cut in ended before
+        // the cut.
+        let mut cut_row: Option<usize> = None;
         // Where the line ends that the tile was cut before: what the cut
         // is turns on it.
         let mut probed = 0usize;
@@ -2658,20 +2708,93 @@ fn scan_tile_once(
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
             let has_break = ends_with_break(&window[cur..l_end]);
-            if !has_break && !win_at_eof {
-                need_wider = true;
-                break;
+            let whole = has_break || win_at_eof;
+            // The row that goes on here is cut where the window shows a
+            // cut of it, and else ends with its line.
+            let resumed = mid && cur == 0;
+            let mut cut = None;
+            if resumed {
+                let cells = match entry_state.flow {
+                    FlowState::TableRow { cells, .. } => cells,
+                    _ => 0,
+                };
+                match row_cut(&window, (0, 0), whole, (cells, false), per) {
+                    RowCut::At(found) => cut = Some(found),
+                    RowCut::Wider => {
+                        need_wider = true;
+                        break;
+                    }
+                    RowCut::None => limit = Some(l_end),
+                }
             }
-            if profile.has(Feature::DefinitionLists)
-                && !win_at_eof
-                && lines_available(&window, cur) < 3
-            {
-                need_wider = true;
-                break;
+            if cut.is_none() {
+                if !whole {
+                    need_wider = true;
+                    break;
+                }
+                if profile.has(Feature::DefinitionLists)
+                    && !win_at_eof
+                    && lines_available(&window, cur) < 3
+                {
+                    need_wider = true;
+                    break;
+                }
             }
 
             lines.push((cur, tok.events.len()));
-            state = tok.push((cur, 0), (l_end, 0), state);
+            let mut fed = cur;
+            // A line that is long or has much pipes may be a row to cut:
+            // what the flow is in at its first pipe tells.
+            if !resumed && row_like(&window[cur..l_end], per) {
+                if let Some(pipe) = pipe_from(&window, cur, l_end) {
+                    state = tok.push((cur, 0), (pipe + 1, 0), state);
+                    fed = pipe + 1;
+                    if state == State::Next(StateName::Document(document::Step::FlowInside)) {
+                        document::feed_flow(&mut tok);
+                        let row =
+                            tok.document.child.as_ref().is_some_and(|child| {
+                                matches!(child.flow, FlowState::TableRow { .. })
+                            });
+                        let from = tok
+                            .document
+                            .data
+                            .map(|data| tok.events[data].point.index)
+                            .filter(|_| row);
+                        if let Some(from) = from {
+                            if let RowCut::At(found) =
+                                row_cut(&window, (from, cur), true, (0, true), per)
+                            {
+                                cut = Some(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((at, cells, seen)) = cut {
+                state = tok.push((fed, 0), (at, 0), state);
+                document::feed_flow(&mut tok);
+                lines_fed += 1;
+                if tok.seen_end() >= window.len() && !win_at_eof {
+                    need_wider = true;
+                    break;
+                }
+                last_line_blank = false;
+                cut_rel = at;
+                cut_at_eof = false;
+                // A row on a lax line after open content is in each
+                // container that is open, as that content is.
+                let lax = tok.document.open
+                    && tok.document.child.as_ref().is_some_and(|child| child.lazy);
+                keep_stack_len = if lax {
+                    tok.document.stack.len()
+                } else {
+                    tok.document.continued
+                };
+                cut_row = Some(cells);
+                probed = seen;
+                break;
+            }
+            state = tok.push((fed, 0), (l_end, 0), state);
             lines_fed += 1;
 
             if tok.seen_end() >= window.len() && !win_at_eof {
@@ -2858,7 +2981,7 @@ fn scan_tile_once(
             .iter()
             .take_while(|c| c.resume == Resume::Open)
             .count();
-        let exited = (!cut_at_eof)
+        let exited = (!cut_at_eof && cut_row.is_none())
             .then(|| {
                 tok.document
                     .stack
@@ -2868,8 +2991,24 @@ fn scan_tile_once(
             })
             .flatten();
 
+        let child_flow = tok
+            .document
+            .child
+            .as_ref()
+            .map_or(FlowState::Idle, |child| child.flow);
         let (exit_flow, keep_flow_open) =
-            if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
+            if let (Some(cells), FlowState::TableRow { columns, sort, .. }) = (cut_row, child_flow)
+            {
+                // The row goes on after the cut.
+                (
+                    FlowState::TableRow {
+                        columns,
+                        sort,
+                        cells,
+                    },
+                    true,
+                )
+            } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
                     if matches!(
                         child.stack.as_slice(),
@@ -2880,6 +3019,10 @@ fn scan_tile_once(
                         } else {
                             (child.flow, true)
                         }
+                    } else if matches!(child.flow, FlowState::TableRow { .. }) {
+                        // The head row ended: the delimiter row is the
+                        // line after it.
+                        (child.flow, true)
                     } else if !last_line_blank
                         && child.stack.is_empty()
                         && child_ended_with_table(child)
@@ -2905,14 +3048,30 @@ fn scan_tile_once(
                 exit_flow
             };
 
+        let exit_pos = if cut_row.is_some() {
+            LinePos::MidLine
+        } else {
+            LinePos::LineStart
+        };
         let unsettled = if cut_at_eof {
             tok.flush(state, true).unsettled
         } else {
-            document::finish_cut_tile(&mut tok, raw_exit_stack.len(), keep_flow_open, cut_prose)
-                .unsettled
+            document::finish_cut_tile(
+                &mut tok,
+                raw_exit_stack.len(),
+                (keep_flow_open, cut_prose),
+                exit_pos,
+            )
+            .unsettled
         };
 
         let max_seen = tok.seen_end();
+        let rules = tok
+            .document
+            .child
+            .as_mut()
+            .map(|child| core::mem::take(&mut child.rules))
+            .unwrap_or_default();
         let mut events = tok.events;
 
         // A line went on with a paragraph, which was not known before the
@@ -2952,7 +3111,13 @@ fn scan_tile_once(
             build_exit_frames(&raw_exit_stack, kept_depth, in_frames, &events, tile_slice);
         let pre_cut_containers =
             build_pre_cut_frames(&pre_cut_vec, &exit_frames, &events, tile_slice);
-        let exit_state = CheckpointState::new(profile.id(), false, exited, exit_flow, &exit_frames);
+        let exit_state = CheckpointState::new(
+            profile.id(),
+            false,
+            exited,
+            (exit_flow, exit_pos),
+            &exit_frames,
+        );
         let tail_quotes = compute_tail_blank_quotes(tile_slice);
 
         let defs = extract_defs(&events, tile_slice);
@@ -2973,8 +3138,82 @@ fn scan_tile_once(
             raw_hosts,
             defs,
             unsettled,
+            rules,
         };
         return Scan::Tile(Box::new(raw), window);
+    }
+}
+
+/// Where the window shows that a row of a table is cut.
+enum RowCut {
+    /// After a pipe, at this place: this much cells of the row ended
+    /// before it, and the bytes up to the last place told so.
+    At((usize, usize, usize)),
+    /// Not in its line.
+    None,
+    /// Where more of the line tells.
+    Wider,
+}
+
+/// Whether a line may be a row of a table that is cut: `per` is how much
+/// cells and how much bytes a tile of a row has.
+fn row_like(line: &[u8], (cells, bytes): (usize, usize)) -> bool {
+    line.len() >= bytes
+        || line
+            .iter()
+            .filter(|byte| **byte == b'|')
+            .nth(cells - 1)
+            .is_some()
+}
+
+/// Where the first pipe from `from` is that no backslash keeps in a cell,
+/// before `end`.
+fn pipe_from(window: &[u8], from: usize, end: usize) -> Option<usize> {
+    (from..end).find(|at| window[*at] == b'|' && (*at == 0 || window[*at - 1] != b'\\'))
+}
+
+/// Where the row of a table that goes on from `from`, in a tile or a line
+/// that starts at `start`, is cut: after the first pipe that closes a cell
+/// which is one of each `per.0` of its row, or is `per.1` bytes on, and
+/// has more of the row after it. `cells` cells of the row ended before
+/// `from`, and `fresh` tells that the row starts there: a pipe that starts
+/// it closes no cell. The line is `whole` in the window when its end is.
+fn row_cut(
+    window: &[u8],
+    (from, start): (usize, usize),
+    whole: bool,
+    (mut cells, fresh): (usize, bool),
+    per: (usize, usize),
+) -> RowCut {
+    let end = window[from..]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(window.len(), |at| from + at);
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let mut at = from;
+    // Whether the row has no more than spaces and tabs so far.
+    let mut lead = fresh;
+    while let Some(pipe) = pipe_from(window, at, end) {
+        at = pipe + 1;
+        if lead && window[from..pipe].iter().all(blank) {
+            lead = false;
+            continue;
+        }
+        lead = false;
+        cells += 1;
+        if cells % per.0 != 0 && at - start < per.1 {
+            continue;
+        }
+        return match window[at..end].iter().position(|byte| !blank(byte)) {
+            Some(more) => RowCut::At((at, cells, at + more + 1)),
+            None if whole || end < window.len() => RowCut::None,
+            None => RowCut::Wider,
+        };
+    }
+    if whole || end < window.len() {
+        RowCut::None
+    } else {
+        RowCut::Wider
     }
 }
 
@@ -2982,9 +3221,9 @@ fn scan_tile_once(
 /// the content of the line before it: content after content, with no new
 /// container between them. `lines` holds, per line fed, where it starts
 /// and where its events do, and `from` where in the events of the flow
-/// to look from: before it there is none. A line that may be the head of
-/// a table is not known to be content before the line after it is fed:
-/// [`went_on`] tells of it once no line is.
+/// to look from: before it there is none. The last line fed is not known
+/// to go on before the line after it is fed: [`went_on`] tells of it once
+/// no line is.
 fn runs_on(
     tok: &Tokenizer,
     lines: &[(usize, usize)],
@@ -2996,7 +3235,8 @@ fn runs_on(
         return None;
     }
     let events = &child.events;
-    // Where what is not known to be content starts.
+    // Where the lines of content end: at the head of a table that is
+    // open, or where the events do.
     let count = match child.stack.as_slice() {
         [] => events.len(),
         [Name::TableHead] => events
@@ -3080,10 +3320,9 @@ fn went_on(events: &[Event], lines: &[(usize, usize)], floor: usize) -> Option<u
     None
 }
 
-/// Whether content is open in the flow `child`: its last line is content,
-/// or may be the head of a table, which is content when no table forms.
+/// Whether content is open in the flow `child`: its last line is content.
 fn content_open(child: &Tokenizer) -> bool {
-    if child.term.is_some() || child.events.is_empty() {
+    if child.term.is_some() || child.events.is_empty() || !child.stack.is_empty() {
         return false;
     }
     let last = skip::opt_back(
@@ -3091,11 +3330,7 @@ fn content_open(child: &Tokenizer) -> bool {
         child.events.len() - 1,
         &[Name::LineEnding, Name::SpaceOrTab],
     );
-    match child.stack.as_slice() {
-        [] => child.events[last].name == Name::Content,
-        [Name::TableHead] => true,
-        _ => false,
-    }
+    child.events[last].name == Name::Content
 }
 
 fn child_ended_with_table(child: &Tokenizer) -> bool {
@@ -3218,25 +3453,19 @@ fn line_indent_after_containers(
         profile: tok.parse_state.profile,
         lookup: None,
     };
-    let pt = Point {
+    let start = Point {
         line: 1,
         column: 1,
         index: line_start,
         vs: 0,
     };
-    let mut scratch = Tokenizer::new(pt.clone(), &ps);
-    scratch.document.child = Some(Box::new(Tokenizer::new(pt, &ps)));
-    scratch.document.exits.push(None);
-    for cs in &tok.document.stack {
-        scratch.stack.push(cs.kind.name());
-        scratch.document.stack.push(*cs);
-    }
-    let init = State::Next(StateName::Document(if tok.document.stack.is_empty() {
-        document::Step::ContainerNewBefore
-    } else {
-        document::Step::ContainerOldBefore
-    }));
-    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+    let scratch = document::lead(
+        &ps,
+        &start,
+        &tok.document.stack,
+        (false, false, false),
+        line_end,
+    );
     let flow_idx = scratch
         .document
         .data
@@ -3532,6 +3761,17 @@ fn resolve_nested_links(
     }
 }
 
+/// What a tile is read between: the state where it starts, how much of
+/// the containers there it keeps, the state where it ends, and the
+/// alignments of the columns of each table whose head row starts in it,
+/// by where that row starts.
+type TileStates<'a> = (
+    &'a CheckpointState,
+    usize,
+    &'a CheckpointState,
+    &'a [(usize, Arc<[Flow]>)],
+);
+
 /// The items of a tile, of its events and what its `hosts` read. `united`
 /// are the loose ends of the lines of a paragraph that the tile unites,
 /// each read alone.
@@ -3541,7 +3781,7 @@ fn compile_block_record(
     tile_bytes: &[u8],
     at_doc_end: bool,
     profile: &DialectProfile,
-    states: (&CheckpointState, usize, &CheckpointState),
+    states: TileStates<'_>,
 ) -> (Option<Node>, Vec<TileItem>) {
     let (metadata, mut items) =
         compile_tile_events(block_events, hosts, tile_bytes, at_doc_end, profile, states);
@@ -3568,7 +3808,7 @@ fn compile_tile_events(
     tile_bytes: &[u8],
     at_doc_end: bool,
     profile: &DialectProfile,
-    (entry_state, kept_depth, exit_state): (&CheckpointState, usize, &CheckpointState),
+    (entry_state, kept_depth, exit_state, rules): TileStates<'_>,
 ) -> (Option<Node>, Vec<TileItem>) {
     if hosts.is_empty() {
         return compile_tile_items(
@@ -3582,7 +3822,9 @@ fn compile_tile_events(
                 kept_depth,
                 entry_flow: entry_state.flow,
                 exit_flow: exit_state.flow,
+                exit_mid: exit_state.pos == LinePos::MidLine,
                 exit_frames: &exit_state.containers,
+                rules,
             },
             &entry_state.containers,
         );
@@ -3619,7 +3861,9 @@ fn compile_tile_events(
             kept_depth,
             entry_flow: entry_state.flow,
             exit_flow: exit_state.flow,
+            exit_mid: exit_state.pos == LinePos::MidLine,
             exit_frames: &exit_state.containers,
+            rules,
         },
         &entry_state.containers,
     )
