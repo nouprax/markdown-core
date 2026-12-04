@@ -27,6 +27,42 @@ pub struct TextStats {
     pub breaks: usize,
     pub starts_lf: bool,
     pub ends_cr: bool,
+    /// Whether a line ends in the slice.
+    pub fed: bool,
+    /// What the bytes before the first line end are, as a run of `-` (`0..=3`, or 4 for no part of a `---` line): all
+    /// of the slice when no line ends in it.
+    pub head: u8,
+    /// What the bytes after the last line end are, likewise.
+    pub tail: u8,
+    /// How many bytes are after the last line end.
+    pub tail_len: usize,
+    /// How many lines that start and end in the slice are exactly `---`.
+    pub rules: usize,
+}
+
+/// A run of bytes of a line that is no part of a `---` line.
+const NO_RULE: u8 = 4;
+
+/// What `slice`, with no line end in it, is of a line: `0..=3` for that
+/// many `-` and nothing else, [`NO_RULE`] otherwise.
+fn rule_run(slice: &[u8]) -> u8 {
+    match slice {
+        [] => 0,
+        b"-" => 1,
+        b"--" => 2,
+        b"---" => 3,
+        _ => NO_RULE,
+    }
+}
+
+/// The run of `left` then `right`.
+fn rule_fuse(left: u8, right: u8) -> u8 {
+    (left + right).min(NO_RULE)
+}
+
+/// Whether `byte` ends a line.
+fn ends_line(byte: u8) -> bool {
+    byte == b'\n' || byte == b'\r'
 }
 
 impl TextStats {
@@ -66,12 +102,32 @@ impl TextStats {
                 idx += 4;
             }
         }
+        let first = slice.iter().position(|byte| ends_line(*byte));
+        let last = slice.iter().rposition(|byte| ends_line(*byte));
+        let (head, tail, tail_len, rules) = match (first, last) {
+            (Some(first), Some(last)) => (
+                rule_run(&slice[..first]),
+                rule_run(&slice[last + 1..]),
+                slice.len() - last - 1,
+                slice[first..last]
+                    .split(|byte| ends_line(*byte))
+                    .skip(1)
+                    .filter(|line| *line == b"---")
+                    .count(),
+            ),
+            _ => (rule_run(slice), rule_run(slice), slice.len(), 0),
+        };
         Self {
             bytes: slice.len(),
             utf16,
             breaks,
             starts_lf: slice[0] == b'\n',
             ends_cr: slice[slice.len() - 1] == b'\r',
+            fed: first.is_some(),
+            head,
+            tail,
+            tail_len,
+            rules,
         }
     }
 
@@ -90,6 +146,26 @@ impl TextStats {
             breaks: self.breaks + right.breaks - fused_crlf,
             starts_lf: self.starts_lf,
             ends_cr: right.ends_cr,
+            fed: self.fed || right.fed,
+            // A side no line ends in is one run, its head and its tail.
+            head: if self.fed {
+                self.head
+            } else {
+                rule_fuse(self.head, right.head)
+            },
+            tail: if right.fed {
+                right.tail
+            } else {
+                rule_fuse(self.tail, right.head)
+            },
+            tail_len: if right.fed {
+                right.tail_len
+            } else {
+                self.tail_len + right.bytes
+            },
+            rules: self.rules
+                + right.rules
+                + usize::from(self.fed && right.fed && rule_fuse(self.tail, right.head) == 3),
         }
     }
 }
@@ -310,6 +386,71 @@ fn suffix(node: &Arc<TextNode>, at: usize) -> Option<Arc<TextNode>> {
             let whole = (index + 1 < branch.items.len())
                 .then(|| branch_of(branch.items[index + 1..].to_vec()));
             concat_opt(suffix(&branch.items[index], at - before), whole)
+        }
+    }
+}
+
+/// Where a search for a `---` line is: the run of the line it is in, and
+/// where that line starts.
+struct RuleSeek {
+    run: u8,
+    line: usize,
+}
+
+/// The start of the first `---` line that ends in `node`, which starts at
+/// byte `base` of the text, at or after the line `seek` is in: bytes before
+/// `from` are not read. A subtree with no such line is passed by its
+/// summary, so the walk is one path to `from` and one to the line.
+fn rule_in(node: &TextNode, base: usize, from: usize, seek: &mut RuleSeek) -> Option<usize> {
+    let stats = node.stats();
+    let end = base + stats.bytes;
+    if end <= from {
+        return None;
+    }
+    if base >= from {
+        if !stats.fed {
+            seek.run = rule_fuse(seek.run, stats.head);
+            return None;
+        }
+        if rule_fuse(seek.run, stats.head) == 3 {
+            return Some(seek.line);
+        }
+        if stats.rules == 0 {
+            seek.run = stats.tail;
+            seek.line = end - stats.tail_len;
+            return None;
+        }
+    }
+    match node {
+        TextNode::Leaf(leaf) => {
+            let first = from.saturating_sub(base);
+            for (index, byte) in leaf.data.iter().enumerate().skip(first) {
+                if ends_line(*byte) {
+                    if seek.run == 3 {
+                        return Some(seek.line);
+                    }
+                    seek.run = 0;
+                    seek.line = base + index + 1;
+                } else {
+                    seek.run = rule_fuse(seek.run, if *byte == b'-' { 1 } else { NO_RULE });
+                }
+            }
+            None
+        }
+        TextNode::Branch(branch) => {
+            let first = branch.sums.partition_point(|sum| base + sum.bytes <= from);
+            for index in first..branch.items.len() {
+                let found = rule_in(
+                    &branch.items[index],
+                    base + branch.before(index).bytes,
+                    from,
+                    seek,
+                );
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
         }
     }
 }
@@ -568,6 +709,19 @@ impl TextStore {
     fn raw_chunks(&self, start: usize, end: usize) -> TextChunks<'_> {
         let len = self.len_bytes();
         TextChunks::new(self.root.as_ref(), start.min(len), end.min(len))
+    }
+
+    /// The start of the first line at or after `from`, where a line
+    /// starts, that is exactly `---`, in `O(log n)`.
+    pub fn rule_line_from(&self, from: usize) -> Option<usize> {
+        let mut seek = RuleSeek { run: 0, line: from };
+        if from > self.len_bytes() {
+            return None;
+        }
+        self.root
+            .as_ref()
+            .and_then(|root| rule_in(root, 0, from, &mut seek))
+            .or((seek.run == 3).then_some(seek.line))
     }
 
     /// Borrow `bounds` as text chunks without copying (`O(log n)` to the first chunk).

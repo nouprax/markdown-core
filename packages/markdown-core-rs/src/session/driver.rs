@@ -1103,6 +1103,17 @@ fn build_rescan_windows(
     let new_len = new_text.len_bytes();
     let mut raw_wins: Vec<RescanWindow> = Vec::with_capacity(pos_map.edits.len());
 
+    // Whether the first line opens frontmatter is told by a line that may
+    // be far from it: where that changes, the first tile is read again.
+    let close = frontmatter_close(new_text, profile);
+    if tile_count > 0 && frontmatter_close(&prior.text, profile).is_some() != close.is_some() {
+        raw_wins.push(RescanWindow {
+            start_tile: 0,
+            stop_tile: 1,
+            req_new_end: close.map_or(0, |at| (at + 3).min(new_len)),
+        });
+    }
+
     for edit in &pos_map.edits {
         let o_s = edit.old_range.start;
         let o_e = edit.old_range.end;
@@ -1198,6 +1209,22 @@ fn build_rescan_windows(
         fused.push(win);
     }
     fused
+}
+
+/// Where the line that closes the frontmatter of `store` starts: the first
+/// line that is exactly `---` after a first line that is. A text with no
+/// such line has no frontmatter, and its first line is read as any other.
+/// This is of the text alone and is read from its summaries (`O(log n)`).
+fn frontmatter_close(store: &TextStore, profile: &DialectProfile) -> Option<usize> {
+    if !profile.has(Feature::Properties) || store.len_bytes() < 4 {
+        return None;
+    }
+    let mut first = Vec::with_capacity(4);
+    store.read_into(Bounds::new(0, 4), &mut first);
+    if &first[..3] != b"---" || !matches!(first[3], b'\n' | b'\r') {
+        return None;
+    }
+    store.rule_line_from(4)
 }
 
 fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
@@ -1414,7 +1441,16 @@ fn scan_tile_at(
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
 
-    let mut win_aim = INIT_WIN_BYTES;
+    // Frontmatter is read where the text closes it, and its window is as
+    // wide as it is: the tokenizer is not left to look for the close.
+    let close = if entry_state.at_doc_start {
+        frontmatter_close(store, profile)
+    } else {
+        None
+    };
+    let mut win_aim = close.map_or(INIT_WIN_BYTES, |at| {
+        (at + 4 - tile_start.min(at)).max(INIT_WIN_BYTES)
+    });
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
 
@@ -1464,8 +1500,7 @@ fn scan_tile_at(
                 resume: Resume::Exited,
             });
         }
-        let mut state =
-            document::prepare_tile(&mut tok, entry_state.at_doc_start, entry_state.flow);
+        let mut state = document::prepare_tile(&mut tok, close.is_some(), entry_state.flow);
 
         let mut cur = 0usize;
         let mut lines_fed = 0usize;

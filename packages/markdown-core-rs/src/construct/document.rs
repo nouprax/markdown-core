@@ -129,10 +129,11 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     State::Redo(StateName::Document(Step::BeforeFrontmatter))
 }
 
-/// Prepare a tile tokenizer at `at_doc_start` with optional resumed `flow`.
+/// Prepare a tile tokenizer with optional resumed `flow`; `front` is
+/// whether the tile is the frontmatter the text opens and closes.
 pub fn prepare_tile(
     tokenizer: &mut Tokenizer,
-    at_doc_start: bool,
+    front: bool,
     flow: crate::tokenizer::FlowState,
 ) -> State {
     let mut child = Box::new(Tokenizer::new(
@@ -155,7 +156,7 @@ pub fn prepare_tile(
 
     if !tokenizer.document.stack.is_empty() {
         State::Next(StateName::Document(Step::ContainerOldBefore))
-    } else if at_doc_start {
+    } else if front {
         State::Next(StateName::Document(Step::BeforeFrontmatter))
     } else {
         State::Next(StateName::Document(Step::ContainerNewBefore))

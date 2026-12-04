@@ -87,6 +87,12 @@
             "status": "bounded",
             "why": "suffix calls itself on the one item the cut falls in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
             "functions": ["markdown_core::session::text::suffix"]
+        },
+        {
+            "id": "text-rope-rule",
+            "status": "bounded",
+            "why": "rule_in calls itself on items of the branch it is in, one tier lower each time. A rope branch holds 32 to 64 nodes one tier lower and a leaf below the root holds at least 512 bytes, so the tier count is logarithmic in the text size: at most 12 for any text a 64-bit address space holds.",
+            "functions": ["markdown_core::session::text::rule_in"]
         }
     ]
 }

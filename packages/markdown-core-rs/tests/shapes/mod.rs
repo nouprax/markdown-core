@@ -23,6 +23,20 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle paragraph");
         (doc, Edit::replace(pos, pos + 15, "Paragraph XXXXX"))
     }),
+    ("rule-first", 1_000, |n| {
+        // A first line of `---` that nothing closes is a rule, and stays
+        // one whatever is edited under it.
+        let mut doc = String::with_capacity(n * 48 + 8);
+        doc.push_str("---\n");
+        for idx in 0..n {
+            doc.push_str(&format!(
+                "\nParagraph {idx:05} holds plain deterministic text.\n"
+            ));
+        }
+        let needle = format!("Paragraph {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle paragraph");
+        (doc, Edit::replace(pos, pos + 15, "Paragraph XXXXX"))
+    }),
     ("tight-list", 1_000, |n| {
         let mut doc = String::with_capacity(n * 36);
         for idx in 0..n {

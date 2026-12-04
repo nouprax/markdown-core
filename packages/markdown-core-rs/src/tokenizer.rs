@@ -425,6 +425,8 @@ pub struct Tokenizer<'a> {
     pub definitions: Definitions,
     /// Semantic definitions probed (hits and misses) by this tokenizer.
     pub probed_defs: Vec<DefKey>,
+    /// The definition last asked for, until what is read turns on it.
+    asked: Option<DefKey>,
     /// Custom inline tokens matched during this tokenizer pass.
     pub custom_tokens: Vec<(usize, usize, String, bool)>,
     /// Bytes rolled back by failed attempts.
@@ -513,6 +515,7 @@ impl<'a> Tokenizer<'a> {
             labels: Labels::default(),
             definitions: Definitions::default(),
             probed_defs: vec![],
+            asked: None,
             custom_tokens: vec![],
             failed_bytes: 0,
             seen: 0,
@@ -556,12 +559,30 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub fn probe_link(&mut self, normalized: &str) -> bool {
-        let key = DefKey::LinkRef(normalized.to_string());
-        if !self.probed_defs.contains(&key) {
-            self.probed_defs.push(key);
+        let found = self.ask_link(Some(normalized));
+        self.keep_asked();
+        found
+    }
+
+    /// Whether `normalized` names a link definition, where what is read
+    /// may not turn on it: the content is one that asked only once
+    /// [`Tokenizer::keep_asked`] says the answer was used. `None` asks for
+    /// nothing, and forgets what was asked before.
+    pub fn ask_link(&mut self, normalized: Option<&str>) -> bool {
+        self.asked = normalized.map(|label| DefKey::LinkRef(label.to_string()));
+        normalized.is_some_and(|label| {
+            self.lookups += 1;
+            self.parse_state.check_link(label)
+        })
+    }
+
+    /// What is read turned on the answer to the last [`Tokenizer::ask_link`].
+    pub fn keep_asked(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            if !self.probed_defs.contains(&asked) {
+                self.probed_defs.push(asked);
+            }
         }
-        self.lookups += 1;
-        self.parse_state.check_link(normalized)
     }
 
     pub fn probe_note(&mut self, normalized: &str) -> bool {

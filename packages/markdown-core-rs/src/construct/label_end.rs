@@ -398,7 +398,9 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
         });
     }
 
-    let defined = id.as_deref().is_some_and(|k| tokenizer.probe_link(k));
+    // The content turns on the definition only where a step below reads
+    // the answer: a resource or a full reference that matches does not.
+    let defined = tokenizer.ask_link(id.as_deref());
 
     match tokenizer.current {
         // Resource (`[asd](fgh)`)?
@@ -422,11 +424,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
                 State::Next(if defined {
                     StateName::LabelEnd(Step::ReferenceNotFull { end })
                 } else {
-                    StateName::LabelEnd(Step::Cite {
-                        end,
-                        tail: false,
-                        defined: false,
-                    })
+                    StateName::LabelEnd(Step::ReferenceNone { end })
                 }),
             );
             State::Redo(StateName::LabelEnd(Step::ReferenceFull))
@@ -453,21 +451,27 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
 /// ```
 fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> State {
     let index = tokenizer.labels.starts.len() - 1;
-    let start = &tokenizer.labels.starts[index];
     let link = if defined {
         StateName::LabelEnd(Step::Ok { end })
     } else {
         StateName::LabelEnd(Step::Nok)
     };
+    let inactive = tokenizer.labels.starts[index].inactive;
     if !tokenizer.has_feature(crate::session::profile::Feature::Citations) {
-        return State::Redo(if start.inactive {
+        return State::Redo(if inactive {
             StateName::LabelEnd(Step::Nok)
         } else {
+            tokenizer.keep_asked();
             link
         });
     }
-    let image = start.kind == LabelKind::Image;
-    if start.kind != LabelKind::Link && !image {
+    let (kind, place) = {
+        let start = &tokenizer.labels.starts[index];
+        (start.kind, start.start)
+    };
+    let image = kind == LabelKind::Image;
+    if kind != LabelKind::Link && !image {
+        tokenizer.keep_asked();
         return State::Redo(link);
     }
     let bytes = tokenizer.parse_state.bytes;
@@ -476,7 +480,7 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
         bytes,
         &tokenizer.labels.pairs,
         &tokenizer.labels.shut,
-        start.start.1,
+        place.1,
         end,
     );
     let group = citation::group(&sections);
@@ -484,6 +488,7 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
         // An image that is none is its `!` and a bracket, which a group
         // takes (`![@a]`).
         if !group {
+            tokenizer.keep_asked();
             return State::Redo(link);
         }
         shriek(tokenizer, index);
@@ -491,14 +496,16 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
         return State::Redo(StateName::LabelEnd(Step::Done { end }));
     }
     // A tail that begins with `^` is left to its own bracket syntax.
-    let caret = bytes.get(tokenizer.events[start.start.1].point.index) == Some(&b'^');
+    let caret = bytes.get(tokenizer.events[place.1].point.index) == Some(&b'^');
     let author = if tail && !caret && citation::tail(&sections) {
-        citation::author(&tokenizer.events, bytes, start.start.0)
+        citation::author(&tokenizer.events, bytes, place.0)
     } else {
         None
     };
-    let inactive = start.inactive;
     if let Some(author) = author {
+        if !inactive {
+            tokenizer.keep_asked();
+        }
         tokenizer.labels.starts[index].kind = LabelKind::Tail {
             author,
             fallback: if defined && !inactive {
@@ -514,9 +521,26 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
     } else if inactive {
         return State::Redo(StateName::LabelEnd(Step::Nok));
     } else {
+        tokenizer.keep_asked();
         return State::Redo(link);
     }
     State::Redo(StateName::LabelEnd(Step::Done { end }))
+}
+
+/// After `]`, at `[`, where no full reference matched and the label is not
+/// defined: that it is not is what the content turns on.
+///
+/// ```markdown
+/// > | [a][b] c
+///        ^
+/// ```
+fn reference_none(tokenizer: &mut Tokenizer, end: usize) -> State {
+    tokenizer.keep_asked();
+    State::Redo(StateName::LabelEnd(Step::Cite {
+        end,
+        tail: false,
+        defined: false,
+    }))
 }
 
 /// Make the image start `index` its `!`, as data, and a link start.
@@ -566,6 +590,7 @@ fn call(tokenizer: &mut Tokenizer, end: usize) -> State {
 ///        ^
 /// ```
 fn reference_not_full(tokenizer: &mut Tokenizer, end: usize) -> State {
+    tokenizer.keep_asked();
     tokenizer.attempt(
         State::Next(StateName::LabelEnd(Step::Ok { end })),
         State::Next(StateName::LabelEnd(Step::ReferenceShortcut { end })),
@@ -1309,6 +1334,9 @@ pub enum Step {
     Nok,
     ReferenceFull,
     ReferenceFullAfter,
+    ReferenceNone {
+        end: usize,
+    },
     ReferenceNotFull {
         end: usize,
     },
@@ -1357,6 +1385,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Nok => nok(tokenizer),
         Step::ReferenceFull => reference_full(tokenizer),
         Step::ReferenceFullAfter => reference_full_after(tokenizer),
+        Step::ReferenceNone { end } => reference_none(tokenizer, end),
         Step::ReferenceNotFull { end } => reference_not_full(tokenizer, end),
         Step::ReferenceShortcut { end } => reference_shortcut(tokenizer, end),
         Step::Call { end } => call(tokenizer, end),

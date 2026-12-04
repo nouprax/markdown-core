@@ -3,7 +3,8 @@
 
 use markdown_core::ast::{Bounds, Kind};
 use markdown_core::session::{
-    Class, DialectProfile, Edit, MarkState, Session, Snapshot, TokenOwner,
+    Base, Class, DialectProfile, Edit, Feature, MarkState, ProfileChoice, Session, Snapshot,
+    TokenOwner,
 };
 use std::{env, fs, path::Path, thread};
 
@@ -474,4 +475,108 @@ fn mark_states_of_each_prefix() {
         assert!(bad.is_empty(), "mark states:\n{}", bad.join("\n"));
     }
     assert!(count >= 29, "expected each script of A3.1");
+}
+
+/// Frontmatter is what the text opens and closes: a first `---` line that
+/// no later one closes is a rule and a tile of its own, a line that closes
+/// it far below reads the first tile again, and frontmatter longer than a
+/// window is whole under each profile.
+#[test]
+fn frontmatter_is_closed_or_is_none() {
+    for (source, edit) in [
+        ("---\na: b\n\npara\n\nmore\n", Edit::insert(15, "---\n")),
+        ("---\na: b\n\npara\n---\n\nmore\n", Edit::delete(15, 19)),
+        (
+            "---\na: b\n\npara\n---\n\nmore\n---\nx\n",
+            Edit::delete(15, 16),
+        ),
+        ("---\na: b\n\npara\n----\n\nmore\n", Edit::delete(15, 16)),
+        (
+            "---\r\na: b\r\n\r\npara\r\n\r\nmore",
+            Edit::insert(25, "\r\n---"),
+        ),
+        ("--\na: b\n\npara\n---\n\nmore\n", Edit::insert(0, "-")),
+    ] {
+        let mut session = open(source);
+        let old = session.snapshot();
+        checks::check_nodes(source, &old);
+        let (new, _) = session
+            .submit_edits(old.revision(), &[edit])
+            .expect("expected an edit");
+        let text = new.text();
+        let fresh = open(&text).snapshot();
+        assert_eq!(new.materialize_ast(), fresh.materialize_ast(), "{text:?}");
+        assert_eq!(new.tile_count(), fresh.tile_count(), "{text:?}");
+        checks::check_nodes(&text, &new);
+        checks::check_tokens(&text, &new);
+    }
+
+    let body = "para\n\n".repeat(2_000);
+    let mut session = open(&body);
+    let (opened, diff) = session
+        .submit_edits(session.revision(), &[Edit::insert(0, "---\n")])
+        .expect("expected an edit");
+    assert_eq!(opened.tile_count(), 2_001);
+    assert_eq!(opened.tile_bounds_at(0), Some(Bounds::new(0, 4)));
+    assert!(diff.tiles.len() <= 2, "{:?}", diff.tiles.len());
+    assert!(opened.counters().scanned_bytes < 64);
+    let (closed, _) = session
+        .submit_edits(opened.revision(), &[Edit::insert(6_004, "---\n")])
+        .expect("expected an edit");
+    assert_eq!(closed.tile_bounds_at(0), Some(Bounds::new(0, 6_008)));
+    assert_eq!(
+        closed.materialize_ast(),
+        open(&closed.text()).snapshot().materialize_ast()
+    );
+
+    let mut wide = String::from("---\n");
+    for index in 0..200 {
+        wide.push_str(&format!("name{index}: value\n"));
+    }
+    wide.push_str("---\n\nbody\n");
+    for feature in Feature::ALL {
+        let mut choice = ProfileChoice::of(Base::Core);
+        choice.disable.insert(feature);
+        let Ok(profile) = DialectProfile::from_choice(&choice) else {
+            continue;
+        };
+        let whole = profile.has(Feature::Properties);
+        let session = Session::open(&wide, profile).expect("expected a session");
+        let root = session.snapshot().materialize_ast();
+        let first = root.owned()[0];
+        assert_eq!(
+            matches!(first.kind, Kind::Metadata { .. }) && first.span.end >= wide.len() - 7,
+            whole,
+            "without {feature:?}"
+        );
+    }
+}
+
+/// A content turns on a definition only where it read the answer: a link
+/// with a resource, or with a full reference that is defined, is as it is
+/// whatever its own label names, and is not listed when that changes.
+#[test]
+fn a_label_that_is_not_read_is_not_asked_for() {
+    use markdown_core::session::Cause;
+    let source = "[foo](https://a)\n\n[foo][bar]\n\n[foo](not a resource\n\n[foo][none]\n\n[bar]: /b\n\n[foo]: /one\n";
+    let mut session = open(source);
+    let old = session.snapshot();
+    let at = source.find("/one").expect("expected the definition");
+    let (new, diff) = session
+        .submit_edits(old.revision(), &[Edit::replace(at, at + 4, "/two")])
+        .expect("expected an edit");
+    let listed: Vec<(usize, bool)> = diff
+        .tiles
+        .iter()
+        .filter_map(|tile| {
+            let bounds = tile.new?;
+            Some((
+                new.tile_at_byte(bounds.start)?,
+                tile.causes.has(Cause::Reference),
+            ))
+        })
+        .collect();
+    // The third links to `foo` where nothing else matched, and the fourth
+    // is text whatever `foo` is; the last is the definition.
+    assert_eq!(listed, [(2, true), (5, false)], "{diff:?}");
 }

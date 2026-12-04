@@ -362,3 +362,75 @@ fn leaves_of_a_new_text_are_filled() {
         }
     }
 }
+
+/// The first `---` line at or after a line start, read from the text.
+fn plain_rule_line(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut line = from;
+    for at in from..=bytes.len() {
+        if at == bytes.len() || bytes[at] == b'\n' || bytes[at] == b'\r' {
+            if &bytes[line..at] == b"---" {
+                return Some(line);
+            }
+            line = at + 1;
+        }
+    }
+    None
+}
+
+/// The `---` lines of a text are found from each line start, in a new text
+/// and in an edited one, whatever the leaves cut.
+#[test]
+fn rule_lines_are_found() {
+    let parts = [
+        "---", "--", "-", "----", "\n", "\r\n", "\r", "a", "猫", "--- ", " ---", "\n---\n",
+    ];
+    let mut mix = Mix(29);
+    for round in 0..40 {
+        // Long runs with no rule, so that whole subtrees are passed.
+        let mut text = String::new();
+        for _ in 0..(round * 97) {
+            text.push_str(if mix.below(50) == 0 {
+                parts[mix.below(parts.len())]
+            } else {
+                "words of a line\n"
+            });
+        }
+        let mut store = TextStore::from_text(&text);
+        for step in 0..12 {
+            let mut starts = vec![0];
+            starts.extend(
+                text.bytes()
+                    .enumerate()
+                    .filter(|(_, byte)| *byte == b'\n' || *byte == b'\r')
+                    .map(|(at, _)| at + 1),
+            );
+            for _ in 0..40 {
+                let from = starts[mix.below(starts.len())];
+                assert_eq!(
+                    store.rule_line_from(from),
+                    plain_rule_line(&text, from),
+                    "from {from} at step {step} of round {round}"
+                );
+            }
+            assert_eq!(store.rule_line_from(text.len() + 1), None);
+            let borders: Vec<usize> = text
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain([text.len()])
+                .collect();
+            let first = mix.below(borders.len());
+            let start = borders[first];
+            let end = borders[(first + mix.below(40)).min(borders.len() - 1)];
+            let insert = parts[mix.below(parts.len())];
+            let Ok(Some((next, _))) =
+                store.commit_batch(Revision(1), &[Edit::replace(start, end, insert)])
+            else {
+                continue;
+            };
+            text.replace_range(start..end, insert);
+            assert_eq!(next.full_text(), text);
+            store = next;
+        }
+    }
+}
