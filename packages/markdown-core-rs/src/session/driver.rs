@@ -973,8 +973,11 @@ fn replace_tiles(
             cur_cp.at_doc_start = false;
             let start_at = cur_new_pos;
             cur_new_pos += raw.tile_bytes;
+            // The tile unites the lines when it holds each of them: it can
+            // go on past the last, where their paragraph is a part of a
+            // block that does.
             let united = hull
-                .filter(|hull| hull.bounds.end == cur_new_pos)
+                .filter(|hull| hull.bounds.end <= cur_new_pos)
                 .and_then(|hull| Some(United::of(&prior.tree, hull, hull.united?)));
             read.push(start_at);
             raw_scanned_in_win.push((start_at, raw, united));

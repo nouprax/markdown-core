@@ -877,6 +877,15 @@ fn loose_ends_take_lines_in_and_free_them() {
     let at = source.find("[^n]:").expect("expected a definition");
     let (tiles, _) = check(&mut session, &mut source, at, "[^n]: ", "");
     assert_eq!(tiles, 2);
+    // Lines that are one tile with the block that their paragraph is a
+    // part of, past its last line, are lines again when a note that comes
+    // frees them.
+    let mut source = String::from("a [^n]\nb\nc^d\n::---\n\nf\n");
+    let mut session = open(&source);
+    let lone = session.snapshot().tile_count();
+    let at = source.find("f\n").expect("expected a line");
+    let (tiles, _) = check(&mut session, &mut source, at, "", "[^n]: ");
+    assert!(tiles > lone, "{tiles} tiles of {source:?}, {lone} before");
     // A line is a line of the paragraph by the line after it, which could
     // have made it the head of a table: the line two before that one is
     // read again when it does.
