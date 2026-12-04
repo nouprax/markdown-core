@@ -110,9 +110,12 @@ internal actual fun platformHeldMessage(
     held: Long,
     what: Int,
     tile: Int,
+    start: Long,
+    end: Long,
 ): ByteArray {
     AndroidNativeLoader.ensureLoaded()
-    return JniParser.heldPayload(held, what, tile) ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    return JniParser.heldPayload(held, what, tile, start, end)
+        ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
 }
 
 /** The document of [message], whose absence is [ErrorCode.ALLOCATION_FAILED]. */
@@ -196,6 +199,8 @@ private object JniParser {
         held: Long,
         what: Int,
         tile: Int,
+        start: Long,
+        end: Long,
     ): ByteArray?
 }
 

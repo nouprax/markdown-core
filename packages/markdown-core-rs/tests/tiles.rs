@@ -648,7 +648,7 @@ fn a_label_that_is_not_read_is_not_asked_for() {
         .tiles
         .iter()
         .filter_map(|tile| {
-            let bounds = tile.new?;
+            let bounds = tile.after?;
             Some((
                 new.tile_at_byte(bounds.start)?,
                 tile.causes.has(Cause::Reference),

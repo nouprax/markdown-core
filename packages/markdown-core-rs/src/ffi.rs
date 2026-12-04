@@ -14,6 +14,7 @@
 //! memory, copies the source into an area `markdown_core_alloc` gives it
 //! and hands it back with `markdown_core_release`.
 
+use crate::ast::Bounds;
 use crate::session::{
     DialectProfile, OwnerId, ProfileChoice, ProfileError, Revision, Session, Snapshot, Unit,
 };
@@ -542,6 +543,17 @@ pub unsafe extern "C" fn markdown_core_snapshot_tile_of(held: *const Held, owner
     })
 }
 
+/// The part of tile `tile` of `held` that is read for the offsets `start`
+/// to `end`, counted in the session's unit, as bytes: none where there is
+/// no such tile, the offsets are inside a character, or are not in the
+/// tile.
+fn part(held: &Held, start: u32, end: u32) -> Option<Bounds> {
+    let text = held.snapshot.source_text();
+    let start = text.to_byte(start as usize, held.unit).ok()?;
+    let end = text.to_byte(end as usize, held.unit).ok()?;
+    (start <= end).then(|| Bounds::new(start, end))
+}
+
 /// The tokens of tile `tile` of `held` as a caller-owned `MCB4` tile token
 /// message (status 4), or a failure message where there is no such tile.
 ///
@@ -557,16 +569,48 @@ pub unsafe extern "C" fn markdown_core_snapshot_tile_tokens(
     let Some(held) = (unsafe { held.as_ref() }) else {
         return boxed_wire(wire::failure_wire(wire::CLOSED));
     };
+    boxed_wire(tokens_wire(
+        held,
+        tile,
+        held.snapshot.tile_bounds_at(tile as usize),
+    ))
+}
+
+/// The tokens of the part of tile `tile` of `held` that is read for the
+/// offsets `start` to `end`, counted in the session's unit, as a
+/// caller-owned `MCB4` tile token message (status 4) that tells the bounds
+/// of that part, or a failure message where there is no such tile or the
+/// offsets are not in it.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_tokens_in(
+    held: *const Held,
+    tile: u32,
+    start: u32,
+    end: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    boxed_wire(tokens_wire(held, tile, part(held, start, end)))
+}
+
+fn tokens_wire(held: &Held, tile: u32, bounds: Option<Bounds>) -> Vec<u8> {
     let snapshot = &held.snapshot;
-    let found = snapshot
-        .tile_bounds_at(tile as usize)
-        .zip(snapshot.tile_tokens(tile as usize));
-    boxed_wire(match found {
-        Some((bounds, tokens)) => {
-            wire::encode_tile_tokens(bounds, &tokens, snapshot.source_text(), held.unit)
+    let read = bounds.and_then(|bounds| {
+        let part = snapshot.tile_nodes_in(tile as usize, bounds)?.bounds;
+        Some((part, snapshot.tile_tokens_in(tile as usize, bounds)?))
+    });
+    match read {
+        Some((part, tokens)) => {
+            wire::encode_tile_tokens(part, &tokens, snapshot.source_text(), held.unit)
         }
         None => wire::failure_wire(wire::BOUNDS),
-    })
+    }
 }
 
 /// What tile `tile` of `held` adds to the document, as a caller-owned
@@ -585,11 +629,42 @@ pub unsafe extern "C" fn markdown_core_snapshot_tile_nodes(
     let Some(held) = (unsafe { held.as_ref() }) else {
         return boxed_wire(wire::failure_wire(wire::CLOSED));
     };
+    boxed_wire(nodes_wire(
+        held,
+        tile,
+        held.snapshot.tile_bounds_at(tile as usize),
+    ))
+}
+
+/// What the part of tile `tile` of `held` that is read for the offsets
+/// `start` to `end`, counted in the session's unit, adds to the document,
+/// as a caller-owned `MCB4` tile node message (status 5) that tells the
+/// bounds of that part, or a failure message where there is no such tile
+/// or the offsets are not in it.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_tile_nodes_in(
+    held: *const Held,
+    tile: u32,
+    start: u32,
+    end: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    boxed_wire(nodes_wire(held, tile, part(held, start, end)))
+}
+
+fn nodes_wire(held: &Held, tile: u32, bounds: Option<Bounds>) -> Vec<u8> {
     let snapshot = &held.snapshot;
-    boxed_wire(match snapshot.tile_nodes(tile as usize) {
+    match bounds.and_then(|bounds| snapshot.tile_nodes_in(tile as usize, bounds)) {
         Some(nodes) => wire::encode_tile_nodes(nodes, snapshot.source_text(), held.unit),
         None => wire::failure_wire(wire::BOUNDS),
-    })
+    }
 }
 
 /// The delimiter that token `token` of tile `tile` pairs with: its tile in

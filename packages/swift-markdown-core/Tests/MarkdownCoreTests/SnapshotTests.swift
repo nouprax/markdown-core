@@ -183,9 +183,9 @@ import Testing
         // A diff's owner names a tile of the new revision, and of the old one
         // where the tile was there.
         for tile in diff.tiles {
-            #expect((next.tile(of: tile.owner) != nil) == (tile.new != nil))
-            #expect((held.tile(of: tile.owner) != nil) == (tile.old != nil))
-            if let new = tile.new { #expect(next.tile(at: Int(new.start)) == next.tile(of: tile.owner)) }
+            #expect((next.tile(of: tile.owner) != nil) == (tile.after != nil))
+            #expect((held.tile(of: tile.owner) != nil) == (tile.before != nil))
+            if let after = tile.after { #expect(next.tile(at: Int(after.start)) == next.tile(of: tile.owner)) }
         }
         session.close()
         #expect(try read(held) == was)

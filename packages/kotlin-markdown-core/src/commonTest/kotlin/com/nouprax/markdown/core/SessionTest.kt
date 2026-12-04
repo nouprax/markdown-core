@@ -50,8 +50,9 @@ class SessionTest {
             // Offsets are in the session's unit: UTF-16 here, before and after.
             assertEquals(listOf(CommittedEdit(Bounds(2L, 4L), Bounds(2L, 8L))), diff1.textEdits)
             assertEquals(1, diff1.tiles.size)
-            assertEquals(Bounds(0L, 11L), diff1.tiles[0].old)
-            assertEquals(Bounds(0L, 15L), diff1.tiles[0].new)
+            assertEquals(Bounds(0L, 11L), diff1.tiles[0].before)
+            assertEquals(Bounds(0L, 15L), diff1.tiles[0].after)
+            assertEquals(Bounds(0L, 15L), diff1.tiles[0].touched)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
 
             // Update the target of `[ref]`: the definition's tile changed, and the tile
@@ -64,7 +65,7 @@ class SessionTest {
                 listOf(setOf(Cause.REFERENCE), setOf(Cause.TEXT, Cause.STRUCTURE)),
                 diff2.tiles.map { it.causes },
             )
-            assertEquals(diff2.tiles[0].old, diff2.tiles[0].new)
+            assertEquals(diff2.tiles[0].before, diff2.tiles[0].after)
 
             val doc = session.document()
             assertEquals(Document.parse(session.text()), doc)
@@ -110,7 +111,7 @@ class SessionTest {
                     listOf(Edit.replace(itemStart, itemStart + target.length, "> - item 100 updated")),
                 )
             assertEquals(1, diff1.tiles.size)
-            val narrowSpan = assertNotNull(diff1.tiles[0].new)
+            val narrowSpan = assertNotNull(diff1.tiles[0].after)
             assertTrue(narrowSpan.end - narrowSpan.start < 40L)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())
@@ -144,7 +145,7 @@ class SessionTest {
                     listOf(Edit.replace(rowStart, rowStart + rowTarget.length, "| k100 | 999 |")),
                 )
             assertEquals(1, diff1.tiles.size)
-            val rowSpan = assertNotNull(diff1.tiles[0].new)
+            val rowSpan = assertNotNull(diff1.tiles[0].after)
             assertTrue(rowSpan.end - rowSpan.start < 32L)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())
@@ -181,7 +182,7 @@ class SessionTest {
                 )
             // A line of a fenced block is a tile, and it alone is listed.
             assertEquals(1, diff.tiles.size)
-            val lineSpan = assertNotNull(diff.tiles[0].new)
+            val lineSpan = assertNotNull(diff.tiles[0].after)
             assertTrue(lineSpan.end - lineSpan.start < 32L)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())

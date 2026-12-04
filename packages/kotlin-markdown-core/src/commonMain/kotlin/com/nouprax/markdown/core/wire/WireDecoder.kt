@@ -141,11 +141,13 @@ internal object WireDecoder {
             val tiles =
                 list {
                     val owner = int()
-                    val old = if (u8() != 0) Bounds(u32(), u32()) else null
-                    val new = if (u8() != 0) Bounds(u32(), u32()) else null
+                    val before = if (u8() != 0) Bounds(u32(), u32()) else null
+                    val here = u8() != 0
+                    val after = if (here) Bounds(u32(), u32()) else null
+                    val touched = if (here) Bounds(u32(), u32()) else null
                     val bits = u8()
                     val causes = Cause.entries.filter { bits and (1 shl it.ordinal) != 0 }
-                    TileDelta(owner, old, new, causes.toSet())
+                    TileDelta(owner, before, after, touched, causes.toSet())
                 }
             return EditDiff(
                 baseRevision = baseRevision,
@@ -227,7 +229,8 @@ internal object WireDecoder {
                 8 -> ContainerProps.DefinitionList
                 9 -> ContainerProps.Definition(bool(), count())
                 10 -> ContainerProps.Paragraph
-                else -> ContainerProps.Heading(u8())
+                11 -> ContainerProps.Heading(u8())
+                else -> ContainerProps.TableRow(bool(), count())
             }
 
         /**

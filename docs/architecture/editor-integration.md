@@ -159,11 +159,26 @@ impl Snapshot {
     pub fn tile_at_byte(&self, offset: usize) -> Option<usize>;                // O(log B), offset <= len_bytes()
     pub fn tile_tokens(&self, tile: usize) -> Option<Vec<Token>>;              // tokens partition the tile
     pub fn tile_nodes(&self, tile: usize) -> Option<TileNodes>;                // §4
+    pub fn tile_tokens_in(&self, tile: usize, bounds: Bounds) -> Option<Vec<Token>>;
+    pub fn tile_nodes_in(&self, tile: usize, bounds: Bounds) -> Option<TileNodes>;
     pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)>; // (tile, token_index)
 }
 ```
 
 `tile_tokens` and `tile_nodes` return `None` when `tile >= self.tile_count()`.
+
+A tile is a whole line, however long. `tile_nodes_in` and `tile_tokens_in` are
+the one read: they read the least part of the tile that is read alone and
+holds `bounds` (absolute, inside the tile; `None` otherwise), in
+`O(log B + part)`, and `tile_nodes` and `tile_tokens` are that read for the
+bounds of the tile. `TileNodes::bounds` tells which part was read. The parts
+of a tile follow each other and cover it; the tokens of a part are those of
+the tile inside it, and a `Partner::Local` index counts among the tokens that
+were read. The `path` of a part holds the containers of the tile and, after
+them, each node of the tile that the part is inside (the `TableRow` of a wide
+row, with the column its first cell is of); the path of the whole tile holds
+no such node. Where a part ends is not public: a host reads what it shows and
+keeps `TileNodes::bounds`.
 On a non-empty document, `tile_at_byte` returns the tile containing `offset`
 for `offset < self.len_bytes()`, the last tile (`self.tile_count() - 1`) for
 `offset == self.len_bytes()` (cursor at end of document), and `None` for
@@ -265,8 +280,9 @@ pub struct EditDiff {
 
 pub struct TileDelta {
     pub owner: OwnerId,
-    pub old: Option<Bounds>,               // None: inserted
-    pub new: Option<Bounds>,               // None: removed
+    pub before: Option<Bounds>,            // None: inserted
+    pub after: Option<Bounds>,             // None: removed
+    pub touched: Option<Bounds>,           // the part of `after` to read again
     pub causes: Causes,                    // bit set
 }
 
@@ -287,6 +303,14 @@ pub enum Cause { Text, Structure, Reference, Container }
   table `columns`, fence `closed`, opener attributes, or a standalone `#id#`
   block identifier attaching to or detaching from an enclosing `List`,
   `Callout` or `Table`), without the tile's own bytes changing.
+
+`touched` is inside `after` and is read alone (`tile_nodes_in(tile, touched)`
+returns exactly it). What the tile holds before it and after it has the bytes
+and the tokens it had, shifted (but for where a partner is, which is
+counted in the read a token is of), so an edit in a line of any length costs the
+host the part and not the line. It is the whole of `after` for a tile that
+came, and wherever a change is not of one place in the tile (a `Container`
+field, another shape of the path, the block the line is of).
 
 A tile not listed is unchanged except for a shift given by `text_edits`. The
 diff is **complete** (every tile for which any of the four predicates above

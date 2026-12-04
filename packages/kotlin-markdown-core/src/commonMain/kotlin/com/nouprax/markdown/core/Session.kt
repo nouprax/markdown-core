@@ -69,13 +69,17 @@ public enum class Cause {
 }
 
 /**
- * One changed tile. [old] is `null` for an inserted tile and [new] is `null`
- * for a removed one; both are in the session's [TextUnit].
+ * One changed tile. [before] is `null` for an inserted tile and [after] is
+ * `null` for a removed one. [touched] is the part of [after] that does not
+ * read as it did: [Snapshot.tileNodesIn] and [Snapshot.tileTokensIn] read it
+ * alone, and what the tile holds before it and after it reads as it did, but
+ * for where it is. All are in the session's [TextUnit].
  */
 public data class TileDelta(
     public val owner: Long,
-    public val old: Bounds?,
-    public val new: Bounds?,
+    public val before: Bounds?,
+    public val after: Bounds?,
+    public val touched: Bounds?,
     public val causes: Set<Cause>,
 )
 
@@ -208,10 +212,10 @@ public class Snapshot internal constructor(
         get() = number(HELD_TILE_COUNT, 0L, 0L).toInt()
 
     /** Materializes the revision's canonical [Document]. */
-    public fun document(): Document = WireDecoder.decode(message(HELD_DOCUMENT, 0), unit)
+    public fun document(): Document = WireDecoder.decode(message(HELD_DOCUMENT, 0, null), unit)
 
     /** The revision's full source string. */
-    public fun text(): String = WireDecoder.decodeText(message(HELD_TEXT, 0))
+    public fun text(): String = WireDecoder.decodeText(message(HELD_TEXT, 0, null))
 
     /**
      * The index of the tile that holds [offset]: the last tile for the end of
@@ -227,10 +231,33 @@ public class Snapshot internal constructor(
 
     /** The tokens of tile [tile], which partition it, in source order. */
     public fun tileTokens(tile: Int): kotlin.collections.List<Token> =
-        WireDecoder.decodeTokens(message(HELD_TILE_TOKENS, checked(tile)))
+        WireDecoder.decodeTokens(message(HELD_TILE_TOKENS, checked(tile), null))
 
     /** What tile [tile] adds to the document. */
-    public fun tileNodes(tile: Int): TileNodes = WireDecoder.decodeTile(message(HELD_TILE_NODES, checked(tile)), unit)
+    public fun tileNodes(tile: Int): TileNodes =
+        WireDecoder.decodeTile(message(HELD_TILE_NODES, checked(tile), null), unit)
+
+    /**
+     * The tokens of the part of tile [tile] that [tileNodesIn] reads for
+     * [bounds], which partition that part, in source order. A partner that
+     * is a token is an index among these.
+     */
+    public fun tileTokensIn(
+        tile: Int,
+        bounds: Bounds,
+    ): kotlin.collections.List<Token> = WireDecoder.decodeTokens(message(HELD_TILE_TOKENS_IN, checked(tile), bounds))
+
+    /**
+     * What a part of tile [tile] adds to the document: the least part that
+     * is read alone and holds [bounds], which are in the tile. Its bounds
+     * tell which part that is, and its path what is around it: the
+     * containers of the tile, and each node of the tile that the part is
+     * inside. Cost follows the part, not the tile.
+     */
+    public fun tileNodesIn(
+        tile: Int,
+        bounds: Bounds,
+    ): TileNodes = WireDecoder.decodeTile(message(HELD_TILE_NODES_IN, checked(tile), bounds), unit)
 
     /**
      * The delimiter that token [token] of tile [tile] pairs with, or `null`
@@ -281,11 +308,23 @@ public class Snapshot internal constructor(
         other: Long,
     ): Long = held.use { platformHeldNumber(it, what, one, other) }
 
-    /** A message the held revision answers [what] with. */
+    /**
+     * A message the held revision answers [what] with, of [part] where it
+     * asks for one: offsets that are none are out of bounds.
+     */
     private fun message(
         what: Int,
         one: Int,
-    ): ByteArray = held.use { platformHeldMessage(it, what, one) }
+        part: Bounds?,
+    ): ByteArray {
+        val (start, end) = part?.let { it.start to it.end } ?: (0L to 0L)
+        if (start !in 0L..<NO_INDEX || end !in 0L..<NO_INDEX) {
+            // A closed revision is told first.
+            number(HELD_REVISION, 0L, 0L)
+            throw MarkdownCoreException(ErrorCode.OUT_OF_BOUNDS)
+        }
+        return held.use { platformHeldMessage(it, what, one, start, end) }
+    }
 
     private companion object {
         /** `UINT32_MAX`: no tile. */

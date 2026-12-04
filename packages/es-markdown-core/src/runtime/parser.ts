@@ -188,9 +188,12 @@ const tokenClasses: readonly TokenClass[] = ["content", "delimiter", "prefix", "
 const markRoles: readonly MarkRole[] = ["open", "close", "inner"];
 const markStates: readonly MarkState[] = ["paired", "unclosed", "unmatched", "unresolved"];
 
-/** The tokens of tile `tile` (status 4). */
-export function heldTileTokens(held: number, tile: number): Token[] {
-    const message = native.markdown_core_snapshot_tile_tokens(held, tile);
+/** The tokens of tile `tile`, or of the part of it that is read for `part`
+ * (status 4). */
+export function heldTileTokens(held: number, tile: number, part?: Bounds): Token[] {
+    const message = part
+        ? native.markdown_core_snapshot_tile_tokens_in(held, tile, part.start, part.end)
+        : native.markdown_core_snapshot_tile_tokens(held, tile);
     if (!message) throw new MarkdownCoreError("allocationFailed");
     try {
         const length = new DataView(native.memory.buffer).getUint32(message + lengthOffset, true);
@@ -235,9 +238,12 @@ export function heldTileTokens(held: number, tile: number): Token[] {
     }
 }
 
-/** What tile `tile` adds to the document (status 5). */
-export function heldTileNodes(held: number, tile: number, unit: TextUnit): TileNodes {
-    const message = native.markdown_core_snapshot_tile_nodes(held, tile);
+/** What tile `tile`, or the part of it that is read for `part`, adds to the
+ * document (status 5). */
+export function heldTileNodes(held: number, tile: number, unit: TextUnit, part?: Bounds): TileNodes {
+    const message = part
+        ? native.markdown_core_snapshot_tile_nodes_in(held, tile, part.start, part.end)
+        : native.markdown_core_snapshot_tile_nodes(held, tile);
     if (!message) throw new MarkdownCoreError("allocationFailed");
     try {
         const length = new DataView(native.memory.buffer).getUint32(message + lengthOffset, true);
@@ -358,12 +364,14 @@ function decodeDiffMessage(nativeExports: NativeExports, message: number): EditD
         const tiles: TileDelta[] = [];
         for (let index = 0; index < tileCount; index += 1) {
             const owner = readU64();
-            const old = readBool() ? readBounds() : null;
-            const next = readBool() ? readBounds() : null;
+            const before = readBool() ? readBounds() : null;
+            const here = readBool();
+            const after = here ? readBounds() : null;
+            const touched = here ? readBounds() : null;
             const bits = view.getUint8(offset);
             offset += 1;
             const causes = causeNames.filter((_, place) => (bits & (1 << place)) !== 0);
-            tiles.push({ owner, old, new: next, causes });
+            tiles.push({ owner, before, after, touched, causes });
         }
         return { baseRevision, newRevision, textEdits, tiles };
     } finally {

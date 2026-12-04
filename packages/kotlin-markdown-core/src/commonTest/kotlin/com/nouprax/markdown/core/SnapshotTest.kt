@@ -244,6 +244,67 @@ class SnapshotTest {
             }
 
     @Test
+    fun aPartOfAWideRowOfATableIsReadAloneAndNamesItsPartOfTheColumns() {
+        val row = { cell: String -> cell.repeat(70) + "|\n" }
+        val session = Session.open(row("|h") + row("|-") + row("|c"))
+        val held = session.snapshot()
+        try {
+            assertEquals(3, held.tileCount)
+            val parts =
+                (0 until held.tileCount).flatMap { tile ->
+                    // A tile is a whole line: the row is one node of it.
+                    val whole = held.tileNodes(tile)
+                    assertEquals(1, whole.path.size)
+                    assertEquals(whole, held.tileNodesIn(tile, whole.bounds))
+                    assertEquals(held.tileTokens(tile), held.tileTokensIn(tile, whole.bounds))
+                    val past = Bounds(whole.bounds.start, whole.bounds.end + 1)
+                    assertFailsWith<MarkdownCoreException> { held.tileNodesIn(tile, past) }
+                    assertFailsWith<MarkdownCoreException> { held.tileTokensIn(tile, Bounds(-1L, 0L)) }
+                    val read = partsOf(held, tile, whole.bounds)
+                    // The tokens of the parts are those of the tile.
+                    assertEquals(
+                        held.tileTokens(tile).map { it.bounds },
+                        read.flatMap { part -> held.tileTokensIn(tile, part.bounds).map { it.bounds } },
+                    )
+                    read.map { part ->
+                        val table = part.path[0].props as ContainerProps.Table
+                        Triple(table.columns.size, part.path.getOrNull(1)?.props, part.nodes.size)
+                    }
+                }
+            assertEquals(
+                listOf(
+                    Triple(64, ContainerProps.TableRow(true, 0), 64),
+                    Triple(6, ContainerProps.TableRow(true, 64), 6),
+                    Triple(0, null, 0),
+                    Triple(0, null, 0),
+                    Triple(64, ContainerProps.TableRow(false, 0), 64),
+                    Triple(6, ContainerProps.TableRow(false, 64), 6),
+                ),
+                parts,
+            )
+        } finally {
+            session.close()
+            held.close()
+        }
+    }
+
+    /** The parts of tile [tile] that are read alone, from its start to its end. */
+    private fun partsOf(
+        held: Snapshot,
+        tile: Int,
+        all: Bounds,
+    ): kotlin.collections.List<TileNodes> =
+        buildList {
+            var at = all.start
+            while (at < all.end) {
+                val part = held.tileNodesIn(tile, Bounds(at, at))
+                assertEquals(at, part.bounds.start)
+                add(part)
+                at = part.bounds.end
+            }
+        }
+
+    @Test
     fun theLinesOfAParagraphAndOfASetextHeadingNameTheBlockTheyAreLinesOf() {
         val session = Session.open("one\ntwo\n\nhead\nmore\n===\n")
         val held = session.snapshot()
@@ -280,9 +341,9 @@ class SnapshotTest {
         // A diff's owner names a tile of the new revision, and of the old one
         // where the tile was there.
         for (tile in diff.tiles) {
-            assertEquals(tile.new != null, next.tileOf(tile.owner) != null)
-            assertEquals(tile.old != null, held.tileOf(tile.owner) != null)
-            tile.new?.let { assertEquals(next.tileOf(tile.owner), next.tileAt(it.start)) }
+            assertEquals(tile.after != null, next.tileOf(tile.owner) != null)
+            assertEquals(tile.before != null, held.tileOf(tile.owner) != null)
+            tile.after?.let { assertEquals(next.tileOf(tile.owner), next.tileAt(it.start)) }
         }
         session.close()
         assertEquals(was, read(held))

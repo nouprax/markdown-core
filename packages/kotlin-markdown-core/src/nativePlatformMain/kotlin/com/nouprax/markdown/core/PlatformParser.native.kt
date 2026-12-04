@@ -20,8 +20,10 @@ import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_text
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_at
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_count
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_nodes
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_nodes_in
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_of
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens_in
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_free
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_parse
 import kotlinx.cinterop.COpaquePointerVar
@@ -207,6 +209,8 @@ internal actual fun platformHeldMessage(
     held: Long,
     what: Int,
     tile: Int,
+    start: Long,
+    end: Long,
 ): ByteArray =
     copy(
         when (what) {
@@ -225,8 +229,26 @@ internal actual fun platformHeldMessage(
                 )
             }
 
-            else -> {
+            HELD_TILE_NODES -> {
                 markdown_core_snapshot_tile_nodes(held.toCPointer<UByteVar>()?.reinterpret(), tile.toUInt())
+            }
+
+            HELD_TILE_TOKENS_IN -> {
+                markdown_core_snapshot_tile_tokens_in(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                    start.toUInt(),
+                    end.toUInt(),
+                )
+            }
+
+            else -> {
+                markdown_core_snapshot_tile_nodes_in(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                    start.toUInt(),
+                    end.toUInt(),
+                )
             }
         },
     )

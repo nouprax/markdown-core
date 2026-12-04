@@ -1822,8 +1822,9 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     // Offsets are in the session's unit: UTF-16 here, before and after.
     assert.deepEqual(diff1.textEdits, [{ oldRange: { start: 2, end: 4 }, newRange: { start: 2, end: 8 } }]);
     assert.equal(diff1.tiles.length, 1);
-    assert.deepEqual(diff1.tiles[0].old, { start: 0, end: 11 });
-    assert.deepEqual(diff1.tiles[0].new, { start: 0, end: 15 });
+    assert.deepEqual(diff1.tiles[0].before, { start: 0, end: 11 });
+    assert.deepEqual(diff1.tiles[0].after, { start: 0, end: 15 });
+    assert.deepEqual(diff1.tiles[0].touched, { start: 0, end: 15 });
     assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
 
     const text2 = session.text();
@@ -1836,7 +1837,7 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
         diff2.tiles.map((tile) => tile.causes),
         [["reference"], ["text", "structure"]]
     );
-    assert.deepEqual(diff2.tiles[0].new, diff2.tiles[0].old);
+    assert.deepEqual(diff2.tiles[0].after, diff2.tiles[0].before);
 
     const materialized = session.document();
     const expected = Document.parse(session.text());
@@ -1875,7 +1876,7 @@ test("api: session container-interior edits list one tile, and the tiles of a li
         { start: itemStart, end: itemStart + target.length, text: "> - item 100 updated" }
     ]);
     assert.equal(diff1.tiles.length, 1);
-    assert.ok(diff1.tiles[0].new.end - diff1.tiles[0].new.start < 40);
+    assert.ok(diff1.tiles[0].after.end - diff1.tiles[0].after.start < 40);
     assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(session.document(), Document.parse(session.text())));
 
@@ -1904,7 +1905,7 @@ test("api: session table rows, fenced code lines, and nested lists list one tile
         { start: rowStart, end: rowStart + rowTarget.length, text: "| k100 | 999 |" }
     ]);
     assert.equal(tblDiff1.tiles.length, 1);
-    assert.ok(tblDiff1.tiles[0].new.end - tblDiff1.tiles[0].new.start < 32);
+    assert.ok(tblDiff1.tiles[0].after.end - tblDiff1.tiles[0].after.start < 32);
     assert.deepEqual(tblDiff1.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
 
@@ -1932,7 +1933,7 @@ test("api: session table rows, fenced code lines, and nested lists list one tile
     ]);
     // A line of a fenced block is a tile, and it alone is listed.
     assert.equal(codeDiff.tiles.length, 1);
-    assert.ok(codeDiff.tiles[0].new.end - codeDiff.tiles[0].new.start < 32);
+    assert.ok(codeDiff.tiles[0].after.end - codeDiff.tiles[0].after.start < 32);
     assert.deepEqual(codeDiff.tiles[0].causes, ["text", "structure"]);
     assert.ok(markupEquals(codeSession.document(), Document.parse(codeSession.text())));
     codeSession.close();
@@ -2061,6 +2062,51 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
     session.close();
 });
 
+test("api: a part of a wide row of a table is read alone and names its part of the columns", () => {
+    const row = (cell) => `${cell.repeat(70)}|\n`;
+    const session = new Session(row("|h") + row("|-") + row("|c"));
+    const held = session.snapshot();
+    assert.equal(held.tileCount, 3);
+    const parts = [];
+    for (let tile = 0; tile < held.tileCount; tile += 1) {
+        // A tile is a whole line: the row is one node of it.
+        const whole = held.tileNodes(tile);
+        assert.deepEqual(
+            whole.path.map((head) => head.props.kind),
+            ["table"]
+        );
+        assert.deepEqual(held.tileNodesIn(tile, whole.bounds), whole);
+        assert.deepEqual(held.tileTokensIn(tile, whole.bounds), held.tileTokens(tile));
+        const tokens = [];
+        for (let at = whole.bounds.start; at < whole.bounds.end;) {
+            const { bounds, path, nodes } = held.tileNodesIn(tile, { start: at, end: at });
+            assert.equal(bounds.start, at);
+            const [table, part] = path;
+            parts.push([table.props.columns.length, part?.props ?? null, nodes.length]);
+            tokens.push(...held.tileTokensIn(tile, bounds).map((token) => token.bounds));
+            at = bounds.end;
+        }
+        // The tokens of the parts are those of the tile.
+        assert.deepEqual(
+            tokens,
+            held.tileTokens(tile).map((token) => token.bounds)
+        );
+        const outside = (error) => error instanceof MarkdownCoreError && error.code === "outOfBounds";
+        const past = { start: whole.bounds.start, end: whole.bounds.end + 1 };
+        assert.throws(() => held.tileNodesIn(tile, past), outside);
+        assert.throws(() => held.tileTokensIn(tile, { start: -1, end: 0 }), outside);
+    }
+    assert.deepEqual(parts, [
+        [64, { kind: "tableRow", head: true, column: 0 }, 64],
+        [6, { kind: "tableRow", head: true, column: 64 }, 6],
+        [0, null, 0],
+        [0, null, 0],
+        [64, { kind: "tableRow", head: false, column: 0 }, 64],
+        [6, { kind: "tableRow", head: false, column: 64 }, 6]
+    ]);
+    session.close();
+});
+
 /** UTF-16 code units of `source` before UTF-8 byte `at`. */
 function wideOffset(source, at) {
     return new TextDecoder().decode(new TextEncoder().encode(source).subarray(0, at)).length;
@@ -2184,9 +2230,9 @@ test("ownership: a held snapshot stays as it was while its session is edited and
     // A diff's owner names a tile of the new revision, and of the old one
     // where the tile was there.
     for (const tile of diff.tiles) {
-        assert.equal(next.tileOf(tile.owner) !== null, tile.new !== null);
-        assert.equal(held.tileOf(tile.owner) !== null, tile.old !== null);
-        if (tile.new) assert.equal(next.tileAt(tile.new.start), next.tileOf(tile.owner));
+        assert.equal(next.tileOf(tile.owner) !== null, tile.after !== null);
+        assert.equal(held.tileOf(tile.owner) !== null, tile.before !== null);
+        if (tile.after) assert.equal(next.tileAt(tile.after.start), next.tileOf(tile.owner));
     }
     session.close();
     assert.equal(read(held), was);

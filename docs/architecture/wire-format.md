@@ -41,6 +41,10 @@ uint32_t markdown_core_snapshot_tile_at(const markdown_core_snapshot *snapshot, 
 uint32_t markdown_core_snapshot_tile_of(const markdown_core_snapshot *snapshot, uint64_t owner);
 uint8_t *markdown_core_snapshot_tile_tokens(const markdown_core_snapshot *snapshot, uint32_t tile);
 uint8_t *markdown_core_snapshot_tile_nodes(const markdown_core_snapshot *snapshot, uint32_t tile);
+uint8_t *markdown_core_snapshot_tile_tokens_in(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                               uint32_t start, uint32_t end);
+uint8_t *markdown_core_snapshot_tile_nodes_in(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                              uint32_t start, uint32_t end);
 uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t token);
 uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
 ```
@@ -127,8 +131,9 @@ a reader that received only a pointer knows where the message ends.
   `[(Bounds, Bounds)]` committed text edits (old range, new range), and the
   changed tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the
   `Bounds` it had when the flag is set (unset: the tile was inserted), `Bool`
-  then the `Bounds` it has when the flag is set (unset: the tile was removed),
-  and `u8` causes, a bit set: `1` text, `2` structure, `4` reference, `8`
+  then, when the flag is set, the `Bounds` it has and the `Bounds` of the part
+  of it that does not read as it did (unset: the tile was removed), and `u8`
+  causes, a bit set: `1` text, `2` structure, `4` reference, `8`
   container. Tiles are ordered by new position, then old. Every offset is in
   the session's unit: one of the text before the edit counts in that text,
   and one of the text after it in the new text.

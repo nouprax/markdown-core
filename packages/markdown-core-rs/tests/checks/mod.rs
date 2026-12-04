@@ -3,7 +3,8 @@
 
 use markdown_core::ast::{Bounds, Kind, Node};
 use markdown_core::session::{
-    Class, ContainerHead, ContainerProps, Mark, MarkRole, MarkState, Partner, Snapshot, TokenOwner,
+    Class, ContainerHead, ContainerProps, Mark, MarkRole, MarkState, Partner, Snapshot, TileNodes,
+    Token, TokenOwner,
 };
 
 fn narrow(index: usize) -> u16 {
@@ -38,6 +39,7 @@ fn head_name(props: &ContainerProps) -> &'static str {
         ContainerProps::Definition { .. } => "Definition",
         ContainerProps::Paragraph => "Paragraph",
         ContainerProps::Heading { .. } => "Heading",
+        ContainerProps::TableRow { .. } => "TableRow",
     }
 }
 
@@ -73,9 +75,14 @@ fn same(head: &ContainerHead, node: &Node) -> bool {
         (ContainerProps::ListItem { status }, Kind::ListItem { status: other, .. }) => {
             status == other
         }
+        // The columns that the tile has cells in: a row in it tells which.
         (ContainerProps::Table { columns }, Kind::Table { columns: other, .. }) => {
-            columns[..] == other[..]
+            columns.is_empty()
+                || other
+                    .windows(columns.len())
+                    .any(|part| part == &columns[..])
         }
+        (ContainerProps::TableRow { .. }, Kind::TableRow { .. }) => true,
         (
             ContainerProps::CodeBlock {
                 info,
@@ -174,6 +181,40 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                     .any(|inner| core::ptr::eq(*inner, node.unwrap())),
                 "head {index} of tile {tile} is not in the one before in {source:?}"
             );
+            // A part of a row: the cells of the tile are those of the row
+            // from its column on, and the columns those of these cells.
+            if let ContainerProps::TableRow {
+                head: first,
+                column,
+            } = head.props
+            {
+                let (Kind::Table { columns, head, .. }, Kind::TableRow { cells }) =
+                    (&outer.kind, &node.unwrap().kind)
+                else {
+                    panic!("expected a row in a table in {source:?}");
+                };
+                assert_eq!(
+                    head.iter().any(|row| core::ptr::eq(row, node.unwrap())),
+                    first,
+                    "head row of tile {tile} in {source:?}"
+                );
+                // A cell past the columns of the table is no cell of it.
+                let from = (column as usize).min(cells.len());
+                let to = from + nodes.nodes.len();
+                assert_eq!(
+                    cells.get(from..to),
+                    Some(&nodes.nodes[..]),
+                    "cells of tile {tile} in {source:?}"
+                );
+                let ContainerProps::Table { columns: part } = &nodes.path[index - 1].props else {
+                    panic!("expected a table around a row in {source:?}");
+                };
+                assert_eq!(
+                    columns.get(from..to),
+                    Some(&part[..]),
+                    "columns of tile {tile} in {source:?}"
+                );
+            }
             found.push(node.unwrap());
             seen.insert(core::ptr::from_ref(node.unwrap()) as usize);
             if let Some(opener) = head.opener {
@@ -342,8 +383,134 @@ pub fn check_tokens(source: &str, snapshot: &Snapshot) {
             at, nodes.bounds.end,
             "tokens cover tile {tile} in {source:?}"
         );
+        check_parts(source, snapshot, tile, &nodes, &tokens);
     }
     assert_eq!(at, source.len());
+}
+
+/// What a token is, but for where its partner is among the tokens.
+type Sort = (u8, Option<(MarkRole, MarkState, bool)>);
+
+fn sort(class: Class) -> Sort {
+    match class {
+        Class::Content => (0, None),
+        Class::Prefix => (1, None),
+        Class::Space => (2, None),
+        Class::Literal => (3, None),
+        Class::Delimiter(mark) => (4, Some((mark.role, mark.state, mark.partner.is_some()))),
+    }
+}
+
+/// The tokens `list` as far as they are in `part`.
+fn clip(list: &[Token], part: Bounds) -> Vec<(Bounds, Sort)> {
+    list.iter()
+        .filter_map(|token| {
+            let start = token.bounds.start.max(part.start);
+            let end = token.bounds.end.min(part.end);
+            (start < end).then(|| (Bounds::new(start, end), sort(token.class)))
+        })
+        .collect()
+}
+
+/// The parts of `tile` that are read alone are read as the tile is: each
+/// is read from a place in it, the parts follow each other and cover the
+/// tile, and the tokens of a part are those of the tile in it.
+fn check_parts(
+    source: &str,
+    snapshot: &Snapshot,
+    tile: usize,
+    whole: &TileNodes,
+    tokens: &[Token],
+) {
+    let all = whole.bounds;
+    assert_eq!(
+        snapshot.tile_nodes_in(tile, all).as_ref(),
+        Some(whole),
+        "the whole of tile {tile} in {source:?}"
+    );
+    assert!(snapshot
+        .tile_nodes_in(tile, Bounds::new(all.start, all.end + 1))
+        .is_none());
+    assert!(snapshot
+        .tile_tokens_in(tile, Bounds::new(all.end + 1, all.end + 1))
+        .is_none());
+    if all.start > 0 {
+        assert!(snapshot
+            .tile_tokens_in(tile, Bounds::new(all.start - 1, all.start))
+            .is_none());
+    }
+    let mut at = all.start;
+    let mut before: Option<Bounds> = None;
+    while at < all.end {
+        let place = Bounds::new(at, at);
+        let nodes = snapshot
+            .tile_nodes_in(tile, place)
+            .expect("expected a part");
+        let list = snapshot
+            .tile_tokens_in(tile, place)
+            .expect("expected a part");
+        let part = nodes.bounds;
+        assert_eq!(part.start, at, "parts of tile {tile} in {source:?}");
+        assert!(at < part.end && part.end <= all.end);
+        assert_eq!(
+            clip(&list, part),
+            clip(tokens, part),
+            "tokens of {part:?} of tile {tile} in {source:?}"
+        );
+        assert_eq!(
+            list.first().map(|token| token.bounds.start),
+            Some(part.start)
+        );
+        assert_eq!(list.last().map(|token| token.bounds.end), Some(part.end));
+        // The containers of the tile are around the part, and one more
+        // where the part is of a block that the tile holds whole.
+        assert!(
+            nodes.path.len() >= whole.path.len() && nodes.path.len() <= whole.path.len() + 2,
+            "path of {part:?} of tile {tile} in {source:?}"
+        );
+        // A node starts in the part: one that an identifier line names
+        // ends with that line.
+        for node in &nodes.nodes {
+            assert!(
+                part.start <= node.span.start && node.span.start <= part.end,
+                "{node:?} outside {part:?} in {source:?}"
+            );
+        }
+        for (index, token) in list.iter().enumerate() {
+            if let Class::Delimiter(Mark {
+                partner: Some(Partner::Local(other)),
+                ..
+            }) = token.class
+            {
+                let mate = list.get(other as usize).expect("expected a partner");
+                assert!(
+                    matches!(
+                        mate.class,
+                        Class::Delimiter(Mark { partner: Some(Partner::Local(back)), .. })
+                            if back as usize == index
+                    ),
+                    "partner of {token:?} in {part:?} in {source:?}"
+                );
+            }
+        }
+        // Two parts are read as one from bounds that meet both.
+        if let Some(last) = before {
+            let both = Bounds::new(last.end - 1, part.start + 1);
+            let read = snapshot.tile_tokens_in(tile, both).expect("expected parts");
+            let hull = Bounds::new(last.start, part.end);
+            assert_eq!(
+                snapshot.tile_nodes_in(tile, both).map(|nodes| nodes.bounds),
+                Some(hull)
+            );
+            assert_eq!(
+                clip(&read, hull),
+                clip(tokens, hull),
+                "{hull:?} in {source:?}"
+            );
+        }
+        before = Some(part);
+        at = part.end;
+    }
 }
 
 /// The tiles, tile nodes and tokens of `left` are those of `right`.

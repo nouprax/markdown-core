@@ -77,6 +77,35 @@ public final class Snapshot: @unchecked Sendable {
         }
     }
 
+    /// The tokens of the part of tile `tile` that
+    /// ``nodes(inTile:around:)`` reads for `bounds`, which partition that
+    /// part, in source order. A partner that is a token is an index among
+    /// these.
+    ///
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the revision has no such tile or `bounds` are not in it.
+    public func tokens(inTile tile: Int, around bounds: Bounds) throws -> [Token] {
+        let tile = try checked(tile)
+        return try message(markdown_core_snapshot_tile_tokens_in(held, tile, bounds.start, bounds.end)) {
+            try WireDecoder.decodeTokens($0)
+        }
+    }
+
+    /// What a part of tile `tile` adds to the document: the least part that
+    /// is read alone and holds `bounds`, which are in the tile. Its bounds
+    /// tell which part that is, and its path what is around it: the
+    /// containers of the tile, and each node of the tile that the part is
+    /// inside. Cost follows the part, not the tile.
+    ///
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the revision has no such tile or `bounds` are not in it.
+    public func nodes(inTile tile: Int, around bounds: Bounds) throws -> TileNodes {
+        let tile = try checked(tile)
+        return try message(markdown_core_snapshot_tile_nodes_in(held, tile, bounds.start, bounds.end)) {
+            try WireDecoder.decodeTile($0, unit: unit)
+        }
+    }
+
     /// The delimiter that token `token` of tile `tile` pairs with, or `nil`
     /// when it pairs with none.
     public func partner(ofToken token: Int, inTile tile: Int) -> TokenPlace? {

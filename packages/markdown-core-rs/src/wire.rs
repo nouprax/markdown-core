@@ -222,13 +222,15 @@ pub fn encode_diff(
     out.count(diff.tiles.len());
     for tile in &diff.tiles {
         out.u64(tile.owner.0);
-        out.bool(tile.old.is_some());
-        if let Some(old) = tile.old {
+        out.bool(tile.before.is_some());
+        if let Some(old) = tile.before {
             out.bounds(old, before, unit);
         }
-        out.bool(tile.new.is_some());
-        if let Some(new) = tile.new {
+        // A tile that is has a part that reads otherwise.
+        out.bool(tile.after.is_some());
+        if let (Some(new), Some(part)) = (tile.after, tile.touched) {
             out.bounds(new, after, unit);
+            out.bounds(part, after, unit);
         }
         out.u8(tile.causes.bits());
     }
@@ -711,6 +713,11 @@ impl Out {
             ContainerProps::Heading { level } => {
                 self.u8(11);
                 self.u8(*level);
+            }
+            ContainerProps::TableRow { head, column } => {
+                self.u8(12);
+                self.bool(*head);
+                self.u32(*column);
             }
         }
     }

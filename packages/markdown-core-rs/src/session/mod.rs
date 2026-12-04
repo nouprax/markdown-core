@@ -213,9 +213,15 @@ impl Causes {
 pub struct TileDelta {
     pub owner: OwnerId,
     /// Where the tile was; `None` for an inserted tile.
-    pub old: Option<Bounds>,
+    pub before: Option<Bounds>,
     /// Where the tile is; `None` for a removed tile.
-    pub new: Option<Bounds>,
+    pub after: Option<Bounds>,
+    /// The part of `after` that reads otherwise: what is before it in the
+    /// tile and what is after it is as it was, moved. It is the whole tile,
+    /// or a part of a long line of it, which
+    /// [`Snapshot::tile_nodes_in`] and [`Snapshot::tile_tokens_in`] read
+    /// alone. `None` for a removed tile.
+    pub touched: Option<Bounds>,
     pub causes: Causes,
 }
 
@@ -327,13 +333,38 @@ impl Snapshot {
     /// containers around them that reach past it. `O(log B + tile)` for a
     /// tile outside definition lists.
     pub fn tile_nodes(&self, tile: usize) -> Option<TileNodes> {
-        self.reader().plan(tile).map(read::Plan::into_nodes)
+        self.tile_nodes_in(tile, self.tile_bounds_at(tile)?)
     }
 
     /// The tokens of tile `tile`, which partition it, in source order.
     /// `O(log B + tile)`, like [`Snapshot::tile_nodes`].
     pub fn tile_tokens(&self, tile: usize) -> Option<Vec<Token>> {
-        self.reader().read(tile).map(|(_, tokens)| tokens)
+        self.tile_tokens_in(tile, self.tile_bounds_at(tile)?)
+    }
+
+    /// What tile `tile` adds to the document around `bounds`, which are in
+    /// it: [`TileNodes::bounds`] are the part of the tile that was read,
+    /// which holds `bounds` and is the whole tile or a part of a long line
+    /// of it. A block that the part cuts (a paragraph, a heading, a row of
+    /// a table) is the last container of the path, and text that goes on
+    /// past the part ends with it. None for bounds that are not in the
+    /// tile. `O(log B + part)`.
+    pub fn tile_nodes_in(&self, tile: usize, bounds: Bounds) -> Option<TileNodes> {
+        let reader = self.reader();
+        reader
+            .plan(reader.pieces_in(tile, bounds)?)
+            .map(read::Plan::into_nodes)
+    }
+
+    /// The tokens of the part of tile `tile` that
+    /// [`Snapshot::tile_nodes_in`] reads for `bounds`, which partition that
+    /// part, in source order: those of the tile, each as much of it as is
+    /// in the part. `O(log B + part)`.
+    pub fn tile_tokens_in(&self, tile: usize, bounds: Bounds) -> Option<Vec<Token>> {
+        let reader = self.reader();
+        reader
+            .read(reader.pieces_in(tile, bounds)?)
+            .map(|(_, tokens)| tokens)
     }
 
     /// The delimiter that token `token` of tile `tile` pairs with, as a

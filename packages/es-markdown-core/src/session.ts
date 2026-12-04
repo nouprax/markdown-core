@@ -101,12 +101,16 @@ export interface CommittedEdit {
  */
 export type Cause = "text" | "structure" | "reference" | "container";
 
-/** One changed tile. `old` is `null` for an inserted tile and `new` is `null`
- * for a removed one; both are in the session's `TextUnit`. */
+/** One changed tile. `before` is `null` for an inserted tile and `after` is
+ * `null` for a removed one. `touched` is the part of `after` that does not
+ * read as it did: `Snapshot.tileNodesIn` and `Snapshot.tileTokensIn` read it
+ * alone, and what the tile holds before it and after it reads as it did, but
+ * for where it is. All are in the session's `TextUnit`. */
 export interface TileDelta {
     readonly owner: number;
-    readonly old: Bounds | null;
-    readonly new: Bounds | null;
+    readonly before: Bounds | null;
+    readonly after: Bounds | null;
+    readonly touched: Bounds | null;
     readonly causes: readonly Cause[];
 }
 
@@ -204,6 +208,22 @@ export class Snapshot {
         return heldTileNodes(this.requireOpen(), this.tile(tile), this.unit);
     }
 
+    /** The tokens of the part of tile `tile` that `tileNodesIn` reads for
+     * `bounds`, which partition that part, in source order. A partner that
+     * is a token is an index among these. */
+    tileTokensIn(tile: number, bounds: Bounds): readonly Token[] {
+        return heldTileTokens(this.requireOpen(), this.tile(tile), this.part(bounds));
+    }
+
+    /** What a part of tile `tile` adds to the document: the least part that
+     * is read alone and holds `bounds`, which are in the tile. Its `bounds`
+     * tell which part that is, and its `path` what is around it: the
+     * containers of the tile, and each node of the tile that the part is
+     * inside. Cost follows the part, not the tile. */
+    tileNodesIn(tile: number, bounds: Bounds): TileNodes {
+        return heldTileNodes(this.requireOpen(), this.tile(tile), this.unit, this.part(bounds));
+    }
+
     /** The delimiter that token `token` of tile `tile` pairs with, as a tile
      * and an index among that tile's tokens, or `null` when it pairs with
      * none. */
@@ -233,6 +253,11 @@ export class Snapshot {
             throw new MarkdownCoreError("outOfBounds");
         }
         return index;
+    }
+
+    /** `bounds` as the two `u32` the reader takes; ones that are no offsets are out of bounds. */
+    private part(bounds: Bounds): Bounds {
+        return { start: this.tile(bounds.start), end: this.tile(bounds.end) };
     }
 
     private requireOpen(): number {

@@ -70,12 +70,15 @@ internal expect fun platformHeldNumber(
 /**
  * One MCB4 message of the revision at [held]. [what] is one of the
  * `HELD_*` messages: the document, the text, the tokens of tile [tile] or the
- * nodes of tile [tile].
+ * nodes of tile [tile], or those of the part of it that is read for the
+ * offsets [start] to [end].
  */
 internal expect fun platformHeldMessage(
     held: Long,
     what: Int,
     tile: Int,
+    start: Long,
+    end: Long,
 ): ByteArray
 
 internal const val HELD_REVISION: Int = 0
@@ -89,3 +92,5 @@ internal const val HELD_DOCUMENT: Int = 0
 internal const val HELD_TEXT: Int = 1
 internal const val HELD_TILE_TOKENS: Int = 2
 internal const val HELD_TILE_NODES: Int = 3
+internal const val HELD_TILE_TOKENS_IN: Int = 4
+internal const val HELD_TILE_NODES_IN: Int = 5

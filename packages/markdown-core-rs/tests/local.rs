@@ -202,15 +202,15 @@ fn inline_scripts_in_each_shape() {
                     let lines = diff
                         .tiles
                         .iter()
-                        .filter(|tile| tile.new != host)
+                        .filter(|tile| tile.after != host)
                         .all(|tile| {
-                            tile.old.is_none() != tile.new.is_none()
-                                && tile.old.or(tile.new).is_some_and(|bounds| {
+                            tile.before.is_none() != tile.after.is_none()
+                                && tile.before.or(tile.after).is_some_and(|bounds| {
                                     host.is_some_and(|host| bounds.start >= host.start)
                                 })
                         });
                     assert!(
-                        diff.tiles.iter().filter(|tile| tile.new == host).count() == 1 && lines,
+                        diff.tiles.iter().filter(|tile| tile.after == host).count() == 1 && lines,
                         "{name}: {:?} of {script:?} lists {:?}",
                         &script[..=count],
                         diff.tiles
@@ -363,7 +363,7 @@ fn first_tile_of_a_container_of_10000_lines() {
             )
             .expect("expected a valid edit");
         assert!(diff.tiles.len() <= 2, "{line}: {:?}", diff.tiles);
-        assert_eq!(diff.tiles[0].old, Some(tile));
+        assert_eq!(diff.tiles[0].before, Some(tile));
         diffs::check_diff(line, &before, &after, &diff);
         assert!(after.counters().fallback_reasons.is_empty());
     }
@@ -374,7 +374,7 @@ fn contained(diff: &EditDiff) -> Vec<Bounds> {
     diff.tiles
         .iter()
         .filter(|tile| tile.causes.has(Cause::Container))
-        .filter_map(|tile| tile.new)
+        .filter_map(|tile| tile.after)
         .collect()
 }
 
@@ -518,14 +518,14 @@ fn footnotes_and_a_definition_behind_a_fence() {
     let mut session = Session::open(source, profile.clone()).expect("expected a session");
     let note = "[^n]: The note.\n";
     let came = commit(&mut session, &profile, &[Edit::insert(source.len(), note)]);
-    assert_eq!(came.tiles[0].new, Some(Bounds::new(0, 23)), "{came:?}");
+    assert_eq!(came.tiles[0].after, Some(Bounds::new(0, 23)), "{came:?}");
     assert!(came.tiles[0].causes.has(Cause::Structure), "{came:?}");
     let went = commit(
         &mut session,
         &profile,
         &[Edit::delete(source.len(), source.len() + note.len())],
     );
-    assert_eq!(went.tiles[0].new, Some(Bounds::new(0, 23)), "{went:?}");
+    assert_eq!(went.tiles[0].after, Some(Bounds::new(0, 23)), "{went:?}");
 
     // The fence is open to the end, and the definition is its text.
     let fence = "```\ncode\n";
@@ -541,7 +541,11 @@ fn footnotes_and_a_definition_behind_a_fence() {
     // link leads to it.
     let closed = commit(&mut session, &profile, &[Edit::insert(end, "```\n")]);
     assert!(leads(&session.snapshot(), "name").is_some());
-    assert_eq!(closed.tiles[0].new, Some(Bounds::new(0, 23)), "{closed:?}");
+    assert_eq!(
+        closed.tiles[0].after,
+        Some(Bounds::new(0, 23)),
+        "{closed:?}"
+    );
     assert!(closed.tiles[0].causes.has(Cause::Reference), "{closed:?}");
     let opened = commit(&mut session, &profile, &[Edit::delete(end, end + 4)]);
     assert_eq!(leads(&session.snapshot(), "name"), None);
@@ -605,13 +609,15 @@ fn diff_offsets_in_wide_units() {
                 read(8),
                 usize::try_from(tile.owner.0).expect("expected an owner")
             );
-            assert_eq!(read(1), usize::from(tile.old.is_some()));
-            if let Some(old) = tile.old {
+            assert_eq!(read(1), usize::from(tile.before.is_some()));
+            if let Some(old) = tile.before {
                 assert_eq!((read(4), read(4)), want(&text, old), "{find:?}");
             }
-            assert_eq!(read(1), usize::from(tile.new.is_some()));
-            if let Some(new) = tile.new {
+            assert_eq!(read(1), usize::from(tile.after.is_some()));
+            if let Some(new) = tile.after {
                 assert_eq!((read(4), read(4)), want(&next, new), "{find:?}");
+                let part = tile.touched.expect("expected a part");
+                assert_eq!((read(4), read(4)), want(&next, part), "{find:?}");
             }
             assert_eq!(read(1), usize::from(tile.causes.bits()));
         }
@@ -877,6 +883,74 @@ fn held_snapshots_across_the_abi() {
             assert_eq!(
                 ffi::markdown_core_snapshot_tile_of(held, owner.0),
                 narrow(tile)
+            );
+            // A part of the tile is read from offsets in it, in the unit of
+            // the session, and the whole of it from its bounds.
+            let (start, end) = (
+                narrow(wide(source, place.start)),
+                narrow(wide(source, place.end)),
+            );
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_tokens_in(
+                    held,
+                    narrow(tile),
+                    start,
+                    end
+                )),
+                was[2 + 2 * tile]
+            );
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_nodes_in(
+                    held,
+                    narrow(tile),
+                    start,
+                    end
+                )),
+                was[3 + 2 * tile]
+            );
+            let at = Bounds::new(place.start, place.start);
+            let part = first.tile_nodes_in(tile, at).expect("expected a part");
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_tokens_in(
+                    held,
+                    narrow(tile),
+                    start,
+                    start
+                )),
+                markdown_core::wire::encode_tile_tokens(
+                    part.bounds,
+                    &first.tile_tokens_in(tile, at).expect("expected a part"),
+                    text,
+                    Unit::Utf16
+                )
+            );
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_nodes_in(
+                    held,
+                    narrow(tile),
+                    start,
+                    start
+                )),
+                markdown_core::wire::encode_tile_nodes(part, text, Unit::Utf16)
+            );
+            // Offsets that are not in the tile read none of it.
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_tokens_in(
+                    held,
+                    narrow(tile),
+                    start,
+                    end + 1
+                ))[8],
+                1
+            );
+            assert_eq!(
+                taken(ffi::markdown_core_snapshot_tile_nodes_in(
+                    held,
+                    narrow(tile),
+                    end,
+                    start
+                ))[8],
+                1
             );
             for at in [place.start, place.end - 1] {
                 let offset = narrow(wide(source, at));

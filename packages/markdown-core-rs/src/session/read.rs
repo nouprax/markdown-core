@@ -8,12 +8,13 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    fuse_text, push_node, row_node, set_openers, ContainerHead, ContainerProps, Head, Reader,
-    ScopeDriver, ScopeSink,
+    fuse_text, push_node, set_openers, ContainerHead, ContainerProps, Head, Reader, ScopeDriver,
+    ScopeSink,
 };
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, Leaf};
 use crate::session::{SessionError, Unit};
+use core::ops::Range;
 
 /// Borrowed, read-only access to the text of one snapshot, with every unit
 /// conversion (UTF-8 bytes, UTF-16 code units, lines).
@@ -262,10 +263,6 @@ impl ScopeSink for TileSink {
             out.append(&mut items);
         }
     }
-
-    fn push_row(&mut self, bounds: Bounds, cells: Vec<Node>, out: &mut Vec<Node>) {
-        out.push(row_node(bounds, cells));
-    }
 }
 
 /// The nodes and containers of one tile.
@@ -299,12 +296,11 @@ fn narrow_wide(index: usize) -> u32 {
 impl Reader<'_> {
     /// The whole of the container at `index` of the path of `tile`.
     pub(crate) fn container(&self, tile: usize, index: usize) -> Option<Bounds> {
-        Some(self.around(tile)?.heads.get(index)?.bounds)
+        Some(self.around(self.pieces(tile)?).heads.get(index)?.bounds)
     }
 
-    /// The nodes and containers of `tile`.
-    pub(crate) fn plan(&self, tile: usize) -> Option<Plan> {
-        let pieces = self.tree.tile_pieces(tile)?;
+    /// The nodes and containers of the stretch `pieces` of a tile.
+    pub(crate) fn plan(&self, pieces: Range<usize>) -> Option<Plan> {
         let (base, _) = self.tree.tile_at(pieces.start)?;
         let bytes: usize = self
             .tree
@@ -358,11 +354,10 @@ fn mark(role: MarkRole, state: MarkState, partner: Option<Partner>) -> Class {
 }
 
 impl Reader<'_> {
-    /// The leaf events of `tile`, in source order: those of each of its
-    /// pieces, with text that a piece ends in and the next goes on with as
-    /// one leaf.
-    fn leaves(&self, tile: usize) -> Option<Vec<Leaf>> {
-        let pieces = self.tree.tile_pieces(tile)?;
+    /// The leaf events of the stretch `pieces` of a tile, in source order:
+    /// those of each piece, with text that a piece ends in and the next
+    /// goes on with as one leaf.
+    fn leaves(&self, pieces: Range<usize>) -> Option<Vec<Leaf>> {
         let (mut base, _) = self.tree.tile_at(pieces.start)?;
         let mut list: Vec<Leaf> = vec![];
         let mut units = 0;
@@ -393,10 +388,13 @@ impl Reader<'_> {
     /// however each is cut in pieces: its nodes, its share of a fenced
     /// block and its leaves, each from where its tile starts.
     pub(crate) fn reads_as(&self, tile: usize, other: &Reader<'_>, at: usize) -> bool {
-        let (Some(one), Some(two)) = (self.plan(tile), other.plan(at)) else {
+        let (Some(here), Some(there)) = (self.pieces(tile), other.pieces(at)) else {
             return false;
         };
-        let (Some(left), Some(right)) = (self.leaves(tile), other.leaves(at)) else {
+        let (Some(one), Some(two)) = (self.plan(here.clone()), other.plan(there.clone())) else {
+            return false;
+        };
+        let (Some(left), Some(right)) = (self.leaves(here), other.leaves(there)) else {
             return false;
         };
         let (from, to) = (one.bounds.start, two.bounds.start);
@@ -434,15 +432,17 @@ impl Reader<'_> {
                 .iter()
                 .zip(&right)
                 .all(|(one, two)| leaf(one, from) == leaf(two, to))
-            && moved(&one.nodes, to.saturating_sub(from))
-                == moved(&two.nodes, from.saturating_sub(to))
+            && Node::alike(
+                moved(&one.nodes, to.saturating_sub(from)),
+                moved(&two.nodes, from.saturating_sub(to)),
+            )
     }
 
-    /// The plan and the tokens of `tile`.
+    /// The plan and the tokens of the stretch `pieces` of a tile.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn read(&self, tile: usize) -> Option<(Plan, Vec<Token>)> {
-        let plan = self.plan(tile)?;
-        let list = self.leaves(tile)?;
+    pub(crate) fn read(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>)> {
+        let plan = self.plan(pieces.clone())?;
+        let list = self.leaves(pieces)?;
 
         // The forest in pre-order.
         let mut flat: Vec<Flat> = vec![];
@@ -671,7 +671,7 @@ impl Reader<'_> {
     /// The tile and the token of the delimiter that token `token` of
     /// `tile` pairs with.
     pub(crate) fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
-        let (plan, tokens) = self.read(tile)?;
+        let (plan, tokens) = self.read(self.pieces(tile)?)?;
         let Class::Delimiter(found) = tokens.get(token as usize)?.class else {
             return None;
         };
@@ -686,7 +686,7 @@ impl Reader<'_> {
                 };
                 let (piece, _, _) = self.tree.tile_at_byte(at)?;
                 let other = self.tree.tile_of(piece)?;
-                let (far, list) = self.read(other)?;
+                let (far, list) = self.read(self.pieces(other)?)?;
                 let sort = core::mem::discriminant(&head.shown.props);
                 list.iter()
                     .position(|token| match token.class {

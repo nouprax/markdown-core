@@ -272,7 +272,15 @@ static jlong JNICALL native_held_number(
 
 /* One message of a held revision; `what` is a HELD_* message of
  * PlatformParser.kt. */
-static jbyteArray JNICALL native_held_payload(JNIEnv *environment, jobject receiver, jlong held, jint what, jint tile) {
+static jbyteArray JNICALL native_held_payload(
+    JNIEnv *environment,
+    jobject receiver,
+    jlong held,
+    jint what,
+    jint tile,
+    jlong start,
+    jlong end
+) {
     const markdown_core_snapshot *snapshot = (const markdown_core_snapshot *)(uintptr_t)held;
     uint8_t *message;
     (void)receiver;
@@ -287,8 +295,14 @@ static jbyteArray JNICALL native_held_payload(JNIEnv *environment, jobject recei
     case 2:
         message = markdown_core_snapshot_tile_tokens(snapshot, (uint32_t)tile);
         break;
-    default:
+    case 3:
         message = markdown_core_snapshot_tile_nodes(snapshot, (uint32_t)tile);
+        break;
+    case 4:
+        message = markdown_core_snapshot_tile_tokens_in(snapshot, (uint32_t)tile, (uint32_t)start, (uint32_t)end);
+        break;
+    default:
+        message = markdown_core_snapshot_tile_nodes_in(snapshot, (uint32_t)tile, (uint32_t)start, (uint32_t)end);
         break;
     }
     return message_array(environment, message);
@@ -308,7 +322,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *virtual_machine, void *reserved) {
         {"holdSession", "(J)J", (void *)native_hold_session},
         {"releaseHeld", "(J)V", (void *)native_release_held},
         {"heldNumber", "(JIJJ)J", (void *)native_held_number},
-        {"heldPayload", "(JII)[B", (void *)native_held_payload},
+        {"heldPayload", "(JIIJJ)[B", (void *)native_held_payload},
     };
     JNIEnv *environment;
     jclass parser_class;

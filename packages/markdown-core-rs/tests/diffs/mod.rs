@@ -86,6 +86,83 @@ fn look(snapshot: &Snapshot, tile: usize) -> Look {
     }
 }
 
+/// The tokens of `tile` as far as they are in `part`, from `base`: what
+/// each is, but for where its partner is and what holds it.
+fn clip(snapshot: &Snapshot, tile: usize, part: Bounds, base: usize) -> Vec<(Bounds, String)> {
+    snapshot
+        .tile_tokens(tile)
+        .expect("expected a tile")
+        .iter()
+        .filter_map(|token| {
+            let start = token.bounds.start.max(part.start);
+            let end = token.bounds.end.min(part.end);
+            let class = match token.class {
+                Class::Delimiter(mark) => format!("{:?} {:?}", mark.role, mark.state),
+                other => format!("{other:?}"),
+            };
+            (start < end).then(|| (Bounds::new(start - base, end - base), class))
+        })
+        .collect()
+}
+
+/// The part of a listed tile that reads otherwise is in the tile, is read
+/// alone as it is, and what is before it and after it in the tile is as it
+/// was.
+fn check_part(
+    source: &str,
+    (old, was): (&Snapshot, Option<usize>),
+    (new, now): (&Snapshot, Option<usize>),
+    tile: &markdown_core::session::TileDelta,
+) {
+    let Some(after) = tile.after else {
+        assert_eq!(tile.touched, None, "a part of no tile in {source:?}");
+        return;
+    };
+    let now = now.expect("expected a tile");
+    let part = tile.touched.expect("expected a part");
+    assert!(
+        after.start <= part.start && part.end <= after.end && part.start < part.end,
+        "{tile:?} in {source:?}"
+    );
+    assert_eq!(
+        new.tile_nodes_in(now, part).map(|nodes| nodes.bounds),
+        Some(part),
+        "{tile:?} is read alone in {source:?}"
+    );
+    let (Some(before), Some(was)) = (tile.before, was) else {
+        assert_eq!(part, after, "a tile that came, in {source:?}");
+        return;
+    };
+    let (lead, tail) = (part.start - after.start, after.end - part.end);
+    if part == after {
+        return;
+    }
+    assert!(
+        lead + tail <= before.end - before.start,
+        "{tile:?} has more that is as it was than it was, in {source:?}"
+    );
+    let first = (
+        Bounds::new(before.start, before.start + lead),
+        Bounds::new(after.start, part.start),
+    );
+    let last = (
+        Bounds::new(before.end - tail, before.end),
+        Bounds::new(part.end, after.end),
+    );
+    for (one, two) in [first, last] {
+        assert_eq!(
+            clip(old, was, one, one.start),
+            clip(new, now, two, two.start),
+            "{tile:?} outside its part in {source:?}"
+        );
+        assert_eq!(
+            &old.text()[one.start..one.end],
+            &new.text()[two.start..two.end],
+            "{tile:?} outside its part in {source:?}"
+        );
+    }
+}
+
 fn meets(one: Bounds, other: Bounds) -> bool {
     one.start < other.end && other.start < one.end
 }
@@ -117,7 +194,7 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
             "a tile is listed twice in {source:?}: {diff:?}"
         );
         assert!(!tile.causes.is_vacant(), "a tile with no cause: {tile:?}");
-        if let Some(now) = tile.new {
+        if let Some(now) = tile.after {
             assert!(
                 last.is_none_or(|before| before <= now.start),
                 "tiles out of order in {source:?}: {diff:?}"
@@ -130,13 +207,14 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
     for (owner, tile) in &listed {
         let was = old.tile_index_of(*owner);
         let now = new.tile_index_of(*owner);
+        check_part(source, (old, was), (new, now), tile);
         assert_eq!(
-            tile.old,
+            tile.before,
             was.and_then(|at| old.tile_bounds_at(at)),
             "where {tile:?} was, in {source:?}"
         );
         assert_eq!(
-            tile.new,
+            tile.after,
             now.and_then(|at| new.tile_bounds_at(at)),
             "where {tile:?} is, in {source:?}"
         );
@@ -252,8 +330,8 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
     };
     for (left, before) in &left_over {
         for (right, after) in &come {
-            let same_place = !touched(left.old, right.new)
-                && left.old.and_then(moved) == right.new.map(|now| now.start);
+            let same_place = !touched(left.before, right.after)
+                && left.before.and_then(moved) == right.after.map(|now| now.start);
             assert!(
                 !same_place || before != after,
                 "{left:?} went and {right:?} came, and are one tile, in {source:?}"

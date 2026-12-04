@@ -45,6 +45,8 @@ export interface NativeExports extends WebAssembly.Exports {
     markdown_core_snapshot_tile_of(held: number, owner: bigint): number;
     markdown_core_snapshot_tile_tokens(held: number, tile: number): number;
     markdown_core_snapshot_tile_nodes(held: number, tile: number): number;
+    markdown_core_snapshot_tile_tokens_in(held: number, tile: number, start: number, end: number): number;
+    markdown_core_snapshot_tile_nodes_in(held: number, tile: number, start: number, end: number): number;
     markdown_core_snapshot_partner_of(held: number, tile: number, token: number): bigint;
     markdown_core_snapshot_container_bounds(held: number, tile: number, depth: number): bigint;
 }

@@ -147,6 +147,35 @@ impl Node {
         list
     }
 
+    /// Whether the nodes of `one` are those of `other`, each with what it
+    /// owns. The nodes are taken apart: each pair is told by what the two
+    /// are with a thematic break for each node they own, and the nodes they
+    /// own are told after them, from a list on the heap.
+    pub(crate) fn alike(one: Vec<Node>, other: Vec<Node>) -> bool {
+        if one.len() != other.len() {
+            return false;
+        }
+        let mut left: Vec<(Node, Node)> = one.into_iter().zip(other).collect();
+        while let Some((mut here, mut there)) = left.pop() {
+            let (own, their) = (here.strip(), there.strip());
+            if here != there || own.len() != their.len() {
+                return false;
+            }
+            left.extend(own.into_iter().zip(their));
+        }
+        true
+    }
+
+    /// Take the nodes this node owns, leaving a thematic break for each.
+    fn strip(&mut self) -> Vec<Node> {
+        let mut list = vec![];
+        self.kind.each_mut(|child| {
+            let bare = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+            list.push(core::mem::replace(child, bare));
+        });
+        list
+    }
+
     /// Move the node's kind onto `left` when it owns nodes, leaving a
     /// thematic break.
     fn shed(&mut self, left: &mut Vec<Kind>) {

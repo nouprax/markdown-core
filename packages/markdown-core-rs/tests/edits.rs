@@ -943,7 +943,7 @@ fn replaced(diff: &EditDiff) -> Vec<(OwnerId, Bounds, Bounds)> {
     diff.tiles
         .iter()
         .filter(|tile| tile.causes.has(Cause::Text))
-        .filter_map(|tile| Some((tile.owner, tile.old?, tile.new?)))
+        .filter_map(|tile| Some((tile.owner, tile.before?, tile.after?)))
         .collect()
 }
 
@@ -951,8 +951,8 @@ fn replaced(diff: &EditDiff) -> Vec<(OwnerId, Bounds, Bounds)> {
 fn inserted(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
     diff.tiles
         .iter()
-        .filter(|tile| tile.old.is_none())
-        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .filter(|tile| tile.before.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
         .collect()
 }
 
@@ -960,8 +960,8 @@ fn inserted(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
 fn removed(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
     diff.tiles
         .iter()
-        .filter(|tile| tile.new.is_none())
-        .filter_map(|tile| Some((tile.owner, tile.old?)))
+        .filter(|tile| tile.after.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.before?)))
         .collect()
 }
 
@@ -969,8 +969,8 @@ fn removed(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
 fn remote(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
     diff.tiles
         .iter()
-        .filter(|tile| !tile.causes.has(Cause::Text) && tile.old.is_some())
-        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .filter(|tile| !tile.causes.has(Cause::Text) && tile.before.is_some())
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
         .collect()
 }
 
@@ -980,7 +980,7 @@ fn held(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
     diff.tiles
         .iter()
         .filter(|tile| tile.causes.has(Cause::Container))
-        .filter_map(|tile| Some((tile.owner, tile.new?)))
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
         .collect()
 }
 

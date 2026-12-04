@@ -63,8 +63,18 @@ pub enum ContainerProps {
     ListItem {
         status: Option<Status>,
     },
+    /// `columns` are the alignments of the columns that the tile has
+    /// cells in: each column of the table, but in a tile that holds no
+    /// whole row of it. A part of one row is in the columns from
+    /// [`ContainerProps::TableRow::column`] on.
     Table {
         columns: Arc<[Flow]>,
+    },
+    /// A row of a table that is in more than one tile: `head` tells the
+    /// head row, and `column` the column of its first cell in the tile.
+    TableRow {
+        head: bool,
+        column: u32,
     },
     CodeBlock {
         info: Option<String>,
@@ -139,20 +149,6 @@ pub(crate) trait ScopeSink {
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
     /// it is to the scope it is in goes to `out`.
     fn push_peer(&mut self, head: Head, items: Vec<Self::Item>, out: &mut Vec<Self::Item>);
-
-    /// The row of a table at `bounds` holds the cells `items`: the row
-    /// goes to `out`, the nodes of its table.
-    fn push_row(&mut self, bounds: Bounds, items: Vec<Self::Item>, out: &mut Vec<Self::Item>);
-}
-
-/// The row of a table at `bounds`, with its `cells`.
-pub(crate) fn row_node(bounds: Bounds, cells: Vec<Node>) -> Node {
-    Node {
-        span: bounds,
-        anchor: None,
-        attributes: Attributes::default(),
-        kind: Kind::TableRow { cells },
-    }
 }
 
 /// The sink that makes the node of each container.
@@ -178,10 +174,6 @@ impl ScopeSink for AstSink {
 
     fn push_peer(&mut self, head: Head, items: Vec<Node>, out: &mut Vec<Node>) {
         push_node(head, items, out);
-    }
-
-    fn push_row(&mut self, bounds: Bounds, cells: Vec<Node>, out: &mut Vec<Node>) {
-        out.push(row_node(bounds, cells));
     }
 }
 
@@ -230,6 +222,7 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
             head: items,
             content: rest,
         },
+        ContainerProps::TableRow { .. } => Kind::TableRow { cells: rest },
         ContainerProps::CodeBlock {
             info,
             language,
@@ -348,6 +341,9 @@ struct Run<'a, I> {
     held: Vec<Held<I>>,
     /// How much of `items` are of the head of the node: the first ones.
     lead: usize,
+    /// The columns that the rows in `items` have cells in, from the first
+    /// to past the last, when it is a table.
+    columns: Option<(usize, usize)>,
 }
 
 impl<'a, I> Run<'a, I> {
@@ -367,7 +363,14 @@ impl<'a, I> Run<'a, I> {
             def: None,
             held: vec![],
             lead: 0,
+            columns: None,
         }
+    }
+
+    /// The rows in `items` have cells in the columns `from..to`.
+    fn span(&mut self, from: usize, to: usize) {
+        let (first, last) = self.columns.unwrap_or((from, to));
+        self.columns = Some((first.min(from), last.max(to)));
     }
 
     /// Widen its share of the stretch.
@@ -651,9 +654,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         };
         match node {
             TileNode::Block(node) => run.items.push(place(*sink, cursor, node, base)),
-            TileNode::ListItem { node, .. } | TileNode::TableRow { node } => {
+            TileNode::ListItem { node, .. } => {
                 run.stretch(base + node.span.start, base + node.span.end);
                 run.items.push(place(*sink, cursor, node, base));
+            }
+            TileNode::TableRow { node } => {
+                run.stretch(base + node.span.start, base + node.span.end);
+                run.items.push(place(*sink, cursor, node, base));
+                run.span(0, usize::MAX);
             }
             TileNode::Definition(node) => {
                 let Kind::Definition {
@@ -712,6 +720,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             TileNode::TableStart { rel_span, head, .. } => {
                 run.items.push(place(*sink, cursor, head, base));
                 run.lead = 1;
+                run.span(0, usize::MAX);
                 *cursor = (*cursor).max(base + rel_span.end);
                 run.stretch(base + rel_span.start, base + rel_span.end);
             }
@@ -865,20 +874,40 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 };
                 self.sink.push_peer(head, level.items, &mut run.items);
             }
-            // A row is in one line, and so in one tile: each stretch has
-            // its cells.
             OpenHead::TableRow { rel_start, columns } => {
                 let start = frame.base + rel_start;
+                // Whether the stretch has each cell of the row.
+                let whole = frame.local && end.is_some();
                 let end = end.unwrap_or_else(|| reader.item_end(frame.open, depth));
+                let head = Head {
+                    shown: ContainerHead {
+                        props: ContainerProps::TableRow {
+                            head: columns.is_some(),
+                            column: frame.index,
+                        },
+                        anchor: None,
+                        attributes: Attributes::default(),
+                        opener: frame.local.then(|| opener(start, 0)),
+                    },
+                    bounds: Bounds::new(start, end.max(start)),
+                    extent,
+                    frame: false,
+                    sealed: false,
+                    literal: None,
+                    lead: 0,
+                    whole,
+                };
                 // The head row is the head of its table.
                 if columns.is_some() {
                     run.lead = 1;
                 }
-                self.sink.push_row(
-                    Bounds::new(start, end.max(start)),
-                    level.items,
-                    &mut run.items,
-                );
+                if whole {
+                    run.span(0, usize::MAX);
+                } else {
+                    let from = frame.index as usize;
+                    run.span(from, from + level.items.len());
+                }
+                self.sink.push_peer(head, level.items, &mut run.items);
             }
             OpenHead::Definition { rel_term, .. } => run.held.push(Held {
                 spot: frame.open,
@@ -1183,6 +1212,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             | TileItem::Open(OpenHead::TableRow { columns: None, .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
+        };
+        let props = match (props, run.columns) {
+            (ContainerProps::Table { columns }, share) => {
+                let (from, to) = share.unwrap_or((0, 0));
+                let (from, to) = (from.min(columns.len()), to.min(columns.len()));
+                ContainerProps::Table {
+                    columns: if to - from == columns.len() {
+                        columns
+                    } else {
+                        columns[from..to].into()
+                    },
+                }
+            }
+            (props, _) => props,
         };
         let head = Head {
             shown: ContainerHead {
@@ -1551,16 +1594,34 @@ impl ScopeSink for PathSink {
             out.append(&mut items);
         }
     }
-
-    fn push_row(&mut self, bounds: Bounds, _: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
-        out.push((bounds.start, false, true));
-    }
 }
 
 impl Reader<'_> {
-    /// What `tile` reads of the containers around it: no node is made.
-    pub(crate) fn around(&self, tile: usize) -> Option<Around> {
-        let pieces = self.tree.tile_pieces(tile)?;
+    /// The pieces of `tile`.
+    pub(crate) fn pieces(&self, tile: usize) -> Option<Range<usize>> {
+        self.tree.tile_pieces(tile)
+    }
+
+    /// The pieces of `tile` that `bounds`, which are in it, have bytes of,
+    /// and the piece at their start when they have none.
+    pub(crate) fn pieces_in(&self, tile: usize, bounds: Bounds) -> Option<Range<usize>> {
+        let all = self.tree.tile_pieces(tile)?;
+        let (from, _) = self.tree.tile_at(all.start)?;
+        let (last, rec) = self.tree.tile_at(all.end - 1)?;
+        let to = last + rec.tile_bytes;
+        if bounds.start < from || bounds.end < bounds.start || to < bounds.end {
+            return None;
+        }
+        let (first, _, _) = self.tree.tile_at_byte(bounds.start.min(to - 1))?;
+        let (last, _, _) = self
+            .tree
+            .tile_at_byte((bounds.end.max(bounds.start + 1) - 1).min(to - 1))?;
+        Some(first..last + 1)
+    }
+
+    /// What the stretch `pieces` of a tile reads of the containers around
+    /// it: no node is made.
+    pub(crate) fn around(&self, pieces: Range<usize>) -> Around {
         let mut sink = PathSink {
             heads: vec![],
             names: vec![],
@@ -1574,10 +1635,10 @@ impl Reader<'_> {
             .map(|(start, _, cut)| (start, cut))
             .collect();
         set_openers(&mut heads, |at| nodes.get(at).map(|(start, _)| *start));
-        Some(Around {
+        Around {
             heads,
             names,
             nodes,
-        })
+        }
     }
 }

@@ -39,8 +39,9 @@ import Testing
         // Offsets are in the session's unit: UTF-16 here, before and after.
         #expect(diff1.textEdits == [expectedEdit])
         #expect(diff1.tiles.count == 1)
-        #expect(diff1.tiles[0].old == Bounds(start: 0, end: 11))
-        #expect(diff1.tiles[0].new == Bounds(start: 0, end: 15))
+        #expect(diff1.tiles[0].before == Bounds(start: 0, end: 11))
+        #expect(diff1.tiles[0].after == Bounds(start: 0, end: 15))
+        #expect(diff1.tiles[0].touched == Bounds(start: 0, end: 15))
         #expect(diff1.tiles[0].causes == [.text, .structure])
 
         // Update `[ref]` URL ("# Rocket Head\n\nSee [ref].\n\n[ref]: " = 34 UTF-16 units).
@@ -52,7 +53,7 @@ import Testing
         // The definition's tile changed; the tile of the link that names it is
         // listed for the reference alone.
         #expect(diff2.tiles.map(\.causes) == [[.reference], [.text, .structure]])
-        #expect(diff2.tiles[0].old == diff2.tiles[0].new)
+        #expect(diff2.tiles[0].before == diff2.tiles[0].after)
 
         let doc = try session.document()
         #expect(try doc == Document.parse(session.text()))
@@ -107,7 +108,7 @@ import Testing
             )
         ])
         #expect(diff1.tiles.count == 1)
-        let itemSpan = try #require(diff1.tiles[0].new)
+        let itemSpan = try #require(diff1.tiles[0].after)
         #expect(itemSpan.end - itemSpan.start < 40)
         #expect(diff1.tiles[0].causes == [.text, .structure])
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
@@ -148,7 +149,7 @@ import Testing
             )
         ])
         #expect(tblDiff1.tiles.count == 1)
-        let rowSpan = try #require(tblDiff1.tiles[0].new)
+        let rowSpan = try #require(tblDiff1.tiles[0].after)
         #expect(rowSpan.end - rowSpan.start < 32)
         #expect(tblDiff1.tiles[0].causes == [.text, .structure])
         #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
@@ -191,7 +192,7 @@ import Testing
         ])
         // A line of a fenced block is a tile, and it alone is listed.
         #expect(codeDiff.tiles.count == 1)
-        let lineSpan = try #require(codeDiff.tiles[0].new)
+        let lineSpan = try #require(codeDiff.tiles[0].after)
         #expect(lineSpan.end - lineSpan.start < 32)
         #expect(codeDiff.tiles[0].causes == [.text, .structure])
         #expect(try codeSession.document() == Document.parse(codeSession.text(), unit: .utf8))

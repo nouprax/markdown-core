@@ -76,17 +76,24 @@ public struct TileDelta: Sendable, Hashable {
     /// The tile's identity, the same before and after the batch.
     public let owner: UInt64
     /// Where the tile was in the base revision; `nil` for an inserted tile.
-    public let old: Bounds?
+    public let before: Bounds?
     /// Where the tile is in the new revision; `nil` for a removed tile.
-    public let new: Bounds?
+    public let after: Bounds?
+    /// The part of `after` that does not read as it did, which
+    /// ``Snapshot/nodes(inTile:around:)`` and
+    /// ``Snapshot/tokens(inTile:around:)`` read alone: what the tile holds
+    /// before it and after it reads as it did, but for where it is. `nil`
+    /// for a removed tile.
+    public let touched: Bounds?
     /// Every cause that holds for the tile.
     public let causes: Causes
 
     /// Creates a tile delta value.
-    public init(owner: UInt64, old: Bounds?, new: Bounds?, causes: Causes) {
+    public init(owner: UInt64, before: Bounds?, after: Bounds?, touched: Bounds?, causes: Causes) {
         self.owner = owner
-        self.old = old
-        self.new = new
+        self.before = before
+        self.after = after
+        self.touched = touched
         self.causes = causes
     }
 }
@@ -342,9 +349,12 @@ struct SessionWire {
         tiles.reserveCapacity(tileCount)
         for _ in 0..<tileCount {
             let owner = u64()
-            let old = flag() ? bounds() : nil
-            let new = flag() ? bounds() : nil
-            tiles.append(TileDelta(owner: owner, old: old, new: new, causes: Causes(rawValue: byte())))
+            let before = flag() ? bounds() : nil
+            let here = flag()
+            let after = here ? bounds() : nil
+            let touched = here ? bounds() : nil
+            let causes = Causes(rawValue: byte())
+            tiles.append(TileDelta(owner: owner, before: before, after: after, touched: touched, causes: causes))
         }
         return EditDiff(
             baseRevision: baseRevision,
