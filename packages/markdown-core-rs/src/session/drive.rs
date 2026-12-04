@@ -72,6 +72,12 @@ pub enum ContainerProps {
         closed: bool,
     },
     FormulaBlock,
+    /// A paragraph whose lines are in more than one tile.
+    Paragraph,
+    /// A heading that an underline makes of such lines.
+    Heading {
+        level: u8,
+    },
     Footnote {
         label: Option<String>,
     },
@@ -192,6 +198,11 @@ impl ScopeSink for AstSink {
                     .trim_matches(BLOCK_WHITESPACE)
                     .to_string(),
             },
+            ContainerProps::Paragraph => Kind::Paragraph { content: rest },
+            ContainerProps::Heading { level } => Kind::Heading {
+                level,
+                content: rest,
+            },
             ContainerProps::Footnote { label } => Kind::Footnote {
                 label,
                 content: rest,
@@ -277,6 +288,8 @@ struct Run<'a, I> {
     anchor: Option<String>,
     /// The lines of it in the stretch, when it is a fenced block.
     literal: Option<String>,
+    /// The last lines of it in the stretch, when it is a paragraph.
+    tail: Option<&'a Node>,
     def: Option<Def>,
     held: Vec<Held<I>>,
 }
@@ -293,6 +306,7 @@ impl<'a, I> Run<'a, I> {
             extent: None,
             anchor: None,
             literal: None,
+            tail: None,
             def: None,
             held: vec![],
         }
@@ -561,7 +575,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     /// A complete item of the innermost scope: `starts` tells whether it
     /// is the first of its run.
     #[allow(clippy::too_many_lines)]
-    fn node(&mut self, spot: Spot, base: usize, node: &TileNode, starts: bool) {
+    fn node(&mut self, spot: Spot, base: usize, node: &'a TileNode, starts: bool) {
         let Self {
             levels,
             cursor,
@@ -665,6 +679,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     .push_str(literal);
                 *cursor = (*cursor).max(end);
                 run.stretch(start, end);
+            }
+            TileNode::Prose { node, .. } => {
+                // Each line ends with the node of its line ending: no
+                // node of the paragraph has lines in two tiles.
+                let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
+                else {
+                    return;
+                };
+                for inner in content {
+                    run.items.push(place(*sink, cursor, inner, base));
+                }
+                *cursor = (*cursor).max(base + node.span.end);
+                run.stretch(base + node.span.start, base + node.span.end);
+                run.tail = Some(node);
             }
             TileNode::AnchorLine {
                 rel_id_span,
@@ -838,6 +866,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     bounds: Bounds::new(start, end.max(start)),
                     scope: *scope,
                     open: false,
+                    tail: None,
                     anchor: run.anchor.take(),
                 })
             }),
@@ -1021,6 +1050,23 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     )
                 }
             }
+            TileItem::Node(TileNode::Prose { .. }) => {
+                // The last lines tell what the lines make.
+                let Some(tail) = whole.tail.or(run.tail) else {
+                    return;
+                };
+                let props = match &tail.kind {
+                    Kind::Heading { level, .. } => ContainerProps::Heading { level: *level },
+                    _ => ContainerProps::Paragraph,
+                };
+                (
+                    props,
+                    tail.anchor.clone(),
+                    tail.attributes.clone(),
+                    false,
+                    0,
+                )
+            }
             TileItem::Node(TileNode::CodeFencedPiece { .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
@@ -1095,6 +1141,8 @@ pub(crate) struct Whole<'a> {
     pub scope: ScopeStats,
     /// Whether the last of them is open where the tiles run out.
     pub open: bool,
+    /// The last of them, when they are lines of a paragraph.
+    pub tail: Option<&'a Node>,
     /// The identifier that a block identifier line after them gives.
     pub anchor: Option<String>,
 }
@@ -1214,9 +1262,19 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
+        let tail = match item {
+            TileItem::Node(TileNode::Prose { .. }) => self
+                .before(run.cut.tile, run.cut.item, depth)
+                .and_then(|last| match self.item(last)?.1 {
+                    TileItem::Node(TileNode::Prose { node, .. }) => Some(node),
+                    _ => None,
+                }),
+            _ => None,
+        };
         let whole = Whole {
             first,
             item,
+            tail,
             bounds: Bounds::new(start, end.max(start)),
             scope,
             open,

@@ -83,9 +83,9 @@ pub enum FlowState {
     },
     /// Open fenced code or fenced formula block.
     Fence(crate::construct::raw_flow::Fence),
-    /// A paragraph ended at the border with no blank line after it: what
-    /// starts after the border is read as what interrupts that paragraph.
-    Interrupt,
+    /// Content is open at the border: the line after the border goes on
+    /// with its paragraph, or is read as what interrupts it.
+    Paragraph,
 }
 
 /// How to handle a byte.
@@ -276,6 +276,125 @@ struct Spot {
     line_start: Point,
 }
 
+/// The loose ends of a text: what in it text after it could close, and
+/// what in it text before it could have opened.
+///
+/// Each is a set of sorts of markers, one bit per sort. A text whose
+/// `offers` meet none of the `shows` of the text after it, and that does
+/// not read on, reads the same with that text after it: nothing of the
+/// two pairs up.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpanEnds {
+    /// The markers that could open, and found no partner here.
+    pub offers: u32,
+    /// The markers that could close, and found no partner here.
+    pub shows: u32,
+}
+
+impl SpanEnds {
+    /// A label start that no `]` followed, or a `]` with no start.
+    pub const LABEL: u32 = 1 << 6;
+    /// A construct that a byte refuses read up to the end of the text:
+    /// what it is turns on the text after, whatever that is.
+    pub const MORE: u32 = 1 << 7;
+    /// A citation key that ends the text, or a bracket that starts it:
+    /// the bracket after a key is its suffix.
+    pub const KEY: u32 = 1 << 24;
+    /// How many sorts of runs of backticks there are: a run of this
+    /// size or more is one sort.
+    const TICKS: usize = 16;
+    /// What a construct that the end of the text stopped waits for, and
+    /// the text that holds one: `>`, `)`, `]`, `}`, `$`, `%`, and a quote.
+    const CHEVRON: u32 = 1 << 25;
+    const PAREN: u32 = 1 << 26;
+    const SQUARE: u32 = 1 << 27;
+    const BRACE: u32 = 1 << 28;
+    const DOLLAR: u32 = 1 << 29;
+    const PERCENT: u32 = 1 << 30;
+    const QUOTE: u32 = 1 << 31;
+
+    /// The sort of the attention marker `byte`.
+    #[must_use]
+    pub fn attention(byte: u8) -> u32 {
+        match byte {
+            b'*' => 1,
+            b'_' => 1 << 1,
+            b'~' => 1 << 2,
+            b'^' => 1 << 3,
+            b'=' => 1 << 4,
+            _ => 1 << 5,
+        }
+    }
+
+    /// The sort of a run of `size` backticks.
+    #[must_use]
+    pub fn ticks(size: usize) -> u32 {
+        1 << (8 + size.clamp(1, Self::TICKS) - 1)
+    }
+
+    /// What a construct that starts at `byte`, and that the end of the
+    /// text stopped, waits for: each construct that starts there ends in
+    /// one of these bytes, so text with none of them leaves it as it is.
+    /// One that starts at another byte reads on, whatever comes. Code
+    /// waits for a run of its size, which its marker tells.
+    #[must_use]
+    pub fn waits(byte: u8) -> u32 {
+        match byte {
+            b'`' => 0,
+            b'<' => Self::CHEVRON,
+            b'(' => Self::PAREN,
+            b'[' | b'^' => Self::SQUARE,
+            b'{' | b'@' => Self::BRACE,
+            b'$' => Self::DOLLAR,
+            b'%' => Self::PERCENT,
+            b'"' | b'\'' => Self::QUOTE,
+            b']' | b'!' => Self::PAREN | Self::SQUARE | Self::BRACE,
+            b':' => Self::SQUARE | Self::BRACE,
+            b'\\' => Self::PAREN | Self::SQUARE,
+            _ => Self::MORE,
+        }
+    }
+
+    /// What the bytes of a text show, whatever they are read as: each run
+    /// of backticks could close code that a run of its size opened before,
+    /// and each byte that ends a construct could end one that waits.
+    #[must_use]
+    pub fn lexical(bytes: &[u8]) -> u32 {
+        let mut shows = 0;
+        let mut size = 0;
+        for byte in bytes.iter().copied().chain([0]) {
+            if byte == b'`' {
+                size += 1;
+                continue;
+            }
+            if size > 0 {
+                shows |= Self::ticks(size);
+                size = 0;
+            }
+            shows |= match byte {
+                b'>' => Self::CHEVRON,
+                b')' => Self::PAREN,
+                b']' => Self::SQUARE,
+                b'}' => Self::BRACE,
+                b'$' => Self::DOLLAR,
+                b'%' => Self::PERCENT,
+                b'"' | b'\'' => Self::QUOTE,
+                _ => 0,
+            };
+        }
+        shows
+    }
+
+    /// The ends of this text and of `other`, a text of its own.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            offers: self.offers | other.offers,
+            shows: self.shows | other.shows,
+        }
+    }
+}
+
 /// Whether a construct that did not form could still have: the one rule
 /// that tells an unclosed marker from literal text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -461,6 +580,8 @@ pub struct Tokenizer<'a> {
     pub marks: BTreeMap<usize, (usize, Name)>,
     /// The construct tried last, at the furthest start, that did not form.
     pub missed: Option<Missed>,
+    /// The loose ends of the text read so far.
+    pub ends: SpanEnds,
     /// Set by a construct whose `State::Nok` is passed on now: the input
     /// ended where it could still form. Else a byte refused it.
     miss: Option<Miss>,
@@ -497,6 +618,9 @@ pub struct Tokenizer<'a> {
     pub cell: bool,
     /// Multi-line flow construct open across line or tile borders.
     pub flow: FlowState,
+    /// Whether the content at the end of the tile goes on after it: its
+    /// last line ending is in it, as the line endings before are.
+    pub runs_on: bool,
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
@@ -542,6 +666,7 @@ impl<'a> Tokenizer<'a> {
             lookups: 0,
             marks: BTreeMap::new(),
             missed: None,
+            ends: SpanEnds::default(),
             miss: None,
             map: EditMap::new(),
             barren: BTreeMap::new(),
@@ -558,6 +683,7 @@ impl<'a> Tokenizer<'a> {
             mark: 0,
             cell: false,
             flow: FlowState::Idle,
+            runs_on: false,
             resolvers: vec![],
         }
     }
@@ -667,11 +793,30 @@ impl<'a> Tokenizer<'a> {
         // A marker is punctuation: a construct that starts at a letter
         // (a literal autolink) and does not form leaves the letter.
         let mark = self.parse_state.bytes[at].is_ascii_punctuation();
-        self.marks.remove(&at).or_else(|| {
+        let found = self.marks.remove(&at).or_else(|| {
             self.missed
                 .filter(|missed| mark && missed.start == at)
                 .map(|missed| missed.marker())
-        })
+        });
+        // What the end of the text stopped is a loose end of it: code
+        // waits for a run of its size, and nothing else refuses it; what
+        // else was stopped reads on. A `]` with no start could close.
+        match found {
+            Some((_, Name::MarkerUnclosed | Name::MarkerUnclosedInner)) => {
+                let ticks = self.parse_state.bytes[at..]
+                    .iter()
+                    .take_while(|byte| **byte == b'`')
+                    .count();
+                self.ends.offers |= if ticks > 0 {
+                    SpanEnds::ticks(ticks)
+                } else {
+                    SpanEnds::waits(self.parse_state.bytes[at])
+                };
+            }
+            Some((_, Name::MarkerUnmatched)) => self.ends.shows |= SpanEnds::LABEL,
+            _ => {}
+        }
+        found
     }
 
     /// Whether a recorded marker starts here.
@@ -752,6 +897,17 @@ impl<'a> Tokenizer<'a> {
         let miss = self.miss.unwrap_or(Miss::Refused {
             at: self.point.index,
         });
+        // What the end of the text stopped is a loose end, whatever it is
+        // read as here: it waits for what ends the construct that it is a
+        // part of, the outermost one that is tried.
+        if miss == Miss::Exhausted {
+            let outer = self
+                .attempts
+                .iter()
+                .find_map(|attempt| attempt.spot.as_ref())
+                .map_or(start, |spot| spot.point.index);
+            self.ends.offers |= SpanEnds::waits(self.parse_state.bytes[outer]);
+        }
         let new = Missed {
             start,
             opener,
@@ -1104,12 +1260,14 @@ impl<'a> Tokenizer<'a> {
         let mut value = Subresult {
             done: false,
             definitions: core::mem::take(&mut self.definitions),
+            unsettled: false,
         };
         let resolvers = self.resolvers.split_off(0);
         let mut index = 0;
         while index < resolvers.len() {
             if let Some(mut result) = call_resolve(self, resolvers[index]) {
                 value.definitions.append(&mut result.definitions);
+                value.unsettled |= result.unsettled;
             }
             index += 1;
         }
@@ -1130,6 +1288,7 @@ impl<'a> Tokenizer<'a> {
             Subresult {
                 done: false,
                 definitions: core::mem::take(&mut self.definitions),
+                unsettled: false,
             }
         }
     }

@@ -123,7 +123,8 @@ extension WireDecoder {
     /// The fields of a container that are not nodes, as its node's record
     /// writes them.
     private mutating func props() -> ContainerProps {
-        switch u8() {
+        let tag = u8()
+        switch tag {
         case 0:
             let variant = optional { $0.text() }
             return .callout(variant: variant, collapsed: optional { $0.bool() })
@@ -139,13 +140,22 @@ extension WireDecoder {
             let language = optional { $0.text() }
             let fenced = bool()
             return .codeBlock(info: info, language: language, fenced: fenced, closed: bool())
+        default: return plainProps(tag)
+        }
+    }
+
+    /// The fields of a container whose tag is after that of a code block.
+    private mutating func plainProps(_ tag: UInt8) -> ContainerProps {
+        switch tag {
         case 5: return .formulaBlock
         case 6: return .footnote(label: optional { $0.text() })
         case 7: return .directiveBlock(name: text())
         case 8: return .definitionList
-        default:
+        case 9:
             let compact = bool()
             return .definition(compact: compact, bodyIndex: count())
+        case 10: return .paragraph
+        default: return .heading(level: Int(u8()))
         }
     }
 }

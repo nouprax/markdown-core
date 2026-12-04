@@ -36,6 +36,8 @@ fn head_name(props: &ContainerProps) -> &'static str {
         ContainerProps::Directive { .. } => "DirectiveBlock",
         ContainerProps::DefinitionList => "DefinitionList",
         ContainerProps::Definition { .. } => "Definition",
+        ContainerProps::Paragraph => "Paragraph",
+        ContainerProps::Heading { .. } => "Heading",
     }
 }
 
@@ -88,7 +90,9 @@ fn same(head: &ContainerHead, node: &Node) -> bool {
             },
         ) => info == one && language == two && fenced == three && closed == four,
         (ContainerProps::FormulaBlock, Kind::FormulaBlock { .. })
-        | (ContainerProps::DefinitionList, Kind::DefinitionList { .. }) => true,
+        | (ContainerProps::DefinitionList, Kind::DefinitionList { .. })
+        | (ContainerProps::Paragraph, Kind::Paragraph { .. }) => true,
+        (ContainerProps::Heading { level }, Kind::Heading { level: other, .. }) => level == other,
         (ContainerProps::Footnote { label }, Kind::Footnote { label: other, .. }) => label == other,
         (ContainerProps::Directive { name }, Kind::DirectiveBlock { name: other, .. }) => {
             name == other

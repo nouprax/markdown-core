@@ -140,10 +140,12 @@ pub fn prepare_tile(
         tokenizer.point.clone(),
         tokenizer.parse_state,
     ));
-    if flow == crate::tokenizer::FlowState::Interrupt {
+    child.flow = flow;
+    // Content is open where the tile starts: a line goes on with it, as a
+    // lax line does, or interrupts it.
+    if flow == crate::tokenizer::FlowState::Paragraph {
         child.interrupt = true;
-    } else {
-        child.flow = flow;
+        tokenizer.document.open = true;
     }
     if let crate::tokenizer::FlowState::Fence(fence) = flow {
         child.concrete = true;
@@ -459,7 +461,9 @@ pub fn finish_cut_tile(
     tokenizer: &mut Tokenizer,
     keep_stack_len: usize,
     keep_flow_open: bool,
+    runs_on: bool,
 ) -> Subresult {
+    tokenizer.runs_on = runs_on;
     {
         let child = tokenizer.document.child.as_mut().unwrap();
         if !keep_flow_open {

@@ -15,7 +15,7 @@ use crate::ast::{
 use crate::construct::html_flow;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
-use crate::tokenizer::{Container, FlowState};
+use crate::tokenizer::{Container, FlowState, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -2620,6 +2620,21 @@ pub(crate) fn compile_tile_items(
         None
     };
 
+    let resumed_prose_enter = if input.entry_flow == FlowState::Paragraph {
+        let (from, to) = if d_in == 0 {
+            (0usize, input.events.len())
+        } else {
+            (d_in, compiler.exits[d_in - 1])
+        };
+        compiler
+            .children(from, to)
+            .into_iter()
+            .find(|&ch| !between(compiler.name(ch)))
+            .filter(|&ch| matches!(compiler.name(ch), Name::Paragraph | Name::HeadingSetext))
+    } else {
+        None
+    };
+
     let open_code_enter = if matches!(input.exit_flow, FlowState::Fence(_)) {
         compiler
             .children(cur_from, cur_to)
@@ -2900,7 +2915,28 @@ pub(crate) fn compile_tile_items(
                             ));
                         }
                     } else if let Some(node) = compiler.block(ch) {
-                        out.push(TileItem::Node(TileNode::Block(node)));
+                        // Lines of a paragraph with lines in other tiles:
+                        // the first block here when content was open where
+                        // the tile starts, and a paragraph that holds the
+                        // line ending at its end, which goes on.
+                        let resumed = resumed_prose_enter == Some(ch);
+                        let open = input.exit_flow == FlowState::Paragraph
+                            && ch_name == Name::Paragraph
+                            && compiler
+                                .end(ch)
+                                .checked_sub(1)
+                                .and_then(|at| compiler.bytes.get(at))
+                                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'));
+                        if resumed || open {
+                            out.push(TileItem::Node(TileNode::Prose {
+                                node,
+                                resumed,
+                                open,
+                                ends: SpanEnds::default(),
+                            }));
+                        } else {
+                            out.push(TileItem::Node(TileNode::Block(node)));
+                        }
                     }
                 }
             }

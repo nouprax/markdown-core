@@ -3,8 +3,8 @@
 //! A scope is the content of one container, or of the document: its peers
 //! are the items right in it. Peers side by side make one node when they
 //! fuse: the items of a list, the definitions of a definition list, the rows
-//! of a table, the pieces of a fenced block, a block and the identifier line
-//! after it. [`peer_fuses`] is the one rule for that, at each depth.
+//! of a table, the pieces of a fenced block, the lines of a paragraph, a
+//! block and the identifier line after it. [`peer_fuses`] is the one rule for that, at each depth.
 //!
 //! A stretch of items goes down to a least depth and up from it.
 //! [`ScopeStats`] sums up the peers a stretch has at that depth, so that two
@@ -31,6 +31,8 @@ pub enum RightBorder {
     Table,
     /// A fenced block that takes lines.
     Fence,
+    /// A paragraph that takes lines.
+    Paragraph,
 }
 
 /// What a peer is to the peer before it.
@@ -51,6 +53,8 @@ pub enum LeftBorder {
     TableRow,
     /// Lines of a fenced block.
     FencePiece,
+    /// Lines of a paragraph.
+    ParagraphPiece,
     /// A block identifier line under `quotes` quote markers. `blank` tells
     /// whether a blank line is before it: its tile tells, or else the end
     /// of the tile before, once that is in the stretch.
@@ -87,7 +91,8 @@ pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
         (RightBorder::List { marker: one }, LeftBorder::List { marker: other }) => one == other,
         (RightBorder::Defs, LeftBorder::DefTerm | LeftBorder::DefBody)
         | (RightBorder::Table, LeftBorder::TableRow)
-        | (RightBorder::Fence, LeftBorder::FencePiece) => true,
+        | (RightBorder::Fence, LeftBorder::FencePiece)
+        | (RightBorder::Paragraph, LeftBorder::ParagraphPiece) => true,
         (
             RightBorder::Plain {
                 accepts_anchor: true,
@@ -144,6 +149,35 @@ impl DefRun {
     }
 }
 
+/// The loose ends of the lines of paragraphs that a stretch of peers
+/// shares with the peers around it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpanRun {
+    /// What the lines here show of the paragraph that has lines before
+    /// the stretch.
+    pub lead: u32,
+    /// Each peer here is lines of that paragraph.
+    pub lead_whole: bool,
+    /// What the lines here offer of the paragraph that has lines after
+    /// the stretch.
+    pub tail: u32,
+    /// Each peer here is lines of that paragraph.
+    pub tail_whole: bool,
+}
+
+impl SpanRun {
+    /// The peers of `self` and then those of `next`.
+    #[must_use]
+    pub fn then(self, next: Self) -> Self {
+        Self {
+            lead: self.lead | if self.lead_whole { next.lead } else { 0 },
+            lead_whole: self.lead_whole && next.lead_whole,
+            tail: next.tail | if next.tail_whole { self.tail } else { 0 },
+            tail_whole: self.tail_whole && next.tail_whole,
+        }
+    }
+}
+
 /// The peers a stretch of items has in its least deep scope.
 ///
 /// Offsets are from the start of the first tile of the stretch. The fields
@@ -173,6 +207,9 @@ pub struct ScopeStats {
     pub loose: bool,
     /// The last list item that closed here left a blank line after it.
     pub tail_blank: bool,
+    /// The list item that is open where the stretch starts closed here,
+    /// before the peers that start here, and left a blank line after it.
+    pub lead_blank: bool,
     /// The content lines here of the list item that is open where the
     /// stretch starts.
     pub lead_body: BodyRun,
@@ -185,6 +222,8 @@ pub struct ScopeStats {
     pub sealed: bool,
     /// The peers that start here, as a definition list sorts them.
     pub defs: DefRun,
+    /// The loose ends of the lines of paragraphs here.
+    pub span: SpanRun,
 }
 
 impl ScopeStats {
@@ -364,6 +403,27 @@ impl ScopeStats {
                 out.last = if *finishes { plain } else { RightBorder::Fence };
                 out.end = *rel_end;
                 out.sealed = *fence_closed;
+            }
+            TileNode::Prose {
+                node,
+                resumed,
+                open,
+                ends,
+                ..
+            } => {
+                out.span = SpanRun {
+                    lead: if *resumed { ends.shows } else { 0 },
+                    lead_whole: *resumed,
+                    tail: if *open { ends.offers } else { 0 },
+                    tail_whole: *open,
+                };
+                out.first = if *resumed {
+                    LeftBorder::ParagraphPiece
+                } else {
+                    LeftBorder::Plain
+                };
+                out.last = if *open { RightBorder::Paragraph } else { plain };
+                out.end = Some(node.span.end);
             }
             TileNode::AnchorLine {
                 rel_line_span,
@@ -597,11 +657,21 @@ impl TileStats {
             anchored: left.anchored || next.anchored || anchors,
             loose: left.loose || next.loose,
             tail_blank: left.tail_blank,
+            lead_blank: if left.has_peers() {
+                left.lead_blank
+            } else {
+                left.tail_blank
+            },
             lead_body: left.lead_body,
             tail_body: next.tail_body,
             outer_body: left.outer_body.then(next.outer_body),
             sealed: left.sealed || next.sealed,
             defs: left.defs.combine(next.defs),
+            span: match (left.has_peers(), next.has_peers()) {
+                (false, _) => next.span,
+                (_, false) => left.span,
+                _ => left.span.then(next.span),
+            },
         };
         if !left.has_peers() {
             out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
@@ -622,6 +692,11 @@ impl TileStats {
             }
             scope.end_leads = false;
             scope.loose |= left.tail_body.then(next.lead_body).loose;
+            // A blank line after the list item that `right` closes first
+            // and before the next one of its list.
+            scope.loose |=
+                fused && next.lead_blank && matches!(next.first, LeftBorder::List { .. });
+            scope.lead_blank = left.lead_blank;
             scope.tail_blank = next.tail_blank;
         } else {
             if next_end.is_some() {

@@ -14,7 +14,7 @@ use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{BodyRun, TileStats};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Container, FlowState};
+use crate::tokenizer::{Container, FlowState, SpanEnds};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -211,6 +211,19 @@ pub enum TileNode {
         quotes_before: u16,
         local_blank_before: Option<bool>,
     },
+    /// Lines of a paragraph that has lines in other tiles: `node` is the
+    /// paragraph of these lines alone, or the heading when an underline
+    /// ends them. `resumed` tells that its content started before the
+    /// tile, and `open` that lines of it are after. `ends` are the loose
+    /// ends of the lines: what ties them to the lines in other tiles. They
+    /// are those of the lines read as one and, in a tile that unites lines
+    /// ([`TileRecord::united`]), those of each line read alone.
+    Prose {
+        node: Node,
+        resumed: bool,
+        open: bool,
+        ends: SpanEnds,
+    },
 }
 
 /// Closing span metadata of an open container that exits in this tile.
@@ -260,6 +273,8 @@ pub struct InlineData {
     pub(crate) custom_tokens: Vec<(usize, usize, String, bool)>,
     /// All normalized `DefKey`s probed (both hits and misses) while resolving this host.
     pub probed_defs: Vec<DefKey>,
+    /// The loose ends of the text of this host.
+    pub(crate) ends: SpanEnds,
 }
 
 /// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
@@ -302,6 +317,10 @@ pub struct TileRecord {
     pub rel_metadata: Option<Arc<Node>>,
     /// Bracketed tile-relative AST operations (`Node`, `Open`, `ItemStep`, `Close`).
     pub rel_items: Arc<Vec<TileItem>>,
+    /// The loose ends of the lines of a paragraph that the tile unites,
+    /// each read alone: lines that such ends tie, which would each be a
+    /// tile otherwise. A tile that holds the whole paragraph has them too.
+    pub united: Option<SpanEnds>,
     /// Cached single-tile summary.
     pub cached_stats: TileStats,
 }
@@ -520,7 +539,8 @@ impl TileItem {
                 TileNode::Block(node)
                 | TileNode::Definition(node)
                 | TileNode::ListItem { node, .. }
-                | TileNode::TableRow { node },
+                | TileNode::TableRow { node }
+                | TileNode::Prose { node, .. },
             ) => Some(node.span.start),
             TileItem::Node(
                 TileNode::TableStart { rel_span, .. } | TileNode::CodeFencedStart { rel_span, .. },
@@ -1317,8 +1337,13 @@ pub(crate) fn anchor_text(id: &str, name: Bounds, line: Bounds) -> Node {
 struct Mark(u64);
 
 impl Mark {
+    /// Each bit of `word` reaches each bit of the sum: two words that
+    /// differ in turn do not cancel.
     fn word(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+        let mut sum = (self.0 ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        sum ^= sum >> 29;
+        sum = sum.wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.0 = sum ^ (sum >> 32);
     }
 
     fn size(&mut self, size: usize) {
@@ -1762,10 +1787,11 @@ fn own_mark(rec: &TileRecord) -> u64 {
     let mut mark = Mark(0xCBF2_9CE4_8422_2325);
     mark.size(rec.tile_bytes);
     mark.nodes(rec.rel_metadata.as_deref());
-    mark.size(rec.rel_items.len());
     for item in rec.rel_items.iter() {
         match item {
-            TileItem::ItemStep { .. } => mark.word(1),
+            // A step of an item tells how its list is spaced, which is a
+            // field of the list: the tile reads the same with it.
+            TileItem::ItemStep { .. } => {}
             TileItem::Node(TileNode::Block(node)) => {
                 mark.word(2);
                 mark.nodes([node]);
@@ -1773,6 +1799,12 @@ fn own_mark(rec: &TileRecord) -> u64 {
             TileItem::Node(TileNode::ListItem { node, .. }) => {
                 mark.word(3);
                 mark.nodes([node]);
+            }
+            // The block whose lines these are is a container around
+            // the tile: what the tile holds is its content.
+            TileItem::Node(TileNode::Prose { node, .. }) => {
+                mark.word(13);
+                mark.nodes(node.owned());
             }
             TileItem::Node(TileNode::Definition(node)) => {
                 mark.word(4);
@@ -1862,16 +1894,9 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
-            TileItem::Close(tail) => {
-                mark.word(17);
-                mark.size(match tail {
-                    CloseTail::Callout { rel_end }
-                    | CloseTail::Directive { rel_end, .. }
-                    | CloseTail::Footnote { rel_end }
-                    | CloseTail::DefBody { rel_end } => *rel_end,
-                    CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
-                });
-            }
+            // Where a container ends in the tile is of the containers
+            // around it: the walk tells.
+            TileItem::Close(_) => {}
         }
     }
     mark.leaves(&rec.leaves(0));

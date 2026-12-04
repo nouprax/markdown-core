@@ -417,6 +417,19 @@ sealed interface com.nouprax.markdown.core/ContainerProps { // com.nouprax.markd
         final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Footnote.toString|toString(){}[0]
     }
 
+    final class Heading : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Heading|null[0]
+        constructor <init>(kotlin/Int) // com.nouprax.markdown.core/ContainerProps.Heading.<init>|<init>(kotlin.Int){}[0]
+
+        final val level // com.nouprax.markdown.core/ContainerProps.Heading.level|{}level[0]
+            final fun <get-level>(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.level.<get-level>|<get-level>(){}[0]
+
+        final fun component1(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.component1|component1(){}[0]
+        final fun copy(kotlin/Int = ...): com.nouprax.markdown.core/ContainerProps.Heading // com.nouprax.markdown.core/ContainerProps.Heading.copy|copy(kotlin.Int){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Heading.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Heading.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Heading.toString|toString(){}[0]
+    }
+
     final class List : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.List|null[0]
         constructor <init>(com.nouprax.markdown.core/ListFlavor, kotlin/Long?, com.nouprax.markdown.core/OrderedListDelimiter?, kotlin/Boolean) // com.nouprax.markdown.core/ContainerProps.List.<init>|<init>(com.nouprax.markdown.core.ListFlavor;kotlin.Long?;com.nouprax.markdown.core.OrderedListDelimiter?;kotlin.Boolean){}[0]
 
@@ -475,6 +488,12 @@ sealed interface com.nouprax.markdown.core/ContainerProps { // com.nouprax.markd
         final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.FormulaBlock.equals|equals(kotlin.Any?){}[0]
         final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.FormulaBlock.hashCode|hashCode(){}[0]
         final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.FormulaBlock.toString|toString(){}[0]
+    }
+
+    final object Paragraph : com.nouprax.markdown.core/ContainerProps { // com.nouprax.markdown.core/ContainerProps.Paragraph|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerProps.Paragraph.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerProps.Paragraph.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerProps.Paragraph.toString|toString(){}[0]
     }
 }
 

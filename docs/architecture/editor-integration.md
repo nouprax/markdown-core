@@ -338,6 +338,8 @@ pub enum ContainerProps {
     Directive { name: String },
     DefinitionList,
     Definition { compact: bool, body_index: u32 },
+    Paragraph,
+    Heading { level: u8 },
 }
 
 impl Snapshot {
@@ -359,6 +361,16 @@ equals the canonical `CodeBlock::literal`, and trimming outer block whitespace
 multi-line leaves (`CodeIndented`, `HtmlBlock`, block `Comment`, `Metadata`
 frontmatter) remain complete `Node`s in `TileNodes::nodes` of their single
 tile.
+
+A paragraph, and a setext heading, of more than one line is split the same
+way: one tile per line, or per group of lines that an inline construct could
+span (`incremental-engine.md` §3.2.1 and §3.3). In the tile reading it is the
+innermost `ContainerHead` (`Paragraph`, or `Heading` with its `level`), whose
+`anchor` and `attributes` are those of the whole node, and `nodes` holds the
+inline nodes of the tile's lines, each line ending included as the `SoftBreak`
+or `LineBreak` that it is. Putting the `nodes` of its tiles side to side gives
+the canonical node's content. A paragraph of one tile stays a complete `Node`
+in `nodes`.
 
 When a tile opens a container (`opener.is_some()`), any inline or row subtrees
 owned by the opener's named header slot (`Callout::title`,
@@ -402,10 +414,11 @@ definition list or a fenced block; and closes containers. The cutter ends a
 tile before the first item that would leave that chain
 (`session::tree::chain_break`), at the line that item starts on. A definition
 is its term with its first body, and each further body is a peer of it
-(`PeerDefBody`), so a tile holds one body. Where such a cut ends a paragraph
-with no blank line after it, the next tile starts in
-`FlowState::Interrupt`: what starts there is read as it is read after that
-paragraph, which it interrupts.
+(`PeerDefBody`), so a tile holds one body. Lines of a paragraph that goes on
+in another tile are one item (`TileNode::Prose`) and are alone in their
+scope of the tile. Where a cut leaves content open, with no blank line after
+it, the next tile starts in `FlowState::Paragraph`: its first line is read
+as a line of that content, or as what interrupts it.
 
 `OwnerId → OrderKey` lives in L3 as a persistent map updated only for created
 and removed owners, so `tile_index_of` is `O(log B)`.
@@ -750,9 +763,9 @@ middle and end, and inside the deepest container.
   `container_bounds`, `partner_of`) pass `check-rust-sublinear.mjs`
   (≤ 1.5× instructions at `4N`) in every shape.
 - A2.3a `tile_nodes` and `tile_tokens` are output-sensitive: in shapes where the
-  tile size is fixed and `N` grows (paragraphs, lists, tables, fenced code,
-  fenced formulas, …) they pass the sublinear gate; in `long-paragraph`,
-  `wide-table` and unsplit `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
+  tile size is fixed and `N` grows (paragraphs, lines of a long paragraph,
+  lists, tables, fenced code, fenced formulas, …) they pass the sublinear
+  gate; in `wide-table` and unsplit `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
   `Comment`, `Metadata`), where one tile grows with `N`, instructions per
   output byte stay within 1.5× at `4N` (the linear harness of
   `check-rust-linear.mjs`). A bounded-slice query over part of one huge inline
@@ -769,14 +782,17 @@ middle and end, and inside the deepest container.
 - A3.2 At every prefix of an inline script: incremental equals fresh parse;
   every typed marker byte is `Delimiter` with a state from §3.1 or `Literal`
   by the §3.1 rule, never `Content`; `EditDiff::tiles` holds only the host's
-  tile (plus `Reference` tiles when the script itself adds a definition).
+  tile (plus `Reference` tiles when the script itself adds a definition, and
+  the lines of the host's paragraph that the tile takes in while a marker is
+  a loose end, or lets go once it is closed: §9, risk 1).
 - A3.2a Rejection at the last byte is `Literal`, not `Unclosed`: `[x](u "t"x`,
   ``a `` `x` `` at host end, `**a**` followed by a closer-only run, and each
   construct's equivalent are in the scripts.
 - A3.3 A table of expected states per prefix (`specs/editor/mark-states.json`)
   covers each script once, so the states are reviewed, not just consistent.
 - A3.4 Per-keystroke instructions pass the sublinear gate in every shape,
-  including `long-paragraph` and `wide-table` (see §9, risk 1).
+  including `long-paragraph`; `wide-table` is exempt until a row can be cut
+  (see §9, risk 1).
 
 ### 7.5 R4 non-local
 
@@ -869,18 +885,24 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted readers | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
-`examples/sublinear.rs`; they remain exempt from A3.4 until risk 1 is
-resolved.
+`examples/sublinear.rs`; `long-paragraph` is gated by A3.4, and `wide-table`
+remains exempt until risk 1 is resolved.
 
 ## 9. Risks and open items
 
-1. **Inline locality inside one host.** A host is reparsed in full
-   (`incremental-engine.md` §2.1, `InlineLevel`). A keystroke in a 100 KB
-   paragraph or a very wide table row costs the whole host. Meeting A3.4 needs
-   inline checkpoints: delimiter- and bracket-stack summaries at line starts
-   inside a host with convergence, the same model as block checkpoints. This
-   is a separate design; until it lands A3.4 is red for those two shapes and
-   the report says so.
+1. **Inline locality inside one paragraph.** The lines of a paragraph are
+   tiles, and lines that an inline construct could span are read as one
+   (`incremental-engine.md` §3.3), so a keystroke in a long paragraph costs
+   its line. Three costs remain. Ties are over all pairs of lines, so a
+   stray opener and a far closer of its sort unite everything between them.
+   A construct that the end of its line stops (a half-typed link
+   destination or title, an HTML tag) is tied to the last line that shows a
+   byte that could close it, whether or not that byte does, and to the rest
+   of the paragraph when its first byte does not tell what closes it. A host is still reparsed in full, so one very long line or
+   a very wide table row costs the whole line or row: `wide-table` stays red
+   in A3.4, and a single line of 100 KB does too. Meeting those needs
+   checkpoints inside a line (`LinePos` cuts), which this design does not
+   have.
 2. **Token gaps.** If A1.1 finds bytes no leaf event covers, the owning
    construct is fixed; the number of constructs affected is unknown until the
    test runs.

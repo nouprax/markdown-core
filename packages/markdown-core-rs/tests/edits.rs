@@ -1981,6 +1981,48 @@ fn table_row_tiles_alignment_flip_and_anchor() {
     diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
 }
 
+/// Two bytes that change side by side, one at the end of a word of the
+/// sum of a tile and one at the start of the next, do not cancel.
+#[test]
+fn a_line_of_code_that_reads_otherwise_is_told() {
+    let source = "```\n$x+1$d.-`a[^fn]: no🦀e text\n```\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(19, 21, "**")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The line end of a tile is of the innermost container that does not end
+/// in the tile: a tile where one more container ends reads otherwise.
+#[test]
+fn a_tile_where_one_more_container_ends_is_told() {
+    let source = ">- a\nb\n> ```\n\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(7, 12, "# `")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The level of a setext heading is of the heading around its lines: the
+/// line before another underline reads as it did.
+#[test]
+fn a_line_under_another_underline_reads_as_it_did() {
+    let source = "a\nb\n---\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(4, 7, "===")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
 #[test]
 fn fenced_code_and_formula_line_tiles_and_borders() {
     let mut code_src = String::with_capacity(5_000 * 28 + 64);

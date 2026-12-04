@@ -246,6 +246,17 @@ public final class com/nouprax/markdown/core/ContainerProps$FormulaBlock : com/n
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class com/nouprax/markdown/core/ContainerProps$Heading : com/nouprax/markdown/core/ContainerProps {
+	public fun <init> (I)V
+	public final fun component1 ()I
+	public final fun copy (I)Lcom/nouprax/markdown/core/ContainerProps$Heading;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$Heading;IILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$Heading;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getLevel ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class com/nouprax/markdown/core/ContainerProps$List : com/nouprax/markdown/core/ContainerProps {
 	public fun <init> (Lcom/nouprax/markdown/core/ListFlavor;Ljava/lang/Long;Lcom/nouprax/markdown/core/OrderedListDelimiter;Z)V
 	public final fun component1 ()Lcom/nouprax/markdown/core/ListFlavor;
@@ -270,6 +281,13 @@ public final class com/nouprax/markdown/core/ContainerProps$ListItem : com/noupr
 	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerProps$ListItem;Lcom/nouprax/markdown/core/TaskStatus;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerProps$ListItem;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getStatus ()Lcom/nouprax/markdown/core/TaskStatus;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/nouprax/markdown/core/ContainerProps$Paragraph : com/nouprax/markdown/core/ContainerProps {
+	public static final field INSTANCE Lcom/nouprax/markdown/core/ContainerProps$Paragraph;
+	public fun equals (Ljava/lang/Object;)Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

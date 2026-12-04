@@ -7,9 +7,9 @@
 // fails.
 //
 // A shape the example lists as `open` is one whose single tile grows with the
-// size (`long-paragraph`, `wide-table`): an inline host is read again in full
-// until hosts have checkpoints of their own (`editor-integration.md` §9, risk
-// 1). Such a shape is measured and reported as `open`, and does not fail.
+// size (`wide-table`): an inline host is read again in full until a line has
+// checkpoints of its own (`editor-integration.md` §9, risk 1). Such a shape
+// is measured and reported as `open`, and does not fail.
 //
 // A shape the example lists as `listed` is one whose edit changes a field of
 // a container (a list turns loose, a table's columns change): the diff lists

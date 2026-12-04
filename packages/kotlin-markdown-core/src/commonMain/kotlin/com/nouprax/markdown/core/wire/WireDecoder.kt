@@ -225,7 +225,9 @@ internal object WireDecoder {
                 6 -> ContainerProps.Footnote(optional { string() })
                 7 -> ContainerProps.DirectiveBlock(string())
                 8 -> ContainerProps.DefinitionList
-                else -> ContainerProps.Definition(bool(), count())
+                9 -> ContainerProps.Definition(bool(), count())
+                10 -> ContainerProps.Paragraph
+                else -> ContainerProps.Heading(u8())
             }
 
         /**

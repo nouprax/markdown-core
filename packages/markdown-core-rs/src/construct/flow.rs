@@ -28,7 +28,7 @@ use crate::construct::{
 };
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, Tokenizer};
 
 /// Constructs in flow, in the order they are tried.
 ///
@@ -123,7 +123,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn before_content(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.attempt(State::Next(StateName::Flow(Step::After)), State::Nok);
+    tokenizer.attempt(State::Next(StateName::Flow(Step::ContentAfter)), State::Nok);
     State::Redo(StateName::Content(content::Step::ChunkStart))
 }
 
@@ -135,11 +135,15 @@ fn before_content(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn blank_line_after(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Ok,
+        None => {
+            settle(tokenizer);
+            State::Ok
+        }
         Some(b'\n') => {
             tokenizer.enter(Name::BlankLineEnding);
             tokenizer.consume();
             tokenizer.exit(Name::BlankLineEnding);
+            settle(tokenizer);
             // Feel free to interrupt.
             tokenizer.interrupt = false;
             State::Next(StateName::Flow(Step::Start))
@@ -155,6 +159,18 @@ fn blank_line_after(tokenizer: &mut Tokenizer) -> State {
 ///        ^
 /// ```
 fn after(tokenizer: &mut Tokenizer) -> State {
+    settle(tokenizer);
+    content_after(tokenizer)
+}
+
+/// After content: a line of it, which the next line may go on with.
+///
+/// ```markdown
+/// > | a
+///      ^
+///   | b
+/// ```
+fn content_after(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None => State::Ok,
         Some(b'\n') => {
@@ -167,11 +183,20 @@ fn after(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// What is not content ends the content that was open where the tile
+/// starts: content after it is content of its own.
+fn settle(tokenizer: &mut Tokenizer) {
+    if tokenizer.flow == FlowState::Paragraph {
+        tokenizer.flow = FlowState::Idle;
+    }
+}
+
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
     After,
+    ContentAfter,
     BlankLineAfter,
     BeforeContent,
 }
@@ -187,6 +212,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
         Step::After => after(tokenizer),
+        Step::ContentAfter => content_after(tokenizer),
         Step::BlankLineAfter => blank_line_after(tokenizer),
         Step::BeforeContent => before_content(tokenizer),
     }

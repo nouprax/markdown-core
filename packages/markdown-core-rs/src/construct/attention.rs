@@ -83,7 +83,7 @@ use crate::parser::ParseState;
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{feed, Subresult};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 use crate::util::char::{
     after_index as char_after_index, before_index as char_before_index, class_opt,
     Kind as CharacterKind,
@@ -409,6 +409,18 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     // it. One that could only close found no partner, and one that could
     // do neither is literal.
     for sequence in sequences.iter().filter(|sequence| sequence.size > 0) {
+        // A sequence in no construct is a loose end of the text: text
+        // after it could close what it opens, and text before it could
+        // have opened what it closes.
+        if sequence.stack == NONE && rule_enabled(tokenizer, sequence.rule) {
+            let sort = SpanEnds::attention(tokenizer.parse_state.bytes[sequence.start_point.index]);
+            if sequence.open {
+                tokenizer.ends.offers |= sort;
+            }
+            if sequence.close {
+                tokenizer.ends.shows |= sort;
+            }
+        }
         let state = if !rule_enabled(tokenizer, sequence.rule) {
             // A sequence of a feature that is off is text, and no marker.
             Name::Data
@@ -672,6 +684,13 @@ fn match_sequences(
     close: usize,
 ) {
     let spec = sequences[close].rule.spec();
+
+    // A sequence that opens here and could close would close what text
+    // before this one opened, so it is a loose end of the text too.
+    if sequences[open].close && sequences[open].stack == NONE {
+        let marker = tokenizer.parse_state.bytes[sequences[open].start_point.index];
+        tokenizer.ends.shows |= SpanEnds::attention(marker);
+    }
 
     // Number of markers to use from the sequence.
     let take = if sequences[open].size >= spec.max && sequences[close].size >= spec.max {

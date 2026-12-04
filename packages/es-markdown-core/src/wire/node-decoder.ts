@@ -190,8 +190,12 @@ export class Decoder {
                 return { kind: "directiveBlock", name: this.string() };
             case 8:
                 return { kind: "definitionList" };
-            default:
+            case 9:
                 return { kind: "definition", compact: this.bool(), bodyIndex: this.u32() };
+            case 10:
+                return { kind: "paragraph" };
+            default:
+                return { kind: "heading", level: this.u8() };
         }
     }
 

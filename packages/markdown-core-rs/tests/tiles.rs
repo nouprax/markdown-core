@@ -677,6 +677,7 @@ fn a_border_can_fuse_when_a_peer_fuses_with_it() {
         RightBorder::Defs,
         RightBorder::Table,
         RightBorder::Fence,
+        RightBorder::Paragraph,
     ];
     let starts = [
         LeftBorder::Vacant,
@@ -686,6 +687,7 @@ fn a_border_can_fuse_when_a_peer_fuses_with_it() {
         LeftBorder::DefBody,
         LeftBorder::TableRow,
         LeftBorder::FencePiece,
+        LeftBorder::ParagraphPiece,
         LeftBorder::Anchor {
             quotes: 0,
             blank: Some(true),
@@ -698,5 +700,227 @@ fn a_border_can_fuse_when_a_peer_fuses_with_it() {
     for start in starts {
         let fuses = ends.iter().any(|end| peer_fuses(*end, start));
         assert_eq!(start.can_fuse(), fuses, "{start:?}");
+    }
+}
+
+/// The tiles of `source`, as text.
+fn tiles_of<'a>(source: &'a str, snapshot: &Snapshot) -> Vec<&'a str> {
+    (0..snapshot.tile_count())
+        .map(|tile| {
+            let bounds = snapshot.tile_bounds_at(tile).expect("expected a tile");
+            &source[bounds.start..bounds.end]
+        })
+        .collect()
+}
+
+/// A2.2c: the lines of a paragraph, and of the text of a setext heading,
+/// are tiles of their own, and the lines that an inline construct could
+/// span are one tile. The tiles read as the whole document does.
+#[test]
+fn lines_of_a_paragraph_are_tiles() {
+    let cases: &[(&str, &[&str])] = &[
+        ("a\nb\nc\n", &["a\n", "b\n", "c\n"]),
+        ("a\nb\n\nc\n", &["a\n", "b\n\n", "c\n"]),
+        // The last line of a heading is read with what underlines it.
+        ("a\nb\n===\nc\n", &["a\n", "b\n===\n", "c\n"]),
+        ("a\nb {#c}\n---\n", &["a\n", "b {#c}\n---\n"]),
+        // Attributes on a line of their own change how the line before
+        // them ends.
+        ("a\nb\n{#c}\n===\n", &["a\n", "b\n{#c}\n===\n"]),
+        ("a\nb\\\n{#c}\n===\n", &["a\n", "b\\\n{#c}\n===\n"]),
+        // Lines in containers, lax ones too.
+        ("> a\nb\n> c\n", &["> a\n", "b\n", "> c\n"]),
+        ("- a\n  b\nc\n- d\n", &["- a\n", "  b\n", "c\n", "- d\n"]),
+        // The definitions that content starts with are a tile, and what is
+        // shaped as an underline after them is text.
+        ("[r]: x\na\nb\n", &["[r]: x\n", "a\n", "b\n"]),
+        ("[r]: x\n---\n[s]: y", &["[r]: x\n", "---\n", "[s]: y"]),
+        (
+            "[r]: x\n'a\nb'\nc\nd\ne\nf\n",
+            &["[r]: x\n'a\nb'\n", "c\n", "d\n", "e\n", "f\n"],
+        ),
+        // A line shaped as a definition, in a paragraph, is underlined.
+        ("a\n[r]: x\n===\nb\n", &["a\n", "[r]: x\n===\n", "b\n"]),
+        // What a line leaves open ties it to the line that could close it.
+        ("a *b\nc* d\ne\n", &["a *b\nc* d\n", "e\n"]),
+        ("a *b\nc\nd* e\nf\n", &["a *b\nc\nd* e\n", "f\n"]),
+        // What lines read as one leave open ties them too.
+        ("a `b\n`{.c\nd} e\nf\n", &["a `b\n`{.c\nd} e\n", "f\n"]),
+        // A run that opens in its line and could close is one such line.
+        ("==t\no==d==\ne\n", &["==t\no==d==\n", "e\n"]),
+        ("a `b\nc\nd` e\nf\n", &["a `b\nc\nd` e\n", "f\n"]),
+        ("a `b\nc\nd`` e\n", &["a `b\n", "c\n", "d`` e\n"]),
+        ("a [b\nc](d)\ne\n", &["a [b\nc](d)\n", "e\n"]),
+        ("a <b\nc>\nd\n", &["a <b\nc>\n", "d\n"]),
+        ("a [x](u\n\"t\")\nb\n", &["a [x](u\n\"t\")\n", "b\n"]),
+        ("a $x\ny$\nb\n", &["a $x\ny$\n", "b\n"]),
+        ("@a\n[b] c\nd\n", &["@a\n[b] c\n", "d\n"]),
+        // Nothing after the line could close what it leaves open.
+        ("a *b\nc\nd\n", &["a *b\n", "c\n", "d\n"]),
+        ("a [x](u \"\nb\nc\n", &["a [x](u \"\n", "b\n", "c\n"]),
+        ("a <b\nc\nd\n", &["a <b\n", "c\n", "d\n"]),
+        // A carriage return ends a line as a line feed does.
+        (
+            "a ``b\r\nc\r\n`` d\r\ne\r\n",
+            &["a ``b\r\nc\r\n`` d\r\n", "e\r\n"],
+        ),
+    ];
+    for (source, tiles) in cases {
+        let snapshot = open(source).snapshot();
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        assert_eq!(
+            snapshot.materialize_ast(),
+            markdown_core::oracle::baseline_parse(source),
+            "in {source:?}"
+        );
+        assert_eq!(&tiles_of(source, &snapshot), tiles, "in {source:?}");
+    }
+}
+
+/// A2.2c: an edit in a line of a long paragraph reads that line and the
+/// lines whose cut it could move, whatever the paragraph holds.
+#[test]
+fn paragraph_line_edits_are_local() {
+    let mut source = String::new();
+    for index in 0..2000 {
+        source.push_str(&format!("line {index} of one *long* paragraph\n"));
+    }
+    let mut session = open(&source);
+    assert_eq!(session.snapshot().tile_count(), 2000);
+    let at = source.len() / 2;
+    let at = source[..at].rfind('\n').expect("expected a line") + 1;
+    let (snapshot, diff) = session
+        .submit_edits(session.revision(), &[Edit::insert(at, "z")])
+        .expect("expected an edit");
+    assert_eq!(diff.tiles.len(), 1, "{:?}", diff.tiles);
+    assert!(
+        snapshot.counters().scanned_bytes < 400,
+        "scanned {} bytes",
+        snapshot.counters().scanned_bytes
+    );
+    source.insert(at, 'z');
+    let fresh = open(&source).snapshot();
+    checks::check_same(&source, &snapshot, &fresh);
+}
+
+/// A2.2c: a marker that a line leaves open takes in the lines up to the one
+/// that could close it, and lets them go when it is closed in its line or
+/// is gone. Each state reads as a fresh parse does, tile for tile.
+#[test]
+fn loose_ends_take_lines_in_and_free_them() {
+    let mut source = String::new();
+    for index in 0..40 {
+        source.push_str(&format!("line {index}\n"));
+    }
+    let mut session = open(&source);
+    let check = |session: &mut Session, source: &mut String, at: usize, old: &str, new: &str| {
+        let (snapshot, diff) = session
+            .submit_edits(
+                session.revision(),
+                &[Edit::replace(at, at + old.len(), new)],
+            )
+            .expect("expected an edit");
+        source.replace_range(at..at + old.len(), new);
+        let fresh = open(source).snapshot();
+        checks::check_same(source, &snapshot, &fresh);
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        assert_eq!(
+            snapshot.materialize_ast(),
+            markdown_core::oracle::baseline_parse(source),
+            "in {source:?}"
+        );
+        (snapshot.tile_count(), diff.tiles.len())
+    };
+    let open_at = source.find("line 10").expect("expected a line");
+    let close_at = source.find("line 20").expect("expected a line");
+    // An opener alone ties nothing.
+    assert_eq!(check(&mut session, &mut source, open_at, "", "*"), (40, 1));
+    // Its closer ten lines on: eleven lines are one tile.
+    assert_eq!(
+        check(&mut session, &mut source, close_at + 1 + 7, "", "*"),
+        (30, 11)
+    );
+    // A keystroke in a line between them reads that tile alone.
+    let inner = source.find("line 15").expect("expected a line");
+    assert_eq!(check(&mut session, &mut source, inner, "", "x"), (30, 1));
+    // The closer is gone: the lines are tiles again.
+    assert_eq!(
+        check(&mut session, &mut source, close_at + 2 + 7, "*", ""),
+        (40, 11)
+    );
+    // A construct that waits for a byte that no line after it holds takes
+    // none of them in.
+    assert_eq!(
+        check(&mut session, &mut source, open_at, "*", "[x](u \""),
+        (40, 1)
+    );
+    // The byte it waits for, far on.
+    let far = source.find("line 30").expect("expected a line");
+    let (tiles, _) = check(&mut session, &mut source, far, "", "t\")");
+    assert_eq!(tiles, 20);
+
+    // Two paragraphs: an opener in the one and its closer in the other
+    // tie nothing. The blank line between them is gone, and the lines from
+    // the one to the other are one tile, though none of those two is read.
+    let mut source = String::from("a *b\nc\n\nd\ne* f\ng\n");
+    let mut session = open(&source);
+    assert_eq!(session.snapshot().tile_count(), 5);
+    let (tiles, _) = check(&mut session, &mut source, 7, "\n", "");
+    assert_eq!(tiles, 2);
+    // A definition that goes changes what a line of a tile of two lines
+    // leaves open, whatever the two read as together.
+    let mut source = String::from("$a\n[^n] $ b\nc ^\n^d\n\n[^n]: e\n");
+    let mut session = open(&source);
+    assert_eq!(session.snapshot().tile_count(), 3);
+    let at = source.find("[^n]:").expect("expected a definition");
+    let (tiles, _) = check(&mut session, &mut source, at, "[^n]: ", "");
+    assert_eq!(tiles, 2);
+    // A line is a line of the paragraph by the line after it, which could
+    // have made it the head of a table: the line two before that one is
+    // read again when it does.
+    let mut source = String::from("a\nb\nc\n:::::d\ne\n:::\n");
+    let mut session = open(&source);
+    let at = source.find(":::::d").expect("expected a directive") + 1;
+    check(&mut session, &mut source, at, "::::d", "---");
+}
+
+/// A list is as loose in each of its tiles, wherever the tiles are among
+/// the others: what the tiles of an item tell of it sums up the same in
+/// each order (a blank line after an item whose last lines are a tile of
+/// their own, before the next item).
+#[test]
+fn a_list_is_as_loose_in_each_tile() {
+    use markdown_core::session::ContainerProps;
+    let lists = [
+        ("- a\n  b\n  c\n\n- d\n", false),
+        ("- a\n  b\n  c\n- d\n", true),
+        ("- ```\n  a\n  ```\n\n- d\n", false),
+        ("- a\n  b\n\n  c\n  d\n- e\n", false),
+        ("- a\n  b\n- c\n  d\n\n", true),
+    ];
+    for (list, tight) in lists {
+        for before in 0..48 {
+            let mut source = "p\n\n".repeat(before);
+            let start = source.len();
+            source.push_str(list);
+            source.push_str("\nq\n\nr\n");
+            let snapshot = open(&source).snapshot();
+            let mut seen = 0;
+            for tile in 0..snapshot.tile_count() {
+                let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
+                if nodes.bounds.start < start {
+                    continue;
+                }
+                for head in &nodes.path {
+                    if let ContainerProps::List { tight: found, .. } = head.props {
+                        assert_eq!(found, tight, "tile {tile} of {source:?}");
+                        seen += 1;
+                    }
+                }
+            }
+            assert!(seen > 1, "tiles of the list in {source:?}");
+        }
     }
 }

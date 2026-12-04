@@ -28,7 +28,7 @@ use crate::event::{Content, Kind, Link, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{subtokenize, Subresult};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, Tokenizer};
 
 /// Before a content chunk.
 ///
@@ -40,12 +40,20 @@ fn chunk_start(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None | Some(b'\n') => unreachable!("unexpected eol/eof"),
         _ => {
+            // Content that was open where the tile starts goes on: its
+            // definitions are before the tile, and so is the start of its
+            // paragraph.
+            let content = if tokenizer.flow == FlowState::Paragraph {
+                Content::Prose
+            } else {
+                Content::Content
+            };
             tokenizer.enter_link(
                 Name::Content,
                 Link {
                     previous: None,
                     next: None,
-                    content: Content::Content,
+                    content,
                 },
             );
             State::Redo(StateName::Content(Step::ChunkInside))
@@ -82,6 +90,11 @@ fn chunk_inside(tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn definition_before(tokenizer: &mut Tokenizer) -> State {
+    // Content that goes on after the tile ends with a line ending: no
+    // line of it is left here.
+    if tokenizer.current.is_none() {
+        return State::Ok;
+    }
     tokenizer.attempt(
         State::Next(StateName::Content(Step::DefinitionAfter)),
         State::Next(StateName::Paragraph(paragraph::Step::Start)),
@@ -112,6 +125,26 @@ fn definition_after(tokenizer: &mut Tokenizer) -> State {
 /// `Content`s that span multiple lines.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Subresult {
     let mut index = 0;
+
+    // Content that goes on after the tile holds the line ending the next
+    // line of it follows, as each line of it before does.
+    if tokenizer.runs_on {
+        let mut end = tokenizer.events.len();
+        while end > 0
+            && tokenizer.events[end - 1].kind == Kind::Exit
+            && tokenizer.events[end - 1].name != Name::LineEnding
+        {
+            end -= 1;
+        }
+        if end >= 3
+            && tokenizer.events[end - 1].name == Name::LineEnding
+            && tokenizer.events[end - 3].name == Name::Content
+            && tokenizer.events[end - 3].kind == Kind::Exit
+        {
+            tokenizer.events[end - 3].point = tokenizer.events[end - 1].point.clone();
+            tokenizer.map.add(end - 2, 2, vec![]);
+        }
+    }
 
     while index < tokenizer.events.len() {
         let event = &tokenizer.events[index];
@@ -179,11 +212,20 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Subresult {
 
     tokenizer.map.consume(&mut tokenizer.events);
 
-    subtokenize(
+    let mut result = subtokenize(
         &mut tokenizer.events,
         tokenizer.parse_state,
         Some(&Content::Content),
-    )
+    );
+    let mut prose = subtokenize(
+        &mut tokenizer.events,
+        tokenizer.parse_state,
+        Some(&Content::Prose),
+    );
+    result.done &= prose.done;
+    result.unsettled |= prose.unsettled;
+    result.definitions.append(&mut prose.definitions);
+    result
 }
 
 /// Steps of this construct.

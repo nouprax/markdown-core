@@ -174,7 +174,8 @@ fn class_at(snapshot: &Snapshot, at: usize) -> Class {
 /// before a number picked with dice in each shape. At each prefix the
 /// session reads what a fresh parse reads, each marker byte written so far
 /// is a delimiter with a state or literal and not content, and the diff
-/// lists the host's tile alone.
+/// lists the host's tile, and with it the lines of its paragraph that a
+/// loose end makes it take in or let go.
 #[test]
 fn inline_scripts_in_each_shape() {
     let mut dice = Dice(0x5eed);
@@ -195,8 +196,21 @@ fn inline_scripts_in_each_shape() {
                     let snapshot = session.snapshot();
                     let host = snapshot.tile_at_byte(at).expect("expected a tile");
                     let host = snapshot.tile_bounds_at(host);
+                    // Lines of a paragraph that a loose end ties are
+                    // one tile: the host's tile takes those lines in, or
+                    // lets them go, and no other tile is listed.
+                    let lines = diff
+                        .tiles
+                        .iter()
+                        .filter(|tile| tile.new != host)
+                        .all(|tile| {
+                            tile.old.is_none() != tile.new.is_none()
+                                && tile.old.or(tile.new).is_some_and(|bounds| {
+                                    host.is_some_and(|host| bounds.start >= host.start)
+                                })
+                        });
                     assert!(
-                        diff.tiles.len() == 1 && diff.tiles[0].new == host,
+                        diff.tiles.iter().filter(|tile| tile.new == host).count() == 1 && lines,
                         "{name}: {:?} of {script:?} lists {:?}",
                         &script[..=count],
                         diff.tiles
@@ -674,7 +688,8 @@ impl Fields<'_> {
                 self.text_if();
                 self.cursor += 2;
             }
-            5 | 8 => {}
+            5 | 8 | 10 => {}
+            11 => self.cursor += 1,
             6 => self.text_if(),
             7 => self.text(),
             9 => self.cursor += 5,

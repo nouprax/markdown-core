@@ -83,7 +83,9 @@ export type ContainerProps =
     | { readonly kind: "footnote"; readonly label: string | null }
     | { readonly kind: "directiveBlock"; readonly name: string }
     | { readonly kind: "definitionList" }
-    | { readonly kind: "definition"; readonly compact: boolean; readonly bodyIndex: number };
+    | { readonly kind: "definition"; readonly compact: boolean; readonly bodyIndex: number }
+    | { readonly kind: "paragraph" }
+    | { readonly kind: "heading"; readonly level: number };
 
 /** The start of a container, in the tile that holds it: from the start of the
  * container to its first content in the tile, and how many of its first nodes

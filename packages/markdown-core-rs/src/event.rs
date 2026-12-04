@@ -4737,6 +4737,9 @@ pub enum Content {
     /// Represents [content][crate::construct::content].
     #[allow(clippy::enum_variant_names)]
     Content,
+    /// Represents the rest of [content][crate::construct::content] whose
+    /// paragraph started before the tile: more lines of that paragraph.
+    Prose,
     /// Represents [string content][crate::construct::string].
     String,
     /// Represents [text content][crate::construct::text].

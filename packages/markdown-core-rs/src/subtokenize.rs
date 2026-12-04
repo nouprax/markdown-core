@@ -17,8 +17,8 @@
 //! whole document needs to be parsed up to the level of definitions, before
 //! any level that can include references can be parsed.
 
-use crate::construct::{content, string, text};
-use crate::event::{Content, Event, Kind, VOID_EVENTS};
+use crate::construct::{content, paragraph, string, text};
+use crate::event::{Content, Event, Kind, Name, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{Definitions, Tokenizer};
@@ -28,6 +28,10 @@ use crate::util::edit_map::EditMap;
 pub struct Subresult {
     pub done: bool,
     pub definitions: Definitions,
+    /// Whether content was read that has no paragraph, or whose paragraph
+    /// starts where a definition ran out of input: more lines of that
+    /// content could be read otherwise.
+    pub unsettled: bool,
 }
 
 /// Link two [`Event`][]s.
@@ -83,6 +87,7 @@ pub fn subtokenize(
     let mut value = Subresult {
         done: true,
         definitions: Definitions::default(),
+        unsettled: false,
     };
     let mut acc = (0, 0);
 
@@ -105,8 +110,10 @@ pub fn subtokenize(
                     "cannot use flow as subcontent yet"
                 );
                 // Substate.
+                let whole = link.content == Content::Content;
                 let mut state = State::Next(match link.content {
                     Content::Content => StateName::Content(content::Step::DefinitionBefore),
+                    Content::Prose => StateName::Paragraph(paragraph::Step::Start),
                     Content::String => StateName::String(string::Step::Start),
                     _ => StateName::Text(text::Step::Before),
                 });
@@ -116,6 +123,13 @@ pub fn subtokenize(
                 let mut result = tokenizer.flush(state, true);
                 value.definitions.append(&mut result.definitions);
                 value.done = false;
+                value.unsettled |= result.unsettled
+                    || (whole
+                        && (tokenizer.ends.offers != 0
+                            || !tokenizer
+                                .events
+                                .iter()
+                                .any(|event| event.name == Name::Paragraph)));
 
                 acc = divide_events(&mut map, events, index, &mut tokenizer.events, acc);
             }

@@ -162,7 +162,8 @@ a reader that received only a pointer knows where the message ends.
   Table (`columns`), `4` CodeBlock (`info`, `language`, `fenced`, `closed`),
   `5` FormulaBlock, `6` Footnote (`label`), `7` DirectiveBlock (`name`), `8`
   DefinitionList, `9` one body of a Definition (`Bool compact`, `u32` its
-  place among the bodies).
+  place among the bodies), `10` a Paragraph whose lines are in more than one
+  tile, `11` a setext Heading whose lines are (`u8 level`).
 
 Every offset of a status `2`, `4` or `5` message, a node's span in status `5`
 included, is in the session's unit. A status `0` message is in UTF-8 bytes.

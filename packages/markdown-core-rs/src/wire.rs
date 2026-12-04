@@ -707,6 +707,11 @@ impl Out {
                 self.bool(*compact);
                 self.u32(*body_index);
             }
+            ContainerProps::Paragraph => self.u8(10),
+            ContainerProps::Heading { level } => {
+                self.u8(11);
+                self.u8(*level);
+            }
         }
     }
 

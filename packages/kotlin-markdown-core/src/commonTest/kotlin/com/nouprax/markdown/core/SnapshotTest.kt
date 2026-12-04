@@ -244,6 +244,30 @@ class SnapshotTest {
             }
 
     @Test
+    fun theLinesOfAParagraphAndOfASetextHeadingNameTheBlockTheyAreLinesOf() {
+        val session = Session.open("one\ntwo\n\nhead\nmore\n===\n")
+        val held = session.snapshot()
+        try {
+            val paths =
+                (0 until held.tileCount).map { tile ->
+                    held.tileNodes(tile).path.map { it.props to (it.opener != null) }
+                }
+            assertEquals(
+                listOf(
+                    listOf(ContainerProps.Paragraph to true),
+                    listOf(ContainerProps.Paragraph to false),
+                    listOf(ContainerProps.Heading(1) to true),
+                    listOf(ContainerProps.Heading(1) to false),
+                ),
+                paths,
+            )
+        } finally {
+            session.close()
+            held.close()
+        }
+    }
+
+    @Test
     fun aHeldSnapshotStaysAsItWasWhileItsSessionIsEditedAndAfterItIsClosed() {
         val session = Session.open("# one\n\n- a\n- b\n")
         val held = session.snapshot()

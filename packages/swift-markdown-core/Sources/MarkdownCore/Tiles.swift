@@ -100,6 +100,10 @@ public enum ContainerProps: Sendable, Hashable {
     case definitionList
     /// One `: ` of a definition: `bodyIndex` is its place among them.
     case definition(compact: Bool, bodyIndex: Int)
+    /// A paragraph that has lines in more than one tile.
+    case paragraph
+    /// A setext heading that has lines in more than one tile.
+    case heading(level: Int)
 }
 
 /// The start of a container, in the tile that holds it.

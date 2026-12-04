@@ -185,7 +185,7 @@ use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Miss, Shut, Tokenizer};
+use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Miss, Shut, SpanEnds, Tokenizer};
 use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
@@ -1025,6 +1025,8 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     // Handle loose starts: one that no `]` followed is unclosed, and what
     // one that a `]` followed is was recorded at that `]`.
     for start in tokenizer.labels.starts.split_off(0) {
+        // A `]` in text after this one could close it.
+        tokenizer.ends.offers |= SpanEnds::LABEL;
         mark_as_text(tokenizer, &start, Name::MarkerUnclosed);
     }
     for (start, name) in tokenizer.labels.loose.split_off(0) {

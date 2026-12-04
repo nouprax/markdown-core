@@ -139,6 +139,14 @@ public sealed interface ContainerProps {
         public val compact: Boolean,
         public val bodyIndex: Int,
     ) : ContainerProps
+
+    /** A paragraph of more than one tile: the tile holds lines of it. */
+    public data object Paragraph : ContainerProps
+
+    /** A setext heading of more than one tile: the tile holds lines of it. */
+    public data class Heading(
+        public val level: Int,
+    ) : ContainerProps
 }
 
 /**

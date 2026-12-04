@@ -2045,6 +2045,22 @@ test("errors: each refused profile names its refusal and its features", () => {
     session.close();
 });
 
+test("api: the lines of a paragraph and of a setext heading name the block they are lines of", () => {
+    const session = new Session("one\ntwo\n\nhead\nmore\n===\n");
+    const held = session.snapshot();
+    const paths = [];
+    for (let tile = 0; tile < held.tileCount; tile += 1) {
+        paths.push(held.tileNodes(tile).path.map((head) => [head.props, head.opener !== null]));
+    }
+    assert.deepEqual(paths, [
+        [[{ kind: "paragraph" }, true]],
+        [[{ kind: "paragraph" }, false]],
+        [[{ kind: "heading", level: 1 }, true]],
+        [[{ kind: "heading", level: 1 }, false]]
+    ]);
+    session.close();
+});
+
 /** UTF-16 code units of `source` before UTF-8 byte `at`. */
 function wideOffset(source, at) {
     return new TextDecoder().decode(new TextEncoder().encode(source).subarray(0, at)).length;

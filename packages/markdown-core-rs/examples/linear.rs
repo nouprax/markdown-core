@@ -84,9 +84,6 @@ const SHAPES: &[Shape] = &[
 
 /// Shapes of one tile of a size.
 const TILES: &[Shape] = &[
-    ("read:long-paragraph", 1_000, |n| {
-        "line of one *long* paragraph\n".repeat(n)
-    }),
     ("read:wide-table", 1_000, |n| {
         format!(
             "{}|\n{}|\n{}|\n",
