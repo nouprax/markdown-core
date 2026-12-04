@@ -2,6 +2,7 @@
 //! incremental diff notifications, and locality metrics.
 
 mod delta;
+mod drive;
 pub mod driver;
 pub mod features;
 pub mod index;
@@ -12,7 +13,7 @@ pub mod sum;
 pub mod text;
 pub mod tree;
 
-use crate::ast::{Bounds, Node};
+use crate::ast::{Bounds, Kind, Node};
 use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, Effects, FaultSwitch, IdSource,
 };
@@ -336,7 +337,7 @@ impl Snapshot {
     /// The whole of the container at index `depth` of
     /// [`TileNodes::path`] of tile `tile`, in absolute UTF-8 bytes.
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds> {
-        self.reader().plan(tile)?.container(usize::from(depth))
+        self.reader().container(tile, usize::from(depth))
     }
 
     /// Count of text leaves, and of those shared (pointer-identical) with `other`. Explicit `O(n)`.
@@ -453,8 +454,16 @@ impl Snapshot {
 
     /// Explicitly materialize the canonical [`Node`] AST (`O(n)` on-demand projection).
     pub fn materialize_ast(&self) -> Node {
-        let (doc, _) = self.state.tree.materialize_ast(self.state.doc_span_end);
-        doc
+        let reader = self.reader();
+        let tiles = 0..self.state.tree.tile_count();
+        let (metadata, content) = drive::ScopeDriver::run(&reader, tiles, &mut drive::AstSink);
+        Node::new(
+            Kind::Document {
+                metadata: metadata.map(Box::new),
+                content,
+            },
+            Bounds::new(0, self.state.doc_span_end),
+        )
     }
 
     /// Convert UTF-8 byte [`Bounds`] into 1-based line/column [`Scope`] in `unit`.

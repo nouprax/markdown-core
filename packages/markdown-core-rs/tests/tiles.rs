@@ -659,3 +659,44 @@ fn a_label_that_is_not_read_is_not_asked_for() {
     // is text whatever `foo` is; the last is the definition.
     assert_eq!(listed, [(2, true), (5, false)], "{diff:?}");
 }
+
+/// A border can fuse when some border on its other side fuses with it: the
+/// walk asks the tiles about a run only then.
+#[test]
+fn a_border_can_fuse_when_a_peer_fuses_with_it() {
+    use markdown_core::session::scope::{peer_fuses, LeftBorder, RightBorder};
+    let ends = [
+        RightBorder::Vacant,
+        RightBorder::Plain {
+            accepts_anchor: false,
+        },
+        RightBorder::Plain {
+            accepts_anchor: true,
+        },
+        RightBorder::List { marker: b'-' },
+        RightBorder::Defs,
+        RightBorder::Table,
+        RightBorder::Fence,
+    ];
+    let starts = [
+        LeftBorder::Vacant,
+        LeftBorder::Plain,
+        LeftBorder::List { marker: b'-' },
+        LeftBorder::DefTerm,
+        LeftBorder::DefBody,
+        LeftBorder::TableRow,
+        LeftBorder::FencePiece,
+        LeftBorder::Anchor {
+            quotes: 0,
+            blank: Some(true),
+        },
+    ];
+    for end in ends {
+        let fuses = starts.iter().any(|start| peer_fuses(end, *start));
+        assert_eq!(end.can_fuse(), fuses, "{end:?}");
+    }
+    for start in starts {
+        let fuses = ends.iter().any(|end| peer_fuses(*end, start));
+        assert_eq!(start.can_fuse(), fuses, "{start:?}");
+    }
+}

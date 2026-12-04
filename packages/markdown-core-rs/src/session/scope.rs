@@ -57,6 +57,28 @@ pub enum LeftBorder {
     Anchor { quotes: u16, blank: Option<bool> },
 }
 
+impl RightBorder {
+    /// Whether a peer after this one can be part of its node.
+    #[must_use]
+    pub fn can_fuse(self) -> bool {
+        !matches!(
+            self,
+            RightBorder::Vacant
+                | RightBorder::Plain {
+                    accepts_anchor: false
+                }
+        )
+    }
+}
+
+impl LeftBorder {
+    /// Whether this peer can be part of the node of a peer before it.
+    #[must_use]
+    pub fn can_fuse(self) -> bool {
+        !matches!(self, LeftBorder::Vacant | LeftBorder::Plain)
+    }
+}
+
 /// Whether the peer `right` is part of the node that the peer before it,
 /// which left `left`, is part of.
 #[must_use]

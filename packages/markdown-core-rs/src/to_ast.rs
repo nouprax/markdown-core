@@ -2645,7 +2645,7 @@ pub(crate) fn compile_tile_items(
     }
 
     // Also skip `ListOrdered` / `ListUnordered` / `DefinitionList` / `Table` / `CodeFenced`
-    // directly inside any spine scope so `ScopeFrame` owns cross-tile assembly uniformly!
+    // directly inside any spine scope so `ScopeDriver` owns cross-tile assembly uniformly!
     let mut spine_spans: Vec<(usize, usize)> =
         Vec::with_capacity((d_in - kept) + (d_out - kept) + 2);
     if kept == 0 {

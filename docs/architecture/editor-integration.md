@@ -47,7 +47,7 @@ interior mutability, or call back into a writer.
 | L2 Inline | `session::tree::InlineData` produced by the inline runner | Per-host resolved **inline events**, including delimiter state (§3) | L0, L3 (probe only) | Spans hosts |
 | L3 Relation | `session::index` (`RelationIndex`) | Definition candidates and winners, host dependents, `OwnerId → OrderKey` | L1, L2 summaries | Parses |
 | L4 Transaction | `session::driver` | The only code that builds a `DriverState`; produces `Snapshot` and `EditDiff` | L0–L3 | Is reachable from a reader |
-| L5 Readers (new) | `session::read` | Nothing persistent. Pure functions `Snapshot → SourceText / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
+| L5 Readers (new) | `session::read`, `session::drive` | Nothing persistent. Pure functions `Snapshot → SourceText / tokens / tile nodes` | L0–L3 of one snapshot | Mutates, allocates shared caches, calls the driver, counts parse work |
 | L6 Edge | `wire`, `ffi`, bindings | Encoding only; converts outbound offsets to the session unit by calling L0 through `SourceText` | L5 | Does its own UTF-16 arithmetic |
 
 The canonical AST (`ast::Node`) stays a projection of L1 + L2 + L3. The new
@@ -384,6 +384,16 @@ hosts; inherited `ContainerHead` fields and `container_bounds` come from
 of a scope at any depth (`TileStats` and `ScopeStats` in `session/scope.rs`,
 fused by the single rule `peer_fuses`) in `O(log B)`. The projection layer
 redraws exactly the tiles in `EditDiff::tiles`.
+
+One walk makes nodes of items: `ScopeDriver` (`session/drive.rs`) goes over
+the items of a stretch of tiles once, with no recursion, and hands each
+container to a `ScopeSink` as its head and the nodes right in it. The peers
+that fuse are a run, and what a run is as a whole is the sum of its parts:
+the driver sums up the parts that pass by, and for a run that goes on before
+or after the stretch the tiles have the sum. `tile_nodes` is that walk over
+one tile with a sink that lists the heads as `path`; `materialize_ast` is the
+same walk over all tiles with a sink that makes each container's node from
+its head, so the document is what the tiles say it is.
 
 `path` is a chain because a tile holds one chain of containers: it opens
 containers, each in the one before; has peers in the innermost one, which are
