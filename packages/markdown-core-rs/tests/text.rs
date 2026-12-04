@@ -331,3 +331,34 @@ fn source_text_reports_distinct_errors() {
         Err(SessionError::OutOfBounds { .. })
     ));
 }
+
+/// A text of more than one leaf has no leaf under half of what a leaf aims
+/// at, wherever a scalar of four bytes sits at the cuts.
+#[test]
+fn leaves_of_a_new_text_are_filled() {
+    for size in (1020..1040)
+        .chain(1530..1545)
+        .chain(2040..2060)
+        .chain([3000, 5000])
+    {
+        for wide in [508usize, 509, 510, 511, 1020, 1021, 1022, 1023] {
+            let mut text = "a".repeat(wide);
+            text.push('🦀');
+            while text.len() < size {
+                text.push('b');
+            }
+            let store = TextStore::from_text(&text);
+            let leaves: Vec<usize> = store
+                .chunks(Bounds::new(0, text.len()))
+                .expect("valid range")
+                .map(str::len)
+                .collect();
+            assert_eq!(leaves.iter().sum::<usize>(), text.len());
+            assert!(
+                leaves.len() == 1 || leaves.iter().all(|leaf| (512..=2048).contains(leaf)),
+                "{leaves:?} of {} bytes with a scalar at {wide}",
+                text.len()
+            );
+        }
+    }
+}

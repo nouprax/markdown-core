@@ -1,6 +1,5 @@
 package com.nouprax.markdown.core
 
-import kotlin.concurrent.Volatile
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
 
@@ -106,19 +105,21 @@ public class Session
         public val unit: TextUnit = TextUnit.UTF16,
         profile: Profile = Profile.core,
     ) : AutoCloseable {
-        @Volatile
-        private var handle: Long =
-            openPlatformSessionWithProfile(
-                source = source.encodeToByteArray(),
-                unit = if (unit == TextUnit.UTF8) 0 else 1,
-                base = profile.base.ordinal,
-                enable = profile.codes(profile.enable),
-                disable = profile.codes(profile.disable),
+        private val handle =
+            Handle(
+                openPlatformSessionWithProfile(
+                    source = source.encodeToByteArray(),
+                    unit = if (unit == TextUnit.UTF8) 0 else 1,
+                    base = profile.base.ordinal,
+                    enable = profile.codes(profile.enable),
+                    disable = profile.codes(profile.disable),
+                ),
+                ::closePlatformSession,
             )
 
         /** Current committed revision number, starting at `1`. */
         public val revision: Long
-            get() = platformSessionRevision(requireOpen())
+            get() = handle.use { platformSessionRevision(it) }
 
         /**
          * Atomically validates and commits [edits] (counted in [unit]) against [baseRevision],
@@ -129,10 +130,9 @@ public class Session
             edits: kotlin.collections.List<Edit>,
             baseRevision: Long = revision,
         ): EditDiff {
-            val active = requireOpen()
             if (baseRevision < 0L) throw MarkdownCoreException(ErrorCode.STALE_REVISION)
             val encoded = WireDecoder.encodeEdits(edits)
-            return editPlatformSession(active, baseRevision, encoded)
+            return handle.use { editPlatformSession(it, baseRevision, encoded) }
         }
 
         /**
@@ -145,39 +145,33 @@ public class Session
             profile: Profile,
             baseRevision: Long = revision,
         ): EditDiff {
-            val active = requireOpen()
             if (baseRevision < 0L) throw MarkdownCoreException(ErrorCode.STALE_REVISION)
-            return switchPlatformSessionProfile(
-                handle = active,
-                baseRevision = baseRevision,
-                base = profile.base.ordinal,
-                enable = profile.codes(profile.enable),
-                disable = profile.codes(profile.disable),
-            )
-        }
-
-        /** Holds the current revision, in constant time. */
-        public fun snapshot(): Snapshot = Snapshot(holdPlatformSession(requireOpen()), unit)
-
-        /** Materializes the current revision's canonical [Document] on demand. */
-        public fun document(): Document = platformSessionDocument(requireOpen(), unit)
-
-        /** Exports the current revision's full source string on demand. */
-        public fun text(): String = platformSessionText(requireOpen())
-
-        /** Releases the underlying native session handle. Idempotent. */
-        override fun close() {
-            val active = handle
-            if (active != 0L) {
-                handle = 0L
-                closePlatformSession(active)
+            return handle.use {
+                switchPlatformSessionProfile(
+                    handle = it,
+                    baseRevision = baseRevision,
+                    base = profile.base.ordinal,
+                    enable = profile.codes(profile.enable),
+                    disable = profile.codes(profile.disable),
+                )
             }
         }
 
-        private fun requireOpen(): Long {
-            val active = handle
-            if (active == 0L) throw MarkdownCoreException(ErrorCode.SESSION_CLOSED)
-            return active
+        /** Holds the current revision, in constant time. */
+        public fun snapshot(): Snapshot = Snapshot(handle.use { holdPlatformSession(it) }, unit)
+
+        /** Materializes the current revision's canonical [Document] on demand. */
+        public fun document(): Document = handle.use { platformSessionDocument(it, unit) }
+
+        /** Exports the current revision's full source string on demand. */
+        public fun text(): String = handle.use { platformSessionText(it) }
+
+        /**
+         * Releases the underlying native session handle, once no call is in
+         * it. Idempotent, and safe beside a call from another thread.
+         */
+        override fun close() {
+            handle.close()
         }
 
         public companion object {
@@ -203,43 +197,40 @@ public class Snapshot internal constructor(
     held: Long,
     public val unit: TextUnit,
 ) : AutoCloseable {
-    @Volatile
-    private var held: Long = held
+    private val held = Handle(held, ::releasePlatformHeld)
 
     /** The revision this snapshot is of. */
     public val revision: Long
-        get() = platformHeldNumber(requireOpen(), HELD_REVISION, 0L, 0L)
+        get() = number(HELD_REVISION, 0L, 0L)
 
     /** How many tiles the revision has. */
     public val tileCount: Int
-        get() = platformHeldNumber(requireOpen(), HELD_TILE_COUNT, 0L, 0L).toInt()
+        get() = number(HELD_TILE_COUNT, 0L, 0L).toInt()
 
     /** Materializes the revision's canonical [Document]. */
-    public fun document(): Document = WireDecoder.decode(platformHeldMessage(requireOpen(), HELD_DOCUMENT, 0), unit)
+    public fun document(): Document = WireDecoder.decode(message(HELD_DOCUMENT, 0), unit)
 
     /** The revision's full source string. */
-    public fun text(): String = WireDecoder.decodeText(platformHeldMessage(requireOpen(), HELD_TEXT, 0))
+    public fun text(): String = WireDecoder.decodeText(message(HELD_TEXT, 0))
 
     /**
      * The index of the tile that holds [offset]: the last tile for the end of
      * the text, and `null` past it, inside a character, or in an empty text.
      */
     public fun tileAt(offset: Long): Int? {
-        val active = requireOpen()
-        if (offset < 0L || offset >= NO_INDEX) return null
-        return index(platformHeldNumber(active, HELD_TILE_AT, offset, 0L))
+        if (offset < 0L || offset >= NO_INDEX) return null.also { number(HELD_REVISION, 0L, 0L) }
+        return index(number(HELD_TILE_AT, offset, 0L))
     }
 
     /** The index of the tile of [owner], as a [TileDelta] names it, or `null` when the revision has none. */
-    public fun tileOf(owner: Long): Int? = index(platformHeldNumber(requireOpen(), HELD_TILE_OF, owner, 0L))
+    public fun tileOf(owner: Long): Int? = index(number(HELD_TILE_OF, owner, 0L))
 
     /** The tokens of tile [tile], which partition it, in source order. */
     public fun tileTokens(tile: Int): kotlin.collections.List<Token> =
-        WireDecoder.decodeTokens(platformHeldMessage(requireOpen(), HELD_TILE_TOKENS, checked(tile)))
+        WireDecoder.decodeTokens(message(HELD_TILE_TOKENS, checked(tile)))
 
     /** What tile [tile] adds to the document. */
-    public fun tileNodes(tile: Int): TileNodes =
-        WireDecoder.decodeTile(platformHeldMessage(requireOpen(), HELD_TILE_NODES, checked(tile)), unit)
+    public fun tileNodes(tile: Int): TileNodes = WireDecoder.decodeTile(message(HELD_TILE_NODES, checked(tile)), unit)
 
     /**
      * The delimiter that token [token] of tile [tile] pairs with, or `null`
@@ -249,8 +240,7 @@ public class Snapshot internal constructor(
         tile: Int,
         token: Int,
     ): TokenPlace? {
-        val active = requireOpen()
-        val found = platformHeldNumber(active, HELD_PARTNER_OF, checked(tile).toLong(), checked(token).toLong())
+        val found = number(HELD_PARTNER_OF, checked(tile).toLong(), checked(token).toLong())
         return if (found == NO_PAIR) null else TokenPlace((found ushr 32).toInt(), (found and NO_INDEX).toInt())
     }
 
@@ -262,19 +252,17 @@ public class Snapshot internal constructor(
         tile: Int,
         depth: Int,
     ): Bounds? {
-        val active = requireOpen()
-        if (depth < 0 || depth > 0xffff) return null
-        val found = platformHeldNumber(active, HELD_CONTAINER_BOUNDS, checked(tile).toLong(), depth.toLong())
+        if (depth < 0 || depth > 0xffff) return null.also { number(HELD_REVISION, 0L, 0L) }
+        val found = number(HELD_CONTAINER_BOUNDS, checked(tile).toLong(), depth.toLong())
         return if (found == NO_PAIR) null else Bounds(found ushr 32, found and NO_INDEX)
     }
 
-    /** Releases the held revision. Idempotent. */
+    /**
+     * Releases the held revision, once no read is in it. Idempotent, and
+     * safe beside a read from another thread, which is answered or refused.
+     */
     override fun close() {
-        val active = held
-        if (active != 0L) {
-            held = 0L
-            releasePlatformHeld(active)
-        }
+        held.close()
     }
 
     /** [index] when it can be one; a negative number is out of bounds. */
@@ -286,11 +274,18 @@ public class Snapshot internal constructor(
     /** An index the C ABI returned, or `null` for its `UINT32_MAX`. */
     private fun index(found: Long): Int? = if (found == NO_INDEX || found > Int.MAX_VALUE) null else found.toInt()
 
-    private fun requireOpen(): Long {
-        val active = held
-        if (active == 0L) throw MarkdownCoreException(ErrorCode.SESSION_CLOSED)
-        return active
-    }
+    /** A number the held revision answers [what] with. */
+    private fun number(
+        what: Int,
+        one: Long,
+        other: Long,
+    ): Long = held.use { platformHeldNumber(it, what, one, other) }
+
+    /** A message the held revision answers [what] with. */
+    private fun message(
+        what: Int,
+        one: Int,
+    ): ByteArray = held.use { platformHeldMessage(it, what, one) }
 
     private companion object {
         /** `UINT32_MAX`: no tile. */

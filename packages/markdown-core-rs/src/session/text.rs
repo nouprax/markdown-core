@@ -325,11 +325,11 @@ fn rope_of(bytes: &[u8]) -> Option<Arc<TextNode>> {
         start = scalar_cut(bytes, start + LEAF_AIM);
         cuts.push(start);
     }
-    // A short last chunk shares the bytes of the chunk before it.
+    // A short last chunk is one leaf with the chunk before it: the two are
+    // under `LEAF_MIN + LEAF_AIM` and a scalar, which a leaf holds.
     let count = cuts.len();
     if count > 2 && cuts[count - 1] - cuts[count - 2] < LEAF_MIN {
-        let from = cuts[count - 3];
-        cuts[count - 2] = scalar_cut(bytes, from + (bytes.len() - from) / 2);
+        cuts.remove(count - 2);
     }
     let mut row: Vec<Arc<TextNode>> = cuts
         .windows(2)
@@ -1055,55 +1055,42 @@ pub struct PositionMap {
 impl PositionMap {
     /// Map an offset from old coordinates to new coordinates with border `side` bias (`O(log E)`).
     pub fn old_to_new(&self, old_offset: usize, side: Side) -> usize {
-        let mut shift: isize = 0;
-        for edit in &self.edits {
-            if old_offset < edit.old_range.start {
-                break;
-            }
-            if old_offset == edit.old_range.start && edit.old_range.start == edit.old_range.end {
+        // The edits are in order and apart, so the first that ends at or
+        // after the offset is the one that holds it, if one does.
+        let at = self
+            .edits
+            .partition_point(|edit| edit.old_range.end < old_offset);
+        if let Some(edit) = self.edits.get(at) {
+            if old_offset >= edit.old_range.start {
                 return match side {
                     Side::Left => edit.new_range.start,
                     Side::Right => edit.new_range.end,
                 };
             }
-            if old_offset <= edit.old_range.end {
-                if old_offset == edit.old_range.start && side == Side::Left {
-                    return edit.new_range.start;
-                }
-                if old_offset == edit.old_range.end && side == Side::Right {
-                    return edit.new_range.end;
-                }
-                return match side {
-                    Side::Left => edit.new_range.start,
-                    Side::Right => edit.new_range.end,
-                };
-            }
-            shift += edit.delta;
         }
-        shift_offset(old_offset, shift)
+        // What the edits before it moved it by is in the last of them.
+        match at.checked_sub(1).map(|last| &self.edits[last]) {
+            Some(edit) => edit.new_range.end + (old_offset - edit.old_range.end),
+            None => old_offset,
+        }
     }
 
-    /// Map an offset from new coordinates back to old coordinates with border `side` bias.
+    /// Map an offset from new coordinates back to old coordinates with border `side` bias (`O(log E)`).
     pub fn new_to_old(&self, new_offset: usize, side: Side) -> usize {
-        let mut shift: isize = 0;
-        for edit in &self.edits {
-            if new_offset < edit.new_range.start {
-                break;
-            }
-            if new_offset <= edit.new_range.end {
-                if new_offset == edit.new_range.start && side == Side::Left {
-                    return edit.old_range.start;
-                }
-                if new_offset == edit.new_range.end && side == Side::Right {
-                    return edit.old_range.end;
-                }
+        let at = self
+            .edits
+            .partition_point(|edit| edit.new_range.end < new_offset);
+        if let Some(edit) = self.edits.get(at) {
+            if new_offset >= edit.new_range.start {
                 return match side {
                     Side::Left => edit.old_range.start,
                     Side::Right => edit.old_range.end,
                 };
             }
-            shift += edit.delta;
         }
-        shift_offset(new_offset, -shift)
+        match at.checked_sub(1).map(|last| &self.edits[last]) {
+            Some(edit) => edit.old_range.end + (new_offset - edit.new_range.end),
+            None => new_offset,
+        }
     }
 }

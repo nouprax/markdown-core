@@ -78,6 +78,38 @@ class SnapshotStressTest {
         assertEquals(10_000, read.get())
     }
 
+    /**
+     * A snapshot that one thread closes while others read it answers each
+     * read or refuses it as closed, and is released once.
+     */
+    @Test
+    fun aSnapshotClosedUnderItsReadersAnswersOrRefuses() {
+        val failure = AtomicReference<Throwable?>(null)
+        Session.open("# h\n\n- a\n- b\n\ntext *e* `c`\n").use { session ->
+            repeat(2_000) {
+                val snapshot = session.snapshot()
+                val readers =
+                    (0 until 4).map {
+                        thread {
+                            try {
+                                while (true) {
+                                    snapshot.tileTokens(0)
+                                    snapshot.tileNodes(snapshot.tileCount - 1)
+                                }
+                            } catch (closed: MarkdownCoreException) {
+                                if (closed.code != ErrorCode.SESSION_CLOSED) failure.compareAndSet(null, closed)
+                            } catch (error: Throwable) {
+                                failure.compareAndSet(null, error)
+                            }
+                        }
+                    }
+                val closers = (0 until 2).map { thread { snapshot.close() } }
+                (readers + closers).forEach { it.join() }
+            }
+        }
+        assertNull(failure.get(), failure.get()?.stackTraceToString())
+    }
+
     private fun check(snapshot: Snapshot) {
         val source = snapshot.text()
         assertEquals(Document.parse(source), snapshot.document())

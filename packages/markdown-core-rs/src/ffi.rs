@@ -18,6 +18,7 @@ use crate::session::{
     DialectProfile, OwnerId, ProfileChoice, ProfileError, Revision, Session, Snapshot, Unit,
 };
 use crate::wire;
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 /// The size of the message at `wire`: the `u32` after its mark.
 fn size_of(wire: *const u8) -> usize {
@@ -66,11 +67,26 @@ pub unsafe extern "C" fn markdown_core_wire_free(wire: *mut u8) {
     drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(wire, size)) });
 }
 
-/// An area of `size` bytes, for a host to write a source or edit buffer into.
+/// The alignment of an area of [`markdown_core_alloc`]: that of the widest
+/// value a host writes into one (a feature code, a session pointer).
+const AREA_ALIGN: usize = 8;
+
+/// The layout of an area of `size` bytes, or `None` for a size no area has.
+fn area_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.max(1), AREA_ALIGN).ok()
+}
+
+/// An area of `size` zeroed bytes, aligned for any value an entry point
+/// reads or writes through a pointer, for a host to write a source, an edit
+/// buffer or feature codes into, or to be given a session in. Null when
+/// there is no room for it.
 #[no_mangle]
 pub extern "C" fn markdown_core_alloc(size: usize) -> *mut u8 {
-    let area = vec![0u8; size.max(1)].into_boxed_slice();
-    Box::into_raw(area).cast::<u8>()
+    match area_layout(size) {
+        // SAFETY: the layout has a size of at least one byte.
+        Some(layout) => unsafe { alloc_zeroed(layout) },
+        None => core::ptr::null_mut(),
+    }
 }
 
 /// Release an area [`markdown_core_alloc`] gave for `size` bytes.
@@ -78,11 +94,16 @@ pub extern "C" fn markdown_core_alloc(size: usize) -> *mut u8 {
 /// # Safety
 ///
 /// `area` is an area `markdown_core_alloc(size)` returned and has not
-/// been released.
+/// been released, or null.
 #[no_mangle]
 pub unsafe extern "C" fn markdown_core_release(area: *mut u8, size: usize) {
-    // SAFETY: the area is a boxed slice of `size.max(1)` bytes.
-    drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(area, size.max(1))) });
+    if area.is_null() {
+        return;
+    }
+    if let Some(layout) = area_layout(size) {
+        // SAFETY: the area was made with this layout.
+        unsafe { dealloc(area, layout) };
+    }
 }
 
 /// Open an incremental [`Session`] over `size` UTF-8 bytes at `source` using
@@ -114,6 +135,10 @@ pub unsafe extern "C" fn markdown_core_session_open(
         unsafe { core::slice::from_raw_parts(source, size) }
     };
     let text = String::from_utf8_lossy(bytes);
+    // A byte that is not of the text reads as three.
+    if u32::try_from(text.len()).is_err() {
+        return core::ptr::null_mut();
+    }
     let Ok(session) = Session::open_with_unit(&text, DialectProfile::core(), unit_val) else {
         return core::ptr::null_mut();
     };
@@ -177,8 +202,20 @@ pub unsafe extern "C" fn markdown_core_session_edit(
     };
     // SAFETY: single-writer caller contract on `session`.
     let sess = unsafe { &mut *session };
+    // A revision that is not the current one is refused as that, whatever
+    // its edits would come to.
+    if sess.revision() != Revision(base_revision) {
+        return boxed_wire(wire::failure_wire(wire::STALE));
+    }
+    // The text an edit takes away is at least a byte a unit, so this is
+    // no less than the size the edits come to.
     let added: u64 = decoded.iter().map(|e| e.text.len() as u64).sum();
+    let taken: u64 = decoded
+        .iter()
+        .map(|e| e.range.end.saturating_sub(e.range.start) as u64)
+        .sum();
     if (sess.snapshot().len_bytes() as u64)
+        .saturating_sub(taken)
         .checked_add(added)
         .is_none_or(|sum| sum > u64::from(u32::MAX))
     {
@@ -295,6 +332,9 @@ pub unsafe extern "C" fn markdown_core_session_open_with_profile(
     disable_size: usize,
     out_session: *mut *mut Session,
 ) -> *mut u8 {
+    if out_session.is_null() {
+        return boxed_wire(wire::failure_wire(wire::BOUNDS));
+    }
     // SAFETY: the caller's contract.
     unsafe { *out_session = core::ptr::null_mut() };
     let unit_val = match unit {
@@ -317,6 +357,10 @@ pub unsafe extern "C" fn markdown_core_session_open_with_profile(
         unsafe { core::slice::from_raw_parts(source, size) }
     };
     let text = String::from_utf8_lossy(bytes);
+    // A byte that is not of the text reads as three.
+    if u32::try_from(text.len()).is_err() {
+        return boxed_wire(wire::failure_wire(wire::BOUNDS));
+    }
     match Session::open_with_unit(&text, profile, unit_val) {
         Ok(session) => {
             // SAFETY: the caller's contract.

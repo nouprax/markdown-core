@@ -591,3 +591,43 @@ fn features_on_and_off() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// An area of the C ABI holds whatever an entry point reads through a
+/// pointer (a feature code, a session), and a session is written nowhere
+/// when there is nowhere to write it.
+#[test]
+fn areas_hold_codes_and_sessions() {
+    for size in [0, 1, 2, 3, 4, 7, 8, 1025] {
+        let area = ffi::markdown_core_alloc(size);
+        assert!(!area.is_null());
+        assert_eq!(area as usize % 8, 0, "an area of {size} bytes");
+        // SAFETY: the area is of `size.max(1)` zeroed bytes.
+        assert_eq!(unsafe { *area }, 0);
+        // SAFETY: the area is as it was given.
+        unsafe { ffi::markdown_core_release(area, size) };
+    }
+    // SAFETY: nothing is released for null.
+    unsafe { ffi::markdown_core_release(core::ptr::null_mut(), 4) };
+
+    let source = "a\n";
+    // SAFETY: the source is that long, there is no code, and no session is written.
+    let sent = unsafe {
+        ffi::markdown_core_session_open_with_profile(
+            source.as_ptr(),
+            source.len(),
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    assert!(!sent.is_null());
+    // SAFETY: the message is whole.
+    let code = unsafe { core::slice::from_raw_parts(sent.add(9), 4) };
+    assert_eq!(code, markdown_core::wire::BOUNDS.to_le_bytes());
+    // SAFETY: the message is freed once.
+    unsafe { ffi::markdown_core_wire_free(sent) };
+}

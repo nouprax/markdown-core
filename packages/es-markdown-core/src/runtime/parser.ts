@@ -60,10 +60,15 @@ function allocateCodes(profile: ProfileCodes): { region: number; size: number; d
 
 export function openSessionWithProfile(source: string, unit: TextUnit, profile: ProfileCodes): number {
     const bytes = utf8Encoder.encode(source);
-    const region = allocateBytes(native, bytes);
-    const codes = allocateCodes(profile);
-    const out = native.markdown_core_alloc(4);
+    // Each region is released whichever of the later ones is refused.
+    let region = 0;
+    let codes: { region: number; size: number; disable: number } | undefined;
+    let out = 0;
     try {
+        region = allocateBytes(native, bytes);
+        codes = allocateCodes(profile);
+        out = native.markdown_core_alloc(4);
+        if (!out) throw new MarkdownCoreError("allocationFailed");
         const message = native.markdown_core_session_open_with_profile(
             region,
             bytes.length,
@@ -80,9 +85,9 @@ export function openSessionWithProfile(source: string, unit: TextUnit, profile: 
         if (!handle) throw new MarkdownCoreError("allocationFailed");
         return handle;
     } finally {
-        native.markdown_core_release(out, 4);
-        native.markdown_core_release(codes.region, codes.size);
-        native.markdown_core_release(region, bytes.length);
+        if (out) native.markdown_core_release(out, 4);
+        if (codes) native.markdown_core_release(codes.region, codes.size);
+        if (region) native.markdown_core_release(region, bytes.length);
     }
 }
 
