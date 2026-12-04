@@ -7,10 +7,10 @@
 
 use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Status};
 use crate::event::{Event, Kind as Step, Name, Sort};
-use crate::session::floor::{DefRun, FloorStats, ScopeStats};
+use crate::session::scope::{DefRun, ScopeStats, TileStats};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{
-    clone_shifted, BlockRecord, BlockTree, CloseTail, OpenHead, Spot, TileItem, TileNode,
+    clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileRecord, TileTree,
 };
 use crate::session::{SessionError, Unit};
 
@@ -378,7 +378,7 @@ fn narrow_wide(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-fn entry_depth(rec: &BlockRecord) -> usize {
+fn entry_depth(rec: &TileRecord) -> usize {
     rec.entry_state.containers.len()
 }
 
@@ -393,7 +393,7 @@ struct Peers {
     /// The node.
     bounds: Bounds,
     /// What they sum up to.
-    floor: FloorStats,
+    scope: ScopeStats,
     /// Whether the last of them is open where the tiles run out.
     open: bool,
     /// The identifier that a block identifier line after them gives.
@@ -403,12 +403,12 @@ struct Peers {
 /// How the peers of the scope at `depth` in a stretch sort for a
 /// definition list: none when the stretch is all in one of them, and no
 /// answer when the scope ends in the stretch.
-fn sorts(scope: &ScopeStats, depth: usize) -> Option<DefRun> {
+fn sorts(scope: &TileStats, depth: usize) -> Option<DefRun> {
     scope.blocks_at(depth)?;
     Some(
         scope
-            .floor_at(depth)
-            .map(|floor| floor.defs)
+            .scope_at(depth)
+            .map(|scope| scope.defs)
             .unwrap_or_default(),
     )
 }
@@ -419,13 +419,13 @@ fn sorts(scope: &ScopeStats, depth: usize) -> Option<DefRun> {
 /// stretches of tiles that fit whole are passed by their summary, so each
 /// lookup is `O(log B)`.
 pub(crate) struct Reader<'a> {
-    tree: &'a BlockTree,
+    tree: &'a TileTree,
     /// Where the document's node ends.
     end: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(tree: &'a BlockTree, end: usize) -> Self {
+    pub(crate) fn new(tree: &'a TileTree, end: usize) -> Self {
         Self { tree, end }
     }
 
@@ -468,8 +468,8 @@ impl<'a> Reader<'a> {
             .run_ahead(from, |scope| scope.blocks_at(depth) == Some(0));
         let (found, piece) = run.stop?;
         piece
-            .floor_at(depth)
-            .is_some_and(FloorStats::has_peers)
+            .scope_at(depth)
+            .is_some_and(ScopeStats::has_peers)
             .then_some(found)
     }
 
@@ -481,8 +481,8 @@ impl<'a> Reader<'a> {
         });
         let (found, piece) = run.stop?;
         piece
-            .floor_at(depth)
-            .is_some_and(FloorStats::has_peers)
+            .scope_at(depth)
+            .is_some_and(ScopeStats::has_peers)
             .then_some(found)
     }
 
@@ -497,7 +497,7 @@ impl<'a> Reader<'a> {
         let run = self.tree.run_back(past, |scope| {
             scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1)
         });
-        if !run.stats.floor_at(depth)?.anchored {
+        if !run.stats.scope_at(depth)?.anchored {
             return None;
         }
         self.before(spot.tile, spot.item, depth)
@@ -528,16 +528,19 @@ impl<'a> Reader<'a> {
             return Some((self.end, false, None));
         };
         let (stop, tail) = self.item(close)?;
-        let whole = ScopeStats::of_item(depth, item)
-            .combine(ScopeStats::of_item(depth + 1, tail), stop - base);
-        let end = whole.floor.end.map_or(self.end, |end| base + end);
-        Some((end, whole.floor.sealed, Some(close)))
+        // The tiles between the two, as one that ends where the last starts.
+        let between = TileStats::end(depth + 1, stop - base, 0, None);
+        let whole = TileStats::of_item(depth, item)
+            .combine(between)
+            .combine(TileStats::of_item(depth + 1, tail));
+        let end = whole.scope.end.map_or(self.end, |end| base + end);
+        Some((end, whole.scope.sealed, Some(close)))
     }
 
     /// The node that the peer at `spot` of the scope at `depth` is a part
     /// of with the peers it fuses with.
     fn peers(&self, spot: Spot, depth: usize) -> Option<Peers> {
-        let one = |scope: &ScopeStats| scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1);
+        let one = |scope: &TileStats| scope.blocks_at(depth).is_some_and(|blocks| blocks <= 1);
         let past = Spot {
             tile: spot.tile,
             item: spot.item + 1,
@@ -548,16 +551,16 @@ impl<'a> Reader<'a> {
             .run_ahead(lead.cut, |scope| scope.blocks_at(depth) == Some(0))
             .stop?;
         let run = self.tree.run_ahead(first, one);
-        let floor = *run.stats.floor_at(depth)?;
+        let scope = *run.stats.scope_at(depth)?;
         let (base, item) = self.item(first)?;
         let start = base + item.start()?;
         let open = run.stats.exit_depth > narrow(depth);
         let end = if open {
             self.end
         } else {
-            floor.end.map_or(start, |end| run.base + end)
+            scope.end.map_or(start, |end| run.base + end)
         };
-        let anchor = if floor.anchored {
+        let anchor = if scope.anchored {
             let last = self.before(run.cut.tile, run.cut.item, depth)?;
             match self.item(last)?.1 {
                 TileItem::Node(TileNode::AnchorLine { id, .. }) => Some(id.clone()),
@@ -569,7 +572,7 @@ impl<'a> Reader<'a> {
         Some(Peers {
             first,
             bounds: Bounds::new(start, end.max(start)),
-            floor,
+            scope,
             open,
             anchor,
         })
@@ -605,20 +608,20 @@ impl<'a> Reader<'a> {
         if run.stats.exit_depth > narrow(depth) {
             return Some(self.end);
         }
-        let end = run.stats.floor_at(depth)?.end?;
+        let end = run.stats.scope_at(depth)?.end?;
         Some(run.base + end)
     }
 
     /// The definition that the peer at `spot`, a definition or one more
     /// body of one, is in.
     fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
-        let bodies_of = |scope: &ScopeStats| {
+        let bodies_of = |scope: &TileStats| {
             sorts(scope, depth).is_some_and(|run| run.terms == 0 && run.others == 0)
         };
-        let one = |scope: &ScopeStats| {
+        let one = |scope: &TileStats| {
             sorts(scope, depth).is_some_and(|run| run.terms <= 1 && run.others == 0)
         };
-        let list = |scope: &ScopeStats| sorts(scope, depth).is_some_and(|run| run.others == 0);
+        let list = |scope: &TileStats| sorts(scope, depth).is_some_and(|run| run.others == 0);
         let (term, between) = match self.def_sort(spot)? {
             DefSort::Term { .. } => (spot, None),
             DefSort::Peer => {
@@ -678,7 +681,7 @@ impl<'a> Reader<'a> {
             }) => (*flavor, *start_value, *delimiter),
             _ => return None,
         };
-        let loose = found.floor.loose || found.open && found.floor.tail_body.loose;
+        let loose = found.scope.loose || found.open && found.scope.tail_body.loose;
         Some(ContainerProps::List {
             flavor,
             start,
@@ -723,7 +726,7 @@ impl<'a> Reader<'a> {
                     info: info.clone(),
                     language: language.clone(),
                     fenced: true,
-                    closed: found.floor.sealed,
+                    closed: found.scope.sealed,
                 },
                 anchor.clone(),
                 attributes.clone(),
@@ -869,7 +872,7 @@ struct Work<'a, 'b> {
     reader: &'b Reader<'a>,
     tile: usize,
     base: usize,
-    rec: &'a BlockRecord,
+    rec: &'a TileRecord,
     plan: Plan,
     scopes: Vec<Scope>,
     /// Where the last item ended.
@@ -1360,7 +1363,7 @@ impl Work<'_, '_> {
                     reader.peers(spot, depth)
                 };
                 let (whole, sealed) = found.map_or((bounds, *fence_closed), |found| {
-                    (found.bounds, found.floor.sealed)
+                    (found.bounds, found.scope.sealed)
                 });
                 let fields = if *is_formula {
                     (
@@ -1412,7 +1415,7 @@ impl Work<'_, '_> {
                         return;
                     };
                     let code = self.head(fields, Bounds::new(self.base, self.base), None);
-                    self.plan.heads[usize::from(code)].sealed = found.floor.sealed;
+                    self.plan.heads[usize::from(code)].sealed = found.scope.sealed;
                     let scope = self.scope();
                     scope.group = Some(Group::Code(code));
                     scope.last = Some(code);

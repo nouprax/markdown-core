@@ -6,8 +6,8 @@
 //! of a table, the pieces of a fenced block, a block and the identifier line
 //! after it. [`peer_fuses`] is the one rule for that, at each depth.
 //!
-//! A stretch of items goes down to a least depth and up from it: its floor.
-//! [`FloorStats`] sums up the peers a stretch has at its floor, so that two
+//! A stretch of items goes down to a least depth and up from it.
+//! [`ScopeStats`] sums up the peers a stretch has at that depth, so that two
 //! stretches side by side combine into the summary of both.
 
 use crate::ast::{Kind, Node};
@@ -122,7 +122,7 @@ impl DefRun {
     }
 }
 
-/// The peers a stretch of items has at its floor.
+/// The peers a stretch of items has in its least deep scope.
 ///
 /// Offsets are from the start of the first tile of the stretch. The fields
 /// of a list, a fenced block or a definition are those of the node the
@@ -130,7 +130,7 @@ impl DefRun {
 /// that is one node.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct FloorStats {
+pub struct ScopeStats {
     /// How many nodes the peers that start here make, when nothing is
     /// before them.
     pub blocks: usize,
@@ -157,7 +157,7 @@ pub struct FloorStats {
     /// The content lines here of the list item that is open where the
     /// stretch ends.
     pub tail_body: BodyRun,
-    /// The content lines here of the list item the floor is the content of.
+    /// The content lines here of the list item that scope is the content of.
     pub outer_body: BodyRun,
     /// A fence closes the fenced block, or the directive, that ends here.
     pub sealed: bool,
@@ -165,7 +165,7 @@ pub struct FloorStats {
     pub defs: DefRun,
 }
 
-impl FloorStats {
+impl ScopeStats {
     /// Whether a peer starts here.
     #[must_use]
     pub fn has_peers(&self) -> bool {
@@ -370,9 +370,18 @@ fn anchor_end(item: &TileItem) -> Option<usize> {
     }
 }
 
-/// The depths of a stretch and its floor.
+/// What a stretch of tiles, or of items of one tile, sums up to: its
+/// size, its depths, and the peers of its least deep scope, with offsets
+/// from the start of its first tile.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ScopeStats {
+pub struct TileStats {
+    /// The bytes of the tiles that end in the stretch.
+    pub bytes: usize,
+    /// How many tiles end in the stretch.
+    pub tiles: usize,
+    /// How far a tile of the stretch read, from the start of the stretch:
+    /// `0` when none read past its end.
+    pub max_reach: usize,
     /// Whether the stretch has an item or a tile: the default has none.
     pub live: bool,
     /// The depth where the stretch starts.
@@ -381,13 +390,11 @@ pub struct ScopeStats {
     pub exit_depth: u16,
     /// The least depth in it.
     pub min_depth: u16,
-    /// Whether a tile ends in the stretch.
-    pub ended: bool,
     /// The count of quote markers on the blank line that the last tile to
     /// end in the stretch ended on, when it ended on one.
     pub last_tail_quotes: Option<u16>,
     /// The peers at `min_depth`.
-    pub floor: FloorStats,
+    pub scope: ScopeStats,
     /// Where the identifier of the first peer ends, when that peer is an
     /// identifier line.
     first_anchor_end: Option<usize>,
@@ -397,7 +404,7 @@ fn narrow(depth: usize) -> u16 {
     u16::try_from(depth).unwrap_or(u16::MAX)
 }
 
-impl ScopeStats {
+impl TileStats {
     /// The summary of a stretch with no item, at `depth`.
     #[must_use]
     pub fn level(depth: usize) -> Self {
@@ -416,12 +423,12 @@ impl ScopeStats {
     #[must_use]
     pub fn of_body(depth: usize, body: BodyRun) -> Self {
         let mut out = Self::level(depth);
-        out.floor.outer_body = body;
+        out.scope.outer_body = body;
         out
     }
 
     /// The summary of the one item `item`, which is at `depth`. What an
-    /// item step tells is of the scope it names: [`ScopeStats::of_body`].
+    /// item step tells is of the scope it names: [`TileStats::of_body`].
     #[must_use]
     pub fn of_item(depth: usize, item: &TileItem) -> Self {
         let mut out = Self::level(depth);
@@ -429,35 +436,41 @@ impl ScopeStats {
             TileItem::ItemStep { .. } => {}
             TileItem::Open(head) => {
                 out.exit_depth = narrow(depth + 1);
-                out.floor = FloorStats::of_open(head);
+                out.scope = ScopeStats::of_open(head);
             }
             TileItem::Close(tail) => {
                 let below = narrow(depth.saturating_sub(1));
                 out.exit_depth = below;
                 out.min_depth = below;
-                out.floor = FloorStats::of_close(tail);
+                out.scope = ScopeStats::of_close(tail);
             }
             TileItem::Node(node) => {
-                out.floor = FloorStats::of_node(node);
+                out.scope = ScopeStats::of_node(node);
                 out.first_anchor_end = anchor_end(item);
             }
         }
         out
     }
 
-    /// The summary of the stretch up to the end of its tile, which ended on
-    /// a blank line of `quotes` quote markers when it ended on one.
+    /// The summary of the end of a tile of `bytes` bytes, at `depth`, with
+    /// no item: the tile read `reach` bytes from its start when it read
+    /// past its end, and ended on a blank line of `quotes` quote markers
+    /// when it ended on one.
     #[must_use]
-    pub fn closed(mut self, quotes: Option<u16>) -> Self {
-        self.ended = true;
-        self.last_tail_quotes = quotes;
-        self
+    pub fn end(depth: usize, bytes: usize, reach: usize, quotes: Option<u16>) -> Self {
+        Self {
+            bytes,
+            tiles: 1,
+            max_reach: reach,
+            last_tail_quotes: quotes,
+            ..Self::level(depth)
+        }
     }
 
-    /// The peers of the scope at `depth`, when that is the floor.
+    /// The peers of the scope at `depth`, when that is the least deep one.
     #[must_use]
-    pub fn floor_at(&self, depth: usize) -> Option<&FloorStats> {
-        (self.live && self.min_depth == narrow(depth)).then_some(&self.floor)
+    pub fn scope_at(&self, depth: usize) -> Option<&ScopeStats> {
+        (self.live && self.min_depth == narrow(depth)).then_some(&self.scope)
     }
 
     /// How many nodes the peers of the scope at `depth` make here: none
@@ -469,38 +482,45 @@ impl ScopeStats {
         if !self.live || self.min_depth > depth {
             Some(0)
         } else if self.min_depth == depth {
-            Some(self.floor.blocks)
+            Some(self.scope.blocks)
         } else {
             None
         }
     }
 
     /// The summary of the stretch of `self` and then that of `right`,
-    /// whose first tile starts `shift` after the first tile of `self`.
+    /// which starts where the tiles that end in `self` end.
     #[must_use]
-    pub fn combine(self, right: Self, shift: usize) -> Self {
+    pub fn combine(self, right: Self) -> Self {
         if !self.live {
-            return right.moved(shift);
+            return right;
         }
         if !right.live {
             return self;
         }
+        let shift = self.bytes;
         let mut out = Self {
+            bytes: self.bytes + right.bytes,
+            tiles: self.tiles + right.tiles,
+            max_reach: self.max_reach.max(if right.max_reach > 0 {
+                shift + right.max_reach
+            } else {
+                0
+            }),
             live: true,
             entry_depth: self.entry_depth,
             exit_depth: right.exit_depth,
             min_depth: self.min_depth.min(right.min_depth),
-            ended: self.ended || right.ended,
-            last_tail_quotes: if right.ended {
+            last_tail_quotes: if right.tiles > 0 {
                 right.last_tail_quotes
             } else {
                 self.last_tail_quotes
             },
-            floor: self.floor,
+            scope: self.scope,
             first_anchor_end: self.first_anchor_end,
         };
-        let (left, mut next) = (self.floor, right.floor.shifted(shift));
-        if self.ended {
+        let (left, mut next) = (self.scope, right.scope.shifted(shift));
+        if self.tiles > 0 {
             // The tile before the identifier line's tile ends in `self`.
             if let LeftBorder::Anchor {
                 quotes,
@@ -517,23 +537,23 @@ impl ScopeStats {
         if self.min_depth < right.min_depth {
             // `right` is in the container that is open where `self` ends.
             if right.min_depth == self.min_depth + 1 {
-                out.floor.tail_body = left.tail_body.then(next.outer_body);
+                out.scope.tail_body = left.tail_body.then(next.outer_body);
             }
             return out;
         }
         if self.min_depth > right.min_depth {
             // `self` is in the container that `right` closes first.
-            out.floor = next;
+            out.scope = next;
             out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
             if self.min_depth == right.min_depth + 1 {
-                out.floor.lead_body = left.outer_body.then(next.lead_body);
+                out.scope.lead_body = left.outer_body.then(next.lead_body);
             }
             return out;
         }
         let across = self.exit_depth > self.min_depth;
         let fused = left.has_peers() && next.has_peers() && peer_fuses(left.last, next.first);
         let anchors = fused && matches!(next.first, LeftBorder::Anchor { .. });
-        let mut floor = FloorStats {
+        let mut scope = ScopeStats {
             blocks: left.blocks + next.blocks - usize::from(fused),
             first: if left.has_peers() {
                 left.first
@@ -574,39 +594,31 @@ impl ScopeStats {
         if across {
             // One container is open from `self` into `right`.
             if next.end_leads {
-                floor.end = next_end.max(left.open_least_end).or(left.end);
+                scope.end = next_end.max(left.open_least_end).or(left.end);
             } else if next_end.is_some() {
-                floor.end = next_end;
+                scope.end = next_end;
             }
-            floor.end_leads = false;
-            floor.loose |= left.tail_body.then(next.lead_body).loose;
-            floor.tail_blank = next.tail_blank;
+            scope.end_leads = false;
+            scope.loose |= left.tail_body.then(next.lead_body).loose;
+            scope.tail_blank = next.tail_blank;
         } else {
             if next_end.is_some() {
-                floor.end = if fused {
+                scope.end = if fused {
                     next_end.max(left.end)
                 } else {
                     next_end
                 };
-                floor.end_leads = false;
+                scope.end_leads = false;
             }
             if next.has_peers() {
                 // A blank line after a list item and before the next one
                 // of its list.
-                floor.loose |=
+                scope.loose |=
                     fused && left.tail_blank && matches!(next.first, LeftBorder::List { .. });
-                floor.tail_blank = next.tail_blank;
+                scope.tail_blank = next.tail_blank;
             }
         }
-        out.floor = floor;
+        out.scope = scope;
         out
-    }
-
-    /// The summary as one that starts `shift` after where offsets count
-    /// from.
-    fn moved(mut self, shift: usize) -> Self {
-        self.floor = self.floor.shifted(shift);
-        self.first_anchor_end = self.first_anchor_end.map(|end| end + shift);
-        self
     }
 }

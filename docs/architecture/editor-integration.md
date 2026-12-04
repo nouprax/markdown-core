@@ -43,7 +43,7 @@ interior mutability, or call back into a writer.
 | Layer | Module | Owns (sole writer) | Reads | Never |
 | --- | --- | --- | --- | --- |
 | L0 Text | `session::text` (`TextStore`, `PositionMap`) | Bytes, line breaks, per-node `(bytes, utf16, breaks)` summaries, every unit conversion | — | Knows about syntax |
-| L1 Block | `session::tree` (`BlockTree`, `BlockRecord`) | Tiles, checkpoints, container frames, tile-relative **block events** | L0 | Resolves inline syntax |
+| L1 Block | `session::tree` (`TileTree`, `TileRecord`) | Tiles, checkpoints, container frames, tile-relative **block events** | L0 | Resolves inline syntax |
 | L2 Inline | `session::tree::InlineData` produced by the inline runner | Per-host resolved **inline events**, including delimiter state (§3) | L0, L3 (probe only) | Spans hosts |
 | L3 Relation | `session::index` (`RelationIndex`) | Definition candidates and winners, host dependents, `OwnerId → OrderKey` | L1, L2 summaries | Parses |
 | L4 Transaction | `session::driver` | The only code that builds a `DriverState`; produces `Snapshot` and `EditDiff` | L0–L3 | Is reachable from a reader |
@@ -145,7 +145,7 @@ remains exact when the same line also carries task-list `[x]` or attribute
 - Each event `Name` gets exactly one `Class` in an exhaustive `match`, the same
   pattern as `Name::role` (`src/event.rs:4034`). A new event name does not
   compile until it is classified.
-- Tokens come from `BlockRecord::block_events` and each host's
+- Tokens come from `TileRecord::block_events` and each host's
   `InlineData::sub_events`, shifted by the tile start. No byte is rescanned
   and no rule runs; the reader increments no parse counter.
 - A gap between leaf events is a tokenizer defect. It is fixed in the
@@ -378,10 +378,10 @@ of the matching canonical node (for example a fence's
 reported with `Cause::Container` (list `tight` flipped, table columns
 realigned, fence closed, opener attributes edited, or a trailing `#id#`
 attached or detached) can be redrawn from `tile_nodes` alone. A tile's own
-`nodes`, `piece` and `opener` come from `BlockRecord::rel_items` and its
+`nodes`, `piece` and `opener` come from `TileRecord::rel_items` and its
 hosts; inherited `ContainerHead` fields and `container_bounds` come from
-`BlockTree` opener/tail lookups and the one associative summary of the peers
-of a scope at any depth (`ScopeStats` and `FloorStats` in `session/floor.rs`,
+`TileTree` opener/tail lookups and the one associative summary of the peers
+of a scope at any depth (`TileStats` and `ScopeStats` in `session/scope.rs`,
 fused by the single rule `peer_fuses`) in `O(log B)`. The projection layer
 redraws exactly the tiles in `EditDiff::tiles`.
 

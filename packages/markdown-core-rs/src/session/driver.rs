@@ -1,5 +1,5 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
-//! `InlineLevel` segmented host runner, and `BlockTree` / `RelationIndex` coordinator.
+//! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
 use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::{content, document, heading, string, text};
@@ -7,10 +7,11 @@ use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
 use crate::parser::ParseState;
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
+use crate::session::scope::TileStats;
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    chain_break, BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame,
-    InlineData, InlineHostSlot, TileItem,
+    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, TileItem,
+    TileRecord, TileTree,
 };
 use crate::session::{CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side};
 use crate::state::{Name as StateName, State};
@@ -44,7 +45,7 @@ pub struct FaultSwitch {
 #[derive(Clone, Debug)]
 pub(crate) struct DriverState {
     pub(crate) text: TextStore,
-    pub(crate) tree: BlockTree,
+    pub(crate) tree: TileTree,
     pub(crate) relations: RelationIndex,
     pub(crate) doc_span_end: usize,
     _sealed: (),
@@ -234,7 +235,7 @@ pub(crate) fn commit_transaction(
         counters.ran_to_eof = true;
         let state = DriverState {
             text: new_text,
-            tree: BlockTree::default(),
+            tree: TileTree::default(),
             relations: RelationIndex::default(),
             doc_span_end: 0,
             _sealed: (),
@@ -322,7 +323,7 @@ pub(crate) fn commit_transaction(
             st
         };
 
-        let mut old_removed_in_win: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
+        let mut old_removed_in_win: Vec<(usize, Arc<TileRecord>)> = Vec::new();
         let mut raw_scanned_in_win: Vec<(usize, RawTile)> = Vec::new();
 
         loop {
@@ -385,8 +386,8 @@ pub(crate) fn commit_transaction(
 
         // Trim untouched identical leading/trailing tiles from the rescan window so `EditDiff`
         // reports only the genuinely changed interior owners!
-        let mut lead_reused: Vec<Arc<BlockRecord>> = Vec::new();
-        let mut tail_reused: Vec<Arc<BlockRecord>> = Vec::new();
+        let mut lead_reused: Vec<Arc<TileRecord>> = Vec::new();
+        let mut tail_reused: Vec<Arc<TileRecord>> = Vec::new();
         if !switches.no_reuse {
             while !old_removed_in_win.is_empty() && !raw_scanned_in_win.is_empty() {
                 let (o_start, ref o_rec) = old_removed_in_win[0];
@@ -673,7 +674,7 @@ pub(crate) fn commit_transaction(
                 new_profile,
                 (&pt.raw.entry_state, pt.raw.kept_depth, &pt.raw.exit_state),
             );
-            let cached_stats = BlockStats::from_tile(
+            let cached_stats = TileStats::from_tile(
                 pt.raw.tile_bytes,
                 pt.raw.read_ahead_bytes,
                 &pt.raw.entry_state,
@@ -684,7 +685,7 @@ pub(crate) fn commit_transaction(
             );
             counters.created_blocks += 1;
 
-            built_recs.push(Arc::new(BlockRecord {
+            built_recs.push(Arc::new(TileRecord {
                 owner_id: pt.owner_id,
                 order_key: pt.order_key,
                 tile_bytes: pt.raw.tile_bytes,
@@ -707,9 +708,9 @@ pub(crate) fn commit_transaction(
         pieces[piece_idx] = BlockPiece::Records(built_recs);
     }
 
-    let mut tree = BlockTree::assemble(pieces);
+    let mut tree = TileTree::assemble(pieces);
 
-    // Handle remote hosts residing in untouched BlockTree tiles in `O(k log B)` via `OrderKey`!
+    // Handle remote hosts residing in untouched TileTree tiles in `O(k log B)` via `OrderKey`!
     let left_presence: BTreeSet<HostId> = outcome
         .presence_hosts
         .difference(&handled_remote)
@@ -726,7 +727,7 @@ pub(crate) fn commit_transaction(
                 aim_orders.insert(ord_key.clone());
             }
         }
-        let mut updates: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
+        let mut updates: Vec<(usize, Arc<TileRecord>)> = Vec::new();
         for ord_key in aim_orders {
             let Some((tile_idx, t_start, rec)) = tree.tile_at_order_key(&ord_key) else {
                 continue;
@@ -790,7 +791,7 @@ pub(crate) fn commit_transaction(
                 new_profile,
                 (&rec.entry_state, rec.kept_depth, &rec.exit_state),
             );
-            let cached_stats = BlockStats::from_tile(
+            let cached_stats = TileStats::from_tile(
                 rec.tile_bytes,
                 rec.read_ahead_bytes,
                 &rec.entry_state,
@@ -836,7 +837,7 @@ pub(crate) fn commit_transaction(
 fn is_identical_reused_tile(
     pos_map: &PositionMap,
     o_start: usize,
-    o_rec: &BlockRecord,
+    o_rec: &TileRecord,
     t_start: usize,
     raw: &RawTile,
 ) -> bool {
@@ -922,7 +923,7 @@ fn rebuild_all_on_text(
         return (
             DriverState {
                 text,
-                tree: BlockTree::default(),
+                tree: TileTree::default(),
                 relations: core::mem::take(relations),
                 doc_span_end,
                 _sealed: (),
@@ -1007,7 +1008,7 @@ fn rebuild_all_on_text(
             profile,
             (&raw.entry_state, raw.kept_depth, &raw.exit_state),
         );
-        let cached_stats = BlockStats::from_tile(
+        let cached_stats = TileStats::from_tile(
             raw.tile_bytes,
             raw.read_ahead_bytes,
             &raw.entry_state,
@@ -1019,7 +1020,7 @@ fn rebuild_all_on_text(
         counters.created_blocks += 1;
         cur_byte += raw.tile_bytes;
 
-        records.push(Arc::new(BlockRecord {
+        records.push(Arc::new(TileRecord {
             owner_id: owner,
             order_key: ord_key,
             tile_bytes: raw.tile_bytes,
@@ -1040,7 +1041,7 @@ fn rebuild_all_on_text(
         }));
     }
 
-    let tree = BlockTree::from_records(&records);
+    let tree = TileTree::from_records(&records);
     (
         DriverState {
             text,
@@ -1253,7 +1254,7 @@ fn line_after_blank_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
 }
 
 fn predecessor_cut_broken(
-    p_rec: &BlockRecord,
+    p_rec: &TileRecord,
     store: &TextStore,
     p_new_start: usize,
     p_new_end: usize,

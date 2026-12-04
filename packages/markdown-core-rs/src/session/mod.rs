@@ -4,10 +4,10 @@
 mod delta;
 pub mod driver;
 pub mod features;
-pub mod floor;
 pub mod index;
 pub mod profile;
 pub mod read;
+pub mod scope;
 pub mod sum;
 pub mod text;
 pub mod tree;

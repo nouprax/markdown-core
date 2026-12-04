@@ -70,7 +70,7 @@
             "why": "Dropping a tree node drops its children, one tier lower. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
             "functions": [
                 "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::text::TextLeaf>>",
-                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::tree::BlockRecord>>"
+                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::tree::TileRecord>>"
             ]
         },
         {

@@ -1,14 +1,14 @@
-//! The tiles of a document (`BlockTree`): tile-relative syntax fragments in a summarized tree.
+//! The tiles of a document (`TileTree`): tile-relative syntax fragments in a summarized tree.
 //!
-//! Separates immutable syntax content (`Arc<BlockRecord>`, `Arc<InlineData>`,
+//! Separates immutable syntax content (`Arc<TileRecord>`, `Arc<InlineData>`,
 //! `Arc<Vec<TileItem>>` with tile-relative `Bounds`) from absolute document byte offsets,
 //! supporting both top-level and container-interior incremental splicing in `O(log B)`
 //! with zero recursive functions or recursive `Clone`/`Drop` instantiations.
 
 use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Note, Referent, Status};
 use crate::event::Event;
-use crate::session::floor::{BodyRun, ScopeStats};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
+use crate::session::scope::{BodyRun, TileStats};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::tokenizer::{Container, FlowState};
@@ -235,7 +235,7 @@ pub enum CloseTail {
     },
 }
 
-/// Bracketed AST construction operation emitted by a [`BlockRecord`].
+/// Bracketed AST construction operation emitted by a [`TileRecord`].
 #[derive(Debug)]
 pub enum TileItem {
     Node(TileNode),
@@ -260,7 +260,7 @@ pub struct InlineData {
     pub probed_defs: Vec<DefKey>,
 }
 
-/// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`BlockRecord`].
+/// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
 #[derive(Clone, Debug)]
 pub struct InlineHostSlot {
     pub host_id: HostId,
@@ -271,9 +271,9 @@ pub struct InlineHostSlot {
     pub data: Arc<InlineData>,
 }
 
-/// Immutable, tile-relative syntax unit stored in [`BlockTree`].
+/// Immutable, tile-relative syntax unit stored in [`TileTree`].
 #[derive(Clone, Debug)]
-pub struct BlockRecord {
+pub struct TileRecord {
     pub owner_id: OwnerId,
     pub order_key: OrderKey,
     /// Total byte width of this tile (`[tile_start, tile_end)`), including trailing blank lines.
@@ -301,25 +301,30 @@ pub struct BlockRecord {
     /// Bracketed tile-relative AST operations (`Node`, `Open`, `ItemStep`, `Close`).
     pub rel_items: Arc<Vec<TileItem>>,
     /// Cached single-tile summary.
-    pub cached_stats: BlockStats,
+    pub cached_stats: TileStats,
 }
 
-impl BlockRecord {
+impl TileRecord {
     #[must_use]
-    pub fn stats(&self) -> BlockStats {
+    pub fn stats(&self) -> TileStats {
         self.cached_stats
     }
 
     /// The summary of each of the items.
     #[must_use]
-    pub(crate) fn pieces(&self) -> Vec<ScopeStats> {
+    pub(crate) fn pieces(&self) -> Vec<TileStats> {
         pieces(self.entry_state.containers.len(), &self.rel_items)
     }
 
     /// The summary of the end of the tile, with no item.
     #[must_use]
-    pub(crate) fn tail(&self) -> ScopeStats {
-        ScopeStats::level(self.exit_state.containers.len()).closed(self.tail_blank_quotes)
+    pub(crate) fn tail(&self) -> TileStats {
+        TileStats::end(
+            self.exit_state.containers.len(),
+            self.tile_bytes,
+            self.cached_stats.max_reach,
+            self.tail_blank_quotes,
+        )
     }
 }
 
@@ -334,12 +339,12 @@ pub(crate) struct Spot {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Run {
     /// Its summary, with offsets from `base`.
-    pub stats: ScopeStats,
+    pub stats: TileStats,
     /// Where the first tile of the stretch starts.
     pub base: usize,
     /// The item that the stretch does not fit with, and its summary: none
     /// when the tiles ran out.
-    pub stop: Option<(Spot, ScopeStats)>,
+    pub stop: Option<(Spot, TileStats)>,
     /// The item at the end of the stretch that the walk went to: its
     /// first item when the walk went back, the item after its last one
     /// when it went on.
@@ -425,17 +430,6 @@ impl TileItem {
     }
 }
 
-/// What a stretch of tiles side by side sums up to.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct BlockStats {
-    pub bytes: usize,
-    pub tiles: usize,
-    pub max_reach: usize,
-    /// The depths of the stretch and the peers at its floor, with offsets
-    /// from the start of the first tile.
-    pub scope: ScopeStats,
-}
-
 /// The summary of each of `items`, the first of which is at depth `entry`.
 ///
 /// What the lines of a list item do to its list is told by an item step,
@@ -443,12 +437,12 @@ pub struct BlockStats {
 /// where the items are at the depth of that scope, at the step or else
 /// after the item that closes down to it.
 #[must_use]
-pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<ScopeStats> {
+pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
     let mut out = Vec::with_capacity(items.len());
     let mut depth = entry;
     let mut waits: Vec<(usize, BodyRun)> = Vec::new();
     for item in items {
-        let mut piece = ScopeStats::of_item(depth, item);
+        let mut piece = TileStats::of_item(depth, item);
         match item {
             TileItem::ItemStep {
                 item_depth,
@@ -462,7 +456,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<ScopeStats> {
                     blank: *has_blank,
                 };
                 if item_depth + 1 == depth {
-                    piece = ScopeStats::of_body(depth, body);
+                    piece = TileStats::of_body(depth, body);
                 } else {
                     waits.push((item_depth + 1, body));
                 }
@@ -472,7 +466,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<ScopeStats> {
                 depth = depth.saturating_sub(1);
                 if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
                     let (_, body) = waits.swap_remove(at);
-                    piece = piece.combine(ScopeStats::of_body(depth, body), 0);
+                    piece = piece.combine(TileStats::of_body(depth, body));
                 }
             }
             TileItem::Node(_) => {}
@@ -482,7 +476,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<ScopeStats> {
     out
 }
 
-impl BlockStats {
+impl TileStats {
     /// The summary of one tile.
     #[must_use]
     pub fn from_tile(
@@ -494,79 +488,54 @@ impl BlockStats {
         tail_blank_quotes: Option<u16>,
         items: &[TileItem],
     ) -> Self {
-        let max_reach = if read_ahead_bytes > 0 {
+        let reach = if read_ahead_bytes > 0 {
             tile_bytes + read_ahead_bytes
         } else {
             0
         };
         let entry = entry_state.containers.len();
-        let mut scope = ScopeStats::level(entry);
+        let mut stats = TileStats::level(entry);
         for piece in pieces(entry, items) {
-            scope = scope.combine(piece, 0);
+            stats = stats.combine(piece);
         }
         debug_assert_eq!(
-            usize::from(scope.exit_depth),
+            usize::from(stats.exit_depth),
             exit_state.containers.len(),
             "the items of a tile leave open what the tile leaves open"
         );
         debug_assert_eq!(
-            usize::from(scope.min_depth),
+            usize::from(stats.min_depth),
             kept_depth,
             "the items of a tile close what the tile closes"
         );
-        Self {
-            bytes: tile_bytes,
-            tiles: 1,
-            max_reach,
-            scope: scope.closed(tail_blank_quotes),
-        }
-    }
-
-    #[must_use]
-    pub fn combine(self, right: Self) -> Self {
-        if self.tiles == 0 {
-            return right;
-        }
-        if right.tiles == 0 {
-            return self;
-        }
-        let right_reach = if right.max_reach > 0 {
-            self.bytes + right.max_reach
-        } else {
-            0
-        };
-        Self {
-            bytes: self.bytes + right.bytes,
-            tiles: self.tiles + right.tiles,
-            max_reach: self.max_reach.max(right_reach),
-            scope: self.scope.combine(right.scope, self.bytes),
-        }
+        let depth = exit_state.containers.len();
+        stats.combine(TileStats::end(depth, tile_bytes, reach, tail_blank_quotes))
     }
 }
 
-impl TreeStats for BlockStats {
+impl TreeStats for TileStats {
     fn combine(self, right: Self) -> Self {
-        BlockStats::combine(self, right)
+        TileStats::combine(self, right)
     }
 }
 
-impl TreeItem for BlockRecord {
-    type Stats = BlockStats;
+impl TreeItem for TileRecord {
+    type Stats = TileStats;
 
-    fn stats(&self) -> BlockStats {
+    fn stats(&self) -> TileStats {
         self.cached_stats
     }
 }
 
 /// The tiles of a document, in order, with their summaries.
 #[derive(Clone, Debug, Default)]
-pub struct BlockTree {
-    tree: SumTree<BlockRecord>,
+pub struct TileTree {
+    tree: SumTree<TileRecord>,
 }
 
-impl BlockTree {
+impl TileTree {
     #[must_use]
-    pub fn from_records(records: &[Arc<BlockRecord>]) -> Self {
+    pub fn from_records(records: &[Arc<TileRecord>]) -> Self {
         Self {
             tree: SumTree::from_items(records),
         }
@@ -574,7 +543,7 @@ impl BlockTree {
 
     /// The summary of all tiles (`O(1)`).
     #[must_use]
-    pub fn stats(&self) -> BlockStats {
+    pub fn stats(&self) -> TileStats {
         self.tree.stats()
     }
 
@@ -585,7 +554,7 @@ impl BlockTree {
 
     #[must_use]
     pub fn ast_block_count(&self) -> usize {
-        self.stats().scope.blocks_at(0).unwrap_or(0)
+        self.stats().blocks_at(0).unwrap_or(0)
     }
 
     #[must_use]
@@ -595,21 +564,21 @@ impl BlockTree {
 
     /// Look up tile `tile_idx` and its absolute start byte in `O(log B)`.
     #[must_use]
-    pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<BlockRecord>)> {
+    pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<TileRecord>)> {
         let place = self.tree.place(tile_idx)?;
         Some((place.before.bytes, place.item))
     }
 
     /// Find `(tile_idx, tile_start_byte, rec)` matching `aim`, by the order of the `OrderKey`s.
     #[must_use]
-    pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<BlockRecord>)> {
+    pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<TileRecord>)> {
         let place = self.tree.search(|rec| rec.order_key.cmp(aim))?;
         Some((place.index, place.before.bytes, place.item))
     }
 
     /// Find the tile at `byte_offset` in `O(log B)`, returning `(tile_idx, tile_start, rec)`.
     #[must_use]
-    pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<BlockRecord>)> {
+    pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<TileRecord>)> {
         let clamped = byte_offset.min(self.stats().bytes);
         let place = self.tree.seek(|stats| stats.bytes > clamped)?;
         Some((place.index, place.before.bytes, place.item))
@@ -665,15 +634,15 @@ impl BlockTree {
     /// The item that starts top-level block `index`, with the start of its
     /// tile and the tile, in `O(log B)`.
     #[must_use]
-    pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<BlockRecord>)> {
-        let past = |scope: &ScopeStats| scope.blocks_at(0).is_some_and(|blocks| blocks > index);
-        if !past(&self.stats().scope) {
+    pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<TileRecord>)> {
+        let past = |scope: &TileStats| scope.blocks_at(0).is_some_and(|blocks| blocks > index);
+        if !past(&self.stats()) {
             return None;
         }
-        let place = self.tree.seek(|stats| past(&stats.scope))?;
-        let mut scope = place.before.scope;
+        let place = self.tree.seek(past)?;
+        let mut scope = place.before;
         for (item, piece) in place.item.pieces().iter().enumerate() {
-            scope = scope.combine(*piece, place.before.bytes);
+            scope = scope.combine(*piece);
             if past(&scope) {
                 let spot = Spot {
                     tile: place.index,
@@ -693,7 +662,7 @@ impl BlockTree {
         let run = self.run_ahead(spot, |scope| {
             scope.blocks_at(0).is_some_and(|blocks| blocks <= 1)
         });
-        let end = run.stats.floor.end.map_or(start, |end| run.base + end);
+        let end = run.stats.scope.end.map_or(start, |end| run.base + end);
         Some(Bounds::new(start, end.max(start)))
     }
 
@@ -701,16 +670,15 @@ impl BlockTree {
     /// summary `fits`, where a stretch that fits does so without its last
     /// items too. A stretch of tiles that fits whole is passed whole:
     /// `O(log B)`.
-    pub(crate) fn run_ahead(&self, from: Spot, fits: impl Fn(&ScopeStats) -> bool) -> Run {
-        let mut stats = ScopeStats::default();
+    pub(crate) fn run_ahead(&self, from: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
+        let mut stats = TileStats::default();
         let mut base = self.total_bytes();
-        let mut span = 0usize;
         let mut first = from.tile;
         if let Some((start, rec)) = self.tile_at(from.tile) {
             base = start;
             if from.item > 0 {
                 for (item, piece) in rec.pieces().iter().enumerate().skip(from.item) {
-                    let next = stats.combine(*piece, 0);
+                    let next = stats.combine(*piece);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: from.tile,
@@ -726,8 +694,7 @@ impl BlockTree {
                     stats = next;
                 }
                 if stats.live {
-                    stats = stats.closed(rec.tail_blank_quotes);
-                    span = rec.tile_bytes;
+                    stats = stats.combine(rec.tail());
                 } else {
                     base += rec.tile_bytes;
                 }
@@ -737,31 +704,28 @@ impl BlockTree {
         let mut stop = None;
         self.tree.walk(first, &mut |visit| match visit {
             Visit::Tree { stats: all, .. } => {
-                let next = stats.combine(all.scope, span);
+                let next = stats.combine(all);
                 if !fits(&next) {
                     return Walk::Open;
                 }
                 stats = next;
-                span += all.bytes;
                 Walk::Pass
             }
             Visit::Item { item: rec, index } => {
-                let next = stats.combine(rec.cached_stats.scope, span);
+                let next = stats.combine(rec.cached_stats);
                 if fits(&next) {
                     stats = next;
-                    span += rec.tile_bytes;
                     return Walk::Pass;
                 }
                 for (item, piece) in rec.pieces().iter().enumerate() {
-                    let next = stats.combine(*piece, span);
+                    let next = stats.combine(*piece);
                     if !fits(&next) {
                         stop = Some((Spot { tile: index, item }, *piece));
                         return Walk::Stop;
                     }
                     stats = next;
                 }
-                stats = stats.combine(rec.tail(), span);
-                span += rec.tile_bytes;
+                stats = stats.combine(rec.tail());
                 Walk::Pass
             }
         });
@@ -784,8 +748,8 @@ impl BlockTree {
     /// summary `fits`, where a stretch that fits does so without its first
     /// items too. A stretch of tiles that fits whole is passed whole:
     /// `O(log B)`.
-    pub(crate) fn run_back(&self, before: Spot, fits: impl Fn(&ScopeStats) -> bool) -> Run {
-        let mut stats = ScopeStats::default();
+    pub(crate) fn run_back(&self, before: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
+        let mut stats = TileStats::default();
         let mut base = self.total_bytes();
         let mut limit = self.tile_count();
         if let Some((start, rec)) = self.tile_at(before.tile) {
@@ -798,7 +762,7 @@ impl BlockTree {
                     stats = rec.tail();
                 }
                 for item in (0..to).rev() {
-                    let next = list[item].combine(stats, 0);
+                    let next = list[item].combine(stats);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: before.tile,
@@ -821,7 +785,7 @@ impl BlockTree {
         let mut stop = None;
         self.tree.walk_back(limit, &mut |visit| match visit {
             Visit::Tree { stats: all, .. } => {
-                let next = all.scope.combine(stats, all.bytes);
+                let next = all.combine(stats);
                 if !fits(&next) {
                     return Walk::Open;
                 }
@@ -830,7 +794,7 @@ impl BlockTree {
                 Walk::Pass
             }
             Visit::Item { item: rec, index } => {
-                let next = rec.cached_stats.scope.combine(stats, rec.tile_bytes);
+                let next = rec.cached_stats.combine(stats);
                 if fits(&next) {
                     stats = next;
                     base -= rec.tile_bytes;
@@ -839,14 +803,14 @@ impl BlockTree {
                 let list = rec.pieces();
                 let mut part = rec.tail();
                 for item in (0..list.len()).rev() {
-                    let next = list[item].combine(part, 0);
-                    if !fits(&next.combine(stats, rec.tile_bytes)) {
+                    let next = list[item].combine(part);
+                    if !fits(&next.combine(stats)) {
                         stop = Some((Spot { tile: index, item }, list[item]));
                         break;
                     }
                     part = next;
                 }
-                stats = part.combine(stats, rec.tile_bytes);
+                stats = part.combine(stats);
                 base -= rec.tile_bytes;
                 if stop.is_some() {
                     Walk::Stop
@@ -869,7 +833,7 @@ impl BlockTree {
 
     /// Replace a single tile at `tile_idx` in `O(log B)`, sharing all sibling subtrees.
     #[must_use]
-    pub fn replace_tile(&self, tile_idx: usize, replacement: &Arc<BlockRecord>) -> Self {
+    pub fn replace_tile(&self, tile_idx: usize, replacement: &Arc<TileRecord>) -> Self {
         Self {
             tree: self
                 .tree
@@ -906,9 +870,9 @@ impl BlockTree {
         Self { tree }
     }
 
-    /// Iterate all `(tile_start_byte, &Arc<BlockRecord>)` pairs in document order.
+    /// Iterate all `(tile_start_byte, &Arc<TileRecord>)` pairs in document order.
     #[must_use]
-    pub fn iter_tiles(&self) -> Vec<(usize, &Arc<BlockRecord>)> {
+    pub fn iter_tiles(&self) -> Vec<(usize, &Arc<TileRecord>)> {
         let mut out = Vec::with_capacity(self.tile_count());
         let mut pos = 0usize;
         for rec in self.tree.items(0) {
@@ -930,7 +894,7 @@ impl BlockTree {
         let mut stack: Vec<ScopeFrame> = Vec::with_capacity(8);
         stack.push(ScopeFrame::new(
             FrameKind::Root,
-            self.stats().scope.blocks_at(0).unwrap_or(0),
+            self.stats().blocks_at(0).unwrap_or(0),
         ));
 
         for rec in self.tree.items(0) {
@@ -1835,8 +1799,8 @@ fn clone_vec_shifted(nodes: &[Node], offset: usize, node_count: &mut usize) -> V
 /// records.
 #[derive(Clone, Debug)]
 pub(crate) enum BlockPiece {
-    Tiles(SumTree<BlockRecord>),
-    Records(Vec<Arc<BlockRecord>>),
+    Tiles(SumTree<TileRecord>),
+    Records(Vec<Arc<TileRecord>>),
 }
 
 /// Clone `root` while adding `offset` to every `Node.span` using an explicit post-order
