@@ -961,10 +961,6 @@ pub struct Tokenizer<'a> {
     /// Whether the first row of a table in the events goes on a row before
     /// them, after a pipe of it: the document of a tile that starts there.
     pub resumed: bool,
-    /// The alignments of the columns of each table that formed, by where
-    /// its head row starts: its delimiter row tells them, which is read
-    /// before the head row is.
-    pub rules: Vec<(usize, std::sync::Arc<[crate::ast::Flow]>)>,
     /// An index a construct's check or failed attempt leaves for the attempt
     /// after it: where the check found its construct ends, or what the
     /// attempt read.
@@ -1018,7 +1014,6 @@ impl<'a> Tokenizer<'a> {
             document: Document::default(),
             ahead: Ahead::default(),
             resumed: false,
-            rules: vec![],
             labels: Labels::default(),
             definitions: Definitions::default(),
             probed_defs: vec![],

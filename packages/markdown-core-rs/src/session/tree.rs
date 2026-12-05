@@ -152,6 +152,20 @@ impl CheckpointState {
         }
     }
 
+    /// How much cells of the delimiter row that goes on here, in its
+    /// line, ended before.
+    #[must_use]
+    pub fn rule_cells(&self) -> usize {
+        match self.flow {
+            FlowState::TableRow {
+                sort: RowSort::Rule,
+                cells,
+                ..
+            } if self.pos == LinePos::MidLine => cells,
+            _ => 0,
+        }
+    }
+
     /// How deep the scope here is: in each container that is open, and in
     /// the row that is.
     #[must_use]
@@ -202,11 +216,8 @@ pub enum OpenHead {
         rel_min_end: usize,
     },
     /// A row of a table that is cut in its line: its cells are the nodes
-    /// in it. `columns` are those of its table when it is the head row.
-    TableRow {
-        rel_start: usize,
-        columns: Option<Arc<[Flow]>>,
-    },
+    /// in it. `head` tells that it is the head row of its table.
+    TableRow { rel_start: usize, head: bool },
 }
 
 /// Complete tile-relative block or sibling construct item inside the active container scope.
@@ -230,16 +241,19 @@ pub enum TileNode {
         content: Vec<Node>,
     },
     /// The head row of a table, and its delimiter row as far as the tile
-    /// has it.
+    /// has it: `flows` are the alignments that the cells of the delimiter
+    /// row here tell.
     TableStart {
         rel_span: Bounds,
-        columns: Arc<[Flow]>,
+        flows: Arc<[Flow]>,
         head: Node,
     },
     /// The delimiter row of a table whose head row is in a tile before,
-    /// or a part of it: it makes no node.
+    /// or a part of it: it makes no node, and tells the alignments of the
+    /// columns that its cells here are of.
     TableRule {
         rel_span: Bounds,
+        flows: Arc<[Flow]>,
     },
     TableRow {
         node: Node,
@@ -418,9 +432,6 @@ pub struct TileRecord {
     pub pre_cut_containers: Arc<[ContainerFrame]>,
     /// Number of `entry_state.containers` that survived unbroken through this entire tile.
     pub kept_depth: usize,
-    /// The alignments of the columns of each table whose head row starts
-    /// in the tile, by where that row starts.
-    pub rules: Vec<(usize, Arc<[Flow]>)>,
     /// True if this tile ended on a blank continuation line.
     pub ended_with_blank: bool,
     /// Quote marker count on the final physical line if that line held only spaces/tabs/`>`.
@@ -814,7 +825,7 @@ impl TileItem {
             ) => Some(node.span.start),
             TileItem::Node(
                 TileNode::TableStart { rel_span, .. }
-                | TileNode::TableRule { rel_span }
+                | TileNode::TableRule { rel_span, .. }
                 | TileNode::CodeFencedStart { rel_span, .. },
             ) => Some(rel_span.start),
             TileItem::Node(TileNode::AnchorLine { rel_line_span, .. }) => Some(rel_line_span.start),
@@ -1738,6 +1749,13 @@ impl Mark {
         self.size(bounds.end);
     }
 
+    fn flows(&mut self, flows: &[Flow]) {
+        self.size(flows.len());
+        for flow in flows {
+            self.word(*flow as u64);
+        }
+    }
+
     fn text(&mut self, text: &str) {
         self.size(text.len());
         for part in text.as_bytes().chunks(8) {
@@ -1895,10 +1913,7 @@ impl Mark {
                 content,
             } => {
                 self.word(11);
-                self.size(columns.len());
-                for flow in columns {
-                    self.word(*flow as u64);
-                }
+                self.flows(columns);
                 self.size(head.len());
                 self.size(content.len());
             }
@@ -2219,12 +2234,14 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.size(*rel_end);
                 mark.nodes(content);
             }
+            // The alignments that a delimiter row tells are fields of its
+            // table: what a tile reads of the containers around it.
             TileItem::Node(TileNode::TableStart { rel_span, head, .. }) => {
                 mark.word(6);
                 mark.bounds(*rel_span);
                 mark.nodes([head]);
             }
-            TileItem::Node(TileNode::TableRule { rel_span }) => {
+            TileItem::Node(TileNode::TableRule { rel_span, .. }) => {
                 mark.word(17);
                 mark.bounds(*rel_span);
             }
@@ -2294,9 +2311,10 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
-            TileItem::Open(OpenHead::TableRow { rel_start, .. }) => {
+            TileItem::Open(OpenHead::TableRow { rel_start, head }) => {
                 mark.word(18);
                 mark.size(*rel_start);
+                mark.word(u64::from(*head));
             }
         }
     }

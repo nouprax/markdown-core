@@ -3543,3 +3543,78 @@ fn brackets_pair_after_raw_text_is_settled() {
         panic!("{detail}");
     }
 }
+
+/// Each part of a delimiter row tells the alignments of its cells, and no
+/// tile holds those of the whole table: a part of a row shows the columns
+/// that it has cells in, and a colon typed in the delimiter row tells
+/// each tile of the table that shows its column.
+#[test]
+fn a_part_of_a_delimiter_row_tells_its_columns() {
+    let source = "| a | b | c | d | e |\n| - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 |\n| 6 | 7 |\n| 1 | 2 | 3 | 4 | 5 |\n\nend\n";
+    let rule = source.find("| -").expect("the delimiter row");
+    for short in [true, false] {
+        for column in 0..5 {
+            let mut session = open(source, DialectProfile::core(), short);
+            let mut before = session.snapshot();
+            checks::check_nodes(source, &before);
+            // A colon before the dashes of the column, then one after
+            // them, then the first one goes.
+            let at = rule + 4 * column + 2;
+            let edits = [
+                Edit::insert(at, ":"),
+                Edit::insert(at + 2, ":"),
+                Edit::delete(at, at + 1),
+            ];
+            for (step, edit) in edits.into_iter().enumerate() {
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[edit])
+                    .expect("edit the delimiter row");
+                let now = after.text();
+                let told = format!("{now:?} column {column} step {step} short {short}");
+                assert_eq!(after.materialize_ast(), baseline_parse(&now), "{told}");
+                let fresh = open(&now, DialectProfile::core(), short);
+                checks::check_same(&now, &after, &fresh.snapshot());
+                checks::check_nodes(&now, &after);
+                diffs::check_diff(&told, &before, &after, &diff);
+                before = after;
+            }
+        }
+    }
+}
+
+/// A colon typed in a cell of the delimiter row of a wide table reads
+/// again the piece it is in and the first piece of the head row, which
+/// asks whether the two rows make a table: the alignments of the other
+/// columns are in the pieces that tell them.
+#[test]
+fn a_colon_in_a_wide_delimiter_row_is_read_in_its_piece() {
+    const CELLS: usize = 1_000;
+    let mut source = String::new();
+    for cell in ["| h00000 ", "| ------ ", "| c00000 ", "| d "] {
+        source.push_str(&cell.repeat(CELLS));
+        source.push_str("|\n");
+    }
+    let line = 9 * CELLS + 2;
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    for column in [0, 63, 64, 500, 999] {
+        let at = line + 9 * column + 2;
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::replace(at, at + 1, ":")])
+            .expect("edit the delimiter row");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "{column}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        checks::check_nodes(&now, &after);
+        diffs::check_diff(&format!("column {column}"), &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 3 * 1_024,
+            "column {column} scanned {}",
+            counters.scanned_bytes
+        );
+        before = after;
+    }
+}

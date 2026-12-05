@@ -1,7 +1,7 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
 //! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
-use crate::ast::{Bounds, Destination, Flow, Kind, Node};
+use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::citation::CiteScan;
 use crate::construct::parts::attributes;
@@ -143,9 +143,6 @@ struct RawTile {
     /// Whether content in the tile could be read otherwise with more
     /// lines of it: no paragraph of it is cut then.
     unsettled: bool,
-    /// The alignments of the columns of each table whose head row starts
-    /// in the tile, by where that row starts.
-    rules: Vec<(usize, Arc<[Flow]>)>,
 }
 
 /// Where a scan is told to end its tile.
@@ -1739,12 +1736,7 @@ fn replace_tiles(
                 &tile_buf,
                 at_doc_end,
                 new_profile,
-                (
-                    &pt.raw.entry_state,
-                    pt.raw.kept_depth,
-                    &pt.raw.exit_state,
-                    &pt.raw.rules,
-                ),
+                (&pt.raw.entry_state, pt.raw.kept_depth, &pt.raw.exit_state),
             );
             counters.created_blocks += 1;
 
@@ -1757,7 +1749,6 @@ fn replace_tiles(
                 exit_state: pt.raw.exit_state,
                 pre_cut_containers: pt.raw.pre_cut_containers,
                 kept_depth: pt.raw.kept_depth,
-                rules: pt.raw.rules,
                 ended_with_blank: pt.raw.ended_with_blank,
                 tail_blank_quotes: pt.raw.tail_blank_quotes,
                 built_at_eof: pt.raw.built_at_eof,
@@ -1863,12 +1854,7 @@ fn replace_tiles(
                 &tile_buf,
                 at_doc_end,
                 new_profile,
-                (
-                    &rec.entry_state,
-                    rec.kept_depth,
-                    &rec.exit_state,
-                    &rec.rules,
-                ),
+                (&rec.entry_state, rec.kept_depth, &rec.exit_state),
             );
             let mut fresh_rec = (**rec).clone();
             fresh_rec.hosts = new_hosts;
@@ -2279,12 +2265,7 @@ fn rehost(
         &bytes,
         at_doc_end,
         profile,
-        (
-            &rec.entry_state,
-            rec.kept_depth,
-            &rec.exit_state,
-            &rec.rules,
-        ),
+        (&rec.entry_state, rec.kept_depth, &rec.exit_state),
     );
     let mut next = (*rec).clone();
     next.hosts = hosts;
@@ -3819,7 +3800,6 @@ fn is_identical_reused_tile(
         && raw.exit_state == o_rec.exit_state
         && raw.kept_depth == o_rec.kept_depth
         && raw.built_at_eof == o_rec.built_at_eof
-        && raw.rules == o_rec.rules
         && events_equal(&raw.block_events, &o_rec.block_events)
 }
 
@@ -3978,12 +3958,7 @@ fn rebuild_all_on_text(
             &tile_buf,
             at_doc_end,
             profile,
-            (
-                &raw.entry_state,
-                raw.kept_depth,
-                &raw.exit_state,
-                &raw.rules,
-            ),
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
         );
         counters.created_blocks += 1;
         cur_byte += raw.tile_bytes;
@@ -3997,7 +3972,6 @@ fn rebuild_all_on_text(
             exit_state: raw.exit_state,
             pre_cut_containers: raw.pre_cut_containers,
             kept_depth: raw.kept_depth,
-            rules: raw.rules,
             ended_with_blank: raw.ended_with_blank,
             tail_blank_quotes: raw.tail_blank_quotes,
             built_at_eof: raw.built_at_eof,
@@ -4476,12 +4450,7 @@ fn scan_tile_at(
             slice,
             raw.built_at_eof,
             profile,
-            (
-                &raw.entry_state,
-                raw.kept_depth,
-                &raw.exit_state,
-                &raw.rules,
-            ),
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
         );
         // The line of the item: its containers start the line.
         let broke = chain_break(&items);
@@ -4499,10 +4468,7 @@ fn scan_tile_at(
                 item,
                 TileItem::Node(
                     TileNode::Prose { resumed: false, .. } | TileNode::TableStart { .. }
-                ) | TileItem::Open(OpenHead::TableRow {
-                    columns: Some(_),
-                    ..
-                })
+                ) | TileItem::Open(OpenHead::TableRow { head: true, .. })
             ) && item.start() == broke
         });
         match cut {
@@ -5074,12 +5040,6 @@ fn scan_tile_once(
             });
 
         let max_seen = tok.reach_end().max(cut_seen);
-        let rules = tok
-            .document
-            .child
-            .as_mut()
-            .map(|child| core::mem::take(&mut child.rules))
-            .unwrap_or_default();
         let mut events = tok.events;
 
         // A line went on with a paragraph, which was not known before the
@@ -5147,7 +5107,6 @@ fn scan_tile_once(
             raw_hosts,
             defs,
             unsettled,
-            rules,
         };
         return Scan::Tile(Box::new(raw), window);
     }
@@ -6115,15 +6074,8 @@ fn resolve_nested_links(
 }
 
 /// What a tile is read between: the state where it starts, how much of
-/// the containers there it keeps, the state where it ends, and the
-/// alignments of the columns of each table whose head row starts in it,
-/// by where that row starts.
-type TileStates<'a> = (
-    &'a CheckpointState,
-    usize,
-    &'a CheckpointState,
-    &'a [(usize, Arc<[Flow]>)],
-);
+/// the containers there it keeps, and the state where it ends.
+type TileStates<'a> = (&'a CheckpointState, usize, &'a CheckpointState);
 
 /// The items of a tile, of its events and what its `hosts` read. `united`
 /// are the loose ends of the lines of a paragraph that the tile unites,
@@ -6209,7 +6161,7 @@ fn compile_tile_events(
     tile_bytes: &[u8],
     at_doc_end: bool,
     profile: &DialectProfile,
-    (entry_state, kept_depth, exit_state, rules): TileStates<'_>,
+    (entry_state, kept_depth, exit_state): TileStates<'_>,
 ) -> (Option<Node>, Vec<TileItem>) {
     if hosts.is_empty() {
         return compile_tile_items(
@@ -6228,7 +6180,6 @@ fn compile_tile_events(
                 exit_mid: exit_state.pos == LinePos::MidLine,
                 exit_frames: &exit_state.containers,
                 shares: (None, None),
-                rules,
             },
             &entry_state.containers,
         );
@@ -6277,7 +6228,6 @@ fn compile_tile_events(
                     .find_map(|host| Some((host.data.shares.0?, host.data.lex.0))),
                 hosts.iter().rev().find_map(|host| host.data.shares.1),
             ),
-            rules,
         },
         &entry_state.containers,
     )

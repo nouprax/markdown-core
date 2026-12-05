@@ -22,7 +22,6 @@ use crate::session::tree::{
 };
 use crate::to_ast::{code_whole, formula_whole, script_text};
 use core::ops::Range;
-use std::sync::Arc;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
@@ -1065,7 +1064,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 *cursor = (*cursor).max(base + rel_span.end);
                 run.stretch(base + rel_span.start, base + rel_span.end);
             }
-            TileNode::TableRule { rel_span } => {
+            TileNode::TableRule { rel_span, .. } => {
                 *cursor = (*cursor).max(base + rel_span.end);
                 run.stretch(base + rel_span.start, base + rel_span.end);
             }
@@ -1231,7 +1230,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 };
                 self.sink.push_peer(head, level.items, &mut run.items);
             }
-            OpenHead::TableRow { rel_start, columns } => {
+            OpenHead::TableRow {
+                rel_start,
+                head: leads,
+            } => {
                 let start = frame.base + rel_start;
                 // Whether the stretch has each cell of the row.
                 let whole = frame.local && end.is_some();
@@ -1254,7 +1256,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     whole,
                 };
                 // The head row is the head of its table.
-                if columns.is_some() {
+                if *leads {
                     run.lead = 1;
                     run.row = Some(whole);
                 }
@@ -1376,7 +1378,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let start = whole.bounds.start;
         let scope = whole.scope;
         let prose = local && matches!(whole.item, TileItem::Node(TileNode::Prose { .. }));
-        let mut table: Option<Arc<[Flow]>> = None;
+        // The columns of a table whose delimiter row is not asked: of
+        // one that is a node of a tile, and of a row that has no table.
+        let mut table: Option<Vec<Flow>> = None;
         let bare = || Kind::Table {
             columns: vec![],
             head: vec![],
@@ -1424,7 +1428,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         items: vec![],
                     },
                     Kind::Table { columns, .. } => {
-                        table = Some(columns.as_slice().into());
+                        table = Some(columns.clone());
                         bare()
                     }
                     _ => return,
@@ -1511,16 +1515,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 false,
                 0,
             ),
-            TileItem::Node(TileNode::TableStart { columns, .. }) => {
-                table = Some(columns.clone());
+            TileItem::Node(TileNode::TableStart { .. }) => {
                 (bare(), whole.anchor, Attributes::default(), false, 1)
             }
             // The head row is in more than one tile: its cells are in it.
-            TileItem::Open(OpenHead::TableRow {
-                columns: Some(columns),
-                ..
-            }) => {
-                table = Some(columns.clone());
+            TileItem::Open(OpenHead::TableRow { head: true, .. }) => {
                 (bare(), whole.anchor, Attributes::default(), false, 0)
             }
             TileItem::Node(TileNode::TableRow { node }) => {
@@ -1529,7 +1528,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     Kind::TableRow { cells } => cells.len(),
                     _ => 0,
                 };
-                table = Some(vec![Flow::None; cells].into());
+                table = Some(vec![Flow::None; cells]);
                 (bare(), whole.anchor, Attributes::default(), false, 0)
             }
             TileItem::Node(TileNode::CodeFencedStart {
@@ -1587,15 +1586,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 (kind, anchor, tail.attributes.clone(), false, 0)
             }
             TileItem::Node(TileNode::CodeFencedPiece { .. } | TileNode::TableRule { .. })
-            | TileItem::Open(OpenHead::TableRow { columns: None, .. })
+            | TileItem::Open(OpenHead::TableRow { head: false, .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
         };
-        // A table shows the columns that the stretch has cells in.
-        if let (Kind::Table { columns, .. }, Some(all)) = (&mut kind, table) {
+        // A table shows the columns that the stretch has cells in: the
+        // parts of its delimiter row that tell of them are asked.
+        if let Kind::Table { columns, .. } = &mut kind {
             let (from, to) = run.columns.unwrap_or((0, 0));
-            let (from, to) = (from.min(all.len()), to.min(all.len()));
-            *columns = all[from..to].to_vec();
+            *columns = match table {
+                Some(all) => all[from.min(all.len())..to.min(all.len())].to_vec(),
+                None => self.reader.flows(whole.first, from, to),
+            };
         }
         // The cells of a head row that is no node of the stretch are in
         // the head of the table, and the row is its head where it is one.
@@ -1928,6 +1930,76 @@ impl<'a> Reader<'a> {
             }
             found += left.max(1);
         }
+    }
+
+    /// The alignments of the columns `from..to` of the table whose head
+    /// row starts at `first`: each piece of its delimiter row tells those
+    /// of its cells, and the pieces that hold the columns are found by the
+    /// cells before each (`O(log B)` for each of `O(log B)` pieces, and
+    /// then the columns).
+    pub(crate) fn flows(&self, first: Spot, from: usize, to: usize) -> Vec<Flow> {
+        let mut out = vec![];
+        let Some(start) = self
+            .item(first)
+            .filter(|_| from < to)
+            .and_then(|(base, item)| Some(base + item.start()?))
+        else {
+            return out;
+        };
+        // The delimiter row is the line after the line of the head row.
+        let rule = self.text.next_line_end(start);
+        let end = self.text.next_line_end(rule);
+        let (Some((head, ..)), Some((last, ..))) = (
+            self.tree.tile_at_byte(rule),
+            self.tree.tile_at_byte(end.max(rule + 1) - 1),
+        ) else {
+            return out;
+        };
+        let before = |piece: usize| {
+            self.tree
+                .tile_at(piece)
+                .filter(|_| piece > head)
+                .map_or(0, |(_, rec)| rec.entry_state.rule_cells())
+        };
+        // The last piece that has no more than `from` cells before it.
+        let (mut low, mut top) = (head, last);
+        while low < top {
+            let middle = low + (top - low).div_ceil(2);
+            if before(middle) <= from {
+                low = middle;
+            } else {
+                top = middle - 1;
+            }
+        }
+        let mut cells = before(low);
+        for (piece, rec) in (low..=last).zip(self.tree.records(low)) {
+            if cells >= to {
+                break;
+            }
+            let told = rec
+                .rel_items
+                .iter()
+                .enumerate()
+                .find_map(|(index, item)| match item {
+                    TileItem::Node(TileNode::TableRule { flows, .. }) => Some(flows),
+                    TileItem::Node(TileNode::TableStart { flows, .. })
+                        if (Spot {
+                            tile: piece,
+                            item: index,
+                        }) == first =>
+                    {
+                        Some(flows)
+                    }
+                    _ => None,
+                });
+            let Some(told) = told else {
+                break;
+            };
+            let skip = from.saturating_sub(cells).min(told.len());
+            out.extend(told[skip..].iter().take(to - from - out.len()));
+            cells += told.len();
+        }
+        out
     }
 
     pub(crate) fn item(&self, spot: Spot) -> Option<(usize, &'a TileItem)> {

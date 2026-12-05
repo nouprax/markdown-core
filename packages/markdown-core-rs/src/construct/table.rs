@@ -236,7 +236,6 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::{ContainerState, Definitions, FlowState, RowSort, Tokenizer};
 use crate::util::{constant::TAB_SIZE, skip::opt_back as skip_opt_back};
-use std::sync::Arc;
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Any;
@@ -295,8 +294,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 
 /// The columns of the table whose head row is the line here, when one is:
 /// the row has cells, and the line after it, in the containers of this
-/// one, is a delimiter row of as much cells. The alignments that the
-/// delimiter row tells are kept ([`Tokenizer::rules`]).
+/// one, is a delimiter row of as much cells.
 ///
 /// What the two lines are is asked of the text ([`ParseState::row`]): a
 /// line that is no head row is told so from where it starts, however long
@@ -344,9 +342,6 @@ fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
     if columns >= TAB_SIZE || text.row(from.index, end).rule_cells() != Some(cells) {
         return None;
     }
-    let flows = rule_flows(&text.far(from.index, end));
-    debug_assert_eq!(flows.len(), cells, "expected a flow for each cell");
-    tokenizer.rules.push((index, Arc::from(flows)));
     Some(cells)
 }
 
@@ -428,10 +423,10 @@ fn blank(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ')
 }
 
-/// The alignments that `row` tells, which is a delimiter row from where
-/// its flow starts to its end: each cell is a run of `-` with an optional
-/// `:` at either end.
-fn rule_flows(row: &[u8]) -> Vec<Flow> {
+/// The alignments that `row` tells, which is a delimiter row, or the
+/// cells of one from a pipe to another: each cell is a run of `-` with an
+/// optional `:` at either end.
+pub(crate) fn rule_flows(row: &[u8]) -> Vec<Flow> {
     row.split(|byte| *byte == b'|')
         .filter_map(|cell| {
             let first = cell.iter().position(|byte| !blank(*byte))?;

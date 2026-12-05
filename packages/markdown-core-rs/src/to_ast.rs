@@ -14,6 +14,7 @@ use crate::ast::{
 };
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
+use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::scope::{Balance, Width};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
@@ -2603,9 +2604,6 @@ pub(crate) struct TileCompileInput<'a> {
     /// what it is; and where the raw text starts that goes on in the
     /// piece after.
     pub shares: (Option<(usize, LexMode)>, Option<usize>),
-    /// The alignments of the columns of each table whose head row starts
-    /// in the tile, by where that row starts.
-    pub rules: &'a [(usize, Arc<[Flow]>)],
 }
 
 enum SpineTask {
@@ -2644,7 +2642,12 @@ fn item_between_token(name: Name) -> bool {
 
 /// How much columns the table has that is open where the tile starts.
 fn entry_columns(input: &TileCompileInput<'_>) -> usize {
-    match input.entry_flow {
+    columns_of(input.entry_flow)
+}
+
+/// How much columns the table has that `flow` is in.
+fn columns_of(flow: FlowState) -> usize {
+    match flow {
         FlowState::Table { columns } | FlowState::TableRow { columns, .. } => columns,
         _ => 0,
     }
@@ -3018,7 +3021,7 @@ pub(crate) fn compile_tile_items(
                     } else if ch_name == Name::TableRow {
                         let before = resumed_row.take();
                         let count = entry_columns(&input);
-                        compiler.row_items(ch, &input, (before, count), None, &mut out);
+                        compiler.row_items(ch, &input, (before, count), false, &mut out);
                     } else if fenced(ch_name) {
                         let finishes = open_code_enter != Some(ch);
                         if resumed_code_enter == Some(ch) {
@@ -3086,7 +3089,7 @@ impl Compiler<'_> {
             if self.name(part) == Name::TableBody {
                 for row in self.inside(part) {
                     if self.name(row) == Name::TableRow {
-                        self.row_items(row, input, (None, count), None, out);
+                        self.row_items(row, input, (None, count), false, out);
                     }
                 }
             }
@@ -3095,30 +3098,40 @@ impl Compiler<'_> {
             }
             let before = resumed.take();
             let span = Self::whole(self.lead(index), self.end(part));
+            // The alignments that the cells of the delimiter row here tell.
+            let flows: Arc<[Flow]> = self
+                .child(part, Name::TableDelimiterRow)
+                .map(|rule| rule_flows(&self.bytes[self.start(rule)..self.end(rule)]))
+                .unwrap_or_default()
+                .into();
             if matches!(before, Some((RowSort::Rule, _))) {
-                out.push(TileItem::Node(TileNode::TableRule { rel_span: span }));
+                out.push(TileItem::Node(TileNode::TableRule {
+                    rel_span: span,
+                    flows,
+                }));
                 continue;
             }
             let Some(row) = self.child(part, Name::TableRow) else {
                 continue;
             };
             if before.is_some() {
-                self.row_items(row, input, (before, count), None, out);
+                self.row_items(row, input, (before, count), false, out);
                 continue;
             }
-            let at = self.start(index);
-            let found = input.rules.iter().find(|(start, _)| *start == at);
-            debug_assert!(found.is_some(), "expected the columns of the table");
-            let columns: Arc<[Flow]> =
-                found.map_or_else(|| Arc::from([]), |(_, flows)| flows.clone());
-            count = columns.len();
             if self.open_row(row, input) {
-                self.row_items(row, input, (None, count), Some(columns), out);
+                count = columns_of(input.exit_flow);
+                self.row_items(row, input, (None, count), true, out);
             } else {
-                let head = self.table_row(row, columns.len());
+                // A head row has a cell for each column of its table.
+                count = self
+                    .inside(row)
+                    .into_iter()
+                    .filter(|cell| self.name(*cell) == Name::TableCell)
+                    .count();
+                let head = self.table_row(row, count);
                 out.push(TileItem::Node(TileNode::TableStart {
                     rel_span: span,
-                    columns,
+                    flows,
                     head,
                 }));
             }
@@ -3142,14 +3155,14 @@ impl Compiler<'_> {
     /// The items of the row at `index`: a node when the tile has the whole
     /// row, and else its cells in the row that opens or closes here.
     /// `before` is the row that the tile starts in, when this is that row;
-    /// its table has `count` columns, which are `columns` when this is its
+    /// its table has `count` columns, and `head` tells that this is its
     /// head row.
     fn row_items(
         &mut self,
         index: usize,
         input: &TileCompileInput<'_>,
         (before, count): (Option<(RowSort, usize)>, usize),
-        columns: Option<Arc<[Flow]>>,
+        head: bool,
         out: &mut Vec<TileItem>,
     ) {
         let open = self.open_row(index, input);
@@ -3161,7 +3174,7 @@ impl Compiler<'_> {
         if before.is_none() {
             out.push(TileItem::Open(OpenHead::TableRow {
                 rel_start: self.lead(index),
-                columns,
+                head,
             }));
         }
         let cells = before.map(|(_, cells)| cells);

@@ -264,10 +264,8 @@ impl ScopeStats {
                 },
             ),
             // The head row starts its table.
-            OpenHead::TableRow {
-                columns: Some(_), ..
-            } => (LeftBorder::Plain, RightBorder::Table),
-            OpenHead::TableRow { columns: None, .. } => (LeftBorder::TableRow, RightBorder::Table),
+            OpenHead::TableRow { head: true, .. } => (LeftBorder::Plain, RightBorder::Table),
+            OpenHead::TableRow { head: false, .. } => (LeftBorder::TableRow, RightBorder::Table),
         };
         let open_least_end = match head {
             OpenHead::Definition {
@@ -381,7 +379,7 @@ impl ScopeStats {
                 out.last = RightBorder::Table;
                 out.end = Some(rel_span.end);
             }
-            TileNode::TableRule { rel_span } => {
+            TileNode::TableRule { rel_span, .. } => {
                 out.first = LeftBorder::TableRow;
                 out.last = RightBorder::Table;
                 out.end = Some(rel_span.end);
