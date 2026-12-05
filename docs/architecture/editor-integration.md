@@ -126,14 +126,19 @@ tokens through `TokenOwner::Container(depth)`. This keeps R1 compatible with
 locality.
 
 `partner` gives linked deletion: deleting one `**` lets the editor find and
-delete the other without reparsing. Inline pairs and single-tile leaves (such
-as block comments `%%...%%` or `<!--...-->`) open and close in one tile, so
-they use `Local`. A read of a part of a tile (`tile_tokens_in`) can hold one
-delimiter of an inline pair and not the other: that one is `Apart`, its
-`MarkRole` tells on which side of the part the other is, and
+delete the other without reparsing. A pair whose two delimiters are in one
+piece of a tile (§4.3) names the other by its place in the read (`Local`). A
+read can hold one delimiter of a pair and not the other, a read of a part of
+a tile (`tile_tokens_in`) and a read of one piece alike: that one is `Apart`,
+its `MarkRole` tells on which side the other is, and
 `Snapshot::partner_of(tile, token)` resolves it in `O(d log B + piece)` for a
 pair under `d` open inline nodes, from the inline `Balance` of the pieces
-(§4.6): no piece between the two is read. Split block fences (fenced code, `$$` / `\[` formula blocks,
+(§4.3): no piece between the two is read. Raw text of a paragraph (a code
+span, an inline formula, an inline comment) that is in more than one piece
+pairs the same way, from a `Balance` of its own (`TileStats::shared`): raw
+text is in no other, so the piece that opens it is the last one before that
+leaves raw text open, and the one that closes it the first after that closes
+some. Split block fences (fenced code, `$$` / `\[` formula blocks,
 `:::` directives) open and close in different tiles, so the opener and closer
 each name `Container(depth)`, and `Snapshot::partner_of(tile, token)` resolves
 it in `O(log B + fence_tile)`: the container's bounds come from
@@ -384,24 +389,30 @@ that is typed, which is the cost that a head with no span is there to avoid.
 `closed` tells whether the fence of a fenced code block, a formula block or a
 directive is there, and is `true` for a node that no fence closes.
 
-Fenced code blocks (`CodeFenced`) and fenced formula blocks (`$$` / `\[`
-`FormulaFlow` as well as ```` ```formula ````) are leaves in the canonical AST,
-but the block tree splits both into one tile per line (`FlowState` +
-`CodeFencedStart` / `CodeFencedPiece`, extended to `FormulaFlow`). In the tile
-reading they appear as the innermost `NodeHead` (a `CodeBlock` shell with
-`fenced: true`, or a `FormulaBlock` shell) plus a `LeafPiece` holding only that tile's
-untrimmed lines, so an interior tile is redrawn in `O(log B + tile)` without
+Each leaf whose lines are kept as written is a leaf in the canonical AST and
+one tile a line in the block tree: fenced code, a formula block (`$$` / `\[`
+and ```` ```formula ````), a block comment (`%%`), frontmatter, indented code
+and an HTML block. One state says which leaf is open across a cut
+(`FlowState::Raw(RawLeaf)`), one construct reads a line of any of them
+(`construct::raw_lines`), and one item holds the lines of a tile
+(`TileNode::Leaf` with `LeafLines::Raw`). In the tile reading the leaf is the
+innermost `NodeHead` (a `CodeBlock`, `FormulaBlock`, `Comment`, `Metadata` or
+`HtmlBlock` shell) plus a `LeafPiece` holding only that tile's untrimmed
+lines, so an interior tile is redrawn in `O(log B + tile)` without
 materializing the whole block. Concatenating `LeafPiece::literal` in order
-equals the canonical `CodeBlock::literal`, and trimming outer block whitespace
-(`' '`, `'\t'`, `'\n'`, `'\r'`) from that concatenation equals the canonical
-`FormulaBlock::literal` (`to_ast.rs:1007`, `session/tree.rs:4651`). Unsplit
-multi-line leaves (`CodeIndented`, `HtmlBlock`, block `Comment`, `Metadata`
-frontmatter) remain complete `Node`s in `TileNodes::nodes` of their single
-tile.
+equals the canonical literal of the leaf (after trimming outer block
+whitespace for a `FormulaBlock`). A leaf of one tile is a complete `Node` in
+`nodes`. What closes a block comment and frontmatter is a line far from the
+line that opens them: whether such a line is there is asked of the text,
+which keeps of each stretch of a line what it is to those lines
+(`util::line::LineScan` in `TextStats`), so the opening line is read with no
+scan to the closer.
 
 A paragraph, and a setext heading, of more than one line is split the same
 way: one tile per line, or per group of lines that an inline construct could
-span (`incremental-engine.md` §3.2.1 and §3.3). In the tile reading it is the
+span (`incremental-engine.md` §3.2.1 and §3.3). So is each other leaf that
+holds text when its line is cut in pieces (§4.3): an ATX heading, the title
+of a callout, and a cell of a row, each with `LeafLines::Text`. In the tile reading it is the
 innermost `NodeHead` (a `Paragraph` shell, or a `Heading` with its `level`), whose
 `anchor` and `attributes` are those of the whole node, and `nodes` holds the
 inline nodes of the tile's lines, each line ending included as the `SoftBreak`
@@ -452,22 +463,72 @@ definition list or a fenced block; and closes containers. The cutter ends a
 tile before the first item that would leave that chain
 (`session::tree::chain_break`), at the line that item starts on. A definition
 is its term with its first body, and each further body is a peer of it
-(`PeerDefBody`), so a tile holds one body. Lines of a paragraph that goes on
-in another tile are one item (`TileNode::Prose`) and are alone in their
-scope of the tile. Where a cut leaves content open, with no blank line after
+(`PeerDefBody`), so a tile holds one body. Lines of a leaf that goes on
+in another tile are one item (`TileNode::Leaf`) and are alone in their
+scope of the tile; after the last lines of a heading or of the title of a
+callout, which are leaves of one line, the blocks that follow are peers. Where a cut leaves content open, with no blank line after
 it, the next tile starts in `FlowState::Paragraph`: its first line is read
 as a line of that content, or as what interrupts it.
 
 `OwnerId → OrderKey` lives in L3 as a persistent map updated only for created
 and removed owners, so `tile_index_of` is `O(log B)`.
 
+### 4.3 Pieces of a line
+
+A tile is the unit that the diff lists and an owner names. What is read at
+once is a **piece**: a tile is the pieces of its lines, and a line of any
+length is cut in pieces of a bound size, so an edit in it reads the pieces
+around it and not the line. There is one model for each construct that a
+line can be:
+
+| What the line is | Where it is cut | State across the cut |
+| --- | --- | --- |
+| Text of a paragraph, of a setext heading | At a delimiter of its text (`prose_cut`) | `FlowState::Paragraph`, `LinePos::MidLine` |
+| Text of an ATX heading, of the title of a callout | The same | `FlowState::Line(LineLeaf)` |
+| A row of a table | After the pipe that closes a cell (`row_cut`), and in the text of a cell as text is | `FlowState::TableRow { cells, text, .. }` |
+| A line of a leaf kept as written | At any character | `FlowState::Raw(RawLeaf)` |
+
+- **Size.** A piece of text has more than `PROSE_SPAN` (512) bytes and no
+  more than four times as much, but for a word that is longer: a word is in
+  one piece. Where a line is cut is told by its bytes alone, so a line is cut
+  at the same places however it came to be, and a change moves the cuts near
+  it alone. No cut is at a fixed length. A line whose words tell no best
+  place is cut where it was cut before, when that place is after the one
+  that its bytes tell and that one is text of the line: whether a line is
+  cut or whole is told by its text alone, so the nodes of a tile are the
+  same whatever the line was before.
+- **Atoms.** A line is cut in no attributes that could end it
+  (`attributes::line_open`), and in no construct that the piece alone would
+  read otherwise than the line does.
+- **What a piece knows of the others.** Constructs of the text that pieces
+  share are of three sorts, each with an associative summary in `TileStats`:
+  nodes that a run of one piece opens and a run of another closes
+  (`spans`, `paired`); raw text that goes on from a piece to the next
+  (`shared`); and what the text itself tells far from a place (`RowScan`,
+  `LineScan`, `CiteScan` in `TextStats`). A piece is read with what those
+  tell of the pieces around it, and reads the same whether it is read alone
+  or with them.
+- **One node from its pieces.** `ScopeDriver` fuses the leaves of a scope
+  into one node by the one rule (`peer_fuses`). A read of a tile, of a part
+  of one, and the walk that tells the containers around a tile go over the
+  same items; the last passes the pieces between the first and the last of a
+  line by their summary (`ScopeDriver::pass`). What is after the last
+  piece of a leaf of one line is where it is after the leaf whole: a tile
+  ends with that piece as it does with a complete block (`chain_break`),
+  and a lax line after the title of a header is the first content of its
+  callout, whether the title is cut or not (`FlowState::Lax`).
+- **Tokens.** Text that a piece ends in and the next goes on with is one
+  token, in a paragraph and in raw text alike, so the tokens of a tile are
+  the same however it is cut (A2.1 compares them against a fresh parse, whose
+  cuts can be others).
+
 ## 5. R4: Non-local dependencies
 
 The existing mechanism stays: definitions and their dependent hosts in L3;
-open containers, tables, fenced code and fenced formula state carried in
-`CheckpointState` across tiles until replay converges (while unsplit multi-line
-leaves such as `HtmlBlock` and block `Comment` scan to their closer or EOF
-within one tile). This design adds three obligations:
+open containers, tables and each leaf kept as written carried in
+`CheckpointState` across tiles until replay converges (`FlowState::Raw`),
+with what closes a block comment and frontmatter asked of the text
+(`LineScan`, §4.2). This design adds three obligations:
 
 1. Every non-local effect is reported through `TileDelta` causes (§4), so
    the projection layer needs no knowledge of Markdown semantics to know what
@@ -802,13 +863,13 @@ middle and end, and inside the deepest container.
   (≤ 1.5× instructions at `4N`) in every shape.
 - A2.3a `tile_nodes` and `tile_tokens` are output-sensitive: in shapes where the
   tile size is fixed and `N` grows (paragraphs, lines of a long paragraph,
-  lists, tables, fenced code, fenced formulas, …) they pass the sublinear
-  gate, `wide-table` among them (a row is cut at its cells); in unsplit
-  `N`-line leaves (`HtmlBlock`, `CodeIndented`, block
-  `Comment`, `Metadata`), where one tile grows with `N`, instructions per
-  output byte stay within 1.5× at `4N` (the linear harness of
-  `check-rust-linear.mjs`). A bounded-slice query over part of one huge inline
-  host depends on risk 1 and is not promised before it.
+  lists, tables, fenced code, fenced formulas, HTML blocks, indented code,
+  comment blocks, frontmatter, …) they pass the sublinear
+  gate, `wide-table` among them (a row is cut at its cells). A tile that grows
+  with `N` is one line of `N` bytes: it is read a part at a time
+  (`tile_nodes_in`, `tile_tokens_in`), and a part passes the sublinear gate
+  in each shape of one long line (`read:long-line`, `-pipes`, `-heading`,
+  `-atx`, `-cell`, `-title`, `-emphasis`, `-runs`).
 
 ### 7.4 R3 half-typed input
 
@@ -830,9 +891,13 @@ middle and end, and inside the deepest container.
 - A3.3 A table of expected states per prefix (`specs/editor/mark-states.json`)
   covers each script once, so the states are reviewed, not just consistent.
 - A3.4 Per-keystroke instructions pass the sublinear gate in every shape,
-  including `long-paragraph` and `wide-table`. One edit is exempt:
+  including `long-paragraph`, `wide-table` and each shape of one long line
+  (`long-line` and `long-line-{pipes,heading,atx,cell,title,emphasis,runs}`),
+  which is edited at 16 places from its start to its end. One edit is exempt:
   `wide-table@start`, in the first tile of a head row, which counts the pipes
-  of the head row and of the delimiter row (see §9, risk 1).
+  of the head row and of the delimiter row; and the `flip:` form of a long
+  line, a mark that turns what is after it into raw text, is measured and
+  reported (see §9, risk 1).
 
 ### 7.5 R4 non-local
 
@@ -925,27 +990,41 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 | 7 | Bindings (Swift, Kotlin, ES) expose `Snapshot` handles, profiles, tokens, tile nodes, unit-converted readers | Platform `conformance:*` targets; A6.1, A8.3 and A8.4 per platform |
 
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
-`examples/sublinear.rs`; both are gated by A3.4, but for `wide-table@start`
-(risk 1).
+`examples/sublinear.rs`, and the shapes of one long line (`long-line` and
+`long-line-{pipes,heading,atx,cell,title,emphasis,runs}`); each is gated by
+A3.4, but for `wide-table@start` and the `flip:` forms (risk 1).
 
 ## 9. Risks and open items
 
-1. **Inline locality inside one paragraph.** The lines of a paragraph are
-   tiles, and lines that an inline construct could span are read as one
-   (`incremental-engine.md` §3.3), so a keystroke in a long paragraph costs
-   its line. Three costs remain. Ties are over all pairs of lines, so a
-   stray opener and a far closer of its sort unite everything between them.
-   A construct that the end of its line stops (a half-typed link
-   destination or title, an HTML tag) is tied to the last line that shows a
-   byte that could close it, whether or not that byte does, and to the rest
-   of the paragraph when its first byte does not tell what closes it. A host is still reparsed in full, so one very long line
-   costs the whole line: a single line of 100 KB stays red in A3.4. A row
-   of a table is cut in its line (`LinePos::MidLine`, after the pipe that
-   closes each 64th cell or 1 KiB), so `wide-table` passes; what remains
-   of it is that the first tile of a head row counts the pipes of the head
-   row and of the delimiter row, which an edit in either row costs
-   (`wide-table@start`), and that a pipe typed or deleted in a row reads
-   the tiles of the row after it again.
+1. **Inline locality inside one line.** A line of any length is read a
+   piece at a time (§4.3), so a keystroke in a line of 100 KB costs the
+   pieces around it: `long-line` and each shape like it pass A3.4. What
+   remains are costs of what the text is, and not of its length alone:
+   - Lines that an inline construct could span are read as one
+     (`incremental-engine.md` §3.3). Ties are over all pairs of lines, so a
+     stray opener and a far closer of its sort unite everything between
+     them, and a construct that the end of its line stops (a half-typed link
+     destination or title, an HTML tag) is tied to the last line that shows a
+     byte that could close it, whether or not that byte does. Brackets,
+     labels and groups of citations tie no lines: what they are is asked of
+     the text (`CiteScan`).
+   - A mark that opens raw text, written before a mark that closes it, turns
+     what is between the two into raw text, and each piece of that is read as
+     such (`flip:long-line` and each shape like it, which the gate measures
+     and reports as `open`).
+   - A word is in one piece however long it is, and so is each of these,
+     which is cut in no line: the term of a definition, the label of a
+     directive, a link reference definition, a block identifier line, the
+     opening line of an HTML block whose kind is told by the whole line, and
+     the rest of a heading or of a title after a brace that nothing closes.
+   - The first tile of a head row counts the pipes of the head row and of the
+     delimiter row, which an edit in either row costs (`wide-table@start`),
+     and a pipe typed or deleted in a row reads the tiles of the row after it
+     again. Each piece of a cell that is cut in its text is read in a window
+     of 4 KiB.
+   - A line that opens a leaf kept as written is read with the lines up to
+     what closes the leaf when it is edited, and frontmatter is decoded
+     whole.
 2. **Token gaps.** If A1.1 finds bytes no leaf event covers, the owning
    construct is fixed; the number of constructs affected is unknown until the
    test runs.
