@@ -40,6 +40,7 @@
 //! [code_indented]: crate::construct::code_indented
 //! [html_flow]: crate::construct::html_flow
 
+use crate::ahead::ahead;
 use crate::construct::parts::non_lazy_continuation;
 use crate::construct::parts::space_or_tab::space_or_tab_min_max;
 use crate::construct::{
@@ -49,6 +50,7 @@ use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{FlowState, Tokenizer};
 use crate::util::constant::TAB_SIZE;
+use crate::util::line::Line;
 
 /// A raw leaf that is open: what its closing line is told from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,10 +152,16 @@ impl RawLeaf {
         )
     }
 
-    /// Whether the leaf is one at the end of the text, with no closing
-    /// line.
-    fn open_ended(self) -> bool {
-        !matches!(self, RawLeaf::Front(_))
+    /// The line that closes the leaf, as the text alone tells of it, when
+    /// the leaf is one with such a line after it alone.
+    fn needs(self) -> Option<Line> {
+        match self {
+            RawLeaf::Comment => Some(Line::Fence),
+            RawLeaf::Front(_) => Some(Line::Rule),
+            RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Indented | RawLeaf::Html { .. } => {
+                None
+            }
+        }
     }
 
     /// Whether no container forms on a line while the leaf is open: a
@@ -198,9 +206,31 @@ pub fn is_leaf(name: Name) -> bool {
 ///   | ~~~
 /// ```
 pub fn open(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
+    if leaf
+        .needs()
+        .is_some_and(|line| !closes(tokenizer, leaf, line))
+    {
+        return State::Nok;
+    }
     tokenizer.concrete = leaf.concrete();
     tokenizer.flow = FlowState::Raw(leaf);
     State::Redo(StateName::RawLines(Step::Line { leaf }))
+}
+
+/// Whether a line that closes `leaf` is after the line that opens it,
+/// at the line ending of which the tokenizer is: `line`, under no
+/// container, which the text tells of where it is far, and else a line
+/// under the containers of the opening line, which is looked for.
+fn closes(tokenizer: &mut Tokenizer, leaf: RawLeaf, line: Line) -> bool {
+    match tokenizer.parse_state.store {
+        Some((store, base)) if tokenizer.ahead.count == 0 => store
+            .line_from(base + tokenizer.point.index + 1, line)
+            .is_some(),
+        _ => match leaf.turn() {
+            Turn::Closer(closer) => ahead(tokenizer, closer, usize::MAX),
+            Turn::More(_) | Turn::Within(_) => false,
+        },
+    }
 }
 
 /// In a line, after the whitespace that the leaf takes off it.
@@ -214,11 +244,7 @@ pub fn open(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
 fn line(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
     match tokenizer.current {
         None | Some(b'\n') if leaf.shut() => State::Redo(StateName::RawLines(Step::After { leaf })),
-        None if leaf.open_ended() => State::Redo(StateName::RawLines(Step::After { leaf })),
-        None => {
-            shut(tokenizer);
-            State::Nok
-        }
+        None => State::Redo(StateName::RawLines(Step::After { leaf })),
         Some(b'\n') if leaf.interleaves() => {
             tokenizer.check(
                 State::Next(StateName::RawLines(Step::After { leaf })),

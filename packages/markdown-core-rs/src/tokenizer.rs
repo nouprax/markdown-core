@@ -977,6 +977,9 @@ pub struct Tokenizer<'a> {
     /// line, before one more line of it: the line endings at its end are
     /// of the leaf.
     pub more: bool,
+    /// Whether the flow starts the document: frontmatter can open at its
+    /// first byte.
+    pub front: bool,
     /// The raw leaf that was open where the text starts, when the text is
     /// a tile that starts in one: the first lines of it are before.
     pub entered: Option<crate::construct::raw_lines::RawLeaf>,
@@ -1064,6 +1067,7 @@ impl<'a> Tokenizer<'a> {
             flow: FlowState::Idle,
             runs_on: false,
             more: false,
+            front: false,
             entered: None,
             seams: (false, false),
             resolvers: vec![],

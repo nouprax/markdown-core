@@ -10,8 +10,8 @@
 //! * [GFM: Footnote definition][crate::construct::footnote_definition]
 
 use crate::construct::{
-    block_quote, definition_body, directive_container, flow, footnote_definition, frontmatter,
-    list_item, raw_lines, table,
+    block_quote, definition_body, directive_container, flow, footnote_definition, list_item,
+    raw_lines, table,
 };
 use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::parser::ParseState;
@@ -122,16 +122,18 @@ enum Phase {
 ///     ^
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.document.child = Some(Box::new(Tokenizer::new(
+    let mut child = Box::new(Tokenizer::new(
         tokenizer.point.clone(),
         tokenizer.parse_state,
-    )));
+    ));
+    child.front = true;
+    tokenizer.document.child = Some(child);
 
-    State::Redo(StateName::Document(Step::BeforeFrontmatter))
+    State::Redo(StateName::Document(Step::ContainerNewBefore))
 }
 
 /// Prepare a tile tokenizer with optional resumed `flow`; `front` is
-/// whether the tile is the frontmatter the text opens and closes, and
+/// whether the tile starts the document, where frontmatter can open, and
 /// `pos` where in its line the tile starts.
 pub fn prepare_tile(
     tokenizer: &mut Tokenizer,
@@ -144,6 +146,7 @@ pub fn prepare_tile(
         tokenizer.parse_state,
     ));
     child.flow = flow;
+    child.front = front;
     // Content is open where the tile starts: a line goes on with it, as a
     // lax line does, or interrupts it.
     if flow == FlowState::Paragraph {
@@ -184,8 +187,6 @@ pub fn prepare_tile(
         State::Next(StateName::Document(Step::ContainersAfter))
     } else if !tokenizer.document.stack.is_empty() {
         State::Next(StateName::Document(Step::ContainerOldBefore))
-    } else if front {
-        State::Next(StateName::Document(Step::BeforeFrontmatter))
     } else {
         State::Next(StateName::Document(Step::ContainerNewBefore))
     }
@@ -230,25 +231,6 @@ pub fn lead<'a>(
 
 /// How much bytes of a line [`lead`] reads at a time.
 const LEAD_STEP: usize = 16;
-
-/// At optional frontmatter.
-///
-/// ```markdown
-/// > | ---
-///     ^
-///   | title: Venus
-///   | ---
-/// ```
-fn before_frontmatter(tokenizer: &mut Tokenizer) -> State {
-    if !tokenizer.has_feature(Feature::Properties) {
-        return State::Redo(StateName::Document(Step::ContainerNewBefore));
-    }
-    tokenizer.attempt(
-        State::Next(StateName::Document(Step::ContainerNewBefore)),
-        State::Next(StateName::Document(Step::ContainerNewBefore)),
-    );
-    State::Redo(StateName::Frontmatter(frontmatter::Step::Start))
-}
 
 /// At optional existing containers.
 //
@@ -960,7 +942,6 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
-    BeforeFrontmatter,
     ContainerOldBefore,
     ContainerOldAfter,
     ContainerNewBefore,
@@ -982,7 +963,6 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
-        Step::BeforeFrontmatter => before_frontmatter(tokenizer),
         Step::ContainerOldBefore => container_old_before(tokenizer),
         Step::ContainerOldAfter => container_old_after(tokenizer),
         Step::ContainerNewBefore => container_new_before(tokenizer),

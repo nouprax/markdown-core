@@ -317,10 +317,11 @@ pub enum LeafLines {
         rest: usize,
         floor: bool,
     },
-    /// Lines of a leaf that are kept as written: the node holds them, and
-    /// the fields that its opening line tells where that is here.
-    /// `sealed` tells that its closing line is here.
-    Raw { sealed: bool },
+    /// Lines of a leaf that are kept as written, which `text` is: the
+    /// node is the leaf with none of them, and with the fields that its
+    /// opening line tells where that is here. `sealed` tells that its
+    /// closing line is here.
+    Raw { text: String, sealed: bool },
 }
 
 /// Closing span metadata of an open container that exits in this tile.
@@ -447,8 +448,6 @@ pub struct TileRecord {
     /// Unexpanded block-level event stream (tile-relative byte indices).
     pub(crate) block_events: Arc<Vec<Event>>,
     pub hosts: Vec<InlineHostSlot>,
-    /// Optional `Metadata` node (tile-relative `Bounds`) when this tile begins with frontmatter.
-    pub rel_metadata: Option<Arc<Node>>,
     /// Bracketed tile-relative AST operations (`Node`, `Open`, `ItemStep`, `Close`).
     pub rel_items: Arc<Vec<TileItem>>,
     /// The loose ends of the lines of a paragraph that the tile unites,
@@ -737,6 +736,7 @@ fn leaves(
                         | Name::FormulaFence
                         | Name::DirectiveContainerFence
                         | Name::CommentFence
+                        | Name::FrontmatterFence
                 );
             }
             _ => {}
@@ -768,7 +768,11 @@ fn leaves(
             Some(leaf.unit) == unit
                 && matches!(
                     leaf.name,
-                    Name::CodeFlowChunk | Name::FormulaChunk | Name::HtmlFlowData
+                    Name::CodeFlowChunk
+                        | Name::FormulaChunk
+                        | Name::CommentChunk
+                        | Name::FrontmatterChunk
+                        | Name::HtmlFlowData
                 )
         };
         if let Some(leaf) = list[from..].first_mut().filter(|leaf| chunk(leaf, resumed)) {
@@ -1101,9 +1105,20 @@ impl TileTree {
         Some(self.tree.place(piece)?.before.tiles)
     }
 
+    /// How much nodes right in the document are before its blocks: its
+    /// metadata, which is the first node of the tiles where it has one.
+    fn front(&self) -> usize {
+        let first = self.tile_at(0).and_then(|(_, rec)| rec.rel_items.first());
+        usize::from(matches!(
+            first,
+            Some(TileItem::Node(TileNode::Block(node) | TileNode::Leaf { node, .. }))
+                if matches!(node.kind, Kind::Metadata { .. })
+        ))
+    }
+
     #[must_use]
     pub fn ast_block_count(&self) -> usize {
-        self.stats().blocks_from(0, 0).unwrap_or(0)
+        self.stats().blocks_from(0, 0).unwrap_or(0) - self.front()
     }
 
     #[must_use]
@@ -1183,6 +1198,7 @@ impl TileTree {
     /// tile and the tile, in `O(log B)`.
     #[must_use]
     pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<TileRecord>)> {
+        let index = index + self.front();
         let past = |scope: &TileStats| scope.blocks_from(0, 0).is_some_and(|blocks| blocks > index);
         if !past(&self.stats()) {
             return None;
@@ -2237,7 +2253,6 @@ impl Mark {
 fn own_mark(rec: &TileRecord) -> u64 {
     let mut mark = Mark(0xCBF2_9CE4_8422_2325);
     mark.size(rec.tile_bytes);
-    mark.nodes(rec.rel_metadata.as_deref());
     for item in rec.rel_items.iter() {
         match item {
             // A step of an item tells how its list is spaced, which is a
@@ -2284,12 +2299,12 @@ fn own_mark(rec: &TileRecord) -> u64 {
             // the containers, as the fields of its opening line are.
             TileItem::Node(TileNode::Leaf {
                 node,
-                lines: LeafLines::Raw { .. },
+                lines: LeafLines::Raw { text, .. },
                 ..
             }) => {
                 mark.word(8);
                 mark.bounds(node.span);
-                mark.text(node.leaf_text().unwrap_or_default());
+                mark.text(text);
             }
             TileItem::Node(TileNode::Definition(node)) => {
                 mark.word(4);

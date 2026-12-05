@@ -2522,8 +2522,9 @@ fn anchor_line_that_attaches_is_a_structure_cause() {
     }
 }
 
-/// The tile of the frontmatter ends with the line that closes it: the
-/// metadata is in no container, whatever the line after it opens.
+/// The frontmatter ends with the line that closes it, and its last piece
+/// before the line after that: the metadata is in no container, whatever
+/// that line opens.
 #[test]
 fn metadata_is_in_no_container_of_a_path() {
     for source in [
@@ -2537,7 +2538,10 @@ fn metadata_is_in_no_container_of_a_path() {
             let snapshot = open(source, DialectProfile::core(), short).snapshot();
             checks::check_nodes(source, &snapshot);
             checks::check_tokens(source, &snapshot);
-            assert_eq!(snapshot.tile_count(), 2, "tiles of {source:?}");
+            let opens = source.trim_end().rfind('\n').expect("a line") + 1;
+            let last = snapshot.tile_at_byte(opens - 1).expect("a tile");
+            let nodes = snapshot.tile_nodes(last).expect("a tile");
+            assert!(nodes.bounds.end <= opens, "tiles of {source:?}");
         }
     }
 }
@@ -4145,6 +4149,148 @@ fn lines_of_html_are_pieces() {
         diffs::check_diff(&now, &before, &after, &diff);
         assert!(
             after.counters().scanned_bytes < 400,
+            "{head:?} scanned {} bytes",
+            after.counters().scanned_bytes
+        );
+    }
+}
+
+/// A comment block and frontmatter are leaves of lines that are kept as
+/// written, in pieces: a piece ends at a line of one or in one, and the
+/// line that opens one is asked of the text whether a line closes it.
+#[test]
+fn lines_of_comments_and_frontmatter_are_pieces() {
+    let shapes = [
+        "%%\na\nb\n%%\nc\n",
+        "%%\na\n\nb\n%%\n\n%%\nc\n%%\n",
+        " %%  \n> a\n- b\n   %%\t\nc\n",
+        "%%\na\nb\n",
+        "a\n\n%%\nb\n%%\n%%\nc\n",
+        "> %%\n> a\n> %%\nb\n",
+        "- %%\n  a\n\n  b\n  %%\n- c\n",
+        "%%\n<!-- a -->\n%%\n",
+        "---\na: 1\nb: 2\n---\nc\n",
+        "---\ntitle: x\n---\n---\nd\n---\n",
+        "---\na: 1\nb\n",
+        "---\n---\na\n",
+        "---\na: 1\n\n%%\nb\n---\n%%\n",
+        "%%\n---\na\n---\n%%\n",
+        // A line that opens one where a line closes it is a line of the
+        // paragraph before it where none does.
+        "b\n%%\n\nx\n",
+        ">b\n%%\n\n\nx\n",
+        ">(\n>b\n%%\n\n\n- %%\n  %\n  a\n\n",
+    ];
+    for source in shapes {
+        let session = Session::open(source, DialectProfile::core()).expect("open");
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.materialize_ast(),
+            baseline_parse(source),
+            "{source:?}"
+        );
+        checks::check_nodes(source, &snapshot);
+        checks::check_tokens(source, &snapshot);
+        assert!(snapshot.piece_count() >= 2, "pieces of {source:?}");
+        for at in 0..=source.len() {
+            for text in ["x", " ", "\n", "-", "%", ">", "%%\n", "---\n"] {
+                let mut session = Session::open(source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::insert(at, text)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} with {text:?} at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+            if at < source.len() {
+                let mut session = Session::open(source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::delete(at, at + 1)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} less the byte at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+        }
+    }
+
+    // An edit in a line of a leaf with much lines reads that line, and so
+    // does one in a line after a line that opens none: no line closes it.
+    for (head, tail) in [
+        ("%%\n", "%%\n"),
+        ("---\n", "---\n"),
+        ("%%\n", ""),
+        ("---\n", ""),
+        ("a\n\n%%\n", "%%\n\n%%\n"),
+    ] {
+        let mut source = String::from(head);
+        for index in 0..3_000 {
+            source.push_str(&format!("line {index}: of it\n"));
+            if tail.is_empty() {
+                source.push('\n');
+            }
+        }
+        source.push_str(tail);
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let before = session.snapshot();
+        assert_eq!(before.materialize_ast(), baseline_parse(&source));
+        let at = source[..source.len() / 2].rfind("line").expect("a line");
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::insert(at, "z")])
+            .expect("edit");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now));
+        diffs::check_diff(&now, &before, &after, &diff);
+        assert_eq!(after.counters().full_fallbacks, 0);
+        assert!(
+            after.counters().scanned_bytes < 400,
+            "{head:?} to {tail:?} scanned {} bytes",
+            after.counters().scanned_bytes
+        );
+    }
+
+    // A line of one that is wide is cut in the line.
+    let mut wide = String::new();
+    while wide.len() < 40_000 {
+        wide.push_str("let value = other - 1; ");
+    }
+    for (head, tail) in [("%%\n", "\n%%\nafter\n"), ("---\nname: ", "\n---\nafter\n")] {
+        let source = format!("{head}{wide}{tail}");
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let before = session.snapshot();
+        assert!(
+            before.piece_count() >= wide.len() / 2_048,
+            "{head:?} has {} pieces",
+            before.piece_count()
+        );
+        assert_eq!(before.materialize_ast(), baseline_parse(&source));
+        checks::check_nodes(&source, &before);
+        checks::check_tokens(&source, &before);
+        let (after, diff) = session
+            .submit_edits(
+                before.revision(),
+                &[Edit::insert(head.len() + 20_001, "abc")],
+            )
+            .expect("edit the line");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now));
+        diffs::check_diff(&now, &before, &after, &diff);
+        assert!(
+            after.counters().scanned_bytes < 16_384,
             "{head:?} scanned {} bytes",
             after.counters().scanned_bytes
         );

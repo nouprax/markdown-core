@@ -12,6 +12,8 @@
 use crate::ast::Bounds;
 use crate::session::sum::{Items, SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{CommittedEdit, Edit, Position, Revision, Scope, SessionError, Side, Unit};
+pub use crate::util::line::Line;
+use crate::util::line::LineScan;
 use crate::util::row::RowScan;
 use std::sync::Arc;
 
@@ -29,38 +31,20 @@ pub struct TextStats {
     pub ends_cr: bool,
     /// Whether a line ends in the slice.
     pub fed: bool,
-    /// What the bytes before the first line end are, as a run of `-` (`0..=3`, or 4 for no part of a `---` line): all
-    /// of the slice when no line ends in it.
-    pub head: u8,
+    /// What the bytes before the first line end are to the lines that
+    /// the text tells of: all of the slice when no line ends in it.
+    pub head: LineScan,
     /// What the bytes after the last line end are, likewise.
-    pub tail: u8,
+    pub tail: LineScan,
     /// How many bytes are after the last line end.
     pub tail_len: usize,
     /// How many lines that start and end in the slice are exactly `---`.
     pub rules: usize,
+    /// How many lines that start and end in the slice are `%%` fences.
+    pub fences: usize,
     /// What the bytes before the first line end are to a table: all of
     /// the slice when no line ends in it.
     pub row: RowScan,
-}
-
-/// A run of bytes of a line that is no part of a `---` line.
-const NO_RULE: u8 = 4;
-
-/// What `slice`, with no line end in it, is of a line: `0..=3` for that
-/// many `-` and nothing else, [`NO_RULE`] otherwise.
-fn rule_run(slice: &[u8]) -> u8 {
-    match slice {
-        [] => 0,
-        b"-" => 1,
-        b"--" => 2,
-        b"---" => 3,
-        _ => NO_RULE,
-    }
-}
-
-/// The run of `left` then `right`.
-fn rule_fuse(left: u8, right: u8) -> u8 {
-    (left + right).min(NO_RULE)
 }
 
 /// Whether `byte` ends a line.
@@ -69,6 +53,14 @@ fn ends_line(byte: u8) -> bool {
 }
 
 impl TextStats {
+    /// How many lines that start and end in the slice are `line`.
+    fn lines(&self, line: Line) -> usize {
+        match line {
+            Line::Rule => self.rules,
+            Line::Fence => self.fences,
+        }
+    }
+
     pub fn from_bytes(slice: &[u8]) -> Self {
         if slice.is_empty() {
             return Self::default();
@@ -107,19 +99,22 @@ impl TextStats {
         }
         let first = slice.iter().position(|byte| ends_line(*byte));
         let last = slice.iter().rposition(|byte| ends_line(*byte));
-        let (head, tail, tail_len, rules) = match (first, last) {
+        let (head, tail, tail_len) = match (first, last) {
             (Some(first), Some(last)) => (
-                rule_run(&slice[..first]),
-                rule_run(&slice[last + 1..]),
+                LineScan::of(&slice[..first]),
+                LineScan::of(&slice[last + 1..]),
                 slice.len() - last - 1,
-                slice[first..last]
-                    .split(|byte| ends_line(*byte))
-                    .skip(1)
-                    .filter(|line| *line == b"---")
-                    .count(),
             ),
-            _ => (rule_run(slice), rule_run(slice), slice.len(), 0),
+            _ => (LineScan::of(slice), LineScan::of(slice), slice.len()),
         };
+        let (mut rules, mut fences) = (0, 0);
+        if let (Some(first), Some(last)) = (first, last) {
+            for line in slice[first..last].split(|byte| ends_line(*byte)).skip(1) {
+                let scan = LineScan::of(line);
+                rules += usize::from(scan.is(Line::Rule));
+                fences += usize::from(scan.is(Line::Fence));
+            }
+        }
         let row = RowScan::of(&slice[..first.unwrap_or(slice.len())]);
         Self {
             bytes: slice.len(),
@@ -132,6 +127,7 @@ impl TextStats {
             tail,
             tail_len,
             rules,
+            fences,
             row,
         }
     }
@@ -145,6 +141,8 @@ impl TextStats {
             return self;
         }
         let fused_crlf = usize::from(self.ends_cr && right.starts_lf);
+        // The line that starts in this side and ends in the other.
+        let between = (self.fed && right.fed).then(|| self.tail.then(right.head));
         Self {
             bytes: self.bytes + right.bytes,
             utf16: self.utf16 + right.utf16,
@@ -156,12 +154,12 @@ impl TextStats {
             head: if self.fed {
                 self.head
             } else {
-                rule_fuse(self.head, right.head)
+                self.head.then(right.head)
             },
             tail: if right.fed {
                 right.tail
             } else {
-                rule_fuse(self.tail, right.head)
+                self.tail.then(right.head)
             },
             tail_len: if right.fed {
                 right.tail_len
@@ -170,7 +168,10 @@ impl TextStats {
             },
             rules: self.rules
                 + right.rules
-                + usize::from(self.fed && right.fed && rule_fuse(self.tail, right.head) == 3),
+                + usize::from(between.is_some_and(|line| line.is(Line::Rule))),
+            fences: self.fences
+                + right.fences
+                + usize::from(between.is_some_and(|line| line.is(Line::Fence))),
             row: if self.fed {
                 self.row
             } else {
@@ -485,17 +486,17 @@ impl TextStore {
     }
 
     /// The start of the first line at or after `from`, where a line
-    /// starts, that is exactly `---`, in `O(log n)`.
-    pub fn rule_line_from(&self, from: usize) -> Option<usize> {
+    /// starts, that is `line`, in `O(log n)`.
+    pub fn line_from(&self, from: usize, line: Line) -> Option<usize> {
         if from >= self.len_bytes() {
             return None;
         }
         let place = self.tree.seek(|sum| sum.bytes > from)?;
-        // The run of the line the search is in, where that line starts,
+        // The scan of the line the search is in, where that line starts,
         // and where the next chunk starts. A subtree with no such line is
         // passed by its summary, so the walk is one path to the line.
-        let mut run = 0u8;
-        let mut line = from;
+        let mut run = LineScan::default();
+        let mut start = from;
         let mut base = place.before.bytes;
         let mut found = None;
         self.tree.walk(place.index, &mut |visit| match visit {
@@ -504,13 +505,13 @@ impl TextStore {
                     return Walk::Open;
                 }
                 if !stats.fed {
-                    run = rule_fuse(run, stats.head);
-                } else if rule_fuse(run, stats.head) == 3 {
-                    found = Some(line);
+                    run = run.then(stats.head);
+                } else if run.then(stats.head).is(line) {
+                    found = Some(start);
                     return Walk::Stop;
-                } else if stats.rules == 0 {
+                } else if stats.lines(line) == 0 {
                     run = stats.tail;
-                    line = base + stats.bytes - stats.tail_len;
+                    start = base + stats.bytes - stats.tail_len;
                 } else {
                     return Walk::Open;
                 }
@@ -518,24 +519,68 @@ impl TextStore {
                 Walk::Pass
             }
             Visit::Item { item, .. } => {
-                let first = from.saturating_sub(base);
-                for (index, byte) in item.data.iter().enumerate().skip(first) {
-                    if ends_line(*byte) {
-                        if run == 3 {
-                            found = Some(line);
-                            return Walk::Stop;
-                        }
-                        run = 0;
-                        line = base + index + 1;
-                    } else {
-                        run = rule_fuse(run, if *byte == b'-' { 1 } else { NO_RULE });
+                let mut at = from.saturating_sub(base);
+                while at < item.data.len() {
+                    let rest = &item.data[at..];
+                    let end = rest.iter().position(|byte| ends_line(*byte));
+                    run = run.then(LineScan::of(&rest[..end.unwrap_or(rest.len())]));
+                    let Some(end) = end else {
+                        break;
+                    };
+                    if run.is(line) {
+                        found = Some(start);
+                        return Walk::Stop;
                     }
+                    run = LineScan::default();
+                    at += end + 1;
+                    start = base + at;
                 }
                 base += item.data.len();
                 Walk::Pass
             }
         });
-        found.or((run == 3).then_some(line))
+        found.or(run.is(line).then_some(start))
+    }
+
+    /// The start of the last line that is `line`, in `O(log n)`.
+    pub fn last_line(&self, line: Line) -> Option<usize> {
+        // The scan of what is read of the line that the search is in,
+        // from the end of the text back, and where what is not read ends.
+        let mut run = LineScan::default();
+        let mut end = self.len_bytes();
+        let mut found = None;
+        self.tree.walk_back(usize::MAX, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if !stats.fed {
+                    run = stats.head.then(run);
+                } else if stats.tail.then(run).is(line) {
+                    found = Some(end - stats.tail_len);
+                    return Walk::Stop;
+                } else if stats.lines(line) == 0 {
+                    run = stats.head;
+                } else {
+                    return Walk::Open;
+                }
+                end -= stats.bytes;
+                Walk::Pass
+            }
+            Visit::Item { item, .. } => {
+                let base = end - item.data.len();
+                let mut to = item.data.len();
+                while let Some(before) = item.data[..to].iter().rposition(|byte| ends_line(*byte)) {
+                    if LineScan::of(&item.data[before + 1..to]).then(run).is(line) {
+                        found = Some(base + before + 1);
+                        return Walk::Stop;
+                    }
+                    run = LineScan::default();
+                    to = before;
+                }
+                run = LineScan::of(&item.data[..to]).then(run);
+                end = base;
+                Walk::Pass
+            }
+        });
+        found.or(run.is(line).then_some(0))
     }
 
     /// What the bytes of `bounds`, which no line ends in, are to a table,

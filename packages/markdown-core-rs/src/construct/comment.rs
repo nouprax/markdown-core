@@ -15,8 +15,8 @@
 //! ```
 //!
 //! In flow, a fence line opens a comment only when a later line under the
-//! same containers is a fence, which a [lookahead][crate::ahead] finds
-//! before anything opens.
+//! same containers is a fence, which the [lines][crate::construct::raw_lines]
+//! of the leaf are asked for before anything opens.
 //! Otherwise the line is not a comment, and is likely a paragraph.
 //! The lines between the fences are the body, and no construct is
 //! recognized in them: not even containers.
@@ -43,7 +43,6 @@
 //! [text]: crate::construct::text
 //! [flow]: crate::construct::flow
 
-use crate::ahead::ahead;
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::raw_lines::{self, RawLeaf};
@@ -234,11 +233,7 @@ fn flow_start(tokenizer: &mut Tokenizer) -> State {
 ///   | %%
 /// ```
 fn flow_open(tokenizer: &mut Tokenizer) -> State {
-    if ahead(tokenizer, StateName::Comment(Step::FenceStart), usize::MAX) {
-        raw_lines::open(tokenizer, RawLeaf::Comment)
-    } else {
-        State::Nok
-    }
+    raw_lines::open(tokenizer, RawLeaf::Comment)
 }
 
 /// Start of a fence line.

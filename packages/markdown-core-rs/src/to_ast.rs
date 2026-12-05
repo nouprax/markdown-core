@@ -14,6 +14,7 @@ use crate::ast::{
 };
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
+use crate::construct::raw_lines;
 use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::scope::{Balance, Width};
@@ -35,26 +36,28 @@ pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
     let mut compiler = Compiler::new(events, bytes, true, &[], None);
     compiler.build();
     let content = compiler.block_range(0, events.len());
-    let metadata = compiler.metadata().map(Box::new);
+    let metadata = (0..events.len())
+        .find(|index| {
+            events[*index].kind == EventKind::Enter && compiler.name(*index) == Name::Frontmatter
+        })
+        .map(|index| Box::new(compiler.metadata(index)));
     Node::new(
         Kind::Document { metadata, content },
         Bounds::new(0, line_start_before_end(bytes)),
     )
 }
 
-/// Build tile-relative metadata and top-level content AST nodes for a tile slice.
+/// Build tile-relative top-level content AST nodes for a tile slice.
 pub(crate) fn compile_tile(
     events: &[Event],
     bytes: &[u8],
     at_doc_end: bool,
     custom_tokens: &[(usize, usize, String, bool)],
     profile: Option<&crate::session::DialectProfile>,
-) -> (Option<Node>, Vec<Node>) {
+) -> Vec<Node> {
     let mut compiler = Compiler::new(events, bytes, at_doc_end, custom_tokens, profile);
     compiler.build();
-    let content = compiler.block_range(0, events.len());
-    let metadata = compiler.metadata();
-    (metadata, content)
+    compiler.block_range(0, events.len())
 }
 
 /// Where the document's span ends: before one final line ending.
@@ -545,31 +548,15 @@ impl<'a> Compiler<'a> {
         nodes
     }
 
-    /// The metadata of the properties envelope that starts the document:
-    /// its payload, from after its opening fence’s line to its closing
-    /// fence’s line, decoded; its scope ends after the closing fence.
-    fn metadata(&self) -> Option<Node> {
-        let index = (0..self.events.len()).find(|index| {
-            self.events[*index].kind == EventKind::Enter && self.name(*index) == Name::Frontmatter
-        })?;
-        let fences: Vec<usize> = self
-            .inside(index)
-            .into_iter()
-            .filter(|child| self.name(*child) == Name::FrontmatterFence)
-            .collect();
-        let start = self
-            .inside(index)
-            .into_iter()
-            .find(|child| self.name(*child) == Name::LineEnding)
-            .map(|ending| self.end(ending))?;
-        let close = self.start(*fences.last()?);
-        let fields = properties::decode(self.bytes, start, close);
-        Some(Node::new(
-            Kind::Metadata {
-                fields: Box::new(fields),
-            },
+    /// The metadata of the properties envelope at `index`, which starts
+    /// the document: the lines between its fences, decoded; its scope
+    /// ends after the closing fence.
+    fn metadata(&self, index: usize) -> Node {
+        let lines = self.fenced_literal(index, Name::FrontmatterFence, Name::FrontmatterChunk);
+        Node::new(
+            metadata_whole(&lines),
             Bounds::new(self.start(index), self.end(index)),
-        ))
+        )
     }
 
     /// The blocks inside the container at `index`.
@@ -908,13 +895,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn code_block_indented(&self, index: usize) -> Node {
-        self.indented_lines(index, false, false)
+        let (mut node, lines) = self.indented_lines(index, false, false);
+        if let Kind::CodeBlock { literal, .. } = &mut node.kind {
+            *literal = lines;
+        }
+        node
     }
 
     /// The code (indented) at `index`, of the lines that the text holds
     /// of it: it is `resumed` from lines before the text, and `open` to
-    /// lines after it.
-    fn indented_lines(&self, index: usize, resumed: bool, open: bool) -> Node {
+    /// lines after it. The node holds no line of them.
+    fn indented_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, String) {
         let mut literal = String::new();
         let mut ended = false;
         for child in self.inside(index) {
@@ -956,11 +947,11 @@ impl<'a> Compiler<'a> {
             self.blank_tail(self.exits[index])
                 .unwrap_or_else(|| self.end(index))
         };
-        Node::new(
+        let node = Node::new(
             Kind::CodeBlock {
                 info: None,
                 language: None,
-                literal,
+                literal: String::new(),
                 fenced: false,
                 closed: true,
             },
@@ -973,7 +964,8 @@ impl<'a> Compiler<'a> {
                     .map_or(self.start(index), |first| self.end(*first)),
                 end,
             ),
-        )
+        );
+        (node, literal)
     }
 
     fn code_fence_head(
@@ -2624,6 +2616,14 @@ pub(crate) fn formula_whole(literal: &mut String) {
     }
 }
 
+/// The metadata of a properties envelope, of all the lines between its
+/// fences.
+pub(crate) fn metadata_whole(lines: &str) -> Kind {
+    Kind::Metadata {
+        fields: Box::new(properties::decode(lines.as_bytes(), 0, lines.len())),
+    }
+}
+
 /// The literal of HTML that is a comment, of all its lines: what is
 /// between its sequences.
 pub(crate) fn comment_whole(lines: String) -> String {
@@ -2677,15 +2677,6 @@ enum SpineTask {
     },
 }
 
-/// Whether `name` is a block of lines between fences, which is one tile a
-/// line.
-fn fenced(name: Name) -> bool {
-    matches!(
-        name,
-        Name::CodeFenced | Name::FormulaFlow | Name::CodeIndented | Name::HtmlFlow
-    )
-}
-
 fn item_between_token(name: Name) -> bool {
     matches!(
         name,
@@ -2716,7 +2707,7 @@ fn columns_of(flow: FlowState) -> usize {
 pub(crate) fn compile_tile_items(
     input: TileCompileInput<'_>,
     in_frames: &[ContainerFrame],
-) -> (Option<Node>, Vec<TileItem>) {
+) -> Vec<TileItem> {
     let mut compiler = Compiler::new(
         input.events,
         input.bytes,
@@ -2728,7 +2719,6 @@ pub(crate) fn compile_tile_items(
     compiler.cut_line = input.exit_mid;
     compiler.shares = input.shares;
     compiler.cut_start = input.entry_mid;
-    let metadata = compiler.metadata();
     let d_in = input.in_depth;
     let kept = input.kept_depth;
     let d_out = input.exit_frames.len();
@@ -2789,7 +2779,7 @@ pub(crate) fn compile_tile_items(
             .children(in_scope_from, in_scope_to)
             .into_iter()
             .find(|&ch| !between(compiler.name(ch)))
-            .filter(|&ch| fenced(compiler.name(ch)))
+            .filter(|&ch| raw_lines::is_leaf(compiler.name(ch)))
     } else {
         None
     };
@@ -2813,7 +2803,7 @@ pub(crate) fn compile_tile_items(
         compiler
             .children(cur_from, cur_to)
             .into_iter()
-            .rfind(|&ch| fenced(compiler.name(ch)))
+            .rfind(|&ch| raw_lines::is_leaf(compiler.name(ch)))
     } else {
         None
     };
@@ -2863,7 +2853,7 @@ pub(crate) fn compile_tile_items(
                         skip_enters[sub] = true;
                     }
                 }
-            } else if matches!(ch_name, Name::Table) || fenced(ch_name) {
+            } else if matches!(ch_name, Name::Table) || raw_lines::is_leaf(ch_name) {
                 skip_enters[ch] = true;
             }
         }
@@ -3085,14 +3075,16 @@ pub(crate) fn compile_tile_items(
                         // lines in other pieces.
                         let resumed = resumed_code_enter == Some(ch);
                         let open = open_code_enter == Some(ch);
-                        let (node, sealed) = compiler.raw_lines(ch, resumed, open);
+                        let (node, text, sealed) = compiler.raw_lines(ch, resumed, open);
                         out.push(TileItem::Node(TileNode::Leaf {
                             node,
                             resumed,
                             seam: resumed && input.entry_mid,
                             open,
-                            lines: LeafLines::Raw { sealed },
+                            lines: LeafLines::Raw { text, sealed },
                         }));
+                    } else if ch_name == Name::Frontmatter {
+                        out.push(TileItem::Node(TileNode::Block(compiler.metadata(ch))));
                     } else if let Some(node) = compiler.block(ch) {
                         // Lines of a paragraph with lines in other tiles:
                         // the first block here when content was open where
@@ -3132,7 +3124,7 @@ pub(crate) fn compile_tile_items(
         }
     }
 
-    (metadata, out)
+    out
 }
 
 impl Compiler<'_> {
@@ -3253,7 +3245,7 @@ impl Compiler<'_> {
     /// The HTML at `index`, of the lines that the text holds of it, and
     /// whether what closes a comment closes it here: it is `resumed` from
     /// lines before the text, and `open` to lines after it.
-    fn html_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, bool) {
+    fn html_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, String, bool) {
         let mut literal = String::new();
         // Where the line starts that a line ending of it is before.
         let mut ended = None;
@@ -3279,31 +3271,38 @@ impl Compiler<'_> {
             self.stop(index)
         };
         let node = Node::new(
-            Kind::HtmlBlock { literal },
+            Kind::HtmlBlock {
+                literal: String::new(),
+            },
             self.span(self.lead(index), end),
         );
         // The first lines hold the sequence that opens a comment.
-        (node, sequences > usize::from(!resumed))
+        (node, literal, sequences > usize::from(!resumed))
     }
 
-    /// The fence and line tokens of the fenced block at `index`.
+    /// The fence and line tokens of the leaf at `index`, which fences are
+    /// around.
     fn fence_names(&self, index: usize) -> (Name, Name) {
-        if self.name(index) == Name::FormulaFlow {
-            (Name::FormulaFence, Name::FormulaChunk)
-        } else {
-            (Name::CodeFencedFence, Name::CodeFlowChunk)
+        match self.name(index) {
+            Name::FormulaFlow => (Name::FormulaFence, Name::FormulaChunk),
+            Name::CommentFlow => (Name::CommentFence, Name::CommentChunk),
+            Name::Frontmatter => (Name::FrontmatterFence, Name::FrontmatterChunk),
+            _ => (Name::CodeFencedFence, Name::CodeFlowChunk),
         }
     }
 
     /// The leaf at `index`, which keeps its lines as written, of the lines
-    /// that the tile holds of it, and whether its closing line is here:
-    /// it is `resumed` from a piece before, and `open` to the one after.
-    fn raw_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, bool) {
-        if self.name(index) == Name::CodeIndented {
+    /// that the tile holds of it: its node, which holds none of them,
+    /// those lines, and whether its closing line is here. It is `resumed`
+    /// from a piece before, and `open` to the one after.
+    fn raw_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, String, bool) {
+        let name = self.name(index);
+        if name == Name::CodeIndented {
             // No line closes it: no piece of it waits for one.
-            return (self.indented_lines(index, resumed, open), true);
+            let (node, lines) = self.indented_lines(index, resumed, open);
+            return (node, lines, true);
         }
-        if self.name(index) == Name::HtmlFlow {
+        if name == Name::HtmlFlow {
             return self.html_lines(index, resumed, open);
         }
         let (fence, chunk) = self.fence_names(index);
@@ -3313,7 +3312,7 @@ impl Compiler<'_> {
             .filter(|child| self.name(*child) == fence)
             .count();
         let sealed = fences > usize::from(!resumed);
-        let literal = self.fenced_literal_inner(index, fence, chunk, resumed, !open);
+        let lines = self.fenced_literal_inner(index, fence, chunk, resumed, !open);
         let end = if open {
             self.end(index)
         } else {
@@ -3323,35 +3322,44 @@ impl Compiler<'_> {
         let formula = Kind::FormulaBlock {
             literal: String::new(),
         };
-        let (mut kind, anchor, attributes) = if fence == Name::FormulaFence {
-            (formula, None, Attributes::default())
-        } else if resumed {
-            let code = Kind::CodeBlock {
-                info: None,
-                language: None,
-                literal: String::new(),
-                fenced: true,
-                closed: sealed,
-            };
-            (code, None, Attributes::default())
-        } else {
-            let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
-            let code = Kind::CodeBlock {
-                info,
-                language,
-                literal: String::new(),
-                fenced: true,
-                closed: sealed,
-            };
-            (if is_formula { formula } else { code }, anchor, attributes)
+        let code = |info, language| Kind::CodeBlock {
+            info,
+            language,
+            literal: String::new(),
+            fenced: true,
+            closed: sealed,
         };
-        if let Some(text) = kind.leaf_text_mut() {
-            *text = literal;
-        }
+        let (kind, anchor, attributes) = match name {
+            Name::CommentFlow => (
+                Kind::Comment {
+                    literal: String::new(),
+                },
+                None,
+                Attributes::default(),
+            ),
+            Name::Frontmatter => (
+                Kind::Metadata {
+                    fields: Box::default(),
+                },
+                None,
+                Attributes::default(),
+            ),
+            Name::FormulaFlow => (formula, None, Attributes::default()),
+            _ if resumed => (code(None, None), None, Attributes::default()),
+            _ => {
+                let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
+                let kind = if is_formula {
+                    formula
+                } else {
+                    code(info, language)
+                };
+                (kind, anchor, attributes)
+            }
+        };
         let mut node = Node::new(kind, span);
         node.anchor = anchor;
         node.attributes = attributes;
-        (node, sealed)
+        (node, lines, sealed)
     }
 
     fn list_item_prefix_meta(

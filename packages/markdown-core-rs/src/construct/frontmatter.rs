@@ -1,4 +1,5 @@
-//! Frontmatter occurs at the start of the document.
+//! Frontmatter occurs in the [flow][] content type, at the start of the
+//! document.
 //!
 //! ## Grammar
 //!
@@ -37,12 +38,17 @@
 //!
 //! * [`micromark-extension-frontmatter`](https://github.com/micromark/micromark-extension-frontmatter)
 //!
+//! [flow]: crate::construct::flow
 
+use crate::choice::Starts;
 use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::constant::FRONTMATTER_SEQUENCE_SIZE;
+
+/// Bytes this construct can start at.
+pub const STARTS: Starts = Starts::Bytes(b"-");
 
 /// Start of frontmatter.
 ///
@@ -54,7 +60,7 @@ use crate::util::constant::FRONTMATTER_SEQUENCE_SIZE;
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
     // Indent not allowed.
-    if tokenizer.current == Some(b'-') {
+    if tokenizer.front && tokenizer.point.index == 0 && tokenizer.current == Some(b'-') {
         let marker = tokenizer.current.unwrap();
         tokenizer.enter(Name::Frontmatter);
         tokenizer.enter(Name::FrontmatterFence);

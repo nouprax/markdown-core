@@ -20,7 +20,7 @@ use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
-use crate::to_ast::{code_whole, comment_whole, formula_whole, script_text};
+use crate::to_ast::{code_whole, comment_whole, formula_whole, metadata_whole, script_text};
 use core::ops::Range;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
@@ -543,12 +543,10 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
         Kind::HtmlBlock { .. } => Kind::HtmlBlock {
             literal: head.literal.unwrap_or_default(),
         },
-        Kind::Comment { .. } => {
-            // What is between its sequences, which its lines hold.
-            Kind::Comment {
-                literal: comment_whole(head.literal.unwrap_or_default()),
-            }
-        }
+        Kind::Comment { .. } => Kind::Comment {
+            literal: head.literal.unwrap_or_default(),
+        },
+        Kind::Metadata { .. } => metadata_whole(&head.literal.unwrap_or_default()),
         Kind::Paragraph { .. } => Kind::Paragraph { content: rest },
         Kind::Heading { level, .. } => Kind::Heading {
             level,
@@ -758,14 +756,14 @@ pub(crate) struct ScopeDriver<'a, 'b, S: ScopeSink> {
 }
 
 impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
-    /// Walk the tiles `tiles`: the containers go to `sink`, and the
-    /// metadata of the document, when the stretch holds it, and the nodes
-    /// right in the document come back.
+    /// Walk the tiles `tiles`: the containers go to `sink`, and the nodes
+    /// right in the document come back, the metadata of the document
+    /// first when the stretch holds it.
     pub(crate) fn run(
         reader: &'b Reader<'a>,
         tiles: Range<usize>,
         sink: &'b mut S,
-    ) -> (Option<S::Item>, Vec<S::Item>) {
+    ) -> Vec<S::Item> {
         let tree = reader.tree;
         let (start, entry) = tree
             .tile_at(tiles.start)
@@ -789,7 +787,6 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 break;
             }
         }
-        let mut metadata = None;
         let mut base = start;
         let mut tile = tiles.start;
         let mut records = tree.records(tile);
@@ -797,11 +794,6 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             let Some(rec) = records.next() else {
                 break;
             };
-            if tile == 0 {
-                if let Some(node) = &rec.rel_metadata {
-                    metadata = Some(place(driver.sink, &mut driver.cursor, node, base));
-                }
-            }
             let pieces = rec.pieces();
             for (index, (item, piece)) in rec.rel_items.iter().zip(pieces).enumerate() {
                 let spot = Spot { tile, item: index };
@@ -828,7 +820,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 }
             }
         }
-        (metadata, driver.finish())
+        driver.finish()
     }
 
     /// Pass the pieces from `from` on that are before the last piece of
@@ -1093,13 +1085,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 node,
                 resumed,
                 open,
-                lines: LeafLines::Raw { .. },
+                lines: LeafLines::Raw { text, .. },
                 ..
             } => {
                 // The lines go on where the ones before them ended.
-                run.literal
-                    .get_or_insert_with(String::new)
-                    .push_str(node.leaf_text().unwrap_or_default());
+                run.literal.get_or_insert_with(String::new).push_str(text);
                 *cursor = (*cursor).max(base + node.span.end);
                 run.stretch(base + node.span.start, base + node.span.end);
                 if run.tail.is_none() {
@@ -1405,6 +1395,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         // The columns of a table whose delimiter row is not asked: of
         // one that is a node of a tile, and of a row that has no table.
         let mut table: Option<Vec<Flow>> = None;
+        // Whether its lines hold sequences that are none of it.
+        let mut strips = false;
         let bare = || Kind::Table {
             columns: vec![],
             head: vec![],
@@ -1578,12 +1570,22 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     Kind::FormulaBlock { .. } => Kind::FormulaBlock {
                         literal: String::new(),
                     },
-                    // HTML is a comment when what closes one closes it.
-                    Kind::HtmlBlock { .. } if scope.sealed => Kind::Comment {
-                        literal: String::new(),
-                    },
+                    // HTML is a comment when what closes one closes it:
+                    // its sequences are none of what it holds.
+                    Kind::HtmlBlock { .. } if scope.sealed => {
+                        strips = true;
+                        Kind::Comment {
+                            literal: String::new(),
+                        }
+                    }
                     Kind::HtmlBlock { .. } => Kind::HtmlBlock {
                         literal: String::new(),
+                    },
+                    Kind::Comment { .. } => Kind::Comment {
+                        literal: String::new(),
+                    },
+                    Kind::Metadata { .. } => Kind::Metadata {
+                        fields: Box::default(),
                     },
                     _ => return,
                 };
@@ -1638,6 +1640,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             kind,
             Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
         );
+        let all = leaf && run.ends == (true, true);
         let head = Head {
             shown: NodeHead {
                 slot,
@@ -1652,9 +1655,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             bounds: whole.bounds,
             extent: run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor)),
             frame,
-            literal: run.literal,
+            literal: if strips && all {
+                run.literal.map(comment_whole)
+            } else {
+                run.literal
+            },
             lead: run.lead.max(if local { heads } else { 0 }),
-            whole: leaf && run.ends == (true, true),
+            whole: all,
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -2362,12 +2369,11 @@ impl Reader<'_> {
             heads: vec![],
             names: vec![],
         };
-        let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
+        let content = ScopeDriver::run(self, pieces, &mut sink);
         let PathSink { mut heads, names } = sink;
         heads.reverse();
-        let nodes: Vec<(usize, bool)> = metadata
+        let nodes: Vec<(usize, bool)> = content
             .into_iter()
-            .chain(content)
             .map(|(start, _, cut)| (start, cut))
             .collect();
         set_openers(&mut heads, |at| nodes.get(at).map(|(start, _)| *start));

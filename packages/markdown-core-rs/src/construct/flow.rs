@@ -23,7 +23,7 @@
 use crate::choice::{self, Choice, Entry, List};
 use crate::construct::{
     blank_line, block_identifier, callout, code_indented, comment, content, definition_term,
-    directive_leaf, formula, heading_atx, heading_setext, html_flow, raw_flow, table,
+    directive_leaf, formula, frontmatter, heading_atx, heading_setext, html_flow, raw_flow, table,
     thematic_break,
 };
 use crate::event::Name;
@@ -36,6 +36,10 @@ use crate::tokenizer::{FlowState, Tokenizer};
 /// matched.
 pub const CHOICE: Choice = Choice::new(
     &[
+        Entry {
+            starts: frontmatter::STARTS,
+            step: StateName::Frontmatter(frontmatter::Step::Start),
+        },
         Entry {
             starts: code_indented::STARTS,
             step: StateName::CodeIndented(code_indented::Step::Start),

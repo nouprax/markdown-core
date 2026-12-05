@@ -1,7 +1,8 @@
 //! Checks of the tile look of a snapshot against its canonical tree
 //! (`docs/architecture/editor-integration.md` A1.1 to A1.3, A2.2b).
 
-use markdown_core::ast::{Bounds, Kind, Node};
+use markdown_core::ast::{Bounds, Fields, Kind, Node};
+use markdown_core::oracle::baseline_parse;
 use markdown_core::session::{
     Class, Mark, MarkRole, MarkState, NodeHead, Partner, Snapshot, TileNodes, Token, TokenOwner,
 };
@@ -104,6 +105,8 @@ fn same(head: &NodeHead, node: &Node) -> bool {
         (Kind::FormulaBlock { literal }, Kind::FormulaBlock { .. })
         | (Kind::HtmlBlock { literal }, Kind::HtmlBlock { .. })
         | (Kind::Comment { literal }, Kind::Comment { .. }) => literal.is_empty() && lone,
+        // A head tells of no field of the metadata.
+        (Kind::Metadata { fields }, Kind::Metadata { .. }) => **fields == Fields::default() && lone,
         (Kind::DefinitionList { .. }, Kind::DefinitionList { .. })
         | (Kind::Paragraph { .. }, Kind::Paragraph { .. }) => lone,
         (Kind::Heading { level, .. }, Kind::Heading { level: other, .. }) => level == other && lone,
@@ -235,6 +238,7 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                             | Kind::FormulaBlock { .. }
                             | Kind::HtmlBlock { .. }
                             | Kind::Comment { .. }
+                            | Kind::Metadata { .. }
                     )
                 })
                 .expect("expected a leaf of lines for a piece");
@@ -266,6 +270,7 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                             | Kind::FormulaBlock { .. }
                             | Kind::HtmlBlock { .. }
                             | Kind::Comment { .. }
+                            | Kind::Metadata { .. }
                     )
             })
             .expect("expected a leaf of lines");
@@ -273,7 +278,13 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
             Kind::CodeBlock { literal: whole, .. } | Kind::HtmlBlock { literal: whole } => {
                 assert_eq!(&literal, whole, "pieces in {source:?}");
             }
-            // The lines of a comment hold its sequences.
+            // The lines of a comment block are between its fences.
+            Kind::Comment { literal: whole }
+                if source[bounds.start..].trim_start().starts_with("%%") =>
+            {
+                assert_eq!(&literal, whole, "pieces in {source:?}");
+            }
+            // The lines of HTML that is a comment hold its sequences.
             Kind::Comment { literal: whole } => {
                 let lines = literal.trim_matches(trim);
                 assert!(lines.starts_with("<!--") && lines.ends_with("-->"));
@@ -281,6 +292,15 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
             }
             Kind::FormulaBlock { literal: whole } => {
                 assert_eq!(literal.trim_matches(trim), whole, "pieces in {source:?}");
+            }
+            // The lines of frontmatter are between its fences.
+            Kind::Metadata { .. } => {
+                let alone = baseline_parse(&format!("---\n{literal}---\n"));
+                let Kind::Document { metadata, .. } = &alone.kind else {
+                    unreachable!("expected a document");
+                };
+                let whole = metadata.as_ref().map(|node| &node.kind);
+                assert_eq!(whole, Some(&node.kind), "pieces in {source:?}");
             }
             _ => {}
         }

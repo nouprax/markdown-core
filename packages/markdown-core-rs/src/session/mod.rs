@@ -512,12 +512,14 @@ impl Snapshot {
     pub fn materialize_ast(&self) -> Node {
         let reader = self.reader();
         let tiles = 0..self.state.tree.piece_count();
-        let (metadata, content) = drive::ScopeDriver::run(&reader, tiles, &mut drive::AstSink);
+        let mut content = drive::ScopeDriver::run(&reader, tiles, &mut drive::AstSink);
+        // The metadata of the document is the first node of its tiles.
+        let metadata = content
+            .first()
+            .is_some_and(|node| matches!(node.kind, Kind::Metadata { .. }))
+            .then(|| Box::new(content.remove(0)));
         Node::new(
-            Kind::Document {
-                metadata: metadata.map(Box::new),
-                content,
-            },
+            Kind::Document { metadata, content },
             Bounds::new(0, self.state.doc_span_end),
         )
     }

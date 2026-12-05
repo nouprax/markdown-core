@@ -332,12 +332,10 @@ impl Reader<'_> {
             .map(|rec| rec.tile_bytes)
             .sum();
         let mut sink = TileSink { heads: vec![] };
-        let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
+        let nodes = ScopeDriver::run(self, pieces, &mut sink);
         // The containers came innermost first.
         let mut heads = sink.heads;
         heads.reverse();
-        let mut nodes: Vec<Node> = metadata.into_iter().collect();
-        nodes.extend(content);
         let piece = heads.iter_mut().find_map(|head| {
             head.literal.take().map(|literal| LeafPiece {
                 bounds: head.extent,
@@ -632,6 +630,14 @@ impl Reader<'_> {
                         Name::DirectiveContainerSequence if leaf.fence => inner(|head| {
                             matches!(head.shown.shell.kind, Kind::DirectiveBlock { .. })
                         }),
+                        Name::CommentSequence | Name::FrontmatterSequence if leaf.fence => {
+                            inner(|head| {
+                                matches!(
+                                    head.shown.shell.kind,
+                                    Kind::Comment { .. } | Kind::Metadata { .. }
+                                )
+                            })
+                        }
                         Name::HtmlCommentSequence if leaf.block => inner(|head| {
                             matches!(
                                 head.shown.shell.kind,

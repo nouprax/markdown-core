@@ -5,7 +5,7 @@ use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::citation::CiteScan;
 use crate::construct::parts::attributes;
-use crate::construct::raw_lines::{self, RawLeaf};
+use crate::construct::raw_lines;
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role, Sort};
 use crate::parser::ParseState;
@@ -32,6 +32,7 @@ use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::constant::TAB_SIZE;
 use crate::util::edit_map::EditMap;
+use crate::util::line::Line;
 use crate::util::skip;
 use crate::util::slice::label;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1752,7 +1753,7 @@ fn replace_tiles(
                 }
             }
 
-            let (rel_metadata, rel_items) = compile_block_record(
+            let rel_items = compile_block_record(
                 &pt.raw.block_events,
                 (&hosts, pt.united.as_ref().map(|united| united.ends)),
                 &tile_buf,
@@ -1777,7 +1778,6 @@ fn replace_tiles(
                 defs: pt.raw.defs,
                 block_events: pt.raw.block_events,
                 hosts,
-                rel_metadata: rel_metadata.map(Arc::new),
                 rel_items: Arc::new(rel_items),
                 united: pt.united.map(|united| united.ends),
                 cached_stats: TileStats::default(),
@@ -1870,7 +1870,7 @@ fn replace_tiles(
                 stale.insert(t_start);
             }
             read.push(t_start);
-            let (rel_metadata, rel_items) = compile_block_record(
+            let rel_items = compile_block_record(
                 &rec.block_events,
                 (&new_hosts, united),
                 &tile_buf,
@@ -1880,7 +1880,6 @@ fn replace_tiles(
             );
             let mut fresh_rec = (**rec).clone();
             fresh_rec.hosts = new_hosts;
-            fresh_rec.rel_metadata = rel_metadata.map(Arc::new);
             fresh_rec.rel_items = Arc::new(rel_items);
             updates.push((tile_idx, Arc::new(fresh_rec.summed())));
         }
@@ -2293,7 +2292,7 @@ fn rehost(
         .record_host_probes(host.host_id, rec.order_key.clone(), stored);
     let mut hosts = rec.hosts.clone();
     hosts[slot].data = data;
-    let (rel_metadata, rel_items) = compile_block_record(
+    let rel_items = compile_block_record(
         &rec.block_events,
         (&hosts, rec.united),
         &bytes,
@@ -2303,7 +2302,6 @@ fn rehost(
     );
     let mut next = (*rec).clone();
     next.hosts = hosts;
-    next.rel_metadata = rel_metadata.map(Arc::new);
     next.rel_items = Arc::new(rel_items);
     state.tree = state.tree.replace_tile(tile, &Arc::new(next.summed()));
 }
@@ -3994,7 +3992,7 @@ fn rebuild_all_on_text(
             });
         }
 
-        let (rel_metadata, rel_items) = compile_block_record(
+        let rel_items = compile_block_record(
             &raw.block_events,
             (&hosts, None),
             &tile_buf,
@@ -4020,7 +4018,6 @@ fn rebuild_all_on_text(
             defs: raw.defs,
             block_events: raw.block_events,
             hosts,
-            rel_metadata: rel_metadata.map(Arc::new),
             rel_items: Arc::new(rel_items),
             united: None,
             cached_stats: TileStats::default(),
@@ -4102,22 +4099,33 @@ fn build_rescan_windows(
     let new_len = new_text.len_bytes();
     let mut raw_wins: Vec<RescanWindow> = Vec::with_capacity(pos_map.edits.len());
 
-    // Whether the first line opens frontmatter is told by a line that may
-    // be far from it: where that changes, the first tile is read again.
-    let close = frontmatter_close(new_text, profile);
-    if tile_count > 0 && frontmatter_close(&prior.text, profile).is_some() != close.is_some() {
-        raw_wins.push(RescanWindow {
-            start_tile: 0,
-            stop_tile: 1,
-            req_new_end: close.map_or(0, |at| (at + 3).min(new_len)),
-        });
+    // What is read again: the bytes that each edit wrote over, from where
+    // to where they were, and where what it wrote ends.
+    let mut touched: Vec<(usize, usize, usize)> = pos_map
+        .edits
+        .iter()
+        .map(|edit| (edit.old_range.start, edit.old_range.end, edit.new_range.end))
+        .collect();
+    // A line opens a leaf that a line far from it closes where the text
+    // has such a line after it, and the line that opens is such a line:
+    // the last such line of the text tells so of each. Where that is
+    // another line, the line that was the last and the line that is the
+    // last are read again, as lines that an edit wrote over.
+    for line in [Line::Rule, Line::Fence] {
+        let was = prior.text.last_line(line);
+        let now = new_text.last_line(line);
+        if was.map(|at| pos_map.start_now(at)) == now {
+            continue;
+        }
+        let before = now.map(|at| pos_map.new_to_old(at, Side::Left));
+        for at in was.into_iter().chain(before) {
+            if at < prior.text.len_bytes() {
+                touched.push((at, at + 1, 0));
+            }
+        }
     }
 
-    for edit in &pos_map.edits {
-        let o_s = edit.old_range.start;
-        let o_e = edit.old_range.end;
-        let n_e = edit.new_range.end;
-
+    for (o_s, o_e, n_e) in touched {
         let init_tile = match prior.tree.tile_at_byte(o_s) {
             Some((idx, t_start, rec)) => {
                 if o_s == t_start + rec.tile_bytes && idx + 1 < tile_count {
@@ -4212,22 +4220,6 @@ fn build_rescan_windows(
         fused.push(win);
     }
     fused
-}
-
-/// Where the line that closes the frontmatter of `store` starts: the first
-/// line that is exactly `---` after a first line that is. A text with no
-/// such line has no frontmatter, and its first line is read as any other.
-/// This is of the text alone and is read from its summaries (`O(log n)`).
-fn frontmatter_close(store: &TextStore, profile: &DialectProfile) -> Option<usize> {
-    if !profile.has(Feature::Properties) || store.len_bytes() < 4 {
-        return None;
-    }
-    let mut first = Vec::with_capacity(4);
-    store.read_into(Bounds::new(0, 4), &mut first);
-    if &first[..3] != b"---" || !matches!(first[3], b'\n' | b'\r') {
-        return None;
-    }
-    store.rule_line_from(4)
 }
 
 fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
@@ -4486,7 +4478,7 @@ fn scan_tile_at(
             }
         }
         let slice = &window[..raw.tile_bytes];
-        let (_, items) = compile_block_record(
+        let items = compile_block_record(
             &raw.block_events,
             (&[], None),
             slice,
@@ -4559,18 +4551,11 @@ fn scan_tile_once(
     let per = switches.row_tile.unwrap_or((ROW_CELLS, ROW_BYTES));
     let span = switches.prose_span.unwrap_or(PROSE_SPAN);
 
-    // Frontmatter is read where the text closes it, and its window is as
-    // wide as it is: the tokenizer is not left to look for the close.
-    let close = if entry_state.at_doc_start {
-        frontmatter_close(store, profile)
-    } else {
-        None
-    };
     let step = switches.window.unwrap_or(INIT_WIN_BYTES);
     let first = switches
         .window
         .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span));
-    let mut win_aim = close.map_or(first, |at| (at + 4 - tile_start.min(at)).max(step));
+    let mut win_aim = first;
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
 
@@ -4620,8 +4605,12 @@ fn scan_tile_once(
                 resume: Resume::Exited,
             });
         }
-        let mut state =
-            document::prepare_tile(&mut tok, close.is_some(), entry_state.flow, entry_state.pos);
+        let mut state = document::prepare_tile(
+            &mut tok,
+            entry_state.at_doc_start,
+            entry_state.flow,
+            entry_state.pos,
+        );
 
         let mut cur = 0usize;
         let mut lines: Vec<(usize, usize)> = Vec::new();
@@ -4659,12 +4648,6 @@ fn scan_tile_once(
             // The line of a paragraph that goes on here needs no end in
             // the window when it is cut before that.
             let part = mid && !in_row && cur == 0;
-            // The tile of the frontmatter ends with the line that closes
-            // it: what is after it is in the document, and it alone is
-            // before each block.
-            if close == Some(tile_start + cur) {
-                limit = Some(limit.map_or(l_end, |at| at.min(l_end)));
-            }
             let mut cut = None;
             if resumed {
                 let cells = match entry_state.flow {
@@ -5024,7 +5007,7 @@ fn scan_tile_once(
                 (flow, true)
             } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
-                    if carried(child.flow) {
+                    if matches!(child.flow, FlowState::Raw(_)) {
                         if switches.weak_fence_check || !cut_more {
                             (FlowState::Idle, false)
                         } else {
@@ -5184,7 +5167,7 @@ fn content_at(
             .child
             .as_ref()
             .map(|child| child.flow)
-            .filter(|flow| carried(*flow)),
+            .filter(|flow| matches!(flow, FlowState::Raw(_))),
         _ => None,
     }
 }
@@ -5586,17 +5569,6 @@ fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
     saw_blank_eol
 }
 
-/// Whether `flow` is a leaf that keeps its lines as written, and whose
-/// lines are in pieces: a piece ends at a line of it, or in one.
-fn carried(flow: FlowState) -> bool {
-    matches!(
-        flow,
-        FlowState::Raw(
-            RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Indented | RawLeaf::Html { .. }
-        )
-    )
-}
-
 /// Whether the leaf that is open where a tile ends is open after it, and
 /// how far the line after the tile was looked at to tell: a leaf that
 /// ends with what closes it is open, and one that a line which is not of
@@ -5633,7 +5605,7 @@ fn decide_cut_at(tok: &Tokenizer, probe: &LineProbe, switches: FaultSwitch) -> O
         return None;
     }
     // A leaf that keeps its lines as written is cut at each line of it.
-    if carried(child.flow) {
+    if matches!(child.flow, FlowState::Raw(_)) {
         if probe.has_no_flow_bytes {
             return None;
         }
@@ -6218,8 +6190,8 @@ fn compile_block_record(
     at_doc_end: bool,
     profile: &DialectProfile,
     states: TileStates<'_>,
-) -> (Option<Node>, Vec<TileItem>) {
-    let (metadata, mut items) =
+) -> Vec<TileItem> {
+    let mut items =
         compile_tile_events(block_events, hosts, tile_bytes, at_doc_end, profile, states);
     for item in &mut items {
         let TileItem::Node(TileNode::Leaf {
@@ -6286,7 +6258,7 @@ fn compile_block_record(
             spans.opens += nodes(&events[events.len() - exits..]);
         }
     }
-    (metadata, items)
+    items
 }
 
 fn compile_tile_events(
@@ -6296,7 +6268,7 @@ fn compile_tile_events(
     at_doc_end: bool,
     profile: &DialectProfile,
     (entry_state, kept_depth, exit_state): TileStates<'_>,
-) -> (Option<Node>, Vec<TileItem>) {
+) -> Vec<TileItem> {
     if hosts.is_empty() {
         return compile_tile_items(
             TileCompileInput {
@@ -6455,7 +6427,7 @@ fn decode_link_def(
     exit: usize,
     local_ord: u32,
 ) -> Option<DefRecord> {
-    let (_, nodes) = compile_tile(&events[enter..=exit], bytes, false, &[], None);
+    let nodes = compile_tile(&events[enter..=exit], bytes, false, &[], None);
     for n in &nodes {
         if let Kind::Reference {
             label: lbl,

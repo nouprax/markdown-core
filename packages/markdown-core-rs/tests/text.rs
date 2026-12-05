@@ -2,7 +2,7 @@
 //! (`docs/architecture/editor-integration.md` A6.2, A7.1).
 
 use markdown_core::ast::Bounds;
-use markdown_core::session::text::TextStore;
+use markdown_core::session::text::{Line, TextStore};
 use markdown_core::session::{DialectProfile, Edit, Revision, Session, SessionError, Unit};
 
 /// Deterministic generator (SplitMix64).
@@ -364,27 +364,49 @@ fn leaves_of_a_new_text_are_filled() {
     }
 }
 
-/// The first `---` line at or after a line start, read from the text.
-fn plain_rule_line(text: &str, from: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut line = from;
-    for at in from..=bytes.len() {
-        if at == bytes.len() || bytes[at] == b'\n' || bytes[at] == b'\r' {
-            if &bytes[line..at] == b"---" {
-                return Some(line);
-            }
-            line = at + 1;
+/// Whether the bytes of a line are those of `line`.
+fn plain_line(bytes: &[u8], line: Line) -> bool {
+    match line {
+        Line::Rule => bytes == b"---",
+        Line::Fence => {
+            let lead = bytes
+                .iter()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+            lead < 4
+                && bytes[lead..].starts_with(b"%%")
+                && bytes[lead + 2..]
+                    .iter()
+                    .all(|byte| matches!(byte, b' ' | b'\t'))
         }
     }
-    None
 }
 
-/// The `---` lines of a text are found from each line start, in a new text
-/// and in an edited one, whatever the leaves cut.
+/// The lines of `text` that are `line`, from the line start `from` on,
+/// read from the text.
+fn plain_lines(text: &str, from: usize, line: Line) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut found = vec![];
+    let mut start = from;
+    for at in from..=bytes.len() {
+        if at == bytes.len() || bytes[at] == b'\n' || bytes[at] == b'\r' {
+            if start < bytes.len() && plain_line(&bytes[start..at], line) {
+                found.push(start);
+            }
+            start = at + 1;
+        }
+    }
+    found
+}
+
+/// The `---` lines and the `%%` lines of a text are found from each line
+/// start, and the last of each, in a new text and in an edited one,
+/// whatever the leaves cut.
 #[test]
-fn rule_lines_are_found() {
+fn lines_of_the_text_are_found() {
     let parts = [
-        "---", "--", "-", "----", "\n", "\r\n", "\r", "a", "猫", "--- ", " ---", "\n---\n",
+        "---", "--", "-", "----", "\n", "\r\n", "\r", "a", "猫", "--- ", " ---", "\n---\n", "%%",
+        "%", " %%", "   %% \t", "    %%", "\t%%", "%%%", "\n%%\n", "%% a",
     ];
     let mut mix = Mix(29);
     for round in 0..40 {
@@ -406,15 +428,22 @@ fn rule_lines_are_found() {
                     .filter(|(_, byte)| *byte == b'\n' || *byte == b'\r')
                     .map(|(at, _)| at + 1),
             );
-            for _ in 0..40 {
-                let from = starts[mix.below(starts.len())];
+            for line in [Line::Rule, Line::Fence] {
+                for _ in 0..20 {
+                    let from = starts[mix.below(starts.len())];
+                    assert_eq!(
+                        store.line_from(from, line),
+                        plain_lines(&text, from, line).first().copied(),
+                        "{line:?} from {from} at step {step} of round {round}"
+                    );
+                }
+                assert_eq!(store.line_from(text.len() + 1, line), None);
                 assert_eq!(
-                    store.rule_line_from(from),
-                    plain_rule_line(&text, from),
-                    "from {from} at step {step} of round {round}"
+                    store.last_line(line),
+                    plain_lines(&text, 0, line).last().copied(),
+                    "the last {line:?} at step {step} of round {round}"
                 );
             }
-            assert_eq!(store.rule_line_from(text.len() + 1), None);
             let borders: Vec<usize> = text
                 .char_indices()
                 .map(|(at, _)| at)

@@ -400,7 +400,7 @@ impl ScopeStats {
                             tail_whole: *open,
                         };
                     }
-                    LeafLines::Raw { sealed } => out.sealed = *sealed,
+                    LeafLines::Raw { sealed, .. } => out.sealed = *sealed,
                 }
                 out.first = if *resumed {
                     LeftBorder::LeafLines

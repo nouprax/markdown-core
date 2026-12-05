@@ -558,8 +558,8 @@ fn mark_states_of_each_prefix() {
 
 /// Frontmatter is what the text opens and closes: a first `---` line that
 /// no later one closes is a rule and a tile of its own, a line that closes
-/// it far below reads the first tile again, and frontmatter longer than a
-/// window is whole under each profile.
+/// it far below makes each line down to it a piece of the frontmatter,
+/// and frontmatter longer than a window is whole under each profile.
 #[test]
 fn frontmatter_is_closed_or_is_none() {
     for (source, edit) in [
@@ -602,11 +602,11 @@ fn frontmatter_is_closed_or_is_none() {
     let (closed, _) = session
         .submit_edits(opened.revision(), &[Edit::insert(6_004, "---\n")])
         .expect("expected an edit");
-    assert_eq!(closed.tile_bounds_at(0), Some(Bounds::new(0, 6_008)));
-    assert_eq!(
-        closed.materialize_ast(),
-        open(&closed.text()).snapshot().materialize_ast()
-    );
+    let fresh = open(&closed.text()).snapshot();
+    assert_eq!(closed.materialize_ast(), fresh.materialize_ast());
+    assert_eq!(closed.tile_count(), fresh.tile_count());
+    assert_eq!(closed.tile_bounds_at(0), fresh.tile_bounds_at(0));
+    assert_eq!(closed.materialize_ast().owned().len(), 1_001);
 
     let mut wide = String::from("---\n");
     for index in 0..200 {
