@@ -19,7 +19,7 @@ use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::scope::{Balance, Width};
 use crate::session::tree::{CloseTail, ContainerFrame, LeafLines, OpenHead, TileItem, TileNode};
-use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
+use crate::tokenizer::{Container, FlowState, LexMode, LineLeaf, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -584,7 +584,12 @@ impl<'a> Compiler<'a> {
                     .child(index, Name::HeadingAtxSequence)
                     .map_or(1, |sequence| self.text(sequence).len());
                 let content = match self.child(index, Name::HeadingAtxText) {
-                    Some(text) => self.content(text),
+                    // Text that a tile was cut in keeps the whitespace at
+                    // its end, which the text after it goes on from.
+                    Some(text) => {
+                        let whole = !(self.cut_line && self.end(text) == self.bytes.len());
+                        self.content_range(text + 1, self.exits[text], whole)
+                    }
                     None => vec![],
                 };
                 Node::new(
@@ -2784,7 +2789,7 @@ pub(crate) fn compile_tile_items(
         None
     };
 
-    let resumed_prose_enter = if input.entry_flow == FlowState::Paragraph {
+    let resumed_prose_enter = if input.entry_flow.text() {
         let (from, to) = if d_in == 0 {
             (0usize, input.events.len())
         } else {
@@ -2794,7 +2799,12 @@ pub(crate) fn compile_tile_items(
             .children(from, to)
             .into_iter()
             .find(|&ch| !between(compiler.name(ch)))
-            .filter(|&ch| matches!(compiler.name(ch), Name::Paragraph | Name::HeadingSetext))
+            .filter(|&ch| {
+                matches!(
+                    compiler.name(ch),
+                    Name::Paragraph | Name::HeadingSetext | Name::HeadingAtx
+                )
+            })
     } else {
         None
     };
@@ -3085,20 +3095,37 @@ pub(crate) fn compile_tile_items(
                         }));
                     } else if ch_name == Name::Frontmatter {
                         out.push(TileItem::Node(TileNode::Block(compiler.metadata(ch))));
-                    } else if let Some(node) = compiler.block(ch) {
+                    } else if let Some(mut node) = compiler.block(ch) {
                         // Lines of a paragraph with lines in other tiles:
                         // the first block here when content was open where
                         // the tile starts, and a paragraph that holds the
-                        // line ending at its end, which goes on.
+                        // line ending at its end, which goes on. A heading
+                        // of one line has its text in other tiles when a
+                        // tile starts or ends in its line; its opening
+                        // sequence is in the first of them.
                         let resumed = resumed_prose_enter == Some(ch);
-                        let open = input.exit_flow == FlowState::Paragraph
-                            && ch_name == Name::Paragraph
-                            && (compiler
-                                .end(ch)
-                                .checked_sub(1)
-                                .and_then(|at| compiler.bytes.get(at))
-                                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
-                                || (input.exit_mid && compiler.end(ch) == compiler.bytes.len()));
+                        if let (
+                            true,
+                            FlowState::Line(LineLeaf::Heading(rank)),
+                            Kind::Heading { level, .. },
+                        ) = (resumed, input.entry_flow, &mut node.kind)
+                        {
+                            *level = rank;
+                        }
+                        let cut = input.exit_mid && compiler.end(ch) == compiler.bytes.len();
+                        let open = match input.exit_flow {
+                            FlowState::Paragraph => {
+                                ch_name == Name::Paragraph
+                                    && (cut
+                                        || compiler
+                                            .end(ch)
+                                            .checked_sub(1)
+                                            .and_then(|at| compiler.bytes.get(at))
+                                            .is_some_and(|byte| matches!(byte, b'\n' | b'\r')))
+                            }
+                            FlowState::Line(_) => cut && ch_name == Name::HeadingAtx,
+                            _ => false,
+                        };
                         if resumed || open {
                             out.push(TileItem::Node(TileNode::Leaf {
                                 node,

@@ -102,6 +102,25 @@ pub enum FlowState {
     /// Content is open at the border: the line after the border goes on
     /// with its paragraph, or is read as what interrupts it.
     Paragraph,
+    /// A leaf of one line is open at a border in that line: the line goes
+    /// on after the border with the text of the leaf.
+    Line(LineLeaf),
+}
+
+impl FlowState {
+    /// Whether text is open at the border: that of a paragraph, or of a
+    /// leaf of one line.
+    #[must_use]
+    pub fn text(self) -> bool {
+        matches!(self, Self::Paragraph | Self::Line(_))
+    }
+}
+
+/// A leaf whose text is in one line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineLeaf {
+    /// A heading with an opening sequence of this size.
+    Heading(u8),
 }
 
 /// A row of a table, by its place in it.

@@ -137,12 +137,11 @@ impl CheckpointState {
             )
     }
 
-    /// Whether a line of text is cut here: one of a paragraph, or of the
-    /// body of a fenced block.
+    /// Whether a line is cut here: one of a paragraph, of a heading, or
+    /// of a leaf that keeps its lines as written.
     #[must_use]
     pub fn in_line(&self) -> bool {
-        self.pos == LinePos::MidLine
-            && matches!(self.flow, FlowState::Paragraph | FlowState::Raw(_))
+        self.pos == LinePos::MidLine && (self.flow.text() || matches!(self.flow, FlowState::Raw(_)))
     }
 
     /// Whether a tile ends here: a piece that ends in a line does not end

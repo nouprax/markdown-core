@@ -6,7 +6,7 @@ use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::citation::CiteScan;
 use crate::construct::parts::attributes;
 use crate::construct::raw_lines;
-use crate::construct::{content, document, heading, string, text};
+use crate::construct::{content, document, heading, heading_atx, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role, Sort};
 use crate::parser::ParseState;
 use crate::session::drive::{Around, Head, Reader};
@@ -4491,10 +4491,7 @@ fn scan_tile_at(
             Scan::Tile(raw, window) => (*raw, window),
         };
         reach = reach.max(raw.tile_bytes + raw.read_ahead_bytes);
-        if raw.unsettled
-            && raw.exit_state.pos == LinePos::MidLine
-            && raw.exit_state.flow == FlowState::Paragraph
-        {
+        if raw.unsettled && raw.exit_state.pos == LinePos::MidLine && raw.exit_state.flow.text() {
             // The content was not settled where its line was cut.
             floor = raw.tile_bytes + skip;
             skip = raw.tile_bytes.max(skip * 2);
@@ -4665,8 +4662,8 @@ fn scan_tile_once(
         // How much cells of the row that the tile was cut in ended before
         // the cut.
         let mut cut_row: Option<usize> = None;
-        // The tile was cut in a line of this flow: one of a paragraph, or
-        // of the body of a fenced block.
+        // The tile was cut in a line of this flow: one of a paragraph, of
+        // a heading, or of a leaf that keeps its lines as written.
         let mut cut_line: Option<FlowState> = None;
         let mut cut_more = true;
         // Where the line ends that the tile was cut before: what the cut
@@ -5182,7 +5179,8 @@ fn scan_tile_once(
 
 /// Read the line on to `at`, and tell the flow that is in text there
 /// which goes on with the bytes after it as it would from there alone:
-/// the content of a paragraph, or a body line of a fenced block.
+/// the content of a paragraph, the text of a heading, or a line of a
+/// leaf that keeps its lines as written.
 fn content_at(
     tok: &mut Tokenizer,
     state: &mut State,
@@ -5199,12 +5197,12 @@ fn content_at(
         Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
             Some(FlowState::Paragraph)
         }
-        Some(State::Next(name)) if raw_lines::cuts(name) => tok
+        Some(State::Next(name)) if raw_lines::cuts(name) || heading_atx::cuts(name) => tok
             .document
             .child
             .as_ref()
             .map(|child| child.flow)
-            .filter(|flow| matches!(flow, FlowState::Raw(_))),
+            .filter(|flow| matches!(flow, FlowState::Raw(_) | FlowState::Line(_))),
         _ => None,
     }
 }
@@ -5903,11 +5901,9 @@ struct HostEnv<'a> {
 }
 
 /// Whether a tile between the states `entry` and `exit` starts, and
-/// whether it ends, in a line of a paragraph.
+/// whether it ends, in a line of text: of a paragraph, or of a heading.
 fn seams(entry: &CheckpointState, exit: &CheckpointState) -> (bool, bool) {
-    let cut = |state: &CheckpointState| {
-        state.pos == LinePos::MidLine && state.flow == FlowState::Paragraph
-    };
+    let cut = |state: &CheckpointState| state.pos == LinePos::MidLine && state.flow.text();
     (cut(entry), cut(exit))
 }
 

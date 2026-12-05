@@ -10,15 +10,17 @@
 //! * [GFM: Footnote definition][crate::construct::footnote_definition]
 
 use crate::construct::{
-    block_quote, definition_body, directive_container, flow, footnote_definition, list_item,
-    raw_lines, table,
+    block_quote, definition_body, directive_container, flow, footnote_definition, heading_atx,
+    list_item, raw_lines, table,
 };
 use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::parser::ParseState;
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, Subresult};
-use crate::tokenizer::{Container, ContainerState, FlowState, LinePos, Resume, RowSort, Tokenizer};
+use crate::tokenizer::{
+    Container, ContainerState, FlowState, LineLeaf, LinePos, Resume, RowSort, Tokenizer,
+};
 use crate::util::skip;
 
 /// Containers, in the order a new one is tried.
@@ -147,6 +149,7 @@ pub fn prepare_tile(
     ));
     child.flow = flow;
     child.front = front;
+    tokenizer.seams.0 = pos == LinePos::MidLine;
     // Content is open where the tile starts: a line goes on with it, as a
     // lax line does, or interrupts it.
     if flow == FlowState::Paragraph {
@@ -168,6 +171,11 @@ pub fn prepare_tile(
                 leaf,
                 mid,
             })));
+    }
+    if let FlowState::Line(LineLeaf::Heading(level)) = flow {
+        tokenizer.document.state = Some(State::Next(StateName::HeadingAtx(
+            heading_atx::Step::Resume { level },
+        )));
     }
     if let FlowState::TableRow { sort, .. } = flow {
         tokenizer.document.state = Some(State::Next(StateName::Table(table::Step::Resume)));
