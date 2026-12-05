@@ -13,7 +13,7 @@
 use crate::ast::{Kind, Node};
 use crate::construct::citation::CiteScan;
 use crate::event::Name;
-use crate::session::tree::{CloseTail, OpenHead, TileItem, TileNode};
+use crate::session::tree::{CloseTail, LeafLines, OpenHead, TileItem, TileNode};
 
 /// What a peer leaves for the peer after it to fuse with: for a container
 /// that is still open, what it leaves once it closes.
@@ -31,10 +31,8 @@ pub enum RightBorder {
     Defs,
     /// A table that takes rows.
     Table,
-    /// A fenced block that takes lines.
-    Fence,
-    /// A paragraph that takes lines.
-    Paragraph,
+    /// A leaf that takes lines.
+    Leaf,
 }
 
 /// What a peer is to the peer before it.
@@ -53,10 +51,8 @@ pub enum LeftBorder {
     DefBody,
     /// A row of a table.
     TableRow,
-    /// Lines of a fenced block.
-    FencePiece,
-    /// Lines of a paragraph.
-    ParagraphPiece,
+    /// Lines of a leaf.
+    LeafLines,
     /// A block identifier line under `quotes` quote markers. `blank` tells
     /// whether a blank line is before it: its tile tells, or else the end
     /// of the tile before, once that is in the stretch.
@@ -93,8 +89,7 @@ pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
         (RightBorder::List { marker: one }, LeftBorder::List { marker: other }) => one == other,
         (RightBorder::Defs, LeftBorder::DefTerm | LeftBorder::DefBody)
         | (RightBorder::Table, LeftBorder::TableRow)
-        | (RightBorder::Fence, LeftBorder::FencePiece)
-        | (RightBorder::Paragraph, LeftBorder::ParagraphPiece) => true,
+        | (RightBorder::Leaf, LeftBorder::LeafLines) => true,
         (
             RightBorder::Plain {
                 accepts_anchor: true,
@@ -389,47 +384,30 @@ impl ScopeStats {
                 out.last = RightBorder::Table;
                 out.end = Some(node.span.end);
             }
-            TileNode::CodeFencedStart {
-                rel_span,
-                finishes,
-                fence_closed,
-                ..
-            } => {
-                out.first = LeftBorder::Plain;
-                out.last = if *finishes { plain } else { RightBorder::Fence };
-                out.end = Some(rel_span.end);
-                out.sealed = *fence_closed;
-            }
-            TileNode::CodeFencedPiece {
-                rel_end,
-                finishes,
-                fence_closed,
-                ..
-            } => {
-                out.first = LeftBorder::FencePiece;
-                out.last = if *finishes { plain } else { RightBorder::Fence };
-                out.end = *rel_end;
-                out.sealed = *fence_closed;
-            }
-            TileNode::Prose {
+            TileNode::Leaf {
                 node,
                 resumed,
                 open,
-                ends,
+                lines,
                 ..
             } => {
-                out.span = SpanRun {
-                    lead: if *resumed { ends.shows } else { 0 },
-                    lead_whole: *resumed,
-                    tail: if *open { ends.offers } else { 0 },
-                    tail_whole: *open,
-                };
+                match lines {
+                    LeafLines::Text { ends, .. } => {
+                        out.span = SpanRun {
+                            lead: if *resumed { ends.shows } else { 0 },
+                            lead_whole: *resumed,
+                            tail: if *open { ends.offers } else { 0 },
+                            tail_whole: *open,
+                        };
+                    }
+                    LeafLines::Raw { sealed } => out.sealed = *sealed,
+                }
                 out.first = if *resumed {
-                    LeftBorder::ParagraphPiece
+                    LeftBorder::LeafLines
                 } else {
                     LeftBorder::Plain
                 };
-                out.last = if *open { RightBorder::Paragraph } else { plain };
+                out.last = if *open { RightBorder::Leaf } else { plain };
                 out.end = Some(node.span.end);
             }
             TileNode::AnchorLine {
@@ -752,10 +730,14 @@ impl TileStats {
             TileItem::Node(node) => {
                 out.scope = ScopeStats::of_node(node);
                 out.first_anchor_end = anchor_end(item);
-                if let TileNode::Prose {
-                    spans,
-                    width,
-                    floor,
+                if let TileNode::Leaf {
+                    lines:
+                        LeafLines::Text {
+                            spans,
+                            width,
+                            floor,
+                            ..
+                        },
                     ..
                 } = node
                 {

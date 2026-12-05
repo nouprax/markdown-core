@@ -202,6 +202,14 @@ impl Node {
         )
     }
 
+    /// The lines of this leaf, when it keeps them as written.
+    pub(crate) fn leaf_text(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::CodeBlock { literal, .. } | Kind::FormulaBlock { literal } => Some(literal),
+            _ => None,
+        }
+    }
+
     /// The part of this citation that what the pieces before hold of it
     /// goes on in: its prefix when it has its key or a prefix here.
     pub(crate) fn lead_part(&self) -> Option<&Vec<Node>> {
@@ -479,6 +487,14 @@ impl Node {
 }
 
 impl Kind {
+    /// The lines of a leaf of this kind, when it keeps them as written.
+    pub(crate) fn leaf_text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Kind::CodeBlock { literal, .. } | Kind::FormulaBlock { literal } => Some(literal),
+            _ => None,
+        }
+    }
+
     /// Call `visit` on each node this node owns, in canonical walk order.
     fn each_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Node)) {
         match self {

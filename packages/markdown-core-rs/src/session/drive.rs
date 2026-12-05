@@ -18,7 +18,7 @@ use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Referent};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::text::TextStore;
 use crate::session::tree::{
-    anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
+    anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
 use crate::to_ast::{code_whole, formula_whole, script_text};
 use core::ops::Range;
@@ -1080,35 +1080,38 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 *cursor = (*cursor).max(base + rel_span.end);
                 run.stretch(base + rel_span.start, base + rel_span.end);
             }
-            TileNode::CodeFencedStart {
-                rel_span, literal, ..
+            TileNode::Leaf {
+                node,
+                resumed,
+                open,
+                lines: LeafLines::Raw { .. },
+                ..
             } => {
-                run.literal = Some(literal.clone());
-                *cursor = (*cursor).max(base + rel_span.end);
-                run.stretch(base + rel_span.start, base + rel_span.end);
-            }
-            TileNode::CodeFencedPiece {
-                rel_end, literal, ..
-            } => {
-                // The lines start where the ones before them ended.
-                let start = run.extent.map_or(*cursor, |extent| extent.start);
-                let end = rel_end.map_or(*cursor, |end| base + end).max(start);
+                // The lines go on where the ones before them ended.
                 run.literal
                     .get_or_insert_with(String::new)
-                    .push_str(literal);
-                *cursor = (*cursor).max(end);
-                run.stretch(start, end);
+                    .push_str(node.leaf_text().unwrap_or_default());
+                *cursor = (*cursor).max(base + node.span.end);
+                run.stretch(base + node.span.start, base + node.span.end);
+                if run.tail.is_none() {
+                    run.ends.0 = !*resumed;
+                }
+                run.ends.1 = !*open;
+                run.tail = Some(node);
             }
-            TileNode::Prose {
+            TileNode::Leaf {
                 node,
                 seam,
                 resumed,
                 open,
-                lead,
-                tail,
-                spans,
-                rest,
-                ..
+                lines:
+                    LeafLines::Text {
+                        lead,
+                        tail,
+                        spans,
+                        rest,
+                        ..
+                    },
             } => {
                 // Each line ends with the node of its line ending.
                 let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
@@ -1389,7 +1392,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let local = whole.first.tile >= self.first;
         let start = whole.bounds.start;
         let scope = whole.scope;
-        let prose = local && matches!(whole.item, TileItem::Node(TileNode::Prose { .. }));
+        let leaf = local && matches!(whole.item, TileItem::Node(TileNode::Leaf { .. }));
         // The columns of a table whose delimiter row is not asked: of
         // one that is a node of a tile, and of a row that has no table.
         let mut table: Option<Vec<Flow>> = None;
@@ -1543,41 +1546,26 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 table = Some(vec![Flow::None; cells]);
                 (bare(), whole.anchor, Attributes::default(), false, 0)
             }
-            TileItem::Node(TileNode::CodeFencedStart {
-                info,
-                language,
-                is_formula,
-                anchor,
-                attributes,
+            // The first lines tell what lines that are kept as written
+            // make, but for its closing line.
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines: LeafLines::Raw { .. },
                 ..
             }) => {
-                if *is_formula {
-                    (
-                        Kind::FormulaBlock {
-                            literal: String::new(),
-                        },
-                        None,
-                        Attributes::default(),
-                        false,
-                        0,
-                    )
-                } else {
-                    (
-                        Kind::CodeBlock {
-                            info: info.clone(),
-                            language: language.clone(),
-                            literal: String::new(),
-                            fenced: true,
-                            closed: scope.sealed,
-                        },
-                        anchor.clone(),
-                        attributes.clone(),
-                        false,
-                        0,
-                    )
+                let mut kind = node.kind.clone();
+                if let Some(text) = kind.leaf_text_mut() {
+                    text.clear();
                 }
+                if let Kind::CodeBlock { closed, .. } = &mut kind {
+                    *closed = scope.sealed;
+                }
+                (kind, node.anchor.clone(), node.attributes.clone(), false, 0)
             }
-            TileItem::Node(TileNode::Prose { .. }) => {
+            TileItem::Node(TileNode::Leaf {
+                lines: LeafLines::Text { .. },
+                ..
+            }) => {
                 // The last lines tell what the lines make.
                 let Some(tail) = whole.tail.or(run.tail) else {
                     return;
@@ -1597,7 +1585,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let anchor = tail.anchor.clone().filter(|_| !lent);
                 (kind, anchor, tail.attributes.clone(), false, 0)
             }
-            TileItem::Node(TileNode::CodeFencedPiece { .. } | TileNode::TableRule { .. })
+            TileItem::Node(TileNode::TableRule { .. })
             | TileItem::Open(OpenHead::TableRow { head: false, .. })
             | TileItem::ItemStep { .. }
             | TileItem::Close(_) => return,
@@ -1639,7 +1627,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             frame,
             literal: run.literal,
             lead: run.lead.max(if local { heads } else { 0 }),
-            whole: prose && run.ends == (true, true),
+            whole: leaf && run.ends == (true, true),
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -1756,7 +1744,11 @@ impl<'a> Reader<'a> {
                 anchor: None,
                 ..
             }),
-            TileItem::Node(TileNode::Prose { resumed: false, .. }),
+            TileItem::Node(TileNode::Leaf {
+                resumed: false,
+                lines: LeafLines::Text { .. },
+                ..
+            }),
         ) = (&rec.rel_items[open], &rec.rel_items[lines])
         else {
             return None;
@@ -1814,7 +1806,7 @@ impl<'a> Reader<'a> {
             else {
                 break;
             };
-            let Some((_, TileItem::Node(TileNode::Prose { node, .. }))) = self.item(spot) else {
+            let Some((_, TileItem::Node(TileNode::Leaf { node, .. }))) = self.item(spot) else {
                 break;
             };
             // The last nodes of the lines, each in the one before.
@@ -1864,7 +1856,7 @@ impl<'a> Reader<'a> {
             else {
                 break;
             };
-            let Some((_, TileItem::Node(TileNode::Prose { node, .. }))) = self.item(spot) else {
+            let Some((_, TileItem::Node(TileNode::Leaf { node, .. }))) = self.item(spot) else {
                 break;
             };
             // The first nodes of the lines, each in the one before.
@@ -2115,10 +2107,10 @@ impl<'a> Reader<'a> {
             None
         };
         let tail = match item {
-            TileItem::Node(TileNode::Prose { .. }) => self
+            TileItem::Node(TileNode::Leaf { .. }) => self
                 .before(run.cut.tile, run.cut.item, depth)
                 .and_then(|last| match self.item(last)?.1 {
-                    TileItem::Node(TileNode::Prose { node, .. }) => Some(node),
+                    TileItem::Node(TileNode::Leaf { node, .. }) => Some(node),
                     _ => None,
                 }),
             _ => None,

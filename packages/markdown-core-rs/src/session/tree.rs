@@ -10,6 +10,7 @@ use crate::ast::{
     Referent, Scalar, Status, Value,
 };
 use crate::construct::attention::{Lot, Pair};
+use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{Balance, BodyRun, Seal, TileStats, TokenRun, Width};
@@ -266,23 +267,6 @@ pub enum TileNode {
     TableRow {
         node: Node,
     },
-    CodeFencedStart {
-        rel_span: Bounds,
-        info: Option<String>,
-        language: Option<String>,
-        is_formula: bool,
-        finishes: bool,
-        fence_closed: bool,
-        anchor: Option<String>,
-        attributes: Attributes,
-        literal: String,
-    },
-    CodeFencedPiece {
-        rel_end: Option<usize>,
-        finishes: bool,
-        fence_closed: bool,
-        literal: String,
-    },
     AnchorLine {
         rel_id_span: Bounds,
         rel_line_span: Bounds,
@@ -290,32 +274,41 @@ pub enum TileNode {
         quotes_before: u16,
         local_blank_before: Option<bool>,
     },
-    /// Lines of a paragraph that has lines in other tiles: `node` is the
-    /// paragraph of these lines alone, or the heading when an underline
-    /// ends them. `resumed` tells that its content started before the
-    /// tile, and `open` that lines of it are after; `seam`, that the tile
-    /// starts in a line of it, so that the text here goes on with the text
-    /// before it. `lead` tells that its first node is raw text that goes
-    /// on from the piece before, of one node with the last there, and
-    /// `tail` that the text ends in raw text that goes on in the piece
-    /// after. `ends` are the loose
-    /// ends of the lines: what ties them to the lines in other tiles. They
-    /// are those of the lines read as one and, in a tile that unites lines
+    /// Lines of a leaf that has lines in other pieces: `node` is the leaf of
+    /// these lines alone. `resumed` tells that it started before the
+    /// piece, and `open` that lines of it are after; `seam`, that the
+    /// piece starts in a line of it, which goes on with what is before.
+    Leaf {
+        node: Node,
+        resumed: bool,
+        seam: bool,
+        open: bool,
+        lines: LeafLines,
+    },
+}
+
+/// What the lines that a piece holds of a leaf are to the lines of it in
+/// other pieces.
+#[derive(Debug)]
+pub enum LeafLines {
+    /// Lines of a paragraph: the node is the paragraph of them, or the
+    /// heading when an underline ends them. `lead` tells that its first
+    /// node is raw text that goes on from the piece before, of one node
+    /// with the last there, and `tail` that the text ends in raw text that
+    /// goes on in the piece after. `ends` are the loose ends of the lines:
+    /// what ties them to the lines in other tiles. They are those of the
+    /// lines read as one and, in a tile that unites lines
     /// ([`TileRecord::united`]), those of each line read alone.
     /// `spans` tells how much nodes of the text that the pieces before
     /// left open end here, and how much that start here are left open:
-    /// the first nodes of `node`, each in the one before, are what is here
-    /// of the first, and its last nodes of the others. `width` is how
+    /// the first nodes of the node, each in the one before, are what is
+    /// here of the first, and its last nodes of the others. `width` is how
     /// much the text holds, and `rest` how much whitespace it ends with
     /// after what its last section holds. `floor` tells that the
     /// outermost node that ends here and the outermost that is left open
     /// are one, a bracket of citations that goes on through the lines:
     /// they hold citations of it, and none of its ends.
-    Prose {
-        node: Node,
-        resumed: bool,
-        seam: bool,
-        open: bool,
+    Text {
         lead: bool,
         tail: bool,
         ends: SpanEnds,
@@ -324,6 +317,10 @@ pub enum TileNode {
         rest: usize,
         floor: bool,
     },
+    /// Lines of a leaf that are kept as written: the node holds them, and
+    /// the fields that its opening line tells where that is here.
+    /// `sealed` tells that its closing line is here.
+    Raw { sealed: bool },
 }
 
 /// Closing span metadata of an open container that exits in this tile.
@@ -474,10 +471,15 @@ impl TileRecord {
     #[must_use]
     pub fn ends_tile(&self) -> bool {
         self.exit_state.ends_tile()
-            && !self
-                .rel_items
-                .iter()
-                .any(|item| matches!(item, TileItem::Node(TileNode::Prose { tail: true, .. })))
+            && !self.rel_items.iter().any(|item| {
+                matches!(
+                    item,
+                    TileItem::Node(TileNode::Leaf {
+                        lines: LeafLines::Text { tail: true, .. },
+                        ..
+                    })
+                )
+            })
     }
 
     /// A number for what the tile reads as by its own: its size, its nodes
@@ -719,7 +721,7 @@ fn leaves(
             Sort::Whole => {
                 unit = units.next();
                 fence = false;
-                if block && matches!(event.name, Name::CodeFenced | Name::FormulaFlow) {
+                if block && raw_lines::is_leaf(event.name) {
                     if raw.0 && fenced.is_none() {
                         // It goes on from the piece before.
                         unit = units.raw.unwrap_or(unit);
@@ -870,17 +872,13 @@ impl TileItem {
                 | TileNode::Definition(node)
                 | TileNode::ListItem { node, .. }
                 | TileNode::TableRow { node }
-                | TileNode::Prose { node, .. },
+                | TileNode::Leaf { node, .. },
             ) => Some(node.span.start),
             TileItem::Node(
-                TileNode::TableStart { rel_span, .. }
-                | TileNode::TableRule { rel_span, .. }
-                | TileNode::CodeFencedStart { rel_span, .. },
+                TileNode::TableStart { rel_span, .. } | TileNode::TableRule { rel_span, .. },
             ) => Some(rel_span.start),
             TileItem::Node(TileNode::AnchorLine { rel_line_span, .. }) => Some(rel_line_span.start),
-            TileItem::Node(TileNode::CodeFencedPiece { .. })
-            | TileItem::ItemStep { .. }
-            | TileItem::Close(_) => None,
+            TileItem::ItemStep { .. } | TileItem::Close(_) => None,
         }
     }
 }
@@ -2254,13 +2252,17 @@ fn own_mark(rec: &TileRecord) -> u64 {
             // The block whose lines these are is a container around
             // the piece, or a node of its tile: what the piece holds is
             // its content, from where to where.
-            TileItem::Node(TileNode::Prose {
+            TileItem::Node(TileNode::Leaf {
                 node,
-                lead,
-                tail,
-                spans,
-                rest,
-                floor,
+                lines:
+                    LeafLines::Text {
+                        lead,
+                        tail,
+                        spans,
+                        rest,
+                        floor,
+                        ..
+                    },
                 ..
             }) => {
                 mark.word(13);
@@ -2273,6 +2275,17 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
                 mark.bounds(node.span);
                 mark.nodes(node.owned());
+            }
+            // The lines are kept as written: what leaf they are of is of
+            // the containers, as the fields of its opening line are.
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines: LeafLines::Raw { .. },
+                ..
+            }) => {
+                mark.word(8);
+                mark.bounds(node.span);
+                mark.text(node.leaf_text().unwrap_or_default());
             }
             TileItem::Node(TileNode::Definition(node)) => {
                 mark.word(4);
@@ -2299,20 +2312,6 @@ fn own_mark(rec: &TileRecord) -> u64 {
             TileItem::Node(TileNode::TableRow { node }) => {
                 mark.word(7);
                 mark.nodes([node]);
-            }
-            TileItem::Node(TileNode::CodeFencedStart {
-                rel_span, literal, ..
-            }) => {
-                mark.word(8);
-                mark.bounds(*rel_span);
-                mark.text(literal);
-            }
-            TileItem::Node(TileNode::CodeFencedPiece {
-                rel_end, literal, ..
-            }) => {
-                mark.word(9);
-                mark.size(rel_end.map_or(0, |end| end + 1));
-                mark.text(literal);
             }
             TileItem::Node(TileNode::AnchorLine {
                 rel_id_span,

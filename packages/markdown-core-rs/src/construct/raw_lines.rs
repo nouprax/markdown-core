@@ -111,6 +111,14 @@ impl RawLeaf {
     }
 }
 
+/// Whether `name` is the token of a raw leaf.
+pub fn is_leaf(name: Name) -> bool {
+    matches!(
+        name,
+        Name::CodeFenced | Name::FormulaFlow | Name::CommentFlow | Name::Frontmatter
+    )
+}
+
 /// After the opening line of `leaf`, at its line ending.
 ///
 /// ```markdown

@@ -676,8 +676,7 @@ fn a_border_can_fuse_when_a_peer_fuses_with_it() {
         RightBorder::List { marker: b'-' },
         RightBorder::Defs,
         RightBorder::Table,
-        RightBorder::Fence,
-        RightBorder::Paragraph,
+        RightBorder::Leaf,
     ];
     let starts = [
         LeftBorder::Vacant,
@@ -686,8 +685,7 @@ fn a_border_can_fuse_when_a_peer_fuses_with_it() {
         LeftBorder::DefTerm,
         LeftBorder::DefBody,
         LeftBorder::TableRow,
-        LeftBorder::FencePiece,
-        LeftBorder::ParagraphPiece,
+        LeftBorder::LeafLines,
         LeftBorder::Anchor {
             quotes: 0,
             blank: Some(true),

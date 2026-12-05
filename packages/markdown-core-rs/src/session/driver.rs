@@ -15,8 +15,8 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::scope::{SpanRun, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, OpenHead,
-    Run, Spot, TileItem, TileNode, TileRecord, TileTree,
+    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot,
+    LeafLines, OpenHead, Run, Spot, TileItem, TileNode, TileRecord, TileTree,
 };
 use crate::session::{
     Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
@@ -1927,10 +1927,10 @@ fn prose_of(rec: &TileRecord) -> Option<ProseAt> {
         match each {
             TileItem::Open(_) => depth += 1,
             TileItem::Close(_) => depth = depth.saturating_sub(1),
-            TileItem::Node(TileNode::Prose {
+            TileItem::Node(TileNode::Leaf {
                 resumed,
                 open,
-                ends,
+                lines: LeafLines::Text { ends, .. },
                 ..
             }) => {
                 return Some(ProseAt {
@@ -1961,9 +1961,12 @@ fn hosted(node: &Node, host: &InlineHostSlot) -> bool {
 /// of their own are.
 fn leans(rec: &TileRecord) -> bool {
     rec.rel_items.iter().any(|item| match item {
-        TileItem::Node(TileNode::Prose { node, resumed, .. }) => {
-            *resumed && !rec.hosts.iter().any(|host| hosted(node, host))
-        }
+        TileItem::Node(TileNode::Leaf {
+            node,
+            resumed,
+            lines: LeafLines::Text { .. },
+            ..
+        }) => *resumed && !rec.hosts.iter().any(|host| hosted(node, host)),
         _ => false,
     })
 }
@@ -1972,7 +1975,11 @@ fn leans(rec: &TileRecord) -> bool {
 /// its text is turns on the lines after it.
 fn reads_on(rec: &TileRecord) -> bool {
     rec.rel_items.iter().any(|item| match item {
-        TileItem::Node(TileNode::Prose { node, .. }) => rec
+        TileItem::Node(TileNode::Leaf {
+            node,
+            lines: LeafLines::Text { .. },
+            ..
+        }) => rec
             .hosts
             .iter()
             .any(|host| host.data.ends.offers & SpanEnds::MORE != 0 && hosted(node, host)),
@@ -2071,7 +2078,12 @@ impl Lines<'_> {
 /// The host of the lines of a paragraph in `rec`, which are its item
 /// `item`, and which of its hosts that is.
 fn line_host(rec: &TileRecord, item: usize) -> Option<(usize, &InlineHostSlot)> {
-    let TileItem::Node(TileNode::Prose { node, .. }) = rec.rel_items.get(item)? else {
+    let TileItem::Node(TileNode::Leaf {
+        node,
+        lines: LeafLines::Text { .. },
+        ..
+    }) = rec.rel_items.get(item)?
+    else {
         return None;
     };
     rec.hosts
@@ -3089,10 +3101,11 @@ fn couples(tree: &TileTree, tiles: (usize, usize), depth: usize) -> Vec<Coupled>
         let Some((_, rec)) = tree.tile_at(spot.tile) else {
             continue;
         };
-        let Some(TileItem::Node(TileNode::Prose {
+        let Some(TileItem::Node(TileNode::Leaf {
             node,
             resumed,
             seam,
+            lines: LeafLines::Text { .. },
             ..
         })) = rec.rel_items.get(spot.item)
         else {
@@ -3144,7 +3157,7 @@ fn text_before(state: &DriverState, (tile, slot): (usize, usize), count: usize) 
         let Some((base, rec)) = state.tree.tile_at(tile) else {
             break;
         };
-        let Some(TileItem::Node(TileNode::Prose { node, .. })) =
+        let Some(TileItem::Node(TileNode::Leaf { node, .. })) =
             prose_of(rec).and_then(|prose| rec.rel_items.get(prose.item))
         else {
             break;
@@ -4493,7 +4506,11 @@ fn scan_tile_at(
             matches!(
                 item,
                 TileItem::Node(
-                    TileNode::Prose { resumed: false, .. } | TileNode::TableStart { .. }
+                    TileNode::Leaf {
+                        resumed: false,
+                        lines: LeafLines::Text { .. },
+                        ..
+                    } | TileNode::TableStart { .. }
                 ) | TileItem::Open(OpenHead::TableRow { head: true, .. })
             ) && item.start() == broke
         });
@@ -5002,10 +5019,7 @@ fn scan_tile_once(
                 (flow, true)
             } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
-                    if matches!(
-                        child.stack.as_slice(),
-                        [Name::CodeFenced | Name::FormulaFlow]
-                    ) {
+                    if carried(child.flow) {
                         if switches.weak_fence_check {
                             (FlowState::Idle, false)
                         } else {
@@ -5160,9 +5174,9 @@ fn content_at(
         Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
             Some(FlowState::Paragraph)
         }
-        Some(State::Next(StateName::RawLines(raw_lines::Step::Chunk {
-            leaf: leaf @ (RawLeaf::Code(_) | RawLeaf::Formula(_)),
-        }))) => Some(FlowState::Raw(leaf)),
+        Some(State::Next(StateName::RawLines(raw_lines::Step::Chunk { leaf }))) => {
+            Some(FlowState::Raw(leaf)).filter(|flow| carried(*flow))
+        }
         _ => None,
     }
 }
@@ -5564,6 +5578,12 @@ fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
     saw_blank_eol
 }
 
+/// Whether `flow` is a leaf that keeps its lines as written, and whose
+/// lines are in pieces: a piece ends at a line of it, or in one.
+fn carried(flow: FlowState) -> bool {
+    matches!(flow, FlowState::Raw(RawLeaf::Code(_) | RawLeaf::Formula(_)))
+}
+
 fn decide_cut_at(
     tok: &Tokenizer,
     probe: &LineProbe,
@@ -5579,10 +5599,8 @@ fn decide_cut_at(
     if child.term.is_some() {
         return None;
     }
-    if matches!(
-        child.stack.as_slice(),
-        [Name::CodeFenced | Name::FormulaFlow]
-    ) {
+    // A leaf that keeps its lines as written is cut at each line of it.
+    if carried(child.flow) {
         if probe.has_no_flow_bytes {
             return None;
         }
@@ -6161,17 +6179,20 @@ fn compile_block_record(
     let (metadata, mut items) =
         compile_tile_events(block_events, hosts, tile_bytes, at_doc_end, profile, states);
     for item in &mut items {
-        let TileItem::Node(TileNode::Prose {
+        let TileItem::Node(TileNode::Leaf {
             node,
             resumed,
             seam,
-            ends,
-            lead,
-            tail,
-            spans,
-            width,
-            rest,
-            floor,
+            lines:
+                LeafLines::Text {
+                    ends,
+                    lead,
+                    tail,
+                    spans,
+                    width,
+                    rest,
+                    floor,
+                },
             ..
         }) = item
         else {

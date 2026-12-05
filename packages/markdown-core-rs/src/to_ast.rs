@@ -17,7 +17,7 @@ use crate::construct::html_flow;
 use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::scope::{Balance, Width};
-use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
+use crate::session::tree::{CloseTail, ContainerFrame, LeafLines, OpenHead, TileItem, TileNode};
 use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
@@ -3038,17 +3038,19 @@ pub(crate) fn compile_tile_items(
                         let before = resumed_row.take();
                         let count = entry_columns(&input);
                         compiler.row_items(ch, &input, (before, count), false, &mut out);
-                    } else if fenced(ch_name) {
-                        let finishes = open_code_enter != Some(ch);
-                        if resumed_code_enter == Some(ch) {
-                            out.push(TileItem::Node(
-                                compiler.build_code_piece_tile_node(ch, finishes),
-                            ));
-                        } else {
-                            out.push(TileItem::Node(
-                                compiler.build_code_start_tile_node(ch, finishes),
-                            ));
-                        }
+                    } else if resumed_code_enter == Some(ch) || open_code_enter == Some(ch) {
+                        // Lines of a leaf that keeps them as written, with
+                        // lines in other pieces.
+                        let resumed = resumed_code_enter == Some(ch);
+                        let open = open_code_enter == Some(ch);
+                        let (node, sealed) = compiler.raw_lines(ch, resumed, open);
+                        out.push(TileItem::Node(TileNode::Leaf {
+                            node,
+                            resumed,
+                            seam: resumed && input.entry_mid,
+                            open,
+                            lines: LeafLines::Raw { sealed },
+                        }));
                     } else if let Some(node) = compiler.block(ch) {
                         // Lines of a paragraph with lines in other tiles:
                         // the first block here when content was open where
@@ -3064,18 +3066,20 @@ pub(crate) fn compile_tile_items(
                                 .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
                                 || (input.exit_mid && compiler.end(ch) == compiler.bytes.len()));
                         if resumed || open {
-                            out.push(TileItem::Node(TileNode::Prose {
+                            out.push(TileItem::Node(TileNode::Leaf {
                                 node,
                                 resumed,
                                 seam: resumed && input.entry_mid,
                                 open,
-                                lead: false,
-                                tail: false,
-                                ends: SpanEnds::default(),
-                                spans: Balance::default(),
-                                width: Width::default(),
-                                rest: 0,
-                                floor: false,
+                                lines: LeafLines::Text {
+                                    lead: false,
+                                    tail: false,
+                                    ends: SpanEnds::default(),
+                                    spans: Balance::default(),
+                                    width: Width::default(),
+                                    rest: 0,
+                                    floor: false,
+                                },
                             }));
                         } else {
                             out.push(TileItem::Node(TileNode::Block(node)));
@@ -3213,55 +3217,58 @@ impl Compiler<'_> {
         }
     }
 
-    fn build_code_start_tile_node(&self, index: usize, finishes: bool) -> TileNode {
+    /// The leaf at `index`, which keeps its lines as written, of the lines
+    /// that the tile holds of it, and whether its closing line is here:
+    /// it is `resumed` from a piece before, and `open` to the one after.
+    fn raw_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, bool) {
         let (fence, chunk) = self.fence_names(index);
-        let (info, language, is_formula, anchor, attributes) = if fence == Name::FormulaFence {
-            (None, None, true, None, Attributes::default())
-        } else {
-            self.code_fence_head(index)
-        };
-        let fence_closed = self
+        let fences = self
             .inside(index)
             .into_iter()
             .filter(|child| self.name(*child) == fence)
-            .count()
-            > 1;
-        let literal = self.fenced_literal_inner(index, fence, chunk, false, finishes);
-        let end_off = if finishes {
-            self.stop(index)
-        } else {
+            .count();
+        let sealed = fences > usize::from(!resumed);
+        let literal = self.fenced_literal_inner(index, fence, chunk, resumed, !open);
+        let end = if open {
             self.end(index)
+        } else {
+            self.stop(index)
         };
-        let rel_span = self.span(self.lead(index), end_off);
-        TileNode::CodeFencedStart {
-            rel_span,
-            info,
-            language,
-            is_formula,
-            finishes,
-            fence_closed,
-            anchor,
-            attributes,
-            literal,
+        let span = self.span(self.lead(index), end);
+        let formula = Kind::FormulaBlock {
+            literal: String::new(),
+        };
+        let (mut kind, anchor, attributes) = if fence == Name::FormulaFence {
+            (formula, None, Attributes::default())
+        } else if resumed {
+            let code = Kind::CodeBlock {
+                info: None,
+                language: None,
+                literal: String::new(),
+                fenced: true,
+                closed: sealed,
+            };
+            (code, None, Attributes::default())
+        } else {
+            let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
+            let code = Kind::CodeBlock {
+                info,
+                language,
+                literal: String::new(),
+                fenced: true,
+                closed: sealed,
+            };
+            (if is_formula { formula } else { code }, anchor, attributes)
+        };
+        if let Some(text) = kind.leaf_text_mut() {
+            *text = literal;
         }
+        let mut node = Node::new(kind, span);
+        node.anchor = anchor;
+        node.attributes = attributes;
+        (node, sealed)
     }
 
-    fn build_code_piece_tile_node(&self, index: usize, finishes: bool) -> TileNode {
-        let (fence, chunk) = self.fence_names(index);
-        let fence_closed = self.child(index, fence).is_some();
-        let literal = self.fenced_literal_inner(index, fence, chunk, true, finishes);
-        let rel_end = Some(if finishes {
-            self.stop(index)
-        } else {
-            self.end(index)
-        });
-        TileNode::CodeFencedPiece {
-            rel_end,
-            finishes,
-            fence_closed,
-            literal,
-        }
-    }
     fn list_item_prefix_meta(
         &self,
         item_enter: usize,
