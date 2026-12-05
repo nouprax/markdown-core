@@ -620,16 +620,21 @@ jobs:
                       suite: conformance
                       label: 16 KB · x86_64 · Conformance
                     # The minSdk floor (gradle/libs.versions.toml android-min-sdk).
+                    # Its r1 emulator, the bytes that booted this image on the
+                    # runner image 20261122, does not boot it on 20261129: r2
+                    # takes the emulator of the day it is first saved.
                     - api: 24
                       page-size: 4k
                       page-size-label: 4 KB
                       system-image: google_apis
+                      revision: r2
                       suite: correctness
                       label: API 24 · 4 KB · x86_64 · Correctness
                     - api: 24
                       page-size: 4k
                       page-size-label: 4 KB
                       system-image: google_apis
+                      revision: r2
                       suite: conformance
                       label: API 24 · 4 KB · x86_64 · Conformance
         steps:
@@ -644,7 +649,7 @@ jobs:
                   path: |
                       ${{ env.ANDROID_HOME }}/emulator
                       ${{ env.ANDROID_HOME }}/system-images/android-${{ matrix.api }}/${{ matrix.system-image }}
-                  key: android-emulator-api${{ matrix.api }}-${{ matrix.system-image }}-x86_64-r1
+                  key: android-emulator-api${{ matrix.api }}-${{ matrix.system-image }}-x86_64-${{ matrix.revision || 'r1' }}
             - name: Install one Android runtime image
               if: steps.emulator-cache.outputs.cache-hit != 'true'
               run: |
@@ -664,7 +669,7 @@ jobs:
                   path: |
                       ${{ env.ANDROID_HOME }}/emulator
                       ${{ env.ANDROID_HOME }}/system-images/android-${{ matrix.api }}/${{ matrix.system-image }}
-                  key: android-emulator-api${{ matrix.api }}-${{ matrix.system-image }}-x86_64-r1
+                  key: android-emulator-api${{ matrix.api }}-${{ matrix.system-image }}-x86_64-${{ matrix.revision || 'r1' }}
             - name: Enable KVM
               run: |
                   echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
