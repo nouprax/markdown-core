@@ -372,6 +372,18 @@ fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (u
     } else {
         base + first.span.end
     };
+    // A citation with no key so far was open where a line ended: it starts
+    // with the first of what it holds, after the whitespace that the line
+    // of that starts with.
+    if !had {
+        let held = last
+            .part_mut(false)
+            .and_then(|list| list.first().map(|node| node.span.start))
+            .or_else(|| found.is_some().then_some(base + first.span.start));
+        if let Some(start) = held {
+            last.span.start = start;
+        }
+    }
     last.span.end = end.max(last.span.start);
     let (
         Some((key, mode, rest)),

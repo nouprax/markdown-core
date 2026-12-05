@@ -3189,6 +3189,43 @@ fn a_bare_link_ends_where_a_piece_ends() {
     }
 }
 
+/// A citation that a line ends before starts with the first of what it
+/// holds, after the whitespace that the line of that starts with, and
+/// after what continues the containers of that line.
+#[test]
+fn a_citation_starts_after_the_whitespace_of_its_line() {
+    let cases = [
+        ("See [\n  @doe2024]", vec!["2:3..2:10"]),
+        ("See [\n@doe2024]", vec!["2:1..2:8"]),
+        ("See [@a;\n  @doe2024]", vec!["1:6..1:7", "2:3..2:10"]),
+        ("See [x\n  @doe2024]", vec!["1:6..2:10"]),
+        (
+            "See [\n  see @a; \n  @b\n  p. 1\n]",
+            vec!["2:3..2:8", "3:3..4:6"],
+        ),
+        ("> See [\n>   @doe2024]", vec!["2:5..2:12"]),
+        ("See [\n\t-@a]", vec!["2:2..2:4"]),
+        ("See [\n  see\n  @a]", vec!["2:3..3:4"]),
+        (
+            "See [@a;\n  see\n  @b\n  p. 1]",
+            vec!["1:6..1:7", "2:3..4:6"],
+        ),
+        ("See [x @a\n  p. 1;\n  @b]", vec!["1:6..2:6", "3:3..3:4"]),
+        ("See [\n  @a\n  p. 1]", vec!["2:3..3:6"]),
+    ];
+    for (source, scopes) in cases {
+        let session = Session::open(source, DialectProfile::core()).expect("open");
+        let ast = session.snapshot().materialize_ast();
+        assert_eq!(ast, baseline_parse(source), "{source:?}");
+        let text = dump(&ast, source);
+        let found: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once("Citation scope=")?.1.split(' ').next())
+            .collect();
+        assert_eq!(found, scopes, "{source:?}");
+    }
+}
+
 /// A scan that the end of a line stops is asked of the text after it as
 /// the line was read: in the label that is open before it, where a bare
 /// link is none and leaves the opener of raw text one.

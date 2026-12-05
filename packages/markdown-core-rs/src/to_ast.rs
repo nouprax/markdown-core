@@ -2030,9 +2030,10 @@ impl<'a> Compiler<'a> {
                 self.part_content(index, Name::CitationSuffix),
             )
         };
-        // A citation is where what it holds is: one that goes on in the
-        // text after this one ends where the text does, past what it
-        // holds so far.
+        // A citation is where what it holds is: it starts with the first
+        // of that, which is after the whitespace that a line starts with,
+        // and one that goes on in the text after this one ends where the
+        // text does, past what it holds so far.
         let end = [
             Name::CitationSuffix,
             Name::CitationKey,
@@ -2046,13 +2047,25 @@ impl<'a> Compiler<'a> {
         } else {
             end
         };
+        let mut span = self.span(self.start(index), end);
+        let marker = key
+            .and_then(|key| self.inside(key).into_iter().next())
+            .map(|child| self.span(self.start(child), end).start);
+        let held = [prefix.first().map(|node| node.span.start), marker]
+            .into_iter()
+            .flatten()
+            .next()
+            .or_else(|| suffix.first().map(|node| node.span.start));
+        if let Some(start) = held {
+            span.start = start.min(span.end);
+        }
         Node::new(
             Kind::Citation {
                 referent: Referent::Bib { key: name, mode },
                 prefix,
                 suffix,
             },
-            self.span(self.start(index), end),
+            span,
         )
     }
 
