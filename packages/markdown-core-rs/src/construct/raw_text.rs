@@ -91,7 +91,7 @@ use crate::choice::Starts;
 use crate::construct::parts;
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Bytes(b"`");
@@ -137,6 +137,18 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
     }
 }
 
+/// At the start of text that code from the text before goes on in.
+///
+/// ```markdown
+/// > | a`
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, size: usize) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::CodeText);
+    State::Redo(StateName::RawText(Step::Between { size }))
+}
+
 /// Between something and something else.
 ///
 /// ```markdown
@@ -145,8 +157,16 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer, size: usize) -> State {
     match tokenizer.current {
-        // The text ended with no sequence as long as the opening one.
-        None => tokenizer.exhaust(),
+        // The text ended with no sequence as long as the opening one: the
+        // code goes on in the text after, or waits for a run of its size.
+        None => {
+            if tokenizer.share(Name::CodeText, LexMode::Code { size }) {
+                tokenizer.exit(Name::CodeText);
+                State::Ok
+            } else {
+                tokenizer.exhaust_in(SpanEnds::ticks(size))
+            }
+        }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();
@@ -214,6 +234,7 @@ fn sequence_close(tokenizer: &mut Tokenizer, size: usize, close: usize) -> State
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume { size: usize },
     SequenceOpen { size: usize },
     Between { size: usize },
     Data { size: usize },
@@ -230,6 +251,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume { size } => resume(tokenizer, size),
         Step::SequenceOpen { size } => sequence_open(tokenizer, size),
         Step::Between { size } => between(tokenizer, size),
         Step::Data { size } => data(tokenizer, size),

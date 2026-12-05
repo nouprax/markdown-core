@@ -47,7 +47,7 @@ use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::raw_flow::Fence;
 use crate::event::{Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::{FlowState, Miss, Tokenizer};
+use crate::tokenizer::{FlowState, LexMode, Miss, SpanEnds, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes a formula can start at.
@@ -94,6 +94,18 @@ impl Form {
             b'$' => Some(Form::Dollars),
             b'\\' => Some(Form::Square),
             _ => None,
+        }
+    }
+
+    /// What a body of this form scans for, when no construct is a part of
+    /// it and its closer alone ends it: a `$` body ends by what is around
+    /// its closer too, and is read with the text that could hold one.
+    fn closer(self) -> Option<u64> {
+        match self {
+            Form::Dollar => None,
+            Form::Dollars => Some(SpanEnds::DOLLARS),
+            Form::Round => Some(SpanEnds::ROUND),
+            Form::Square => Some(SpanEnds::BRACKET),
         }
     }
 
@@ -282,7 +294,7 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     // it starts with a backtick: a body that reaches the end with no closer
     // tells each later one with the same form.
     if seen.size == 0 && tokenizer.scan(key(form, tokenizer.current == Some(b'`'))) {
-        return State::Nok;
+        return stopped(tokenizer, form);
     }
     let special = match tokenizer.current {
         None | Some(b'\n' | b'\\') => true,
@@ -306,9 +318,15 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     }
     match tokenizer.current {
         None => {
-            // The text ended with the formula open.
+            // The text ended with the formula open: it goes on in the
+            // text after, or waits for a closer.
+            if form.closer().is_some() && tokenizer.share(Name::Formula, LexMode::Formula { form })
+            {
+                tokenizer.exit(Name::Formula);
+                return State::Ok;
+            }
             tokenizer.barren(key(form, seen.tick), Miss::Exhausted);
-            tokenizer.exhaust()
+            stopped(tokenizer, form)
         }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
@@ -349,6 +367,32 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
         }
         _ => State::Redo(StateName::Formula(Step::Skip { form, seen })),
     }
+}
+
+/// The `State::Nok` of a body of `form` that the end of the text stopped.
+fn stopped(tokenizer: &mut Tokenizer, form: Form) -> State {
+    match form.closer() {
+        Some(sort) => tokenizer.exhaust_in(sort),
+        None => tokenizer.exhaust(),
+    }
+}
+
+/// At the start of text that a formula of `form` from the text before
+/// goes on in.
+///
+/// ```markdown
+/// > | b$$ c
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, form: Form) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::Formula);
+    // The body started before: no scan from here tells of another.
+    let seen = Seen {
+        tick: false,
+        size: 2,
+    };
+    State::Redo(StateName::Formula(Step::Line { form, seen }))
 }
 
 /// At the start of a body line, after a line ending.
@@ -774,6 +818,9 @@ fn fence_after(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume {
+        form: Form,
+    },
     Dollar,
     Slash,
     Bracket,
@@ -843,6 +890,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume { form } => resume(tokenizer, form),
         Step::Dollar => dollar(tokenizer),
         Step::Slash => slash(tokenizer),
         Step::Bracket => bracket(tokenizer),

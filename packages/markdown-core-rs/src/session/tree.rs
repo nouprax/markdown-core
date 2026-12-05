@@ -14,7 +14,7 @@ use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{BodyRun, Seal, TileStats, TokenRun};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Container, FlowState, LinePos, RowSort, SpanEnds};
+use crate::tokenizer::{Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -272,7 +272,10 @@ pub enum TileNode {
     /// ends them. `resumed` tells that its content started before the
     /// tile, and `open` that lines of it are after; `seam`, that the tile
     /// starts in a line of it, so that the text here goes on with the text
-    /// before it. `ends` are the loose
+    /// before it. `lead` tells that its first node is raw text that goes
+    /// on from the piece before, of one node with the last there, and
+    /// `tail` that the text ends in raw text that goes on in the piece
+    /// after. `ends` are the loose
     /// ends of the lines: what ties them to the lines in other tiles. They
     /// are those of the lines read as one and, in a tile that unites lines
     /// ([`TileRecord::united`]), those of each line read alone.
@@ -281,6 +284,8 @@ pub enum TileNode {
         resumed: bool,
         seam: bool,
         open: bool,
+        lead: bool,
+        tail: bool,
         ends: SpanEnds,
     },
 }
@@ -348,6 +353,14 @@ pub struct InlineData {
     /// How much tiles after the first that shows what a scan is for were
     /// read to tell so.
     pub(crate) follows: usize,
+    /// What the text starts in and what it ends in, and where the raw
+    /// text starts that goes on from the text before, and that goes on in
+    /// the text after.
+    pub(crate) lex: (LexMode, LexMode),
+    pub(crate) shares: (Option<usize>, Option<usize>),
+    /// The opener of raw text that the text after closes, which the host
+    /// was then read with: where it starts and what closes it.
+    pub(crate) opens: Option<(usize, u64)>,
 }
 
 /// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
@@ -407,6 +420,18 @@ impl TileRecord {
         self.cached_stats
     }
 
+    /// Whether a tile ends where the piece does: at the end of a line,
+    /// and in no raw text that goes on, which is one node with what the
+    /// piece after holds of it.
+    #[must_use]
+    pub fn ends_tile(&self) -> bool {
+        self.exit_state.ends_tile()
+            && !self
+                .rel_items
+                .iter()
+                .any(|item| matches!(item, TileItem::Node(TileNode::Prose { tail: true, .. })))
+    }
+
     /// A number for what the tile reads as by its own: its size, its nodes
     /// and where its items are, and its events. Two tiles with one mark
     /// read the same where the containers around them are the same. What
@@ -453,7 +478,7 @@ impl TileRecord {
     #[must_use]
     pub(crate) fn tail(&self) -> TileStats {
         TileStats::end(
-            (self.tile_bytes, self.exit_state.ends_tile()),
+            (self.tile_bytes, self.ends_tile()),
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
             (self.cached_stats.seal, self.cached_stats.tokens),
@@ -747,7 +772,7 @@ impl TileStats {
             "the items of a tile close what the tile closes"
         );
         stats.combine(TileStats::end(
-            (rec.tile_bytes, rec.exit_state.ends_tile()),
+            (rec.tile_bytes, rec.ends_tile()),
             reach,
             rec.tail_blank_quotes,
             (Seal::of(rec.tile_bytes, rec.mark()), rec.tokens()),
@@ -2037,8 +2062,11 @@ fn own_mark(rec: &TileRecord) -> u64 {
             // The block whose lines these are is a container around
             // the piece, or a node of its tile: what the piece holds is
             // its content, from where to where.
-            TileItem::Node(TileNode::Prose { node, .. }) => {
+            TileItem::Node(TileNode::Prose {
+                node, lead, tail, ..
+            }) => {
                 mark.word(13);
+                mark.word(u64::from(*lead) | u64::from(*tail) << 1);
                 mark.bounds(node.span);
                 mark.nodes(node.owned());
             }

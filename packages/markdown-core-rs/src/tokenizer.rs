@@ -8,6 +8,7 @@
 //!
 //! [`attempt`]: Tokenizer::attempt
 
+use crate::construct::formula::Form;
 use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
@@ -312,6 +313,28 @@ struct Spot {
     line_start: Point,
 }
 
+/// What a text starts in, and what it ends in: raw text that an opener
+/// before it started, and that no construct of the text is a part of
+/// until its closer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LexMode {
+    /// Text, where each construct can start.
+    #[default]
+    Text,
+    /// Code that a run of `size` backticks opened.
+    Code { size: usize },
+    /// A comment that `%%` opened.
+    Comment,
+    /// A formula of `form`, which its closer alone ends.
+    Formula { form: Form },
+    /// A comment that `<!--` opened.
+    HtmlComment,
+    /// Character data that `<![CDATA[` opened.
+    Cdata,
+    /// An instruction that `<?` opened.
+    Instruction,
+}
+
 /// The loose ends of a text: what in it text after it could close, and
 /// what in it text before it could have opened.
 ///
@@ -340,13 +363,13 @@ impl SpanEnds {
     /// size or more is one sort.
     const TICKS: usize = 16;
     /// What a construct that the end of the text stopped waits for, and
-    /// the text that holds one: `>`, `)`, `]`, `}`, `$`, and `%`.
+    /// the text that holds one: `>`, `)`, `]`, `}`, `$`, and `%%`.
     const CHEVRON: u64 = 1 << 25;
     const PAREN: u64 = 1 << 26;
     const SQUARE: u64 = 1 << 27;
     const BRACE: u64 = 1 << 28;
     const DOLLAR: u64 = 1 << 29;
-    const PERCENT: u64 = 1 << 30;
+    pub const PERCENT: u64 = 1 << 30;
     /// What a title that the end of the text stopped scans for, by the
     /// marker that opened it: a `"`, a `'`, or a parenthesis. A title
     /// reads each byte but those as it is, so of the text after it what
@@ -356,7 +379,29 @@ impl SpanEnds {
     const TITLE_PAREN: u64 = 1 << 33;
     /// Each loose end that scans: text after it is not read as one with
     /// it, and is asked where it shows the end.
-    pub const SCANS: u64 = Self::TITLE_QUOTE | Self::TITLE_APOSTROPHE | Self::TITLE_PAREN;
+    pub const SCANS: u64 =
+        Self::TITLE_QUOTE | Self::TITLE_APOSTROPHE | Self::TITLE_PAREN | Self::RAWS;
+    /// What raw text that the end of the text stopped scans for: text that
+    /// each other construct is no part of, so that the text after it, once
+    /// it shows the end, is read from in the raw text ([`LexMode`]).
+    pub const RAWS: u64 = (((1 << Self::TICKS) - 1) << 8)
+        | Self::PERCENT
+        | Self::DOLLARS
+        | Self::ROUND
+        | Self::BRACKET
+        | Self::CLOSE_COMMENT
+        | Self::CLOSE_CDATA
+        | Self::CLOSE_INSTRUCTION;
+    /// What HTML that its closer alone ends, and that the end of the text
+    /// stopped, scans for: `-->`, `]]>`, or `?>`.
+    pub const CLOSE_COMMENT: u64 = 1 << 37;
+    pub const CLOSE_CDATA: u64 = 1 << 38;
+    pub const CLOSE_INSTRUCTION: u64 = 1 << 39;
+    /// What a formula that the end of the text stopped scans for, by its
+    /// form: `$$`, or two backslashes and the bracket that closes it.
+    pub const DOLLARS: u64 = 1 << 34;
+    pub const ROUND: u64 = 1 << 35;
+    pub const BRACKET: u64 = 1 << 36;
 
     /// What a title that `close` closes scans for.
     #[must_use]
@@ -416,7 +461,17 @@ impl SpanEnds {
     pub fn lexical(bytes: &[u8]) -> u64 {
         let mut shows = 0;
         let mut size = 0;
+        let mut before = 0;
+        let mut last = [0; 2];
+        let mut slashes = 0;
         for byte in bytes.iter().copied().chain([0]) {
+            let pair = before == byte;
+            let two = last;
+            last = [two[1], byte];
+            before = byte;
+            // Two backslashes or more are right before the byte.
+            let escaped = slashes > 1;
+            slashes = if byte == b'\\' { slashes + 1 } else { 0 };
             if byte == b'`' {
                 size += 1;
                 continue;
@@ -426,13 +481,19 @@ impl SpanEnds {
                 size = 0;
             }
             shows |= match byte {
+                b'>' if two == *b"--" => Self::CHEVRON | Self::CLOSE_COMMENT,
+                b'>' if two == *b"]]" => Self::CHEVRON | Self::CLOSE_CDATA,
+                b'>' if two[1] == b'?' => Self::CHEVRON | Self::CLOSE_INSTRUCTION,
                 b'>' => Self::CHEVRON,
                 b'(' => Self::TITLE_PAREN,
+                b')' if escaped => Self::PAREN | Self::TITLE_PAREN | Self::ROUND,
                 b')' => Self::PAREN | Self::TITLE_PAREN,
+                b']' if escaped => Self::SQUARE | Self::BRACKET,
                 b']' => Self::SQUARE,
                 b'}' => Self::BRACE,
+                b'$' if pair => Self::DOLLAR | Self::DOLLARS,
                 b'$' => Self::DOLLAR,
-                b'%' => Self::PERCENT,
+                b'%' if pair => Self::PERCENT,
                 b'"' => Self::TITLE_QUOTE,
                 b'\'' => Self::TITLE_APOSTROPHE,
                 _ => 0,
@@ -681,6 +742,14 @@ pub struct Tokenizer<'a> {
     pub bars: Vec<usize>,
     /// Where the text after starts, when it is fed too.
     pub seam: usize,
+    /// What the text starts in, and what it ends in.
+    pub lex: (LexMode, LexMode),
+    /// Where the opener of raw text starts that the text after is known
+    /// to close: the raw text goes on to the end of the input.
+    pub opens: Option<usize>,
+    /// Where the raw text starts that goes on from the text before, and
+    /// where the raw text starts that goes on in the text after.
+    pub shares: (Option<usize>, Option<usize>),
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -783,6 +852,9 @@ impl<'a> Tokenizer<'a> {
             stops: Vec::new(),
             bars: Vec::new(),
             seam: usize::MAX,
+            lex: (LexMode::Text, LexMode::Text),
+            opens: None,
+            shares: (None, None),
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -1011,6 +1083,25 @@ impl<'a> Tokenizer<'a> {
             self.awaits = sort;
         }
         state
+    }
+
+    /// The raw text `name` that is open reaches the end of the input.
+    /// Whether it goes on in the text after, which it does in `mode`: it
+    /// went on from the text before, or the text after is known to close
+    /// its opener.
+    pub fn share(&mut self, name: Name, mode: LexMode) -> bool {
+        let start = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind == Kind::Enter && event.name == name)
+            .map(|event| event.point.index);
+        if start.is_none() || (start != self.shares.0 && start != self.opens) {
+            return false;
+        }
+        self.shares.1 = start;
+        self.lex.1 = mode;
+        true
     }
 
     /// Where the outermost construct that is tried starts.

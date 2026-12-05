@@ -828,6 +828,17 @@ const PIECES: &[&str] = &[
     "$x+1$",
     "$$\na=b\n$$\n",
     "%%comment%%",
+    "%%",
+    "$$",
+    "\\\\(",
+    "\\\\)",
+    "\\\\[x\\\\]",
+    "<!--",
+    "-->",
+    "<![CDATA[",
+    "]]>",
+    "<?x",
+    "?>",
     "{.cls # anchor}",
     "Term\n:   Def\n",
     ":::box\ninner\n:::\n",
@@ -2595,6 +2606,45 @@ fn a_title_that_a_line_stops_reads_as_the_text_after_settles_it() {
     check_traces(cases);
 }
 
+/// Code that the end of a line stops goes on in the lines after it, to
+/// the first that shows a run of its size: each line is read alone, as
+/// text that starts in the code, and is read again when what the lines
+/// before it end in is other.
+#[test]
+fn code_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a `x\nb c` d\ne\n",
+            &[(8, 9, ""), (8, 8, "`"), (6, 6, "*"), (0, 0, "*")],
+        ),
+        // A line between is all code, and the end moves to it.
+        (
+            "a ``x\n  b *c*\n d`` e\n",
+            &[(9, 9, "y"), (9, 9, "`"), (9, 9, "`"), (9, 11, "")],
+        ),
+        // The opener goes: each line after it is text again.
+        (
+            "a `x\nb [c](d)\ne` f `g\nh` i\n",
+            &[(2, 3, ""), (2, 2, "`")],
+        ),
+        // A space at each end is the sequences', of all the lines.
+        ("` a\nb `{.c}\n", &[(3, 3, "d")]),
+        // The lines are of a container.
+        (
+            "> a `x\n> b` c\n\n- `d\n  e`\n",
+            &[(9, 9, "y"), (2, 2, "`")],
+        ),
+        // The paragraph ends before the end comes.
+        ("a `x\nb\n\nc` d\n", &[(7, 8, ""), (7, 7, "\n")]),
+        // The paragraph is cut after the line that opens.
+        ("> a `x\n> y` b\n", &[(7, 7, "\n\nprobe\n\n")]),
+        // Runs of other sizes are of the code.
+        ("a ``x `\nb ``` c\nd`` e\n", &[(11, 12, ""), (11, 11, "`")]),
+    ];
+    check_traces(cases);
+}
+
 /// A title that no text after closes costs what its line costs: the text
 /// between it and the first that shows what could close it is not read,
 /// however long the line.
@@ -2626,6 +2676,173 @@ fn a_title_with_no_end_reads_no_more_of_a_wide_line() {
         for words in [4_000, 32_000] {
             let most = cost(words, end);
             assert!(most <= 16 << 10, "end {end}: {most} bytes of {words} words");
+        }
+    }
+}
+
+/// A comment that the end of a line stops goes on in the lines after it,
+/// to the first that shows `%%`, as code does: what opens first holds the
+/// other.
+#[test]
+fn a_comment_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a %%x\nb *c%% d\ne\n",
+            &[(10, 12, ""), (10, 10, "%%"), (2, 3, ""), (2, 2, "%")],
+        ),
+        // A line between is all comment, after spaces that are not its.
+        (
+            "a %%x\n   b `c`\n d%% e\n",
+            &[(9, 9, "y"), (9, 9, "%"), (9, 9, "%"), (9, 11, "")],
+        ),
+        // Code in the comment, and a comment in code.
+        (
+            "a %%x `y\nz%% w` v\n",
+            &[(6, 7, ""), (2, 4, ""), (2, 2, "`")],
+        ),
+        ("a `x %%y\nz` w%% v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // A lone sign closes nothing.
+        ("%%a\n50% b\nc %%\n", &[(7, 7, "%"), (7, 8, "")]),
+        // The lines are of a container.
+        ("> a %%x\n> b%% c\n", &[(7, 7, "\n")]),
+    ];
+    check_traces(cases);
+}
+
+/// A formula that its closer alone ends, and that the end of a line
+/// stops, goes on in the lines after it as code does. One in single
+/// dollars ends by what is around its closer too, and is read as one with
+/// the lines that could hold it.
+#[test]
+fn a_formula_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a $$x\nb *c$$ d\ne\n",
+            &[(10, 12, ""), (10, 10, "$$"), (2, 3, ""), (2, 2, "$")],
+        ),
+        // A line between is all formula, and spaces at the ends go.
+        (
+            "a $$ x\n   b `c`\n d $$ e\n",
+            &[(10, 10, "y"), (10, 10, "$"), (10, 10, "$"), (10, 12, "")],
+        ),
+        // The forms in backslashes, and a bracket that a backslash holds.
+        (
+            "a \\\\(x\nb \\) c\nd\\\\) e\n",
+            &[(19, 20, ""), (19, 19, ")"), (2, 3, "")],
+        ),
+        (
+            "a \\\\[x\nb ] c\nd\\\\] e\n",
+            &[(9, 9, "\\\\"), (9, 11, ""), (3, 3, "\\")],
+        ),
+        // Code in the formula, and a formula in code.
+        (
+            "a $$x `y\nz$$ w` v\n",
+            &[(6, 7, ""), (2, 4, ""), (2, 2, "`")],
+        ),
+        ("a `x $$y\nz` w$$ v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // Single dollars.
+        ("a $x\nb$ c $$d\ne$ f$$\n", &[(6, 7, ""), (6, 6, "$")]),
+    ];
+    check_traces(cases);
+}
+
+/// HTML that its closer alone ends (a comment, character data, an
+/// instruction), and that the end of a line stops, goes on in the lines
+/// after it as code does. A tag does not: what it is turns on each byte.
+#[test]
+fn html_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a <!--x\nb *c--> d\ne\n",
+            &[(12, 15, ""), (12, 12, "-->"), (2, 3, ""), (2, 2, "<")],
+        ),
+        // A line between is all comment, after spaces that are not its.
+        (
+            "a <!-- x\n   b `c`\n d --> e\n",
+            &[(12, 12, "y"), (12, 12, "--"), (14, 14, ">"), (12, 15, "")],
+        ),
+        // A comment that is empty, and one that ends at its opener.
+        (
+            "a <!-->x\nb--> c\n",
+            &[(5, 6, ""), (5, 5, "-"), (5, 5, ">")],
+        ),
+        // Character data and an instruction.
+        (
+            "a <![CDATA[x\nb ]> c\nd]]> e\n",
+            &[(15, 15, "]"), (15, 16, ""), (3, 4, "")],
+        ),
+        (
+            "a <?x\nb > c\nd?> e\n",
+            &[(8, 8, "?"), (8, 9, ""), (3, 4, "")],
+        ),
+        // Code in a comment, and a comment in code.
+        (
+            "a <!--x `y\nz--> w` v\n",
+            &[(8, 9, ""), (2, 6, ""), (2, 2, "`")],
+        ),
+        ("a `x <!--y\nz` w--> v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // A tag, whose lines are read as one.
+        ("a <b c=\"x\ny\"> d\n", &[(9, 9, ">"), (9, 10, "")]),
+    ];
+    check_traces(cases);
+}
+
+/// A tile that stays keeps its owner where lines before it are written
+/// over from where a tile started: that tile started where the edit
+/// wrote, and the one that stays after what it wrote.
+#[test]
+fn a_tile_after_lines_that_are_written_over_keeps_its_owner() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(59, 59, ":::box\ninner\n:::\n")),
+        FuzzStep::SwitchProfile(2),
+        FuzzStep::Dual(
+            Edit::replace(16, 19, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(57, 60, "[t](u \""),
+        ),
+        FuzzStep::Lone(Edit::replace(0, 38, "\n\n````\n`\n\r\n | x")),
+        FuzzStep::Lone(Edit::replace(5, 5, "```rust\n")),
+        FuzzStep::Lone(Edit::replace(4, 7, "[^fn]")),
+        FuzzStep::Lone(Edit::replace(20, 25, "~~~\n")),
+        FuzzStep::Lone(Edit::replace(15, 20, ":::box\ninner\n:::\n")),
+    ];
+    let source = "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n";
+    check_trace(source, &steps, false).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// A letter that comes in code costs what its piece costs, however wide
+/// the line the code is in and however much lines it has: the pieces
+/// around the one with the letter are not read.
+#[test]
+fn a_letter_in_code_reads_no_more_of_wide_code() {
+    let cost = |words: usize, lines: bool| {
+        let end = if lines { "\n" } else { " " };
+        let body: String = (0..words)
+            .map(|word| format!("word {word:05}{end}"))
+            .collect();
+        let source = format!("a `{body}` b\n");
+        let at = source.len() / 2;
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut most = 0;
+        for (count, text) in ["x", "*", "[", "y"].iter().enumerate() {
+            let rev = session.snapshot().revision();
+            let (snapshot, _) = session
+                .submit_edits(rev, &[Edit::insert(at + count, *text)])
+                .expect("edit");
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(&snapshot.text()));
+            most = most.max(snapshot.counters().inline_bytes);
+        }
+        most
+    };
+    for lines in [false, true] {
+        for words in [1 << 10, 1 << 14] {
+            let most = cost(words, lines);
+            assert!(
+                most <= 16 << 10,
+                "lines {lines}: {most} bytes of {words} words"
+            );
         }
     }
 }

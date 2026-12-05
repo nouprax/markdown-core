@@ -1040,6 +1040,20 @@ impl PositionMap {
         }
     }
 
+    /// Where what started at `old_offset` starts now (`O(log E)`): after
+    /// what an edit wrote there, but where an edit removed its first
+    /// byte, where the edit wrote.
+    pub fn start_now(&self, old_offset: usize) -> usize {
+        let at = self
+            .edits
+            .partition_point(|edit| edit.old_range.end <= old_offset);
+        let cut = self
+            .edits
+            .get(at)
+            .is_some_and(|edit| edit.old_range.start <= old_offset);
+        self.old_to_new(old_offset, if cut { Side::Left } else { Side::Right })
+    }
+
     /// Map an offset from new coordinates back to old coordinates with border `side` bias (`O(log E)`).
     pub fn new_to_old(&self, new_offset: usize, side: Side) -> usize {
         let at = self

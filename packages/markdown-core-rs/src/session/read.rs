@@ -8,7 +8,7 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    fuse_text, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver, ScopeSink,
+    fuse_raw, fuse_text, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver, ScopeSink,
 };
 use crate::session::scope::TileStats;
 use crate::session::text::{TextChunks, TextStore};
@@ -254,6 +254,10 @@ impl ScopeSink for TileSink {
 
     fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
         fuse_text(last, rel, base)
+    }
+
+    fn fuse_raw(&mut self, last: &mut Node, rel: &Node, base: usize, whole: bool) {
+        fuse_raw(last, rel, base, whole);
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {

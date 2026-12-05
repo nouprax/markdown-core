@@ -20,6 +20,7 @@ use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
+use crate::to_ast::{code_whole, formula_whole};
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -125,6 +126,11 @@ pub(crate) trait ScopeSink {
         false
     }
 
+    /// The node `rel` of a piece that starts at `base` is raw text that
+    /// goes on from `last`, the node before it, and is of one node with
+    /// it. `whole` tells that it ends here: `last` is then all of it.
+    fn fuse_raw(&mut self, _last: &mut Self::Item, _rel: &Node, _base: usize, _whole: bool) {}
+
     /// The container `head` holds `items`: the nodes of its head first
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
     /// it is to the scope it is in goes to `out`.
@@ -152,8 +158,42 @@ impl ScopeSink for AstSink {
         fuse_text(last, rel, base)
     }
 
+    fn fuse_raw(&mut self, last: &mut Node, rel: &Node, base: usize, whole: bool) {
+        fuse_raw(last, rel, base, whole);
+    }
+
     fn push_peer(&mut self, head: Head, items: Vec<Node>, out: &mut Vec<Node>) {
         push_node(head, items, out);
+    }
+}
+
+/// Take the raw text `rel` of a piece that starts at `base` into `last`,
+/// what the pieces before hold of it. `whole` tells that it ends here:
+/// what comes after its closer is then of the node.
+pub(crate) fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
+    match (&mut last.kind, &rel.kind) {
+        (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
+            value.push_str(more);
+            if whole {
+                code_whole(value);
+            }
+        }
+        (Kind::Comment { literal: value }, Kind::Comment { literal: more })
+        | (Kind::Html { literal: value }, Kind::Html { literal: more }) => {
+            value.push_str(more);
+        }
+        (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
+            value.push_str(more);
+            if whole {
+                formula_whole(value);
+            }
+        }
+        _ => return,
+    }
+    last.span.end = base + rel.span.end;
+    if whole {
+        last.anchor.clone_from(&rel.anchor);
+        last.attributes = rel.attributes.clone();
     }
 }
 
@@ -491,7 +531,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             driver.fold(rec.tail());
             base += rec.tile_bytes;
             tile += 1;
-            if S::PASSES && !rec.exit_state.ends_tile() {
+            if S::PASSES && !rec.ends_tile() {
                 if let Some(stop) = driver.pass(tile, tiles.end, &mut base) {
                     tile = stop;
                     records = tree.records(tile);
@@ -777,6 +817,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 seam,
                 resumed,
                 open,
+                lead,
+                tail,
                 ..
             } => {
                 // Each line ends with the node of its line ending: no
@@ -788,10 +830,16 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let mut content = content.iter();
                 // The first text of a tile that starts in a line is of
                 // one node with the last text before it.
-                if let (true, Some(last), Some(first)) =
-                    (*seam, run.items.last_mut(), content.as_slice().first())
+                // Raw text that goes on from the piece before is of one
+                // node with what is there of it, and ends here where it is
+                // not all that the piece holds.
+                if let (Some(last), Some(first)) =
+                    (run.items.last_mut(), content.as_slice().first())
                 {
-                    if sink.fuse_text(last, first, base) {
+                    if *lead {
+                        sink.fuse_raw(last, first, base, !(*tail && content.len() == 1));
+                        content.next();
+                    } else if *seam && sink.fuse_text(last, first, base) {
                         content.next();
                     }
                 }

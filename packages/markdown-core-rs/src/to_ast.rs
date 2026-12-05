@@ -12,10 +12,11 @@ use crate::ast::{
     Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode, Node, Note,
     Placement, Record, Referent, Status,
 };
+use crate::construct::formula::Form;
 use crate::construct::html_flow;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
-use crate::tokenizer::{Container, FlowState, RowSort, SpanEnds};
+use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -116,6 +117,12 @@ struct Compiler<'a> {
     /// Whether the line goes on after the end of the bytes: a tile was cut
     /// in it, and the whitespace before the cut is content.
     cut_line: bool,
+    /// Where the raw text starts that goes on from before the input, and
+    /// what it is; and where the raw text starts that goes on after the
+    /// input.
+    shares: (Option<(usize, LexMode)>, Option<usize>),
+    /// Whether the input starts in a line.
+    cut_start: bool,
 }
 
 /// Text read in an inline content list and not yet a node.
@@ -241,6 +248,8 @@ impl<'a> Compiler<'a> {
             script: 0,
             cut_exits: Vec::new(),
             cut_line: false,
+            shares: (None, None),
+            cut_start: false,
         }
     }
 
@@ -1741,7 +1750,11 @@ impl<'a> Compiler<'a> {
             Inline::HtmlText => {
                 let literal = self.merged_literal(index, Name::HtmlTextData);
                 // Its sequences are apart where it is a comment.
-                if self.child(index, Name::HtmlCommentSequence).is_some() {
+                // One that goes on from the piece before has none here.
+                let lead = self.share(index).0 == Some(LexMode::HtmlComment);
+                if self.child(index, Name::HtmlCommentSequence).is_some()
+                    || (lead && self.has_comments)
+                {
                     Kind::Comment { literal }
                 } else {
                     Kind::Html { literal }
@@ -2081,40 +2094,53 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// An inline formula.
+    /// Whether the raw text at `index` goes on from before the input, as
+    /// what, and whether it goes on after the input.
+    fn share(&self, index: usize) -> (Option<LexMode>, bool) {
+        let at = self.start(index);
+        let lead = self.shares.0.filter(|(start, _)| *start == at);
+        (lead.map(|(_, mode)| mode), self.shares.1 == Some(at))
+    }
+
+    /// An inline formula. Of one that goes on from the piece before or
+    /// in the piece after, the literal is what is here of its body, which
+    /// is whole once each part is of it ([`formula_whole`]).
     fn formula(&self, index: usize) -> Kind {
-        let mut opener = String::new();
+        let (lead, tail) = self.share(index);
+        let mut opener = "";
         let mut body = String::new();
         for child in self.inside(index) {
             match self.name(child) {
-                Name::FormulaSequence if opener.is_empty() => opener.push_str(self.text(child)),
+                Name::FormulaSequence if opener.is_empty() && body.is_empty() => {
+                    opener = self.text(child);
+                }
                 Name::FormulaText => body.push_str(&self.unpiped(self.text(child))),
                 Name::LineEnding => body.push('\n'),
                 _ => {}
             }
         }
+        let form = match (lead, opener) {
+            (Some(LexMode::Formula { form }), _) => form,
+            (_, "$$") => Form::Dollars,
+            (_, "\\\\(") => Form::Round,
+            (_, "\\\\[") => Form::Square,
+            _ => Form::Dollar,
+        };
         // `$`...`$` loses its backticks; the backslash forms unescape their
         // closing bracket.
-        if opener == "$" && body.len() > 1 && body.starts_with('`') && body.ends_with('`') {
-            body = body[1..body.len() - 1].to_string();
-        } else if opener == "\\\\(" {
-            body = body.replace("\\)", ")");
-        } else if opener == "\\\\[" {
-            body = body.replace("\\]", "]");
+        match form {
+            Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
+                body = body[1..body.len() - 1].to_string();
+            }
+            Form::Round => body = body.replace("\\)", ")"),
+            Form::Square => body = body.replace("\\]", "]"),
+            _ => {}
         }
-        // One space or line ending off each end, when both ends have one and
-        // the body is not all of them.
-        let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
-        let bytes = body.as_bytes();
-        if bytes.len() > 1
-            && pad(bytes[0])
-            && pad(bytes[bytes.len() - 1])
-            && !bytes.iter().all(|byte| pad(*byte))
-        {
-            body = body[1..body.len() - 1].to_string();
+        if lead.is_none() && !tail {
+            formula_whole(&mut body);
         }
         Kind::Formula {
-            mode: if opener == "$$" || opener == "\\\\[" {
+            mode: if matches!(form, Form::Dollars | Form::Square) {
                 Placement::Standalone
             } else {
                 Placement::Embedded
@@ -2123,13 +2149,16 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The literal of a code span.
+    /// The literal of a code span. Of one that goes on from the piece
+    /// before or in the piece after, it is what is here of the literal,
+    /// which is whole once each part is of it ([`code_whole`]).
     fn code(&self, index: usize, data: Name) -> String {
+        let (lead, tail) = self.share(index);
         let mut literal = String::new();
         // The spaces and tabs that start a line, after its container
         // prefixes, are the paragraph's, which strips them (CommonMark 4.8),
         // not the code's.
-        let mut start = false;
+        let mut start = lead.is_some() && !self.cut_start;
         for child in self.inside(index) {
             let name = self.name(child);
             if name == data {
@@ -2144,13 +2173,8 @@ impl<'a> Compiler<'a> {
             start =
                 name == Name::LineEnding || (start && (prefix(name) || name == Name::SpaceOrTab));
         }
-        let bytes = literal.as_bytes();
-        if bytes.len() > 2
-            && bytes[0] == b' '
-            && bytes[bytes.len() - 1] == b' '
-            && !bytes.iter().all(|byte| *byte == b' ')
-        {
-            literal = literal[1..literal.len() - 1].to_string();
+        if lead.is_none() && !tail {
+            code_whole(&mut literal);
         }
         literal
     }
@@ -2513,6 +2537,36 @@ fn line_end(bytes: &[u8], index: usize) -> usize {
     }
 }
 
+/// The literal of a code span, of all that is between its sequences: a
+/// space at each end is the sequences', where there is other than spaces.
+pub(crate) fn code_whole(literal: &mut String) {
+    let bytes = literal.as_bytes();
+    if bytes.len() > 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|byte| *byte == b' ')
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
+/// The literal of a formula, of all that is between its sequences: one
+/// space or line ending is off each end, when both ends have one and the
+/// body is not all of them.
+pub(crate) fn formula_whole(literal: &mut String) {
+    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
+    let bytes = literal.as_bytes();
+    if bytes.len() > 1
+        && pad(bytes[0])
+        && pad(bytes[bytes.len() - 1])
+        && !bytes.iter().all(|byte| pad(*byte))
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
 /// Whitespace that a block literal is trimmed of.
 const WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
@@ -2532,6 +2586,10 @@ pub(crate) struct TileCompileInput<'a> {
     pub entry_mid: bool,
     pub exit_mid: bool,
     pub exit_frames: &'a [ContainerFrame],
+    /// Where the raw text starts that goes on from the piece before, and
+    /// what it is; and where the raw text starts that goes on in the
+    /// piece after.
+    pub shares: (Option<(usize, LexMode)>, Option<usize>),
     /// The alignments of the columns of each table whose head row starts
     /// in the tile, by where that row starts.
     pub rules: &'a [(usize, Arc<[Flow]>)],
@@ -2593,6 +2651,8 @@ pub(crate) fn compile_tile_items(
         input.profile,
     );
     compiler.cut_line = input.exit_mid;
+    compiler.shares = input.shares;
+    compiler.cut_start = input.entry_mid;
     let metadata = compiler.metadata();
     let d_in = input.in_depth;
     let kept = input.kept_depth;
@@ -2976,6 +3036,8 @@ pub(crate) fn compile_tile_items(
                                 resumed,
                                 seam: resumed && input.entry_mid,
                                 open,
+                                lead: false,
+                                tail: false,
                                 ends: SpanEnds::default(),
                             }));
                         } else {

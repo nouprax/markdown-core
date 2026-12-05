@@ -39,7 +39,7 @@ use crate::construct::{
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, Tokenizer};
 
 /// Constructs in text, in the order they are tried.
 ///
@@ -142,12 +142,31 @@ pub const CHOICE: Choice = Choice::new(
 ///     ^
 /// ```
 fn before(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer.current.is_none() {
-        tokenizer.register_resolver(ResolveName::Data);
-        tokenizer.register_resolver(ResolveName::Text);
-        State::Ok
-    } else {
-        State::Redo(choice::start(List::Text))
+    // Raw text that the text before left open goes on at the start.
+    let raw = match tokenizer.lex.0 {
+        LexMode::Text => None,
+        LexMode::Code { size } => Some(StateName::RawText(raw_text::Step::Resume { size })),
+        LexMode::Comment => Some(StateName::Comment(comment::Step::Resume)),
+        LexMode::Formula { form } => Some(StateName::Formula(formula::Step::Resume { form })),
+        mode @ (LexMode::HtmlComment | LexMode::Cdata | LexMode::Instruction) => {
+            Some(StateName::HtmlText(html_text::Step::Resume { mode }))
+        }
+    }
+    .filter(|_| tokenizer.events.is_empty());
+    match (tokenizer.current, raw) {
+        (None, raw) => {
+            if raw.is_some() {
+                tokenizer.lex.1 = tokenizer.lex.0;
+            }
+            tokenizer.register_resolver(ResolveName::Data);
+            tokenizer.register_resolver(ResolveName::Text);
+            State::Ok
+        }
+        (Some(_), Some(step)) => {
+            tokenizer.attempt(State::Next(StateName::Text(Step::Before)), State::Nok);
+            State::Redo(step)
+        }
+        (Some(_), None) => State::Redo(choice::start(List::Text)),
     }
 }
 
