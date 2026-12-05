@@ -250,7 +250,7 @@ class SnapshotTest {
 
     @Test
     fun aPartOfAWideRowOfATableIsReadAloneAndNamesItsPartOfTheColumns() {
-        val row = { cell: String -> cell.repeat(70) + "|\n" }
+        val row = { cell: String -> cell.repeat(700) + "|\n" }
         val session = Session.open(row("|h") + row("|-") + row("|c"))
         val held = session.snapshot()
         try {
@@ -283,12 +283,15 @@ class SnapshotTest {
                 }
             assertEquals(
                 listOf(
-                    Triple(64, 0 to 0, 64),
-                    Triple(6, 0 to 64, 6),
+                    Triple(256, 0 to 0, 256),
+                    Triple(256, 0 to 256, 256),
+                    Triple(188, 0 to 512, 188),
                     Triple(0, null, 0),
                     Triple(0, null, 0),
-                    Triple(64, 1 to 0, 64),
-                    Triple(6, 1 to 64, 6),
+                    Triple(0, null, 0),
+                    Triple(256, 1 to 0, 256),
+                    Triple(256, 1 to 256, 256),
+                    Triple(188, 1 to 512, 188),
                 ),
                 parts,
             )

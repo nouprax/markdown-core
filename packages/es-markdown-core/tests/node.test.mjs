@@ -2071,7 +2071,7 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
 });
 
 test("api: a part of a wide row of a table is read alone and names its part of the columns", () => {
-    const row = (cell) => `${cell.repeat(70)}|\n`;
+    const row = (cell) => `${cell.repeat(700)}|\n`;
     const session = new Session(row("|h") + row("|-") + row("|c"));
     const held = session.snapshot();
     assert.equal(held.tileCount, 3);
@@ -2106,12 +2106,15 @@ test("api: a part of a wide row of a table is read alone and names its part of t
         assert.throws(() => held.tileTokensIn(tile, { start: -1, end: 0 }), outside);
     }
     assert.deepEqual(parts, [
-        [64, ["tableRow", 0, 0], 64],
-        [6, ["tableRow", 0, 64], 6],
+        [256, ["tableRow", 0, 0], 256],
+        [256, ["tableRow", 0, 256], 256],
+        [188, ["tableRow", 0, 512], 188],
         [0, null, 0],
         [0, null, 0],
-        [64, ["tableRow", 1, 0], 64],
-        [6, ["tableRow", 1, 64], 6]
+        [0, null, 0],
+        [256, ["tableRow", 1, 0], 256],
+        [256, ["tableRow", 1, 256], 256],
+        [188, ["tableRow", 1, 512], 188]
     ]);
     session.close();
 });

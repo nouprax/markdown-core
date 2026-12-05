@@ -35,7 +35,7 @@ import Testing
 
     @Test("a part of a wide row of a table is read alone and names its part of the columns")
     func wideRowNamesItsColumns() throws {
-        let row = { (cell: String) in String(repeating: cell, count: 70) + "|\n" }
+        let row = { (cell: String) in String(repeating: cell, count: 700) + "|\n" }
         let session = try Session(row("|h") + row("|-") + row("|c"))
         defer { session.close() }
         let held = try session.snapshot()
@@ -70,13 +70,13 @@ import Testing
             // The tokens of the parts are those of the tile.
             #expect(read == tokens.map(\.bounds))
         }
-        #expect(widths == [64, 6, 0, 0, 64, 6])
+        #expect(widths == [256, 256, 188, 0, 0, 0, 256, 256, 188])
         #expect(
             parts == [
-                [0, 0], [0, 64], nil, nil,
-                [1, 0], [1, 64],
+                [0, 0], [0, 256], [0, 512], nil, nil, nil,
+                [1, 0], [1, 256], [1, 512],
             ]
         )
-        #expect(counts == [64, 6, 0, 0, 64, 6])
+        #expect(counts == [256, 256, 188, 0, 0, 0, 256, 256, 188])
     }
 }
