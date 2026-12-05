@@ -2253,9 +2253,13 @@ fn ask(
             continue;
         }
         let _ = tok.flush(step, true);
-        return if crosses(&tok.events, start, seam) {
+        // Raw text that waits at the end of the text did not form, whatever
+        // around its opener goes on past the seam.
+        let waits = tok.stops.iter().any(|(from, _)| *from == start);
+        let raw = sort & SpanEnds::RAWS != 0;
+        return if crosses(&tok.events, start, seam) && !(raw && waits) {
             Verdict::Formed(last, follows)
-        } else if tok.stops.iter().any(|(from, _)| *from == start) {
+        } else if waits {
             Verdict::Kept(follows)
         } else {
             Verdict::Refused(follows)

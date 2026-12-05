@@ -2350,6 +2350,23 @@ fn a_call_of_a_footnote_is_its_label_across_lines() {
     check_traces(cases);
 }
 
+/// Raw text that waits for its closer at the end of a paragraph is not
+/// formed, whatever around its opener goes on past the line of it: a link
+/// around the opener holds it as text.
+#[test]
+fn a_scan_that_waits_in_a_link_is_not_formed() {
+    let cases: &[Trace] = &[
+        (
+            "[[\\\\(a\n\\\\\\)]()\n",
+            &[(12, 14, ""), (12, 12, "()"), (8, 9, ""), (0, 1, "")],
+        ),
+        ("[\\\\[a\n\\\\\\]]()\n", &[(7, 8, ""), (7, 7, "\\")]),
+        ("[x `a\nb]()\n", &[(7, 7, "`"), (7, 8, "")]),
+        ("w [$$a\n\\$ $](u) $\n", &[(9, 10, ""), (9, 9, " ")]),
+    ];
+    check_traces(cases);
+}
+
 /// A lax line after the header of a callout is the first content of the
 /// callout, whether the title of the header is cut in its text or not.
 #[test]
