@@ -63,21 +63,33 @@ mkdir -p "$diagnostic_dir"
 export ANDROID_AVD_HOME="$diagnostic_dir/avd"
 mkdir -p "$ANDROID_AVD_HOME"
 
+# Each call to the device is bounded: a device that is half up can hold
+# an `adb` call for as long as the job lasts, inside a loop that bounds
+# only how often it asks. What a call that ran out of time leaves is a
+# failed attempt, which names its phase in the job log.
+device() {
+    local limit=$1
+    shift
+    timeout "$limit" "$adb" -s "$serial" "$@"
+}
+
 cleanup() {
     status=$?
     set +e
-    timeout 10s "$adb" -s "$serial" logcat -d >"$diagnostic_dir/logcat.txt" 2>&1
+    device 10s logcat -d >"$diagnostic_dir/logcat.txt" 2>&1
     if [ "$status" != 0 ]; then
         # The crash buffer names a crashed process's signal or exception
         # in the job log itself, without the evidence download; lmkd SIGKILLs
         # write to the main/system buffers instead of the crash buffer.
+        echo "Android emulator log, its end:" >&2
+        tail -n 60 "$diagnostic_dir/emulator.txt" >&2
         echo "Android crash log:" >&2
-        timeout 10s "$adb" -s "$serial" logcat -d -b crash >&2
+        device 10s logcat -d -b crash >&2
         grep -E 'lowmemorykiller|am_kill|Process com\.nouprax\.markdown\.core\.test.*died|Zygote.*exited due to signal' \
             "$diagnostic_dir/logcat.txt" | tail -n 40 >&2 || true
     fi
-    timeout 10s "$adb" -s "$serial" shell getprop >"$diagnostic_dir/getprop.txt" 2>&1
-    timeout 10s "$adb" -s "$serial" emu kill >/dev/null 2>&1
+    device 10s shell getprop >"$diagnostic_dir/getprop.txt" 2>&1
+    device 10s emu kill >/dev/null 2>&1
     if [ -n "${emulator_pid:-}" ]; then
         # A wedged qemu can survive both the console kill and SIGTERM (the
         # netsim/bluetooth threads are known to hang shutdown), and an
@@ -131,12 +143,12 @@ for _ in $(seq 1 180); do
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
         exit 1
     fi
-    if [ "$("$adb" -s "$serial" get-state 2>/dev/null || true)" = device ]; then
+    if [ "$(device 10s get-state 2>/dev/null || true)" = device ]; then
         break
     fi
     sleep 1
 done
-if [ "$("$adb" -s "$serial" get-state 2>/dev/null || true)" != device ]; then
+if [ "$(device 10s get-state 2>/dev/null || true)" != device ]; then
     echo "Android emulator did not connect to adb within three minutes" >&2
     exit 1
 fi
@@ -146,29 +158,31 @@ for _ in $(seq 1 180); do
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
         exit 1
     fi
-    if [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+    if [ "$(device 10s shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
         break
     fi
     sleep 2
 done
-if [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
+if [ "$(device 10s shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != 1 ]; then
     echo "Android emulator did not boot within six minutes" >&2
     exit 1
 fi
 
-"$adb" -s "$serial" shell settings put global window_animation_scale 0
-"$adb" -s "$serial" shell settings put global transition_animation_scale 0
-"$adb" -s "$serial" shell settings put global animator_duration_scale 0
-"$adb" -s "$serial" logcat -c
-"$adb" -s "$serial" install -r -t "$apk"
-"$adb" -s "$serial" shell pm list instrumentation | tee "$diagnostic_dir/instrumentation.txt"
+echo "Android emulator booted: setting it up" >&2
+device 60s shell settings put global window_animation_scale 0
+device 60s shell settings put global transition_animation_scale 0
+device 60s shell settings put global animator_duration_scale 0
+device 60s logcat -c
+echo "Installing the instrumentation APK" >&2
+device 300s install -r -t "$apk"
+device 60s shell pm list instrumentation | tee "$diagnostic_dir/instrumentation.txt"
 
 instrumentation_output="$diagnostic_dir/instrumentation-${suite}.txt"
 # Bounded like the boot phases: a wedged emulator stack can hang
 # `am instrument -w` indefinitely, which the caller's fresh-AVD retry can
 # only absorb as a failure, never as a hang riding out the job timeout.
 # The suites finish in well under two minutes on a healthy emulator.
-timeout 360s "$adb" -s "$serial" shell am instrument -w -r \
+device 360s shell am instrument -w -r \
     "${runner_arguments[@]}" \
     com.nouprax.markdown.core.test/androidx.test.runner.AndroidJUnitRunner \
     | tee "$instrumentation_output"

@@ -12,7 +12,9 @@ import type { ListItem } from "../markup/list.js";
 import type { Markup } from "../markup/markup.js";
 import type { TableCell, TableColumn, TableRow } from "../markup/table.js";
 import type { Definition } from "../markup/definition-list.js";
-import { MarkdownCoreError, type ErrorCode } from "../common/markdown-core-error.js";
+import { MarkdownCoreError, type ErrorCode, type ProfileRefusal } from "../common/markdown-core-error.js";
+import { featureNames, type Feature } from "../feature.js";
+import type { NodeHead, TileNodes } from "../tiles.js";
 import { MarkupDumper } from "../visitor/markup-dumper.js";
 import { nodeAt, scopeOf } from "../visitor/document-queries.js";
 import type {
@@ -54,8 +56,28 @@ export const errorCodes: { readonly [status: number]: ErrorCode } = {
     3: "kindMismatch",
     4: "staleRevision",
     5: "invalidEdit",
-    6: "sessionClosed"
+    6: "sessionClosed",
+    7: "invalidProfile"
 };
+
+/** The error of the failure message whose `u32` status is at `offset` of
+ * `view`. A refused profile's status is followed by which refusal it is and
+ * the two codes it names. */
+export function failure(view: DataView, offset: number): MarkdownCoreError {
+    const code = errorCodes[view.getUint32(offset, true)] ?? "kindMismatch";
+    if (code !== "invalidProfile" || view.byteLength < offset + 9) return new MarkdownCoreError(code);
+    const first = view.getUint16(offset + 5, true);
+    const second = view.getUint16(offset + 7, true);
+    const feature = (value: number): Feature => featureNames[value] as Feature;
+    const refusals: readonly (ProfileRefusal | null)[] = [
+        null,
+        { kind: "absentFeature", feature: feature(first), absent: feature(second) },
+        { kind: "contradictedFeature", feature: feature(first) },
+        { kind: "unknownFeature", code: first },
+        { kind: "unknownBase", code: first }
+    ];
+    return new MarkdownCoreError(code, refusals[view.getUint8(offset + 4)] ?? null);
+}
 
 /** The document's members that are not contract fields: the decoder adds them
  * once the definition tables are read. */
@@ -100,7 +122,38 @@ export class Decoder {
      * and nothing else, and 0 a document. */
     private header(): void {
         this.offset = statusOffset;
-        if (this.u8() === 1) throw new MarkdownCoreError(errorCodes[this.u32()]!);
+        if (this.u8() === 1) throw failure(this.view, this.offset);
+    }
+
+    /**
+     * What one tile adds to the document (status 5): its containers, its
+     * share of a fenced block, then its nodes, which are
+     * the content of the message's `Document`.
+     */
+    decodeTile(): TileNodes {
+        this.header();
+        const bounds = this.bounds();
+        const heads = this.list(() => ({
+            slot: this.u32(),
+            offset: this.optional(() => this.u32()),
+            closed: this.bool(),
+            opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
+        }));
+        const piece = this.optional(() => ({ bounds: this.bounds(), literal: this.string() }));
+        let root = this.record();
+        while (root.kind !== "document") {
+            this.stack.push(root);
+            root = this.record();
+        }
+        // The node of each head is a record of the document: the last ones
+        // of its content, in the order of the path.
+        const count = root.content.length - heads.length;
+        const path = heads.map((head, place): NodeHead => ({ shell: root.content[count + place]!, ...head }));
+        return { bounds, path, nodes: root.content.slice(0, count), piece };
+    }
+
+    private bounds(): { start: number; end: number } {
+        return { start: this.u32(), end: this.u32() };
     }
 
     // ---- Records -----------------------------------------------------------

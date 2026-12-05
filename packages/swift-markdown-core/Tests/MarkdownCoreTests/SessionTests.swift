@@ -33,11 +33,16 @@ import Testing
         #expect(diff1.baseRevision == 1)
         #expect(diff1.newRevision == 2)
         let expectedEdit = CommittedEdit(
-            oldRange: Bounds(start: 2, end: 6),
+            oldRange: Bounds(start: 2, end: 4),
             newRange: Bounds(start: 2, end: 8)
         )
+        // Offsets are in the session's unit: UTF-16 here, before and after.
         #expect(diff1.textEdits == [expectedEdit])
-        #expect(diff1.replaced.count == 1)
+        #expect(diff1.tiles.count == 1)
+        #expect(diff1.tiles[0].before == Bounds(start: 0, end: 11))
+        #expect(diff1.tiles[0].after == Bounds(start: 0, end: 15))
+        #expect(diff1.tiles[0].touched == Bounds(start: 0, end: 15))
+        #expect(diff1.tiles[0].causes == [.text, .structure])
 
         // Update `[ref]` URL ("# Rocket Head\n\nSee [ref].\n\n[ref]: " = 34 UTF-16 units).
         let diff2 = try session.applyEdits(
@@ -45,7 +50,10 @@ import Testing
             baseRevision: 2
         )
         #expect(diff2.newRevision == 3)
-        #expect(diff2.semantic.count == 1)
+        // The definition's tile changed; the tile of the link that names it is
+        // listed for the reference alone.
+        #expect(diff2.tiles.map(\.causes) == [[.reference], [.text, .structure]])
+        #expect(diff2.tiles[0].before == diff2.tiles[0].after)
 
         let doc = try session.document()
         #expect(try doc == Document.parse(session.text()))
@@ -54,8 +62,10 @@ import Testing
         session.close()
         session.close()
         #expect(throwsCode(.sessionClosed) { try session.document() })
+    }
 
-        // Explicit UTF-8 unit session.
+    @Test("an explicit UTF-8 session counts its edits in bytes")
+    func bytesSessionFlow() throws {
         let utf8Session = try Session("猫\n\ntail", unit: .utf8)
         #expect(utf8Session.unit == .utf8)
         let utf8Diff = try utf8Session.applyEdits([.replace(start: 0, end: 3, with: "dog")])
@@ -65,7 +75,7 @@ import Testing
         utf8Session.close()
     }
 
-    @Test("container-interior edits emit fine-grained diffs and List.tight semantic spans")
+    @Test("container-interior edits list one tile, and the tiles of a list that turns loose")
     func containerInteriorSessionFlow() throws {
         var lines = ["> [!NOTE] Container"]
         for idx in 0..<200 {
@@ -97,9 +107,10 @@ import Testing
                 with: "> - item 100 updated"
             )
         ])
-        #expect(diff1.replaced.count == 1)
-        #expect(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 40)
-        #expect(diff1.semantic.isEmpty)
+        #expect(diff1.tiles.count == 1)
+        let itemSpan = try #require(diff1.tiles[0].after)
+        #expect(itemSpan.end - itemSpan.start < 40)
+        #expect(diff1.tiles[0].causes == [.text, .structure])
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
 
         let updatedText = try session.text()
@@ -111,12 +122,12 @@ import Testing
         afterLine += 1
 
         let diff2 = try session.applyEdits([.insert(at: afterLine, text: ">\n")])
-        #expect(diff2.semantic.count == 1)
-        #expect(diff2.semantic[0].end - diff2.semantic[0].start > 2000)
+        // Each tile of the list is listed with `container`: the list it is in is loose now.
+        #expect(diff2.tiles.filter { $0.causes.contains(.container) }.count == 200)
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
     }
 
-    @Test("table row edits emit single-row diffs and alignment edits emit Table semantic spans")
+    @Test("table row edits list one tile, and alignment edits the rows of the table")
     func tableRowSessionFlow() throws {
         var tblLines = ["| Key | Value |", "| :- | -: |"]
         for idx in 0..<200 {
@@ -137,9 +148,10 @@ import Testing
                 with: "| k100 | 999 |"
             )
         ])
-        #expect(tblDiff1.replaced.count == 1)
-        #expect(tblDiff1.replaced[0].newSpan.end - tblDiff1.replaced[0].newSpan.start < 32)
-        #expect(tblDiff1.semantic.isEmpty)
+        #expect(tblDiff1.tiles.count == 1)
+        let rowSpan = try #require(tblDiff1.tiles[0].after)
+        #expect(rowSpan.end - rowSpan.start < 32)
+        #expect(tblDiff1.tiles[0].causes == [.text, .structure])
         #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
 
         let alignTarget = "| :- | -: |"
@@ -151,12 +163,12 @@ import Testing
                 with: "| -: | :- |"
             )
         ])
-        #expect(tblDiff2.semantic.count == 1)
-        #expect(tblDiff2.semantic[0].end - tblDiff2.semantic[0].start > 2000)
+        // Each row is listed with `container`: the columns of its table changed.
+        #expect(tblDiff2.tiles.filter { $0.causes.contains(.container) }.count == 201)
         #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
     }
 
-    @Test("fenced code line edits emit single-line diffs and CodeBlock semantic spans")
+    @Test("fenced code line edits list the line's tile alone")
     func fencedCodeSessionFlow() throws {
         var codeLines = ["```rust"]
         for idx in 0..<200 {
@@ -178,10 +190,11 @@ import Testing
                 with: "let v_100 = 777;"
             )
         ])
-        #expect(codeDiff.replaced.count == 1)
-        #expect(codeDiff.replaced[0].newSpan.end - codeDiff.replaced[0].newSpan.start < 32)
-        #expect(codeDiff.semantic.count == 1)
-        #expect(codeDiff.semantic[0].end - codeDiff.semantic[0].start > 2000)
+        // A line of a fenced block is a tile, and it alone is listed.
+        #expect(codeDiff.tiles.count == 1)
+        let lineSpan = try #require(codeDiff.tiles[0].after)
+        #expect(lineSpan.end - lineSpan.start < 32)
+        #expect(codeDiff.tiles[0].causes == [.text, .structure])
         #expect(try codeSession.document() == Document.parse(codeSession.text(), unit: .utf8))
     }
 }

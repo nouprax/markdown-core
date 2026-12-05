@@ -47,15 +47,25 @@ class SessionTest {
             val diff1 = session.applyEdits(listOf(Edit.replace(2L, 4L, "Rocket")))
             assertEquals(1L, diff1.baseRevision)
             assertEquals(2L, diff1.newRevision)
-            assertEquals(listOf(CommittedEdit(Bounds(2L, 6L), Bounds(2L, 8L))), diff1.textEdits)
-            assertEquals(1, diff1.replaced.size)
+            // Offsets are in the session's unit: UTF-16 here, before and after.
+            assertEquals(listOf(CommittedEdit(Bounds(2L, 4L), Bounds(2L, 8L))), diff1.textEdits)
+            assertEquals(1, diff1.tiles.size)
+            assertEquals(Bounds(0L, 11L), diff1.tiles[0].before)
+            assertEquals(Bounds(0L, 15L), diff1.tiles[0].after)
+            assertEquals(Bounds(0L, 15L), diff1.tiles[0].touched)
+            assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
 
-            // Update `[ref]` target -> remote semantic invalidation reported.
+            // Update the target of `[ref]`: the definition's tile changed, and the tile
+            // of the link that names it is listed for the reference alone.
             val text2 = session.text()
             val v1Offset = text2.indexOf("/v1").toLong()
             val diff2 = session.applyEdits(listOf(Edit.replace(v1Offset, v1Offset + 3L, "/v2")), baseRevision = 2L)
             assertEquals(3L, diff2.newRevision)
-            assertEquals(1, diff2.semantic.size)
+            assertEquals(
+                listOf(setOf(Cause.REFERENCE), setOf(Cause.TEXT, Cause.STRUCTURE)),
+                diff2.tiles.map { it.causes },
+            )
+            assertEquals(diff2.tiles[0].before, diff2.tiles[0].after)
 
             val doc = session.document()
             assertEquals(Document.parse(session.text()), doc)
@@ -83,7 +93,7 @@ class SessionTest {
     }
 
     @Test
-    fun containerInteriorEditsEmitNarrowDiffsAndListTightSemanticSpans() {
+    fun containerInteriorEditsListOneTileAndTheTilesOfAListThatTurnsLoose() {
         val initial =
             buildString {
                 append("> [!NOTE] Container\n")
@@ -100,22 +110,22 @@ class SessionTest {
                 session.applyEdits(
                     listOf(Edit.replace(itemStart, itemStart + target.length, "> - item 100 updated")),
                 )
-            assertEquals(1, diff1.replaced.size)
-            val narrowSpan = diff1.replaced[0].newSpan
+            assertEquals(1, diff1.tiles.size)
+            val narrowSpan = assertNotNull(diff1.tiles[0].after)
             assertTrue(narrowSpan.end - narrowSpan.start < 40L)
-            assertEquals(0, diff1.semantic.size)
+            assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())
 
             val afterLine = (session.text().indexOf('\n', itemStart.toInt()) + 1).toLong()
             val diff2 = session.applyEdits(listOf(Edit.insert(afterLine, ">\n")))
-            assertEquals(1, diff2.semantic.size)
-            assertTrue(diff2.semantic[0].end - diff2.semantic[0].start > 2000L)
+            // Each tile of the list is listed with CONTAINER: the list it is in is loose now.
+            assertEquals(200, diff2.tiles.count { Cause.CONTAINER in it.causes })
             assertEquals(Document.parse(session.text()), session.document())
         }
     }
 
     @Test
-    fun tableRowAndFencedCodeEditsEmitNarrowDiffsAndSemanticSpans() {
+    fun tableRowAndFencedCodeEditsListOneTileAndTheRowsOfATableWhoseColumnsChange() {
         val tblDoc =
             buildString {
                 append("| Key | Value |\n| :- | -: |\n")
@@ -134,9 +144,10 @@ class SessionTest {
                 session.applyEdits(
                     listOf(Edit.replace(rowStart, rowStart + rowTarget.length, "| k100 | 999 |")),
                 )
-            assertEquals(1, diff1.replaced.size)
-            assertTrue(diff1.replaced[0].newSpan.end - diff1.replaced[0].newSpan.start < 32L)
-            assertEquals(0, diff1.semantic.size)
+            assertEquals(1, diff1.tiles.size)
+            val rowSpan = assertNotNull(diff1.tiles[0].after)
+            assertTrue(rowSpan.end - rowSpan.start < 32L)
+            assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())
 
             val alignTarget = "| :- | -: |"
@@ -145,8 +156,8 @@ class SessionTest {
                 session.applyEdits(
                     listOf(Edit.replace(alignStart, alignStart + alignTarget.length, "| -: | :- |")),
                 )
-            assertEquals(1, diff2.semantic.size)
-            assertTrue(diff2.semantic[0].end - diff2.semantic[0].start > 2000L)
+            // Each row is listed with CONTAINER: the columns of its table changed.
+            assertEquals(201, diff2.tiles.count { Cause.CONTAINER in it.causes })
             assertEquals(Document.parse(session.text()), session.document())
         }
 
@@ -169,10 +180,11 @@ class SessionTest {
                 session.applyEdits(
                     listOf(Edit.replace(codeStart, codeStart + codeTarget.length, "let v_100 = 777;")),
                 )
-            assertEquals(1, diff.replaced.size)
-            assertTrue(diff.replaced[0].newSpan.end - diff.replaced[0].newSpan.start < 32L)
-            assertEquals(1, diff.semantic.size)
-            assertTrue(diff.semantic[0].end - diff.semantic[0].start > 2000L)
+            // A line of a fenced block is a tile, and it alone is listed.
+            assertEquals(1, diff.tiles.size)
+            val lineSpan = assertNotNull(diff.tiles[0].after)
+            assertTrue(lineSpan.end - lineSpan.start < 32L)
+            assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff.tiles[0].causes)
             assertEquals(Document.parse(session.text()), session.document())
         }
     }

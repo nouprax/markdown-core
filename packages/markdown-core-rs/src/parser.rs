@@ -4,10 +4,12 @@ use crate::construct::{document, heading};
 use crate::event::{Event, Point};
 use crate::session::index::{DefLookup, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature, RuleId};
+use crate::session::text::TextStore;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Definitions, Tokenizer};
-use std::cell::Cell;
+use crate::util::row::RowScan;
+use std::borrow::Cow;
 
 /// Info needed, in all content types, when parsing markdown.
 ///
@@ -23,10 +25,11 @@ pub struct ParseState<'a> {
     pub profile: Option<&'a DialectProfile>,
     /// Optional indexed definition lookup (`None` falls back to `definitions`).
     pub lookup: Option<&'a RelationIndex>,
-    /// Furthest lookahead byte offset inspected across multi-line probes.
-    pub max_seen: Cell<usize>,
-    /// Count of definition lookup probes executed.
-    pub lookup_calls: Cell<usize>,
+    /// The text that the bytes are a window of, and where in it they
+    /// start: `None` when the bytes are all of the text. What a line is
+    /// past the window is asked of it, so that a long line is told what
+    /// it is from its first bytes.
+    pub store: Option<(&'a TextStore, usize)>,
 }
 
 impl ParseState<'_> {
@@ -34,18 +37,63 @@ impl ParseState<'_> {
         self.profile.is_none_or(|p| p.has(feature))
     }
 
+    /// Where the text ends, from where the bytes start.
+    pub fn end(&self) -> usize {
+        self.store
+            .map_or(self.bytes.len(), |(store, base)| store.len_bytes() - base)
+    }
+
+    /// The byte at `index`, in the window or past it.
+    pub fn at(&self, index: usize) -> Option<u8> {
+        match (self.bytes.get(index), self.store) {
+            (Some(byte), _) => Some(*byte),
+            (None, Some((store, base))) => store.byte_at(base + index),
+            (None, None) => None,
+        }
+    }
+
+    /// Where the line that holds the byte at `index` ends, before its
+    /// line ending: in the window when the line ends there.
+    pub fn line_end(&self, index: usize) -> usize {
+        let found = self.bytes[index.min(self.bytes.len())..]
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'));
+        match (found, self.store) {
+            (Some(more), _) => index + more,
+            (None, Some((store, base))) => store.line_end_from(base + index) - base,
+            (None, None) => self.bytes.len(),
+        }
+    }
+
+    /// The bytes from `from` to `to`, of the window or read past it.
+    pub fn far(&self, from: usize, to: usize) -> Cow<'_, [u8]> {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                let mut out = Vec::new();
+                store.read_into(crate::ast::Bounds::new(base + from, base + to), &mut out);
+                Cow::Owned(out)
+            }
+            _ => Cow::Borrowed(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
+    /// What the bytes from `from` to `to`, which no line ends in, are to
+    /// a table: summed up from the text when the window does not hold
+    /// them, so that a long line is not read for it.
+    pub fn row(&self, from: usize, to: usize) -> RowScan {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                store.row(crate::ast::Bounds::new(base + from, base + to))
+            }
+            _ => RowScan::of(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
     pub fn has_rule(&self, id: RuleId) -> bool {
         self.profile.is_none_or(|p| p.has_rule(id))
     }
 
-    pub fn note_seen(&self, end_offset: usize) {
-        if end_offset > self.max_seen.get() {
-            self.max_seen.set(end_offset);
-        }
-    }
-
     pub fn check_link(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_link(normalized)
         } else {
@@ -54,7 +102,6 @@ impl ParseState<'_> {
     }
 
     pub fn check_note(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_note(normalized)
         } else {
@@ -74,8 +121,7 @@ pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
         definitions: Definitions::default(),
         profile: None,
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
+        store: None,
     };
 
     let start = Point {

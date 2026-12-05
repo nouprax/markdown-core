@@ -1,0 +1,266 @@
+# Formulas
+
+Inline and block formulas.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Formulas`
+- `commonmark +Formulas`
+- `commonmark`
+
+A formula in a line, and a formula block.
+
+```````````````````````````````` example core
+$x$ and
+
+$$
+y
+$$
+.
+Document scope=1:1..5:2 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
+│   ├── Formula scope=1:1..1:3 anchor=null attributes={} mode=embedded literal="x" children=0
+│   └── Text scope=1:4..1:7 anchor=null attributes={} literal=" and" children=0
+└── FormulaBlock scope=3:1..5:2 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Formulas
+$x$ and
+
+$$
+y
+$$
+.
+Document scope=1:1..5:2 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:7 anchor=null attributes={} literal="$x$ and" children=0
+└── Paragraph scope=3:1..5:2 anchor=null attributes={} children=5
+    ├── Text scope=3:1..3:2 anchor=null attributes={} literal="$$" children=0
+    ├── SoftBreak scope=3:3..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="y" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:2 anchor=null attributes={} literal="$$" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Formulas
+$x$ and
+
+$$
+y
+$$
+.
+Document scope=1:1..5:2 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
+│   ├── Formula scope=1:1..1:3 anchor=null attributes={} mode=embedded literal="x" children=0
+│   └── Text scope=1:4..1:7 anchor=null attributes={} literal=" and" children=0
+└── FormulaBlock scope=3:1..5:2 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+$x$ and
+
+$$
+y
+$$
+.
+Document scope=1:1..5:2 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:7 anchor=null attributes={} literal="$x$ and" children=0
+└── Paragraph scope=3:1..5:2 anchor=null attributes={} children=5
+    ├── Text scope=3:1..3:2 anchor=null attributes={} literal="$$" children=0
+    ├── SoftBreak scope=3:3..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="y" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:2 anchor=null attributes={} literal="$$" children=0
+````````````````````````````````
+
+Dollar signs that are prices.
+
+```````````````````````````````` example core
+Price $5 and $6
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:15 anchor=null attributes={} literal="Price $5 and $6" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Formulas
+Price $5 and $6
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:15 anchor=null attributes={} literal="Price $5 and $6" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Formulas
+Price $5 and $6
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:15 anchor=null attributes={} literal="Price $5 and $6" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+Price $5 and $6
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:15 anchor=null attributes={} literal="Price $5 and $6" children=0
+````````````````````````````````
+
+The LaTeX delimiters.
+
+```````````````````````````````` example core
+\\(x\\) and
+
+\\[
+y
+\\]
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=2
+│   ├── Formula scope=1:1..1:7 anchor=null attributes={} mode=embedded literal="x" children=0
+│   └── Text scope=1:8..1:11 anchor=null attributes={} literal=" and" children=0
+└── FormulaBlock scope=3:1..5:3 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Formulas
+\\(x\\) and
+
+\\[
+y
+\\]
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:11 anchor=null attributes={} literal="\\(x\\) and" children=0
+└── Paragraph scope=3:1..5:3 anchor=null attributes={} children=5
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="\\[" children=0
+    ├── SoftBreak scope=3:4..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="y" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:3 anchor=null attributes={} literal="\\]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Formulas
+\\(x\\) and
+
+\\[
+y
+\\]
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=2
+│   ├── Formula scope=1:1..1:7 anchor=null attributes={} mode=embedded literal="x" children=0
+│   └── Text scope=1:8..1:11 anchor=null attributes={} literal=" and" children=0
+└── FormulaBlock scope=3:1..5:3 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+\\(x\\) and
+
+\\[
+y
+\\]
+.
+Document scope=1:1..5:3 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:11 anchor=null attributes={} literal="\\(x\\) and" children=0
+└── Paragraph scope=3:1..5:3 anchor=null attributes={} children=5
+    ├── Text scope=3:1..3:3 anchor=null attributes={} literal="\\[" children=0
+    ├── SoftBreak scope=3:4..4:0 anchor=null attributes={} children=0
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="y" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:3 anchor=null attributes={} literal="\\]" children=0
+````````````````````````````````
+
+A formula block that does not close.
+
+```````````````````````````````` example core
+$$
+open
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── FormulaBlock scope=1:1..2:4 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Formulas
+$$
+open
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:4 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="$$" children=0
+    ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:4 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Formulas
+$$
+open
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── FormulaBlock scope=1:1..2:4 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+$$
+open
+.
+Document scope=1:1..2:4 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:4 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="$$" children=0
+    ├── SoftBreak scope=1:3..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:4 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+Markers inside a formula are not formatting.
+
+```````````````````````````````` example core
+$a*b*c$ and *d*
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Formula scope=1:1..1:7 anchor=null attributes={} mode=embedded literal="a*b*c" children=0
+    ├── Text scope=1:8..1:12 anchor=null attributes={} literal=" and " children=0
+    └── Emphasis scope=1:13..1:15 anchor=null attributes={} children=1
+        └── Text scope=1:14..1:14 anchor=null attributes={} literal="d" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Formulas
+$a*b*c$ and *d*
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="$a" children=0
+    ├── Emphasis scope=1:3..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:4 anchor=null attributes={} literal="b" children=0
+    ├── Text scope=1:6..1:12 anchor=null attributes={} literal="c$ and " children=0
+    └── Emphasis scope=1:13..1:15 anchor=null attributes={} children=1
+        └── Text scope=1:14..1:14 anchor=null attributes={} literal="d" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Formulas
+$a*b*c$ and *d*
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Formula scope=1:1..1:7 anchor=null attributes={} mode=embedded literal="a*b*c" children=0
+    ├── Text scope=1:8..1:12 anchor=null attributes={} literal=" and " children=0
+    └── Emphasis scope=1:13..1:15 anchor=null attributes={} children=1
+        └── Text scope=1:14..1:14 anchor=null attributes={} literal="d" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+$a*b*c$ and *d*
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="$a" children=0
+    ├── Emphasis scope=1:3..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:4 anchor=null attributes={} literal="b" children=0
+    ├── Text scope=1:6..1:12 anchor=null attributes={} literal="c$ and " children=0
+    └── Emphasis scope=1:13..1:15 anchor=null attributes={} children=1
+        └── Text scope=1:14..1:14 anchor=null attributes={} literal="d" children=0
+````````````````````````````````

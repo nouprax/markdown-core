@@ -13,6 +13,42 @@ export interface NativeExports extends WebAssembly.Exports {
     markdown_core_session_edit(session: number, baseRevision: bigint, edits: number, length: number): number;
     markdown_core_session_document(session: number): number;
     markdown_core_session_text(session: number): number;
+    /** Writes the session to the `u32` at `outSession` and returns 0, or
+     * writes 0 there and returns a failure message. */
+    markdown_core_session_open_with_profile(
+        source: number,
+        length: number,
+        unit: number,
+        base: number,
+        enable: number,
+        enableCount: number,
+        disable: number,
+        disableCount: number,
+        outSession: number
+    ): number;
+    markdown_core_session_set_profile(
+        session: number,
+        baseRevision: bigint,
+        base: number,
+        enable: number,
+        enableCount: number,
+        disable: number,
+        disableCount: number
+    ): number;
+    markdown_core_session_snapshot(session: number): number;
+    markdown_core_snapshot_close(held: number): void;
+    markdown_core_snapshot_revision(held: number): bigint;
+    markdown_core_snapshot_document(held: number): number;
+    markdown_core_snapshot_text(held: number): number;
+    markdown_core_snapshot_tile_count(held: number): number;
+    markdown_core_snapshot_tile_at(held: number, offset: number): number;
+    markdown_core_snapshot_tile_of(held: number, owner: bigint): number;
+    markdown_core_snapshot_tile_tokens(held: number, tile: number): number;
+    markdown_core_snapshot_tile_nodes(held: number, tile: number): number;
+    markdown_core_snapshot_tile_tokens_in(held: number, tile: number, start: number, end: number): number;
+    markdown_core_snapshot_tile_nodes_in(held: number, tile: number, start: number, end: number): number;
+    markdown_core_snapshot_partner_of(held: number, tile: number, token: number): bigint;
+    markdown_core_snapshot_container_bounds(held: number, tile: number, depth: number): bigint;
 }
 
 const wasmURL = new URL("../markdown-core.wasm", import.meta.url);

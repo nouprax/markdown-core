@@ -1,5 +1,7 @@
 package com.nouprax.markdown.core
 
+import kotlin.jvm.JvmOverloads
+
 /** Why a call of the library failed. */
 public enum class ErrorCode {
     /** The engine could not allocate, or the input exceeds a capacity: the 1 GiB source limit or an array's. */
@@ -17,8 +19,35 @@ public enum class ErrorCode {
     /** Edits in a single [Session.applyEdits] batch overlap or violate boundary ordering. */
     INVALID_EDIT,
 
-    /** An operation was called on a [Session] after [Session.close]. */
+    /** An operation was called on a [Session] after [Session.close], or on a [Snapshot] after [Snapshot.close]. */
     SESSION_CLOSED,
+
+    /** A [Profile] was refused; the exception's [MarkdownCoreException.refusal] says why. */
+    INVALID_PROFILE,
+}
+
+/** Why a [Profile] was refused. */
+public sealed interface ProfileRefusal {
+    /** [feature] is enabled and [absent], which it requires, is not. */
+    public data class AbsentFeature(
+        public val feature: Feature,
+        public val absent: Feature,
+    ) : ProfileRefusal
+
+    /** [feature] is both enabled and disabled. */
+    public data class ContradictedFeature(
+        public val feature: Feature,
+    ) : ProfileRefusal
+
+    /** No feature has [code]. */
+    public data class UnknownFeature(
+        public val code: Int,
+    ) : ProfileRefusal
+
+    /** No base has [code]. */
+    public data class UnknownBase(
+        public val code: Int,
+    ) : ProfileRefusal
 }
 
 /**
@@ -26,6 +55,10 @@ public enum class ErrorCode {
  * reading memory it does not own fails with this and its [code], and nothing
  * else.
  */
-public class MarkdownCoreException(
-    public val code: ErrorCode,
-) : RuntimeException(code.name)
+public class MarkdownCoreException
+    @JvmOverloads
+    public constructor(
+        public val code: ErrorCode,
+        /** Why the profile was refused, for [ErrorCode.INVALID_PROFILE]; otherwise `null`. */
+        public val refusal: ProfileRefusal? = null,
+    ) : RuntimeException(code.name)

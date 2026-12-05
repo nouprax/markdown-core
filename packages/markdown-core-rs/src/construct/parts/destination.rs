@@ -128,7 +128,7 @@ fn start(tokenizer: &mut Tokenizer, options: Options) -> State {
             State::Next(StateName::Destination(Step::EnclosedBefore(names)))
         }
         // ASCII control, space, closing paren, but *not* `\0`.
-        None | Some(0x01..=0x1F | b' ' | b')' | 0x7F) => State::Nok,
+        None | Some(0x01..=0x1F | b' ' | b')' | 0x7F) => tokenizer.stop(),
         Some(_) => {
             tokenizer.enter(names.whole);
             tokenizer.enter(names.raw);
@@ -182,7 +182,7 @@ fn enclosed_before(tokenizer: &mut Tokenizer, names: Names) -> State {
 /// ```
 fn enclosed(tokenizer: &mut Tokenizer, names: Names) -> State {
     match tokenizer.current {
-        None | Some(b'\n' | b'<') => State::Nok,
+        None | Some(b'\n' | b'<') => tokenizer.stop(),
         Some(b'>') => {
             tokenizer.exit(Name::Data);
             tokenizer.exit(names.text);
@@ -240,7 +240,7 @@ fn raw(tokenizer: &mut Tokenizer, options: Options, open: usize) -> State {
         tokenizer.current,
         None | Some(0x01..=0x1F | b' ' | b'(' | 0x7F)
     ) {
-        State::Nok
+        tokenizer.stop()
     } else if tokenizer.current == Some(b'\\') {
         tokenizer.consume();
         State::Next(StateName::Destination(Step::RawEscape(options, open)))

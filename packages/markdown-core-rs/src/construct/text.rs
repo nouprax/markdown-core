@@ -39,7 +39,7 @@ use crate::construct::{
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, Tokenizer};
 
 /// Constructs in text, in the order they are tried.
 ///
@@ -142,12 +142,35 @@ pub const CHOICE: Choice = Choice::new(
 ///     ^
 /// ```
 fn before(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer.current.is_none() {
-        tokenizer.register_resolver(ResolveName::Data);
-        tokenizer.register_resolver(ResolveName::Text);
-        State::Ok
-    } else {
-        State::Redo(choice::start(List::Text))
+    // Raw text that the text before left open goes on at the start.
+    let raw = match tokenizer.lex.0 {
+        LexMode::Text => None,
+        LexMode::Code { size } => Some(StateName::RawText(raw_text::Step::Resume { size })),
+        LexMode::Comment => Some(StateName::Comment(comment::Step::Resume)),
+        LexMode::Formula { form } => Some(StateName::Formula(formula::Step::Resume { form })),
+        mode @ (LexMode::HtmlComment | LexMode::Cdata | LexMode::Instruction) => {
+            Some(StateName::HtmlText(html_text::Step::Resume { mode }))
+        }
+    }
+    .filter(|_| tokenizer.events.is_empty());
+    match (tokenizer.current, raw) {
+        (None, raw) => {
+            if raw.is_some() {
+                tokenizer.lex.1 = tokenizer.lex.0;
+            }
+            // A text of a paragraph tells what it holds, brackets or none.
+            if tokenizer.brackets.tells {
+                tokenizer.register_resolver_before(ResolveName::Label);
+            }
+            tokenizer.register_resolver(ResolveName::Data);
+            tokenizer.register_resolver(ResolveName::Text);
+            State::Ok
+        }
+        (Some(_), Some(step)) => {
+            tokenizer.attempt(State::Next(StateName::Text(Step::Before)), State::Nok);
+            State::Redo(step)
+        }
+        (Some(_), None) => State::Redo(choice::start(List::Text)),
     }
 }
 
@@ -194,5 +217,153 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Before => before(tokenizer),
         Step::BeforeData => before_data(tokenizer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::event::{Kind, Name, Sort};
+    use crate::parser::parse;
+
+    /// The leaves of the events of `source`: where each starts and ends,
+    /// and its name.
+    fn leaves(source: &str) -> Vec<(usize, usize, Name)> {
+        let (events, _) = parse(source);
+        let mut list = vec![];
+        for pair in events.windows(2) {
+            if pair[0].kind == Kind::Enter
+                && pair[1].kind == Kind::Exit
+                && pair[0].name == pair[1].name
+                && pair[0].point.index < pair[1].point.index
+            {
+                list.push((pair[0].point.index, pair[1].point.index, pair[0].name));
+            }
+        }
+        list
+    }
+
+    /// The markers of `source` that are text, and what each could have been.
+    fn marks(source: &str) -> Vec<(&str, Sort)> {
+        leaves(source)
+            .into_iter()
+            .filter(|leaf| {
+                matches!(
+                    leaf.2.sort(),
+                    Sort::Literal
+                        | Sort::Unclosed
+                        | Sort::UnclosedInner
+                        | Sort::Unmatched
+                        | Sort::UnresolvedOpen
+                        | Sort::UnresolvedClose
+                )
+            })
+            .map(|leaf| (&source[leaf.0..leaf.1], leaf.2.sort()))
+            .collect()
+    }
+
+    /// Each byte is in one leaf event, and each leaf has the sort of a leaf:
+    /// checked on the input of every shared fixture.
+    #[test]
+    fn leaves_partition_the_source() {
+        let inputs = crate::samples::inputs();
+        assert!(inputs.len() > 4000, "expected the fixtures");
+        for source in &inputs {
+            let mut at = 0;
+            for (start, end, name) in leaves(source) {
+                assert_eq!(start, at, "a leaf at {at} of {source:?}");
+                assert!(
+                    !matches!(name.sort(), Sort::Whole | Sort::Part),
+                    "{name:?} is a leaf at {at} of {source:?}"
+                );
+                at = end;
+            }
+            assert_eq!(at, source.len(), "the end of {source:?}");
+        }
+    }
+
+    #[test]
+    fn markers_tell_their_state() {
+        use Sort::{Literal, Unclosed, UnclosedInner, Unmatched, UnresolvedClose, UnresolvedOpen};
+        let cases: &[(&str, &[(&str, Sort)])] = &[
+            // The end of the text stopped the construct.
+            ("a **b", &[("**", Unclosed)]),
+            ("a ~~b", &[("~~", Unclosed)]),
+            ("a ==b", &[("==", Unclosed)]),
+            ("a `x", &[("`", Unclosed)]),
+            ("a `` `x`", &[("``", Unclosed)]),
+            ("a $x", &[("$", Unclosed)]),
+            ("a %%x", &[("%%", Unclosed)]),
+            ("a <https://x", &[("<", Unclosed)]),
+            ("a <b c", &[("<", Unclosed)]),
+            ("a &amp", &[("&", Unclosed)]),
+            ("a [l", &[("[", Unclosed)]),
+            ("a ![l", &[("![", Unclosed)]),
+            ("a ^[n", &[("^[", Unclosed)]),
+            ("a [^n", &[("[", Unclosed), ("^", Unclosed)]),
+            ("a [[x", &[("[", Unclosed), ("[", Unclosed)]),
+            ("a [l](u", &[("[", Unclosed), ("](", UnclosedInner)]),
+            ("a ![l](u", &[("![", Unclosed), ("](", UnclosedInner)]),
+            (
+                "a [l](u \"t",
+                &[
+                    ("[", Unclosed),
+                    ("](", UnclosedInner),
+                    ("\"", UnclosedInner),
+                ],
+            ),
+            (
+                "a [x][r",
+                &[("[", Unclosed), ("]", UnclosedInner), ("[", Unclosed)],
+            ),
+            ("a [x]{.c", &[("[", Unclosed), ("]{", UnclosedInner)]),
+            // A closer with no partner.
+            ("b** c", &[("**", Unmatched)]),
+            ("**a** b**", &[("**", Unmatched)]),
+            ("a ] b", &[("]", Unmatched)]),
+            // Balanced brackets that resolve to nothing.
+            ("a [l]", &[("[", UnresolvedOpen), ("]", UnresolvedClose)]),
+            ("a [l] b", &[("[", UnresolvedOpen), ("]", UnresolvedClose)]),
+            // A byte refused the construct: the last one counts as an
+            // earlier one does.
+            (
+                "[x](u \"t\"x",
+                &[
+                    ("[", UnresolvedOpen),
+                    ("]", UnresolvedClose),
+                    ("(", Literal),
+                    ("\"", Literal),
+                    ("\"", Literal),
+                ],
+            ),
+            (
+                "[x](u v) w",
+                &[
+                    ("[", UnresolvedOpen),
+                    ("]", UnresolvedClose),
+                    ("(", Literal),
+                ],
+            ),
+            ("a ** b", &[("**", Literal)]),
+            ("a \\* b", &[("*", Literal)]),
+            ("a < b", &[("<", Literal)]),
+            ("AT&T b", &[("&", Literal)]),
+            ("a ` b\n\nc", &[("`", Unclosed)]),
+            ("x_y_", &[("_", Literal), ("_", Unmatched)]),
+            // What formed has no marker that is text.
+            ("a **b** `c` [l](u) <https://x> $x$ &amp;", &[]),
+            ("a *b* *c", &[("*", Unclosed)]),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(&marks(source), expected, "{source:?}");
+        }
+    }
+
+    /// A second opener in text a scan found barren misses as the first did.
+    #[test]
+    fn scans_keep_their_miss() {
+        assert_eq!(
+            marks("a $x b $z"),
+            [("$", Sort::Unclosed), ("$", Sort::Unclosed)]
+        );
     }
 }

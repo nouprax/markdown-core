@@ -47,7 +47,8 @@ pub const STARTS: Starts = Starts::Bytes(b":");
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
     // A run of colons stays whole.
-    if tokenizer.current != Some(b':') || tokenizer.previous == Some(b':') {
+    let next = tokenizer.parse_state.bytes.get(tokenizer.point.index + 1);
+    if tokenizer.current != Some(b':') || tokenizer.previous == Some(b':') || next == Some(&b':') {
         return State::Nok;
     }
     tokenizer.enter(Name::DirectiveText);
@@ -68,6 +69,16 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///         ^
 /// ```
 fn name_after(tokenizer: &mut Tokenizer) -> State {
+    // With a name after it, the `:` is a whole opener.
+    if let Some(start) = tokenizer
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.name == Name::DirectiveText)
+        .map(|event| event.point.index)
+    {
+        tokenizer.opened_as(start, start + 1);
+    }
     match tokenizer.current {
         Some(b'[') => {
             tokenizer.attempt(
@@ -91,7 +102,7 @@ fn name_after(tokenizer: &mut Tokenizer) -> State {
                 line: false,
             }))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 

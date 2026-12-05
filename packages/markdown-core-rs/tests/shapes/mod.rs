@@ -1,0 +1,403 @@
+//! The adversarial document shapes of the editor gates
+//! (`docs/architecture/editor-integration.md` §7): the sublinear example
+//! measures them, and the tests of local edits run over them.
+
+use markdown_core::session::Edit;
+
+pub type Case = (&'static str, usize, fn(usize) -> (String, Edit));
+
+/// The adversarial shapes: each builds a document of a size, and the edit
+/// of its middle.
+pub const CASES: &[Case] = &[
+    ("paragraphs", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!(
+                "Paragraph {idx:05} holds plain deterministic text."
+            ));
+        }
+        let needle = format!("Paragraph {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle paragraph");
+        (doc, Edit::replace(pos, pos + 15, "Paragraph XXXXX"))
+    }),
+    ("rule-first", 1_000, |n| {
+        // A first line of `---` that nothing closes is a rule, and stays
+        // one whatever is edited under it.
+        let mut doc = String::with_capacity(n * 48 + 8);
+        doc.push_str("---\n");
+        for idx in 0..n {
+            doc.push_str(&format!(
+                "\nParagraph {idx:05} holds plain deterministic text.\n"
+            ));
+        }
+        let needle = format!("Paragraph {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle paragraph");
+        (doc, Edit::replace(pos, pos + 15, "Paragraph XXXXX"))
+    }),
+    ("tight-list", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 36);
+        for idx in 0..n {
+            doc.push_str(&format!("- Tight list item {idx:05} text.\n"));
+        }
+        let needle = format!("item {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle item");
+        (doc, Edit::replace(pos, pos + 10, "item XXXXX"))
+    }),
+    ("nested-list", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 72);
+        for idx in 0..n {
+            doc.push_str(&format!(
+                "- Outer item {idx:05}\n  - Nested sub a {idx:05}\n  - Nested sub b {idx:05}\n"
+            ));
+        }
+        let needle = format!("Outer item {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle outer item");
+        (doc, Edit::replace(pos, pos + 16, "Outer item XXXXX"))
+    }),
+    ("nested-list-tight-flip", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 72);
+        for idx in 0..n {
+            doc.push_str(&format!(
+                "- Outer item {idx:05}\n  - Nested sub a {idx:05}\n  - Nested sub b {idx:05}\n"
+            ));
+        }
+        let needle = format!("  - Nested sub b {:05}\n", n / 2);
+        let pos = doc.find(&needle).expect("expected middle nested sub item");
+        let end = pos + needle.len();
+        (
+            doc,
+            Edit::insert(end, "\n  extra block inside outer item\n"),
+        )
+    }),
+    ("deep-nested-list", 800, |n| {
+        let mut doc = String::with_capacity(n * 96);
+        for idx in 0..n {
+            doc.push_str(&format!(
+                "- L0 {idx:05}\n  - L1 {idx:05}\n    - L2 {idx:05}\n      - L3 {idx:05}\n"
+            ));
+        }
+        let needle = format!("L3 {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected deep item");
+        (doc, Edit::replace(pos, pos + 8, "L3 XXXXX"))
+    }),
+    ("table-rows", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32 + 32);
+        doc.push_str("| Key | Value | Note |\n| :- | -: | :-: |\n");
+        for idx in 0..n {
+            doc.push_str(&format!("| k{idx:05} | {idx:05} | row |\n"));
+        }
+        let needle = format!("| k{:05} |", n / 2);
+        let pos = doc.find(&needle).expect("expected middle row");
+        (doc, Edit::replace(pos, pos + 10, "| kXXXXX |"))
+    }),
+    ("table-align-flip", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        let head = "| Key | Value |\n| :- | -: |\n";
+        doc.push_str(head);
+        for idx in 0..n {
+            doc.push_str(&format!("| k{idx:05} | v{idx:05} |\n"));
+        }
+        let pos = doc.find("| :- | -: |").expect("expected delimiter row");
+        (doc, Edit::replace(pos, pos + 11, "| -: | :- |"))
+    }),
+    ("callout-table", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32 + 64);
+        doc.push_str("> [!NOTE] Table Callout\n> | Col A | Col B |\n> | - | - |\n");
+        for idx in 0..n {
+            doc.push_str(&format!("> | a{idx:05} | b{idx:05} |\n"));
+        }
+        let needle = format!("a{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected callout table cell");
+        (doc, Edit::replace(pos, pos + 6, "aXXXXX"))
+    }),
+    ("fenced-code", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        doc.push_str("```rust\n");
+        for idx in 0..n {
+            doc.push_str(&format!("let item_{idx:05} = {idx};\n"));
+        }
+        doc.push_str("```\n");
+        let needle = format!("item_{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle code line");
+        (doc, Edit::replace(pos, pos + 10, "item_XXXXX"))
+    }),
+    ("list-fenced-code", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32 + 64);
+        doc.push_str("- ```rust\n");
+        for idx in 0..n {
+            doc.push_str(&format!("  let slot_{idx:05} = {idx};\n"));
+        }
+        doc.push_str("  ```\n- Tail sibling item\n");
+        let needle = format!("slot_{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected list code line");
+        (doc, Edit::replace(pos, pos + 10, "slot_XXXXX"))
+    }),
+    ("callout-blocks", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 32);
+        doc.push_str("> [!NOTE] Callout\n");
+        for idx in 0..n {
+            doc.push_str(&format!(">\n> Callout block {idx:05} text.\n"));
+        }
+        let needle = format!("block {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle callout block");
+        (doc, Edit::replace(pos, pos + 11, "block XXXXX"))
+    }),
+    ("directive-blocks", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 42 + 24);
+        doc.push_str(":::note\n");
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push('\n');
+            }
+            doc.push_str(&format!("Directive block {idx:05} text.\n"));
+        }
+        doc.push_str(":::\n");
+        let needle = format!("block {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle directive block");
+        (doc, Edit::replace(pos, pos + 11, "block XXXXX"))
+    }),
+    ("footnote-blocks", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 32);
+        doc.push_str("Lead [^fn].\n\n[^fn]: Footnote block 00000\n");
+        for idx in 1..n {
+            doc.push_str(&format!("\n    Footnote block {idx:05}\n"));
+        }
+        let needle = format!("block {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle footnote block");
+        (doc, Edit::replace(pos, pos + 11, "block XXXXX"))
+    }),
+    ("definition-blocks", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 32);
+        doc.push_str("Term\n:   Definition block 00000\n");
+        for idx in 1..n {
+            doc.push_str(&format!("\n    Definition block {idx:05}\n"));
+        }
+        let needle = format!("block {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle definition block");
+        (doc, Edit::replace(pos, pos + 11, "block XXXXX"))
+    }),
+    ("definition-list", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            doc.push_str(&format!("Term {idx:05}\n: Definition of term {idx:05}\n\n"));
+        }
+        let needle = format!("of term {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle definition");
+        (doc, Edit::replace(pos, pos + 13, "of term XXXXX"))
+    }),
+    ("definition-bodies", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 8);
+        doc.push_str("Term\n");
+        for idx in 0..n {
+            doc.push_str(&format!(": Definition number {idx:05}\n"));
+        }
+        let needle = format!("number {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle definition");
+        (doc, Edit::replace(pos, pos + 12, "number XXXXX"))
+    }),
+    ("remote-reference", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 42 + 64);
+        doc.push_str("Consumer [shared-id] at top.\n\n");
+        for idx in 0..n {
+            doc.push_str(&format!("Filler block {idx:05} without links.\n\n"));
+        }
+        let tail = "[shared-id]: /url-one\n";
+        let pos = doc.len() + 13;
+        doc.push_str(tail);
+        (doc, Edit::replace(pos, pos + 8, "/url-two"))
+    }),
+    ("ten-dependents", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 42 + 64);
+        for idx in 0..n {
+            if idx % (n / 10) == 0 {
+                doc.push_str(&format!("Host block {idx:05} names [shared-id] here.\n\n"));
+            } else {
+                doc.push_str(&format!("Filler block {idx:05} without links.\n\n"));
+            }
+        }
+        let pos = doc.len();
+        (doc, Edit::insert(pos, "[shared-id]: /url-one\n"))
+    }),
+    ("cjk-paragraphs", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 64);
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!("段落 {idx:05} 包含**确定**的中文文本。"));
+        }
+        let needle = format!("段落 {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle paragraph");
+        (doc, Edit::replace(pos + 7, pos + 12, "XXXXX"))
+    }),
+    ("formula-block", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        doc.push_str("$$\n");
+        for idx in 0..n {
+            doc.push_str(&format!("x_{{{idx:05}}} + {idx} \\\\\n"));
+        }
+        doc.push_str("$$\n");
+        let needle = format!("x_{{{:05}}}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle formula line");
+        (doc, Edit::replace(pos + 3, pos + 8, "XXXXX"))
+    }),
+    ("long-paragraph", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 40);
+        for idx in 0..n {
+            doc.push_str(&format!("line {idx:05} of one *long* paragraph\n"));
+        }
+        let needle = format!("line {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle line");
+        (doc, Edit::replace(pos, pos + 10, "line XXXXX"))
+    }),
+    ("wide-table", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 24);
+        for row in ["h", "-", "c"] {
+            for idx in 0..n {
+                doc.push_str(&if row == "-" {
+                    "| - ".to_string()
+                } else {
+                    format!("| {row}{idx:05} ")
+                });
+            }
+            doc.push_str("|\n");
+        }
+        let needle = format!("c{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle cell");
+        (doc, Edit::replace(pos, pos + 6, "cXXXXX"))
+    }),
+    ("long-line", 4_000, |n| {
+        one_line(n, "", "word", "\n\nafter\n")
+    }),
+    // A line of pipes that the line after makes no head row of.
+    ("long-line-pipes", 4_000, |n| {
+        one_line(n, "", "| cell", "\n| - | - |\n\nafter\n")
+    }),
+    // A line that the line after makes a heading.
+    ("long-line-heading", 4_000, |n| {
+        one_line(n, "", "word", "\n===\n\nafter\n")
+    }),
+    // A line that is one node of its text from its start to its end.
+    ("long-line-emphasis", 4_000, |n| {
+        one_line(n, "*", "word", "*\n\nafter\n")
+    }),
+    // A line of runs of markers of which the first two are a pair, and
+    // each of the others could end a node and ends none.
+    ("long-line-runs", 4_000, |n| {
+        one_line(n, "*", "x* word", "\n\nafter\n")
+    }),
+];
+
+/// A document of one line that starts with `head`, of `n` numbered parts
+/// that start with `part`, with `tail` after it, and the edit of its
+/// middle part.
+fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 16 + 64);
+    doc.push_str("lead\n\n");
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{part} {idx:05} "));
+    }
+    doc.push_str("end");
+    doc.push_str(tail);
+    let needle = format!("{part} {:05}", n / 2);
+    let pos = doc.find(&needle).expect("expected middle part") + part.len() + 1;
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
+
+/// Edits that cost the size of what they turn into another construct: a
+/// mark that opens raw text, written in one long line before a mark that
+/// closes it, turns what is between the two into raw text, and each tile
+/// of that is read as such (`docs/architecture/editor-integration.md` §9,
+/// risk 1). The gate reports them and does not fail on them.
+pub const OPEN: &[&str] = &[
+    "flip:long-line",
+    "flip:long-line-pipes",
+    "flip:long-line-heading",
+    "flip:long-line-emphasis",
+    "flip:long-line-runs",
+];
+
+/// Shapes whose one edit is not in the text of a block: they are edited
+/// where they say alone, not at the start and the end too.
+pub const FIXED: &[&str] = &[
+    "nested-list-tight-flip",
+    "table-align-flip",
+    "remote-reference",
+    "ten-dependents",
+];
+
+/// Shapes of one long line: where a line is cut turns on what is in it,
+/// so what one edit costs turns on where it is. Such a shape is edited at
+/// `SPREAD_EDITS` places from its start to its end, a transaction each,
+/// and what is held to the limit is what all of them cost.
+pub const SPREAD: &[&str] = &[
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+    "long-line-emphasis",
+    "long-line-runs",
+];
+
+/// Shapes of one line as long as the shape is big: a tile of it is the
+/// line, so it is read a part at a time, and not whole.
+pub const LINES: &[&str] = &[
+    "wide-table",
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+    "long-line-emphasis",
+    "long-line-runs",
+];
+
+/// How much places a shape of one long line is edited at.
+pub const SPREAD_EDITS: usize = 16;
+
+/// The edits of a shape of one long line: each replaces a digit of a
+/// number, from the first of the document to the last.
+pub fn spread(source: &str) -> Vec<Edit> {
+    let bytes = source.as_bytes();
+    let number = |at: &usize| bytes[*at..].iter().take(5).all(u8::is_ascii_digit);
+    let first = (0..bytes.len() - 5)
+        .find(number)
+        .expect("expected a number");
+    let last = (0..bytes.len() - 5)
+        .rev()
+        .find(number)
+        .expect("expected a number");
+    (0..SPREAD_EDITS)
+        .map(|step| {
+            let from = first + (last - first) * step / (SPREAD_EDITS - 1);
+            let at = (from..=last).find(number).expect("expected a number");
+            Edit::replace(at, at + 1, "X")
+        })
+        .collect()
+}
+
+/// Shapes whose one edit changes a field of a container: each tile of the
+/// container is listed, so the edit costs those tiles. What is held to
+/// the limit is the cost of one listed tile.
+pub const LISTED: &[&str] = &["nested-list-tight-flip", "table-align-flip"];
+
+/// What is written, a character a transaction, in a shape (A3.4).
+pub const SCRIPT: &str = "**x** [x](u \"t\") `x`";
+
+/// The shape of 16 edits spread over a document in one transaction.
+pub const BATCH: (&str, usize) = ("batch", 1_000);
+
+/// The edit of `source` at `place`: `middle` is `edit`, and `start` and
+/// `end` replace a digit of the first and the last number of the document.
+pub fn edit_at(source: &str, edit: Edit, place: &str) -> Edit {
+    let bytes = source.as_bytes();
+    let number = |at: usize| bytes[at..].iter().take(5).all(u8::is_ascii_digit);
+    let at = match place {
+        "start" => (0..bytes.len() - 5).find(|at| number(*at)),
+        "end" => (0..bytes.len() - 5).rev().find(|at| number(*at)),
+        _ => return edit,
+    };
+    let at = at.expect("expected a number");
+    Edit::replace(at, at + 1, "X")
+}

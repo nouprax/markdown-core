@@ -1,0 +1,260 @@
+# Callouts
+
+Callouts.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Callouts`
+- `commonmark +Callouts`
+- `commonmark`
+
+A callout with a title.
+
+```````````````````````````````` example core
+> [!note] Title
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant="note" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:15 anchor=null attributes={} literal="Title" children=0
+    └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Callouts
+> [!note] Title
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:15 anchor=null attributes={} literal="[!note] Title" children=0
+        ├── SoftBreak scope=1:16..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Callouts
+> [!note] Title
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant="note" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:15 anchor=null attributes={} literal="Title" children=0
+    └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+> [!note] Title
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:15 anchor=null attributes={} literal="[!note] Title" children=0
+        ├── SoftBreak scope=1:16..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+A folded callout.
+
+```````````````````````````````` example core
+> [!warning]- Folded
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant="warning" collapsed=true children=1
+    ├── Title children=1
+    │   └── Text scope=1:15..1:20 anchor=null attributes={} literal="Folded" children=0
+    └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Callouts
+> [!warning]- Folded
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:20 anchor=null attributes={} literal="[!warning]- Folded" children=0
+        ├── SoftBreak scope=1:21..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Callouts
+> [!warning]- Folded
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant="warning" collapsed=true children=1
+    ├── Title children=1
+    │   └── Text scope=1:15..1:20 anchor=null attributes={} literal="Folded" children=0
+    └── Paragraph scope=2:3..2:6 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+> [!warning]- Folded
+> Body
+.
+Document scope=1:1..2:6 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:6 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:6 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:20 anchor=null attributes={} literal="[!warning]- Folded" children=0
+        ├── SoftBreak scope=1:21..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:6 anchor=null attributes={} literal="Body" children=0
+````````````````````````````````
+
+A callout with no title.
+
+```````````````````````````````` example core
+> [!tip]
+> Only body
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:11 anchor=null attributes={} variant="tip" collapsed=null children=1
+    └── Paragraph scope=2:3..2:11 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:11 anchor=null attributes={} literal="Only body" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Callouts
+> [!tip]
+> Only body
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:11 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:11 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:8 anchor=null attributes={} literal="[!tip]" children=0
+        ├── SoftBreak scope=1:9..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:11 anchor=null attributes={} literal="Only body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Callouts
+> [!tip]
+> Only body
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:11 anchor=null attributes={} variant="tip" collapsed=null children=1
+    └── Paragraph scope=2:3..2:11 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:11 anchor=null attributes={} literal="Only body" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+> [!tip]
+> Only body
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── Callout scope=1:1..2:11 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..2:11 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:8 anchor=null attributes={} literal="[!tip]" children=0
+        ├── SoftBreak scope=1:9..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:3..2:11 anchor=null attributes={} literal="Only body" children=0
+````````````````````````````````
+
+A callout in a callout.
+
+```````````````````````````````` example core
+> [!note] Outer
+> > [!info] Inner
+> > x
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:5 anchor=null attributes={} variant="note" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:15 anchor=null attributes={} literal="Outer" children=0
+    └── Callout scope=2:3..3:5 anchor=null attributes={} variant="info" collapsed=null children=1
+        ├── Title children=1
+        │   └── Text scope=2:13..2:17 anchor=null attributes={} literal="Inner" children=0
+        └── Paragraph scope=3:5..3:5 anchor=null attributes={} children=1
+            └── Text scope=3:5..3:5 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Callouts
+> [!note] Outer
+> > [!info] Inner
+> > x
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:5 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Paragraph scope=1:3..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:15 anchor=null attributes={} literal="[!note] Outer" children=0
+    └── Callout scope=2:3..3:5 anchor=null attributes={} variant=null collapsed=null children=1
+        └── Paragraph scope=2:5..3:5 anchor=null attributes={} children=3
+            ├── Text scope=2:5..2:17 anchor=null attributes={} literal="[!info] Inner" children=0
+            ├── SoftBreak scope=2:18..3:0 anchor=null attributes={} children=0
+            └── Text scope=3:5..3:5 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Callouts
+> [!note] Outer
+> > [!info] Inner
+> > x
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:5 anchor=null attributes={} variant="note" collapsed=null children=1
+    ├── Title children=1
+    │   └── Text scope=1:11..1:15 anchor=null attributes={} literal="Outer" children=0
+    └── Callout scope=2:3..3:5 anchor=null attributes={} variant="info" collapsed=null children=1
+        ├── Title children=1
+        │   └── Text scope=2:13..2:17 anchor=null attributes={} literal="Inner" children=0
+        └── Paragraph scope=3:5..3:5 anchor=null attributes={} children=1
+            └── Text scope=3:5..3:5 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+> [!note] Outer
+> > [!info] Inner
+> > x
+.
+Document scope=1:1..3:5 anchor=null attributes={} children=1
+└── Callout scope=1:1..3:5 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Paragraph scope=1:3..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:15 anchor=null attributes={} literal="[!note] Outer" children=0
+    └── Callout scope=2:3..3:5 anchor=null attributes={} variant=null collapsed=null children=1
+        └── Paragraph scope=2:5..3:5 anchor=null attributes={} children=3
+            ├── Text scope=2:5..2:17 anchor=null attributes={} literal="[!info] Inner" children=0
+            ├── SoftBreak scope=2:18..3:0 anchor=null attributes={} children=0
+            └── Text scope=3:5..3:5 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+A block quote is one under each profile.
+
+```````````````````````````````` example core
+> plain quote
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:13 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:13 anchor=null attributes={} literal="plain quote" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Callouts
+> plain quote
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:13 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:13 anchor=null attributes={} literal="plain quote" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Callouts
+> plain quote
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:13 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:13 anchor=null attributes={} literal="plain quote" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+> plain quote
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Callout scope=1:1..1:13 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=1:3..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:13 anchor=null attributes={} literal="plain quote" children=0
+````````````````````````````````

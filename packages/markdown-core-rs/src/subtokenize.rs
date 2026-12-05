@@ -17,8 +17,8 @@
 //! whole document needs to be parsed up to the level of definitions, before
 //! any level that can include references can be parsed.
 
-use crate::construct::{content, string, text};
-use crate::event::{Content, Event, Kind, VOID_EVENTS};
+use crate::construct::{content, paragraph, string, text};
+use crate::event::{Content, Event, Kind, Name, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{Definitions, Tokenizer};
@@ -28,6 +28,10 @@ use crate::util::edit_map::EditMap;
 pub struct Subresult {
     pub done: bool,
     pub definitions: Definitions,
+    /// Whether content was read that has no paragraph, or whose paragraph
+    /// starts where a definition ran out of input: more lines of that
+    /// content could be read otherwise.
+    pub unsettled: bool,
 }
 
 /// Link two [`Event`][]s.
@@ -78,11 +82,23 @@ pub fn subtokenize(
     parse_state: &ParseState,
     filter: Option<&Content>,
 ) -> Subresult {
+    subtokenize_cut(events, parse_state, filter, None)
+}
+
+/// [`subtokenize`], of events that a tile cut at `cut` in a line: content
+/// that ends there goes on after it.
+pub fn subtokenize_cut(
+    events: &mut Vec<Event>,
+    parse_state: &ParseState,
+    filter: Option<&Content>,
+    cut: Option<usize>,
+) -> Subresult {
     let mut map = EditMap::new();
     let mut index = 0;
     let mut value = Subresult {
         done: true,
         definitions: Definitions::default(),
+        unsettled: false,
     };
     let mut acc = (0, 0);
 
@@ -100,13 +116,16 @@ pub fn subtokenize(
                 // Subtokenizer.
                 let mut tokenizer = Tokenizer::new(event.point.clone(), parse_state);
                 tokenizer.cell = link.content == Content::Cell;
+                tokenizer.seams.1 = cut.is_some_and(|cut| chain_end(events, index) == cut);
                 debug_assert!(
                     !matches!(link.content, Content::Flow),
                     "cannot use flow as subcontent yet"
                 );
                 // Substate.
+                let whole = link.content == Content::Content;
                 let mut state = State::Next(match link.content {
                     Content::Content => StateName::Content(content::Step::DefinitionBefore),
+                    Content::Prose => StateName::Paragraph(paragraph::Step::Start),
                     Content::String => StateName::String(string::Step::Start),
                     _ => StateName::Text(text::Step::Before),
                 });
@@ -116,6 +135,13 @@ pub fn subtokenize(
                 let mut result = tokenizer.flush(state, true);
                 value.definitions.append(&mut result.definitions);
                 value.done = false;
+                value.unsettled |= result.unsettled
+                    || (whole
+                        && (tokenizer.ends.offers != 0
+                            || !tokenizer
+                                .events
+                                .iter()
+                                .any(|event| event.name == Name::Paragraph)));
 
                 acc = divide_events(&mut map, events, index, &mut tokenizer.events, acc);
             }
@@ -127,6 +153,15 @@ pub fn subtokenize(
     map.consume(events);
 
     value
+}
+
+/// Where the last of the chunks linked from the one at `index` ends.
+fn chain_end(events: &[Event], index: usize) -> usize {
+    let mut last = index;
+    while let Some(next) = events[last].link.as_ref().and_then(|link| link.next) {
+        last = next;
+    }
+    events[last + 1].point.index
 }
 
 /// Pass the chunks linked from the one at `index` in `events`, in order, to

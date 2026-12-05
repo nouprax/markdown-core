@@ -20,6 +20,9 @@ public enum ErrorCode: Sendable, Hashable {
     case invalidEdit
     /// An operation was called on a closed ``Session``.
     case sessionClosed
+    /// A ``Session`` was given a ``Profile`` it refuses; the error's
+    /// ``MarkdownCoreError/refusal`` says why.
+    case invalidProfile
 }
 
 /// The library's one error: a call that cannot answer without crashing or
@@ -28,6 +31,14 @@ public enum ErrorCode: Sendable, Hashable {
 public struct MarkdownCoreError: Error, Sendable, Hashable {
     /// Which failure it was.
     public let code: ErrorCode
+    /// Why the profile was refused, for ``ErrorCode/invalidProfile``;
+    /// otherwise `nil`.
+    public let refusal: ProfileRefusal?
+
+    init(code: ErrorCode, refusal: ProfileRefusal? = nil) {
+        self.code = code
+        self.refusal = refusal
+    }
 }
 
 /// The immutable semantic root returned by a parse.

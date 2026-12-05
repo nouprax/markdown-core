@@ -10,14 +10,15 @@
 //! * [GFM: Footnote definition][crate::construct::footnote_definition]
 
 use crate::construct::{
-    block_quote, definition_body, directive_container, flow, footnote_definition, frontmatter,
-    list_item,
+    block_quote, definition_body, directive_container, flow, footnote_definition, formula,
+    frontmatter, list_item, raw_flow, table,
 };
-use crate::event::{Content, Event, Kind, Link, Name};
+use crate::event::{Content, Event, Kind, Link, Name, Point};
+use crate::parser::ParseState;
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, Subresult};
-use crate::tokenizer::{Container, ContainerState, Resume, Tokenizer};
+use crate::tokenizer::{Container, ContainerState, FlowState, LinePos, Resume, RowSort, Tokenizer};
 use crate::util::skip;
 
 /// Containers, in the order a new one is tried.
@@ -129,33 +130,107 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     State::Redo(StateName::Document(Step::BeforeFrontmatter))
 }
 
-/// Prepare a tile tokenizer at `at_doc_start` with optional resumed `flow`.
+/// Prepare a tile tokenizer with optional resumed `flow`; `front` is
+/// whether the tile is the frontmatter the text opens and closes, and
+/// `pos` where in its line the tile starts.
 pub fn prepare_tile(
     tokenizer: &mut Tokenizer,
-    at_doc_start: bool,
-    flow: crate::tokenizer::FlowState,
+    front: bool,
+    flow: FlowState,
+    pos: LinePos,
 ) -> State {
     let mut child = Box::new(Tokenizer::new(
         tokenizer.point.clone(),
         tokenizer.parse_state,
     ));
     child.flow = flow;
-    if let crate::tokenizer::FlowState::Fence(fence) = flow {
+    // Content is open where the tile starts: a line goes on with it, as a
+    // lax line does, or interrupts it.
+    if flow == FlowState::Paragraph {
+        child.interrupt = true;
+        tokenizer.document.open = true;
+        // The tile starts in a line of it: that line goes on.
+        if pos == LinePos::MidLine {
+            tokenizer.document.state = Some(State::Next(StateName::Flow(
+                crate::construct::flow::Step::BeforeContent,
+            )));
+        }
+    }
+    if let FlowState::Fence(fence) = flow {
         child.concrete = true;
-        tokenizer.document.state = Some(State::Next(StateName::RawFlow(
-            crate::construct::raw_flow::Step::ResumeLine { fence },
-        )));
+        // The tile starts in a line of the block, or with one.
+        let mid = pos == LinePos::MidLine;
+        tokenizer.document.state = Some(State::Next(match formula::Form::of(fence) {
+            Some(form) if mid => StateName::Formula(formula::Step::FlowResumeChunk { form }),
+            Some(form) => StateName::Formula(formula::Step::FlowResume { form }),
+            None if mid => StateName::RawFlow(raw_flow::Step::ResumeChunk { fence }),
+            None => StateName::RawFlow(raw_flow::Step::ResumeLine { fence }),
+        }));
+    }
+    if let FlowState::TableRow { sort, .. } = flow {
+        tokenizer.document.state = Some(State::Next(StateName::Table(table::Step::Resume)));
+        tokenizer.resumed = pos == LinePos::MidLine && sort != RowSort::Rule;
+        // The line of the delimiter row: its containers are read as they
+        // were when the head row before it was.
+        if pos == LinePos::LineStart {
+            child.interrupt = true;
+            tokenizer.document.open = true;
+        }
     }
     tokenizer.document.child = Some(child);
 
-    if !tokenizer.document.stack.is_empty() {
+    if pos == LinePos::MidLine {
+        // The containers of the line went on before the tile.
+        tokenizer.document.continued = tokenizer.document.stack.len();
+        State::Next(StateName::Document(Step::ContainersAfter))
+    } else if !tokenizer.document.stack.is_empty() {
         State::Next(StateName::Document(Step::ContainerOldBefore))
-    } else if at_doc_start {
+    } else if front {
         State::Next(StateName::Document(Step::BeforeFrontmatter))
     } else {
         State::Next(StateName::Document(Step::ContainerNewBefore))
     }
 }
+
+/// A tokenizer that read what continues and what opens containers on the
+/// line at `start`, which ends at `end`, and stopped where the flow of the
+/// line starts. The containers of `stack` are open before the line, and
+/// the flow before it is `open` to a lax line, takes an `interrupt`, or is
+/// `concrete`.
+pub fn lead<'a>(
+    parse_state: &'a ParseState<'a>,
+    start: &Point,
+    stack: &[ContainerState],
+    (open, interrupt, concrete): (bool, bool, bool),
+    end: usize,
+) -> Tokenizer<'a> {
+    let mut scratch = Tokenizer::new(start.clone(), parse_state);
+    let mut child = Tokenizer::new(start.clone(), parse_state);
+    child.interrupt = interrupt;
+    child.concrete = concrete;
+    scratch.document.child = Some(Box::new(child));
+    scratch.document.open = open;
+    scratch.document.exits.push(None);
+    for container in stack {
+        scratch.stack.push(container.kind.name());
+        scratch.document.stack.push(*container);
+    }
+    let mut state = State::Next(StateName::Document(if stack.is_empty() {
+        Step::ContainerNewBefore
+    } else {
+        Step::ContainerOldBefore
+    }));
+    let mut at = start.index;
+    while at < end && scratch.document.data.is_none() {
+        let to = (at + LEAD_STEP).min(end);
+        state = scratch.push((at, 0), (to, 0), state);
+        at = to;
+    }
+    scratch
+}
+
+/// How much bytes of a line [`lead`] reads at a time.
+const LEAD_STEP: usize = 16;
 
 /// At optional frontmatter.
 ///
@@ -385,6 +460,21 @@ fn containers_after(tokenizer: &mut Tokenizer) -> State {
     if child.lazy && tokenizer.document.open {
         child.interrupt = true;
     }
+    // The containers of this line, which a lookahead continues, kept with
+    // the line (an attempt that reverts to it looks ahead from it again): a lax line
+    // that does not continue a paragraph closes the ones that did not
+    // continue.
+    child.ahead.count = if child.lazy {
+        tokenizer.document.continued
+    } else {
+        tokenizer.document.stack.len()
+    };
+    child.ahead.stack.clear();
+    child
+        .ahead
+        .stack
+        .extend_from_slice(&tokenizer.document.stack);
+
     child.define_skip(tokenizer.point.clone());
 
     if tokenizer.current.is_none() {
@@ -445,16 +535,28 @@ pub fn settle_line_end(tokenizer: &mut Tokenizer) -> State {
 
 /// Finalize a cut tile, exiting containers past `keep_stack_len` at the last line
 /// and closing remaining `0..keep_stack_len` containers at the tile end boundary.
+/// A tile that is cut in a line (`pos`) has the flow of that line fed up to
+/// the cut ([`feed_flow`]).
 pub fn finish_cut_tile(
     tokenizer: &mut Tokenizer,
     keep_stack_len: usize,
-    keep_flow_open: bool,
+    (keep_flow_open, runs_on): (bool, bool),
+    pos: LinePos,
 ) -> Subresult {
+    tokenizer.runs_on = runs_on;
+    tokenizer.seams.1 = pos == LinePos::MidLine;
+    if pos == LinePos::MidLine {
+        // The flow of the last line ends where the tile does: what closes
+        // there closes after it.
+        tokenizer.exit(Name::Data);
+        tokenizer.document.exits.push(None);
+    }
     {
         let child = tokenizer.document.child.as_mut().unwrap();
         if !keep_flow_open {
             child.lazy = true;
             child.pierce = true;
+            child.mark_line();
         }
         let state = tokenizer
             .document
@@ -523,7 +625,12 @@ pub fn finish_cut_tile(
             }
         }
         if !kept_exits.is_empty() {
-            tokenizer.document.exits.push(Some(kept_exits));
+            match tokenizer.document.exits.last_mut() {
+                Some(slot) if pos == LinePos::MidLine => {
+                    slot.get_or_insert_with(Vec::new).extend(kept_exits);
+                }
+                _ => tokenizer.document.exits.push(Some(kept_exits)),
+            }
         }
     }
 
@@ -543,7 +650,9 @@ fn flow_end(tokenizer: &mut Tokenizer) -> State {
     flow_end_inner(tokenizer, at_eof)
 }
 
-fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
+/// Feed what the line has of flow so far to the flow tokenizer, which
+/// read up to where it is.
+fn feed(tokenizer: &mut Tokenizer) -> State {
     let child = tokenizer.document.child.as_mut().unwrap();
     let state = tokenizer
         .document
@@ -551,27 +660,24 @@ fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
         .take()
         .unwrap_or(State::Next(StateName::Flow(flow::Step::Start)));
 
-    tokenizer.document.exits.push(None);
-
-    // The containers of this line, which a lookahead continues: a lax line
-    // that does not continue a paragraph closes the ones that did not
-    // continue.
-    let count = if child.lazy {
-        tokenizer.document.continued
-    } else {
-        tokenizer.document.stack.len()
-    };
-    child.ahead.stack.clear();
-    child
-        .ahead
-        .stack
-        .extend_from_slice(&tokenizer.document.stack[..count]);
-
-    let mut state = child.push(
+    child.push(
         (child.point.index, child.point.vs),
         (tokenizer.point.index, tokenizer.point.vs),
         state,
-    );
+    )
+}
+
+/// Feed the flow of the line up to where the tokenizer is, in the line, to
+/// the flow tokenizer: what the flow is in there is then known.
+pub fn feed_flow(tokenizer: &mut Tokenizer) {
+    let state = feed(tokenizer);
+    tokenizer.document.state = Some(state);
+}
+
+fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
+    tokenizer.document.exits.push(None);
+    let mut state = feed(tokenizer);
+    let child = tokenizer.document.child.as_mut().unwrap();
 
     // The last line: the flow ends with it, so what its constructs are is
     // known before the line is taken as lazy or not.
@@ -680,6 +786,7 @@ fn exit_containers(tokenizer: &mut Tokenizer, phase: &Phase) {
     if *phase != Phase::After {
         if *phase == Phase::Prefix {
             child.lazy = true;
+            child.mark_line();
         }
         let state = tokenizer
             .document

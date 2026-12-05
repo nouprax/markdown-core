@@ -9,12 +9,16 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Kind, Mode, Node, Note,
-    Placement, Record, Referent, Status,
+    note_end, Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode,
+    Node, Note, Placement, Record, Referent, Status,
 };
+use crate::construct::formula::Form;
+use crate::construct::html_flow;
+use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
+use crate::session::scope::{Balance, Width};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
-use crate::tokenizer::{Container, FlowState};
+use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
     classes::{normalize_label, whitespace},
@@ -24,6 +28,7 @@ use crate::util::{
 };
 use core::str;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Build the document of `bytes` from its `events`.
 pub fn compile(events: &[Event], bytes: &[u8]) -> Node {
@@ -74,6 +79,9 @@ struct Compiler<'a> {
     source: &'a str,
     at_doc_end: bool,
     custom_tokens: &'a [(usize, usize, String, bool)],
+    /// What the label that ends at each of these places is looked up as:
+    /// one whose start is in the text of a piece before.
+    labels: &'a [(usize, String)],
     has_comments: bool,
     has_formulas: bool,
     /// The index of the exit of each enter event.
@@ -106,11 +114,17 @@ struct Compiler<'a> {
     item_paragraph: Option<usize>,
     /// The anchor that paragraph gives the list item.
     item_anchor: Option<String>,
-    /// How many superscripts and subscripts are around the content being
-    /// compiled, where `\ ` is a non-breaking space.
-    script: usize,
     /// Exit event indices of containers that remain open past a tile cut.
     cut_exits: Vec<bool>,
+    /// Whether the line goes on after the end of the bytes: a tile was cut
+    /// in it, and the whitespace before the cut is content.
+    cut_line: bool,
+    /// Where the raw text starts that goes on from before the input, and
+    /// what it is; and where the raw text starts that goes on after the
+    /// input.
+    shares: (Option<(usize, LexMode)>, Option<usize>),
+    /// Whether the input starts in a line.
+    cut_start: bool,
 }
 
 /// Text read in an inline content list and not yet a node.
@@ -221,6 +235,7 @@ impl<'a> Compiler<'a> {
             source: str::from_utf8(bytes).expect("expected text"),
             at_doc_end,
             custom_tokens,
+            labels: &[],
             has_comments,
             has_formulas,
             exits,
@@ -233,36 +248,34 @@ impl<'a> Compiler<'a> {
             cell: false,
             item_paragraph: None,
             item_anchor: None,
-            script: 0,
             cut_exits: Vec::new(),
+            cut_line: false,
+            shares: (None, None),
+            cut_start: false,
         }
     }
 
     /// Build every block and inline node in the order its token exits,
     /// children before parents, each with the context the tokens around it
-    /// give: whether it is in a table cell's content, and in how many
-    /// superscripts and subscripts, in none past a note.
+    /// give: whether it is in a table cell's content.
     fn build(&mut self) {
         self.build_filtered(&[]);
     }
 
     fn build_filtered(&mut self, skip_enters: &[bool]) {
-        let mut stack: Vec<(usize, bool, usize)> = vec![];
-        let (mut cell, mut script) = (false, 0);
+        let mut stack: Vec<(usize, bool)> = vec![];
+        let mut cell = false;
         for index in 0..self.events.len() {
             if self.events[index].kind == EventKind::Enter {
-                stack.push((index, cell, script));
-                match self.name(index) {
-                    Name::TableCellText => cell = true,
-                    Name::SuperscriptText | Name::SubscriptText => script += 1,
-                    Name::Note => script = 0,
-                    _ => {}
+                stack.push((index, cell));
+                if self.name(index) == Name::TableCellText {
+                    cell = true;
                 }
                 continue;
             }
-            let (enter, outer, scripts) = stack.pop().expect("expected an enter for each exit");
-            (cell, script) = (outer, scripts);
-            (self.cell, self.script) = (cell, script);
+            let (enter, outer) = stack.pop().expect("expected an enter for each exit");
+            cell = outer;
+            self.cell = cell;
             if enter < skip_enters.len() && skip_enters[enter] {
                 continue;
             }
@@ -275,7 +288,7 @@ impl<'a> Compiler<'a> {
                 self.built.insert(enter, node);
             }
         }
-        (self.cell, self.script) = (false, 0);
+        self.cell = false;
     }
 
     fn name(&self, index: usize) -> Name {
@@ -335,9 +348,15 @@ impl<'a> Compiler<'a> {
         self.slice(self.start(index), self.end(index))
     }
 
-    /// The label the token at `index` holds, normalized.
+    /// The label the token at `index` holds, normalized: all of a label
+    /// that starts in the text of a piece before, which the text that
+    /// ends it tells.
     fn label(&self, index: usize) -> String {
-        normalize_label(&label(self.bytes, self.events, index, self.exits[index]))
+        let end = self.end(index);
+        match self.labels.iter().find(|(at, _)| *at == end) {
+            Some((_, id)) => id.clone(),
+            None => normalize_label(&label(self.bytes, self.events, index, self.exits[index])),
+        }
     }
 
     /// The text of the token at `index`, the columns of a tab it starts or
@@ -618,10 +637,11 @@ impl<'a> Compiler<'a> {
                 self.span(self.lead(index), self.stop(index)),
             ),
             Block::HtmlFlow => {
-                let literal = self.literal_lines(index, Name::HtmlFlowData);
-                let kind = match comment_block_literal(&literal) {
-                    Some(inner) if self.has_comments => Kind::Comment {
-                        literal: inner.to_string(),
+                let literal =
+                    self.literal_lines(index, &[Name::HtmlFlowData, Name::HtmlCommentSequence]);
+                let kind = match html_flow::comment(&literal) {
+                    Some((open, close)) if self.has_comments => Kind::Comment {
+                        literal: literal[open.end..close.start].to_string(),
                     },
                     _ => Kind::HtmlBlock { literal },
                 };
@@ -708,9 +728,7 @@ impl<'a> Compiler<'a> {
                     .and_then(|prefix| self.child(prefix, Name::FootnoteDefinitionLabel))
                     .and_then(|label| self.child(label, Name::FootnoteDefinitionLabelText))
                     .map(|string| self.label(string));
-                let (last, content_end) = self.last(index);
-                let end = self.blank_tail(last).unwrap_or(content_end);
-                let runs = Self::whole(self.lead(index), end);
+                let runs = Self::whole(self.lead(index), self.note_end(index));
                 let content = self.block_content(index);
                 Node::new(Kind::Footnote { label, content }, runs)
             }
@@ -811,7 +829,8 @@ impl<'a> Compiler<'a> {
     fn paragraph(&mut self, index: usize) -> Node {
         let start = self.start(index);
         let from = index + 1;
-        let mut content = self.content_range(from, self.exits[index], true);
+        let whole = !(self.cut_line && self.end(index) == self.bytes.len());
+        let mut content = self.content_range(from, self.exits[index], whole);
         let mut anchor = None;
         if let Some(identifier) = self.child(index, Name::BlockIdentifier) {
             let text = self.text(identifier);
@@ -862,14 +881,14 @@ impl<'a> Compiler<'a> {
         (variant, collapsed, title)
     }
 
-    fn literal_lines(&self, index: usize, data: Name) -> String {
+    fn literal_lines(&self, index: usize, data: &[Name]) -> String {
         let mut literal = String::new();
         let mut line = String::new();
         let mut open = false;
         let mut start = None;
         for child in self.inside(index) {
             let name = self.name(child);
-            if name == data {
+            if data.contains(&name) {
                 line.push_str(&self.value(child));
                 open = true;
             } else if name == Name::LineEnding {
@@ -889,7 +908,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn code_block_indented(&self, index: usize) -> Node {
-        let mut literal = self.literal_lines(index, Name::CodeFlowChunk);
+        let mut literal = self.literal_lines(index, &[Name::CodeFlowChunk]);
         // Blank lines at the end are not the code's.
         while literal.ends_with('\n') {
             let body = &literal[..literal.len() - 1];
@@ -1061,12 +1080,15 @@ impl<'a> Compiler<'a> {
                     .push_str(&self.value(child));
             }
         }
-        if finishes {
-            if let Some(text) = line {
+        if let Some(text) = line {
+            if finishes {
                 if !text.is_empty() || (fences < 2 && self.holds_line(index, start)) {
                     literal.push_str(&text);
                     literal.push('\n');
                 }
+            } else if self.cut_line {
+                // The tile ends in the line: the rest of it is after.
+                literal.push_str(&text);
             }
         }
         literal
@@ -1375,6 +1397,22 @@ impl<'a> Compiler<'a> {
     }
 
     fn table_row(&mut self, index: usize, columns: usize) -> Node {
+        let cells = self.row_cells(index, (None, columns), true);
+        let span = self.span(self.lead(index), self.end(index));
+        Node::new(Kind::TableRow { cells }, span)
+    }
+
+    /// The cells that the row at `index` has here, of a table of `columns`
+    /// columns. In a tile that starts in the row, `before` of its cells
+    /// are in tiles before, and the pipe before the tile opens the first
+    /// cell here. The row has no more cells than its table has columns,
+    /// and a row that ends here (`ends`) has as much.
+    fn row_cells(
+        &mut self,
+        index: usize,
+        (before, columns): (Option<usize>, usize),
+        ends: bool,
+    ) -> Vec<Node> {
         let mut cells = vec![];
         for child in self.inside(index) {
             if self.name(child) != Name::TableCell {
@@ -1398,6 +1436,9 @@ impl<'a> Compiler<'a> {
             let mut start = self.start(child);
             let mut end = self.end(child);
             match dividers[..] {
+                // The pipe before the tile opens the cell.
+                [close, ..] if before.is_some() && cells.is_empty() => end = self.start(close),
+                [] if before.is_some() && cells.is_empty() => {}
                 [open, close, ..] => {
                     start = self.end(open);
                     end = self.start(close);
@@ -1414,7 +1455,7 @@ impl<'a> Compiler<'a> {
                 [] => {}
             }
             // A cell no divider opens starts after the whitespace before it.
-            if start == self.start(child) {
+            if start == self.start(child) && !(before.is_some() && cells.is_empty()) {
                 if let Some(&first) = parts.first() {
                     if self.name(first) == Name::SpaceOrTab && end > self.end(first) {
                         start = self.end(first);
@@ -1429,17 +1470,18 @@ impl<'a> Compiler<'a> {
                 self.span(start, end),
             ));
         }
+        let left = columns.saturating_sub(before.unwrap_or(0));
         // A missing cell takes the last byte of its row.
         let end = self.end(index);
         let start = end.saturating_sub(1).max(self.start(index));
-        while cells.len() < columns {
+        while ends && cells.len() < left {
             cells.push(Node::new(
                 Kind::TableCell { content: vec![] },
                 Bounds::new(start, end),
             ));
         }
-        cells.truncate(columns);
-        Node::new(Kind::TableRow { cells }, self.span(self.lead(index), end))
+        cells.truncate(left);
+        cells
     }
 
     // Strings.
@@ -1519,8 +1561,6 @@ impl<'a> Compiler<'a> {
         let mut hard = false;
         let mut line_start = true;
         let mut skip_ending = false;
-        // Where the data event just before ends, if one does.
-        let mut data_end = None;
         for index in self.children(from, to) {
             let name = self.name(index);
             let at_line_start = line_start;
@@ -1529,17 +1569,10 @@ impl<'a> Compiler<'a> {
             line_start = at_line_start
                 && (matches!(name, Name::ContainerIndent | Name::BlockQuotePrefix)
                     || name.role() == Role::Space(Space::Whitespace));
-            let after_data = data_end.take();
             match name.role() {
                 Role::Space(Space::Whitespace) if at_line_start => {}
                 Role::Inline(Inline::Data) | Role::Space(Space::Whitespace) => {
-                    let mut literal = self.value(index);
-                    if self.script > 0 {
-                        self.script_spaces(index, after_data, &mut literal, &mut draft);
-                    }
-                    if name == Name::Data {
-                        data_end = Some(self.end(index));
-                    }
+                    let literal = self.value(index);
                     push_text(
                         &mut draft,
                         self.start(index),
@@ -1714,11 +1747,15 @@ impl<'a> Compiler<'a> {
             Inline::Formula => self.formula(index),
             Inline::HtmlText => {
                 let literal = self.merged_literal(index, Name::HtmlTextData);
-                match comment_literal(&literal) {
-                    Some(inner) if self.has_comments => Kind::Comment {
-                        literal: inner.to_string(),
-                    },
-                    _ => Kind::Html { literal },
+                // Its sequences are apart where it is a comment.
+                // One that goes on from the piece before has none here.
+                let lead = self.share(index).0 == Some(LexMode::HtmlComment);
+                if self.child(index, Name::HtmlCommentSequence).is_some()
+                    || (lead && self.has_comments)
+                {
+                    Kind::Comment { literal }
+                } else {
+                    Kind::Html { literal }
                 }
             }
             Inline::Comment => {
@@ -1836,33 +1873,20 @@ impl<'a> Compiler<'a> {
                 }
             }
             Inline::Note => {
-                // A note is content of its own, in no script.
-                let script = core::mem::replace(&mut self.script, 0);
                 let text = self
                     .child(index, Name::Label)
                     .and_then(|label| self.child(label, Name::LabelText));
                 let (content, inner) = match text {
                     Some(text) => {
-                        // A last line of only its prefix, before the `]`, is
-                        // not the note's: it ends with the line ending.
-                        let mut end = self.end(text);
-                        let mut at = end;
-                        while at > self.start(text)
-                            && matches!(self.bytes[at - 1], b' ' | b'\t' | b'>')
-                        {
-                            at -= 1;
-                        }
-                        if at < end
-                            && at > self.start(text)
-                            && matches!(self.bytes[at - 1], b'\n' | b'\r')
-                        {
-                            end = at;
-                        }
+                        let end = note_end(
+                            |at| self.bytes.get(at).copied(),
+                            self.start(text),
+                            self.end(text),
+                        );
                         (self.label_content(text), self.span(self.start(text), end))
                     }
                     None => (vec![], runs),
                 };
-                self.script = script;
                 let note = Node::new(
                     Kind::Footnote {
                         label: None,
@@ -2006,45 +2030,37 @@ impl<'a> Compiler<'a> {
                 self.part_content(index, Name::CitationSuffix),
             )
         };
+        // A citation is where what it holds is: one that goes on in the
+        // text after this one ends where the text does, past what it
+        // holds so far.
+        let end = [
+            Name::CitationSuffix,
+            Name::CitationKey,
+            Name::CitationPrefix,
+        ]
+        .into_iter()
+        .find_map(|part| self.child(index, part))
+        .map_or(self.start(index), |part| self.end(part));
+        let end = if key == Some(index) {
+            self.end(index)
+        } else {
+            end
+        };
         Node::new(
             Kind::Citation {
                 referent: Referent::Bib { key: name, mode },
                 prefix,
                 suffix,
             },
-            self.span(self.start(index), self.end(index)),
+            self.span(self.start(index), end),
         )
-    }
-
-    /// In a superscript or subscript, the escaped spaces of the data or
-    /// whitespace event at `index`, whose `literal` is to follow `draft`, as
-    /// non-breaking spaces: a space after a backslash of data, which may end
-    /// the data event before, ending at `after_data`.
-    fn script_spaces(
-        &self,
-        index: usize,
-        after_data: Option<usize>,
-        literal: &mut String,
-        draft: &mut Option<Draft>,
-    ) {
-        let start = self.start(index);
-        if literal.starts_with(' ') && after_data == Some(start) {
-            if let Some(text) = draft.as_mut().filter(|text| text.literal.ends_with('\\')) {
-                text.literal.pop();
-                literal.replace_range(..1, "\u{a0}");
-            }
-        }
-        if self.name(index) == Name::Data {
-            *literal = literal.replace("\\ ", "\u{a0}");
-        }
     }
 
     /// The content of a superscript or subscript, where an escaped space is a
     /// non-breaking space.
     fn script_content(&mut self, index: usize, name: Name) -> Vec<Node> {
-        self.script += 1;
-        let content = self.part_content(index, name);
-        self.script -= 1;
+        let mut content = self.part_content(index, name);
+        script_text(&mut content);
         content
     }
 
@@ -2055,40 +2071,53 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// An inline formula.
+    /// Whether the raw text at `index` goes on from before the input, as
+    /// what, and whether it goes on after the input.
+    fn share(&self, index: usize) -> (Option<LexMode>, bool) {
+        let at = self.start(index);
+        let lead = self.shares.0.filter(|(start, _)| *start == at);
+        (lead.map(|(_, mode)| mode), self.shares.1 == Some(at))
+    }
+
+    /// An inline formula. Of one that goes on from the piece before or
+    /// in the piece after, the literal is what is here of its body, which
+    /// is whole once each part is of it ([`formula_whole`]).
     fn formula(&self, index: usize) -> Kind {
-        let mut opener = String::new();
+        let (lead, tail) = self.share(index);
+        let mut opener = "";
         let mut body = String::new();
         for child in self.inside(index) {
             match self.name(child) {
-                Name::FormulaSequence if opener.is_empty() => opener.push_str(self.text(child)),
+                Name::FormulaSequence if opener.is_empty() && body.is_empty() => {
+                    opener = self.text(child);
+                }
                 Name::FormulaText => body.push_str(&self.unpiped(self.text(child))),
                 Name::LineEnding => body.push('\n'),
                 _ => {}
             }
         }
+        let form = match (lead, opener) {
+            (Some(LexMode::Formula { form }), _) => form,
+            (_, "$$") => Form::Dollars,
+            (_, "\\\\(") => Form::Round,
+            (_, "\\\\[") => Form::Square,
+            _ => Form::Dollar,
+        };
         // `$`...`$` loses its backticks; the backslash forms unescape their
         // closing bracket.
-        if opener == "$" && body.len() > 1 && body.starts_with('`') && body.ends_with('`') {
-            body = body[1..body.len() - 1].to_string();
-        } else if opener == "\\\\(" {
-            body = body.replace("\\)", ")");
-        } else if opener == "\\\\[" {
-            body = body.replace("\\]", "]");
+        match form {
+            Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
+                body = body[1..body.len() - 1].to_string();
+            }
+            Form::Round => body = body.replace("\\)", ")"),
+            Form::Square => body = body.replace("\\]", "]"),
+            _ => {}
         }
-        // One space or line ending off each end, when both ends have one and
-        // the body is not all of them.
-        let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
-        let bytes = body.as_bytes();
-        if bytes.len() > 1
-            && pad(bytes[0])
-            && pad(bytes[bytes.len() - 1])
-            && !bytes.iter().all(|byte| pad(*byte))
-        {
-            body = body[1..body.len() - 1].to_string();
+        if lead.is_none() && !tail {
+            formula_whole(&mut body);
         }
         Kind::Formula {
-            mode: if opener == "$$" || opener == "\\\\[" {
+            mode: if matches!(form, Form::Dollars | Form::Square) {
                 Placement::Standalone
             } else {
                 Placement::Embedded
@@ -2097,13 +2126,16 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// The literal of a code span.
+    /// The literal of a code span. Of one that goes on from the piece
+    /// before or in the piece after, it is what is here of the literal,
+    /// which is whole once each part is of it ([`code_whole`]).
     fn code(&self, index: usize, data: Name) -> String {
+        let (lead, tail) = self.share(index);
         let mut literal = String::new();
         // The spaces and tabs that start a line, after its container
         // prefixes, are the paragraph's, which strips them (CommonMark 4.8),
         // not the code's.
-        let mut start = false;
+        let mut start = lead.is_some() && !self.cut_start;
         for child in self.inside(index) {
             let name = self.name(child);
             if name == data {
@@ -2118,13 +2150,8 @@ impl<'a> Compiler<'a> {
             start =
                 name == Name::LineEnding || (start && (prefix(name) || name == Name::SpaceOrTab));
         }
-        let bytes = literal.as_bytes();
-        if bytes.len() > 2
-            && bytes[0] == b' '
-            && bytes[bytes.len() - 1] == b' '
-            && !bytes.iter().all(|byte| *byte == b' ')
-        {
-            literal = literal[1..literal.len() - 1].to_string();
+        if lead.is_none() && !tail {
+            code_whole(&mut literal);
         }
         literal
     }
@@ -2241,9 +2268,14 @@ impl<'a> Compiler<'a> {
             Some(text) => self.label_content(text),
             None => vec![],
         };
+        // The label ends where its `]` is: one that goes on in the text
+        // of another piece ends there, and one that goes on from the
+        // text of another piece is more than what is here of it.
+        let ends = |name: Name| label.is_some_and(|label| self.child(label, name).is_some());
         let dimensions = match text {
-            Some(text) if self.name(index) == Name::Image => {
-                self.label_dimensions(text, &mut content)
+            Some(text) if self.name(index) == Name::Image && ends(Name::LabelEnd) => {
+                let whole = ends(Name::LabelImage);
+                self.label_dimensions(text, whole, &mut content)
             }
             _ => None,
         };
@@ -2288,11 +2320,23 @@ impl<'a> Compiler<'a> {
 
     /// The dimensions at the end of the image label text at `index`, which
     /// `content` is compiled from, taken out of its last text: after its
-    /// last separator, or as all of the label.
-    fn label_dimensions(&self, index: usize, content: &mut Vec<Node>) -> Option<Dimensions> {
+    /// last separator, or as all of the label: `whole` tells that the
+    /// text is all of the label, and not what a piece holds of one that
+    /// starts in the text before it.
+    fn label_dimensions(
+        &self,
+        index: usize,
+        whole: bool,
+        content: &mut Vec<Node>,
+    ) -> Option<Dimensions> {
         let (start, end) = (self.start(index), self.end(index));
         let pipes = if self.cell { Pipes::Cell } else { Pipes::Image };
         let (rest, width, dimensions) = label_dimensions(self.text(index), pipes)?;
+        // A text that goes on from the text of a piece before starts at a
+        // word: whitespace is before it, which no dimensions come after.
+        if rest.is_empty() && !whole {
+            return None;
+        }
         let cut = start + rest.len();
         if rest.is_empty() && content.len() > 1 {
             return None;
@@ -2450,34 +2494,6 @@ fn dimension(text: &str) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
-/// The body of the HTML comment `html`, if it is one: the bytes between
-/// `<!--` and `-->`, where `<!-->` and `<!--->` are empty.
-fn comment_literal(html: &str) -> Option<&str> {
-    let rest = html.strip_prefix("<!--")?;
-    if rest == ">" || rest == "->" {
-        Some("")
-    } else {
-        rest.strip_suffix("-->")
-    }
-}
-
-/// The body of the HTML block `html`, if it holds one comment that its own
-/// `-->` closes, with only whitespace after that closer.
-fn comment_block_literal(html: &str) -> Option<&str> {
-    let html = html.trim_start_matches([' ', '\t']);
-    if !html.starts_with("<!--") {
-        return None;
-    }
-    let close = html[2..].find("-->")? + 2;
-    if !html[close + 3..]
-        .trim_end_matches([' ', '\t', '\n'])
-        .is_empty()
-    {
-        return None;
-    }
-    Some(if close < 4 { "" } else { &html[4..close] })
-}
-
 /// Add text to the pending text.
 fn push_text(draft: &mut Option<Draft>, start: usize, end: usize, literal: &str, written: bool) {
     let blank = literal.len() - literal.trim_end_matches([' ', '\t']).len();
@@ -2515,6 +2531,56 @@ fn line_end(bytes: &[u8], index: usize) -> usize {
     }
 }
 
+/// Read the text of `nodes`, which a superscript or a subscript holds: a
+/// space after a backslash is a non-breaking space there, in each text it
+/// holds but that of a note, which is content of its own. A superscript
+/// or subscript holds no other space, so each such pair in a text of it
+/// is one.
+pub(crate) fn script_text(nodes: &mut [Node]) {
+    let mut left: Vec<&mut Node> = nodes.iter_mut().collect();
+    while let Some(node) = left.pop() {
+        match &mut node.kind {
+            Kind::Text { literal } => {
+                if literal.contains("\\ ") {
+                    *literal = literal.replace("\\ ", "\u{a0}");
+                }
+            }
+            Kind::Footnote { .. } => {}
+            _ => left.extend(node.owned_mut()),
+        }
+    }
+}
+
+/// The literal of a code span, of all that is between its sequences: a
+/// space at each end is the sequences', where there is other than spaces.
+pub(crate) fn code_whole(literal: &mut String) {
+    let bytes = literal.as_bytes();
+    if bytes.len() > 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|byte| *byte == b' ')
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
+/// The literal of a formula, of all that is between its sequences: one
+/// space or line ending is off each end, when both ends have one and the
+/// body is not all of them.
+pub(crate) fn formula_whole(literal: &mut String) {
+    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
+    let bytes = literal.as_bytes();
+    if bytes.len() > 1
+        && pad(bytes[0])
+        && pad(bytes[bytes.len() - 1])
+        && !bytes.iter().all(|byte| pad(*byte))
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
 /// Whitespace that a block literal is trimmed of.
 const WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
@@ -2525,12 +2591,22 @@ pub(crate) struct TileCompileInput<'a> {
     pub bytes: &'a [u8],
     pub at_doc_end: bool,
     pub custom_tokens: &'a [(usize, usize, String, bool)],
+    /// What each label that starts in the text of a piece before is
+    /// looked up as, by where it ends.
+    pub labels: &'a [(usize, String)],
     pub profile: Option<&'a crate::session::DialectProfile>,
     pub in_depth: usize,
     pub kept_depth: usize,
     pub entry_flow: FlowState,
     pub exit_flow: FlowState,
+    /// Whether the tile ends in a line: in the row that `exit_flow` tells.
+    pub entry_mid: bool,
+    pub exit_mid: bool,
     pub exit_frames: &'a [ContainerFrame],
+    /// Where the raw text starts that goes on from the piece before, and
+    /// what it is; and where the raw text starts that goes on in the
+    /// piece after.
+    pub shares: (Option<(usize, LexMode)>, Option<usize>),
 }
 
 enum SpineTask {
@@ -2549,6 +2625,12 @@ enum SpineTask {
     },
 }
 
+/// Whether `name` is a block of lines between fences, which is one tile a
+/// line.
+fn fenced(name: Name) -> bool {
+    matches!(name, Name::CodeFenced | Name::FormulaFlow)
+}
+
 fn item_between_token(name: Name) -> bool {
     matches!(
         name,
@@ -2559,6 +2641,19 @@ fn item_between_token(name: Name) -> bool {
             | Name::ListItemPrefix
             | Name::BlockQuotePrefix
     )
+}
+
+/// How much columns the table has that is open where the tile starts.
+fn entry_columns(input: &TileCompileInput<'_>) -> usize {
+    columns_of(input.entry_flow)
+}
+
+/// How much columns the table has that `flow` is in.
+fn columns_of(flow: FlowState) -> usize {
+    match flow {
+        FlowState::Table { columns } | FlowState::TableRow { columns, .. } => columns,
+        _ => 0,
+    }
 }
 
 /// Compile a tile's expanded event stream into optional `Metadata` and bracketed [`TileItem`]s.
@@ -2574,6 +2669,10 @@ pub(crate) fn compile_tile_items(
         input.custom_tokens,
         input.profile,
     );
+    compiler.labels = input.labels;
+    compiler.cut_line = input.exit_mid;
+    compiler.shares = input.shares;
+    compiler.cut_start = input.entry_mid;
     let metadata = compiler.metadata();
     let d_in = input.in_depth;
     let kept = input.kept_depth;
@@ -2635,7 +2734,22 @@ pub(crate) fn compile_tile_items(
             .children(in_scope_from, in_scope_to)
             .into_iter()
             .find(|&ch| !between(compiler.name(ch)))
-            .filter(|&ch| compiler.name(ch) == Name::CodeFenced)
+            .filter(|&ch| fenced(compiler.name(ch)))
+    } else {
+        None
+    };
+
+    let resumed_prose_enter = if input.entry_flow == FlowState::Paragraph {
+        let (from, to) = if d_in == 0 {
+            (0usize, input.events.len())
+        } else {
+            (d_in, compiler.exits[d_in - 1])
+        };
+        compiler
+            .children(from, to)
+            .into_iter()
+            .find(|&ch| !between(compiler.name(ch)))
+            .filter(|&ch| matches!(compiler.name(ch), Name::Paragraph | Name::HeadingSetext))
     } else {
         None
     };
@@ -2644,7 +2758,7 @@ pub(crate) fn compile_tile_items(
         compiler
             .children(cur_from, cur_to)
             .into_iter()
-            .rfind(|&ch| compiler.name(ch) == Name::CodeFenced)
+            .rfind(|&ch| fenced(compiler.name(ch)))
     } else {
         None
     };
@@ -2665,7 +2779,7 @@ pub(crate) fn compile_tile_items(
     }
 
     // Also skip `ListOrdered` / `ListUnordered` / `DefinitionList` / `Table` / `CodeFenced`
-    // directly inside any spine scope so `ScopeFrame` owns cross-tile assembly uniformly!
+    // directly inside any spine scope so `ScopeDriver` owns cross-tile assembly uniformly!
     let mut spine_spans: Vec<(usize, usize)> =
         Vec::with_capacity((d_in - kept) + (d_out - kept) + 2);
     if kept == 0 {
@@ -2694,7 +2808,7 @@ pub(crate) fn compile_tile_items(
                         skip_enters[sub] = true;
                     }
                 }
-            } else if matches!(ch_name, Name::Table | Name::CodeFenced) {
+            } else if matches!(ch_name, Name::Table) || fenced(ch_name) {
                 skip_enters[ch] = true;
             }
         }
@@ -2714,6 +2828,12 @@ pub(crate) fn compile_tile_items(
 
     let mut out: Vec<TileItem> = Vec::new();
     let mut tasks: Vec<SpineTask> = Vec::new();
+    // The row of a table that the tile starts in, and how much cells of
+    // it are before the tile: the first row here goes on with it.
+    let mut resumed_row = match input.entry_flow {
+        FlowState::TableRow { sort, cells, .. } => Some((sort, cells)),
+        _ => None,
+    };
 
     if kept == 0 {
         tasks.push(SpineTask::ScopeSlice {
@@ -2855,17 +2975,14 @@ pub(crate) fn compile_tile_items(
                                     open_def_map.iter().find(|&&(item_idx, _)| item_idx == di)
                                 {
                                     let ob_exit = compiler.exits[open_body];
-                                    out.push(TileItem::Open(
-                                        compiler.build_open_definition(di, open_body),
-                                    ));
+                                    compiler.definition_items(di, Some(open_body), &mut out);
                                     tasks.push(SpineTask::ScopeSlice {
                                         from: open_body + 1,
                                         to: ob_exit,
                                     });
                                     break;
                                 }
-                                let def_node = compiler.definition(di);
-                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                                compiler.definition_items(di, None, &mut out);
                             }
                             break;
                         }
@@ -2897,22 +3014,18 @@ pub(crate) fn compile_tile_items(
                     } else if ch_name == Name::DefinitionList {
                         for di in compiler.inside(ch) {
                             if compiler.name(di) == Name::DefinitionItem {
-                                let def_node = compiler.definition(di);
-                                out.push(TileItem::Node(TileNode::Definition(def_node)));
+                                compiler.definition_items(di, None, &mut out);
                             }
                         }
                     } else if ch_name == Name::DefinitionBody {
                         out.push(TileItem::Node(compiler.build_peer_def_body_node(ch)));
                     } else if ch_name == Name::Table {
-                        out.push(TileItem::Node(compiler.build_table_start_tile_node(ch)));
+                        compiler.table_items(ch, &input, &mut resumed_row, &mut out);
                     } else if ch_name == Name::TableRow {
-                        let cols = match input.entry_flow {
-                            FlowState::Table { columns } => columns,
-                            _ => 0,
-                        };
-                        let row_node = compiler.table_row(ch, cols);
-                        out.push(TileItem::Node(TileNode::TableRow { node: row_node }));
-                    } else if ch_name == Name::CodeFenced {
+                        let before = resumed_row.take();
+                        let count = entry_columns(&input);
+                        compiler.row_items(ch, &input, (before, count), false, &mut out);
+                    } else if fenced(ch_name) {
                         let finishes = open_code_enter != Some(ch);
                         if resumed_code_enter == Some(ch) {
                             out.push(TileItem::Node(
@@ -2924,7 +3037,36 @@ pub(crate) fn compile_tile_items(
                             ));
                         }
                     } else if let Some(node) = compiler.block(ch) {
-                        out.push(TileItem::Node(TileNode::Block(node)));
+                        // Lines of a paragraph with lines in other tiles:
+                        // the first block here when content was open where
+                        // the tile starts, and a paragraph that holds the
+                        // line ending at its end, which goes on.
+                        let resumed = resumed_prose_enter == Some(ch);
+                        let open = input.exit_flow == FlowState::Paragraph
+                            && ch_name == Name::Paragraph
+                            && (compiler
+                                .end(ch)
+                                .checked_sub(1)
+                                .and_then(|at| compiler.bytes.get(at))
+                                .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+                                || (input.exit_mid && compiler.end(ch) == compiler.bytes.len()));
+                        if resumed || open {
+                            out.push(TileItem::Node(TileNode::Prose {
+                                node,
+                                resumed,
+                                seam: resumed && input.entry_mid,
+                                open,
+                                lead: false,
+                                tail: false,
+                                ends: SpanEnds::default(),
+                                spans: Balance::default(),
+                                width: Width::default(),
+                                rest: 0,
+                                floor: false,
+                            }));
+                        } else {
+                            out.push(TileItem::Node(TileNode::Block(node)));
+                        }
                     }
                 }
             }
@@ -2935,46 +3077,143 @@ pub(crate) fn compile_tile_items(
 }
 
 impl Compiler<'_> {
-    fn build_table_start_tile_node(&mut self, index: usize) -> TileNode {
-        let columns = table_align(self.events, index);
-        let mut head = Vec::new();
-        let mut rows = Vec::new();
-        for child in self.inside(index) {
-            let into = match self.name(child) {
-                Name::TableHead => &mut head,
-                Name::TableBody => &mut rows,
-                _ => continue,
-            };
-            for row in self.inside(child) {
-                if self.name(row) == Name::TableRow {
-                    into.push(self.table_row(row, columns.len()));
+    /// The items of the table at `index`, as far as the tile has it: its
+    /// head row, its delimiter row, and its rows. `resumed` is the row of
+    /// the table that the tile starts in, which the first row here is.
+    fn table_items(
+        &mut self,
+        index: usize,
+        input: &TileCompileInput<'_>,
+        resumed: &mut Option<(RowSort, usize)>,
+        out: &mut Vec<TileItem>,
+    ) {
+        let mut count = entry_columns(input);
+        for part in self.inside(index) {
+            if self.name(part) == Name::TableBody {
+                for row in self.inside(part) {
+                    if self.name(row) == Name::TableRow {
+                        self.row_items(row, input, (None, count), false, out);
+                    }
                 }
             }
+            if self.name(part) != Name::TableHead {
+                continue;
+            }
+            let before = resumed.take();
+            let span = Self::whole(self.lead(index), self.end(part));
+            // The alignments that the cells of the delimiter row here tell.
+            let flows: Arc<[Flow]> = self
+                .child(part, Name::TableDelimiterRow)
+                .map(|rule| rule_flows(&self.bytes[self.start(rule)..self.end(rule)]))
+                .unwrap_or_default()
+                .into();
+            if matches!(before, Some((RowSort::Rule, _))) {
+                out.push(TileItem::Node(TileNode::TableRule {
+                    rel_span: span,
+                    flows,
+                }));
+                continue;
+            }
+            let Some(row) = self.child(part, Name::TableRow) else {
+                continue;
+            };
+            if before.is_some() {
+                self.row_items(row, input, (before, count), false, out);
+                continue;
+            }
+            if self.open_row(row, input) {
+                count = columns_of(input.exit_flow);
+                self.row_items(row, input, (None, count), true, out);
+            } else {
+                // A head row has a cell for each column of its table.
+                count = self
+                    .inside(row)
+                    .into_iter()
+                    .filter(|cell| self.name(*cell) == Name::TableCell)
+                    .count();
+                let head = self.table_row(row, count);
+                out.push(TileItem::Node(TileNode::TableStart {
+                    rel_span: span,
+                    flows,
+                    head,
+                }));
+            }
         }
-        let rel_span = Self::whole(self.lead(index), self.end(index));
-        TileNode::TableStart {
-            rel_span,
-            columns,
-            head,
-            rows,
+    }
+
+    /// Whether the row at `index` goes on after the tile: the tile ends
+    /// in it.
+    fn open_row(&self, index: usize, input: &TileCompileInput<'_>) -> bool {
+        input.exit_mid
+            && matches!(
+                input.exit_flow,
+                FlowState::TableRow {
+                    sort: RowSort::Head | RowSort::Body,
+                    ..
+                }
+            )
+            && self.end(index) == self.bytes.len()
+    }
+
+    /// The items of the row at `index`: a node when the tile has the whole
+    /// row, and else its cells in the row that opens or closes here.
+    /// `before` is the row that the tile starts in, when this is that row;
+    /// its table has `count` columns, and `head` tells that this is its
+    /// head row.
+    fn row_items(
+        &mut self,
+        index: usize,
+        input: &TileCompileInput<'_>,
+        (before, count): (Option<(RowSort, usize)>, usize),
+        head: bool,
+        out: &mut Vec<TileItem>,
+    ) {
+        let open = self.open_row(index, input);
+        if before.is_none() && !open {
+            let node = self.table_row(index, count);
+            out.push(TileItem::Node(TileNode::TableRow { node }));
+            return;
+        }
+        if before.is_none() {
+            out.push(TileItem::Open(OpenHead::TableRow {
+                rel_start: self.lead(index),
+                head,
+            }));
+        }
+        let cells = before.map(|(_, cells)| cells);
+        for cell in self.row_cells(index, (cells, count), !open) {
+            out.push(TileItem::Node(TileNode::Block(cell)));
+        }
+        if !open {
+            out.push(TileItem::Close(CloseTail::TableRow {
+                rel_end: self.end(index),
+            }));
+        }
+    }
+
+    /// The fence and line tokens of the fenced block at `index`.
+    fn fence_names(&self, index: usize) -> (Name, Name) {
+        if self.name(index) == Name::FormulaFlow {
+            (Name::FormulaFence, Name::FormulaChunk)
+        } else {
+            (Name::CodeFencedFence, Name::CodeFlowChunk)
         }
     }
 
     fn build_code_start_tile_node(&self, index: usize, finishes: bool) -> TileNode {
-        let (info, language, is_formula, anchor, attributes) = self.code_fence_head(index);
+        let (fence, chunk) = self.fence_names(index);
+        let (info, language, is_formula, anchor, attributes) = if fence == Name::FormulaFence {
+            (None, None, true, None, Attributes::default())
+        } else {
+            self.code_fence_head(index)
+        };
         let fence_closed = self
             .inside(index)
             .into_iter()
-            .filter(|child| self.name(*child) == Name::CodeFencedFence)
+            .filter(|child| self.name(*child) == fence)
             .count()
             > 1;
-        let literal = self.fenced_literal_inner(
-            index,
-            Name::CodeFencedFence,
-            Name::CodeFlowChunk,
-            false,
-            finishes,
-        );
+        let literal = self.fenced_literal_inner(index, fence, chunk, false, finishes);
         let end_off = if finishes {
             self.stop(index)
         } else {
@@ -2995,14 +3234,9 @@ impl Compiler<'_> {
     }
 
     fn build_code_piece_tile_node(&self, index: usize, finishes: bool) -> TileNode {
-        let fence_closed = self.child(index, Name::CodeFencedFence).is_some();
-        let literal = self.fenced_literal_inner(
-            index,
-            Name::CodeFencedFence,
-            Name::CodeFlowChunk,
-            true,
-            finishes,
-        );
+        let (fence, chunk) = self.fence_names(index);
+        let fence_closed = self.child(index, fence).is_some();
+        let literal = self.fenced_literal_inner(index, fence, chunk, true, finishes);
         let rel_end = Some(if finishes {
             self.stop(index)
         } else {
@@ -3153,45 +3387,56 @@ impl Compiler<'_> {
             .map_or(fallback, |space| self.end(*space))
     }
 
-    fn build_open_definition(&mut self, def_item: usize, open_body: usize) -> OpenHead {
+    /// The items of the definition at `item`: its term with its first
+    /// body, and each body after that as a peer of it; `open` is the body
+    /// that goes on past the tile, which the items end with.
+    fn definition_items(&mut self, item: usize, open: Option<usize>, out: &mut Vec<TileItem>) {
         let mut rel_term = Vec::new();
-        let mut prior_items = Vec::new();
         let mut compact = true;
-        let mut rel_start = self.start(def_item);
-        let mut rel_min_end = rel_start;
-
-        for ch in self.inside(def_item) {
-            if ch == open_body {
-                let lead = self.def_body_lead_end(open_body, rel_min_end);
-                rel_min_end = rel_min_end.max(lead);
-                break;
-            }
-            match self.name(ch) {
+        let mut rel_start = self.start(item);
+        let mut end = rel_start;
+        let mut first = true;
+        for child in self.inside(item) {
+            match self.name(child) {
                 Name::DefinitionTerm => {
-                    rel_start = self.lead(ch);
-                    rel_min_end = self.end(ch);
-                    rel_term = self.content(ch);
+                    rel_start = self.lead(child);
+                    end = self.end(child);
+                    rel_term = self.content(child);
                 }
-                Name::BlankLineEnding if prior_items.is_empty() => {
-                    compact = false;
+                Name::BlankLineEnding if first => compact = false,
+                Name::DefinitionBody if first => {
+                    first = false;
+                    if open == Some(child) {
+                        let lead = self.def_body_lead_end(child, end);
+                        out.push(TileItem::Open(OpenHead::Definition {
+                            rel_start,
+                            rel_min_end: end.max(lead),
+                            rel_term: core::mem::take(&mut rel_term),
+                            compact,
+                        }));
+                        return;
+                    }
+                    let content = self.block_content(child);
+                    let last = content.last().map_or_else(|| self.last(child).1, Node::end);
+                    let lead = self.def_body_lead_end(child, last);
+                    out.push(TileItem::Node(TileNode::Definition(Node::new(
+                        Kind::Definition {
+                            term: core::mem::take(&mut rel_term),
+                            bodies: vec![content],
+                            compact,
+                        },
+                        Self::whole(rel_start, end.max(last).max(lead)),
+                    ))));
                 }
                 Name::DefinitionBody => {
-                    let content = self.block_content(ch);
-                    let last = content.last().map_or_else(|| self.last(ch).1, Node::end);
-                    let lead = self.def_body_lead_end(ch, last);
-                    rel_min_end = rel_min_end.max(last).max(lead);
-                    prior_items.push(content);
+                    if open == Some(child) {
+                        out.push(TileItem::Open(self.build_direct_open_head(child)));
+                        return;
+                    }
+                    out.push(TileItem::Node(self.build_peer_def_body_node(child)));
                 }
                 _ => {}
             }
-        }
-
-        OpenHead::Definition {
-            rel_start,
-            rel_min_end,
-            rel_term,
-            compact,
-            prior_items,
         }
     }
 
@@ -3202,6 +3447,7 @@ impl Compiler<'_> {
             .map_or_else(|| self.last(body_enter).1, Node::end);
         let lead = self.def_body_lead_end(body_enter, last);
         TileNode::PeerDefBody {
+            rel_start: self.start(body_enter),
             rel_end: last.max(lead),
             content,
         }
@@ -3269,7 +3515,10 @@ impl Compiler<'_> {
             Name::DefinitionBody => {
                 let fallback = self.last(enter).1;
                 let rel_min_end = self.def_body_lead_end(enter, fallback);
-                OpenHead::PeerDefBody { rel_min_end }
+                OpenHead::PeerDefBody {
+                    rel_start: self.start(enter),
+                    rel_min_end,
+                }
             }
             other => unreachable!("unexpected open container event: {:?}", other),
         }
@@ -3310,16 +3559,39 @@ impl Compiler<'_> {
                 } else {
                     self.stop(enter)
                 };
-                CloseTail::Directive { rel_end }
+                CloseTail::Directive {
+                    rel_end,
+                    fence_closed: has_close_fence,
+                }
             }
-            Container::FootnoteDefinition => {
-                let (last, content_end) = self.last(enter);
-                let rel_end = self.blank_tail(last).unwrap_or(content_end);
-                CloseTail::Footnote { rel_end }
-            }
-            Container::DefinitionBody => CloseTail::DefBody {
-                rel_end: self.last(enter).1,
+            Container::FootnoteDefinition => CloseTail::Footnote {
+                rel_end: self.note_end(enter),
             },
+            Container::DefinitionBody => CloseTail::DefBody {
+                rel_end: self.body_end(enter),
+            },
+        }
+    }
+
+    /// Where the footnote definition at `index` ends: after its last
+    /// block, or after the blank lines it holds past that.
+    fn note_end(&self, index: usize) -> usize {
+        let (last, content_end) = self.last(index);
+        self.blank_tail(last).unwrap_or(content_end)
+    }
+
+    /// Where the last block of the definition body at `index` ends. A
+    /// footnote definition holds the line ending after its last line, and
+    /// ends before it: a body whose last block is one ends where it does.
+    fn body_end(&self, index: usize) -> usize {
+        let found = self
+            .inside(index)
+            .into_iter()
+            .rfind(|child| !between(self.name(*child)));
+        match found {
+            Some(child) if self.name(child) == Name::FootnoteDefinition => self.note_end(child),
+            Some(child) => self.stop(child),
+            None => self.start(index),
         }
     }
 

@@ -99,6 +99,7 @@ fn after(tokenizer: &mut Tokenizer) -> State {
             kind: LabelKind::Footnote,
             start: (tokenizer.events.len() - 6, tokenizer.events.len() - 1),
             inactive: false,
+            outer: None,
         });
         tokenizer.register_resolver_before(ResolveName::Label);
         // Unless the start makes a footnote call, its caret is text, where it

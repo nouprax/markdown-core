@@ -225,13 +225,16 @@
 //! [html_thead]: https://html.spec.whatwg.org/multipage/tables.html#the-thead-element
 //! [html_tr]: https://html.spec.whatwg.org/multipage/tables.html#the-tr-element
 
+use crate::ast::Flow;
 use crate::choice::Starts;
-use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
-use crate::event::{Content, Event, Kind, Link, Name};
+use crate::construct::parts::space_or_tab::space_or_tab;
+use crate::construct::{document, flow};
+use crate::event::{Content, Event, Kind, Link, Name, Point};
+use crate::parser::ParseState;
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{ContainerState, Definitions, FlowState, RowSort, Tokenizer};
 use crate::util::{constant::TAB_SIZE, skip::opt_back as skip_opt_back};
 
 /// Bytes this construct can start at.
@@ -243,7 +246,7 @@ pub fn open(tokenizer: &Tokenizer) -> bool {
     !tokenizer.pierce
         && !tokenizer.lazy
         && (if tokenizer.events.is_empty() {
-            matches!(tokenizer.flow, crate::tokenizer::FlowState::Table { .. })
+            matches!(tokenizer.flow, FlowState::Table { .. })
         } else {
             matches!(
                 tokenizer.events[skip_opt_back(
@@ -261,7 +264,9 @@ pub fn open(tokenizer: &Tokenizer) -> bool {
 ///
 /// If there is a valid table row or table head before, then we try to parse
 /// another row.
-/// Otherwise, we try to parse a head.
+/// Otherwise, a head is here when this line and the one after it make one:
+/// that is told before either is read, so that a row is read as what it is
+/// from its first byte, and can end in any of its cells.
 ///
 /// ```markdown
 /// > | | a |
@@ -272,397 +277,171 @@ pub fn open(tokenizer: &Tokenizer) -> bool {
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
     if open(tokenizer) {
-        State::Redo(StateName::Table(Step::BodyRowStart))
-    } else {
-        State::Redo(StateName::Table(Step::HeadRowBefore {
-            head: Head::default(),
-        }))
+        return State::Redo(StateName::Table(Step::BodyStart));
     }
-}
-
-/// Before table head row.
-///
-/// ```markdown
-/// > | | a |
-///     ^
-///   | | - |
-///   | | b |
-/// ```
-fn head_row_before(tokenizer: &mut Tokenizer, head: Head) -> State {
+    let Some(columns) = head(tokenizer) else {
+        return State::Nok;
+    };
+    tokenizer.flow = FlowState::TableRow {
+        columns,
+        sort: RowSort::Head,
+        cells: 0,
+    };
     tokenizer.enter(Name::TableHead);
     tokenizer.enter(Name::TableRow);
-    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
-        tokenizer.attempt(
-            State::Next(StateName::Table(Step::HeadRowStart { head })),
-            State::Nok,
-        );
-        // A head that goes on a paragraph is a line of it, which any
-        // indent leaves a paragraph line.
-        let max = if tokenizer.interrupt {
-            usize::MAX
-        } else {
-            TAB_SIZE - 1
+    State::Redo(StateName::Table(Step::Row))
+}
+
+/// The columns of the table whose head row is the line here, when one is:
+/// the row has cells, and the line after it, in the containers of this
+/// one, is a delimiter row of as much cells.
+///
+/// What the two lines are is asked of the text ([`ParseState::row`]): a
+/// line that is no head row is told so from where it starts, however long
+/// it is.
+fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
+    let text = tokenizer.parse_state;
+    let index = tokenizer.point.index;
+    let len = text.end();
+    let eol = text.line_end(index);
+    // The line ending tells that the row ended.
+    tokenizer.note_far((eol + 1).min(len));
+    // A line that the text ends in has no delimiter row after it.
+    if eol >= len {
+        return None;
+    }
+    // A row that goes on with content takes any indentation.
+    let (_, columns) = indent(text, &tokenizer.point, eol);
+    if !tokenizer.interrupt && columns >= TAB_SIZE {
+        return None;
+    }
+    let cells = text.row(index, eol).cells()?;
+    let next =
+        eol + 1 + usize::from(text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n'));
+    if next >= len {
+        return None;
+    }
+    let end = text.line_end(next);
+    tokenizer.note_far((end + 1).min(len));
+    // A lax line that goes on with content is in each container that is
+    // open, as that content is; one that does not closes those it does not
+    // continue.
+    let stack = if tokenizer.lazy && tokenizer.interrupt {
+        &tokenizer.ahead.stack[..]
+    } else {
+        &tokenizer.ahead.stack[..tokenizer.ahead.count]
+    };
+    let start = Point {
+        line: tokenizer.point.line + 1,
+        column: 1,
+        index: next,
+        vs: 0,
+    };
+    let from = flow_start(text, &start, stack, end)?;
+    let (_, columns) = indent(text, &from, end);
+    if columns >= TAB_SIZE || text.row(from.index, end).rule_cells() != Some(cells) {
+        return None;
+    }
+    Some(cells)
+}
+
+/// Where the flow of the line at `start` starts, which ends at `end`, when
+/// the line is in the containers `stack` and opens none: the containers
+/// of the line are read as after a head row, where what may interrupt
+/// content may start. A line that the window does not hold is read from
+/// the text, as much of it as its containers take.
+fn flow_start(
+    text: &ParseState,
+    start: &Point,
+    stack: &[ContainerState],
+    end: usize,
+) -> Option<Point> {
+    let found = |lead: &Tokenizer| {
+        let child = lead.document.child.as_ref()?;
+        if child.lazy || child.pierce {
+            return None;
+        }
+        Some(lead.events[lead.document.data?].point.clone())
+    };
+    if end <= text.bytes.len() {
+        return found(&document::lead(
+            text,
+            start,
+            stack,
+            (true, true, false),
+            end,
+        ));
+    }
+    let mut size = LEAD_SIZE;
+    loop {
+        let to = (start.index + size).min(end);
+        let bytes = text.far(start.index, to);
+        let part = ParseState {
+            bytes: &bytes,
+            definitions: Definitions::default(),
+            profile: text.profile,
+            lookup: None,
+            store: None,
         };
-        State::Redo(space_or_tab_min_max(0, max))
-    } else {
-        State::Redo(StateName::Table(Step::HeadRowStart { head }))
+        let first = Point {
+            index: 0,
+            ..start.clone()
+        };
+        let lead = document::lead(&part, &first, stack, (true, true, false), bytes.len());
+        // The flow starts in the part, or the part is all of the line.
+        if lead.document.data.is_some() || to == end {
+            return found(&lead).map(|point| Point {
+                index: start.index + point.index,
+                ..point
+            });
+        }
+        size *= 2;
     }
 }
 
-/// Before table head row, after whitespace.
-///
-/// ```markdown
-/// > | | a |
-///     ^
-///   | | - |
-///   | | b |
-/// ```
-fn head_row_start(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    match tokenizer.current {
-        // 4+ spaces.
-        Some(b'\t' | b' ') if !tokenizer.interrupt => State::Nok,
-        Some(b'|') => State::Redo(StateName::Table(Step::HeadRowBreak { head })),
-        _ => {
-            head.seen = true;
-            // Count the first character, that isn’t a pipe, double.
-            head.count += 1;
-            State::Redo(StateName::Table(Step::HeadRowBreak { head }))
+/// How much bytes of a line past the window are read first for its
+/// containers.
+const LEAD_SIZE: usize = 64;
+
+/// Where the spaces and tabs from `point` end, before `end`, and how much
+/// columns they take.
+fn indent(text: &ParseState, point: &Point, end: usize) -> (usize, usize) {
+    let mut index = point.index;
+    let mut column = point.column;
+    while index < end {
+        match text.at(index) {
+            Some(b' ') => column += 1,
+            Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
+            _ => break,
         }
+        index += 1;
     }
+    (index, column - point.column)
 }
 
-/// At break in table head row.
-///
-/// ```markdown
-/// > | | a |
-///     ^
-///       ^
-///         ^
-///   | | - |
-///   | | b |
-/// ```
-fn head_row_break(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    match tokenizer.current {
-        None => State::Nok,
-        Some(b'\n') => {
-            // If anything other than one pipe (ignoring whitespace) was used, it’s fine.
-            if head.count > 1 {
-                head.count = 0;
-                // Feel free to interrupt:
-                tokenizer.interrupt = true;
-                tokenizer.exit(Name::TableRow);
-                tokenizer.enter(Name::LineEnding);
-                tokenizer.consume();
-                tokenizer.exit(Name::LineEnding);
-                State::Next(StateName::Table(Step::HeadDelimiterStart { head }))
-            } else {
-                State::Nok
-            }
-        }
-        Some(b'\t' | b' ') => {
-            tokenizer.attempt(
-                State::Next(StateName::Table(Step::HeadRowBreak { head })),
-                State::Nok,
-            );
-            State::Redo(space_or_tab())
-        }
-        _ => {
-            head.count += 1;
-
-            // Whether a delimiter was seen.
-            if head.seen {
-                head.seen = false;
-                // Header cell count.
-                head.cells += 1;
-            }
-
-            if tokenizer.current == Some(b'|') {
-                tokenizer.enter(Name::TableCellDivider);
-                tokenizer.consume();
-                tokenizer.exit(Name::TableCellDivider);
-                // Whether a delimiter was seen.
-                head.seen = true;
-                State::Next(StateName::Table(Step::HeadRowBreak { head }))
-            } else {
-                // Anything else is cell data.
-                tokenizer.enter(Name::Data);
-                State::Redo(StateName::Table(Step::HeadRowData { head }))
-            }
-        }
-    }
+fn blank(byte: u8) -> bool {
+    matches!(byte, b'\t' | b' ')
 }
 
-/// In table head row data.
-///
-/// ```markdown
-/// > | | a |
-///       ^
-///   | | - |
-///   | | b |
-/// ```
-fn head_row_data(tokenizer: &mut Tokenizer, head: Head) -> State {
-    match tokenizer.current {
-        None | Some(b'\t' | b'\n' | b' ' | b'|') => {
-            tokenizer.exit(Name::Data);
-            State::Redo(StateName::Table(Step::HeadRowBreak { head }))
-        }
-        _ => {
-            let name = if tokenizer.current == Some(b'\\') {
-                StateName::Table(Step::HeadRowEscape { head })
-            } else {
-                StateName::Table(Step::HeadRowData { head })
-            };
-            tokenizer.consume();
-            State::Next(name)
-        }
-    }
+/// The alignments that `row` tells, which is a delimiter row, or the
+/// cells of one from a pipe to another: each cell is a run of `-` with an
+/// optional `:` at either end.
+pub(crate) fn rule_flows(row: &[u8]) -> Vec<Flow> {
+    row.split(|byte| *byte == b'|')
+        .filter_map(|cell| {
+            let first = cell.iter().position(|byte| !blank(*byte))?;
+            let last = cell.iter().rposition(|byte| !blank(*byte))?;
+            Some(match (cell[first] == b':', cell[last] == b':') {
+                (false, false) => Flow::None,
+                (true, false) => Flow::Left,
+                (false, true) => Flow::Right,
+                (true, true) => Flow::Center,
+            })
+        })
+        .collect()
 }
 
-/// In table head row escape.
-///
-/// ```markdown
-/// > | | a\-b |
-///         ^
-///   | | ---- |
-///   | | c    |
-/// ```
-fn head_row_escape(tokenizer: &mut Tokenizer, head: Head) -> State {
-    // A backslash before a pipe keeps it in the cell, even after another
-    // backslash: the pipe is split before any escape is read.
-    match tokenizer.current {
-        Some(b'|') => {
-            tokenizer.consume();
-            State::Next(StateName::Table(Step::HeadRowData { head }))
-        }
-        _ => State::Redo(StateName::Table(Step::HeadRowData { head })),
-    }
-}
-
-/// Before delimiter row.
-///
-/// ```markdown
-///   | | a |
-/// > | | - |
-///     ^
-///   | | b |
-/// ```
-fn head_delimiter_start(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    // Reset `interrupt`.
-    tokenizer.interrupt = false;
-
-    if tokenizer.lazy || tokenizer.pierce {
-        State::Nok
-    } else {
-        tokenizer.enter(Name::TableDelimiterRow);
-        // Track if we’ve seen a `:` or `|`.
-        head.seen = false;
-
-        match tokenizer.current {
-            Some(b'\t' | b' ') => {
-                tokenizer.attempt(
-                    State::Next(StateName::Table(Step::HeadDelimiterBefore { head })),
-                    State::Next(StateName::Table(Step::HeadDelimiterNok)),
-                );
-
-                State::Redo(space_or_tab_min_max(0, TAB_SIZE - 1))
-            }
-            _ => State::Redo(StateName::Table(Step::HeadDelimiterBefore { head })),
-        }
-    }
-}
-
-/// Before delimiter row, after optional whitespace.
-///
-/// Reused when a `|` is found later, to parse another cell.
-///
-/// ```markdown
-///   | | a |
-/// > | | - |
-///     ^
-///   | | b |
-/// ```
-fn head_delimiter_before(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    match tokenizer.current {
-        Some(b'-' | b':') => State::Redo(StateName::Table(Step::HeadDelimiterValueBefore { head })),
-        Some(b'|') => {
-            head.seen = true;
-            // If we start with a pipe, we open a cell marker.
-            tokenizer.enter(Name::TableCellDivider);
-            tokenizer.consume();
-            tokenizer.exit(Name::TableCellDivider);
-            State::Next(StateName::Table(Step::HeadDelimiterCellBefore { head }))
-        }
-        // More whitespace / empty row not allowed at start.
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterNok)),
-    }
-}
-
-/// After `|`, before delimiter cell.
-///
-/// ```markdown
-///   | | a |
-/// > | | - |
-///      ^
-/// ```
-fn head_delimiter_cell_before(tokenizer: &mut Tokenizer, head: Head) -> State {
-    match tokenizer.current {
-        Some(b'\t' | b' ') => {
-            tokenizer.attempt(
-                State::Next(StateName::Table(Step::HeadDelimiterValueBefore { head })),
-                State::Nok,
-            );
-            State::Redo(space_or_tab())
-        }
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterValueBefore { head })),
-    }
-}
-
-/// Before delimiter cell value.
-///
-/// ```markdown
-///   | | a |
-/// > | | - |
-///       ^
-/// ```
-fn head_delimiter_value_before(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => State::Redo(StateName::Table(Step::HeadDelimiterCellAfter { head })),
-        Some(b':') => {
-            // Align: left.
-            head.count += 1;
-            head.seen = true;
-            tokenizer.enter(Name::TableDelimiterMarker);
-            tokenizer.consume();
-            tokenizer.exit(Name::TableDelimiterMarker);
-            State::Next(StateName::Table(Step::HeadDelimiterLeftAlignmentAfter {
-                head,
-            }))
-        }
-        Some(b'-') => {
-            // Align: none.
-            head.count += 1;
-            State::Redo(StateName::Table(Step::HeadDelimiterLeftAlignmentAfter {
-                head,
-            }))
-        }
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterNok)),
-    }
-}
-
-/// After delimiter cell left alignment marker.
-///
-/// ```markdown
-///   | | a  |
-/// > | | :- |
-///        ^
-/// ```
-fn head_delimiter_left_alignment_after(tokenizer: &mut Tokenizer, head: Head) -> State {
-    match tokenizer.current {
-        Some(b'-') => {
-            tokenizer.enter(Name::TableDelimiterFiller);
-            State::Redo(StateName::Table(Step::HeadDelimiterFiller { head }))
-        }
-        // Anything else is not ok after the left-align colon.
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterNok)),
-    }
-}
-
-/// In delimiter cell filler.
-///
-/// ```markdown
-///   | | a |
-/// > | | - |
-///       ^
-/// ```
-fn head_delimiter_filler(tokenizer: &mut Tokenizer, mut head: Head) -> State {
-    match tokenizer.current {
-        Some(b'-') => {
-            tokenizer.consume();
-            State::Next(StateName::Table(Step::HeadDelimiterFiller { head }))
-        }
-        Some(b':') => {
-            // Align is `center` if it was `left`, `right` otherwise.
-            head.seen = true;
-            tokenizer.exit(Name::TableDelimiterFiller);
-            tokenizer.enter(Name::TableDelimiterMarker);
-            tokenizer.consume();
-            tokenizer.exit(Name::TableDelimiterMarker);
-            State::Next(StateName::Table(Step::HeadDelimiterRightAlignmentAfter {
-                head,
-            }))
-        }
-        _ => {
-            tokenizer.exit(Name::TableDelimiterFiller);
-            State::Redo(StateName::Table(Step::HeadDelimiterRightAlignmentAfter {
-                head,
-            }))
-        }
-    }
-}
-
-/// After delimiter cell right alignment marker.
-///
-/// ```markdown
-///   | |  a |
-/// > | | -: |
-///         ^
-/// ```
-fn head_delimiter_right_alignment_after(tokenizer: &mut Tokenizer, head: Head) -> State {
-    match tokenizer.current {
-        Some(b'\t' | b' ') => {
-            tokenizer.attempt(
-                State::Next(StateName::Table(Step::HeadDelimiterCellAfter { head })),
-                State::Nok,
-            );
-            State::Redo(space_or_tab())
-        }
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterCellAfter { head })),
-    }
-}
-
-/// After delimiter cell.
-///
-/// ```markdown
-///   | |  a |
-/// > | | -: |
-///          ^
-/// ```
-fn head_delimiter_cell_after(tokenizer: &mut Tokenizer, head: Head) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => {
-            // Exit when:
-            // * there was no `:` or `|` at all (it’s a thematic break or setext
-            //   underline instead)
-            // * the header cell count is not the delimiter cell count
-            if !head.seen || head.cells != head.count {
-                State::Redo(StateName::Table(Step::HeadDelimiterNok))
-            } else {
-                tokenizer.exit(Name::TableDelimiterRow);
-                tokenizer.exit(Name::TableHead);
-                tokenizer.flow = crate::tokenizer::FlowState::Table {
-                    columns: head.count,
-                };
-                tokenizer.register_resolver(ResolveName::Table);
-                State::Ok
-            }
-        }
-        Some(b'|') => State::Redo(StateName::Table(Step::HeadDelimiterBefore { head })),
-        _ => State::Redo(StateName::Table(Step::HeadDelimiterNok)),
-    }
-}
-
-/// In delimiter row, at a disallowed byte.
-///
-/// ```markdown
-///   | | a |
-/// > | | x |
-///       ^
-/// ```
-fn head_delimiter_nok(_tokenizer: &mut Tokenizer) -> State {
-    State::Nok
-}
-
-/// Before table body row.
+/// Before a row after the head of a table.
 ///
 /// ```markdown
 ///   | | a |
@@ -670,40 +449,60 @@ fn head_delimiter_nok(_tokenizer: &mut Tokenizer) -> State {
 /// > | | b |
 ///     ^
 /// ```
-fn body_row_start(tokenizer: &mut Tokenizer) -> State {
+fn body_start(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.lazy || celless(tokenizer) {
-        State::Nok
-    } else {
-        tokenizer.enter(Name::TableRow);
-
-        match tokenizer.current {
-            Some(b'\t' | b' ') => {
-                tokenizer.attempt(
-                    State::Next(StateName::Table(Step::BodyRowBreak)),
-                    State::Nok,
-                );
-                // We’re parsing a body row.
-                // If we’re here, we already attempted blank lines and indented
-                // code.
-                // So parse as much whitespace as needed:
-                State::Redo(space_or_tab_min_max(0, usize::MAX))
-            }
-            _ => State::Redo(StateName::Table(Step::BodyRowBreak)),
-        }
+        return State::Nok;
     }
+    let columns = match tokenizer.flow {
+        FlowState::Table { columns } | FlowState::TableRow { columns, .. } => columns,
+        _ => 0,
+    };
+    tokenizer.flow = FlowState::TableRow {
+        columns,
+        sort: RowSort::Body,
+        cells: 0,
+    };
+    tokenizer.enter(Name::TableRow);
+    State::Redo(StateName::Table(Step::Row))
 }
 
 /// Whether the line from here is a pipe alone between spaces and tabs: a
 /// row of no cells, which is no row (as cmark-gfm reads it).
-fn celless(tokenizer: &Tokenizer) -> bool {
-    let mut rest = tokenizer.parse_state.bytes[tokenizer.point.index..]
-        .iter()
-        .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
-        .filter(|byte| !matches!(byte, b'\t' | b' '));
-    rest.next() == Some(&b'|') && rest.next().is_none()
+fn celless(tokenizer: &mut Tokenizer) -> bool {
+    let text = tokenizer.parse_state;
+    let index = tokenizer.point.index;
+    let eol = text.line_end(index);
+    tokenizer.note_far((eol + 1).min(text.end()));
+    text.row(index, eol).celless()
 }
 
-/// At break in table body row.
+/// Where a tile starts in a row of a table that is open, after a pipe of
+/// it, or at the line of the delimiter row of one.
+///
+/// ```markdown
+/// > | | a | b |
+///          ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer) -> State {
+    let FlowState::TableRow { sort, .. } = tokenizer.flow else {
+        return State::Redo(StateName::Flow(flow::Step::Start));
+    };
+    tokenizer.attempt(State::Next(StateName::Flow(flow::Step::After)), State::Nok);
+    tokenizer.enter(match sort {
+        RowSort::Head | RowSort::Rule => Name::TableHead,
+        RowSort::Body => Name::TableRow,
+    });
+    if sort == RowSort::Head {
+        tokenizer.enter(Name::TableRow);
+    }
+    State::Redo(StateName::Table(if sort == RowSort::Rule {
+        Step::Rule
+    } else {
+        Step::Row
+    }))
+}
+
+/// At a break in a row: before a cell, between two, or at the end.
 ///
 /// ```markdown
 ///   | | a |
@@ -713,35 +512,66 @@ fn celless(tokenizer: &Tokenizer) -> bool {
 ///       ^
 ///         ^
 /// ```
-fn body_row_break(tokenizer: &mut Tokenizer) -> State {
+fn row(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'\n') => {
-            tokenizer.exit(Name::TableRow);
-            tokenizer.register_resolver(ResolveName::Table);
-            State::Ok
-        }
+        None | Some(b'\n') => row_end(tokenizer),
         Some(b'\t' | b' ') => {
-            tokenizer.attempt(
-                State::Next(StateName::Table(Step::BodyRowBreak)),
-                State::Nok,
-            );
+            tokenizer.attempt(State::Next(StateName::Table(Step::Row)), State::Nok);
             State::Redo(space_or_tab())
         }
         Some(b'|') => {
             tokenizer.enter(Name::TableCellDivider);
             tokenizer.consume();
             tokenizer.exit(Name::TableCellDivider);
-            State::Next(StateName::Table(Step::BodyRowBreak))
+            State::Next(StateName::Table(Step::Row))
         }
         // Anything else is cell content.
         _ => {
             tokenizer.enter(Name::Data);
-            State::Redo(StateName::Table(Step::BodyRowData))
+            State::Redo(StateName::Table(Step::RowData))
         }
     }
 }
 
-/// In table body row data.
+/// At the end of a row, or where a tile ends in it.
+fn row_end(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.exit(Name::TableRow);
+    let (columns, head) = match tokenizer.flow {
+        FlowState::TableRow { columns, sort, .. } => (columns, sort == RowSort::Head),
+        _ => (0, false),
+    };
+    if !head {
+        if tokenizer.current.is_some() {
+            tokenizer.flow = FlowState::Table { columns };
+        }
+        tokenizer.register_resolver(ResolveName::Table);
+        return State::Ok;
+    }
+    if tokenizer.current.is_none() {
+        return head_end(tokenizer);
+    }
+    // The containers of the line of the delimiter row are read as what may
+    // interrupt content.
+    tokenizer.interrupt = true;
+    tokenizer.enter(Name::LineEnding);
+    tokenizer.consume();
+    tokenizer.exit(Name::LineEnding);
+    tokenizer.flow = FlowState::TableRow {
+        columns,
+        sort: RowSort::Rule,
+        cells: 0,
+    };
+    State::Next(StateName::Table(Step::Rule))
+}
+
+/// At the end of the head of a table, or where a tile ends in it.
+fn head_end(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.exit(Name::TableHead);
+    tokenizer.register_resolver(ResolveName::Table);
+    State::Ok
+}
+
+/// In the content of a cell.
 ///
 /// ```markdown
 ///   | | a |
@@ -749,17 +579,17 @@ fn body_row_break(tokenizer: &mut Tokenizer) -> State {
 /// > | | b |
 ///       ^
 /// ```
-fn body_row_data(tokenizer: &mut Tokenizer) -> State {
+fn row_data(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None | Some(b'\t' | b'\n' | b' ' | b'|') => {
             tokenizer.exit(Name::Data);
-            State::Redo(StateName::Table(Step::BodyRowBreak))
+            State::Redo(StateName::Table(Step::Row))
         }
         _ => {
             let name = if tokenizer.current == Some(b'\\') {
-                StateName::Table(Step::BodyRowEscape)
+                StateName::Table(Step::RowEscape)
             } else {
-                StateName::Table(Step::BodyRowData)
+                StateName::Table(Step::RowData)
             };
             tokenizer.consume();
             State::Next(name)
@@ -767,7 +597,7 @@ fn body_row_data(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
-/// In table body row escape.
+/// After a backslash in the content of a cell.
 ///
 /// ```markdown
 ///   | | a    |
@@ -775,15 +605,93 @@ fn body_row_data(tokenizer: &mut Tokenizer) -> State {
 /// > | | b\-c |
 ///         ^
 /// ```
-fn body_row_escape(tokenizer: &mut Tokenizer) -> State {
+fn row_escape(tokenizer: &mut Tokenizer) -> State {
     // A backslash before a pipe keeps it in the cell, even after another
     // backslash: the pipe is split before any escape is read.
     match tokenizer.current {
         Some(b'|') => {
             tokenizer.consume();
-            State::Next(StateName::Table(Step::BodyRowData))
+            State::Next(StateName::Table(Step::RowData))
         }
-        _ => State::Redo(StateName::Table(Step::BodyRowData)),
+        _ => State::Redo(StateName::Table(Step::RowData)),
+    }
+}
+
+/// At the line of the delimiter row.
+///
+/// ```markdown
+///   | | a |
+/// > | | - |
+///     ^
+///   | | b |
+/// ```
+fn rule(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.interrupt = false;
+    if tokenizer.current.is_none() {
+        // A tile ends between the rows of the head.
+        return head_end(tokenizer);
+    }
+    tokenizer.enter(Name::TableDelimiterRow);
+    State::Redo(StateName::Table(Step::RuleBreak))
+}
+
+/// At a break in the delimiter row, which is known to be one.
+///
+/// ```markdown
+///   | | a  |
+/// > | | :- |
+///     ^
+///       ^
+///          ^
+/// ```
+fn rule_break(tokenizer: &mut Tokenizer) -> State {
+    match tokenizer.current {
+        None | Some(b'\n') => {
+            tokenizer.exit(Name::TableDelimiterRow);
+            if tokenizer.current.is_some() {
+                if let FlowState::TableRow { columns, .. } = tokenizer.flow {
+                    tokenizer.flow = FlowState::Table { columns };
+                }
+            }
+            head_end(tokenizer)
+        }
+        Some(b'\t' | b' ') => {
+            tokenizer.attempt(State::Next(StateName::Table(Step::RuleBreak)), State::Nok);
+            State::Redo(space_or_tab())
+        }
+        Some(b'|') => {
+            tokenizer.enter(Name::TableCellDivider);
+            tokenizer.consume();
+            tokenizer.exit(Name::TableCellDivider);
+            State::Next(StateName::Table(Step::RuleBreak))
+        }
+        Some(b':') => {
+            tokenizer.enter(Name::TableDelimiterMarker);
+            tokenizer.consume();
+            tokenizer.exit(Name::TableDelimiterMarker);
+            State::Next(StateName::Table(Step::RuleBreak))
+        }
+        _ => {
+            tokenizer.enter(Name::TableDelimiterFiller);
+            State::Redo(StateName::Table(Step::RuleFiller))
+        }
+    }
+}
+
+/// In the filler of a delimiter cell.
+///
+/// ```markdown
+///   | | a |
+/// > | | - |
+///       ^
+/// ```
+fn rule_filler(tokenizer: &mut Tokenizer) -> State {
+    if tokenizer.current == Some(b'-') {
+        tokenizer.consume();
+        State::Next(StateName::Table(Step::RuleFiller))
+    } else {
+        tokenizer.exit(Name::TableDelimiterFiller);
+        State::Redo(StateName::Table(Step::RuleBreak))
     }
 }
 
@@ -791,6 +699,9 @@ fn body_row_escape(tokenizer: &mut Tokenizer) -> State {
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut index = 0;
     let mut in_first_cell_before_pipe = true;
+    // The first row goes on a row before the tile, after a pipe: the first
+    // pipe here closes a cell, as one after a pipe does.
+    let mut resumed = core::mem::take(&mut tokenizer.resumed);
     let mut in_row = false;
     let mut in_delimiter_row = false;
     let mut last_cell = (0, 0, 0, 0);
@@ -827,7 +738,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             } else if matches!(event.name, Name::TableRow | Name::TableDelimiterRow) {
                 in_delimiter_row = event.name == Name::TableDelimiterRow;
                 in_row = true;
-                in_first_cell_before_pipe = true;
+                in_first_cell_before_pipe = !core::mem::take(&mut resumed);
                 last_cell = (0, 0, 0, 0);
                 cell = (0, index + 1, 0, 0);
 
@@ -1061,40 +972,18 @@ fn flush_table_end(tokenizer: &mut Tokenizer, index: usize, body: bool) {
     tokenizer.map.add(index + 1, 0, exits);
 }
 
-/// What the head of a table has counted so far.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Head {
-    /// Whether a delimiter (`|`, or `:` in the delimiter row) was seen.
-    seen: bool,
-    /// Number of cells in the head row.
-    cells: usize,
-    /// In the head row, the number of non-whitespace parts; in the
-    /// delimiter row, the number of delimiter cells.
-    count: usize,
-}
-
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
-    HeadRowBefore { head: Head },
-    HeadRowStart { head: Head },
-    HeadRowBreak { head: Head },
-    HeadRowData { head: Head },
-    HeadRowEscape { head: Head },
-    HeadDelimiterStart { head: Head },
-    HeadDelimiterBefore { head: Head },
-    HeadDelimiterCellBefore { head: Head },
-    HeadDelimiterValueBefore { head: Head },
-    HeadDelimiterLeftAlignmentAfter { head: Head },
-    HeadDelimiterFiller { head: Head },
-    HeadDelimiterRightAlignmentAfter { head: Head },
-    HeadDelimiterCellAfter { head: Head },
-    HeadDelimiterNok,
-    BodyRowStart,
-    BodyRowBreak,
-    BodyRowData,
-    BodyRowEscape,
+    BodyStart,
+    Resume,
+    Row,
+    RowData,
+    RowEscape,
+    Rule,
+    RuleBreak,
+    RuleFiller,
 }
 
 impl From<Step> for StateName {
@@ -1107,27 +996,13 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
-        Step::HeadRowBefore { head } => head_row_before(tokenizer, head),
-        Step::HeadRowStart { head } => head_row_start(tokenizer, head),
-        Step::HeadRowBreak { head } => head_row_break(tokenizer, head),
-        Step::HeadRowData { head } => head_row_data(tokenizer, head),
-        Step::HeadRowEscape { head } => head_row_escape(tokenizer, head),
-        Step::HeadDelimiterStart { head } => head_delimiter_start(tokenizer, head),
-        Step::HeadDelimiterBefore { head } => head_delimiter_before(tokenizer, head),
-        Step::HeadDelimiterCellBefore { head } => head_delimiter_cell_before(tokenizer, head),
-        Step::HeadDelimiterValueBefore { head } => head_delimiter_value_before(tokenizer, head),
-        Step::HeadDelimiterLeftAlignmentAfter { head } => {
-            head_delimiter_left_alignment_after(tokenizer, head)
-        }
-        Step::HeadDelimiterFiller { head } => head_delimiter_filler(tokenizer, head),
-        Step::HeadDelimiterRightAlignmentAfter { head } => {
-            head_delimiter_right_alignment_after(tokenizer, head)
-        }
-        Step::HeadDelimiterCellAfter { head } => head_delimiter_cell_after(tokenizer, head),
-        Step::HeadDelimiterNok => head_delimiter_nok(tokenizer),
-        Step::BodyRowStart => body_row_start(tokenizer),
-        Step::BodyRowBreak => body_row_break(tokenizer),
-        Step::BodyRowData => body_row_data(tokenizer),
-        Step::BodyRowEscape => body_row_escape(tokenizer),
+        Step::BodyStart => body_start(tokenizer),
+        Step::Resume => resume(tokenizer),
+        Step::Row => row(tokenizer),
+        Step::RowData => row_data(tokenizer),
+        Step::RowEscape => row_escape(tokenizer),
+        Step::Rule => rule(tokenizer),
+        Step::RuleBreak => rule_break(tokenizer),
+        Step::RuleFiller => rule_filler(tokenizer),
     }
 }

@@ -109,6 +109,7 @@ fn after(tokenizer: &mut Tokenizer) -> State {
             kind: LabelKind::Image,
             start: (tokenizer.events.len() - 6, tokenizer.events.len() - 1),
             inactive: false,
+            outer: None,
         });
         tokenizer.register_resolver_before(ResolveName::Label);
         State::Ok

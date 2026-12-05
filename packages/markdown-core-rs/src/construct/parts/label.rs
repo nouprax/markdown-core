@@ -123,7 +123,7 @@ fn at_break(tokenizer: &mut Tokenizer, mut label: Label) -> State {
         || matches!(tokenizer.current, None | Some(b'['))
         || (matches!(tokenizer.current, Some(b']')) && !label.seen)
     {
-        State::Nok
+        tokenizer.stop()
     } else {
         match tokenizer.current {
             Some(b'\n') => {

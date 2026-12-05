@@ -1,31 +1,63 @@
 //! Incremental transaction driver (`ParseDriver`), windowed `BlockLevel` scanner,
-//! `InlineLevel` segmented host runner, and `BlockTree` / `RelationIndex` coordinator.
+//! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
-use crate::ast::{Bounds, Destination, Flow, Kind, Node};
+use crate::ast::{Bounds, Destination, Kind, Node};
+use crate::construct::attention::{self, Lot, Pair};
+use crate::construct::citation::CiteScan;
+use crate::construct::parts::attributes;
 use crate::construct::{content, document, heading, string, text};
-use crate::event::{Content, Event, Kind as EventKind, Name, Point};
+use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role, Sort};
 use crate::parser::ParseState;
+use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
+use crate::session::scope::{SpanRun, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    BlockPiece, BlockRecord, BlockStats, BlockTree, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, OpenHead, TileItem, TileNode,
+    chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot, OpenHead,
+    Run, Spot, TileItem, TileNode, TileRecord, TileTree,
 };
-use crate::session::{Counters, EditDiff, FallbackReason, HostId, OwnerId, Revision, Side};
+use crate::session::{
+    Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
+};
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
-use crate::tokenizer::{Container, ContainerState, Definitions, FlowState, Resume, Tokenizer};
+use crate::tokenizer::{
+    Author, Container, ContainerState, Definitions, Far, Fate, Floor, FlowState, LabelKind,
+    LabelStart, LexMode, LinePos, Outer, Resume, SpanEnds, Tokenizer,
+};
 use crate::util::classes::normalize_label;
+use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
 use crate::util::slice::label;
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
+
+/// A row of a table is cut after a pipe that closes a cell whose count in
+/// the row is a multiple of this, where the piece is half of `ROW_BYTES`
+/// by then: where the row is cut turns on its cells, so that bytes
+/// written in a cell move no cut after it.
+const ROW_CELLS: usize = 64;
+
+/// A row of a table is cut after the first pipe that is this far in a
+/// piece of it: no piece of a row is much larger, but for a cell that is,
+/// and none that the row goes on after is less than half of it.
+const ROW_BYTES: usize = 1024;
+
+/// How far around a delimiter of a long line of a paragraph the line is
+/// looked at for a better one to cut it at: a tile of such a line has
+/// more than this much bytes, and about twice as much.
+const PROSE_SPAN: usize = 512;
+/// How much times `PROSE_SPAN` a piece of a line of a paragraph is at
+/// most, but for a word that is longer.
+const PIECE_SPANS: usize = 4;
+/// How much of a line is read to tell what it starts with.
+const PROBE_BYTES: usize = 256;
 
 /// Hidden test-only fault switches used to prove tests catch broken invariants (Spec §7.2.G).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -36,15 +68,32 @@ pub struct FaultSwitch {
     pub drop_miss_deps: bool,
     /// Ignore open fenced-code state at blank-line tile checkpoints.
     pub weak_fence_check: bool,
+    /// How much cells and how much bytes a tile of a row of a table has,
+    /// when not `ROW_CELLS` and `ROW_BYTES`: no fault, but what a wide
+    /// row does is then done by a narrow one.
+    pub row_tile: Option<(usize, usize)>,
+    /// How far around a delimiter a line of a paragraph is looked at,
+    /// when not `PROSE_SPAN`: no fault, but what a long line does is then
+    /// done by a short one.
+    pub prose_span: Option<usize>,
+    /// How much of the text a tile is first read in, and how much more at
+    /// the least when that was short, when not `INIT_WIN_BYTES`: no
+    /// fault, but what a tile wider than its window does is then done by
+    /// a small one.
+    pub window: Option<usize>,
 }
 
 /// Complete immutable state held inside a published [`crate::session::Snapshot`].
+///
+/// Only this module can build one: `_sealed` is private to it, so no other
+/// layer can assemble text, tree and index that no transaction produced.
 #[derive(Clone, Debug)]
 pub(crate) struct DriverState {
-    pub text: TextStore,
-    pub tree: BlockTree,
-    pub relations: RelationIndex,
-    pub doc_span_end: usize,
+    pub(crate) text: TextStore,
+    pub(crate) tree: TileTree,
+    pub(crate) relations: RelationIndex,
+    pub(crate) doc_span_end: usize,
+    _sealed: (),
 }
 
 /// Monotonic ID allocator owned by [`crate::session::Session`].
@@ -96,6 +145,32 @@ struct RawTile {
     block_events: Arc<Vec<Event>>,
     raw_hosts: Vec<RawHost>,
     defs: Vec<DefRecord>,
+    /// Whether content in the tile could be read otherwise with more
+    /// lines of it: no paragraph of it is cut then.
+    unsettled: bool,
+}
+
+/// Where a scan is told to end its tile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Limit {
+    /// The line start, from the start of the tile.
+    at: usize,
+    /// Whether the line there goes on with the paragraph before it, which
+    /// kept open; else what is there starts another chain of containers.
+    prose: bool,
+    /// Whether a paragraph or a table starts there: where content is open
+    /// before it, the line is one of that content, or interrupts it from
+    /// where it is.
+    starts: bool,
+}
+
+/// What one scan from the start of a tile comes to.
+enum Scan {
+    /// A tile, and the bytes it was read from.
+    Tile(Box<RawTile>, Vec<u8>),
+    /// The line at `at` goes on with the paragraph before it, and the scan
+    /// read as far as `seen`: the tile ends there.
+    Prose { at: usize, seen: usize },
 }
 
 /// Open a fresh session state from `source` and `profile` without whole-document flattening.
@@ -111,17 +186,27 @@ pub(crate) fn open_initial(
     rebuild_all_on_text(text, doc_span_end, profile, &mut relations, ids, switches)
 }
 
-type ReusableMap = BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>)>;
+type ReusableMap<'a> =
+    BTreeMap<(usize, usize, usize, bool), (HostId, Arc<InlineData>, &'a [Bounds], (bool, bool))>;
 
 /// Inputs to [`commit_transaction`].
 pub(crate) struct CommitInput<'a> {
     pub prior: &'a DriverState,
-    pub base_rev: Revision,
-    pub new_rev: Revision,
     pub new_text: TextStore,
     pub pos_map: PositionMap,
     pub old_profile: &'a DialectProfile,
     pub new_profile: &'a DialectProfile,
+}
+
+/// A stretch of a window between tiles that stay as they were.
+struct Stretch {
+    /// The tiles that were there, of those of the window.
+    olds: core::ops::Range<usize>,
+    /// The tiles that are read there: where each starts, what was
+    /// scanned, and the lines it unites.
+    news: Vec<(usize, RawTile, Option<United>)>,
+    /// The tile after them, which kept.
+    kept: Option<Arc<TileRecord>>,
 }
 
 struct RescanWindow {
@@ -136,6 +221,78 @@ struct HeldTile {
     new_start: usize,
     raw: RawTile,
     slots: Vec<HeldSlot>,
+    united: Option<United>,
+}
+
+/// The lines that a tile unites, each read alone.
+struct United {
+    /// Their loose ends.
+    ends: SpanEnds,
+    /// The definitions that they asked for. The host of the tile asks for
+    /// them too: one that comes or goes changes the loose ends of a line,
+    /// whatever the lines are read as together.
+    asked: Vec<DefKey>,
+}
+
+impl United {
+    /// The lines of the tiles of `hull` in `tree`, whose loose ends are
+    /// `ends`.
+    fn of(tree: &TileTree, hull: &Hull, ends: SpanEnds) -> United {
+        let mut asked = BTreeSet::new();
+        for tile in hull.first..=hull.last {
+            if let Some((_, rec)) = tree.tile_at(tile) {
+                for host in &rec.hosts {
+                    asked.extend(host.data.probed_defs.iter().cloned());
+                }
+            }
+        }
+        United {
+            ends,
+            asked: asked.into_iter().collect(),
+        }
+    }
+
+    /// `data`, which a host of the tile read, asks for what the lines did.
+    fn asks(&self, data: &mut Arc<InlineData>) {
+        let data = Arc::make_mut(data);
+        for each in &self.asked {
+            if !data.probed_defs.contains(each) {
+                data.probed_defs.push(each.clone());
+            }
+        }
+    }
+}
+
+/// Tiles to read as one, or to read line by line again.
+#[derive(Clone, Copy, Debug)]
+struct Hull {
+    /// The first and the last of the tiles.
+    first: usize,
+    last: usize,
+    /// Where they start and end.
+    bounds: Bounds,
+    /// Whether the paragraph has lines after them.
+    open: bool,
+    /// The loose ends of their lines, each read alone: none when the
+    /// lines are each a tile again.
+    united: Option<SpanEnds>,
+}
+
+/// What tiles a pass reads as one, by where the first of them starts.
+type Plan = BTreeMap<usize, Hull>;
+
+/// What a pass over windows of tiles made.
+struct Pass {
+    state: DriverState,
+    effects: Effects,
+    /// Where each tile that was read starts.
+    read: Vec<usize>,
+    /// Where each tile starts that unites lines and has a host that a
+    /// definition elsewhere reached: what ties its lines may be other.
+    stale: BTreeSet<usize>,
+    /// Where each stretch of tiles that was read starts: a scan before it
+    /// that the text after it settled could be settled otherwise.
+    fronts: Vec<usize>,
 }
 
 enum HeldSlot {
@@ -148,29 +305,791 @@ enum HeldSlot {
     },
 }
 
-struct PriorListProbe {
-    mapped_probe_byte: usize,
-    list_depth: usize,
-    old_tight: bool,
+/// The tiles a transaction read again, removed or made, and those whose
+/// hosts a definition elsewhere reached.
+#[derive(Debug, Default)]
+struct Effects {
+    text_edits: Vec<CommittedEdit>,
+    /// Tiles that are no more, with where each was.
+    removed: Vec<(OwnerId, Bounds)>,
+    /// New tiles, with where each is.
+    inserted: Vec<(OwnerId, Bounds)>,
+    /// Tiles read again in place, with where each was and is.
+    replaced: Vec<(OwnerId, Bounds, Bounds)>,
+    /// Tiles whose bytes are as they were, with a host that probed a
+    /// definition which changed.
+    remote: Vec<(OwnerId, Bounds)>,
 }
 
-struct SplicedTableProbe {
-    reused_row_start: usize,
-    old_head_owner: OwnerId,
-    old_cols: Vec<Flow>,
+/// What a transaction changed: what an
+/// [`EditDiff`][crate::session::EditDiff] lists.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    pub text_edits: Vec<CommittedEdit>,
+    /// The tiles that read otherwise, in the order of where each is, then
+    /// was.
+    pub tiles: Vec<TileDelta>,
 }
 
-/// Execute the fixed 8-step incremental edit transaction.
-#[allow(clippy::too_many_lines)]
+/// Execute the fixed 8-step incremental edit transaction, and tell what it
+/// changed.
 pub(crate) fn commit_transaction(
     input: CommitInput<'_>,
     ids: &mut IdSource,
     switches: FaultSwitch,
-) -> (DriverState, EditDiff, Counters) {
+) -> (DriverState, Outcome, Counters) {
+    let prior = input.prior;
+    // A whole new document has no tile that is as it was.
+    let kept = input.old_profile.id() == input.new_profile.id();
+    let (state, effects, counters) = transact(input, ids, switches);
+    let tiles = altered_tiles(prior, &state, &effects, kept);
+    let outcome = Outcome {
+        text_edits: effects.text_edits,
+        tiles,
+    };
+    (state, outcome, counters)
+}
+
+/// One side of a transaction: the document before it, or after it.
+struct Half<'a> {
+    state: &'a DriverState,
+    reader: Reader<'a>,
+}
+
+impl<'a> Half<'a> {
+    fn new(state: &'a DriverState) -> Self {
+        Self {
+            state,
+            reader: Reader::new(&state.tree, &state.text, state.doc_span_end),
+        }
+    }
+
+    /// The piece of `owner`, and where it is.
+    fn piece(&self, owner: OwnerId) -> Option<(usize, Bounds)> {
+        let order = self.state.relations.owner_order(owner)?;
+        let (piece, start, rec) = self.state.tree.tile_at_order_key(order)?;
+        (rec.owner_id == owner).then(|| (piece, Bounds::new(start, start + rec.tile_bytes)))
+    }
+
+    fn piece_of(&self, owner: OwnerId) -> Option<Bounds> {
+        self.piece(owner).map(|(_, bounds)| bounds)
+    }
+
+    /// The tile that the piece of `owner` is of.
+    fn tile_with(&self, owner: OwnerId) -> Option<usize> {
+        let (piece, _) = self.piece(owner)?;
+        self.state.tree.tile_of(piece)
+    }
+
+    /// The tile of `owner`: the one whose first piece is of it.
+    fn index_of(&self, owner: OwnerId) -> Option<usize> {
+        let tile = self.tile_with(owner)?;
+        let (_, part) = self.record(tile)?;
+        (part.owner() == owner).then_some(tile)
+    }
+
+    /// Where the tile `tile` is, and its pieces.
+    fn record(&self, tile: usize) -> Option<(Bounds, Part<'a>)> {
+        let tree = &self.state.tree;
+        let pieces = tree.tile_pieces(tile)?;
+        let (start, first) = tree.tile_at(pieces.start)?;
+        let (from, last) = tree.tile_at(pieces.end - 1)?;
+        let part = Part {
+            tree,
+            pieces,
+            ends: [first, last],
+        };
+        Some((Bounds::new(start, from + last.tile_bytes), part))
+    }
+
+    /// The tile that holds the byte at `offset`.
+    fn tile_at(&self, offset: usize) -> Option<usize> {
+        let tree = &self.state.tree;
+        let last = tree.tile_count().checked_sub(1)?;
+        let (piece, _, _) = tree.tile_at_byte(offset)?;
+        Some(tree.tile_of(piece).map_or(last, |tile| tile.min(last)))
+    }
+
+    /// Whether the tile at `tile` is in the container at `bounds`.
+    fn holds(&self, tile: usize, bounds: Bounds) -> bool {
+        self.reader
+            .pieces(tile)
+            .map(|pieces| self.reader.around(pieces))
+            .is_some_and(|around| around.heads.iter().any(|head| head.bounds == bounds))
+    }
+
+    /// Whether the tile has an identifier line, which gives its identifier
+    /// to what is before it: such a line is a piece of its own, the first
+    /// of its tile or the last.
+    fn names(&self, tile: usize) -> bool {
+        self.record(tile).is_some_and(|(_, part)| {
+            part.ends.iter().any(|rec| {
+                rec.rel_items
+                    .iter()
+                    .any(|item| matches!(item, TileItem::Node(TileNode::AnchorLine { .. })))
+            })
+        })
+    }
+
+    /// Whether the piece at `piece` has a host that probed a definition
+    /// that `moved` tells is another.
+    fn probes(&self, piece: usize, moved: impl Fn(&DefKey) -> bool) -> bool {
+        self.state.tree.tile_at(piece).is_some_and(|(_, rec)| {
+            rec.hosts
+                .iter()
+                .flat_map(|host| &host.data.probed_defs)
+                .any(moved)
+        })
+    }
+}
+
+/// The pieces of one tile, in order: where they are in the tree, and the
+/// first and the last of them. What tells two tiles apart is asked of the
+/// summaries of the tree, so a tile of much pieces is not walked.
+struct Part<'a> {
+    tree: &'a TileTree,
+    pieces: Range<usize>,
+    ends: [&'a Arc<TileRecord>; 2],
+}
+
+impl Part<'_> {
+    /// Whose the tile is: its first piece tells.
+    fn owner(&self) -> OwnerId {
+        self.ends[0].owner_id
+    }
+
+    /// Whether the tile is cut as `other` is, and whether each piece then
+    /// reads by its own as the one of `other` does.
+    fn same(&self, other: &Self) -> (bool, bool) {
+        let seal = |part: &Self| part.tree.sum_of(part.pieces.clone()).seal;
+        seal(self).same(seal(other))
+    }
+
+    /// How much of the first pieces of the tile, and then of its last, are
+    /// as those of `old` are.
+    fn kept(&self, old: &Self) -> (usize, usize) {
+        let least = self.pieces.len().min(old.pieces.len());
+        let run = |most: usize, back: bool| {
+            self.tree
+                .same_run(&self.pieces, (old.tree, &old.pieces), (most, back))
+        };
+        let lead = run(least, false);
+        (lead, run(least - lead, true))
+    }
+
+    /// The pieces of the tile and those of `old` that are not as the
+    /// other has them: those between the first and the last that are.
+    fn middle(&self, old: &Self) -> (Range<usize>, Range<usize>) {
+        let (lead, tail) = self.kept(old);
+        let of = |part: &Self| part.pieces.start + lead..part.pieces.end - tail;
+        (of(self), of(old))
+    }
+
+    /// Where the pieces `pieces` of the tile are.
+    fn span(&self, pieces: Range<usize>) -> Option<Bounds> {
+        let last = pieces
+            .end
+            .checked_sub(1)
+            .filter(|last| pieces.start <= *last)?;
+        let (start, _) = self.tree.tile_at(pieces.start)?;
+        let (from, rec) = self.tree.tile_at(last)?;
+        Some(Bounds::new(start, from + rec.tile_bytes))
+    }
+
+    /// The pieces of the tile that are not as those of `old` are: from
+    /// the first to the last. Where a piece went and each other is as it
+    /// was, those are the pieces it was between.
+    fn differs(&self, old: &Self) -> Option<Bounds> {
+        let (lead, tail) = self.kept(old);
+        let count = self.pieces.len();
+        if lead + tail == count && count == old.pieces.len() {
+            return None;
+        }
+        let (start, end) = if lead + tail == count {
+            (lead.saturating_sub(1), (lead + 1).min(count))
+        } else {
+            (lead, count - tail)
+        };
+        self.span(self.pieces.start + start..self.pieces.start + end)
+    }
+
+    /// The pieces of the tile, which is at `to`, that `bounds` meet or end
+    /// at: from the first to the last.
+    fn around(&self, bounds: Bounds, to: Bounds) -> Option<Bounds> {
+        if !meets_or_abuts(bounds, to) {
+            return None;
+        }
+        if to.end == to.start {
+            return Some(to);
+        }
+        let last = self.pieces.end - 1;
+        let at = |offset: usize| {
+            let (piece, _, _) = self.tree.tile_at_byte(offset)?;
+            Some(piece.clamp(self.pieces.start, last))
+        };
+        // The piece that ends at the bounds or past where they start, and
+        // the one that starts where they end or before.
+        let first = at(bounds.start.max(to.start + 1) - 1)?;
+        let last = at(bounds.end.min(to.end - 1))?;
+        self.span(first..last + 1)
+    }
+}
+
+/// The least bounds that hold both.
+fn hull(one: Option<Bounds>, other: Option<Bounds>) -> Option<Bounds> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(Bounds::new(
+            one.start.min(other.start),
+            one.end.max(other.end),
+        )),
+        (one, other) => one.or(other),
+    }
+}
+
+fn meets_or_abuts(one: Bounds, other: Bounds) -> bool {
+    one.start <= other.end && other.start <= one.end
+}
+
+fn meets(one: Bounds, other: Bounds) -> bool {
+    one.start < other.end && other.start < one.end
+}
+
+/// Whether an edit changed bytes of a tile that was at `old` and is at `new`.
+fn touched(edits: &[CommittedEdit], old: Option<Bounds>, new: Option<Bounds>) -> bool {
+    edits.iter().any(|edit| {
+        old.is_some_and(|bounds| meets(edit.old_range, bounds))
+            || new.is_some_and(|bounds| meets(edit.new_range, bounds))
+    })
+}
+
+/// Where the old offset `at`, which is at the start of a tile, is now.
+fn mapped(edits: &[CommittedEdit], at: usize) -> usize {
+    let mut out = at;
+    for edit in edits {
+        if edit.old_range.end <= at {
+            out = edit.new_range.end + (at - edit.old_range.end);
+        } else if edit.old_range.start < at {
+            out = edit.new_range.end;
+        }
+    }
+    out
+}
+
+/// Where the new offset `at`, which is at the start of a tile, was.
+fn unmapped(edits: &[CommittedEdit], at: usize) -> usize {
+    let mut out = at;
+    for edit in edits {
+        if edit.new_range.end <= at {
+            out = edit.old_range.end + (at - edit.new_range.end);
+        } else if edit.new_range.start < at {
+            out = edit.old_range.end;
+        }
+    }
+    out
+}
+
+/// The causes that tell the tile at `was` of `old` from the tile at `now`
+/// of `new`, but for the text and for references, and whether the whole
+/// tile reads otherwise by them: not its pieces that are not as they were
+/// alone.
+///
+/// A tile reads as its own record says ([`TileRecord::mark`]) in the
+/// containers around it ([`Reader::around`]): no node and no token is made
+/// to tell two tiles apart.
+fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool) {
+    let mut causes = Causes::default();
+    let (Some((from, left)), Some((to, other))) = (old.record(was), new.record(now)) else {
+        return (causes, false);
+    };
+    let around = |half: &Half<'_>, tile: usize| {
+        half.reader
+            .pieces(tile)
+            .map(|pieces| half.reader.around(pieces))
+    };
+    let (Some(before), Some(after)) = (around(old, was), around(new, now)) else {
+        return (causes, false);
+    };
+    // Two tiles that are cut otherwise are told apart by what they read
+    // as: the pieces are not of what a tile is. Those of them that are as
+    // they were read as they did, so the rest tell.
+    let (cut, own) = other.same(&left);
+    let own = cut && own
+        || !cut && {
+            let (here, there) = other.middle(&left);
+            old.reader.reads_as(there, &new.reader, here)
+        };
+    let pairs = || before.heads.iter().zip(&after.heads);
+    // A head is another where it starts otherwise in the tile.
+    let opener = |head: &Head, base: usize| {
+        head.shown.opener.map(|found| {
+            (
+                found.bounds.start.saturating_sub(base),
+                found.bounds.end.saturating_sub(base),
+                found.head_nodes,
+            )
+        })
+    };
+    let shape = before.heads.len() == after.heads.len()
+        && pairs().all(|(one, two)| opener(one, from.start) == opener(two, to.start));
+    // What is of a container in the tile is as much of the tile, from where
+    // to where: how many containers end in it is of this, and not of its
+    // record.
+    let held = |head: &Head, base: usize| {
+        (
+            head.extent.start.saturating_sub(base),
+            head.extent.end.saturating_sub(base),
+        )
+    };
+    let extents = pairs().all(|(one, two)| held(one, from.start) == held(two, to.start));
+    // The tile that opens a fenced container has its one fence: closed or
+    // not by a fence in another tile.
+    let fences = pairs()
+        .any(|(one, two)| one.shown.opener.is_some() && one.shown.closed != two.shown.closed);
+    let named = |around: &Around, base: usize| -> Vec<(String, usize, usize)> {
+        around
+            .names
+            .iter()
+            .map(|(id, bounds)| {
+                (
+                    id.clone(),
+                    bounds.start.saturating_sub(base),
+                    bounds.end.saturating_sub(base),
+                )
+            })
+            .collect()
+    };
+    // An identifier line is a node of its tile where no block takes its
+    // identifier, and the lines of a paragraph are one where it has no
+    // line in another tile: which nodes the tile has is of the tiles
+    // around it too. The nodes are those of its first piece and of its
+    // last ([`Reader::around`]): they tell two tiles apart that are cut
+    // the same.
+    let nodes = |around: &Around, base: usize| -> Vec<(usize, bool)> {
+        around
+            .nodes
+            .iter()
+            .map(|(start, cut)| (start.saturating_sub(base), *cut))
+            .collect()
+    };
+    if !own
+        || !shape
+        || !extents
+        || fences
+        || named(&before, from.start) != named(&after, to.start)
+        || (cut && nodes(&before, from.start) != nodes(&after, to.start))
+    {
+        causes = causes.with(Cause::Structure);
+    }
+    let fields = shape
+        && pairs().any(|(one, two)| {
+            // The fields of a head hold no node: each is told at once.
+            one.shown.shell.kind != two.shown.shell.kind
+                || one.shown.shell.anchor != two.shown.shell.anchor
+                || one.shown.shell.attributes != two.shown.shell.attributes
+                || one.shown.slot != two.shown.slot
+                || one.shown.offset != two.shown.offset
+                || one.shown.closed != two.shown.closed
+        });
+    if fields {
+        causes = causes.with(Cause::Container);
+    }
+    // What a piece of the tile is not told to read otherwise by: a
+    // container that is another, or that holds another share of the tile
+    // than the bytes that came or went make it, a node that an identifier
+    // line names, and the nodes of pieces that are as they were.
+    let rest = |head: &Head, bounds: Bounds| {
+        (
+            head.extent.start.saturating_sub(bounds.start),
+            bounds.end.saturating_sub(head.extent.end),
+        )
+    };
+    let shares = pairs().all(|(one, two)| rest(one, from) == rest(two, to));
+    let ends = |around: &Around, bounds: Bounds| -> Vec<(String, usize, usize)> {
+        around
+            .names
+            .iter()
+            .map(|(id, node)| {
+                (
+                    id.clone(),
+                    node.start.saturating_sub(bounds.start),
+                    bounds.end.saturating_sub(node.end),
+                )
+            })
+            .collect()
+    };
+    let wide = fields
+        || !shape
+        || !shares
+        || fences
+        || ends(&before, from) != ends(&after, to)
+        || (cut && own && nodes(&before, from.start) != nodes(&after, to.start));
+    (causes, wide)
+}
+
+/// The search for the tiles that a transaction changed.
+///
+/// The transaction tells which tiles it read again, removed or made, and
+/// which have a host that a definition elsewhere reached. A tile whose
+/// record is as it was can still read otherwise: through a container it is
+/// in, whose fields the tile that opens or ends the container, or one in
+/// it, decides, and through the identifier line after a block. Those are
+/// found from the tiles that did change.
+struct Finder<'a> {
+    old: Half<'a>,
+    new: Half<'a>,
+    edits: &'a [CommittedEdit],
+    /// The tiles that were looked at, by where they were and are.
+    was: BTreeSet<usize>,
+    now: BTreeSet<usize>,
+    /// The tiles that the transaction told of, by where they were and are.
+    told_was: BTreeSet<usize>,
+    told_now: BTreeSet<usize>,
+    /// The tiles on both sides that read otherwise, by where they are.
+    other_now: BTreeSet<usize>,
+    /// The containers whose tiles were each looked at.
+    held: BTreeSet<(bool, usize, usize)>,
+    /// The pieces that the transaction told of, by where they were and
+    /// are: each piece that is not as it was, and each that probed a
+    /// definition that is another.
+    hit_was: BTreeSet<usize>,
+    hit_now: BTreeSet<usize>,
+    out: BTreeMap<(usize, bool, usize), TileDelta>,
+}
+
+impl Finder<'_> {
+    /// Whether the definition `each` is another.
+    fn moved(&self, each: &DefKey) -> bool {
+        self.old.state.relations.winner(each) != self.new.state.relations.winner(each)
+    }
+
+    /// Whether a definition that the tile probed, before or now, is
+    /// another: a piece that probed one is one the transaction told of.
+    fn referred(&self, was: &Part<'_>, now: &Part<'_>) -> bool {
+        let moved = |each: &DefKey| self.moved(each);
+        self.hit_was
+            .range(was.pieces.clone())
+            .any(|piece| self.old.probes(*piece, moved))
+            || self
+                .hit_now
+                .range(now.pieces.clone())
+                .any(|piece| self.new.probes(*piece, moved))
+    }
+
+    /// The pieces of the tile `now` that probe a definition that is
+    /// another: from the first to the last. A piece that probed one
+    /// before and does no more reads otherwise.
+    fn probed(&self, now: &Part<'_>) -> Option<Bounds> {
+        self.hit_now
+            .range(now.pieces.clone())
+            .filter(|piece| self.new.probes(**piece, |each| self.moved(each)))
+            .fold(None, |part, piece| hull(part, now.span(*piece..*piece + 1)))
+    }
+
+    fn list(&mut self, delta: TileDelta) {
+        if delta.causes.is_vacant() {
+            return;
+        }
+        let at = match (delta.after, delta.before) {
+            (Some(new), _) => new.start,
+            (None, Some(old)) => mapped(self.edits, old.start),
+            (None, None) => return,
+        };
+        self.out.insert(
+            (
+                at,
+                delta.after.is_some(),
+                delta.before.map_or(0, |old| old.start),
+            ),
+            delta,
+        );
+    }
+
+    /// A tile that is on one side alone.
+    fn lone(&mut self, owner: OwnerId, old: Option<Bounds>, new: Option<Bounds>) {
+        let was = old.and_then(|_| self.old.index_of(owner));
+        let now = new.and_then(|_| self.new.index_of(owner));
+        self.was.extend(was);
+        self.now.extend(now);
+        let mut causes = Causes::default().with(Cause::Structure);
+        if touched(self.edits, old, new) {
+            causes = causes.with(Cause::Text);
+        }
+        // No definition is another for a host that was not, or is no more.
+        self.list(TileDelta {
+            owner,
+            before: old,
+            after: new,
+            touched: new,
+            causes,
+        });
+    }
+
+    /// A tile that is on both sides: at `was` before, and at `now`.
+    fn pair(&mut self, was: usize, now: usize) {
+        let fresh = self.now.insert(now);
+        self.was.insert(was);
+        if !fresh {
+            return;
+        }
+        let (Some((from, left)), Some((to, rec))) = (self.old.record(was), self.new.record(now))
+        else {
+            return;
+        };
+        let (mut causes, wide) = told(&self.old, was, &self.new, now);
+        if touched(self.edits, Some(from), Some(to)) {
+            causes = causes.with(Cause::Text);
+        }
+        if self.referred(&left, &rec) {
+            causes = causes.with(Cause::Reference);
+        }
+        if !causes.is_vacant() {
+            self.other_now.insert(now);
+        }
+        // The part that reads otherwise: the whole tile where a container
+        // around it or what it is to its neighbours is another, and else
+        // its pieces that are not as they were, those an edit meets and
+        // those that probed a definition that is another.
+        let part = if wide {
+            to
+        } else {
+            let mut part = rec.differs(&left);
+            for edit in self.edits {
+                if meets_or_abuts(edit.new_range, to) {
+                    part = hull(part, rec.around(edit.new_range, to));
+                }
+            }
+            hull(part, self.probed(&rec)).unwrap_or(to)
+        };
+        self.list(TileDelta {
+            owner: rec.owner(),
+            before: Some(from),
+            after: Some(to),
+            touched: Some(part),
+            causes,
+        });
+    }
+
+    /// The tiles of the other side that hold bytes from the first to the
+    /// last piece that the transaction tells of in each of `tiles`, tiles
+    /// of a side.
+    fn across(&self, fresh: bool, tiles: &BTreeSet<usize>) -> Vec<usize> {
+        let (here, there) = (self.half(fresh), self.half(!fresh));
+        let hit = if fresh { &self.hit_now } else { &self.hit_was };
+        let mut out = Vec::new();
+        for tile in tiles {
+            let Some((_, part)) = here.record(*tile) else {
+                continue;
+            };
+            let mut told = hit.range(part.pieces.clone());
+            let (Some(first), Some(last)) = (told.next(), told.next_back()) else {
+                continue;
+            };
+            let Some(bounds) = part.span(*first..*last + 1) else {
+                continue;
+            };
+            let (start, end) = if fresh {
+                (
+                    unmapped(self.edits, bounds.start),
+                    unmapped(self.edits, bounds.end),
+                )
+            } else {
+                (
+                    mapped(self.edits, bounds.start),
+                    mapped(self.edits, bounds.end),
+                )
+            };
+            if let (Some(from), Some(to)) = (there.tile_at(start), there.tile_at(end.max(1) - 1)) {
+                out.extend(from..=to);
+            }
+        }
+        out
+    }
+
+    fn half(&self, fresh: bool) -> &Half<'_> {
+        if fresh {
+            &self.new
+        } else {
+            &self.old
+        }
+    }
+
+    /// The tile at `tile` of a side on the other side, when it is on both.
+    fn other(&self, fresh: bool, tile: usize) -> Option<(usize, usize)> {
+        let (_, rec) = self.half(fresh).record(tile)?;
+        let far = self.half(!fresh).index_of(rec.owner())?;
+        Some(if fresh { (far, tile) } else { (tile, far) })
+    }
+
+    /// Whether the tile at `tile` of a side is in `first..=last`, was not
+    /// told of, and reads otherwise on the other side.
+    fn tells(&mut self, fresh: bool, tile: Option<usize>, first: usize, last: usize) -> bool {
+        let Some(tile) = tile.filter(|tile| (first..=last).contains(tile)) else {
+            return false;
+        };
+        let told = if fresh {
+            &self.told_now
+        } else {
+            &self.told_was
+        };
+        if told.contains(&tile) {
+            return false;
+        }
+        let Some((was, now)) = self.other(fresh, tile) else {
+            return false;
+        };
+        self.pair(was, now);
+        self.other_now.contains(&now)
+    }
+
+    /// The tiles that read otherwise through the tile at `tile`, which
+    /// changed: those of each container it is in, when a tile next to it
+    /// tells that the container is another, and an identifier line after
+    /// it. What a tile reads of a container is of the whole container, of
+    /// the share of it before the tile, or of the fence at its other end:
+    /// so of a run of changed tiles the tile before it and the tile after
+    /// it tell of each tile between the fences, and the tiles of the
+    /// fences tell of each other.
+    fn reach(&mut self, fresh: bool, tile: usize) {
+        let reader = &self.half(fresh).reader;
+        let heads: Vec<Bounds> = reader
+            .pieces(tile)
+            .map(|pieces| reader.around(pieces))
+            .map(|around| around.heads.iter().map(|head| head.bounds).collect())
+            .unwrap_or_default();
+        for bounds in heads {
+            if bounds.end <= bounds.start || self.held.contains(&(fresh, bounds.start, bounds.end))
+            {
+                continue;
+            }
+            let here = self.half(fresh);
+            let (Some(first), Some(mut last)) =
+                (here.tile_at(bounds.start), here.tile_at(bounds.end - 1))
+            else {
+                continue;
+            };
+            let close = last;
+            // The blank lines after a container, and the identifier line
+            // that names it, are in it too.
+            while here.holds(last + 1, bounds) {
+                last += 1;
+            }
+            let near = [
+                tile.checked_sub(1),
+                Some(tile + 1),
+                Some(first),
+                Some(close),
+            ];
+            if !near
+                .into_iter()
+                .any(|each| self.tells(fresh, each, first, last))
+            {
+                continue;
+            }
+            self.held.insert((fresh, bounds.start, bounds.end));
+            for each in first..=last {
+                if let Some((was, now)) = self.other(fresh, each) {
+                    self.pair(was, now);
+                }
+            }
+        }
+        if self.half(fresh).names(tile + 1) {
+            if let Some((was, now)) = self.other(fresh, tile + 1) {
+                self.pair(was, now);
+            }
+        }
+    }
+}
+
+/// The changed tiles of the transaction from `old` to `new`, of which the
+/// transaction tells `effects`: `kept` tells whether a tile can be as it
+/// was.
+fn altered_tiles(
+    old: &DriverState,
+    new: &DriverState,
+    effects: &Effects,
+    kept: bool,
+) -> Vec<TileDelta> {
+    let mut finder = Finder {
+        old: Half::new(old),
+        new: Half::new(new),
+        edits: &effects.text_edits,
+        was: BTreeSet::new(),
+        now: BTreeSet::new(),
+        told_was: BTreeSet::new(),
+        told_now: BTreeSet::new(),
+        other_now: BTreeSet::new(),
+        held: BTreeSet::new(),
+        hit_was: BTreeSet::new(),
+        hit_now: BTreeSet::new(),
+        out: BTreeMap::new(),
+    };
+    // The tiles that the pieces the transaction tells of are of.
+    let both = effects
+        .replaced
+        .iter()
+        .map(|(owner, _, _)| owner)
+        .chain(effects.remote.iter().map(|(owner, _)| owner));
+    let mut before: BTreeSet<usize> = BTreeSet::new();
+    let mut after: BTreeSet<usize> = BTreeSet::new();
+    let went = effects.removed.iter().map(|(owner, _)| owner);
+    let came = effects.inserted.iter().map(|(owner, _)| owner);
+    for owner in went.chain(both.clone()) {
+        if let Some((piece, _)) = finder.old.piece(*owner) {
+            finder.hit_was.insert(piece);
+            before.extend(finder.old.state.tree.tile_of(piece));
+        }
+    }
+    for owner in came.chain(both) {
+        if let Some((piece, _)) = finder.new.piece(*owner) {
+            finder.hit_now.insert(piece);
+            after.extend(finder.new.state.tree.tile_of(piece));
+        }
+    }
+    // The pieces between two of a tile that the transaction tells of can
+    // be of other tiles on the other side, where the two were no pieces of
+    // one tile: lines that a node of the text spans are one tile. Each
+    // tile there that holds bytes between the two is looked at.
+    let (was, now) = (finder.across(false, &before), finder.across(true, &after));
+    before.extend(now);
+    after.extend(was);
+    // A tile is on both sides when its first piece is whose it was.
+    for (fresh, tiles) in [(false, before), (true, after)] {
+        for tile in tiles {
+            let Some((bounds, part)) = finder.half(fresh).record(tile) else {
+                continue;
+            };
+            let owner = part.owner();
+            match (finder.other(fresh, tile), fresh) {
+                (Some((was, now)), _) => finder.pair(was, now),
+                (None, true) => finder.lone(owner, None, Some(bounds)),
+                (None, false) => finder.lone(owner, Some(bounds), None),
+            }
+        }
+    }
+    if kept {
+        let was: Vec<usize> = finder.was.iter().copied().collect();
+        let now: Vec<usize> = finder.now.iter().copied().collect();
+        finder.told_was = was.iter().copied().collect();
+        finder.told_now = now.iter().copied().collect();
+        for tile in was {
+            finder.reach(false, tile);
+        }
+        for tile in now {
+            finder.reach(true, tile);
+        }
+    }
+    finder.out.into_values().collect()
+}
+
+/// The transaction itself: the new state, and what was read again.
+#[allow(clippy::too_many_lines)]
+fn transact(
+    input: CommitInput<'_>,
+    ids: &mut IdSource,
+    switches: FaultSwitch,
+) -> (DriverState, Effects, Counters) {
     let CommitInput {
         prior,
-        base_rev,
-        new_rev,
         new_text,
         pos_map,
         old_profile,
@@ -210,14 +1129,11 @@ pub(crate) fn commit_transaction(
                 Bounds::new(new_start, new_start + rec.tile_bytes),
             ));
         }
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners,
-            inserted_owners,
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            removed: removed_owners,
+            inserted: inserted_owners,
+            ..Effects::default()
         };
         return (rebuilt, diff, counters);
     }
@@ -233,23 +1149,20 @@ pub(crate) fn commit_transaction(
         counters.ran_to_eof = true;
         let state = DriverState {
             text: new_text,
-            tree: BlockTree::default(),
+            tree: TileTree::default(),
             relations: RelationIndex::default(),
             doc_span_end: 0,
+            _sealed: (),
         };
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners,
-            inserted_owners: Vec::new(),
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            removed: removed_owners,
+            ..Effects::default()
         };
         return (state, diff, counters);
     }
 
-    let old_tile_count = prior.tree.tile_count();
+    let old_tile_count = prior.tree.piece_count();
     if old_tile_count == 0 {
         let mut relations = RelationIndex::default();
         let (rebuilt, sub_counters) = rebuild_all_on_text(
@@ -268,38 +1181,50 @@ pub(crate) fn commit_transaction(
                 Bounds::new(new_start, new_start + rec.tile_bytes),
             ));
         }
-        let diff = EditDiff {
-            base_revision: base_rev,
-            new_revision: new_rev,
+        let diff = Effects {
             text_edits: pos_map.edits,
-            removed_owners: Vec::new(),
-            inserted_owners,
-            replaced_owners: Vec::new(),
-            semantic_owners: Vec::new(),
+            inserted: inserted_owners,
+            ..Effects::default()
         };
         return (rebuilt, diff, counters);
     }
 
-    // Check if an edit touched a document-initial frontmatter envelope (`RootEnvelope`).
-    if let Some((_, first_rec)) = prior.tree.tile_at(0) {
-        let had_meta = first_rec.rel_metadata.is_some();
-        let touches_zero = pos_map
-            .edits
-            .first()
-            .is_some_and(|e| e.old_range.start == 0 || e.old_range.start <= first_rec.tile_bytes);
-        if had_meta && touches_zero && first_rec.tile_bytes == prior.text.len_bytes() {
-            counters.fallback_reasons.push(FallbackReason::RootEnvelope);
-        }
-    }
-
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
     let windows = build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
+    let pass = replace_tiles(
+        prior,
+        (new_text, &pos_map, doc_span_end),
+        new_profile,
+        (windows, &Plan::new()),
+        ids,
+        switches,
+        &mut counters,
+    );
+    let (state, mut effects) = unite(pass, Some(prior), new_profile, ids, switches, &mut counters);
+    effects.text_edits = pos_map.edits;
+    (state, effects, counters)
+}
 
-    let mut prior_lists: Vec<PriorListProbe> = Vec::with_capacity(windows.len() * 4);
-    let mut spliced_tables: Vec<SplicedTableProbe> = Vec::new();
-    let mut code_probe_bytes: Vec<usize> = Vec::new();
+/// One pass of a transaction: the tiles of `windows` of `prior` are read
+/// again on the new text, and each tile that `plan` names is read as it
+/// tells.
+#[allow(clippy::too_many_lines)]
+fn replace_tiles(
+    prior: &DriverState,
+    (new_text, pos_map, doc_span_end): (TextStore, &PositionMap, usize),
+    new_profile: &DialectProfile,
+    (windows, plan): (Vec<RescanWindow>, &Plan),
+    ids: &mut IdSource,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> Pass {
+    let new_len = new_text.len_bytes();
+    let old_tile_count = prior.tree.piece_count();
+    let mut read: Vec<usize> = Vec::new();
+    let mut stale: BTreeSet<usize> = BTreeSet::new();
+    let mut fronts: Vec<usize> = Vec::new();
 
-    let mut pieces: Vec<Arc<BlockPiece>> = Vec::new();
+    let mut pieces: Vec<BlockPiece> = Vec::new();
     let mut cur_new_pos = 0usize;
     let mut old_idx = 0usize;
     let mut win_cursor = 0usize;
@@ -344,25 +1269,33 @@ pub(crate) fn commit_transaction(
             st
         };
 
-        let mut old_removed_in_win: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
-        let mut raw_scanned_in_win: Vec<(usize, RawTile)> = Vec::new();
+        let mut old_removed_in_win: Vec<(usize, Arc<TileRecord>)> = Vec::new();
+        let mut raw_scanned_in_win: Vec<(usize, RawTile, Option<United>)> = Vec::new();
 
         loop {
-            while old_idx < old_tile_count {
-                let (o_start, o_rec) = prior.tree.tile_at(old_idx).expect("valid old tile");
-                let shifted_o_start = pos_map.old_to_new(o_start, Side::Right);
-                if old_idx < win_stop || shifted_o_start < cur_new_pos {
-                    old_removed_in_win.push((o_start, Arc::clone(o_rec)));
-                    old_idx += 1;
-                } else {
+            // The tiles that were where the window read are of it, and a
+            // window that starts in those is one with it: its tiles are of
+            // it too.
+            loop {
+                while old_idx < old_tile_count {
+                    let (o_start, o_rec) = prior.tree.tile_at(old_idx).expect("valid old tile");
+                    let shifted_o_start = pos_map.old_to_new(o_start, Side::Right);
+                    if old_idx < win_stop || shifted_o_start < cur_new_pos {
+                        old_removed_in_win.push((o_start, Arc::clone(o_rec)));
+                        old_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let met = win_cursor;
+                while win_cursor < windows.len() && windows[win_cursor].start_tile <= old_idx {
+                    win_stop = win_stop.max(windows[win_cursor].stop_tile);
+                    req_new_end = req_new_end.max(windows[win_cursor].req_new_end);
+                    win_cursor += 1;
+                }
+                if win_cursor == met {
                     break;
                 }
-            }
-
-            while win_cursor < windows.len() && windows[win_cursor].start_tile <= old_idx {
-                win_stop = win_stop.max(windows[win_cursor].stop_tile);
-                req_new_end = req_new_end.max(windows[win_cursor].req_new_end);
-                win_cursor += 1;
             }
 
             if cur_new_pos >= new_len {
@@ -390,130 +1323,76 @@ pub(crate) fn commit_transaction(
                 break;
             }
 
+            // A tile that unites lines has no paragraph cut before
+            // where its lines end.
+            let hull = plan.get(&cur_new_pos);
+            let hold = hull.filter(|hull| hull.united.is_some()).map_or(0, |hull| {
+                if hull.open {
+                    hull.bounds.end - hull.bounds.start
+                } else {
+                    usize::MAX
+                }
+            });
+            // Where the line here was cut before, as far on as a piece
+            // of it can end.
+            let span = switches.prose_span.unwrap_or(PROSE_SPAN);
+            let kept: Vec<usize> = (old_idx..old_tile_count)
+                .filter_map(|at| {
+                    let (start, rec) = prior.tree.tile_at(at)?;
+                    let cut = rec.entry_state.in_line();
+                    Some((pos_map.old_to_new(start, Side::Right), cut))
+                })
+                .skip_while(|(moved, _)| *moved <= cur_new_pos)
+                .take_while(|(moved, cut)| *cut && *moved <= cur_new_pos + PIECE_SPANS * span)
+                .map(|(moved, _)| moved - cur_new_pos)
+                .collect();
             let raw = scan_tile_at(
                 &new_text,
                 new_profile,
-                cur_new_pos,
-                cur_cp,
+                (cur_new_pos, hold, &kept),
+                &cur_cp,
                 switches,
-                &mut counters,
+                counters,
             );
             cur_cp = raw.exit_state.clone();
             cur_cp.at_doc_start = false;
             let start_at = cur_new_pos;
             cur_new_pos += raw.tile_bytes;
-            raw_scanned_in_win.push((start_at, raw));
+            // The tile unites the lines when it holds each of them: it can
+            // go on past the last, where their paragraph is a part of a
+            // block that does.
+            let united = hull
+                .filter(|hull| hull.bounds.end <= cur_new_pos)
+                .and_then(|hull| Some(United::of(&prior.tree, hull, hull.united?)));
+            read.push(start_at);
+            raw_scanned_in_win.push((start_at, raw, united));
         }
 
-        // Trim untouched identical leading/trailing tiles from the rescan window so `EditDiff`
-        // reports only the genuinely changed interior owners!
-        let mut lead_reused: Vec<Arc<BlockRecord>> = Vec::new();
-        let mut tail_reused: Vec<Arc<BlockRecord>> = Vec::new();
+        // A tile of the window that is read again as it was kept, the
+        // record that it was, where it is among the others: what changed
+        // is in the stretches between such tiles.
+        let mut same: Vec<Option<usize>> = vec![None; raw_scanned_in_win.len()];
         if !switches.no_reuse {
-            while !old_removed_in_win.is_empty() && !raw_scanned_in_win.is_empty() {
-                let (o_start, ref o_rec) = old_removed_in_win[0];
-                let (t_start, ref raw) = raw_scanned_in_win[0];
-                if is_identical_reused_tile(&pos_map, o_start, o_rec, t_start, raw) {
-                    let (_, kept_rec) = old_removed_in_win.remove(0);
-                    raw_scanned_in_win.remove(0);
-                    counters.reused_blocks += 1;
-                    lead_reused.push(kept_rec);
-                } else {
-                    break;
+            let mut old_at = 0;
+            for (new_at, (t_start, raw, _)) in raw_scanned_in_win.iter().enumerate() {
+                let moved = |at: usize| pos_map.old_to_new(old_removed_in_win[at].0, Side::Right);
+                while old_at < old_removed_in_win.len() && moved(old_at) < *t_start {
+                    old_at += 1;
                 }
-            }
-
-            while !old_removed_in_win.is_empty() && !raw_scanned_in_win.is_empty() {
-                let (o_start, ref o_rec) = *old_removed_in_win.last().expect("non-vacant");
-                let (t_start, ref raw) = *raw_scanned_in_win.last().expect("non-vacant");
-                if is_identical_reused_tile(&pos_map, o_start, o_rec, t_start, raw) {
-                    let (_, kept_rec) = old_removed_in_win.pop().expect("pop old");
-                    raw_scanned_in_win.pop().expect("pop raw");
-                    counters.reused_blocks += 1;
-                    tail_reused.push(kept_rec);
-                } else {
-                    break;
-                }
-            }
-            tail_reused.reverse();
-        }
-
-        let lead_count = lead_reused.len();
-        if !lead_reused.is_empty() {
-            pieces.push(Arc::new(BlockPiece::Records(lead_reused)));
-        }
-
-        let tail_size: usize = tail_reused.iter().map(|r| r.tile_bytes).sum();
-        let after_new_start = cur_new_pos - tail_size;
-        let scanned_size: usize = raw_scanned_in_win.iter().map(|(_, r)| r.tile_bytes).sum();
-        let delta_new_start = after_new_start - scanned_size;
-        let after_old_idx = old_idx - tail_reused.len();
-        let has_delta = !old_removed_in_win.is_empty() || !raw_scanned_in_win.is_empty();
-
-        if has_delta {
-            if let Some(before_old_idx) = (win_start + lead_count).checked_sub(1) {
-                let (_, before_rec) = prior.tree.tile_at(before_old_idx).expect("valid before");
-                if delta_new_start > 0 {
-                    if matches!(before_rec.exit_state.flow, FlowState::Fence(_)) {
-                        code_probe_bytes.push(delta_new_start - 1);
+                let mut at = old_at;
+                while at < old_removed_in_win.len() && moved(at) == *t_start {
+                    let (o_start, ref o_rec) = old_removed_in_win[at];
+                    if is_identical_reused_tile(pos_map, o_start, o_rec, *t_start, raw) {
+                        same[new_at] = Some(at);
+                        old_at = at + 1;
+                        break;
                     }
-                    for probe_d in collect_tile_list_depths(before_rec) {
-                        if let Some(old_ls) = prior.tree.list_span_at_depth(before_old_idx, probe_d)
-                        {
-                            prior_lists.push(PriorListProbe {
-                                mapped_probe_byte: delta_new_start - 1,
-                                list_depth: probe_d,
-                                old_tight: old_ls.tight,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if !old_removed_in_win.is_empty() {
-                let old_probe_idx = win_start + lead_count;
-                let (_, probe_rec) = prior.tree.tile_at(old_probe_idx).expect("valid probe");
-                for probe_d in collect_tile_list_depths(probe_rec) {
-                    if let Some(old_ls) = prior.tree.list_span_at_depth(old_probe_idx, probe_d) {
-                        let mapped = pos_map.old_to_new(old_ls.span.start, Side::Right);
-                        prior_lists.push(PriorListProbe {
-                            mapped_probe_byte: mapped,
-                            list_depth: probe_d,
-                            old_tight: old_ls.tight,
-                        });
-                    }
-                }
-            }
-
-            if after_old_idx < old_tile_count {
-                let (_, after_rec) = prior.tree.tile_at(after_old_idx).expect("valid after tile");
-                if matches!(after_rec.entry_state.flow, FlowState::Fence(_)) {
-                    code_probe_bytes.push(after_new_start);
-                }
-                if matches!(after_rec.entry_state.flow, FlowState::Table { .. }) {
-                    if let Some((_, old_head_owner, old_cols)) =
-                        prior.tree.table_head_at(after_old_idx)
-                    {
-                        spliced_tables.push(SplicedTableProbe {
-                            reused_row_start: after_new_start,
-                            old_head_owner,
-                            old_cols: old_cols.to_vec(),
-                        });
-                    }
-                }
-                for probe_d in collect_tile_list_depths(after_rec) {
-                    if let Some(old_ls) = prior.tree.list_span_at_depth(after_old_idx, probe_d) {
-                        prior_lists.push(PriorListProbe {
-                            mapped_probe_byte: after_new_start,
-                            list_depth: probe_d,
-                            old_tight: old_ls.tight,
-                        });
-                    }
+                    at += 1;
                 }
             }
         }
 
-        let left_key = last_piece_order_key(&pieces).or_else(|| {
+        let mut left_key = last_piece_order_key(&pieces).or_else(|| {
             if win_start > 0 {
                 prior
                     .tree
@@ -523,139 +1402,245 @@ pub(crate) fn commit_transaction(
                 None
             }
         });
+        let after_key = if old_idx < old_tile_count {
+            prior
+                .tree
+                .tile_at(old_idx)
+                .map(|(_, r)| r.order_key.clone())
+        } else {
+            None
+        };
 
-        let right_key = tail_reused
-            .first()
-            .map(|r| r.order_key.clone())
-            .or_else(|| {
-                if old_idx < old_tile_count {
-                    prior
-                        .tree
-                        .tile_at(old_idx)
-                        .map(|(_, r)| r.order_key.clone())
-                } else {
-                    None
-                }
-            });
-
-        let new_ord_list = OrderKey::between(
-            left_key.as_ref(),
-            right_key.as_ref(),
-            raw_scanned_in_win.len(),
-        );
-
-        let mut reusable_old_hosts: ReusableMap = BTreeMap::new();
-        let mut all_old_hosts: Vec<HostId> = Vec::new();
-        for (o_start, o_rec) in &old_removed_in_win {
-            removed_def_owners.push(o_rec.owner_id);
-            for h in &o_rec.hosts {
-                all_old_hosts.push(h.host_id);
-                if let (Some(first_p), Some(last_p)) = (h.rel_pieces.first(), h.rel_pieces.last()) {
-                    let abs_old = Bounds::new(o_start + first_p.start, o_start + last_p.end);
-                    if !old_bounds_touched(&pos_map, abs_old) {
-                        let abs_new_start = pos_map.old_to_new(abs_old.start, Side::Right);
-                        let abs_new_end = abs_new_start + (abs_old.end - abs_old.start);
-                        reusable_old_hosts.insert(
-                            (abs_new_start, abs_new_end, first_p.start, h.in_table_cell),
-                            (h.host_id, Arc::clone(&h.data)),
-                        );
-                    }
+        // The stretches: the tiles that were, the tiles that are, and the
+        // tile that kept after them. Where one that has tiles starts is
+        // told.
+        let mut stretches: Vec<Stretch> = Vec::new();
+        let mut olds = 0;
+        let mut news = Vec::new();
+        for (item, same) in raw_scanned_in_win.into_iter().zip(same) {
+            if news.is_empty() && same.is_none_or(|at| olds < at) {
+                fronts.push(item.0);
+            }
+            match same {
+                None => news.push(item),
+                Some(at) => {
+                    // The tile reads the same, and what it read to do so
+                    // is what was read now.
+                    let old = &old_removed_in_win[at].1;
+                    let ahead = item.1.read_ahead_bytes;
+                    let kept = if old.read_ahead_bytes == ahead {
+                        Arc::clone(old)
+                    } else {
+                        let mut rec = (**old).clone();
+                        rec.read_ahead_bytes = ahead;
+                        Arc::new(rec.summed())
+                    };
+                    stretches.push(Stretch {
+                        olds: olds..at,
+                        news: core::mem::take(&mut news),
+                        kept: Some(kept),
+                    });
+                    olds = at + 1;
                 }
             }
         }
+        if news.is_empty() && olds < old_removed_in_win.len() {
+            fronts.push(cur_new_pos);
+        }
+        stretches.push(Stretch {
+            olds: olds..old_removed_in_win.len(),
+            news,
+            kept: None,
+        });
 
-        let lone_replacement = old_removed_in_win.len() == 1 && raw_scanned_in_win.len() == 1;
-        let mut kept_hosts = BTreeSet::new();
-        let mut held_tiles = Vec::with_capacity(raw_scanned_in_win.len());
+        for stretch in stretches {
+            let went = &old_removed_in_win[stretch.olds];
+            let right_key = stretch
+                .kept
+                .as_ref()
+                .map(|rec| rec.order_key.clone())
+                .or_else(|| after_key.clone());
+            let new_ord_list =
+                OrderKey::between(left_key.as_ref(), right_key.as_ref(), stretch.news.len());
 
-        for (idx, ((t_start, raw), ord_key)) in
-            raw_scanned_in_win.into_iter().zip(new_ord_list).enumerate()
-        {
-            let owner_id = if lone_replacement && idx == 0 {
-                let (o_start, ref o_rec) = old_removed_in_win[0];
-                replaced_owners.push((
-                    o_rec.owner_id,
-                    Bounds::new(o_start, o_start + o_rec.tile_bytes),
-                    Bounds::new(t_start, t_start + raw.tile_bytes),
-                ));
-                o_rec.owner_id
-            } else {
-                let fresh = ids.alloc_owner();
-                inserted_owners.push((fresh, Bounds::new(t_start, t_start + raw.tile_bytes)));
-                fresh
-            };
-
-            if !raw.defs.is_empty() {
-                added_def_owners.push((owner_id, ord_key.clone(), raw.defs.clone()));
+            let mut reusable_old_hosts: ReusableMap = BTreeMap::new();
+            let mut all_old_hosts: Vec<HostId> = Vec::new();
+            for (o_start, o_rec) in went {
+                removed_def_owners.push(o_rec.owner_id);
+                for h in &o_rec.hosts {
+                    all_old_hosts.push(h.host_id);
+                    if let (Some(first_p), Some(last_p)) =
+                        (h.rel_pieces.first(), h.rel_pieces.last())
+                    {
+                        let abs_old = Bounds::new(o_start + first_p.start, o_start + last_p.end);
+                        if !old_bounds_touched(pos_map, abs_old) {
+                            let abs_new_start = pos_map.old_to_new(abs_old.start, Side::Right);
+                            let abs_new_end = abs_new_start + (abs_old.end - abs_old.start);
+                            reusable_old_hosts.insert(
+                                (abs_new_start, abs_new_end, first_p.start, h.in_table_cell),
+                                (
+                                    h.host_id,
+                                    Arc::clone(&h.data),
+                                    h.rel_pieces.as_slice(),
+                                    host_seams(
+                                        seams(&o_rec.entry_state, &o_rec.exit_state),
+                                        &h.rel_pieces,
+                                        o_rec.tile_bytes,
+                                        h.in_table_cell,
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                }
             }
 
-            let mut slots = Vec::with_capacity(raw.raw_hosts.len());
-            for rh in &raw.raw_hosts {
-                let reused =
-                    if let (Some(fp), Some(lp)) = (rh.rel_pieces.first(), rh.rel_pieces.last()) {
-                        reusable_old_hosts.remove(&(
-                            t_start + fp.start,
-                            t_start + lp.end,
-                            fp.start,
+            // A tile that is read where one was keeps its owner: one that
+            // starts where a tile did is paired with it, the tiles between
+            // those are paired in order, and what is left over on one side
+            // is removed or inserted.
+            let mut pairs: Vec<Option<usize>> = vec![None; stretch.news.len()];
+            let mut old_at = 0;
+            for (pair, (t_start, _, _)) in pairs.iter_mut().zip(&stretch.news) {
+                let moved = |at: usize| pos_map.start_now(went[at].0);
+                while old_at < went.len() && moved(old_at) < *t_start {
+                    old_at += 1;
+                }
+                if old_at < went.len() && moved(old_at) == *t_start {
+                    *pair = Some(old_at);
+                    old_at += 1;
+                }
+            }
+            let mut old_at = 0;
+            for new_at in 0..pairs.len() {
+                if let Some(at) = pairs[new_at] {
+                    old_at = at + 1;
+                    continue;
+                }
+                let end = pairs[new_at..]
+                    .iter()
+                    .flatten()
+                    .next()
+                    .copied()
+                    .unwrap_or(went.len());
+                if old_at < end {
+                    pairs[new_at] = Some(old_at);
+                    old_at += 1;
+                }
+            }
+            let mut paired = vec![false; went.len()];
+            let mut kept_hosts = BTreeSet::new();
+            let mut held_tiles = Vec::with_capacity(stretch.news.len());
+
+            for (((t_start, raw, united), ord_key), pair) in
+                stretch.news.into_iter().zip(new_ord_list).zip(pairs)
+            {
+                let owner_id = if let Some(at) = pair {
+                    paired[at] = true;
+                    let (o_start, ref o_rec) = went[at];
+                    replaced_owners.push((
+                        o_rec.owner_id,
+                        Bounds::new(o_start, o_start + o_rec.tile_bytes),
+                        Bounds::new(t_start, t_start + raw.tile_bytes),
+                    ));
+                    o_rec.owner_id
+                } else {
+                    let fresh = ids.alloc_owner();
+                    inserted_owners.push((fresh, Bounds::new(t_start, t_start + raw.tile_bytes)));
+                    fresh
+                };
+
+                if !raw.defs.is_empty() {
+                    added_def_owners.push((owner_id, ord_key.clone(), raw.defs.clone()));
+                }
+
+                let mut slots = Vec::with_capacity(raw.raw_hosts.len());
+                for rh in &raw.raw_hosts {
+                    let reused = if let (Some(fp), Some(lp)) =
+                        (rh.rel_pieces.first(), rh.rel_pieces.last())
+                    {
+                        // What was read of a host holds of it when each of
+                        // its pieces is where it was in its tile, and the
+                        // tile is cut in its lines as it was: a line of it
+                        // that starts elsewhere is another text.
+                        let cut = host_seams(
+                            seams(&raw.entry_state, &raw.exit_state),
+                            &rh.rel_pieces,
+                            raw.tile_bytes,
                             rh.in_table_cell,
-                        ))
+                        );
+                        reusable_old_hosts
+                            .remove(&(
+                                t_start + fp.start,
+                                t_start + lp.end,
+                                fp.start,
+                                rh.in_table_cell,
+                            ))
+                            .filter(|(_, _, pieces, was)| {
+                                *pieces == rh.rel_pieces.as_slice() && *was == cut
+                            })
+                            .map(|(hid, data, _, _)| (hid, data))
                     } else {
                         None
                     };
 
-                if let Some((hid, data)) = reused {
-                    kept_hosts.insert(hid);
-                    counters.reused_inlines += 1;
-                    slots.push(HeldSlot::Reused(InlineHostSlot {
-                        host_id: hid,
-                        head_event_idx: rh.head_event_idx,
-                        in_table_cell: rh.in_table_cell,
-                        rel_pieces: rh.rel_pieces.clone(),
-                        data,
-                    }));
-                } else {
-                    let hid = ids.alloc_host();
-                    slots.push(HeldSlot::Stale {
-                        host_id: hid,
-                        head_event_idx: rh.head_event_idx,
-                        in_table_cell: rh.in_table_cell,
-                        rel_pieces: rh.rel_pieces.clone(),
-                    });
+                    if let Some((hid, data)) = reused {
+                        kept_hosts.insert(hid);
+                        counters.reused_inlines += 1;
+                        slots.push(HeldSlot::Reused(InlineHostSlot {
+                            host_id: hid,
+                            head_event_idx: rh.head_event_idx,
+                            in_table_cell: rh.in_table_cell,
+                            rel_pieces: rh.rel_pieces.clone(),
+                            data,
+                        }));
+                    } else {
+                        let hid = ids.alloc_host();
+                        slots.push(HeldSlot::Stale {
+                            host_id: hid,
+                            head_event_idx: rh.head_event_idx,
+                            in_table_cell: rh.in_table_cell,
+                            rel_pieces: rh.rel_pieces.clone(),
+                        });
+                    }
                 }
+
+                relations.put_owner_order(owner_id, ord_key.clone());
+                held_tiles.push(HeldTile {
+                    owner_id,
+                    order_key: ord_key,
+                    new_start: t_start,
+                    raw,
+                    slots,
+                    united,
+                });
             }
 
-            held_tiles.push(HeldTile {
-                owner_id,
-                order_key: ord_key,
-                new_start: t_start,
-                raw,
-                slots,
-            });
-        }
-
-        if !lone_replacement {
-            for (o_start, o_rec) in &old_removed_in_win {
+            for ((o_start, o_rec), _) in went.iter().zip(paired).filter(|(_, paired)| !paired) {
+                relations.drop_owner_order(o_rec.owner_id);
                 removed_owners.push((
                     o_rec.owner_id,
                     Bounds::new(*o_start, o_start + o_rec.tile_bytes),
                 ));
             }
-        }
 
-        for hid in all_old_hosts {
-            if !kept_hosts.contains(&hid) {
-                relations.withdraw_host(hid);
+            for hid in all_old_hosts {
+                if !kept_hosts.contains(&hid) {
+                    relations.withdraw_host(hid);
+                }
             }
-        }
 
-        if !held_tiles.is_empty() {
-            let slot_idx = pieces.len();
-            pieces.push(Arc::new(BlockPiece::Records(Vec::new())));
-            held_batches.push((slot_idx, held_tiles));
-        }
+            if !held_tiles.is_empty() {
+                let slot_idx = pieces.len();
+                pieces.push(BlockPiece::Records(Vec::new()));
+                held_batches.push((slot_idx, held_tiles));
+            }
 
-        if !tail_reused.is_empty() {
-            pieces.push(Arc::new(BlockPiece::Records(tail_reused)));
+            if let Some(rec) = stretch.kept {
+                counters.reused_blocks += 1;
+                left_key = Some(rec.order_key.clone());
+                pieces.push(BlockPiece::Records(vec![rec]));
+            }
         }
     }
 
@@ -682,7 +1667,7 @@ pub(crate) fn commit_transaction(
 
     for (piece_idx, batch) in held_batches {
         let mut built_recs = Vec::with_capacity(batch.len());
-        for (batch_idx, pt) in batch.into_iter().enumerate() {
+        for pt in batch {
             tile_buf.clear();
             new_text.read_into(
                 Bounds::new(pt.new_start, pt.new_start + pt.raw.tile_bytes),
@@ -703,14 +1688,18 @@ pub(crate) fn commit_transaction(
                                 block_events: &pt.raw.block_events,
                                 profile: new_profile,
                                 relations: &relations,
+                                seams: seams(&pt.raw.entry_state, &pt.raw.exit_state),
                             };
-                            let data = run_inline_host(
+                            let mut data = run_inline_host(
                                 &host_env,
                                 prior_slot.head_event_idx,
                                 prior_slot.in_table_cell,
-                                &prior_slot.rel_pieces,
-                                &mut counters,
+                                (&prior_slot.rel_pieces, Told::default()),
+                                counters,
                             );
+                            if let Some(united) = &pt.united {
+                                united.asks(&mut data);
+                            }
                             let stored = filter_probes(&data.probed_defs, &relations, switches);
                             relations.record_host_probes(
                                 prior_slot.host_id,
@@ -734,14 +1723,18 @@ pub(crate) fn commit_transaction(
                             block_events: &pt.raw.block_events,
                             profile: new_profile,
                             relations: &relations,
+                            seams: seams(&pt.raw.entry_state, &pt.raw.exit_state),
                         };
-                        let data = run_inline_host(
+                        let mut data = run_inline_host(
                             &host_env,
                             head_event_idx,
                             in_table_cell,
-                            &rel_pieces,
-                            &mut counters,
+                            (&rel_pieces, Told::default()),
+                            counters,
                         );
+                        if let Some(united) = &pt.united {
+                            united.asks(&mut data);
+                        }
                         let stored = filter_probes(&data.probed_defs, &relations, switches);
                         relations.record_host_probes(host_id, pt.order_key.clone(), stored);
                         hosts.push(InlineHostSlot {
@@ -757,31 +1750,15 @@ pub(crate) fn commit_transaction(
 
             let (rel_metadata, rel_items) = compile_block_record(
                 &pt.raw.block_events,
-                &hosts,
+                (&hosts, pt.united.as_ref().map(|united| united.ends)),
                 &tile_buf,
                 at_doc_end,
                 new_profile,
                 (&pt.raw.entry_state, pt.raw.kept_depth, &pt.raw.exit_state),
             );
-            let cached_stats = BlockStats::from_tile(
-                pt.raw.tile_bytes,
-                pt.raw.read_ahead_bytes,
-                &pt.raw.entry_state,
-                &pt.raw.exit_state,
-                pt.raw.kept_depth,
-                pt.raw.tail_blank_quotes,
-                &rel_items,
-            );
             counters.created_blocks += 1;
 
-            if (batch_idx == 0 && matches!(pt.raw.entry_state.flow, FlowState::Fence(_)))
-                || (!matches!(pt.raw.entry_state.flow, FlowState::Fence(_))
-                    && matches!(pt.raw.exit_state.flow, FlowState::Fence(_)))
-            {
-                code_probe_bytes.push(pt.new_start);
-            }
-
-            built_recs.push(Arc::new(BlockRecord {
+            let rec = TileRecord {
                 owner_id: pt.owner_id,
                 order_key: pt.order_key,
                 tile_bytes: pt.raw.tile_bytes,
@@ -798,15 +1775,17 @@ pub(crate) fn commit_transaction(
                 hosts,
                 rel_metadata: rel_metadata.map(Arc::new),
                 rel_items: Arc::new(rel_items),
-                cached_stats,
-            }));
+                united: pt.united.map(|united| united.ends),
+                cached_stats: TileStats::default(),
+            };
+            built_recs.push(Arc::new(rec.summed()));
         }
-        pieces[piece_idx] = Arc::new(BlockPiece::Records(built_recs));
+        pieces[piece_idx] = BlockPiece::Records(built_recs);
     }
 
-    let mut tree = BlockTree::assemble(pieces);
+    let mut tree = TileTree::assemble(pieces);
 
-    // Handle remote hosts residing in untouched BlockTree tiles in `O(k log B)` via `OrderKey`!
+    // Handle remote hosts residing in untouched TileTree tiles in `O(k log B)` via `OrderKey`!
     let left_presence: BTreeSet<HostId> = outcome
         .presence_hosts
         .difference(&handled_remote)
@@ -823,7 +1802,7 @@ pub(crate) fn commit_transaction(
                 aim_orders.insert(ord_key.clone());
             }
         }
-        let mut updates: Vec<(usize, Arc<BlockRecord>)> = Vec::new();
+        let mut updates: Vec<(usize, Arc<TileRecord>)> = Vec::new();
         for ord_key in aim_orders {
             let Some((tile_idx, t_start, rec)) = tree.tile_at_order_key(&ord_key) else {
                 continue;
@@ -856,13 +1835,14 @@ pub(crate) fn commit_transaction(
                         block_events: &rec.block_events,
                         profile: new_profile,
                         relations: &relations,
+                        seams: seams(&rec.entry_state, &rec.exit_state),
                     };
                     let data = run_inline_host(
                         &host_env,
                         h.head_event_idx,
                         h.in_table_cell,
-                        &h.rel_pieces,
-                        &mut counters,
+                        (&h.rel_pieces, Told::default()),
+                        counters,
                     );
                     let stored = filter_probes(&data.probed_defs, &relations, switches);
                     relations.record_host_probes(h.host_id, rec.order_key.clone(), stored);
@@ -879,29 +1859,26 @@ pub(crate) fn commit_transaction(
                 }
             }
 
+            // What ties the lines of a tile that unites lines is told by
+            // each line read alone: the tile is read line by line again.
+            let united = rec.united;
+            if united.is_some() {
+                stale.insert(t_start);
+            }
+            read.push(t_start);
             let (rel_metadata, rel_items) = compile_block_record(
                 &rec.block_events,
-                &new_hosts,
+                (&new_hosts, united),
                 &tile_buf,
                 at_doc_end,
                 new_profile,
                 (&rec.entry_state, rec.kept_depth, &rec.exit_state),
             );
-            let cached_stats = BlockStats::from_tile(
-                rec.tile_bytes,
-                rec.read_ahead_bytes,
-                &rec.entry_state,
-                &rec.exit_state,
-                rec.kept_depth,
-                rec.tail_blank_quotes,
-                &rel_items,
-            );
             let mut fresh_rec = (**rec).clone();
             fresh_rec.hosts = new_hosts;
             fresh_rec.rel_metadata = rel_metadata.map(Arc::new);
             fresh_rec.rel_items = Arc::new(rel_items);
-            fresh_rec.cached_stats = cached_stats;
-            updates.push((tile_idx, Arc::new(fresh_rec)));
+            updates.push((tile_idx, Arc::new(fresh_rec.summed())));
         }
 
         for (tile_idx, next_rec) in updates {
@@ -909,143 +1886,1927 @@ pub(crate) fn commit_transaction(
         }
     }
 
-    let emitted_spans = build_emitted_new_spans(&replaced_owners, &inserted_owners);
-
-    // Check if any surviving `List` flipped its `tight` property in O(log B)!
-    for pl in &prior_lists {
-        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(pl.mapped_probe_byte) {
-            if let Some(new_ls) = tree.list_span_at_depth(new_t_idx, pl.list_depth) {
-                if new_ls.tight != pl.old_tight
-                    && !span_covered(&emitted_spans, new_ls.span)
-                    && !semantic_owners
-                        .iter()
-                        .any(|&(oid, sp)| oid == new_ls.head_owner && sp == new_ls.span)
-                {
-                    semantic_owners.push((new_ls.head_owner, new_ls.span));
-                }
-            }
-        }
-    }
-
-    // Report surviving `Table` owners whose column alignments or head owner changed on reused rows!
-    for sp in &spliced_tables {
-        if let Some((row_idx, _, _)) = tree.tile_at_byte(sp.reused_row_start) {
-            if let Some((new_head, new_owner, new_cols)) = tree.table_head_at(row_idx) {
-                if new_cols != sp.old_cols.as_slice() || new_owner != sp.old_head_owner {
-                    if let Some((head_owner, _, _, t_span)) = tree.outer_table_span(new_head) {
-                        if !span_covered(&emitted_spans, t_span)
-                            && !semantic_owners
-                                .iter()
-                                .any(|&(oid, b)| oid == head_owner && b == t_span)
-                        {
-                            semantic_owners.push((head_owner, t_span));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Report surviving `CodeFenced` owners whose interior, deleted, or border lines changed!
-    for c_byte in code_probe_bytes {
-        if let Some((new_t_idx, _, _)) = tree.tile_at_byte(c_byte) {
-            if let Some((head_owner, _, _, c_span)) = tree.outer_code_span(new_t_idx) {
-                if !span_covered(&emitted_spans, c_span)
-                    && !semantic_owners
-                        .iter()
-                        .any(|&(oid, sp)| oid == head_owner && sp == c_span)
-                {
-                    semantic_owners.push((head_owner, c_span));
-                }
-            }
-        }
-    }
-
-    let diff = EditDiff {
-        base_revision: base_rev,
-        new_revision: new_rev,
-        text_edits: pos_map.edits,
-        removed_owners,
-        inserted_owners,
-        replaced_owners,
-        semantic_owners,
-    };
-
-    (
-        DriverState {
+    Pass {
+        state: DriverState {
             text: new_text,
             tree,
             relations,
             doc_span_end,
+            _sealed: (),
         },
-        diff,
-        counters,
-    )
+        effects: Effects {
+            text_edits: Vec::new(),
+            removed: removed_owners,
+            inserted: inserted_owners,
+            replaced: replaced_owners,
+            remote: semantic_owners,
+        },
+        read,
+        stale,
+        fronts,
+    }
 }
 
-fn collect_tile_list_depths(rec: &BlockRecord) -> Vec<usize> {
-    let mut out = Vec::new();
-    for (d, frame) in rec.entry_state.containers.iter().enumerate() {
-        if frame.kind == Container::ListItem {
-            out.push(d);
+/// The lines of a paragraph in a tile, as the tile has them.
+#[derive(Clone, Copy)]
+struct ProseAt {
+    /// Which item of the tile they are, and the depth of their scope.
+    item: usize,
+    depth: usize,
+    resumed: bool,
+    open: bool,
+    ends: SpanEnds,
+}
+
+/// The lines of a paragraph that `rec` holds, when it holds lines of one
+/// that has lines in other tiles.
+fn prose_of(rec: &TileRecord) -> Option<ProseAt> {
+    let mut depth = rec.entry_state.containers.len();
+    for (item, each) in rec.rel_items.iter().enumerate() {
+        match each {
+            TileItem::Open(_) => depth += 1,
+            TileItem::Close(_) => depth = depth.saturating_sub(1),
+            TileItem::Node(TileNode::Prose {
+                resumed,
+                open,
+                ends,
+                ..
+            }) => {
+                return Some(ProseAt {
+                    item,
+                    depth,
+                    resumed: *resumed,
+                    open: *open,
+                    ends: *ends,
+                });
+            }
+            _ => {}
         }
     }
-    let mut cur_d = rec.entry_state.containers.len();
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(OpenHead::ListItem { .. }) => {
-                if !out.contains(&cur_d) {
-                    out.push(cur_d);
-                }
-                cur_d += 1;
+    None
+}
+
+/// Whether `host` reads text of `node`, lines of a paragraph: the first
+/// of its text is in them, after what indents the line.
+fn hosted(node: &Node, host: &InlineHostSlot) -> bool {
+    host.rel_pieces
+        .first()
+        .zip(host.rel_pieces.last())
+        .is_some_and(|(first, last)| first.start < node.span.end && node.span.start < last.end)
+}
+
+/// Whether the lines of a paragraph in `rec` hold no text of it: what
+/// ends them is read with the line before them, as attributes on a line
+/// of their own are.
+fn leans(rec: &TileRecord) -> bool {
+    rec.rel_items.iter().any(|item| match item {
+        TileItem::Node(TileNode::Prose { node, resumed, .. }) => {
+            *resumed && !rec.hosts.iter().any(|host| hosted(node, host))
+        }
+        _ => false,
+    })
+}
+
+/// Whether the host of the lines of a paragraph in `rec` reads on: what
+/// its text is turns on the lines after it.
+fn reads_on(rec: &TileRecord) -> bool {
+    rec.rel_items.iter().any(|item| match item {
+        TileItem::Node(TileNode::Prose { node, .. }) => rec
+            .hosts
+            .iter()
+            .any(|host| host.data.ends.offers & SpanEnds::MORE != 0 && hosted(node, host)),
+        _ => false,
+    })
+}
+
+/// A walk over the lines of one paragraph, whose scope is at `depth`.
+#[derive(Clone, Copy)]
+struct Lines<'a> {
+    tree: &'a TileTree,
+    depth: usize,
+}
+
+impl Lines<'_> {
+    /// The stretch from `from` on of lines of the paragraph, and of what
+    /// is in none of its scope's peers, as far as `fits` tells of the
+    /// lines.
+    fn ahead(&self, from: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+        let entry = self.tree.depth_at(from);
+        self.tree.run_ahead(from, |stats| {
+            let low = stats.balance.low_from(entry);
+            stats.blocks_in(low, self.depth) == Some(0)
+                || (low == Some(self.depth) && fits(&stats.scope.span))
+        })
+    }
+
+    /// The stretch before `before`, likewise.
+    fn back(&self, before: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+        let exit = self.tree.depth_at(before);
+        self.tree.run_back(before, |stats| {
+            let low = stats.balance.low_to(exit);
+            stats.blocks_in(low, self.depth) == Some(0)
+                || (low == Some(self.depth) && fits(&stats.scope.span))
+        })
+    }
+
+    /// The first tile after `tile` whose lines of the paragraph show
+    /// `sort`.
+    fn shower(&self, tile: usize, sort: u64) -> Option<usize> {
+        let from = Spot {
+            tile: tile + 1,
+            item: 0,
+        };
+        self.ahead(from, |span| span.lead_whole && span.lead & sort == 0)
+            .stop
+            .filter(|(_, stats)| stats.scope.span.lead & sort != 0)
+            .map(|(spot, _)| spot.tile)
+    }
+
+    /// The lines before `before` that show none of `sort`, and the item
+    /// before them when that shows it. The first line of them is the one
+    /// that shows it, or the first of the paragraph.
+    fn since(&self, before: Spot, sort: u64) -> (Spot, Option<Spot>) {
+        let run = self.back(before, |span| span.lead_whole && span.lead & sort == 0);
+        match run.stop {
+            Some((spot, stats)) if stats.scope.span.lead & sort != 0 => (spot, Some(spot)),
+            Some((spot, stats)) if stats.scope.span.tail_whole => (spot, None),
+            _ => (run.cut, None),
+        }
+    }
+
+    /// Each tile from `from` to before the tile `end` whose lines of the
+    /// paragraph offer `sort`, and whose host `fits`.
+    fn offerers(
+        &self,
+        (from, end): (Spot, usize),
+        sort: u64,
+        fits: impl Fn(&InlineData) -> bool,
+        out: &mut BTreeSet<usize>,
+    ) {
+        let mut from = from;
+        loop {
+            let run = self.ahead(from, |span| span.tail_whole && span.tail & sort == 0);
+            let Some((spot, stats)) = run.stop else {
+                return;
+            };
+            if spot.tile >= end || stats.scope.span.tail & sort == 0 {
+                return;
             }
-            TileItem::Open(_) => cur_d += 1,
-            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-            TileItem::Node(TileNode::ListItem { .. }) => {
-                if !out.contains(&cur_d) {
-                    out.push(cur_d);
-                }
+            let host = self
+                .tree
+                .tile_at(spot.tile)
+                .and_then(|(_, rec)| line_host(rec, spot.item));
+            if host.is_some_and(|(_, host)| fits(&host.data)) {
+                out.insert(spot.tile);
             }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+            from = Spot {
+                tile: spot.tile + 1,
+                item: 0,
+            };
+        }
+    }
+}
+
+/// The host of the lines of a paragraph in `rec`, which are its item
+/// `item`, and which of its hosts that is.
+fn line_host(rec: &TileRecord, item: usize) -> Option<(usize, &InlineHostSlot)> {
+    let TileItem::Node(TileNode::Prose { node, .. }) = rec.rel_items.get(item)? else {
+        return None;
+    };
+    rec.hosts
+        .iter()
+        .enumerate()
+        .find(|(_, host)| hosted(node, host))
+}
+
+/// What the text after a tile makes of a scan that the end of the tile
+/// stopped.
+enum Verdict {
+    /// The construct forms: the last tile that was read to tell so, and
+    /// how much tiles after the first that shows what it scans for.
+    Formed(usize, usize),
+    /// The text refuses it: this much tiles after the first that shows
+    /// what it scans for told so.
+    Refused(usize),
+    /// It is as the tile reads it alone, by as much tiles.
+    Kept(usize),
+}
+
+/// Add the text of the lines of a paragraph in the tile `tile`, lines
+/// that go on from tiles before, to `scratch`, and where each piece of it
+/// is there to `parts`: whether the paragraph has lines after them.
+fn append(
+    state: &DriverState,
+    tile: usize,
+    scratch: &mut Vec<u8>,
+    parts: &mut Vec<Bounds>,
+) -> bool {
+    let Some((at, rec)) = state.tree.tile_at(tile) else {
+        return false;
+    };
+    let Some(prose) = prose_of(rec).filter(|prose| prose.resumed) else {
+        return false;
+    };
+    if let Some((_, host)) = line_host(rec, prose.item) {
+        for piece in &host.rel_pieces {
+            let from = scratch.len();
+            state
+                .text
+                .read_into(Bounds::new(at + piece.start, at + piece.end), scratch);
+            parts.push(Bounds::new(from, scratch.len()));
+        }
+    }
+    prose.open
+}
+
+/// Whether a construct of `events` that holds the byte at `start` goes on
+/// past `seam`.
+fn crosses(events: &[Event], start: usize, seam: usize) -> bool {
+    let mut open: Vec<usize> = Vec::new();
+    for event in events {
+        if event.kind == EventKind::Enter {
+            open.push(event.point.index);
+        } else if let Some(from) = open.pop() {
+            if event.name != Name::Data && from <= start && event.point.index > seam {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Ask the text after the tile `tile` for the scan `stop` that the end of
+/// the tile stopped, where the host of its lines was read without the
+/// scans `bars`. A scan reads each byte but what it scans for as it is,
+/// so the text of the tile is read with the first tile after it that shows
+/// that, and with those after that one for as far as what is tried goes
+/// on: the lines between are not read.
+fn ask(
+    state: &DriverState,
+    profile: &DialectProfile,
+    tile: usize,
+    (start, sort): (usize, u64),
+    bars: &[(usize, u64)],
+    counters: &mut Counters,
+) -> Verdict {
+    let tree = &state.tree;
+    let Some((at, rec)) = tree.tile_at(tile) else {
+        return Verdict::Kept(0);
+    };
+    let Some((prose, (_, host))) =
+        prose_of(rec).and_then(|prose| Some((prose, line_host(rec, prose.item)?)))
+    else {
+        return Verdict::Kept(0);
+    };
+    let lines = Lines {
+        tree,
+        depth: prose.depth,
+    };
+    let Some(first) = lines.shower(tile, sort) else {
+        return Verdict::Kept(0);
+    };
+    let mut scratch = Vec::new();
+    state
+        .text
+        .read_into(Bounds::new(at, at + rec.tile_bytes), &mut scratch);
+    let seam = scratch.len();
+    let mut parts: Vec<Bounds> = Vec::new();
+    let mut last = first;
+    let mut follows = 0;
+    let mut open = append(state, last, &mut scratch, &mut parts);
+    loop {
+        counters.inline_hosts += 1;
+        counters.inline_bytes += scratch.len();
+        let ps = ParseState {
+            bytes: &scratch,
+            definitions: Definitions::default(),
+            profile: Some(profile),
+            lookup: Some(&state.relations),
+            store: None,
+        };
+        let mut tok = Tokenizer::new(rec.block_events[host.head_event_idx].point.clone(), &ps);
+        let before = host_seams(
+            seams(&rec.entry_state, &rec.exit_state),
+            &host.rel_pieces,
+            rec.tile_bytes,
+            false,
+        )
+        .0;
+        tok.seams = (before, open);
+        tok.bars = bars.iter().map(|(start, _)| *start).collect();
+        tok.lex.0 = host.data.lex.0;
+        tok.seam = seam;
+        // What the text scans for is in the brackets that it was read in.
+        let around = (&host.data.brackets.far[..], &host.data.brackets.lead[..]);
+        bracket(&mut tok, around, &[], None);
+        let mut step = feed(
+            &mut tok,
+            &rec.block_events,
+            host.head_event_idx,
+            State::Next(StateName::Text(text::Step::Before)),
+        );
+        for part in parts.iter().filter(|part| part.start < part.end) {
+            step = tok.push((part.start, 0), (part.end, 0), step);
+        }
+        // What is tried from in the tile goes on: the tile after tells.
+        if open && tok.outer().is_some_and(|from| from < seam) {
+            last += 1;
+            follows += 1;
+            open = append(state, last, &mut scratch, &mut parts);
+            continue;
+        }
+        let _ = tok.flush(step, true);
+        return if crosses(&tok.events, start, seam) {
+            Verdict::Formed(last, follows)
+        } else if tok.stops.iter().any(|(from, _)| *from == start) {
+            Verdict::Kept(follows)
+        } else {
+            Verdict::Refused(follows)
+        };
+    }
+}
+
+/// Read the host `slot` of the tile `tile` again, as the text around the
+/// tile tells in `told`, which `follows` tiles told of.
+fn rehost(
+    state: &mut DriverState,
+    (tile, slot): (usize, usize),
+    (told, follows): (Told<'_>, usize),
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) {
+    let Some((at, rec)) = state.tree.tile_at(tile) else {
+        return;
+    };
+    let rec = Arc::clone(rec);
+    let mut bytes = Vec::new();
+    state
+        .text
+        .read_into(Bounds::new(at, at + rec.tile_bytes), &mut bytes);
+    let at_doc_end = at + rec.tile_bytes == state.text.len_bytes();
+    let host = &rec.hosts[slot];
+    let env = HostEnv {
+        tile_bytes: &bytes,
+        block_events: &rec.block_events,
+        profile,
+        relations: &state.relations,
+        seams: seams(&rec.entry_state, &rec.exit_state),
+    };
+    let mut data = run_inline_host(
+        &env,
+        host.head_event_idx,
+        host.in_table_cell,
+        (&host.rel_pieces, told),
+        counters,
+    );
+    {
+        // The host asks for what it asked for before too: what the lines
+        // that it unites did.
+        let data = Arc::make_mut(&mut data);
+        data.follows = follows;
+        for each in &host.data.probed_defs {
+            if !data.probed_defs.contains(each) {
+                data.probed_defs.push(each.clone());
+            }
+        }
+    }
+    let stored = filter_probes(&data.probed_defs, &state.relations, switches);
+    state
+        .relations
+        .record_host_probes(host.host_id, rec.order_key.clone(), stored);
+    let mut hosts = rec.hosts.clone();
+    hosts[slot].data = data;
+    let (rel_metadata, rel_items) = compile_block_record(
+        &rec.block_events,
+        (&hosts, rec.united),
+        &bytes,
+        at_doc_end,
+        profile,
+        (&rec.entry_state, rec.kept_depth, &rec.exit_state),
+    );
+    let mut next = (*rec).clone();
+    next.hosts = hosts;
+    next.rel_metadata = rel_metadata.map(Arc::new);
+    next.rel_items = Arc::new(rel_items);
+    state.tree = state.tree.replace_tile(tile, &Arc::new(next.summed()));
+}
+
+/// What the text of the lines of a paragraph in the tile `tile` starts
+/// in: what the lines before them end in, where the text goes on from
+/// those. Lines with no text are passed.
+fn enters(tree: &TileTree, tile: usize) -> LexMode {
+    let mut tile = tile;
+    loop {
+        let resumed = tree
+            .tile_at(tile)
+            .and_then(|(_, rec)| prose_of(rec))
+            .is_some_and(|prose| prose.resumed);
+        let before = tile
+            .checked_sub(1)
+            .filter(|_| resumed)
+            .and_then(|before| tree.tile_at(before))
+            .and_then(|(_, rec)| Some((rec, prose_of(rec).filter(|prose| prose.open)?)));
+        let Some((rec, prose)) = before else {
+            return LexMode::Text;
+        };
+        if let Some((_, host)) = line_host(rec, prose.item) {
+            return host.data.lex.1;
+        }
+        tile -= 1;
+    }
+}
+
+/// Whether the text of the lines of a paragraph in the tile `tile` was
+/// read as text that starts in other than what the lines before end in.
+fn misled(tree: &TileTree, tile: usize) -> bool {
+    tree.tile_at(tile)
+        .and_then(|(_, rec)| line_host(rec, prose_of(rec)?.item))
+        .is_some_and(|(_, host)| host.data.lex.0 != enters(tree, tile))
+}
+
+/// Settle the text of the lines of a paragraph in the tile `tile` by the
+/// text around the tile. It starts in what the lines before end in. Each
+/// scan that the end of the tile stopped is asked of the text after the
+/// tile, and what was settled before is asked again, in the order it was
+/// settled in: the tile is read again from the first that the text
+/// settles otherwise now, and is left as it is when there is none. Raw
+/// text that the text after closes goes on there, and the tile is read
+/// as ending in it. Tells the last tile of another construct that forms,
+/// which the tile is then read as one with, and whether the tile was read
+/// again.
+fn settle(
+    state: &mut DriverState,
+    tile: usize,
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> (Option<usize>, bool) {
+    let mut reread = false;
+    let mut afresh = true;
+    loop {
+        let Some((_, rec)) = state.tree.tile_at(tile) else {
+            return (None, reread);
+        };
+        let rec = Arc::clone(rec);
+        let line = prose_of(&rec).and_then(|prose| Some((prose, line_host(&rec, prose.item)?)));
+        // A host of no such lines reads text of its own, whatever the
+        // text around it told when the lines it read were such.
+        let own = rec.hosts.iter().enumerate().position(|(slot, host)| {
+            line.is_none_or(|(_, (at, _))| at != slot)
+                && (host.data.lex.0 != LexMode::Text || host.data.opens.is_some())
+        });
+        if let Some(slot) = own {
+            let told = (Told::default(), 0);
+            rehost(state, (tile, slot), told, profile, switches, counters);
+            reread = true;
+            continue;
+        }
+        let Some((prose, (slot, host))) = line else {
+            return (None, reread);
+        };
+        let data = &host.data;
+        let enter = enters(&state.tree, tile);
+        if data.lex.0 != enter {
+            let told = Told {
+                enter,
+                ..Told::around(data)
+            };
+            rehost(state, (tile, slot), (told, 0), profile, switches, counters);
+            reread = true;
+            afresh = true;
+            continue;
+        }
+        let keep = |state: &mut DriverState, kept: &[usize], follows: usize| {
+            if data.kept != kept || data.follows != follows {
+                let mut next = (*rec).clone();
+                let data = Arc::make_mut(&mut next.hosts[slot].data);
+                data.kept = kept.to_vec();
+                data.follows = follows;
+                state.tree = state.tree.replace_tile(tile, &Arc::new(next));
+            }
+        };
+        let mut follows = data.follows;
+        let mut kept = data.kept.clone();
+        if afresh {
+            afresh = false;
+            follows = 0;
+            kept.clear();
+            let mut held = 0;
+            while let Some(Verdict::Refused(more)) = data
+                .bars
+                .get(held)
+                .filter(|_| prose.open)
+                .map(|bar| ask(state, profile, tile, *bar, &data.bars[..held], counters))
+            {
+                follows = follows.max(more);
+                held += 1;
+            }
+            if held < data.bars.len() {
+                let told = Told {
+                    enter,
+                    bars: &data.bars[..held],
+                    ..Told::around(data)
+                };
+                rehost(
+                    state,
+                    (tile, slot),
+                    (told, follows),
+                    profile,
+                    switches,
+                    counters,
+                );
+                reread = true;
+                continue;
+            }
+            match data
+                .opens
+                .map(|open| ask(state, profile, tile, open, &data.bars, counters))
+            {
+                Some(Verdict::Formed(_, more)) => follows = follows.max(more),
+                Some(_) => {
+                    let told = Told {
+                        enter,
+                        bars: &data.bars,
+                        ..Told::around(data)
+                    };
+                    rehost(
+                        state,
+                        (tile, slot),
+                        (told, follows),
+                        profile,
+                        switches,
+                        counters,
+                    );
+                    reread = true;
+                    continue;
+                }
+                None => {}
+            }
+        }
+        let stop = data
+            .stops
+            .iter()
+            .copied()
+            .find(|stop| !kept.contains(&stop.0) && data.opens != Some(*stop))
+            .filter(|_| prose.open);
+        let Some(stop) = stop else {
+            keep(state, &kept, follows);
+            return (None, reread);
+        };
+        match ask(state, profile, tile, stop, &data.bars, counters) {
+            // Raw text is no part of another construct: the text after
+            // is told that it starts in it.
+            Verdict::Formed(_, more) if stop.1 & SpanEnds::RAWS != 0 => {
+                let told = Told {
+                    enter,
+                    bars: &data.bars,
+                    opens: Some(stop),
+                    ..Told::around(data)
+                };
+                rehost(
+                    state,
+                    (tile, slot),
+                    (told, follows.max(more)),
+                    profile,
+                    switches,
+                    counters,
+                );
+                reread = true;
+            }
+            Verdict::Formed(last, more) => {
+                keep(state, &kept, follows.max(more));
+                return (Some(last), reread);
+            }
+            Verdict::Kept(more) => {
+                kept.push(stop.0);
+                keep(state, &kept, follows.max(more));
+            }
+            Verdict::Refused(more) => {
+                let mut bars = data.bars.clone();
+                bars.push(stop);
+                let told = Told {
+                    enter,
+                    bars: &bars,
+                    ..Told::around(data)
+                };
+                rehost(
+                    state,
+                    (tile, slot),
+                    (told, follows.max(more)),
+                    profile,
+                    switches,
+                    counters,
+                );
+                reread = true;
+            }
+        }
+    }
+}
+
+/// The tiles with a scan that the text after them settled, and that the
+/// tiles that were read could settle otherwise: `read` tells where each
+/// starts, and `fronts` where each stretch of them does. A scan turns on
+/// the first tile after it that shows what it scans for, and on as much
+/// tiles after that one as were read. So it turns on a tile that shows it
+/// with no such tile between, on a tile near after the first one that
+/// shows it, and on a stretch with no such tile before it, where tiles
+/// that showed it could have been, or lines after that are no more lines
+/// of the paragraph, or are lines of it now.
+fn dependents(tree: &TileTree, read: &[usize], fronts: &[usize]) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    let starts = read
+        .iter()
+        .map(|start| (*start, false))
+        .chain(fronts.iter().map(|start| (*start, true)));
+    for (start, spot) in starts {
+        let (tile, here) = match tree.tile_at_byte(start) {
+            Some((tile, at, rec)) if at == start => (tile, Some(rec)),
+            Some(_) => continue,
+            None => (tree.piece_count(), None),
+        };
+        // The paragraph that has lines before the tile.
+        let Some(depth) = tile
+            .checked_sub(1)
+            .and_then(|before| tree.tile_at(before))
+            .and_then(|(_, before)| prose_of(before))
+            .filter(|prose| prose.open)
+            .map(|prose| prose.depth)
+        else {
+            continue;
+        };
+        let lines = Lines { tree, depth };
+        let here = here
+            .and_then(|rec| prose_of(rec))
+            .filter(|prose| prose.resumed);
+        let item = here.map_or(0, |prose| prose.item);
+        let shows = if spot {
+            SpanEnds::SCANS
+        } else {
+            here.map_or(0, |prose| prose.ends.shows)
+        };
+        let sorts = (0..u64::BITS)
+            .map(|bit| 1u64 << bit)
+            .filter(|sort| SpanEnds::SCANS & sort != 0);
+        for sort in sorts {
+            let (from, near) = lines.since(Spot { tile, item }, sort);
+            if shows & sort != 0 {
+                lines.offerers((from, tile), sort, |_| true, &mut out);
+            }
+            if let Some(near) = near {
+                let (from, _) = lines.since(near, sort);
+                let reach = tile - near.tile;
+                lines.offerers(
+                    (from, near.tile),
+                    sort,
+                    |data| data.follows >= reach,
+                    &mut out,
+                );
+            }
         }
     }
     out
 }
 
-fn build_emitted_new_spans(
-    replaced_owners: &[(OwnerId, Bounds, Bounds)],
-    inserted_owners: &[(OwnerId, Bounds)],
-) -> Vec<Bounds> {
-    let mut raw: Vec<Bounds> = Vec::with_capacity(replaced_owners.len() + inserted_owners.len());
-    for &(_, _, nb) in replaced_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in inserted_owners {
-        raw.push(nb);
-    }
-    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
-    for sp in raw {
-        if let Some(last) = fused.last_mut() {
-            if sp.start <= last.end {
-                last.end = last.end.max(sp.end);
-                continue;
+/// The tiles from `first` to `last` hold lines of one paragraph, whose
+/// scope is at `depth`: those and each tile of the paragraph that a loose
+/// end of the sorts `ties` ties them to. Lines are tied when what the one
+/// before offers meets what the one after shows.
+fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize, ties: u64) -> (usize, usize) {
+    let lines = Lines { tree, depth };
+    let ends_of = |tile: usize| {
+        tree.tile_at(tile)
+            .and_then(|(_, rec)| prose_of(rec))
+            .map_or(SpanEnds::default(), |prose| prose.ends)
+    };
+    let (mut first, mut last) = (first, last);
+    let mut ends = (first..=last).fold(SpanEnds::default(), |ends, tile| ends.with(ends_of(tile)));
+    loop {
+        let mut more = false;
+        // The lines of the paragraph after these, and those before them.
+        let after = lines.ahead(
+            Spot {
+                tile: last + 1,
+                item: 0,
+            },
+            |span| span.lead_whole,
+        );
+        let item = tree
+            .tile_at(first)
+            .and_then(|(_, rec)| prose_of(rec))
+            .map_or(0, |prose| prose.item);
+        let before = lines.back(Spot { tile: first, item }, |span| span.tail_whole);
+        // What a line before these offers and a line after them shows
+        // ties those two, and these are between them.
+        let across = before.stats.scope.span.tail & after.stats.scope.span.lead;
+        let (offers, shows) = ((ends.offers | across) & ties, (ends.shows | across) & ties);
+        // The last tile after these that shows what is opener.
+        let closer = lines.back(after.cut, |span| span.lead_whole && span.lead & offers == 0);
+        if let Some(tile) = closer
+            .stop
+            .map(|(spot, _)| spot.tile)
+            .filter(|tile| *tile > last)
+        {
+            for tile in last + 1..=tile {
+                ends = ends.with(ends_of(tile));
             }
+            last = tile;
+            more = true;
         }
-        fused.push(sp);
+        // The first tile before these that offers what is closer.
+        let opener = lines.ahead(before.cut, |span| span.tail_whole && span.tail & shows == 0);
+        if let Some(tile) = opener
+            .stop
+            .map(|(spot, _)| spot.tile)
+            .filter(|tile| *tile < first)
+        {
+            for tile in tile..first {
+                ends = ends.with(ends_of(tile));
+            }
+            first = tile;
+            more = true;
+        }
+        if !more {
+            return (first, last);
+        }
     }
-    fused
 }
 
-fn span_covered(emitted: &[Bounds], aim: Bounds) -> bool {
-    let idx = emitted.partition_point(|b| b.start <= aim.start);
-    idx > 0 && emitted[idx - 1].end >= aim.end
+/// The loose ends that tie lines to be read as one. What scans is asked of
+/// the text after it, and what pairs across lines does so as each line is
+/// read.
+const UNITES: u64 = !SpanEnds::SCANS & !COUPLES;
+
+/// The loose ends that pair across lines, each line read alone: runs of
+/// attention markers, brackets, and what a bracket around a line holds
+/// as its own ([`couple`]).
+const COUPLES: u64 = SpanEnds::RUNS | SpanEnds::LABEL | SpanEnds::SECTION;
+
+/// The loose ends of the lines of the tiles from `first` to `last`, each
+/// read alone.
+fn lines(tree: &TileTree, first: usize, last: usize) -> SpanEnds {
+    (first..=last).filter_map(|tile| tree.tile_at(tile)).fold(
+        SpanEnds::default(),
+        |ends, (_, rec)| {
+            let mut own = prose_of(rec).map_or(SpanEnds::default(), |prose| prose.ends);
+            // Of what scans, an opener of raw text stays: text after
+            // that closes it, or does so no more, tells what each line
+            // after the opener is read as, and so what ties the lines.
+            own.offers &= !SpanEnds::SCANS | SpanEnds::RAWS;
+            ends.with(rec.united.unwrap_or(own))
+        },
+    )
+}
+
+/// The tiles to read as one, of the tiles that start at `read`, and those
+/// of `apart` to read line by line again.
+fn hulls(
+    state: &DriverState,
+    read: &[usize],
+    apart: &BTreeSet<usize>,
+    formed: &[(usize, usize)],
+) -> Vec<Hull> {
+    let tree = &state.tree;
+    let mut out: Vec<Hull> = Vec::new();
+    let mut starts: Vec<usize> = read.to_vec();
+    starts.sort_unstable();
+    starts.dedup();
+    for start in starts {
+        let Some((tile, at, rec)) = tree.tile_at_byte(start) else {
+            continue;
+        };
+        if at != start || out.last().is_some_and(|hull| tile <= hull.last) {
+            continue;
+        }
+        let prose = prose_of(rec);
+        if apart.contains(&start) {
+            out.push(Hull {
+                first: tile,
+                last: tile,
+                bounds: Bounds::new(start, start + rec.tile_bytes),
+                open: prose.is_some_and(|prose| prose.open),
+                united: None,
+            });
+            continue;
+        }
+        let Some(prose) = prose else {
+            continue;
+        };
+        let (mut first, mut last) = tied(tree, (tile, tile), prose.depth, UNITES);
+        // A construct that the text after the tile forms goes on to its
+        // last tile. A tile that is tied to others is asked as one with
+        // them, when they are read so: what ties them could hold what the
+        // tile alone tries.
+        if let Some((_, wide)) = formed
+            .iter()
+            .find(|(from, _)| *from == tile && first == last)
+        {
+            (first, last) = tied(tree, (tile, *wide), prose.depth, UNITES);
+        }
+        // A tile that reads on is read with the lines after it: as much
+        // of them as it holds, so that each such step reads twice as much.
+        if first == last && prose.open && reads_on(rec) {
+            let mut bytes = 0;
+            while bytes < rec.tile_bytes {
+                let Some((_, next)) = tree.tile_at(last + 1) else {
+                    break;
+                };
+                let Some(more) = prose_of(next).filter(|more| more.resumed) else {
+                    break;
+                };
+                bytes += next.tile_bytes;
+                last += 1;
+                if !more.open {
+                    break;
+                }
+            }
+            (first, last) = tied(tree, (first, last), prose.depth, UNITES);
+        }
+        // Lines with no text are read with the line before them.
+        let leans = |tile: usize| tree.tile_at(tile).is_some_and(|(_, rec)| leans(rec));
+        while first > 0 && leans(first) {
+            (first, last) = tied(tree, (first - 1, last), prose.depth, UNITES);
+        }
+        if last == tile && leans(last + 1) {
+            (first, last) = tied(tree, (first, last + 1), prose.depth, UNITES);
+        }
+        if first == last {
+            continue;
+        }
+        // Tiles that a hull before these holds are of one hull with them.
+        while out.last().is_some_and(|hull| hull.last >= first) {
+            let hull = out.pop().expect("a hull");
+            (first, last) = tied(tree, (first.min(hull.first), last), prose.depth, UNITES);
+        }
+        let (Some((from, _)), Some((to, end))) = (tree.tile_at(first), tree.tile_at(last)) else {
+            continue;
+        };
+        out.push(Hull {
+            first,
+            last,
+            bounds: Bounds::new(from, to + end.tile_bytes),
+            open: prose_of(end).is_some_and(|prose| prose.open),
+            united: Some(lines(tree, first, last)),
+        });
+    }
+    out
+}
+
+/// Unite the lines of paragraphs that loose ends tie, after the pass
+/// `pass`: each line of a paragraph is a tile when it is read, and lines
+/// that an inline construct could span are read as one. `prior` is the
+/// state that the transaction started from, when it tells what changed.
+fn unite(
+    pass: Pass,
+    prior: Option<&DriverState>,
+    profile: &DialectProfile,
+    ids: &mut IdSource,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> (DriverState, Effects) {
+    let Pass {
+        mut state,
+        mut effects,
+        mut read,
+        mut stale,
+        mut fronts,
+    } = pass;
+    // The tiles that a pass read, which the text after has not settled as
+    // they are now: a tile is read as what it was, and could hold what was
+    // settled then.
+    let mut passed = read.clone();
+    // Each tile that was read at all: where it starts.
+    let mut all: BTreeSet<usize> = read.iter().copied().collect();
+    // The tiles that this united: each is of lines that were read alone
+    // in the text as it is, and is read with what ties to it as it is.
+    let mut made: BTreeSet<usize> = BTreeSet::new();
+    // A tile whose scan the text after it settled, and the last tile of
+    // what it scanned: the two are read as one.
+    let mut formed: Vec<(usize, usize)> = Vec::new();
+    loop {
+        // What a scan waits for is asked of the text after its tile: of
+        // each tile that a pass read, and of each before those that what
+        // was read could settle otherwise.
+        let mut asked: BTreeSet<usize> = BTreeSet::new();
+        if prior.is_some() {
+            for tile in dependents(&state.tree, &read, &fronts) {
+                // A tile that united lines before this, of which one
+                // opens raw text, is read line by line: each line after
+                // the opener reads as what the text after the tile tells.
+                let raw = state.tree.tile_at(tile).filter(|(at, rec)| {
+                    !made.contains(at)
+                        && rec
+                            .united
+                            .is_some_and(|lines| lines.offers & SpanEnds::RAWS != 0)
+                });
+                match raw {
+                    Some((at, _)) => drop(stale.insert(at)),
+                    None => drop(asked.insert(tile)),
+                }
+            }
+        }
+        for start in &passed {
+            if let Some((tile, at, _)) = state.tree.tile_at_byte(*start) {
+                if at == *start {
+                    asked.insert(tile);
+                }
+            }
+        }
+        // So is a tile whose lines go on from lines that end in other than
+        // what it was read as starting in: one where a stretch starts, and
+        // the tile after one that was settled.
+        for start in &fronts {
+            if let Some((tile, _, _)) = state.tree.tile_at_byte(*start) {
+                if misled(&state.tree, tile) {
+                    asked.insert(tile);
+                }
+            }
+        }
+        // The tiles to ask again after tiles are read as one, or line by
+        // line: those that were told how their markers pair, and read
+        // again, and those with a scan that waits for that.
+        let mut retold: Vec<usize> = Vec::new();
+        while let Some(tile) = asked.pop_first() {
+            // What ties the lines that a tile unites is told by each line
+            // read alone, as text that starts in what it does: a tile that
+            // united lines before this, and starts in other than it was
+            // read as, is read line by line.
+            let united = state
+                .tree
+                .tile_at(tile)
+                .filter(|(at, rec)| rec.united.is_some() && !made.contains(at))
+                .map(|(at, _)| at);
+            if let Some(at) = united.filter(|_| misled(&state.tree, tile)) {
+                stale.insert(at);
+                continue;
+            }
+            let (last, reread) = settle(&mut state, tile, profile, switches, counters);
+            let mut next = tile + 1;
+            while state.tree.tile_at(next).is_some_and(|(_, rec)| leans(rec)) {
+                next += 1;
+            }
+            if misled(&state.tree, next) {
+                asked.insert(next);
+            }
+            let Some((at, rec)) = state.tree.tile_at(tile) else {
+                continue;
+            };
+            if reread || last.is_some() {
+                read.push(at);
+            }
+            if reread {
+                all.insert(at);
+            }
+            if let (true, Some(prior)) = (reread, prior) {
+                let bounds = Bounds::new(at, at + rec.tile_bytes);
+                let next = Effects {
+                    replaced: vec![(rec.owner_id, bounds, bounds)],
+                    ..Effects::default()
+                };
+                effects.then(next, prior);
+            }
+            if let Some(last) = last {
+                formed.push((tile, last));
+            }
+        }
+        // What pairs across the lines is paired once each line is as the
+        // text around it leaves it, and before what a line scans for
+        // ties it to others: a line is told as the text is now, and what
+        // it was told before could hold no more. A line that is told how
+        // reads as other text then: what it scans for and what ties it
+        // are asked anew.
+        let told = recouple(
+            (&mut state, &mut effects),
+            prior,
+            (&mut all, &made, &mut stale),
+            profile,
+            switches,
+            counters,
+        );
+        if !told.is_empty() {
+            read.extend(told.iter().copied());
+            passed = told;
+            continue;
+        }
+        // A tile to read line by line again is read so first: what ties
+        // its lines, and ties lines to them, is told by each line alone.
+        let apart = |stale: &BTreeSet<usize>| {
+            let starts: Vec<usize> = stale.iter().copied().collect();
+            hulls(&state, &starts, stale, &[])
+        };
+        let list = if stale.is_empty() {
+            let list = hulls(&state, &read, &stale, &formed);
+            // So is a tile that united lines before this, and that lines
+            // before it are tied to now: with those, what united its lines
+            // could be no more, and its lines alone tell.
+            for hull in &list {
+                for tile in hull.first + 1..=hull.last {
+                    if let Some((at, _)) = state
+                        .tree
+                        .tile_at(tile)
+                        .filter(|(at, rec)| rec.united.is_some() && !made.contains(at))
+                    {
+                        stale.insert(at);
+                    }
+                }
+            }
+            if stale.is_empty() {
+                list
+            } else {
+                apart(&stale)
+            }
+        } else {
+            apart(&stale)
+        };
+        // A tile whose scan the text after it settles, while tiles are
+        // read line by line again, is asked anew after that: it is read
+        // as one with the tiles that settle it then.
+        if !stale.is_empty() {
+            retold.extend(
+                formed
+                    .iter()
+                    .filter_map(|(tile, _)| state.tree.tile_at(*tile))
+                    .map(|(at, _)| at),
+            );
+        }
+        if list.is_empty() {
+            return (state, effects);
+        }
+        formed.clear();
+        for hull in &list {
+            if hull.united.is_some() {
+                made.insert(hull.bounds.start);
+            } else {
+                made.remove(&hull.bounds.start);
+            }
+        }
+        let windows = list
+            .iter()
+            .map(|hull| RescanWindow {
+                start_tile: hull.first,
+                stop_tile: hull.last + 1,
+                req_new_end: hull.bounds.end,
+            })
+            .collect();
+        let plan: Plan = list.iter().map(|hull| (hull.bounds.start, *hull)).collect();
+        let next = replace_tiles(
+            &state,
+            (
+                state.text.clone(),
+                &PositionMap::default(),
+                state.doc_span_end,
+            ),
+            profile,
+            (windows, &plan),
+            ids,
+            switches,
+            counters,
+        );
+        if let Some(prior) = prior {
+            effects.then(next.effects, prior);
+        }
+        state = next.state;
+        if stale.is_empty() {
+            read.clear();
+        }
+        passed.clone_from(&next.read);
+        passed.extend(retold.iter().copied());
+        all.extend(next.read.iter().copied());
+        read.extend(next.read);
+        read.extend(retold);
+        stale = next.stale;
+        fronts = next.fronts;
+    }
+}
+
+/// Pair the markers of the lines that pair across tiles, of the tiles
+/// `all` that were read and those tied to them ([`couple`]), and tell
+/// where each tile starts that was told so and read again: those are
+/// read then, and are of `all`. A tile of them that united lines before
+/// this, and is none of `made`, could hold what united them no more:
+/// it is of `apart` then, and its lines alone tell.
+fn recouple(
+    (state, effects): (&mut DriverState, &mut Effects),
+    prior: Option<&DriverState>,
+    (all, made, apart): (&mut BTreeSet<usize>, &BTreeSet<usize>, &mut BTreeSet<usize>),
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> Vec<usize> {
+    let seeds = coupled(state, prior, effects, all);
+    let mut read = vec![];
+    for tile in couple(state, &seeds, profile, switches, counters) {
+        let Some((at, rec)) = state.tree.tile_at(tile) else {
+            continue;
+        };
+        if rec.united.is_some() && !made.contains(&at) {
+            apart.insert(at);
+        }
+        read.push(at);
+        all.insert(at);
+        if let Some(prior) = prior {
+            let bounds = Bounds::new(at, at + rec.tile_bytes);
+            let next = Effects {
+                replaced: vec![(rec.owner_id, bounds, bounds)],
+                ..Effects::default()
+            };
+            effects.then(next, prior);
+        }
+    }
+    read
+}
+
+/// The tiles from `first` to `last`, which hold lines of the paragraph
+/// whose scope is at `depth`, whose lines have loose ends that pair with
+/// those of other lines: the item of each that is its lines, and how much
+/// the text of the paragraph holds from `first` to before them. The lines
+/// between that have none are not walked.
+fn loose(
+    tree: &TileTree,
+    (first, last): (usize, usize),
+    depth: usize,
+) -> Vec<(Spot, Width, CiteScan)> {
+    let lines = Lines { tree, depth };
+    let item_of = |tile: usize| {
+        tree.tile_at(tile)
+            .and_then(|(_, rec)| prose_of(rec))
+            .map(|prose| (prose.item, prose.ends))
+    };
+    let mut out = Vec::new();
+    let mut seen = Width::default();
+    // What the lines hold since the last lines with such ends.
+    let mut since = CiteScan::default();
+    let mut from = Spot {
+        tile: first,
+        item: item_of(first).map_or(0, |(item, _)| item),
+    };
+    loop {
+        let run = lines.ahead(from, |span| {
+            span.lead_whole && span.tail_whole && (span.lead | span.tail) & COUPLES == 0
+        });
+        seen = seen.with(run.stats.width);
+        since = since.combine(run.stats.width.cite);
+        let Some((spot, stats)) = run.stop.filter(|(spot, _)| spot.tile <= last) else {
+            return out;
+        };
+        // The first lines of the paragraph and its last are no stretch of
+        // whole lines of it, whatever they have.
+        let ends = item_of(spot.tile)
+            .filter(|(item, _)| *item == spot.item)
+            .is_some_and(|(_, ends)| (ends.offers | ends.shows) & COUPLES != 0);
+        if ends {
+            out.push((spot, seen, since));
+            since = CiteScan::default();
+        } else {
+            since = since.combine(stats.width.cite);
+        }
+        seen = seen.with(stats.width);
+        from = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        };
+    }
+}
+
+/// A host of lines whose markers pair with those of other lines: the
+/// tile it is of and which host of it, how much the text of the
+/// paragraph holds before its text, and what it holds since the host
+/// before this one.
+struct Coupled {
+    tile: usize,
+    slot: usize,
+    before: Width,
+    since: CiteScan,
+}
+
+/// The hosts of the lines of the paragraph whose scope is at `depth`, in
+/// the tiles from `first` to `last`, whose lines have loose ends that
+/// pair with those of other lines, in the order of the text.
+fn couples(tree: &TileTree, tiles: (usize, usize), depth: usize) -> Vec<Coupled> {
+    let mut hosts: Vec<Coupled> = Vec::new();
+    for (spot, seen, mut since) in loose(tree, tiles, depth) {
+        let Some((_, rec)) = tree.tile_at(spot.tile) else {
+            continue;
+        };
+        let Some(TileItem::Node(TileNode::Prose {
+            node,
+            resumed,
+            seam,
+            ..
+        })) = rec.rel_items.get(spot.item)
+        else {
+            continue;
+        };
+        let mut before = seen;
+        for (slot, host) in rec.hosts.iter().enumerate() {
+            if !hosted(node, host) {
+                continue;
+            }
+            // The line ending before a line that goes on.
+            if hosts.last().is_none_or(|last| last.tile != spot.tile) {
+                before.spaces +=
+                    usize::from(*resumed && !*seam && host.data.lex.0 == LexMode::Text);
+            }
+            hosts.push(Coupled {
+                tile: spot.tile,
+                slot,
+                before,
+                since: core::mem::take(&mut since),
+            });
+            before = before.with(host.data.width);
+        }
+    }
+    hosts
+}
+
+/// What the host `slot` of the tile `tile` read.
+fn read_of(state: &DriverState, tile: usize, slot: usize) -> Option<Arc<InlineData>> {
+    state
+        .tree
+        .tile_at(tile)
+        .and_then(|(_, rec)| rec.hosts.get(slot))
+        .map(|host| Arc::clone(&host.data))
+}
+
+/// More bytes than a label holds: 999 characters (`CommonMark` 6.3), which
+/// are at most four bytes each.
+const LABEL_PAST: usize = LINK_REFERENCE_SIZE_MAX * 4 + 1;
+
+/// The last `count` bytes of the text of the lines of a paragraph before
+/// the host `slot` of `tile`, as a label holds them: the bytes of the
+/// lines, with none of the prefixes of the containers around them.
+fn text_before(state: &DriverState, (tile, slot): (usize, usize), count: usize) -> Vec<u8> {
+    let mut parts: Vec<Vec<u8>> = vec![];
+    let mut left = count;
+    let (mut tile, mut below) = (tile, Some(slot));
+    while left > 0 {
+        let Some((base, rec)) = state.tree.tile_at(tile) else {
+            break;
+        };
+        let Some(TileItem::Node(TileNode::Prose { node, .. })) =
+            prose_of(rec).and_then(|prose| rec.rel_items.get(prose.item))
+        else {
+            break;
+        };
+        let hosts = &rec.hosts[..below.unwrap_or(rec.hosts.len()).min(rec.hosts.len())];
+        let lines = hosts.iter().rev().filter(|host| hosted(node, host));
+        for piece in lines.flat_map(|host| host.rel_pieces.iter().rev()) {
+            if left > 0 {
+                let from = piece.start.max(piece.end.saturating_sub(left));
+                let mut part = vec![];
+                state
+                    .text
+                    .read_into(Bounds::new(base + from, base + piece.end), &mut part);
+                left -= piece.end - from;
+                parts.push(part);
+            }
+        }
+        let Some(before) = tile.checked_sub(1) else {
+            break;
+        };
+        (tile, below) = (before, None);
+    }
+    parts.reverse();
+    parts.concat()
+}
+
+/// A label start that the text of a host leaves open, among those of the
+/// lines of a paragraph: a `]` of a host after it could close it.
+#[allow(clippy::struct_excessive_bools)]
+struct Start {
+    /// Which of the hosts it is of, and which of the starts that the
+    /// host leaves open.
+    host: usize,
+    nth: usize,
+    kind: LabelKind,
+    inactive: bool,
+    /// Whether a link formed in the text after it, with it the innermost
+    /// start open: each start from it down to the innermost inline note
+    /// is then none of a link.
+    marked: bool,
+    /// How much the text of the paragraph holds up to the end of its
+    /// host, and how much bytes of that are after it.
+    past: Width,
+    rest: usize,
+    /// What the text holds at its level, from it to the start after it,
+    /// or to where the hosts are walked to.
+    scan: CiteScan,
+    /// Whether it is right after a key, and could be its tail; whether
+    /// that key is the first of its section; and whether the start is
+    /// told to be in a group or a tail, which takes such a key.
+    author: bool,
+    first: bool,
+    taken: bool,
+    /// The start that is open right before it.
+    below: Option<usize>,
+    /// What a `]` after its host made of it.
+    fate: Option<Fate>,
+}
+
+impl Start {
+    /// Whether a `]` after its host made a group or a tail of it.
+    fn cite(&self) -> bool {
+        matches!(
+            self.fate,
+            Some(Fate::Formed(LabelKind::Group | LabelKind::Tail { .. }))
+        )
+    }
+}
+
+/// The label starts that are open at a place in the lines of a paragraph:
+/// each start of the lines so far, the innermost one that is open, and
+/// how much are.
+#[derive(Default)]
+struct Open {
+    starts: Vec<Start>,
+    top: Option<usize>,
+    depth: usize,
+}
+
+impl Open {
+    /// The innermost `count` starts as a text is told of them, the
+    /// outermost first, where the text of the paragraph holds `before`
+    /// up to the text.
+    fn told(&mut self, count: usize, before: Width) -> Vec<Far> {
+        // A start more than a label before the text is as far as each
+        // such start: what the text is told is the same wherever it is.
+        let most = LABEL_PAST;
+        let mut list = vec![];
+        let mut at = self.top;
+        let mut passes = false;
+        while let Some(index) = at.filter(|_| list.len() < count) {
+            let start = &mut self.starts[index];
+            passes |= start.marked;
+            if passes {
+                match start.kind {
+                    LabelKind::Note => passes = false,
+                    LabelKind::Image => {}
+                    _ => start.inactive = true,
+                }
+            }
+            list.push(Far {
+                kind: start.kind,
+                inactive: start.inactive,
+                outer: Outer {
+                    reach: (before.bytes - start.past.bytes + start.rest).min(most),
+                    scan: start.scan,
+                    author: start.author,
+                    taken: start.taken,
+                },
+            });
+            at = start.below;
+        }
+        list.reverse();
+        list
+    }
+
+    /// A link formed where the innermost start that is open is this one.
+    fn mark(&mut self) {
+        if let Some(at) = self.top {
+            self.starts[at].marked = true;
+        }
+    }
+
+    /// The starts right after the first key of a section of the group or
+    /// the tail that each is in: the host of each and which of its starts
+    /// it is.
+    fn taken(&self) -> BTreeSet<(usize, usize)> {
+        let around = |start: &Start| start.below.is_some_and(|below| self.starts[below].cite());
+        self.starts
+            .iter()
+            .filter(|start| start.first && around(start))
+            .map(|start| (start.host, start.nth))
+            .collect()
+    }
+
+    /// The innermost start that is open holds `scan` after what it held.
+    fn holds(&mut self, scan: CiteScan) {
+        if let Some(at) = self.top {
+            self.starts[at].scan = self.starts[at].scan.combine(scan);
+        }
+    }
+
+    /// Take the innermost start that is open: a `]` closed it.
+    fn close(&mut self) -> Option<usize> {
+        let at = self.top?;
+        let start = &self.starts[at];
+        let passes = start.marked && start.kind != LabelKind::Note;
+        self.top = start.below;
+        self.depth -= 1;
+        if passes {
+            self.mark();
+        }
+        Some(at)
+    }
+}
+
+/// What the brackets of a host come to among those of the lines of its
+/// paragraph: which of the starts are its own, the starts of text before
+/// it that a `]` of it made a node of, in the order they end, and the
+/// innermost start that is open after them.
+#[derive(Default)]
+struct Bracketed {
+    own: Range<usize>,
+    closed: Vec<usize>,
+    under: Option<usize>,
+    /// What that start held where the text of the host starts, or where
+    /// the start after it did.
+    entry: Option<CiteScan>,
+}
+
+/// What reads the text of hosts again as the text around them tells: the
+/// state, and the tiles of the hosts that were read again.
+struct Teller<'a> {
+    state: &'a mut DriverState,
+    profile: &'a DialectProfile,
+    switches: FaultSwitch,
+    counters: &'a mut Counters,
+    told: Vec<usize>,
+}
+
+impl Teller<'_> {
+    /// Read the host `slot` of `tile` again with what `tell` tells, and
+    /// tell what it reads then.
+    fn tell(&mut self, (tile, slot): (usize, usize), tell: Told<'_>, follows: usize) {
+        rehost(
+            self.state,
+            (tile, slot),
+            (tell, follows),
+            self.profile,
+            self.switches,
+            self.counters,
+        );
+        self.told.push(tile);
+    }
+}
+
+/// Pair the brackets of the lines of a paragraph across the tiles they
+/// are in: `hosts` are those with a label start that no `]` of their text
+/// followed, or with a `]` or a link that a start before their text
+/// turns. Each is told the innermost starts that are open before it, as
+/// much as it closes, and tells what each `]` makes of the start it
+/// closes; then each host with a start that a `]` after it closed is told
+/// what the start is. A host with a `]` a label or less after a start is
+/// told the text between the two, which could be the label of a
+/// reference: no tile is read as one with another for its brackets.
+/// Tells each start of the lines, and what the brackets of each host
+/// come to.
+fn brackets(teller: &mut Teller<'_>, hosts: &[Coupled]) -> (Vec<Start>, Vec<Bracketed>) {
+    // A tail whose key is the first of its section in a group or a tail
+    // around it is what it is with no key. What the bracket around a
+    // start is, its `]` tells, after the `]` of the start: the hosts are
+    // walked again with what that told, until it tells no more. Each walk
+    // settles the brackets one deeper, and reads a host again only where
+    // it is told other than before: the first walk tells each host of
+    // the starts before it what it was told last, so that hosts whose
+    // brackets are as they were are not read again.
+    let mut taken: Option<BTreeSet<(usize, usize)>> = None;
+    let mut walks = 0;
+    let (open, found) = loop {
+        let (open, found) = paired(teller, hosts, taken.as_ref());
+        let next = open.taken();
+        walks += 1;
+        if taken.as_ref() == Some(&next) || walks > hosts.len() + 1 {
+            break (open, found);
+        }
+        taken = Some(next);
+    };
+    for (host, found) in hosts.iter().zip(&found) {
+        let Some(data) = read_of(teller.state, host.tile, host.slot) else {
+            continue;
+        };
+        let mut fates: Vec<Option<Fate>> = open.starts[found.own.clone()]
+            .iter()
+            .map(|start| start.fate)
+            .collect();
+        if fates.iter().all(Option::is_none) {
+            fates.clear();
+        }
+        // A host in a group or a tail, with a `;` of it or the first key
+        // of a section of it, reads the citations that it holds.
+        let floor = found
+            .under
+            .map(|under| &open.starts[under])
+            .filter(|start| start.cite())
+            .zip(found.entry)
+            .and_then(|(start, scan)| {
+                let own = data.brackets.spans.get(data.brackets.made.len());
+                let own = own.copied().unwrap_or_default();
+                let held = if data.brackets.made.is_empty() {
+                    scan
+                } else {
+                    scan.combine(CiteScan::HELD)
+                };
+                (own.has_semi || (own.first_has_key && !held.open_has_key())).then_some(Floor {
+                    scan,
+                    suffix: matches!(
+                        start.fate,
+                        Some(Fate::Formed(LabelKind::Tail { suffix: true, .. }))
+                    ),
+                })
+            });
+        if fates != data.brackets.fates || floor != data.brackets.floor {
+            let tell = Told {
+                fates: &fates,
+                floor,
+                ..Told::of(&data)
+            };
+            teller.tell((host.tile, host.slot), tell, data.follows);
+        }
+    }
+    (open.starts, found)
+}
+
+/// Walk `hosts` once, as [`brackets`] does: each is told the starts that
+/// are open before it, of which those of `taken` are right after the
+/// first key of a section around them, and tells what its `]` make of
+/// them. With no `taken`, each host is told of that what it was told
+/// last.
+fn paired(
+    teller: &mut Teller<'_>,
+    hosts: &[Coupled],
+    taken: Option<&BTreeSet<(usize, usize)>>,
+) -> (Open, Vec<Bracketed>) {
+    let mut open = Open::default();
+    let mut found: Vec<Bracketed> = vec![];
+    for (index, host) in hosts.iter().enumerate() {
+        let place = (host.tile, host.slot);
+        let Some(mut data) = read_of(teller.state, host.tile, host.slot) else {
+            found.push(Bracketed::default());
+            continue;
+        };
+        // The innermost start holds what is between the host before
+        // this one and this.
+        open.holds(host.since);
+        // Each `]` that found no start in its text closes one before it,
+        // and a link that such a start turns is told the innermost that
+        // those leave open.
+        let wants = |data: &InlineData| {
+            data.brackets.made.len() + data.brackets.lone + usize::from(data.brackets.turns)
+        };
+        let mut count = 0;
+        loop {
+            count = count.max(wants(&data)).min(open.depth);
+            let mut far = open.told(count, host.before);
+            if taken.is_none() && far.len() == data.brackets.far.len() {
+                for (far, last) in far.iter_mut().zip(&data.brackets.far) {
+                    far.outer.taken = last.outer.taken;
+                }
+            }
+            // What is between the text and each start that is a label
+            // or less before it could be of a label.
+            let reach = far.iter().map(|far| far.outer.reach);
+            let reach = reach.filter(|reach| *reach < LABEL_PAST).max();
+            let lead = reach.map_or(vec![], |reach| text_before(teller.state, place, reach));
+            if far != data.brackets.far || lead != data.brackets.lead {
+                let tell = Told {
+                    far: &far,
+                    lead: &lead,
+                    ..Told::of(&data)
+                };
+                teller.tell(place, tell, data.follows);
+                let Some(next) = read_of(teller.state, host.tile, host.slot) else {
+                    break;
+                };
+                data = next;
+            }
+            if data.brackets.lone > 0 && far.len() < open.depth {
+                count = (2 * far.len()).max(1);
+            } else if far.len() >= wants(&data).min(open.depth) {
+                break;
+            }
+        }
+        let mut closed = vec![];
+        for (seen, fate) in data.brackets.made.iter().enumerate() {
+            if data.brackets.marks == Some(seen) {
+                open.mark();
+            }
+            let Some(at) = open.close() else {
+                break;
+            };
+            match fate {
+                Fate::Formed(_) => {
+                    open.starts[at].fate = Some(*fate);
+                    closed.push(at);
+                }
+                Fate::Shut(_) => open.starts[at].fate = Some(*fate),
+            }
+        }
+        if data.brackets.marks == Some(data.brackets.made.len()) {
+            open.mark();
+        }
+        // The innermost start that is open then holds each bracket that
+        // the text closed as a bracket, and what the text has after
+        // those, up to its first start that is open.
+        let mut spans = data.brackets.spans.iter().skip(data.brackets.made.len());
+        let entry = open.top.map(|top| open.starts[top].scan);
+        if !data.brackets.made.is_empty() {
+            open.holds(CiteScan::HELD);
+        }
+        let held = open.top.map(|top| open.starts[top].scan);
+        open.holds(spans.next().copied().unwrap_or_default());
+        let under = open.top;
+        let from = open.starts.len();
+        for (nth, start) in data.brackets.open.iter().enumerate() {
+            // Whether the key before the start is the first of its
+            // section: of what the text holds of it, and of what the
+            // text before does.
+            let first = match start.author {
+                Some(Author::First) => true,
+                Some(Author::Open) => held.is_some_and(|held| !held.open_has_key()),
+                Some(Author::Rest) | None => false,
+            };
+            open.starts.push(Start {
+                host: index,
+                nth,
+                kind: start.kind,
+                inactive: start.inactive,
+                marked: false,
+                past: host.before.with(data.width),
+                rest: start.rest,
+                scan: spans.next().copied().unwrap_or_default(),
+                author: start.author.is_some(),
+                first,
+                taken: taken.is_some_and(|taken| taken.contains(&(index, nth))),
+                below: open.top,
+                fate: None,
+            });
+            open.top = Some(open.starts.len() - 1);
+            open.depth += 1;
+        }
+        found.push(Bracketed {
+            own: from..open.starts.len(),
+            closed,
+            under,
+            entry,
+        });
+    }
+    (open, found)
+}
+
+/// Pair the runs of attention markers of the lines of a paragraph across
+/// the tiles they are in: `hosts` are those with a run that the text of
+/// another could pair with. The runs are paired as the runs of one text,
+/// each in the innermost node of a label that it is in, of those that
+/// start in one host and end in another (`starts` and `found` tell them,
+/// for the hosts `known`), and each host whose runs pair otherwise so
+/// than its text alone pairs them is told how: a pair with one run
+/// elsewhere leaves a node open at that end of the tile.
+fn runs(
+    teller: &mut Teller<'_>,
+    hosts: &[Coupled],
+    (starts, found, known): (&[Start], &[Bracketed], &[Coupled]),
+) {
+    // The innermost node of a label that each start is in, or is.
+    let mut floor: Vec<Option<usize>> = Vec::with_capacity(starts.len());
+    for (at, start) in starts.iter().enumerate() {
+        let node = if matches!(start.fate, Some(Fate::Formed(_))) {
+            Some(at)
+        } else {
+            start.below.and_then(|below| floor[below])
+        };
+        floor.push(node);
+    }
+    let blank = Bracketed::default();
+    let mut lots: Vec<Lot> = Vec::new();
+    let mut froms: Vec<usize> = Vec::new();
+    for host in hosts {
+        froms.push(lots.len());
+        let Some(data) = read_of(teller.state, host.tile, host.slot) else {
+            continue;
+        };
+        let found = known
+            .iter()
+            .position(|other| (other.tile, other.slot) == (host.tile, host.slot))
+            .map_or(&blank, |at| &found[at]);
+        let formed: Vec<usize> = found
+            .own
+            .clone()
+            .filter(|at| floor[*at] == Some(*at))
+            .collect();
+        lots.extend(data.lots.iter().map(|lot| {
+            let node = match lot.within() {
+                Some(place) => formed.get(place).copied(),
+                None => found
+                    .closed
+                    .get(lot.stack)
+                    .copied()
+                    .or_else(|| found.under.and_then(|at| floor[at])),
+            };
+            lot.placed(host.before.spaces, node)
+        }));
+    }
+    let (pairs, _) = attention::pair(&mut lots);
+    let host_of = |run: usize| froms.partition_point(|from| *from <= run) - 1;
+    let mut ties: Vec<Vec<Pair>> = vec![vec![]; hosts.len()];
+    for each in pairs {
+        let (Some(open), Some(close)) = (each.open, each.close) else {
+            continue;
+        };
+        let (opener, closer) = (host_of(open), host_of(close));
+        let (open, close) = (open - froms[opener], close - froms[closer]);
+        if opener == closer {
+            ties[opener].push(Pair {
+                open: Some(open),
+                close: Some(close),
+                take: each.take,
+            });
+        } else {
+            ties[opener].push(Pair {
+                open: Some(open),
+                close: None,
+                take: each.take,
+            });
+            ties[closer].push(Pair {
+                open: None,
+                close: Some(close),
+                take: each.take,
+            });
+        }
+    }
+    for (host, ties) in hosts.iter().zip(ties) {
+        let Some(data) = read_of(teller.state, host.tile, host.slot) else {
+            continue;
+        };
+        // A host whose runs pair as its text alone pairs them is told
+        // nothing.
+        let (alone, _) = attention::pair(&mut data.lots.clone());
+        let ties = (ties != alone).then_some(ties);
+        if ties == data.ties {
+            continue;
+        }
+        let tell = Told {
+            ties: ties.as_deref(),
+            ..Told::of(&data)
+        };
+        teller.tell((host.tile, host.slot), tell, data.follows);
+    }
+}
+
+/// Pair the markers of the lines of a paragraph that pair across the
+/// tiles they are in: runs of attention markers, and brackets. Each tile
+/// is read alone, and pairs the markers of its text as that text has
+/// them; a marker that text of another tile could pair with is a loose
+/// end of the lines. The markers of the tiles that such ends tie are
+/// paired as those of one text ([`brackets`], [`runs`]), and each tile
+/// whose markers pair otherwise so is told how, and read again with it.
+/// A tile with no such end is neither read nor walked, so what is between
+/// two markers that pair is as it was.
+///
+/// `seeds` are the tiles whose lines the transaction read, and those tied
+/// to lines that it read or took away: the lines of no other tile pair
+/// otherwise than before. Tells the tiles that were read again.
+fn couple(
+    state: &mut DriverState,
+    seeds: &BTreeSet<usize>,
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> Vec<usize> {
+    let mut teller = Teller {
+        state,
+        profile,
+        switches,
+        counters,
+        told: Vec::new(),
+    };
+    let mut done: Option<usize> = None;
+    for seed in seeds {
+        if done.is_some_and(|last| *seed <= last) {
+            continue;
+        }
+        let tree = &teller.state.tree;
+        let Some(prose) = tree.tile_at(*seed).and_then(|(_, rec)| prose_of(rec)) else {
+            // What is no line of a paragraph with lines elsewhere pairs
+            // as it is read alone, whatever its host was told before.
+            let slots = tree.tile_at(*seed).map_or(0, |(_, rec)| rec.hosts.len());
+            for slot in 0..slots {
+                let Some(data) = read_of(teller.state, *seed, slot).filter(|data| {
+                    data.ties.is_some()
+                        || !data.brackets.far.is_empty()
+                        || !data.brackets.fates.is_empty()
+                        || data.brackets.floor.is_some()
+                }) else {
+                    continue;
+                };
+                let tell = Told {
+                    ties: None,
+                    far: &[],
+                    lead: &[],
+                    fates: &[],
+                    floor: None,
+                    ..Told::of(&data)
+                };
+                teller.tell((*seed, slot), tell, data.follows);
+            }
+            continue;
+        };
+        let tiles = tied(tree, (*seed, *seed), prose.depth, COUPLES);
+        done = Some(tiles.1);
+        let known = couples(tree, tiles, prose.depth);
+        let (starts, found) = brackets(&mut teller, &known);
+        // What a host holds is told anew by what it read last.
+        let hosts = couples(&teller.state.tree, tiles, prose.depth);
+        runs(&mut teller, &hosts, (&starts, &found, &known));
+    }
+    teller.told
+}
+
+/// The tiles whose markers could pair otherwise after a transaction from
+/// `prior` that read the tiles which start at `read`, and did `effects`:
+/// each tile that was read, and each that had lines tied to lines that
+/// are no more as they were.
+fn coupled(
+    state: &DriverState,
+    prior: Option<&DriverState>,
+    effects: &Effects,
+    read: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut seeds: BTreeSet<usize> = read
+        .iter()
+        .filter_map(|start| state.tree.tile_at_byte(*start))
+        .map(|(tile, _, _)| tile)
+        .collect();
+    let Some(prior) = prior else {
+        return seeds;
+    };
+    let was = effects
+        .removed
+        .iter()
+        .map(|(_, old)| old.start)
+        .chain(effects.replaced.iter().map(|(_, old, _)| old.start));
+    let old: BTreeSet<usize> = was
+        .filter_map(|start| prior.tree.tile_at_byte(start))
+        .map(|(tile, _, _)| tile)
+        .collect();
+    let now = Half::new(state);
+    let mut done: Option<usize> = None;
+    for tile in old {
+        if done.is_some_and(|last| tile <= last) {
+            continue;
+        }
+        // Lines with no such end were between the markers of the lines
+        // around them, which could pair across them.
+        let Some(prose) = prior.tree.tile_at(tile).and_then(|(_, rec)| prose_of(rec)) else {
+            continue;
+        };
+        let (first, last) = tied(&prior.tree, (tile, tile), prose.depth, COUPLES);
+        done = Some(last);
+        for (spot, _, _) in loose(&prior.tree, (first, last), prose.depth) {
+            let owner = prior.tree.tile_at(spot.tile).map(|(_, rec)| rec.owner_id);
+            seeds.extend(
+                owner
+                    .and_then(|owner| now.piece(owner))
+                    .map(|(tile, _)| tile),
+            );
+        }
+    }
+    seeds
+}
+
+impl Effects {
+    /// What this pass and then the pass `next`, which read tiles again on
+    /// the same text, did to the tiles of `prior`.
+    fn then(&mut self, next: Effects, prior: &DriverState) {
+        let prior = Half::new(prior);
+        let was = |owner: OwnerId| prior.piece_of(owner);
+        for (owner, _) in next.removed {
+            self.remote.retain(|(other, _)| *other != owner);
+            if let Some(at) = self.inserted.iter().position(|(other, _)| *other == owner) {
+                self.inserted.remove(at);
+            } else if let Some(at) = self
+                .replaced
+                .iter()
+                .position(|(other, _, _)| *other == owner)
+            {
+                let (_, old, _) = self.replaced.remove(at);
+                self.removed.push((owner, old));
+            } else if let Some(old) = was(owner) {
+                self.removed.push((owner, old));
+            }
+        }
+        for (owner, _, now) in next.replaced {
+            self.remote.retain(|(other, _)| *other != owner);
+            if let Some(entry) = self.inserted.iter_mut().find(|(other, _)| *other == owner) {
+                entry.1 = now;
+            } else if let Some(entry) = self
+                .replaced
+                .iter_mut()
+                .find(|(other, _, _)| *other == owner)
+            {
+                entry.2 = now;
+            } else if let Some(old) = was(owner) {
+                self.replaced.push((owner, old, now));
+            }
+        }
+        self.inserted.extend(next.inserted);
+    }
 }
 
 fn is_identical_reused_tile(
     pos_map: &PositionMap,
     o_start: usize,
-    o_rec: &BlockRecord,
+    o_rec: &TileRecord,
     t_start: usize,
     raw: &RawTile,
 ) -> bool {
@@ -1087,15 +3848,15 @@ fn events_equal(left: &[Event], right: &[Event]) -> bool {
     true
 }
 
-fn last_piece_order_key(pieces: &[Arc<BlockPiece>]) -> Option<OrderKey> {
+fn last_piece_order_key(pieces: &[BlockPiece]) -> Option<OrderKey> {
     for piece in pieces.iter().rev() {
-        match piece.as_ref() {
+        match piece {
             BlockPiece::Records(recs) => {
                 if let Some(last) = recs.last() {
                     return Some(last.order_key.clone());
                 }
             }
-            BlockPiece::Leaf(_) | BlockPiece::Node1(_) => return None,
+            BlockPiece::Tiles(_) => return None,
         }
     }
     None
@@ -1131,9 +3892,10 @@ fn rebuild_all_on_text(
         return (
             DriverState {
                 text,
-                tree: BlockTree::default(),
+                tree: TileTree::default(),
                 relations: core::mem::take(relations),
                 doc_span_end,
+                _sealed: (),
             },
             counters,
         );
@@ -1143,7 +3905,14 @@ fn rebuild_all_on_text(
     let mut pos = 0usize;
     let mut cur_cp = CheckpointState::doc_start(profile.id());
     while pos < doc_len {
-        let raw = scan_tile_at(&text, profile, pos, cur_cp, switches, &mut counters);
+        let raw = scan_tile_at(
+            &text,
+            profile,
+            (pos, 0, &[]),
+            &cur_cp,
+            switches,
+            &mut counters,
+        );
         cur_cp = raw.exit_state.clone();
         cur_cp.at_doc_start = false;
         pos += raw.tile_bytes;
@@ -1159,6 +3928,7 @@ fn rebuild_all_on_text(
         if !raw.defs.is_empty() {
             added_defs.push((owner, ord_key.clone(), raw.defs.clone()));
         }
+        relations.put_owner_order(owner, ord_key.clone());
         owner_orders.push((owner, ord_key));
     }
 
@@ -1187,12 +3957,13 @@ fn rebuild_all_on_text(
                 block_events: &raw.block_events,
                 profile,
                 relations,
+                seams: seams(&raw.entry_state, &raw.exit_state),
             };
             let data = run_inline_host(
                 &host_env,
                 rh.head_event_idx,
                 rh.in_table_cell,
-                &rh.rel_pieces,
+                (&rh.rel_pieces, Told::default()),
                 &mut counters,
             );
             let stored = filter_probes(&data.probed_defs, relations, switches);
@@ -1208,25 +3979,16 @@ fn rebuild_all_on_text(
 
         let (rel_metadata, rel_items) = compile_block_record(
             &raw.block_events,
-            &hosts,
+            (&hosts, None),
             &tile_buf,
             at_doc_end,
             profile,
             (&raw.entry_state, raw.kept_depth, &raw.exit_state),
         );
-        let cached_stats = BlockStats::from_tile(
-            raw.tile_bytes,
-            raw.read_ahead_bytes,
-            &raw.entry_state,
-            &raw.exit_state,
-            raw.kept_depth,
-            raw.tail_blank_quotes,
-            &rel_items,
-        );
         counters.created_blocks += 1;
         cur_byte += raw.tile_bytes;
 
-        records.push(Arc::new(BlockRecord {
+        let rec = TileRecord {
             owner_id: owner,
             order_key: ord_key,
             tile_bytes: raw.tile_bytes,
@@ -1243,20 +4005,35 @@ fn rebuild_all_on_text(
             hosts,
             rel_metadata: rel_metadata.map(Arc::new),
             rel_items: Arc::new(rel_items),
-            cached_stats,
-        }));
+            united: None,
+            cached_stats: TileStats::default(),
+        };
+        records.push(Arc::new(rec.summed()));
     }
 
-    let tree = BlockTree::from_records(&records);
-    (
-        DriverState {
-            text,
-            tree,
-            relations: core::mem::take(relations),
-            doc_span_end,
-        },
-        counters,
-    )
+    let tree = TileTree::from_records(&records);
+    let state = DriverState {
+        text,
+        tree,
+        relations: core::mem::take(relations),
+        doc_span_end,
+        _sealed: (),
+    };
+    let read = state
+        .tree
+        .iter_tiles()
+        .into_iter()
+        .map(|(start, _)| start)
+        .collect();
+    let pass = Pass {
+        state,
+        effects: Effects::default(),
+        read,
+        stale: BTreeSet::new(),
+        fronts: Vec::new(),
+    };
+    let (state, _) = unite(pass, None, profile, ids, switches, &mut counters);
+    (state, counters)
 }
 
 fn filter_probes(
@@ -1279,8 +4056,7 @@ fn filter_probes(
 
 fn piece_bytes(piece: &BlockPiece) -> usize {
     match piece {
-        BlockPiece::Node1(n1) => n1.bytes(),
-        BlockPiece::Leaf(leaf) => leaf.bytes(),
+        BlockPiece::Tiles(tiles) => tiles.stats().bytes,
         BlockPiece::Records(recs) => recs.iter().map(|r| r.tile_bytes).sum(),
     }
 }
@@ -1305,9 +4081,20 @@ fn build_rescan_windows(
     profile: &DialectProfile,
     counters: &mut Counters,
 ) -> Vec<RescanWindow> {
-    let tile_count = prior.tree.tile_count();
+    let tile_count = prior.tree.piece_count();
     let new_len = new_text.len_bytes();
     let mut raw_wins: Vec<RescanWindow> = Vec::with_capacity(pos_map.edits.len());
+
+    // Whether the first line opens frontmatter is told by a line that may
+    // be far from it: where that changes, the first tile is read again.
+    let close = frontmatter_close(new_text, profile);
+    if tile_count > 0 && frontmatter_close(&prior.text, profile).is_some() != close.is_some() {
+        raw_wins.push(RescanWindow {
+            start_tile: 0,
+            stop_tile: 1,
+            req_new_end: close.map_or(0, |at| (at + 3).min(new_len)),
+        });
+    }
 
     for edit in &pos_map.edits {
         let o_s = edit.old_range.start;
@@ -1375,14 +4162,17 @@ fn build_rescan_windows(
             }
         }
 
-        // Prune subtrees in O(log B) via `max_reach` to find any earlier wide-lookahead tile crossing `o_s`.
-        if start_tile > 0 {
-            let (reach_hit, steps) = prior.tree.first_reach_tile(start_tile, o_s);
-            counters.tree_steps += steps;
-            if let Some(idx) = reach_hit {
-                start_tile = idx;
-            }
-        }
+        // A tile before those that read as far as the edit is read again
+        // alone: what is between it and the edit read none of it. The
+        // summaries tell each such tile (`max_reach`), in `O(log B)` a
+        // tile.
+        let (reached, steps) = prior.tree.reach_tiles(start_tile, o_s);
+        counters.tree_steps += steps;
+        raw_wins.extend(reached.into_iter().map(|tile| RescanWindow {
+            start_tile: tile,
+            stop_tile: tile + 1,
+            req_new_end: 0,
+        }));
 
         stop_tile = stop_tile.max(start_tile);
         raw_wins.push(RescanWindow {
@@ -1392,6 +4182,7 @@ fn build_rescan_windows(
         });
     }
 
+    raw_wins.sort_by_key(|win| (win.start_tile, win.stop_tile));
     let mut fused: Vec<RescanWindow> = Vec::with_capacity(raw_wins.len());
     for win in raw_wins {
         if let Some(last) = fused.last_mut() {
@@ -1406,34 +4197,36 @@ fn build_rescan_windows(
     fused
 }
 
-fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
-    if at_byte >= store.len_bytes() {
-        return false;
+/// Where the line that closes the frontmatter of `store` starts: the first
+/// line that is exactly `---` after a first line that is. A text with no
+/// such line has no frontmatter, and its first line is read as any other.
+/// This is of the text alone and is read from its summaries (`O(log n)`).
+fn frontmatter_close(store: &TextStore, profile: &DialectProfile) -> Option<usize> {
+    if !profile.has(Feature::Properties) || store.len_bytes() < 4 {
+        return None;
     }
-    let l_end = store.next_line_end(at_byte);
-    let mut line = Vec::new();
-    store.read_into(Bounds::new(at_byte, l_end.min(at_byte + 256)), &mut line);
-    crate::construct::definition_body::marks(&line, 0)
+    let mut first = Vec::with_capacity(4);
+    store.read_into(Bounds::new(0, 4), &mut first);
+    if &first[..3] != b"---" || !matches!(first[3], b'\n' | b'\r') {
+        return None;
+    }
+    store.rule_line_from(4)
+}
+
+fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
+    at_byte < store.len_bytes()
+        && crate::construct::definition_body::marks(|at| store.byte_at(at), at_byte)
 }
 
 fn line_after_blank_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
-    let len = store.len_bytes();
-    if at_byte >= len {
-        return false;
-    }
-    let l1_end = store.next_line_end(at_byte);
-    if l1_end >= len {
-        return false;
-    }
-    let l2_end = store.next_line_end(l1_end);
-    let mut buf = Vec::new();
-    store.read_into(Bounds::new(at_byte, l2_end.min(at_byte + 512)), &mut buf);
-    crate::construct::definition_body::blank_at(&buf, 0)
-        .is_some_and(|after| crate::construct::definition_body::marks(&buf, after))
+    let at = |at: usize| store.byte_at(at);
+    at_byte < store.len_bytes()
+        && crate::construct::definition_body::blank_at(at, at_byte)
+            .is_some_and(|after| crate::construct::definition_body::marks(at, after))
 }
 
 fn predecessor_cut_broken(
-    p_rec: &BlockRecord,
+    p_rec: &TileRecord,
     store: &TextStore,
     p_new_start: usize,
     p_new_end: usize,
@@ -1451,15 +4244,41 @@ fn predecessor_cut_broken(
         return !p_rec.built_at_eof;
     }
 
-    let next_end = store.next_line_end(p_new_end);
+    // The line is read as far as its containers and its first bytes go:
+    // what a longer line is past that is asked of the text.
+    let line_end = store.next_line_end(p_new_end);
+    let next_end = line_end.min(p_new_end + PROBE_BYTES);
+    let part = next_end < line_end;
     let mut next_line = Vec::new();
     store.read_into(Bounds::new(p_new_end, next_end), &mut next_line);
 
     if profile.has(Feature::DefinitionLists)
-        && (crate::construct::definition_body::marks(&next_line, 0)
+        && (crate::construct::definition_body::marks(|at| next_line.get(at).copied(), 0)
             || line_after_blank_has_def_marker(store, p_new_end))
     {
         return true;
+    }
+
+    // Indented code reaches past blank lines to the next indented line:
+    // where the tile ends in such code, a next line that starts with that
+    // much space, past the prefixes of its containers, moves the cut.
+    let lead = next_line
+        .iter()
+        .take_while(|byte| matches!(byte, b' ' | b'\t' | b'>'))
+        .count();
+    // Prefixes that the part read does not end: the cut is read again.
+    if part && lead == next_line.len() {
+        return true;
+    }
+    let deep = next_line[..lead].contains(&b'\t')
+        || next_line[..lead].windows(4).any(|part| part == b"    ");
+    if deep && lead < next_line.len() && !matches!(next_line[lead], b'\n' | b'\r') {
+        let last = p_rec.block_events.iter().rev().find(|event| {
+            event.kind == EventKind::Enter && matches!(event.name.role(), Role::Block(_))
+        });
+        if last.is_some_and(|event| event.name == Name::CodeIndented) {
+            return true;
+        }
     }
 
     let probe = probe_line_prefix(
@@ -1473,9 +4292,15 @@ fn predecessor_cut_broken(
 
     // If `next_line` became blank, a directive closer `:::`, or changed how many `pre_cut_containers` continue,
     // `p_rec`'s cut boundary or `exit_state` changed!
-    probe.is_flow_blank
-        || probe.is_directive_closer
-        || probe.continued_in != p_rec.exit_state.containers.len()
+    if part && probe.has_no_flow_bytes {
+        return true;
+    }
+    let blank = probe.is_flow_blank
+        && (!part
+            || store
+                .row(Bounds::new(next_end, store.line_end_from(p_new_end)))
+                .blank());
+    blank || probe.is_directive_closer || probe.continued_in != p_rec.exit_state.containers.len()
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1500,40 +4325,25 @@ fn probe_line_prefix(
         definitions: Definitions::default(),
         profile: Some(profile),
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
+        store: None,
     };
-    let pt = Point {
+    let start = Point {
         line: 1,
         column: 1,
         index: line_start,
         vs: 0,
     };
-    let mut scratch = Tokenizer::new(pt.clone(), &ps);
-    let mut child = Tokenizer::new(pt, &ps);
-    child.interrupt = interrupt;
-    child.concrete = concrete;
-    scratch.document.child = Some(Box::new(child));
-    scratch.document.open = open;
-    scratch.document.exits.push(None);
-
-    for f in frames_in {
-        scratch.stack.push(f.kind.name());
-        scratch.document.stack.push(ContainerState {
-            kind: f.kind,
-            blank_initial: f.blank_initial,
-            size: f.size,
-            closed: f.closed,
+    let stack: Vec<ContainerState> = frames_in
+        .iter()
+        .map(|frame| ContainerState {
+            kind: frame.kind,
+            blank_initial: frame.blank_initial,
+            size: frame.size,
+            closed: frame.closed,
             resume: Resume::Open,
-        });
-    }
-
-    let init = State::Next(StateName::Document(if frames_in.is_empty() {
-        document::Step::ContainerNewBefore
-    } else {
-        document::Step::ContainerOldBefore
-    }));
-    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+        })
+        .collect();
+    let scratch = document::lead(&ps, &start, &stack, (open, interrupt, concrete), line_end);
 
     let is_directive_closer = scratch
         .document
@@ -1591,28 +4401,162 @@ fn tok_stack_to_frames(
     out
 }
 
-/// Scan a single self-contained top-level or container-interior tile starting at `tile_start` in `store`.
-#[allow(clippy::too_many_lines)]
+/// Scan the tile that starts at `tile_start` in `store`.
+///
+/// The tile ends at the first line where the text can be cut, and before
+/// that where its items would leave the one chain of containers a tile
+/// holds ([`chain_break`]): the line that starts the item which does is
+/// where the tile is cut instead. What the cut depends on is all that the
+/// scans read.
 fn scan_tile_at(
+    store: &TextStore,
+    profile: &DialectProfile,
+    (tile_start, hold, kept): (usize, usize, &[usize]),
+    entry_state: &CheckpointState,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> RawTile {
+    let mut limit: Option<Limit> = None;
+    // No paragraph is cut at or before here: the tile holds its lines up
+    // to `hold`, or its content was not settled.
+    let mut floor = hold.saturating_sub(1);
+    let mut skip = 0;
+    let mut reach = 0;
+    loop {
+        let scan = scan_tile_once(
+            store,
+            profile,
+            tile_start,
+            entry_state.clone(),
+            (limit, floor, kept),
+            switches,
+            counters,
+        );
+        let (mut raw, window) = match scan {
+            Scan::Prose { at, seen } => {
+                reach = reach.max(seen);
+                limit = Some(Limit {
+                    at,
+                    prose: true,
+                    starts: false,
+                });
+                continue;
+            }
+            Scan::Tile(raw, window) => (*raw, window),
+        };
+        reach = reach.max(raw.tile_bytes + raw.read_ahead_bytes);
+        if raw.unsettled
+            && raw.exit_state.pos == LinePos::MidLine
+            && raw.exit_state.flow == FlowState::Paragraph
+        {
+            // The content was not settled where its line was cut.
+            floor = raw.tile_bytes + skip;
+            skip = raw.tile_bytes.max(skip * 2);
+            continue;
+        }
+        if let Some(Limit {
+            at, prose: true, ..
+        }) = limit
+        {
+            if raw.tile_bytes == at && raw.unsettled {
+                // The next line first, and then twice as far each time:
+                // the lines are read a number of times that their count
+                // does not tell.
+                floor = at + skip;
+                skip = at.max(skip * 2);
+                limit = None;
+                continue;
+            }
+        }
+        let slice = &window[..raw.tile_bytes];
+        let (_, items) = compile_block_record(
+            &raw.block_events,
+            (&[], None),
+            slice,
+            raw.built_at_eof,
+            profile,
+            (&raw.entry_state, raw.kept_depth, &raw.exit_state),
+        );
+        // The line of the item: its containers start the line.
+        let broke = chain_break(&items);
+        let cut = broke.map(|at| {
+            slice[..at.min(slice.len())]
+                .iter()
+                .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                .map_or(0, |end| end + 1)
+        });
+        // A paragraph or a table starts at the line: with content open
+        // before it, the line is one of that content, or interrupts it
+        // from where it is.
+        let starts = items.iter().any(|item| {
+            matches!(
+                item,
+                TileItem::Node(
+                    TileNode::Prose { resumed: false, .. } | TileNode::TableStart { .. }
+                ) | TileItem::Open(OpenHead::TableRow { head: true, .. })
+            ) && item.start() == broke
+        });
+        match cut {
+            Some(at) if at > 0 && limit.is_none_or(|limit| at < limit.at) => {
+                limit = Some(Limit {
+                    at,
+                    prose: false,
+                    starts,
+                });
+            }
+            _ => {
+                debug_assert!(cut.is_none(), "expected one chain of containers");
+                raw.read_ahead_bytes = reach - raw.tile_bytes;
+                return raw;
+            }
+        }
+    }
+}
+
+/// Scan one tile from `tile_start`, which ends at `limit` at the latest: a
+/// line start in it, from `tile_start`.
+#[allow(clippy::too_many_lines)]
+fn scan_tile_once(
     store: &TextStore,
     profile: &DialectProfile,
     tile_start: usize,
     entry_state: CheckpointState,
+    (limit, floor, kept): (Option<Limit>, usize, &[usize]),
     switches: FaultSwitch,
     counters: &mut Counters,
-) -> RawTile {
+) -> Scan {
+    let in_prose = limit.is_some_and(|limit| limit.prose);
+    let starts = limit.is_some_and(|limit| limit.starts);
+    let mut limit = limit.map(|limit| limit.at);
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
+    // The tile starts in a row of a table: it ends with its line at the
+    // latest.
+    let mid = entry_state.pos == LinePos::MidLine;
+    // It starts in a row of a table, and else in a line of a paragraph.
+    let in_row = matches!(entry_state.flow, FlowState::TableRow { .. });
+    let per = switches.row_tile.unwrap_or((ROW_CELLS, ROW_BYTES));
+    let span = switches.prose_span.unwrap_or(PROSE_SPAN);
 
-    let mut win_aim = INIT_WIN_BYTES;
+    // Frontmatter is read where the text closes it, and its window is as
+    // wide as it is: the tokenizer is not left to look for the close.
+    let close = if entry_state.at_doc_start {
+        frontmatter_close(store, profile)
+    } else {
+        None
+    };
+    let step = switches.window.unwrap_or(INIT_WIN_BYTES);
+    let first = switches
+        .window
+        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span));
+    let mut win_aim = close.map_or(first, |at| (at + 4 - tile_start.min(at)).max(step));
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
 
     loop {
-        let mut aim_end = (tile_start + win_aim).min(doc_len);
-        if aim_end < doc_len {
-            aim_end = store.next_line_end(aim_end);
-        }
+        // The window ends where it does: a line that is cut needs no end
+        // in it, and what such a line is past it is asked of the text.
+        let aim_end = (tile_start + win_aim).min(doc_len);
         if aim_end > loaded_end {
             store.read_into(Bounds::new(loaded_end, aim_end), &mut window);
             loaded_end = aim_end;
@@ -1624,8 +4568,7 @@ fn scan_tile_at(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
-            max_seen: Cell::new(0),
-            lookup_calls: Cell::new(0),
+            store: Some((store, tile_start)),
         };
         let mut tok = Tokenizer::new(
             Point {
@@ -1657,9 +4600,11 @@ fn scan_tile_at(
             });
         }
         let mut state =
-            document::prepare_tile(&mut tok, entry_state.at_doc_start, entry_state.flow);
+            document::prepare_tile(&mut tok, close.is_some(), entry_state.flow, entry_state.pos);
 
         let mut cur = 0usize;
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        let mut looked = 0usize;
         let mut lines_fed = 0usize;
         let mut saw_filled = false;
         let mut last_line_blank = false;
@@ -1668,26 +4613,174 @@ fn scan_tile_at(
         let mut cut_at_eof = win_at_eof;
         let mut keep_stack_len = 0usize;
         let mut cut_pierced = false;
+        let mut cut_content = false;
+        let mut cut_prose = false;
+        // How much cells of the row that the tile was cut in ended before
+        // the cut.
+        let mut cut_row: Option<usize> = None;
+        // The tile was cut in a line of this flow: one of a paragraph, or
+        // of the body of a fenced block.
+        let mut cut_line: Option<FlowState> = None;
+        // Where the line ends that the tile was cut before: what the cut
+        // is turns on it.
+        let mut probed = 0usize;
+        // How far the window was read to tell where a line is cut.
+        let mut cut_seen = 0usize;
 
         while cur < window.len() {
             let mut l_end = raw_line_end(&window, cur);
             let has_break = ends_with_break(&window[cur..l_end]);
-            if !has_break && !win_at_eof {
-                need_wider = true;
-                break;
+            let whole = has_break || win_at_eof;
+            // The row that goes on here is cut where the window shows a
+            // cut of it, and else ends with its line.
+            let resumed = mid && in_row && cur == 0;
+            // The line of a paragraph that goes on here needs no end in
+            // the window when it is cut before that.
+            let part = mid && !in_row && cur == 0;
+            // The tile of the frontmatter ends with the line that closes
+            // it: what is after it is in the document, and it alone is
+            // before each block.
+            if close == Some(tile_start + cur) {
+                limit = Some(limit.map_or(l_end, |at| at.min(l_end)));
             }
-            if profile.has(Feature::DefinitionLists)
-                && !win_at_eof
-                && lines_available(&window, cur) < 3
-            {
-                need_wider = true;
-                break;
+            let mut cut = None;
+            if resumed {
+                let cells = match entry_state.flow {
+                    FlowState::TableRow { cells, .. } => cells,
+                    _ => 0,
+                };
+                match row_cut(&window, (0, 0), whole, (cells, false), per) {
+                    RowCut::At(found) => cut = Some(found),
+                    RowCut::Wider => {
+                        need_wider = true;
+                        break;
+                    }
+                    RowCut::None => limit = Some(l_end),
+                }
+            }
+            // Where the line is cut when it is one of a paragraph.
+            let mut split = None;
+            if cut.is_none() && !resumed && (!whole || l_end - cur > 2 * span) {
+                match prose_cut(&window, (cur, floor), kept, span, win_at_eof) {
+                    ProseCut::At(found) => split = Some(found),
+                    ProseCut::Wider => {
+                        need_wider = true;
+                        break;
+                    }
+                    ProseCut::None => {}
+                }
+            }
+            if cut.is_none() && split.is_none() {
+                if !whole {
+                    need_wider = true;
+                    break;
+                }
+                if profile.has(Feature::DefinitionLists)
+                    && !part
+                    && !win_at_eof
+                    && lines_available(&window, cur) < 3
+                {
+                    need_wider = true;
+                    break;
+                }
             }
 
-            state = tok.push((cur, 0), (l_end, 0), state);
+            lines.push((cur, tok.events.len()));
+            let mut fed = cur;
+            // A line that is long or has much pipes may be a row to cut:
+            // what the flow is in at its first pipe tells.
+            let pipe = (!resumed && row_like(&window[cur..l_end], per))
+                .then(|| pipe_from(&window, cur, l_end))
+                .flatten();
+            // The cut that is first in the line is tried first.
+            let split_first = split.is_some_and(|(at, _)| pipe.is_none_or(|pipe| at <= pipe));
+            let mut content = split
+                .filter(|_| split_first)
+                .and_then(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
+            if content.is_none() {
+                if let Some(pipe) = pipe {
+                    state = tok.push((fed, 0), (pipe + 1, 0), state);
+                    fed = pipe + 1;
+                    if state == State::Next(StateName::Document(document::Step::FlowInside)) {
+                        document::feed_flow(&mut tok);
+                        let row =
+                            tok.document.child.as_ref().is_some_and(|child| {
+                                matches!(child.flow, FlowState::TableRow { .. })
+                            });
+                        let from = tok
+                            .document
+                            .data
+                            .map(|data| tok.events[data].point.index)
+                            .filter(|_| row);
+                        if let Some(from) = from {
+                            if let RowCut::At(found) =
+                                row_cut(&window, (from, cur), true, (0, true), per)
+                            {
+                                cut = Some(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((at, cells, seen)) = cut {
+                state = tok.push((fed, 0), (at, 0), state);
+                document::feed_flow(&mut tok);
+                lines_fed += 1;
+                if tok.seen_end() >= window.len() && !win_at_eof {
+                    need_wider = true;
+                    break;
+                }
+                last_line_blank = false;
+                cut_rel = at;
+                cut_at_eof = false;
+                // A row on a lax line after open content is in each
+                // container that is open, as that content is.
+                let lax = tok.document.open
+                    && tok.document.child.as_ref().is_some_and(|child| child.lazy);
+                keep_stack_len = if lax {
+                    tok.document.stack.len()
+                } else {
+                    tok.document.continued
+                };
+                cut_row = Some(cells);
+                cut_seen = seen;
+                break;
+            }
+            if let Some((at, seen)) = split {
+                if !split_first && content.is_none() {
+                    content = content_at(&mut tok, &mut state, &mut fed, at);
+                }
+                // The line is content as far as it was read: a tile ends
+                // there.
+                if content.is_some() {
+                    if tok.seen_end() >= window.len() && !win_at_eof {
+                        need_wider = true;
+                        break;
+                    }
+                    lines_fed += 1;
+                    last_line_blank = false;
+                    cut_rel = at;
+                    cut_at_eof = false;
+                    keep_stack_len = tok
+                        .document
+                        .stack
+                        .iter()
+                        .take_while(|frame| frame.resume != Resume::Exited)
+                        .count();
+                    cut_line = content;
+                    cut_seen = seen;
+                    break;
+                }
+            }
+            // A line that is not cut is read to its end.
+            if !whole {
+                need_wider = true;
+                break;
+            }
+            state = tok.push((fed, 0), (l_end, 0), state);
             lines_fed += 1;
 
-            if parse_state.max_seen.get() >= window.len() && !win_at_eof {
+            if tok.seen_end() >= window.len() && !win_at_eof {
                 need_wider = true;
                 break;
             }
@@ -1701,7 +4794,7 @@ fn scan_tile_at(
 
             if state == State::Next(StateName::Document(document::Step::FlowEnd)) {
                 state = document::settle_line_end(&mut tok);
-                if parse_state.max_seen.get() >= window.len() && !win_at_eof {
+                if tok.seen_end() >= window.len() && !win_at_eof {
                     need_wider = true;
                     break;
                 }
@@ -1713,7 +4806,20 @@ fn scan_tile_at(
                 saw_filled = true;
             }
 
-            if !saw_filled {
+            // The line goes on with the paragraph of the line before it:
+            // the tile ends before it, and the paragraph kept open.
+            if limit.is_none()
+                && state == State::Next(StateName::Document(document::Step::ContainerOldBefore))
+            {
+                if let Some(at) = runs_on(&tok, &lines, &mut looked, floor) {
+                    return Scan::Prose {
+                        at,
+                        seen: tok.reach_end().max(l_end),
+                    };
+                }
+            }
+
+            if !saw_filled && limit != Some(l_end) {
                 cur = l_end;
                 continue;
             }
@@ -1758,7 +4864,9 @@ fn scan_tile_at(
                         profile,
                     );
 
-                    if probe.is_flow_blank
+                    let forced = limit == Some(l_end);
+                    if !forced
+                        && probe.is_flow_blank
                         && tok.document.closer.is_none()
                         && tok
                             .document
@@ -1767,6 +4875,7 @@ fn scan_tile_at(
                             .is_some_and(|c| !c.concrete && c.term.is_none())
                     {
                         if next_end == window.len() && win_at_eof {
+                            lines.push((l_end, tok.events.len()));
                             state = tok.push((l_end, 0), (next_end, 0), state);
                             lines_fed += 1;
                             last_line_blank = true;
@@ -1776,6 +4885,7 @@ fn scan_tile_at(
                             done_scan = true;
                             break;
                         }
+                        lines.push((l_end, tok.events.len()));
                         state = tok.push((l_end, 0), (next_end, 0), state);
                         lines_fed += 1;
                         if state == State::Next(StateName::Document(document::Step::FlowEnd)) {
@@ -1786,13 +4896,41 @@ fn scan_tile_at(
                         continue;
                     }
 
-                    if let Some(keep_len) =
+                    // The line goes on with content that is open: a
+                    // line of its paragraph, the first one or a later.
+                    // An identifier line is content with the line after
+                    // it when that line is lax: it continues no container
+                    // that the identifier line is in, and opens none.
+                    let lax = probe.continued_in < tok.document.stack.len()
+                        && !probe.pierced
+                        && !probe.is_flow_blank;
+                    let content = tok.document.child.as_ref().is_some_and(|child| {
+                        content_open(child)
+                            || (lax && child.stack.as_slice() == [Name::BlockIdentifierLine])
+                    });
+                    let on = forced && (in_prose || (starts && content));
+                    let keep = if on {
+                        // What closed where the tile started is not open.
+                        Some(
+                            tok.document
+                                .stack
+                                .iter()
+                                .take_while(|frame| frame.resume != Resume::Exited)
+                                .count(),
+                        )
+                    } else if forced {
+                        Some(probe.continued_in)
+                    } else {
                         decide_cut_at(&tok, &probe, &window, l_end, next_end, switches)
-                    {
+                    };
+                    if let Some(keep_len) = keep {
                         cut_rel = l_end;
                         cut_at_eof = false;
                         keep_stack_len = keep_len;
-                        cut_pierced = probe.pierced;
+                        cut_pierced = probe.pierced && !on;
+                        cut_content = content;
+                        cut_prose = forced && in_prose;
+                        probed = next_end;
                         done_scan = true;
                     } else {
                         cur = l_end;
@@ -1814,7 +4952,7 @@ fn scan_tile_at(
             } else {
                 doc_len
             };
-            win_aim = doubled.max(window.len() + INIT_WIN_BYTES);
+            win_aim = doubled.max(window.len() + step);
             continue;
         }
 
@@ -1831,7 +4969,7 @@ fn scan_tile_at(
             .iter()
             .take_while(|c| c.resume == Resume::Open)
             .count();
-        let exited = (!cut_at_eof)
+        let exited = (!cut_at_eof && cut_row.is_none() && cut_line.is_none())
             .then(|| {
                 tok.document
                     .stack
@@ -1841,15 +4979,41 @@ fn scan_tile_at(
             })
             .flatten();
 
+        let child_flow = tok
+            .document
+            .child
+            .as_ref()
+            .map_or(FlowState::Idle, |child| child.flow);
         let (exit_flow, keep_flow_open) =
-            if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
+            if let (Some(cells), FlowState::TableRow { columns, sort, .. }) = (cut_row, child_flow)
+            {
+                // The row goes on after the cut.
+                (
+                    FlowState::TableRow {
+                        columns,
+                        sort,
+                        cells,
+                    },
+                    true,
+                )
+            } else if let Some(flow) = cut_line {
+                // The line goes on after the cut.
+                (flow, true)
+            } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
-                    if child.stack.as_slice() == [Name::CodeFenced] {
+                    if matches!(
+                        child.stack.as_slice(),
+                        [Name::CodeFenced | Name::FormulaFlow]
+                    ) {
                         if switches.weak_fence_check {
                             (FlowState::Idle, false)
                         } else {
                             (child.flow, true)
                         }
+                    } else if matches!(child.flow, FlowState::TableRow { .. }) {
+                        // The head row ended: the delimiter row is the
+                        // line after it.
+                        (child.flow, true)
                     } else if !last_line_blank
                         && child.stack.is_empty()
                         && child_ended_with_table(child)
@@ -1865,14 +5029,60 @@ fn scan_tile_at(
                 (FlowState::Idle, false)
             };
 
-        if cut_at_eof {
-            let _ = tok.flush(state, true);
-        } else {
-            let _ = document::finish_cut_tile(&mut tok, raw_exit_stack.len(), keep_flow_open);
-        }
+        // Content is open at the cut, and no container pierced it: the
+        // line after it goes on with its paragraph, or is read as it was,
+        // as what interrupts the paragraph.
+        let exit_flow =
+            if cut_prose || (exit_flow == FlowState::Idle && cut_content && !cut_pierced) {
+                FlowState::Paragraph
+            } else {
+                exit_flow
+            };
 
-        let max_seen = parse_state.max_seen.get();
+        let exit_pos = if cut_row.is_some() || cut_line.is_some() {
+            LinePos::MidLine
+        } else {
+            LinePos::LineStart
+        };
+        let unsettled = if cut_at_eof {
+            tok.flush(state, true).unsettled
+        } else {
+            document::finish_cut_tile(
+                &mut tok,
+                raw_exit_stack.len(),
+                (keep_flow_open, cut_prose),
+                exit_pos,
+            )
+            .unsettled
+        };
+
+        // Attributes that end the line of a setext heading are read from
+        // the last of its line: no line is cut in what could be those.
+        let unsettled = unsettled
+            || (cut_line == Some(FlowState::Paragraph) && {
+                let line = window[..cut_rel]
+                    .iter()
+                    .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                    .map_or(0, |end| end + 1);
+                attributes::line_open(&tok, line, cut_rel)
+            });
+
+        let max_seen = tok.reach_end().max(cut_seen);
         let mut events = tok.events;
+
+        // A line went on with a paragraph, which was not known before the
+        // tile ended.
+        if limit.is_none() {
+            if let Some(at) = went_on(&events, &lines, floor).filter(|at| *at < cut_rel) {
+                // A line that could be the head of a table is known to be
+                // content by the line after it, which the tile ends
+                // before.
+                return Scan::Prose {
+                    at,
+                    seen: max_seen.max(cut_rel).max(probed),
+                };
+            }
+        }
 
         let tile_slice = &window[..cut_rel];
         let tile_ps = ParseState {
@@ -1880,8 +5090,7 @@ fn scan_tile_at(
             definitions: Definitions::default(),
             profile: Some(profile),
             lookup: None,
-            max_seen: Cell::new(0),
-            lookup_calls: Cell::new(0),
+            store: None,
         };
         heading::settle(&mut events, &tile_ps);
         loop {
@@ -1899,14 +5108,20 @@ fn scan_tile_at(
             build_exit_frames(&raw_exit_stack, kept_depth, in_frames, &events, tile_slice);
         let pre_cut_containers =
             build_pre_cut_frames(&pre_cut_vec, &exit_frames, &events, tile_slice);
-        let exit_state = CheckpointState::new(profile.id(), false, exited, exit_flow, &exit_frames);
+        let exit_state = CheckpointState::new(
+            profile.id(),
+            false,
+            exited,
+            (exit_flow, exit_pos),
+            &exit_frames,
+        );
         let tail_quotes = compute_tail_blank_quotes(tile_slice);
 
         let defs = extract_defs(&events, tile_slice);
         let raw_hosts = extract_raw_hosts(&events);
         let read_ahead_bytes = max_seen.saturating_sub(cut_rel);
 
-        return RawTile {
+        let raw = RawTile {
             tile_bytes: cut_rel,
             read_ahead_bytes,
             entry_state,
@@ -1919,8 +5134,385 @@ fn scan_tile_at(
             block_events: Arc::new(events),
             raw_hosts,
             defs,
+            unsettled,
+        };
+        return Scan::Tile(Box::new(raw), window);
+    }
+}
+
+/// Read the line on to `at`, and tell the flow that is in text there
+/// which goes on with the bytes after it as it would from there alone:
+/// the content of a paragraph, or a body line of a fenced block.
+fn content_at(
+    tok: &mut Tokenizer,
+    state: &mut State,
+    fed: &mut usize,
+    at: usize,
+) -> Option<FlowState> {
+    use crate::construct::{formula, raw_flow};
+    *state = tok.push((*fed, 0), (at, 0), state.clone());
+    *fed = at;
+    if *state != State::Next(StateName::Document(document::Step::FlowInside)) {
+        return None;
+    }
+    document::feed_flow(tok);
+    match tok.document.state {
+        Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
+            Some(FlowState::Paragraph)
+        }
+        Some(State::Next(
+            StateName::RawFlow(raw_flow::Step::ContentChunk { .. })
+            | StateName::Formula(formula::Step::FlowChunk { .. }),
+        )) => tok.document.child.as_ref().map(|child| child.flow),
+        _ => None,
+    }
+}
+
+/// Where the window shows that a line of a paragraph is cut.
+enum ProseCut {
+    /// At this place, and the bytes up to the last place told so.
+    At((usize, usize)),
+    /// Not in its line.
+    None,
+    /// Where more of the line tells.
+    Wider,
+}
+
+/// What the delimiter before the byte at `at` of `window` is to those
+/// around it, when one is there: the less, the better a line is cut at it.
+/// A delimiter is where a word starts after a space or a tab, or where two
+/// words meet that no space parts; one after the end of a sentence is
+/// better than each that is not. What else it is to the others is told by
+/// the bytes right at it, so that it is the same wherever the line is read
+/// from. `Err` tells that the window ends before those bytes do.
+fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
+    let byte = window[at];
+    if byte.is_ascii() && !byte.is_ascii_alphanumeric() || (0x80..0xC0).contains(&byte) {
+        return Ok(None);
+    }
+    let end = (at + 7).min(window.len());
+    let end = window[at..end]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(end, |more| at + more);
+    if end < at + 7 && end == window.len() && !whole {
+        return Err(());
+    }
+    let letter = |bytes: &[u8]| {
+        core::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.chars().next())
+    };
+    if !byte.is_ascii() {
+        let size = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            _ => 4,
+        };
+        let word = window
+            .get(at..at + size)
+            .and_then(letter)
+            .is_some_and(char::is_alphanumeric);
+        if !word {
+            return Ok(None);
+        }
+    }
+    let before = window[at - 1];
+    let sentence = if matches!(before, b' ' | b'\t') {
+        at >= 2 && matches!(window[at - 2], b'.' | b'!' | b'?')
+    } else if before.is_ascii() || byte.is_ascii() {
+        return Ok(None);
+    } else {
+        let start = (at.saturating_sub(4)..at)
+            .rev()
+            .find(|start| !(0x80..0xC0).contains(&window[*start]));
+        match start.and_then(|start| letter(&window[start..at])) {
+            Some('\u{3002}' | '\u{FF01}' | '\u{FF1F}') => true,
+            Some(other) if other.is_alphanumeric() => false,
+            _ => return Ok(None),
+        }
+    };
+    // FNV-1a over the bytes at the delimiter, mixed once more.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &window[at - 1..end] {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 32;
+    Ok(Some((u64::from(!sentence) << 63) | (hash >> 1)))
+}
+
+/// Where the line of a paragraph that is read from `from` of `window` is
+/// cut: at the first delimiter after `floor` that is better than each
+/// delimiter of the line less than `span` bytes before it, and no worse
+/// than each that is no more than `span` bytes after it. The start of the
+/// line, and where it was cut before, are better than each delimiter, and
+/// so is its end: a piece of a line has more than `span` bytes. It has no
+/// more than `PIECE_SPANS` times as much: where no such delimiter is that
+/// near, the line is cut at the best one that is, the first of those as
+/// good, and where none is there at all, at the first one after: a word
+/// is in one piece, however long it is. Each part of the rule is of the
+/// bytes of the line alone, so a line is cut at the same places however
+/// it came to be, and a change of it moves the cuts near it alone: but
+/// where the line tells no best delimiter and was cut before at one that
+/// is near (`kept`), it is cut there again, so that a line of the same
+/// words over and over is cut where it was when one of them is another.
+/// `whole` tells that the text ends where the window does.
+fn prose_cut(
+    window: &[u8],
+    (from, floor): (usize, usize),
+    kept: &[usize],
+    span: usize,
+    whole: bool,
+) -> ProseCut {
+    // The delimiters of the last `span` bytes that are the best of those
+    // after them so far, in order: the first is the best of all.
+    let mut recent: VecDeque<(usize, u64)> = VecDeque::new();
+    let mut found: Option<(usize, u64)> = None;
+    // The best delimiter that the line can be cut at so far, and the
+    // first one that it was cut at before.
+    let mut best: Option<(usize, u64)> = None;
+    let mut held: Option<usize> = None;
+    let mut seen = from;
+    for at in from + 1..window.len() {
+        if matches!(window[at], b'\n' | b'\r') {
+            return ProseCut::None;
+        }
+        if let Some((cut, _)) = found {
+            if at > cut + span {
+                return ProseCut::At((cut, seen.max(at + 1)));
+            }
+        }
+        // The piece, and the line ending after it when it is the last of
+        // its line, would be more than the most a piece is.
+        if let Some((cut, _)) = best.filter(|_| at + 2 > from + PIECE_SPANS * span) {
+            return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)));
+        }
+        let Ok(rank) = delimiter(window, at, whole) else {
+            return ProseCut::Wider;
+        };
+        let Some(rank) = rank else {
+            continue;
+        };
+        seen = (at + 7).min(window.len());
+        while recent.front().is_some_and(|(place, _)| place + span < at) {
+            recent.pop_front();
+        }
+        if found.is_some_and(|(_, best)| rank < best) {
+            found = None;
+        }
+        if at > from + span && at > floor {
+            if found.is_none() && recent.front().is_none_or(|(_, least)| rank < *least) {
+                found = Some((at, rank));
+            }
+            if best.is_none_or(|(_, least)| rank < least) {
+                best = Some((at, rank));
+            }
+            if held.is_none() && kept.contains(&at) {
+                held = Some(at);
+            }
+        }
+        while recent.back().is_some_and(|(_, other)| *other >= rank) {
+            recent.pop_back();
+        }
+        recent.push_back((at, rank));
+    }
+    if whole {
+        ProseCut::None
+    } else {
+        ProseCut::Wider
+    }
+}
+
+/// Where the window shows that a row of a table is cut.
+enum RowCut {
+    /// After a pipe, at this place: this much cells of the row ended
+    /// before it, and the bytes up to the last place told so.
+    At((usize, usize, usize)),
+    /// Not in its line.
+    None,
+    /// Where more of the line tells.
+    Wider,
+}
+
+/// Whether a line may be a row of a table that is cut: `per` is how much
+/// cells and how much bytes a tile of a row has.
+fn row_like(line: &[u8], (cells, bytes): (usize, usize)) -> bool {
+    line.len() >= bytes
+        || line
+            .iter()
+            .filter(|byte| **byte == b'|')
+            .nth(cells - 1)
+            .is_some()
+}
+
+/// Where the first pipe from `from` is that no backslash keeps in a cell,
+/// before `end`.
+fn pipe_from(window: &[u8], from: usize, end: usize) -> Option<usize> {
+    (from..end).find(|at| window[*at] == b'|' && (*at == 0 || window[*at - 1] != b'\\'))
+}
+
+/// Where the row of a table that goes on from `from`, in a tile or a line
+/// that starts at `start`, is cut: after the first pipe that closes a cell
+/// which is one of each `per.0` of its row and is half of `per.1` bytes
+/// on, or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
+/// `from`, and `fresh` tells that the row starts there: a pipe that starts
+/// it closes no cell. The line is `whole` in the window when its end is.
+fn row_cut(
+    window: &[u8],
+    (from, start): (usize, usize),
+    whole: bool,
+    (mut cells, fresh): (usize, bool),
+    per: (usize, usize),
+) -> RowCut {
+    let end = window[from..]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(window.len(), |at| from + at);
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let mut at = from;
+    // Whether the row has no more than spaces and tabs so far.
+    let mut lead = fresh;
+    while let Some(pipe) = pipe_from(window, at, end) {
+        at = pipe + 1;
+        if lead && window[from..pipe].iter().all(blank) {
+            lead = false;
+            continue;
+        }
+        lead = false;
+        cells += 1;
+        let size = at - start;
+        if size < per.1 && (!cells.is_multiple_of(per.0) || 2 * size < per.1) {
+            continue;
+        }
+        return match window[at..end].iter().position(|byte| !blank(byte)) {
+            Some(more) => RowCut::At((at, cells, at + more + 1)),
+            None if whole || end < window.len() => RowCut::None,
+            None => RowCut::Wider,
         };
     }
+    if whole || end < window.len() {
+        RowCut::None
+    } else {
+        RowCut::Wider
+    }
+}
+
+/// Where the first line after `floor` starts that is known to go on with
+/// the content of the line before it: content after content, with no new
+/// container between them. `lines` holds, per line fed, where it starts
+/// and where its events do, and `from` where in the events of the flow
+/// to look from: before it there is none. The last line fed is not known
+/// to go on before the line after it is fed: [`went_on`] tells of it once
+/// no line is.
+fn runs_on(
+    tok: &Tokenizer,
+    lines: &[(usize, usize)],
+    from: &mut usize,
+    floor: usize,
+) -> Option<usize> {
+    let child = tok.document.child.as_ref()?;
+    if child.term.is_some() {
+        return None;
+    }
+    let events = &child.events;
+    // Where the lines of content end: at the head of a table that is
+    // open, or where the events do.
+    let count = match child.stack.as_slice() {
+        [] => events.len(),
+        [Name::TableHead] => events
+            .iter()
+            .rposition(|event| event.kind == EventKind::Enter && event.name == Name::TableHead)?,
+        _ => return None,
+    };
+    let is = |at: usize, kind: EventKind, name: Name| {
+        events
+            .get(at)
+            .is_some_and(|event| event.kind == kind && event.name == name)
+    };
+    // A line of content that ended, and its line ending.
+    let line = |at: usize| {
+        at + 4 <= count
+            && is(at, EventKind::Enter, Name::Content)
+            && is(at + 1, EventKind::Exit, Name::Content)
+            && is(at + 2, EventKind::Enter, Name::LineEnding)
+    };
+    while *from + 4 <= count {
+        let next = *from + 4;
+        if line(*from) {
+            // The line after it is not known yet.
+            if next + 4 > count {
+                break;
+            }
+            if line(next) {
+                let start = unpierced(&tok.events, lines, events[next].point.index);
+                if let Some(start) = start.filter(|start| *start > floor) {
+                    return Some(start);
+                }
+            }
+        }
+        *from += 1;
+    }
+    None
+}
+
+/// Where the line of `at` starts, when it opens no container.
+fn unpierced(events: &[Event], lines: &[(usize, usize)], at: usize) -> Option<usize> {
+    let index = lines.iter().rposition(|(start, _)| *start <= at)?;
+    let (start, fed) = lines[index];
+    let end = lines.get(index + 1).map_or(events.len(), |line| line.1);
+    let pierced = events[fed.min(end)..end].iter().any(|event| {
+        event.kind == EventKind::Enter
+            && matches!(
+                event.name,
+                Name::BlockQuote
+                    | Name::ListItem
+                    | Name::FootnoteDefinition
+                    | Name::DirectiveContainer
+                    | Name::DefinitionBody
+            )
+    });
+    (!pierced).then_some(start)
+}
+
+/// What [`runs_on`] tells, of the events of a tile that ended: the lines
+/// of a paragraph are the chunks of its text.
+fn went_on(events: &[Event], lines: &[(usize, usize)], floor: usize) -> Option<usize> {
+    // How many chunks the text that is open has so far.
+    let mut chunks = None;
+    for event in events {
+        match (&event.kind, &event.name) {
+            (EventKind::Enter, Name::Paragraph | Name::HeadingSetextText) => chunks = Some(0usize),
+            (EventKind::Exit, Name::Paragraph | Name::HeadingSetextText) => chunks = None,
+            (EventKind::Enter, Name::Data) if event.link.is_some() => {
+                if let Some(count) = chunks.as_mut() {
+                    *count += 1;
+                    if *count > 1 {
+                        let start = unpierced(events, lines, event.point.index);
+                        if let Some(start) = start.filter(|start| *start > floor) {
+                            return Some(start);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether content is open in the flow `child`: its last line is content.
+fn content_open(child: &Tokenizer) -> bool {
+    if child.term.is_some() || child.events.is_empty() || !child.stack.is_empty() {
+        return false;
+    }
+    let last = skip::opt_back(
+        &child.events,
+        child.events.len() - 1,
+        &[Name::LineEnding, Name::SpaceOrTab],
+    );
+    child.events[last].name == Name::Content
 }
 
 fn child_ended_with_table(child: &Tokenizer) -> bool {
@@ -1988,7 +5580,10 @@ fn decide_cut_at(
     if child.term.is_some() {
         return None;
     }
-    if child.stack.as_slice() == [Name::CodeFenced] {
+    if matches!(
+        child.stack.as_slice(),
+        [Name::CodeFenced | Name::FormulaFlow]
+    ) {
         if probe.has_no_flow_bytes {
             return None;
         }
@@ -2039,28 +5634,21 @@ fn line_indent_after_containers(
         definitions: Definitions::default(),
         profile: tok.parse_state.profile,
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
+        store: None,
     };
-    let pt = Point {
+    let start = Point {
         line: 1,
         column: 1,
         index: line_start,
         vs: 0,
     };
-    let mut scratch = Tokenizer::new(pt.clone(), &ps);
-    scratch.document.child = Some(Box::new(Tokenizer::new(pt, &ps)));
-    scratch.document.exits.push(None);
-    for cs in &tok.document.stack {
-        scratch.stack.push(cs.kind.name());
-        scratch.document.stack.push(*cs);
-    }
-    let init = State::Next(StateName::Document(if tok.document.stack.is_empty() {
-        document::Step::ContainerNewBefore
-    } else {
-        document::Step::ContainerOldBefore
-    }));
-    let _ = scratch.push((line_start, 0), (line_end, 0), init);
+    let scratch = document::lead(
+        &ps,
+        &start,
+        &tok.document.stack,
+        (false, false, false),
+        line_end,
+    );
     let flow_idx = scratch
         .document
         .data
@@ -2240,6 +5828,110 @@ struct HostEnv<'a> {
     block_events: &'a [Event],
     profile: &'a DialectProfile,
     relations: &'a RelationIndex,
+    /// Whether the tile starts, and whether it ends, in a line of a
+    /// paragraph.
+    seams: (bool, bool),
+}
+
+/// Whether a tile between the states `entry` and `exit` starts, and
+/// whether it ends, in a line of a paragraph.
+fn seams(entry: &CheckpointState, exit: &CheckpointState) -> (bool, bool) {
+    let cut = |state: &CheckpointState| {
+        state.pos == LinePos::MidLine && state.flow == FlowState::Paragraph
+    };
+    (cut(entry), cut(exit))
+}
+
+/// Whether the text of a host goes on before its first piece, and whether
+/// after its last: the text of the line that its tile starts in, or ends
+/// in, where the tile has the `seams` and is `tile_bytes` long.
+fn host_seams(
+    seams: (bool, bool),
+    pieces: &[Bounds],
+    tile_bytes: usize,
+    in_table_cell: bool,
+) -> (bool, bool) {
+    (
+        !in_table_cell && seams.0 && pieces.first().is_some_and(|piece| piece.start == 0),
+        !in_table_cell && seams.1 && pieces.last().is_some_and(|piece| piece.end == tile_bytes),
+    )
+}
+
+/// What the text around a host tells of how its text is read: what the
+/// text starts in, the scans that the text after refuses, the opener of
+/// raw text that the text after closes, how its runs of attention
+/// markers pair with those of the text around, the label starts that are
+/// open before it, and what a `]` after it makes of each label start
+/// that it leaves open.
+#[derive(Clone, Copy, Default)]
+struct Told<'a> {
+    enter: LexMode,
+    bars: &'a [(usize, u64)],
+    opens: Option<(usize, u64)>,
+    ties: Option<&'a [Pair]>,
+    /// The scans that the text after leaves as they were read.
+    kept: &'a [usize],
+    far: &'a [Far],
+    lead: &'a [u8],
+    fates: &'a [Option<Fate>],
+    floor: Option<Floor>,
+}
+
+impl<'a> Told<'a> {
+    /// What the host that read `data` was told.
+    fn of(data: &'a InlineData) -> Self {
+        Told {
+            enter: data.lex.0,
+            bars: &data.bars,
+            opens: data.opens,
+            ties: data.ties.as_deref(),
+            kept: &data.kept,
+            far: &data.brackets.far,
+            lead: &data.brackets.lead,
+            fates: &data.brackets.fates,
+            floor: data.brackets.floor,
+        }
+    }
+
+    /// What the host that read `data` was told of the brackets around
+    /// it, and nothing else: what scans, and how the runs pair, is told
+    /// by the text as it is read then.
+    fn around(data: &'a InlineData) -> Self {
+        Told {
+            far: &data.brackets.far,
+            lead: &data.brackets.lead,
+            fates: &data.brackets.fates,
+            floor: data.brackets.floor,
+            ..Told::default()
+        }
+    }
+}
+
+/// Tell a tokenizer the brackets of the text around its text: the label
+/// starts `far` that are open before it, with the text `lead` before it
+/// that the label of one could hold, and the `fates` of those it leaves
+/// open. The starts before the text have no events in it: a `]` finds
+/// them below the starts of the text.
+fn bracket(
+    tok: &mut Tokenizer,
+    (far, lead): (&[Far], &[u8]),
+    fates: &[Option<Fate>],
+    floor: Option<Floor>,
+) {
+    tok.labels.starts = far
+        .iter()
+        .map(|far| LabelStart {
+            kind: far.kind,
+            start: (0, 0),
+            inactive: far.inactive,
+            outer: Some(far.outer),
+        })
+        .collect();
+    tok.brackets.far = far.to_vec();
+    tok.brackets.lead = lead.to_vec();
+    tok.brackets.fates = fates.to_vec();
+    tok.brackets.floor = floor;
+    tok.brackets.tells = true;
 }
 
 /// Run `InlineLevel` (`Content::Text` / `Content::Cell` + nested sublinks) on a single host.
@@ -2247,49 +5939,161 @@ fn run_inline_host(
     env: &HostEnv<'_>,
     head_event_idx: usize,
     in_table_cell: bool,
-    rel_pieces: &[Bounds],
+    (rel_pieces, told): (&[Bounds], Told<'_>),
     counters: &mut Counters,
 ) -> Arc<InlineData> {
+    let bars = told.bars;
     let ps = ParseState {
         bytes: env.tile_bytes,
         definitions: Definitions::default(),
         profile: Some(env.profile),
         lookup: Some(env.relations),
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
+        store: None,
     };
 
     let head = &env.block_events[head_event_idx];
     let mut tok = Tokenizer::new(head.point.clone(), &ps);
     tok.cell = in_table_cell;
+    tok.seams = host_seams(env.seams, rel_pieces, env.tile_bytes.len(), in_table_cell);
+    tok.bars = bars.iter().map(|(start, _)| *start).collect();
+    tok.lex.0 = told.enter;
+    tok.opens = told.opens.map(|(start, _)| start);
+    tok.ties = told.ties.map(<[Pair]>::to_vec);
+    bracket(&mut tok, (told.far, told.lead), told.fates, told.floor);
+    let open = tok.seams.1;
     let init_state = State::Next(StateName::Text(text::Step::Before));
     let end_state = feed(&mut tok, env.block_events, head_event_idx, init_state);
     let _ = tok.flush(end_state, true);
 
+    // What the bytes here could close, of what text before left open.
+    let mut ends = tok.ends;
+    // A scan that the text after refused waits for what it scans for
+    // still: text that shows it could let it go on.
+    // So does the opener of raw text that the text after closes: text
+    // that shows its closer could close it elsewhere.
+    for (_, sort) in bars.iter().chain(told.opens.iter()) {
+        ends.offers |= sort;
+    }
+    // A text that was told of the brackets around it is an end of them
+    // while it is: where its text holds them no more, it is told so.
+    if !told.far.is_empty() {
+        ends.shows |= SpanEnds::LABEL;
+    }
+    if told.fates.iter().any(Option::is_some) {
+        ends.offers |= SpanEnds::LABEL;
+    }
+    if told.floor.is_some() {
+        ends.shows |= SpanEnds::SECTION;
+    }
+    let stops = core::mem::take(&mut tok.stops);
+    let (lex, shares) = (tok.lex, tok.shares);
+    let lots = core::mem::take(&mut tok.lots);
+    let spaces = if let Some(spaces) = tok.spaces {
+        spaces
+    } else {
+        let mut lookups = 0;
+        let spaces = attention::text_spaces(&ps, &tok.events, &mut lookups);
+        tok.lookups += lookups;
+        spaces
+    };
+    // What the text has after each label start that it leaves open.
+    let mut brackets = core::mem::take(&mut tok.brackets);
+    brackets.lone = tok.lone.len();
+    for start in &mut brackets.open {
+        start.rest = rel_pieces
+            .iter()
+            .filter(|piece| piece.end > start.end)
+            .map(|piece| piece.end - piece.start.max(start.end))
+            .sum();
+    }
+    // A `;` or a key of the text that a bracket around it holds as its
+    // own: a group of citations there is told by each.
+    if brackets
+        .spans
+        .get(brackets.made.len())
+        .is_some_and(|own| own.has_semi || own.first_has_key)
+    {
+        ends.shows |= SpanEnds::SECTION;
+    }
+    // A text whose brackets are closed in it holds one stretch, at the
+    // level of what is around it.
+    let whole = brackets.made.is_empty() && brackets.open.is_empty();
+    let width = Width {
+        spaces,
+        bytes: rel_pieces.iter().map(|piece| piece.end - piece.start).sum(),
+        cite: brackets
+            .spans
+            .first()
+            .copied()
+            .filter(|_| whole)
+            .unwrap_or_default(),
+    };
+    // What ends where the tile was cut in the line, and is no plain text,
+    // could go on in the text after it: raw text does, and is told so.
+    // A node that a run of the text after closes ends where the text
+    // does, with no bytes: the text is what is before that.
+    let halves = tok.halves;
+    let written = tok.events.len() - halves.1;
+    if open
+        && lex.1 == LexMode::Text
+        && tok.events[..written]
+            .last()
+            .is_some_and(|event| event.name != Name::Data)
+    {
+        ends.offers |= SpanEnds::MORE;
+    }
+    for piece in rel_pieces {
+        ends.shows |= SpanEnds::lexical(&env.tile_bytes[piece.start..piece.end]);
+    }
+    if rel_pieces.first().is_some_and(|piece| {
+        env.tile_bytes[piece.start..piece.end]
+            .iter()
+            .find(|byte| !matches!(byte, b'\t' | b' '))
+            == Some(&b'[')
+    }) {
+        ends.shows |= SpanEnds::KEY;
+    }
+    if crate::construct::citation::author(&tok.events, env.tile_bytes, written).is_some() {
+        ends.offers |= SpanEnds::KEY;
+    }
     let mut sub_events = tok.events;
     let mut probed_defs = tok.probed_defs;
     let mut custom_tokens = tok.custom_tokens;
-    let mut failed_bytes = tok.failed_bytes;
+    let mut tallies = (tok.failed_bytes, tok.lookups);
 
     resolve_nested_links(
         &mut sub_events,
         &ps,
         &mut probed_defs,
         &mut custom_tokens,
-        &mut failed_bytes,
+        &mut tallies,
     );
+    let (failed_bytes, lookups) = tallies;
 
     let host_bytes: usize = rel_pieces.iter().map(|b| b.end - b.start).sum();
     counters.inline_hosts += 1;
     counters.created_inlines += 1;
     counters.inline_bytes += host_bytes;
     counters.failed_probe_bytes += failed_bytes;
-    counters.ref_lookups += ps.lookup_calls.get();
+    counters.ref_lookups += lookups;
 
     Arc::new(InlineData {
         sub_events,
         custom_tokens,
         probed_defs,
+        ends,
+        stops,
+        bars: bars.to_vec(),
+        kept: told.kept.to_vec(),
+        follows: 0,
+        lex,
+        shares,
+        opens: told.opens,
+        lots,
+        width,
+        ties: told.ties.map(<[Pair]>::to_vec),
+        halves,
+        brackets,
     })
 }
 
@@ -2298,7 +6102,7 @@ fn resolve_nested_links(
     ps: &ParseState,
     probed_defs: &mut Vec<DefKey>,
     custom_tokens: &mut Vec<(usize, usize, String, bool)>,
-    failed_bytes: &mut usize,
+    (failed_bytes, lookups): &mut (usize, usize),
 ) {
     loop {
         let mut map = EditMap::new();
@@ -2325,6 +6129,7 @@ fn resolve_nested_links(
                     }
                     custom_tokens.extend(sub_tok.custom_tokens);
                     *failed_bytes += sub_tok.failed_bytes;
+                    *lookups += sub_tok.lookups;
                     done = false;
                     acc = divide_events(&mut map, events, idx, &mut sub_tok.events, acc);
                 }
@@ -2339,13 +6144,95 @@ fn resolve_nested_links(
     }
 }
 
+/// What a tile is read between: the state where it starts, how much of
+/// the containers there it keeps, and the state where it ends.
+type TileStates<'a> = (&'a CheckpointState, usize, &'a CheckpointState);
+
+/// The items of a tile, of its events and what its `hosts` read. `united`
+/// are the loose ends of the lines of a paragraph that the tile unites,
+/// each read alone.
 fn compile_block_record(
+    block_events: &[Event],
+    (hosts, united): (&[InlineHostSlot], Option<SpanEnds>),
+    tile_bytes: &[u8],
+    at_doc_end: bool,
+    profile: &DialectProfile,
+    states: TileStates<'_>,
+) -> (Option<Node>, Vec<TileItem>) {
+    let (metadata, mut items) =
+        compile_tile_events(block_events, hosts, tile_bytes, at_doc_end, profile, states);
+    for item in &mut items {
+        let TileItem::Node(TileNode::Prose {
+            node,
+            resumed,
+            seam,
+            ends,
+            lead,
+            tail,
+            spans,
+            width,
+            rest,
+            floor,
+            ..
+        }) = item
+        else {
+            continue;
+        };
+        // Raw text that goes on from the lines before, and in those after.
+        let mut read = hosts.iter().filter(|host| hosted(node, host));
+        *lead = read
+            .clone()
+            .next()
+            .is_some_and(|host| host.data.shares.0.is_some());
+        let last = read.next_back();
+        *tail = last.is_some_and(|host| host.data.lex.1 != LexMode::Text);
+        *rest = last.map_or(0, |host| host.data.brackets.rest);
+        *floor = last.is_some_and(|host| host.data.brackets.floor.is_some());
+        // What ties the lines to those of other tiles: the loose ends of
+        // each read alone, and those of all of them read as one, which
+        // could be others (attributes that code of two lines takes).
+        let own = hosts
+            .iter()
+            .filter(|host| hosted(node, host))
+            .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
+        *ends = united.map_or(own, |lines| lines.with(own));
+        ends.offers &= !SpanEnds::MORE;
+        // The nodes that markers of other pieces open or close, and
+        // what such a pair is told by: the line ending before a line that
+        // goes on is whitespace of it, where the line starts in no raw
+        // text.
+        let plain = hosts
+            .iter()
+            .find(|host| hosted(node, host))
+            .is_none_or(|host| host.data.lex.0 == LexMode::Text);
+        width.spaces += usize::from(*resumed && !*seam && plain);
+        for host in hosts.iter().filter(|host| hosted(node, host)) {
+            *width = width.with(host.data.width);
+            // Each such node is two constructs, the node and its text,
+            // in the events that the text starts with, or ends with.
+            let events = &host.data.sub_events;
+            let (enters, exits) = host.data.halves;
+            let nodes = |events: &[Event]| {
+                let wholes = events
+                    .iter()
+                    .filter(|event| event.name.sort() == Sort::Whole)
+                    .count();
+                u32::try_from(wholes / 2).unwrap_or(u32::MAX)
+            };
+            spans.closes += nodes(&events[..enters]);
+            spans.opens += nodes(&events[events.len() - exits..]);
+        }
+    }
+    (metadata, items)
+}
+
+fn compile_tile_events(
     block_events: &[Event],
     hosts: &[InlineHostSlot],
     tile_bytes: &[u8],
     at_doc_end: bool,
     profile: &DialectProfile,
-    (entry_state, kept_depth, exit_state): (&CheckpointState, usize, &CheckpointState),
+    (entry_state, kept_depth, exit_state): TileStates<'_>,
 ) -> (Option<Node>, Vec<TileItem>) {
     if hosts.is_empty() {
         return compile_tile_items(
@@ -2354,12 +6241,16 @@ fn compile_block_record(
                 bytes: tile_bytes,
                 at_doc_end,
                 custom_tokens: &[],
+                labels: &[],
                 profile: Some(profile),
                 in_depth: entry_state.containers.len(),
                 kept_depth,
                 entry_flow: entry_state.flow,
                 exit_flow: exit_state.flow,
+                entry_mid: entry_state.pos == LinePos::MidLine,
+                exit_mid: exit_state.pos == LinePos::MidLine,
                 exit_frames: &exit_state.containers,
+                shares: (None, None),
             },
             &entry_state.containers,
         );
@@ -2369,6 +6260,7 @@ fn compile_block_record(
     let mut map = EditMap::new();
     let mut acc = (0usize, 0usize);
     let mut custom_tokens = Vec::new();
+    let mut labels = Vec::new();
 
     for slot in hosts {
         let mut child_evs = slot.data.sub_events.clone();
@@ -2382,6 +6274,7 @@ fn compile_block_record(
         if !slot.data.custom_tokens.is_empty() {
             custom_tokens.extend_from_slice(&slot.data.custom_tokens);
         }
+        labels.extend_from_slice(&slot.data.brackets.ids);
     }
     map.consume(&mut expanded);
 
@@ -2391,12 +6284,21 @@ fn compile_block_record(
             bytes: tile_bytes,
             at_doc_end,
             custom_tokens: &custom_tokens,
+            labels: &labels,
             profile: Some(profile),
             in_depth: entry_state.containers.len(),
             kept_depth,
             entry_flow: entry_state.flow,
             exit_flow: exit_state.flow,
+            entry_mid: entry_state.pos == LinePos::MidLine,
+            exit_mid: exit_state.pos == LinePos::MidLine,
             exit_frames: &exit_state.containers,
+            shares: (
+                hosts
+                    .iter()
+                    .find_map(|host| Some((host.data.shares.0?, host.data.lex.0))),
+                hosts.iter().rev().find_map(|host| host.data.shares.1),
+            ),
         },
         &entry_state.containers,
     )

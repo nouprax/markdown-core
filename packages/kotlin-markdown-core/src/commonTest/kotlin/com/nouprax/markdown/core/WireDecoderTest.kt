@@ -134,6 +134,9 @@ class WireDecoderTest {
         assertEquals(ErrorCode.STALE_REVISION, failure(4).code)
         assertEquals(ErrorCode.INVALID_EDIT, failure(5).code)
         assertEquals(ErrorCode.SESSION_CLOSED, failure(6).code)
+        // A refused profile without its detail still keeps its code.
+        assertEquals(ErrorCode.INVALID_PROFILE, failure(7).code)
+        assertNull(failure(7).refusal)
     }
 
     @Test

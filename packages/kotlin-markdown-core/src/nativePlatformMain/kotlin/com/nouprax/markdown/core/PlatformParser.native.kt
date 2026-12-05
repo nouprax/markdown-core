@@ -6,20 +6,42 @@ import com.nouprax.markdown.core.internal.capi.markdown_core_session_close
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_document
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_edit
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_open
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_open_with_profile
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_revision
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_set_profile
+import com.nouprax.markdown.core.internal.capi.markdown_core_session_snapshot
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_text
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_close
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_container_bounds
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_document
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_partner_of
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_revision
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_text
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_at
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_count
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_nodes
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_nodes_in
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_of
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens_in
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_free
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_parse
+import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.UByteVar
+import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.readBytes
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.toCPointer
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
 
 /** The byte offset of the MCB4 message length (docs/architecture/wire-format.md). */
 private const val LENGTH_OFFSET = 4
@@ -78,6 +100,165 @@ internal actual fun platformSessionDocument(
 
 internal actual fun platformSessionText(handle: Long): String =
     WireDecoder.decodeText(copy(markdown_core_session_text(handle.toCPointer<UByteVar>()?.reinterpret())))
+
+internal actual fun openPlatformSessionWithProfile(
+    source: ByteArray,
+    unit: Int,
+    base: Int,
+    enable: ShortArray,
+    disable: ShortArray,
+): Long =
+    memScoped {
+        val out = alloc<COpaquePointerVar>()
+        val refusal =
+            source.withAddress { bytes ->
+                enable.withAddress { added ->
+                    disable.withAddress { removed ->
+                        markdown_core_session_open_with_profile(
+                            bytes,
+                            source.size.convert(),
+                            unit.toUByte(),
+                            base.toUByte(),
+                            added,
+                            enable.size.convert(),
+                            removed,
+                            disable.size.convert(),
+                            out.ptr.reinterpret(),
+                        )
+                    }
+                }
+            }
+        // A refused profile is a failure message, whose decoding throws.
+        if (refusal != null) WireDecoder.decodeText(copy(refusal))
+        out.value?.toLong() ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+    }
+
+internal actual fun switchPlatformSessionProfile(
+    handle: Long,
+    baseRevision: Long,
+    base: Int,
+    enable: ShortArray,
+    disable: ShortArray,
+): EditDiff {
+    val raw =
+        enable.withAddress { added ->
+            disable.withAddress { removed ->
+                markdown_core_session_set_profile(
+                    handle.toCPointer<UByteVar>()?.reinterpret(),
+                    baseRevision.toULong(),
+                    base.toUByte(),
+                    added,
+                    enable.size.convert(),
+                    removed,
+                    disable.size.convert(),
+                )
+            }
+        }
+    return WireDecoder.decodeDiff(copy(raw))
+}
+
+internal actual fun holdPlatformSession(handle: Long): Long =
+    markdown_core_session_snapshot(handle.toCPointer<UByteVar>()?.reinterpret())?.toLong()
+        ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
+
+internal actual fun releasePlatformHeld(held: Long) {
+    markdown_core_snapshot_close(held.toCPointer<UByteVar>()?.reinterpret())
+}
+
+internal actual fun platformHeldNumber(
+    held: Long,
+    what: Int,
+    first: Long,
+    second: Long,
+): Long =
+    when (what) {
+        HELD_REVISION -> {
+            markdown_core_snapshot_revision(held.toCPointer<UByteVar>()?.reinterpret()).toLong()
+        }
+
+        HELD_TILE_COUNT -> {
+            markdown_core_snapshot_tile_count(held.toCPointer<UByteVar>()?.reinterpret()).toLong()
+        }
+
+        HELD_TILE_AT -> {
+            markdown_core_snapshot_tile_at(held.toCPointer<UByteVar>()?.reinterpret(), first.toUInt()).toLong()
+        }
+
+        HELD_TILE_OF -> {
+            markdown_core_snapshot_tile_of(held.toCPointer<UByteVar>()?.reinterpret(), first.toULong()).toLong()
+        }
+
+        HELD_PARTNER_OF -> {
+            markdown_core_snapshot_partner_of(
+                held.toCPointer<UByteVar>()?.reinterpret(),
+                first.toUInt(),
+                second.toUInt(),
+            ).toLong()
+        }
+
+        else -> {
+            markdown_core_snapshot_container_bounds(
+                held.toCPointer<UByteVar>()?.reinterpret(),
+                first.toUInt(),
+                second.toUShort(),
+            ).toLong()
+        }
+    }
+
+internal actual fun platformHeldMessage(
+    held: Long,
+    what: Int,
+    tile: Int,
+    start: Long,
+    end: Long,
+): ByteArray =
+    copy(
+        when (what) {
+            HELD_DOCUMENT -> {
+                markdown_core_snapshot_document(held.toCPointer<UByteVar>()?.reinterpret())
+            }
+
+            HELD_TEXT -> {
+                markdown_core_snapshot_text(held.toCPointer<UByteVar>()?.reinterpret())
+            }
+
+            HELD_TILE_TOKENS -> {
+                markdown_core_snapshot_tile_tokens(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                )
+            }
+
+            HELD_TILE_NODES -> {
+                markdown_core_snapshot_tile_nodes(held.toCPointer<UByteVar>()?.reinterpret(), tile.toUInt())
+            }
+
+            HELD_TILE_TOKENS_IN -> {
+                markdown_core_snapshot_tile_tokens_in(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                    start.toUInt(),
+                    end.toUInt(),
+                )
+            }
+
+            else -> {
+                markdown_core_snapshot_tile_nodes_in(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                    start.toUInt(),
+                    end.toUInt(),
+                )
+            }
+        },
+    )
+
+/**
+ * Runs [block] with the address of this array's codes, pinned for the call;
+ * an empty array has none and passes null.
+ */
+private inline fun <R> ShortArray.withAddress(block: (CPointer<UShortVar>?) -> R): R =
+    if (isEmpty()) block(null) else usePinned { block(it.addressOf(0).reinterpret()) }
 
 /**
  * Runs [block] with the address of this array's bytes, pinned for the call;

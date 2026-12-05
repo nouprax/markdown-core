@@ -1,0 +1,861 @@
+//! Read-only derivations from one [`Snapshot`][crate::session::Snapshot]: text, tokens and per-tile nodes.
+//!
+//! Nothing here is stored. Every function is a pure projection of the text,
+//! block tree and relation index of one snapshot: it mutates nothing, keeps
+//! no cache, never reaches the transaction driver, and runs no parse rule, so
+//! it leaves every parse counter untouched.
+
+use crate::ast::{Bounds, Kind, Node};
+use crate::event::{Name, Sort};
+use crate::session::drive::{
+    fuse_lines, fuse_tails, nest, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver,
+    ScopeSink, Seam,
+};
+use crate::session::scope::TileStats;
+use crate::session::text::{TextChunks, TextStore};
+use crate::session::tree::{clone_shifted, Leaf, TileRecord, Units};
+use crate::session::{SessionError, Unit};
+use core::ops::Range;
+
+/// Borrowed, read-only access to the text of one snapshot, with every unit
+/// conversion (UTF-8 bytes, UTF-16 code units, lines).
+///
+/// Offsets passed in and returned are UTF-8 bytes unless a [`Unit`] says
+/// otherwise; line numbers are 0-based (`0..line_count()`).
+#[derive(Clone, Copy, Debug)]
+pub struct SourceText<'a> {
+    store: &'a TextStore,
+}
+
+impl<'a> SourceText<'a> {
+    pub(crate) fn new(store: &'a TextStore) -> Self {
+        Self { store }
+    }
+
+    /// Total length in `unit` (`O(1)`).
+    pub fn len(&self, unit: Unit) -> usize {
+        self.store.len(unit)
+    }
+
+    /// True when the text has no bytes.
+    pub fn is_vacant(&self) -> bool {
+        self.store.is_vacant()
+    }
+
+    /// Count of lines (`O(1)`), at least `1`: one more than the line endings.
+    pub fn line_count(&self) -> usize {
+        self.store.line_count()
+    }
+
+    /// Borrow `bounds` as UTF-8 chunks without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'a>, SessionError> {
+        self.store.chunks(bounds)
+    }
+
+    /// Copy `bounds` into a `String`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError> {
+        let chunks = self.store.chunks(bounds)?;
+        let mut out = String::with_capacity(bounds.end - bounds.start);
+        for chunk in chunks {
+            out.push_str(chunk);
+        }
+        Ok(out)
+    }
+
+    /// The 0-based line that holds `byte` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn line_at(&self, byte: usize) -> Result<usize, SessionError> {
+        self.store.line_at(byte)
+    }
+
+    /// The byte offset where 0-based `line` starts (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
+    pub fn line_start(&self, line: usize) -> Result<usize, SessionError> {
+        self.store.line_start(line)
+    }
+
+    /// Convert a byte offset to an offset in `unit` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError> {
+        self.store.to_unit(byte, unit)
+    }
+
+    /// Convert an offset in `unit` to a byte offset (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError> {
+        self.store.to_byte(offset, unit)
+    }
+
+    /// Convert byte `bounds` to bounds in `unit` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn bounds_in(&self, bounds: Bounds, unit: Unit) -> Result<Bounds, SessionError> {
+        Ok(Bounds::new(
+            self.store.to_unit(bounds.start, unit)?,
+            self.store.to_unit(bounds.end, unit)?,
+        ))
+    }
+}
+
+/// One run of source bytes of a tile and what it is to its node.
+///
+/// The tokens of a tile are in source order and partition the tile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Token {
+    /// Absolute UTF-8 bytes.
+    pub bounds: Bounds,
+    pub class: Class,
+    pub owner: TokenOwner,
+}
+
+/// What the bytes of a [`Token`] are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Class {
+    /// Text the node presents.
+    Content,
+    /// Syntax the node hides or styles.
+    Delimiter(Mark),
+    /// What continues a container on a line: `>`, a list marker, container
+    /// indentation.
+    Prefix,
+    /// Whitespace that means nothing, line endings, blank lines.
+    Space,
+    /// Marker bytes that were refused.
+    Literal,
+}
+
+/// A delimiter: its side, whether it formed its construct, and its partner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mark {
+    pub role: MarkRole,
+    pub state: MarkState,
+    pub partner: Option<Partner>,
+}
+
+/// The side of a delimiter in its construct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkRole {
+    Open,
+    Close,
+    /// Between the two, as `](` of a link.
+    Inner,
+}
+
+/// Whether a delimiter formed its construct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarkState {
+    /// It formed its construct.
+    Paired,
+    /// It could open, and its host (for a block: the document) ended before
+    /// a byte refused it.
+    Unclosed,
+    /// It could close or open, and nothing was left for it to pair with.
+    Unmatched,
+    /// Its brackets are balanced, and no resource or definition is there.
+    Unresolved,
+}
+
+/// The delimiter on the other side of a construct.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Partner {
+    /// The index of the other delimiter among the tokens that were read.
+    Local(u32),
+    /// The other delimiter is in this tile, outside the part of it that
+    /// was read:
+    /// [`Snapshot::partner_of`][crate::session::Snapshot::partner_of] finds
+    /// it.
+    Apart,
+    /// The other fence of the container at this index of
+    /// [`TileNodes::path`], in another tile:
+    /// [`Snapshot::partner_of`][crate::session::Snapshot::partner_of] finds
+    /// it.
+    Container(u16),
+}
+
+/// What a [`Token`] is part of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TokenOwner {
+    /// The node at this pre-order ordinal of the forest
+    /// [`TileNodes::nodes`].
+    Node(u32),
+    /// The container at this index of [`TileNodes::path`]: its prefixes,
+    /// its fences, its attached `#id#`.
+    Container(u16),
+    /// Bytes outside each node and container: blank lines between blocks,
+    /// whitespace before the first or after the last block.
+    Tile,
+}
+
+/// What one tile adds to the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileNodes {
+    /// The tile, in absolute UTF-8 bytes.
+    pub bounds: Bounds,
+    /// The nodes that reach past what was read: the containers that hold
+    /// nodes of this tile and reach past it or that this tile is a share
+    /// of, and after them each node of the tile that a part of it is
+    /// inside. Each one is in the one before it, outermost first.
+    pub path: Vec<NodeHead>,
+    /// The complete nodes of this tile, in source order, with absolute
+    /// spans: for each container of `path` that starts here, the nodes of
+    /// its head ([`crate::session::ContainerOpener::head_nodes`]), and then the nodes in
+    /// the last container of `path`, or in the document when `path` is
+    /// empty.
+    pub nodes: Vec<Node>,
+    /// The share this tile holds of a fenced block.
+    pub piece: Option<LeafPiece>,
+}
+
+/// The lines one tile holds of a fenced code or formula block.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeafPiece {
+    /// Those lines, in absolute UTF-8 bytes.
+    pub bounds: Bounds,
+    /// Those lines without container prefixes and fence indentation.
+    pub literal: String,
+}
+
+/// The sink that lists the containers of one tile: they are a path, and
+/// their nodes are the nodes of the tile in source order.
+struct TileSink {
+    /// Innermost first.
+    heads: Vec<Head>,
+}
+
+impl ScopeSink for TileSink {
+    type Item = Node;
+
+    fn map_node(&mut self, rel: &Node, base: usize) -> Node {
+        clone_shifted(rel, base).0
+    }
+
+    fn name_node(&mut self, item: &mut Node, id: &str, bounds: Bounds) {
+        if item.anchor.is_none() {
+            item.anchor = Some(id.to_string());
+            item.span = bounds;
+        }
+    }
+
+    fn lines(
+        &mut self,
+        items: &mut Vec<Node>,
+        open: usize,
+        content: &[Node],
+        seam: Seam,
+        base: usize,
+        text: &TextStore,
+    ) {
+        fuse_lines(items, open, content, seam, base, text);
+    }
+
+    fn resume(&mut self, items: &mut Vec<Node>, heads: Vec<Node>, _: usize) {
+        items.extend(nest(heads));
+    }
+
+    fn suspend(&mut self, items: &mut Vec<Node>, tails: &[Node], end: usize) {
+        fuse_tails(items, tails, end);
+    }
+
+    fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
+        if head.whole {
+            push_node(head, items, out);
+        } else {
+            self.heads.push(head);
+            out.append(&mut items);
+        }
+    }
+}
+
+/// The nodes and containers of one tile.
+pub(crate) struct Plan {
+    bounds: Bounds,
+    heads: Vec<Head>,
+    nodes: Vec<Node>,
+    piece: Option<LeafPiece>,
+}
+
+impl Plan {
+    /// The public form.
+    pub(crate) fn into_nodes(self) -> TileNodes {
+        TileNodes {
+            bounds: self.bounds,
+            path: self.heads.into_iter().map(|head| head.shown).collect(),
+            nodes: self.nodes,
+            piece: self.piece,
+        }
+    }
+}
+
+fn narrow(index: usize) -> u16 {
+    u16::try_from(index).unwrap_or(u16::MAX)
+}
+
+fn narrow_wide(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+impl Reader<'_> {
+    /// The whole of the container at `index` of the path of `tile`.
+    pub(crate) fn container(&self, tile: usize, index: usize) -> Option<Bounds> {
+        Some(self.around(self.pieces(tile)?).heads.get(index)?.bounds)
+    }
+
+    /// The nodes and containers of the stretch `pieces` of a tile.
+    pub(crate) fn plan(&self, pieces: Range<usize>) -> Option<Plan> {
+        let (base, _) = self.tree.tile_at(pieces.start)?;
+        let bytes: usize = self
+            .tree
+            .records(pieces.start)
+            .take(pieces.len())
+            .map(|rec| rec.tile_bytes)
+            .sum();
+        let mut sink = TileSink { heads: vec![] };
+        let (metadata, content) = ScopeDriver::run(self, pieces, &mut sink);
+        // The containers came innermost first.
+        let mut heads = sink.heads;
+        heads.reverse();
+        let mut nodes: Vec<Node> = metadata.into_iter().collect();
+        nodes.extend(content);
+        let piece = heads.iter_mut().find_map(|head| {
+            head.literal.take().map(|literal| LeafPiece {
+                bounds: head.extent,
+                literal,
+            })
+        });
+        set_openers(&mut heads, |at| nodes.get(at).map(|node| node.span.start));
+        Some(Plan {
+            bounds: Bounds::new(base, base + bytes),
+            heads,
+            nodes,
+            piece,
+        })
+    }
+}
+
+/// Constructs of the text of a stretch that go on past one end of it, the
+/// outermost first: each with the token that is its delimiter there. A
+/// node of the text is two of them, the node and then its text, which has
+/// no delimiter.
+type Ends = Vec<(u32, Option<usize>)>;
+
+/// A node of the forest of a tile: its span, the ordinal after its last
+/// descendant, and the least span that holds it and its descendants (a
+/// footnote in a citation starts before the citation).
+type Flat = (Bounds, usize, Bounds);
+
+enum Visit<'a> {
+    Enter(&'a Node),
+    Leave(usize),
+}
+
+fn holds(outer: Bounds, inner: Bounds) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn mark(role: MarkRole, state: MarkState, partner: Option<Partner>) -> Class {
+    Class::Delimiter(Mark {
+        role,
+        state,
+        partner,
+    })
+}
+
+impl Reader<'_> {
+    /// The leaf events of the stretch `pieces` of a tile, in source order:
+    /// those of each piece, with text that a piece ends in and the next
+    /// goes on with as one leaf.
+    ///
+    /// A node of the text of a paragraph that a run of one piece opens and
+    /// a run of another closes is one construct. Those that are open where
+    /// the stretch starts are told too, and those that it leaves open.
+    fn leaves(&self, pieces: Range<usize>) -> Option<(Vec<Leaf>, Units)> {
+        let (mut base, _) = self.tree.tile_at(pieces.start)?;
+        let mut list: Vec<Leaf> = vec![];
+        let (before, _) = self.tree.before(pieces.start)?;
+        let mut units = Units::within(before.spans.opens);
+        for rec in self.tree.records(pieces.start).take(pieces.len()) {
+            let seam = list.len();
+            rec.leaves(base, &mut units, &mut list);
+            base += rec.tile_bytes;
+            if seam == 0 || seam == list.len() {
+                continue;
+            }
+            if list[seam - 1].fuses(&list[seam]) {
+                list[seam - 1].bounds.end = list[seam].bounds.end;
+                list.remove(seam);
+            }
+        }
+        Some((list, units))
+    }
+
+    /// Whether the pieces `here` of a tile read by their own as the pieces
+    /// `there` of a tile of `other` do, however each stretch is cut: its
+    /// nodes, its share of a fenced block and its leaves, each from where
+    /// the stretch starts.
+    pub(crate) fn reads_as(
+        &self,
+        here: Range<usize>,
+        other: &Reader<'_>,
+        there: Range<usize>,
+    ) -> bool {
+        if here.is_empty() || there.is_empty() {
+            return false;
+        }
+        let (Some(one), Some(two)) = (self.plan(here.clone()), other.plan(there.clone())) else {
+            return false;
+        };
+        let (Some((left, _)), Some((right, _))) = (self.leaves(here), other.leaves(there)) else {
+            return false;
+        };
+        let (from, to) = (one.bounds.start, two.bounds.start);
+        let share = |plan: &Plan, base: usize| {
+            plan.piece.as_ref().map(|piece| {
+                (
+                    piece.bounds.start - base,
+                    piece.bounds.end - base,
+                    piece.literal.clone(),
+                )
+            })
+        };
+        // A construct is told by its first leaf: how the constructs of a
+        // tile are counted turns on how the tile is cut.
+        let firsts = |list: &[Leaf]| -> Vec<Option<usize>> {
+            let mut seen = std::collections::BTreeMap::new();
+            list.iter()
+                .enumerate()
+                .map(|(index, leaf)| {
+                    (leaf.unit > 0).then(|| *seen.entry(leaf.unit).or_insert(index))
+                })
+                .collect()
+        };
+        let (ones, twos) = (firsts(&left), firsts(&right));
+        let leaf = |leaf: &Leaf, base: usize| {
+            (
+                leaf.bounds.start - base,
+                leaf.bounds.end - base,
+                leaf.name,
+                leaf.block,
+                leaf.fence,
+                leaf.frames,
+            )
+        };
+        // The nodes of the tile that starts first are moved to the other.
+        let moved = |nodes: &[Node], shift: usize| -> Vec<Node> {
+            nodes
+                .iter()
+                .map(|node| clone_shifted(node, shift).0)
+                .collect()
+        };
+        one.bounds.end - from == two.bounds.end - to
+            && share(&one, from) == share(&two, to)
+            && left.len() == right.len()
+            && ones == twos
+            && left
+                .iter()
+                .zip(&right)
+                .all(|(one, two)| leaf(one, from) == leaf(two, to))
+            && Node::alike(
+                moved(&one.nodes, to.saturating_sub(from)),
+                moved(&two.nodes, from.saturating_sub(to)),
+            )
+    }
+
+    /// The plan and the tokens of the stretch `pieces` of a tile.
+    pub(crate) fn read(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>)> {
+        self.scan(pieces).map(|(plan, tokens, _)| (plan, tokens))
+    }
+
+    /// The plan and the tokens of the stretch `pieces` of a tile, and the
+    /// constructs of its text that go on past it, with the token of each
+    /// that is its one delimiter in the stretch: those that were open
+    /// where the stretch starts, and those that it leaves open, the
+    /// outermost first.
+    #[allow(clippy::too_many_lines)]
+    fn scan(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>, [Ends; 2])> {
+        let plan = self.plan(pieces.clone())?;
+        let (list, units) = self.leaves(pieces)?;
+        let mut ends: [Ends; 2] = [
+            units.before.iter().map(|unit| (*unit, None)).collect(),
+            units.open.iter().map(|unit| (*unit, None)).collect(),
+        ];
+
+        // The forest in pre-order.
+        let mut flat: Vec<Flat> = vec![];
+        // Which of them are text: what the block presents as it is.
+        let mut texts: Vec<bool> = vec![];
+        let mut left: Vec<Visit> = plan.nodes.iter().rev().map(Visit::Enter).collect();
+        while let Some(visit) = left.pop() {
+            match visit {
+                Visit::Enter(node) => {
+                    left.push(Visit::Leave(flat.len()));
+                    flat.push((node.span, 0, node.span));
+                    texts.push(matches!(node.kind, Kind::Text { .. }));
+                    left.extend(node.owned().into_iter().rev().map(Visit::Enter));
+                }
+                Visit::Leave(at) => {
+                    let mut hull = flat[at].2;
+                    let mut inner = at + 1;
+                    while inner < flat.len() {
+                        let other = flat[inner].2;
+                        hull = Bounds::new(hull.start.min(other.start), hull.end.max(other.end));
+                        inner = flat[inner].1;
+                    }
+                    flat[at].1 = flat.len();
+                    flat[at].2 = hull;
+                }
+            }
+        }
+
+        let mut tokens: Vec<Token> = Vec::with_capacity(list.len());
+        let mut open: Vec<usize> = vec![];
+        let mut next = 0;
+        // Delimiters of constructs, and of the fences of containers.
+        let mut members: Vec<(u32, usize)> = vec![];
+        let mut fences: Vec<(u16, usize)> = vec![];
+        for (index, leaf) in list.iter().enumerate() {
+            let bounds = leaf.bounds;
+            while open
+                .last()
+                .is_some_and(|at| flat[*at].2.end <= bounds.start)
+            {
+                open.pop();
+            }
+            while next < flat.len() && flat[next].2.start <= bounds.start {
+                // A node that starts in one that is not around it (the
+                // cell that fills up a short row) waits for that one.
+                if open.last().is_some_and(|at| next >= flat[*at].1) {
+                    break;
+                }
+                if flat[next].2.end <= bounds.start {
+                    next = flat[next].1;
+                } else {
+                    open.push(next);
+                    next += 1;
+                }
+            }
+            // The prefixes of a container can be in its share of the tile
+            // and in what is after that: a tile holds one path of
+            // containers, so nothing else is there.
+            let reach = |head: &Head| Bounds::new(head.extent.start, plan.bounds.end);
+            let sort = leaf.name.sort();
+            let within = open
+                .iter()
+                .rev()
+                .find(|at| holds(flat[**at].0, bounds))
+                .copied();
+            let node = within.map(|at| TokenOwner::Node(narrow_wide(at)));
+            let inner = |fits: fn(&Head) -> bool| {
+                plan.heads
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, head)| holds(head.extent, bounds) && fits(head))
+                    .map(|(at, _)| narrow(at))
+            };
+            // A prefix is of the container its events are in: a head, or a
+            // complete node. Past the end of a complete node, on a blank
+            // line, it is of the innermost head.
+            let prefix = if sort == Sort::Prefix && leaf.frames > 0 {
+                let mut chain = plan
+                    .heads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, head)| head.frame && holds(reach(head), bounds))
+                    .map(|(at, _)| TokenOwner::Container(narrow(at)));
+                let found = chain.by_ref().nth(usize::from(leaf.frames) - 1);
+                found.or_else(|| {
+                    node.is_none()
+                        .then(|| {
+                            plan.heads
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, head)| head.frame && holds(reach(head), bounds))
+                                .map(|(at, _)| TokenOwner::Container(narrow(at)))
+                        })
+                        .flatten()
+                })
+            } else {
+                None
+            };
+            let owner = prefix
+                .or(node)
+                .or_else(|| inner(|_| true).map(TokenOwner::Container))
+                .unwrap_or(TokenOwner::Tile);
+            // A delimiter of the block in a text of it formed nothing: the
+            // block refused it, and presents its bytes.
+            let refused = leaf.block && within.is_some_and(|at| texts[at]);
+            let class = match sort {
+                Sort::Delimiter if refused => Class::Literal,
+                Sort::Content | Sort::Whole | Sort::Part => Class::Content,
+                Sort::Prefix => Class::Prefix,
+                Sort::Space => Class::Space,
+                Sort::Literal => Class::Literal,
+                Sort::Lone => mark(MarkRole::Open, MarkState::Paired, None),
+                Sort::Unclosed => mark(MarkRole::Open, MarkState::Unclosed, None),
+                Sort::UnclosedInner => mark(MarkRole::Inner, MarkState::Unclosed, None),
+                Sort::Unmatched => mark(MarkRole::Close, MarkState::Unmatched, None),
+                Sort::UnresolvedOpen => mark(MarkRole::Open, MarkState::Unresolved, None),
+                Sort::UnresolvedClose => mark(MarkRole::Close, MarkState::Unresolved, None),
+                Sort::Delimiter => {
+                    let head = match leaf.name {
+                        Name::CodeFencedFenceSequence | Name::FormulaSequence if leaf.fence => {
+                            inner(|head| {
+                                matches!(
+                                    head.shown.shell.kind,
+                                    Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
+                                )
+                            })
+                        }
+                        Name::DirectiveContainerSequence if leaf.fence => inner(|head| {
+                            matches!(head.shown.shell.kind, Kind::DirectiveBlock { .. })
+                        }),
+                        _ => None,
+                    };
+                    match head {
+                        Some(head) if node.is_none() => fences.push((head, index)),
+                        _ => members.push((leaf.unit, index)),
+                    }
+                    mark(MarkRole::Open, MarkState::Paired, None)
+                }
+            };
+            tokens.push(Token {
+                bounds,
+                class,
+                owner,
+            });
+        }
+
+        // The first and the last delimiter of a construct pair up.
+        members.sort_by_key(|(unit, _)| *unit);
+        let mut from = 0;
+        while from < members.len() {
+            let unit = members[from].0;
+            let mut to = from;
+            while to + 1 < members.len() && members[to + 1].0 == unit {
+                to += 1;
+            }
+            let (first, close) = (members[from].1, members[to].1);
+            // A construct of the text that goes on past the stretch has
+            // its other delimiter there.
+            // A node is two constructs, and has its delimiters in the
+            // first: its text has none of a pair that the stretch cuts.
+            let place = |ends: &Ends| {
+                ends.iter()
+                    .position(|(other, _)| *other == unit)
+                    .filter(|place| (ends.len() - place).is_multiple_of(2))
+            };
+            let (starts, stops) = (place(&ends[0]), place(&ends[1]));
+            if starts.is_some() || stops.is_some() {
+                for (_, at) in &members[from..=to] {
+                    tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
+                }
+                // One that goes on before the stretch and after it has
+                // neither end here.
+                if let (Some(level), None) = (starts, stops) {
+                    tokens[close].class =
+                        mark(MarkRole::Close, MarkState::Paired, Some(Partner::Apart));
+                    ends[0][level].1 = Some(close);
+                }
+                if let (None, Some(level)) = (starts, stops) {
+                    tokens[first].class =
+                        mark(MarkRole::Open, MarkState::Paired, Some(Partner::Apart));
+                    ends[1][level].1 = Some(first);
+                }
+            } else if from == to || unit == 0 {
+                // A lone fence opened a block that nothing closes.
+                for (_, at) in &members[from..=to] {
+                    if list[*at].fence {
+                        tokens[*at].class = mark(MarkRole::Open, MarkState::Unclosed, None);
+                    }
+                }
+            } else {
+                for (_, at) in &members[from + 1..to] {
+                    tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
+                }
+                tokens[first].class = mark(
+                    MarkRole::Open,
+                    MarkState::Paired,
+                    Some(Partner::Local(narrow_wide(close))),
+                );
+                tokens[close].class = mark(
+                    MarkRole::Close,
+                    MarkState::Paired,
+                    Some(Partner::Local(narrow_wide(first))),
+                );
+            }
+            from = to + 1;
+        }
+
+        // The fences of a container: both here, or one here and the other
+        // in the tile at the other end of the container.
+        fences.sort_by_key(|(head, _)| *head);
+        let mut from = 0;
+        while from < fences.len() {
+            let head = fences[from].0;
+            let mut to = from;
+            while to + 1 < fences.len() && fences[to + 1].0 == head {
+                to += 1;
+            }
+            let (first, close) = (fences[from].1, fences[to].1);
+            let found = &plan.heads[usize::from(head)];
+            tokens[first].owner = TokenOwner::Container(head);
+            tokens[close].owner = TokenOwner::Container(head);
+            if from == to {
+                let role = if found.shown.opener.is_some() {
+                    MarkRole::Open
+                } else {
+                    MarkRole::Close
+                };
+                tokens[first].class = if found.shown.closed {
+                    mark(role, MarkState::Paired, Some(Partner::Container(head)))
+                } else {
+                    mark(role, MarkState::Unclosed, None)
+                };
+            } else {
+                tokens[first].class = mark(
+                    MarkRole::Open,
+                    MarkState::Paired,
+                    Some(Partner::Local(narrow_wide(close))),
+                );
+                tokens[close].class = mark(
+                    MarkRole::Close,
+                    MarkState::Paired,
+                    Some(Partner::Local(narrow_wide(first))),
+                );
+            }
+            from = to + 1;
+        }
+        Some((plan, tokens, ends))
+    }
+
+    /// How much tokens are before the first token of the piece `rec`,
+    /// with the pieces of the document read as one: `before` sums up the
+    /// pieces before it.
+    fn tokens_to(before: &TileStats, rec: &TileRecord) -> usize {
+        let own = rec.stats().tokens;
+        before.tokens.count - usize::from(before.tokens.fuses(own))
+    }
+
+    /// Which of the tokens of the tile whose first piece is `first` the
+    /// first token of the piece at `piece` is.
+    fn token_base(&self, first: usize, piece: usize) -> Option<usize> {
+        let (start, head) = self.tree.before(first)?;
+        let (before, rec) = self.tree.before(piece)?;
+        Some(Self::tokens_to(&before, rec) - Self::tokens_to(&start, head))
+    }
+
+    /// The piece of `tile` that holds its token `token`, and which of the
+    /// tokens of the piece, read alone, that one is: the tokens of the
+    /// pieces before it are counted in the summaries of the tree.
+    fn token_piece(&self, tile: usize, token: usize) -> Option<(usize, usize)> {
+        let pieces = self.pieces(tile)?;
+        let (start, head) = self.tree.before(pieces.start)?;
+        let from = Self::tokens_to(&start, head);
+        let (piece, before, rec) = self.tree.past_tokens(from + token)?;
+        let base = Self::tokens_to(&before, rec) - from;
+        (pieces.contains(&piece) && base <= token).then(|| (piece, token - base))
+    }
+
+    /// The tile and the token of the delimiter that token `token` of
+    /// `tile` pairs with. A delimiter and its partner in the tile are in
+    /// one piece, or each in the piece that the summaries of the tree
+    /// tell, and the one at the other end of a container is in the piece
+    /// that the container starts or ends in: no other piece is read.
+    pub(crate) fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
+        let (piece, at) = self.token_piece(tile, token as usize)?;
+        let (plan, tokens, [starts, stops]) = self.scan(piece..piece + 1)?;
+        let Class::Delimiter(found) = tokens.get(at)?.class else {
+            return None;
+        };
+        match found.partner? {
+            Partner::Local(other) => {
+                let base = token as usize - at;
+                Some((tile, narrow_wide(base + other as usize)))
+            }
+            Partner::Apart => {
+                // The node is one of those open at an end of the piece:
+                // the piece that holds its other end holds it as one of
+                // those open at its other end.
+                let level = |ends: &Ends| {
+                    let place = ends.iter().position(|(_, token)| *token == Some(at))?;
+                    Some((ends.len() - 1 - place) / 2)
+                };
+                // The delimiter of one of the last `own` nodes of `ends`.
+                let token = |ends: &Ends, own: usize, rank: usize| {
+                    ends.get(2 * (ends.len() / 2 + rank).checked_sub(own)?)?.1
+                };
+                let (far, found) = match found.role {
+                    MarkRole::Close => {
+                        let (far, rank) = self.opener(piece, level(&starts)?)?;
+                        let (_, _, [_, ends]) = self.scan(far..far + 1)?;
+                        let own = self.tree.tile_at(far)?.1.stats().paired.opens as usize;
+                        (far, token(&ends, own, rank)?)
+                    }
+                    MarkRole::Open => {
+                        let (far, rank) = self.closer(piece, level(&stops)?)?;
+                        let (_, _, [ends, _]) = self.scan(far..far + 1)?;
+                        let own = self.tree.tile_at(far)?.1.stats().paired.closes as usize;
+                        (far, token(&ends, own, rank)?)
+                    }
+                    MarkRole::Inner => return None,
+                };
+                let first = self.pieces(tile)?;
+                let base = self.token_base(first.start, far)?;
+                first
+                    .contains(&far)
+                    .then(|| (tile, narrow_wide(base + found)))
+            }
+            Partner::Container(head) => {
+                let head = plan.heads.get(usize::from(head))?;
+                let at = match found.role {
+                    MarkRole::Open => head.bounds.end.checked_sub(1)?,
+                    MarkRole::Close => head.bounds.start,
+                    MarkRole::Inner => return None,
+                };
+                let (piece, _, _) = self.tree.tile_at_byte(at)?;
+                let other = self.tree.tile_of(piece)?;
+                let (far, list) = self.read(piece..piece + 1)?;
+                let sort = core::mem::discriminant(&head.shown.shell.kind);
+                let base = self.token_base(self.pieces(other)?.start, piece)?;
+                list.iter()
+                    .position(|token| match token.class {
+                        Class::Delimiter(Mark {
+                            role,
+                            partner: Some(Partner::Container(at)),
+                            ..
+                        }) => {
+                            let mate = &far.heads[usize::from(at)];
+                            role != found.role
+                                && mate.bounds == head.bounds
+                                && core::mem::discriminant(&mate.shown.shell.kind) == sort
+                        }
+                        _ => false,
+                    })
+                    .map(|at| (other, narrow_wide(base + at)))
+            }
+        }
+    }
+}

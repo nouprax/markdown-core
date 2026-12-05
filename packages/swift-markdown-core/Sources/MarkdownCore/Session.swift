@@ -32,11 +32,12 @@ public struct Edit: Sendable, Hashable {
     }
 }
 
-/// A committed edit mapped into UTF-8 byte ``Bounds`` before and after the batch.
+/// A committed edit: the range it replaced in the text before the batch and the
+/// range it gave in the text after it, both in the session's ``TextUnit``.
 public struct CommittedEdit: Sendable, Hashable {
-    /// Replaced UTF-8 byte range in the base revision.
+    /// Replaced range in the base revision.
     public let oldRange: Bounds
-    /// Inserted UTF-8 byte range in the new revision.
+    /// Inserted range in the new revision.
     public let newRange: Bounds
 
     /// Creates a committed edit record.
@@ -46,54 +47,81 @@ public struct CommittedEdit: Sendable, Hashable {
     }
 }
 
-/// Old and new UTF-8 byte spans of a top-level block modified in place.
-public struct ReplacedBounds: Sendable, Hashable {
-    /// Span of the block in the base revision.
-    public let oldSpan: Bounds
-    /// Span of the block in the new revision.
-    public let newSpan: Bounds
+/// Why a tile is listed in an ``EditDiff``: a set of causes.
+public struct Causes: OptionSet, Sendable, Hashable {
+    /// The causes as bits, as the wire carries them.
+    public let rawValue: UInt8
 
-    /// Creates a replaced block span pair.
-    public init(oldSpan: Bounds, newSpan: Bounds) {
-        self.oldSpan = oldSpan
-        self.newSpan = newSpan
+    /// Creates a set of causes from its bits.
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    /// Source inside the tile changed.
+    public static let text = Causes(rawValue: 1)
+    /// What the tile contributes (its nodes, its share of a split leaf, its
+    /// container openers or its tokens) changed.
+    public static let structure = Causes(rawValue: 2)
+    /// A definition one of the tile's hosts looks up appeared, went or
+    /// resolves to another target.
+    public static let reference = Causes(rawValue: 4)
+    /// A field of a container around the tile changed (a list's `tight`, a
+    /// table's columns, a fence's `closed`, opener attributes or a block
+    /// identifier), with the tile's own source unchanged.
+    public static let container = Causes(rawValue: 8)
+}
+
+/// One changed tile of an ``EditDiff``.
+public struct TileDelta: Sendable, Hashable {
+    /// The tile's identity, the same before and after the batch.
+    public let owner: UInt64
+    /// Where the tile was in the base revision; `nil` for an inserted tile.
+    public let before: Bounds?
+    /// Where the tile is in the new revision; `nil` for a removed tile.
+    public let after: Bounds?
+    /// The part of `after` that does not read as it did, which
+    /// ``Snapshot/nodes(inTile:around:)`` and
+    /// ``Snapshot/tokens(inTile:around:)`` read alone: what the tile holds
+    /// before it and after it reads as it did, but for where it is. `nil`
+    /// for a removed tile.
+    public let touched: Bounds?
+    /// Every cause that holds for the tile.
+    public let causes: Causes
+
+    /// Creates a tile delta value.
+    public init(owner: UInt64, before: Bounds?, after: Bounds?, touched: Bounds?, causes: Causes) {
+        self.owner = owner
+        self.before = before
+        self.after = after
+        self.touched = touched
+        self.causes = causes
     }
 }
 
-/// Summary of text and top-level block changes committed by ``Session/applyEdits(_:baseRevision:)``.
+/// What ``Session/applyEdits(_:baseRevision:)`` committed: the text edits and
+/// every tile that is not what it was. A tile that is not listed is unchanged
+/// except for the shift ``textEdits`` gives.
 public struct EditDiff: Sendable, Hashable {
     /// Revision before the edit batch.
     public let baseRevision: UInt64
     /// Revision after the edit batch.
     public let newRevision: UInt64
-    /// Effective text edits mapped into UTF-8 byte ``Bounds``.
+    /// Effective text edits, in the session's ``TextUnit``.
     public let textEdits: [CommittedEdit]
-    /// UTF-8 byte spans of removed top-level blocks in `baseRevision`.
-    public let removed: [Bounds]
-    /// UTF-8 byte spans of inserted top-level blocks in `newRevision`.
-    public let inserted: [Bounds]
-    /// UTF-8 byte spans of top-level blocks modified in place.
-    public let replaced: [ReplacedBounds]
-    /// UTF-8 byte spans in `newRevision` of untouched blocks whose reference or footnote resolution changed.
-    public let semantic: [Bounds]
+    /// The changed tiles, ordered by new position, then old.
+    public let tiles: [TileDelta]
 
     /// Creates an edit diff value.
     public init(
         baseRevision: UInt64,
         newRevision: UInt64,
         textEdits: [CommittedEdit],
-        removed: [Bounds],
-        inserted: [Bounds],
-        replaced: [ReplacedBounds],
-        semantic: [Bounds]
+        tiles: [TileDelta]
     ) {
         self.baseRevision = baseRevision
         self.newRevision = newRevision
         self.textEdits = textEdits
-        self.removed = removed
-        self.inserted = inserted
-        self.replaced = replaced
-        self.semantic = semantic
+        self.tiles = tiles
     }
 }
 
@@ -113,13 +141,32 @@ public final class Session {
     /// - Parameters:
     ///   - source: initial Markdown text.
     ///   - unit: coordinate unit for ``Edit`` offsets and ``Document`` scope queries.
-    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed`` if `source` exceeds wire capacity.
-    public init(_ source: String = "", unit: TextUnit = .utf16) throws {
+    ///   - profile: the dialect the session reads.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/allocationFailed`` if `source` exceeds wire
+    ///   capacity, or with ``ErrorCode/invalidProfile`` if `profile` is refused.
+    public init(_ source: String = "", unit: TextUnit = .utf16, profile: Profile = .core) throws {
         self.unit = unit
         var copy = source
         let unitCode: UInt8 = unit == .utf8 ? 0 : 1
-        let opened = copy.withUTF8 { bytes in
-            markdown_core_session_open(bytes.baseAddress, bytes.count, unitCode)
+        var opened: OpaquePointer?
+        let refused = profile.withCodes { enable, disable in
+            copy.withUTF8 { bytes in
+                markdown_core_session_open_with_profile(
+                    bytes.baseAddress,
+                    bytes.count,
+                    unitCode,
+                    profile.base.rawValue,
+                    enable.baseAddress,
+                    enable.count,
+                    disable.baseAddress,
+                    disable.count,
+                    &opened
+                )
+            }
+        }
+        if let refused {
+            defer { markdown_core_wire_free(refused) }
+            throw WireDecoder.failure(UnsafePointer(refused))
         }
         guard let opened else { throw MarkdownCoreError(code: .allocationFailed) }
         handle = opened
@@ -156,6 +203,46 @@ public final class Session {
         guard let wire = raw else { throw MarkdownCoreError(code: .allocationFailed) }
         defer { markdown_core_wire_free(wire) }
         return try SessionWire.decodeDiff(UnsafePointer(wire))
+    }
+
+    /// Reads the whole document under `profile`, returning the committed ``EditDiff``: the tiles
+    /// that are not what they were, and none when `profile` is the session's own.
+    ///
+    /// - Parameters:
+    ///   - profile: the dialect the session reads from now on.
+    ///   - baseRevision: expected revision, or `nil` to switch at the current ``revision``.
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/invalidProfile`` if `profile` is refused,
+    ///   which leaves the session as it was, or when the revision is stale.
+    @discardableResult
+    public func setProfile(_ profile: Profile, baseRevision: UInt64? = nil) throws -> EditDiff {
+        let active = try requireOpen()
+        let base = baseRevision ?? markdown_core_session_revision(active)
+        let raw = profile.withCodes { enable, disable in
+            markdown_core_session_set_profile(
+                active,
+                base,
+                profile.base.rawValue,
+                enable.baseAddress,
+                enable.count,
+                disable.baseAddress,
+                disable.count
+            )
+        }
+        guard let wire = raw else { throw MarkdownCoreError(code: .allocationFailed) }
+        defer { markdown_core_wire_free(wire) }
+        return try SessionWire.decodeDiff(UnsafePointer(wire))
+    }
+
+    /// Holds the current revision, in O(1). The ``Snapshot`` stays as it is while the session is
+    /// edited and after it is closed.
+    ///
+    /// - Throws: ``MarkdownCoreError`` if the session is closed.
+    public func snapshot() throws -> Snapshot {
+        let active = try requireOpen()
+        guard let held = markdown_core_session_snapshot(active) else {
+            throw MarkdownCoreError(code: .allocationFailed)
+        }
+        return Snapshot(held: held, unit: unit)
     }
 
     /// Materializes the current revision's immutable ``Document`` on demand.
@@ -198,7 +285,7 @@ public final class Session {
     }
 }
 
-private struct SessionWire {
+struct SessionWire {
     private let data: UnsafeBufferPointer<UInt8>
     private var offset = 9
 
@@ -247,7 +334,7 @@ private struct SessionWire {
 
     private mutating func readDiff() throws -> EditDiff {
         if data[8] == 1 {
-            throw MarkdownCoreError(code: WireDecoder.codes[u32()] ?? .kindMismatch)
+            throw WireDecoder.failure(data)
         }
         let baseRevision = u64()
         let newRevision = u64()
@@ -257,29 +344,29 @@ private struct SessionWire {
         for _ in 0..<editCount {
             textEdits.append(CommittedEdit(oldRange: bounds(), newRange: bounds()))
         }
-        let removed = boundsList()
-        let inserted = boundsList()
-        let replacedCount = Int(u32())
-        var replaced: [ReplacedBounds] = []
-        replaced.reserveCapacity(replacedCount)
-        for _ in 0..<replacedCount {
-            replaced.append(ReplacedBounds(oldSpan: bounds(), newSpan: bounds()))
+        let tileCount = Int(u32())
+        var tiles: [TileDelta] = []
+        tiles.reserveCapacity(tileCount)
+        for _ in 0..<tileCount {
+            let owner = u64()
+            let before = flag() ? bounds() : nil
+            let here = flag()
+            let after = here ? bounds() : nil
+            let touched = here ? bounds() : nil
+            let causes = Causes(rawValue: byte())
+            tiles.append(TileDelta(owner: owner, before: before, after: after, touched: touched, causes: causes))
         }
-        let semantic = boundsList()
         return EditDiff(
             baseRevision: baseRevision,
             newRevision: newRevision,
             textEdits: textEdits,
-            removed: removed,
-            inserted: inserted,
-            replaced: replaced,
-            semantic: semantic
+            tiles: tiles
         )
     }
 
     private mutating func readText() throws -> String {
         if data[8] == 1 {
-            throw MarkdownCoreError(code: WireDecoder.codes[u32()] ?? .kindMismatch)
+            throw WireDecoder.failure(data)
         }
         let count = Int(u32())
         let first = offset
@@ -288,12 +375,14 @@ private struct SessionWire {
         return String(decoding: data[first..<offset], as: UTF8.self)
     }
 
-    private mutating func boundsList() -> [Bounds] {
-        let count = Int(u32())
-        var list: [Bounds] = []
-        list.reserveCapacity(count)
-        for _ in 0..<count { list.append(bounds()) }
-        return list
+    private mutating func byte() -> UInt8 {
+        let value = data[offset]
+        offset += 1
+        return value
+    }
+
+    private mutating func flag() -> Bool {
+        byte() != 0
     }
 
     private mutating func bounds() -> Bounds {

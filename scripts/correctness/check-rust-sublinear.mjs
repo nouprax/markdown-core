@@ -6,6 +6,22 @@
 // A linear `O(N)` scan would cost ~4x at `4 * N`; more than `LIMIT` (1.5x)
 // fails.
 //
+// A shape the example lists as `open` is an edit that costs the size of
+// what it turns into another construct (`flip:long-line`): a mark that opens
+// raw text, written before a mark that closes it, turns what is between the
+// two into raw text (`editor-integration.md` §9, risk 1). Such a shape is
+// measured and reported as `open`, and does not fail.
+//
+// A shape of one long line (`long-line`) is edited at 16 places from its
+// start to its end, a transaction each, and read a part at a time: where a
+// line is cut turns on what is in it, so one place tells too little.
+//
+// A shape the example lists as `listed` is one whose edit changes a field of
+// a container (a list turns loose, a table's columns change): the diff lists
+// each tile of the container, so the edit costs those tiles, and what must
+// stay within the limit is the cost of one listed tile. `write:<shape>` runs
+// a script one character a transaction (A3.4).
+//
 // `node scripts/correctness/check-rust-sublinear.mjs [shape...]`
 import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -30,13 +46,14 @@ const shapes = execFileSync(binary, { encoding: "utf8" })
     .trim()
     .split("\n")
     .map((line) => line.split(" "))
-    .map(([name, size]) => ({ name, size: Number(size) }))
+    .map(([name, size, sort]) => ({ name, size: Number(size), open: sort === "open", listed: sort === "listed" }))
     .filter(({ name }) => only.size === 0 || only.has(name));
 const scratch = mkdtempSync(join(tmpdir(), "sublinear-"));
 
-/// The instructions of `sublinear::run` for `name` of `size`.
+/// The instructions of `sublinear::run` for `name` of `size`, and the tiles
+/// the edit listed, which the example writes.
 async function count(name, size) {
-    const { stderr } = await run(
+    const { stdout, stderr } = await run(
         "valgrind",
         [
             "--tool=callgrind",
@@ -52,7 +69,7 @@ async function count(name, size) {
     if (!found || Number(found[1]) === 0) {
         throw new Error(`no non-zero count for ${name} ${size}:\n${stderr}`);
     }
-    return Number(found[1]);
+    return { cost: Number(found[1]), tiles: Number(stdout.trim()) };
 }
 
 const jobs = shapes.flatMap(({ name, size }) => [
@@ -72,15 +89,18 @@ await Promise.all(
 rmSync(scratch, { recursive: true, force: true });
 
 let failed = 0;
-for (const { name, size } of shapes) {
+for (const { name, size, open, listed } of shapes) {
     const small = counts.get(`${name} ${size}`);
     const wide = counts.get(`${name} ${4 * size}`);
-    const ratio = wide / small;
+    // A listed shape is held to the cost of one tile it lists.
+    const per = (run) => (listed ? run.cost / run.tiles : run.cost);
+    const ratio = per(wide) / per(small);
     const over = ratio > LIMIT;
-    if (over) failed += 1;
+    if (over && !open) failed += 1;
+    const unit = listed ? ` (${small.tiles} and ${wide.tiles} tiles, a tile)` : "";
     console.log(
-        `${over ? "FAIL" : "ok  "} ${name.padEnd(24)} ${String(small).padStart(10)} Ir at ${size}, ` +
-            `${String(wide).padStart(10)} at ${4 * size}: ${ratio.toFixed(2)}x`
+        `${over ? (open ? "open" : "FAIL") : "ok  "} ${name.padEnd(28)} ${String(small.cost).padStart(10)} Ir at ${size}, ` +
+            `${String(wide.cost).padStart(10)} at ${4 * size}: ${ratio.toFixed(2)}x${unit}`
     );
 }
 if (failed > 0) {

@@ -140,10 +140,330 @@ impl Node {
         list
     }
 
+    /// The nodes that this node of a text holds: none for a node that
+    /// holds no text.
+    pub(crate) fn inner(&self) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content }
+            | Kind::Link { content, .. }
+            | Kind::Embed { content, .. } => Some(content),
+            Kind::Cite { citations } => match self.note() {
+                Some((_, note)) => match &note.kind {
+                    Kind::Footnote { content, .. } => Some(content),
+                    _ => None,
+                },
+                // The text after the last citation of those that the
+                // bracket holds so far goes on in it.
+                None => citations.last().and_then(|last| last.part(last.has_key())),
+            },
+            _ => None,
+        }
+    }
+
+    /// The nodes that what this node of a text holds goes on in, where it
+    /// is what a piece holds of a node that the pieces before left open:
+    /// in the first citation of those of a bracket, which has its prefix
+    /// here when it has its key or a prefix here.
+    pub(crate) fn lead(&self) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Cite { citations } if self.note().is_none() => citations.first()?.lead_part(),
+            _ => self.inner(),
+        }
+    }
+
+    /// The citations of this bracket, to change: none of an inline note,
+    /// whose one citation owns its footnote.
+    pub(crate) fn cites_mut(&mut self) -> Option<&mut Vec<Node>> {
+        if self.note().is_some() {
+            return None;
+        }
+        match &mut self.kind {
+            Kind::Cite { citations } => Some(citations),
+            _ => None,
+        }
+    }
+
+    /// Whether this citation has its key: one of a bracket that goes on in
+    /// the text of a piece after it could have none so far.
+    pub(crate) fn has_key(&self) -> bool {
+        matches!(
+            &self.kind,
+            Kind::Citation {
+                referent: Referent::Bib { key, .. },
+                ..
+            } if !key.is_empty()
+        )
+    }
+
+    /// The part of this citation that what the pieces before hold of it
+    /// goes on in: its prefix when it has its key or a prefix here.
+    pub(crate) fn lead_part(&self) -> Option<&Vec<Node>> {
+        let before = self.part(false).is_some_and(|prefix| !prefix.is_empty());
+        self.part(!(self.has_key() || before))
+    }
+
+    /// The suffix of this citation (`after`), or its prefix.
+    fn part(&self, after: bool) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Citation { prefix, suffix, .. } => Some(if after { suffix } else { prefix }),
+            _ => None,
+        }
+    }
+
+    /// That part, to change.
+    pub(crate) fn part_mut(&mut self, after: bool) -> Option<&mut Vec<Node>> {
+        match &mut self.kind {
+            Kind::Citation { prefix, suffix, .. } => Some(if after { suffix } else { prefix }),
+            _ => None,
+        }
+    }
+
+    /// The citation of this inline note, and the footnote that it owns:
+    /// none of another node.
+    fn note(&self) -> Option<(&Node, &Node)> {
+        let Kind::Cite { citations } = &self.kind else {
+            return None;
+        };
+        let [citation] = citations.as_slice() else {
+            return None;
+        };
+        match &citation.kind {
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Inline(note)),
+                ..
+            } => Some((citation, note)),
+            _ => None,
+        }
+    }
+
+    /// Where the citation of this inline note is, and the footnote that
+    /// it owns, to change.
+    fn note_mut(&mut self) -> Option<(&mut Bounds, &mut Node)> {
+        let Kind::Cite { citations } = &mut self.kind else {
+            return None;
+        };
+        let [citation] = citations.as_mut_slice() else {
+            return None;
+        };
+        match &mut citation.kind {
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Inline(note)),
+                ..
+            } => Some((&mut citation.span, note)),
+            _ => None,
+        }
+    }
+
+    /// The nodes that these lines of a paragraph or a heading hold.
+    pub(crate) fn inner_lines(&self) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Paragraph { content } | Kind::Heading { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Those nodes, to change.
+    pub(crate) fn inner_mut(&mut self) -> Option<&mut Vec<Node>> {
+        if self.note().is_some() {
+            return match &mut self.note_mut()?.1.kind {
+                Kind::Footnote { content, .. } => Some(content),
+                _ => None,
+            };
+        }
+        match &mut self.kind {
+            Kind::Cite { citations } => {
+                let last = citations.last_mut()?;
+                last.part_mut(last.has_key())
+            }
+            Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content }
+            | Kind::Link { content, .. }
+            | Kind::Embed { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// End this node of a text at `end`, with what it holds its nodes in.
+    pub(crate) fn end_at(&mut self, end: usize) {
+        self.span.end = end;
+        if let Some((citation, note)) = self.note_mut() {
+            citation.end = end;
+            note.span.end = end;
+        }
+    }
+
+    /// End this node of a text as `tail` ends, what the text that ends
+    /// it holds of it, in a piece that starts at `base`: where it ends,
+    /// and the fields that its end tells. `byte` reads the text that the
+    /// node is in.
+    pub(crate) fn end_as(&mut self, tail: &Node, base: usize, byte: impl Fn(usize) -> Option<u8>) {
+        self.span.end = base + tail.span.end;
+        if let (Some((citation, note)), Some((theirs, other))) = (self.note_mut(), tail.note()) {
+            citation.end = note_end(byte, citation.start, base + theirs.span.end);
+            note.span.end = base + other.span.end;
+        }
+        self.seal(tail);
+    }
+
+    /// Take the fields that the end of this node of a text tells, of
+    /// `tail`, which ends as it does.
+    pub(crate) fn seal(&mut self, tail: &Node) {
+        self.anchor.clone_from(&tail.anchor);
+        self.attributes = tail.attributes.clone();
+        match (&mut self.kind, &tail.kind) {
+            (
+                Kind::Link { dest, title, .. },
+                Kind::Link {
+                    dest: place,
+                    title: name,
+                    ..
+                },
+            ) => {
+                dest.clone_from(place);
+                title.clone_from(name);
+            }
+            (
+                Kind::Embed {
+                    dest,
+                    title,
+                    dimensions,
+                    ..
+                },
+                Kind::Embed {
+                    dest: place,
+                    title: name,
+                    dimensions: sizes,
+                    ..
+                },
+            ) => {
+                dest.clone_from(place);
+                title.clone_from(name);
+                *dimensions = *sizes;
+            }
+            _ => {}
+        }
+    }
+
+    /// This node of a text with its fields and none of the nodes it
+    /// holds, at `span`: none of a node that holds no nodes.
+    pub(crate) fn shell(&self, span: Bounds) -> Option<Node> {
+        let kind = match &self.kind {
+            Kind::Emphasis { .. } => Kind::Emphasis { content: vec![] },
+            Kind::Strong { .. } => Kind::Strong { content: vec![] },
+            Kind::Strikethrough { .. } => Kind::Strikethrough { content: vec![] },
+            Kind::Mark { .. } => Kind::Mark { content: vec![] },
+            Kind::Insertion { .. } => Kind::Insertion { content: vec![] },
+            Kind::Span { .. } => Kind::Span { content: vec![] },
+            Kind::Superscript { .. } => Kind::Superscript { content: vec![] },
+            Kind::Subscript { .. } => Kind::Subscript { content: vec![] },
+            Kind::Link { dest, title, .. } => Kind::Link {
+                dest: dest.clone(),
+                title: title.clone(),
+                content: vec![],
+            },
+            Kind::Embed {
+                dest,
+                title,
+                dimensions,
+                ..
+            } => Kind::Embed {
+                dest: dest.clone(),
+                title: title.clone(),
+                dimensions: *dimensions,
+                content: vec![],
+            },
+            Kind::Cite { citations } if self.note().is_none() => {
+                // The citation that the text after goes on in.
+                let Kind::Citation { referent, .. } = &citations.last()?.kind else {
+                    return None;
+                };
+                let referent = match referent {
+                    Referent::Bib { key, mode } => Referent::Bib {
+                        key: key.clone(),
+                        mode: *mode,
+                    },
+                    Referent::Footnote(Note::Label(label)) => {
+                        Referent::Footnote(Note::Label(label.clone()))
+                    }
+                    Referent::Footnote(Note::Inline(_)) => return None,
+                };
+                let citation = Kind::Citation {
+                    referent,
+                    prefix: vec![],
+                    suffix: vec![],
+                };
+                Kind::Cite {
+                    citations: vec![Node::new(citation, span)],
+                }
+            }
+            Kind::Cite { .. } => {
+                let note = Kind::Footnote {
+                    label: None,
+                    content: vec![],
+                };
+                let citation = Kind::Citation {
+                    referent: Referent::Footnote(Note::Inline(Box::new(Node::new(note, span)))),
+                    prefix: vec![],
+                    suffix: vec![],
+                };
+                Kind::Cite {
+                    citations: vec![Node::new(citation, span)],
+                }
+            }
+            _ => return None,
+        };
+        let mut node = Node::new(kind, span);
+        node.anchor.clone_from(&self.anchor);
+        node.attributes = self.attributes.clone();
+        Some(node)
+    }
+
     /// The nodes this node owns, mutably, in canonical walk order.
     pub fn owned_mut(&mut self) -> Vec<&mut Node> {
         let mut list: Vec<&mut Node> = vec![];
         self.kind.each_mut(|node| list.push(node));
+        list
+    }
+
+    /// Whether the nodes of `one` are those of `other`, each with what it
+    /// owns. The nodes are taken apart: each pair is told by what the two
+    /// are with a thematic break for each node they own, and the nodes they
+    /// own are told after them, from a list on the heap.
+    pub(crate) fn alike(one: Vec<Node>, other: Vec<Node>) -> bool {
+        if one.len() != other.len() {
+            return false;
+        }
+        let mut left: Vec<(Node, Node)> = one.into_iter().zip(other).collect();
+        while let Some((mut here, mut there)) = left.pop() {
+            let (own, their) = (here.strip(), there.strip());
+            if here != there || own.len() != their.len() {
+                return false;
+            }
+            left.extend(own.into_iter().zip(their));
+        }
+        true
+    }
+
+    /// Take the nodes this node owns, leaving a thematic break for each.
+    fn strip(&mut self) -> Vec<Node> {
+        let mut list = vec![];
+        self.kind.each_mut(|child| {
+            let bare = Node::new(Kind::ThematicBreak, Bounds::new(0, 0));
+            list.push(core::mem::replace(child, bare));
+        });
         list
     }
 
@@ -529,4 +849,20 @@ pub enum Scalar {
 pub enum Item {
     Number(String),
     Text(String),
+}
+
+/// Where the text of an inline note ends, which is from `start` to the
+/// `]` at `end`: a last line of only its prefix, before the `]`, is not
+/// the note's, which ends with the line ending then. `byte` reads the
+/// text that the note is in.
+pub(crate) fn note_end(byte: impl Fn(usize) -> Option<u8>, start: usize, end: usize) -> usize {
+    let mut at = end;
+    while at > start && matches!(byte(at - 1), Some(b' ' | b'\t' | b'>')) {
+        at -= 1;
+    }
+    if at < end && at > start && matches!(byte(at - 1), Some(b'\n' | b'\r')) {
+        at
+    } else {
+        end
+    }
 }

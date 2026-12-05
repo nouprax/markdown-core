@@ -227,11 +227,12 @@ fn sequence_open(tokenizer: &mut Tokenizer, mut fence: Fence) -> State {
 
 /// Whether the rest of the line holds a grave accent: the info string of a
 /// grave accent fence, attributes included, holds none (`CommonMark` 4.5).
-fn ticked(tokenizer: &Tokenizer) -> bool {
-    tokenizer.parse_state.bytes[tokenizer.point.index..]
-        .iter()
-        .take_while(|byte| !matches!(byte, b'\n' | b'\r'))
-        .any(|byte| *byte == b'`')
+/// The line is asked to its end, which the read then turns on.
+fn ticked(tokenizer: &mut Tokenizer) -> bool {
+    let from = tokenizer.point.index;
+    let end = tokenizer.parse_state.line_end(from);
+    tokenizer.note_far(end);
+    tokenizer.parse_state.row(from, end).ticked()
 }
 
 /// In opening fence, after the sequence (and optional whitespace), before info.
@@ -710,11 +711,25 @@ fn resume_line(tokenizer: &mut Tokenizer, fence: Fence) -> State {
     }
 }
 
+/// Start of a tile in a content line of an already-open `fence`: the line
+/// goes on where the tile before was cut.
+fn resume_chunk(tokenizer: &mut Tokenizer, fence: Fence) -> State {
+    tokenizer.enter(Name::CodeFenced);
+    tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
+    tokenizer.concrete = true;
+    tokenizer.attempt(
+        State::Next(StateName::Flow(crate::construct::flow::Step::After)),
+        State::Nok,
+    );
+    State::Redo(StateName::RawFlow(Step::BeforeContentChunk { fence }))
+}
+
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
     ResumeLine { fence: Fence },
+    ResumeChunk { fence: Fence },
     BeforeSequenceOpen,
     SequenceOpen { fence: Fence },
     InfoBefore { fence: Fence },
@@ -748,6 +763,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
         Step::ResumeLine { fence } => resume_line(tokenizer, fence),
+        Step::ResumeChunk { fence } => resume_chunk(tokenizer, fence),
         Step::BeforeSequenceOpen => before_sequence_open(tokenizer),
         Step::SequenceOpen { fence } => sequence_open(tokenizer, fence),
         Step::InfoBefore { fence } => info_before(tokenizer, fence),

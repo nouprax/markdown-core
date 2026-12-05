@@ -5,7 +5,13 @@
 //!
 //! `linear` lists the shapes, one per line, with the size each is counted
 //! at; `linear <shape> <size>` parses that shape of that size.
+//!
+//! A `read:` shape is one tile that grows with its size: what is counted is
+//! the tile reading of a session on it (`tile_nodes`, `tile_tokens`), whose
+//! cost is linear in what it returns
+//! (`docs/architecture/editor-integration.md` A2.3a).
 
+use markdown_core::session::{DialectProfile, Session, Snapshot};
 use std::env;
 use std::hint::black_box;
 
@@ -76,10 +82,39 @@ const SHAPES: &[Shape] = &[
     }),
 ];
 
-/// Parse and drop `source`: what is counted.
+/// Shapes of one tile of a size.
+const TILES: &[Shape] = &[
+    ("read:html-block", 1_000, |n| {
+        format!("<div>\n{}</div>\n", "<b>line</b>\n".repeat(n))
+    }),
+    ("read:code-indented", 1_000, |n| "    code line\n".repeat(n)),
+    ("read:comment-block", 1_000, |n| {
+        format!("%%\n{}%%\n", "comment line\n".repeat(n))
+    }),
+    ("read:metadata", 1_000, |n| {
+        format!("---\n{}---\n", "- item\n".repeat(n))
+    }),
+];
+
+/// What is counted: `source` parsed and dropped, or the tile at the middle
+/// of `snapshot` read.
 #[inline(never)]
-fn run(source: &str) {
-    drop(black_box(markdown_core::parse(black_box(source))));
+fn run(source: &str, snapshot: Option<&Snapshot>) {
+    match snapshot {
+        None => drop(black_box(markdown_core::parse(black_box(source)))),
+        Some(snapshot) => {
+            let tile = snapshot
+                .tile_at_byte(source.len() / 2)
+                .expect("expected a tile");
+            let bounds = snapshot.tile_bounds_at(tile).expect("expected a tile");
+            assert!(
+                (bounds.end - bounds.start) * 4 > source.len(),
+                "expected one tile to hold the lines"
+            );
+            drop(black_box(snapshot.tile_nodes(black_box(tile))));
+            drop(black_box(snapshot.tile_tokens(black_box(tile))));
+        }
+    }
 }
 
 fn main() {
@@ -89,6 +124,19 @@ fn main() {
             for (name, size, _) in SHAPES {
                 println!("{name} {size}");
             }
+            for (name, size, _) in TILES {
+                println!("{name} {size}");
+            }
+        }
+        [name, size] if name.starts_with("read:") => {
+            let (_, _, shape) = TILES
+                .iter()
+                .find(|(each, _, _)| each == name)
+                .expect("expected a shape");
+            let source = shape(size.parse().expect("expected a size"));
+            let session =
+                Session::open(&source, DialectProfile::core()).expect("expected a session");
+            run(&source, Some(&session.snapshot()));
         }
         [name, size] => {
             let (_, _, shape) = SHAPES
@@ -96,7 +144,7 @@ fn main() {
                 .find(|(each, _, _)| each == name)
                 .expect("expected a shape");
             let source = shape(size.parse().expect("expected a size"));
-            run(&source);
+            run(&source, None);
         }
         _ => panic!("expected no arguments, or a shape and a size"),
     }

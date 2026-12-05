@@ -58,6 +58,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
             kind: LabelKind::Link,
             start: (start, tokenizer.events.len() - 1),
             inactive: false,
+            outer: None,
         });
         tokenizer.register_resolver_before(ResolveName::Label);
         State::Ok

@@ -8,6 +8,9 @@
 //!
 //! [`attempt`]: Tokenizer::attempt
 
+use crate::construct::attention::{Lot, Pair};
+use crate::construct::citation::{CiteScan, Cursor};
+use crate::construct::formula::Form;
 use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
@@ -17,7 +20,8 @@ use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
 use crate::util::{constant::TAB_SIZE, edit_map::EditMap};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Containers.
 ///
@@ -56,7 +60,7 @@ pub enum Resume {
 /// Info used to tokenize a container.
 ///
 /// Practically, these fields are only used for list items.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ContainerState {
     /// Kind.
     pub kind: Container,
@@ -81,8 +85,46 @@ pub enum FlowState {
         /// Column count established by the table header and delimiter rows.
         columns: usize,
     },
+    /// A row of a table is open: the head row or the delimiter row of a
+    /// table that formed, or a row after them. At a border in a line, the
+    /// row goes on after it; at the start of a line, the delimiter row is
+    /// that line.
+    TableRow {
+        /// The columns of the table.
+        columns: usize,
+        /// Which row it is.
+        sort: RowSort,
+        /// How much cells the row has before the border.
+        cells: usize,
+    },
     /// Open fenced code or fenced formula block.
     Fence(crate::construct::raw_flow::Fence),
+    /// Content is open at the border: the line after the border goes on
+    /// with its paragraph, or is read as what interrupts it.
+    Paragraph,
+}
+
+/// A row of a table, by its place in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowSort {
+    /// The row of the column names.
+    Head,
+    /// The delimiter row under it.
+    Rule,
+    /// A row after those.
+    Body,
+}
+
+/// Where in a line a border between tiles is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LinePos {
+    /// At the start of the document or after a line ending: the line
+    /// after the border starts with what continues its containers.
+    #[default]
+    LineStart,
+    /// In a line: what is after the border goes on with the flow that is
+    /// open, in the containers of the line.
+    MidLine,
 }
 
 /// How to handle a byte.
@@ -168,7 +210,8 @@ pub enum LabelKind {
     Group,
     /// Label (link) start right after a citation key, as the key’s tail;
     /// `fallback` is what it is when the key turns out to be the referent of
-    /// a group around it.
+    /// a group around it, and `suffix` whether its first section holds no
+    /// key: it is the suffix of the key then, and else a citation.
     ///
     /// ```markdown
     /// > | a @b [p. 1] c
@@ -181,6 +224,8 @@ pub enum LabelKind {
         author: usize,
         /// What the bracket is without the key.
         fallback: Fallback,
+        /// Whether its first section is the suffix of the key.
+        suffix: bool,
     },
 }
 
@@ -207,6 +252,152 @@ pub struct LabelStart {
     /// That link start is still looking for a balanced closing bracket though,
     /// so we can’t remove it just yet.
     pub inactive: bool,
+    /// What is before the text, when the start is in text before this
+    /// one: it has no events here.
+    pub outer: Option<Outer>,
+}
+
+/// What is between a label start in text before a text and that text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Outer {
+    /// No less bytes than a label would hold of it, and no more than it
+    /// is: the text is told what is between a start and it, where that
+    /// could be of a label ([`Brackets::lead`]).
+    pub reach: usize,
+    /// What it holds at the level of the start: what tells whether the
+    /// two are a group of citations, a tail, or an inline note, with none
+    /// of it read again.
+    pub scan: CiteScan,
+    /// Whether the start is right after a key, and no `^` is after it:
+    /// it could be the tail of that key.
+    pub author: bool,
+    /// Whether that key is the first of its section in a group or a tail
+    /// around the start: the bracket is then what it is with no key
+    /// before it.
+    pub taken: bool,
+}
+
+/// A key right before a label start that no `]` of its text followed,
+/// among the keys of the bracket that the start is in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Author {
+    /// A key of its section is before it.
+    Rest,
+    /// It is the first key of its section, which starts in the text.
+    First,
+    /// It is the first key of what the text holds of its section, which
+    /// starts in text before.
+    Open,
+}
+
+/// The bracket around a text, or around what it has after each `]` that
+/// closed a start of text before it, where that is a group of citations
+/// or a tail: what it holds up to the text, and whether it is a tail
+/// whose first section is the suffix of its key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Floor {
+    pub scan: CiteScan,
+    pub suffix: bool,
+}
+
+impl Floor {
+    /// Whether the section that is open where the text starts, or after
+    /// a bracket that it closed (`after`), is of a citation that has its
+    /// key: the first section of a tail is, where it is the suffix of
+    /// the key before the tail.
+    #[must_use]
+    pub fn held(self, after: bool) -> bool {
+        let scan = if after {
+            self.scan.combine(CiteScan::HELD)
+        } else {
+            self.scan
+        };
+        scan.open_has_key() || (self.suffix && !scan.has_semi)
+    }
+}
+
+/// A label start of text before a text, as that text is told of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Far {
+    pub kind: LabelKind,
+    pub inactive: bool,
+    pub outer: Outer,
+}
+
+/// What a `]` of text after a text makes of a label start of it, or what
+/// a `]` of a text makes of a start of text before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fate {
+    /// The node of a label of this kind.
+    Formed(LabelKind),
+    /// Nothing: the start is text, a marker of this name.
+    Shut(Name),
+}
+
+/// A label start that no `]` of its text followed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Open {
+    pub kind: LabelKind,
+    pub inactive: bool,
+    /// Where it ends in the bytes.
+    pub end: usize,
+    /// How much bytes the text has after it.
+    pub rest: usize,
+    /// The key right before it, when no `^` is after it.
+    pub author: Option<Author>,
+}
+
+/// The brackets of a text and those of the text around it: what the text
+/// is told, and what it tells.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Brackets {
+    /// Told: the label starts that are open before the text, the
+    /// outermost first, as much of them as the text is thought to close.
+    pub far: Vec<Far>,
+    /// Told: the text of the paragraph right before the text, from the
+    /// outermost start of `far` that is a label or less before the text:
+    /// what the label of each such start holds before the text.
+    pub lead: Vec<u8>,
+    /// Told: what a `]` of text after makes of each label start that no
+    /// `]` of the text followed, by its place among those.
+    pub fates: Vec<Option<Fate>>,
+    /// Told: whether the text is one of the texts of a paragraph, and
+    /// tells what its stretches hold.
+    pub tells: bool,
+    /// Told: the group or the tail that the text is in, after each start
+    /// of text before that it closes, when the text has a `;` of it or
+    /// the first key of a section of it.
+    pub floor: Option<Floor>,
+    /// Tells: what each `]` that closed a start of text before made of
+    /// it, the innermost start first.
+    pub made: Vec<Fate>,
+    /// Tells: what the label of each `]` that closed a start of text
+    /// before is looked up as, by where the `]` is: the text holds the
+    /// end of that label, and not its start.
+    pub ids: Vec<(usize, String)>,
+    /// Tells: how much `]` found no start, of the text or before it.
+    pub lone: usize,
+    /// Tells: the label starts that no `]` of the text followed.
+    pub open: Vec<Open>,
+    /// Tells: how much starts of text before the text were closed when
+    /// the last link formed that leaves no start below it one: those
+    /// that are open still are none, down to the innermost inline note.
+    pub marks: Option<usize>,
+    /// Tells: whether what a link of the text is turns on the label
+    /// starts that are open before it, with none of the text open: a
+    /// link with no brackets is none in an open label, and ends at a `]`
+    /// that could close one.
+    pub turns: bool,
+    /// Tells: what each stretch of the text holds at its level, in the
+    /// order of the text: the stretch up to each `]` that closed a start
+    /// of text before, from the `]` before it, then the one from the last
+    /// of those to the first start that is open, and the one after each
+    /// such start, to the start after it.
+    pub spans: Vec<CiteScan>,
+    /// Tells: how much whitespace the text ends with, where it ends in
+    /// no start of its own: what a section that ends where the next text
+    /// starts does not hold.
+    pub rest: usize,
 }
 
 /// Valid label.
@@ -217,6 +408,10 @@ pub struct Label {
     pub start: (usize, usize),
     /// Indices of label end.
     pub end: (usize, usize),
+    /// When the start is in text before this one: where what this text
+    /// holds of the label starts, and whether the section that is open
+    /// there holds a key, of a group or a tail.
+    pub outer: Option<(Cursor, bool)>,
 }
 
 /// Different kinds of attempts.
@@ -243,6 +438,8 @@ struct Attempt {
     /// `nok` of [`State::Nok`][], because that means it is used in *another*
     /// attempt, which will receive that `Nok`, and has to handle it.
     spot: Option<Spot>,
+    /// Where the opener of what is tried ends, once it is whole.
+    opener: Option<usize>,
 }
 
 /// The internal state of a tokenizer.
@@ -271,6 +468,256 @@ struct Spot {
     line_start: Point,
 }
 
+/// What a text starts in, and what it ends in: raw text that an opener
+/// before it started, and that no construct of the text is a part of
+/// until its closer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LexMode {
+    /// Text, where each construct can start.
+    #[default]
+    Text,
+    /// Code that a run of `size` backticks opened.
+    Code { size: usize },
+    /// A comment that `%%` opened.
+    Comment,
+    /// A formula of `form`, which its closer alone ends.
+    Formula { form: Form },
+    /// A comment that `<!--` opened.
+    HtmlComment,
+    /// Character data that `<![CDATA[` opened.
+    Cdata,
+    /// An instruction that `<?` opened.
+    Instruction,
+}
+
+/// The loose ends of a text: what in it text after it could close, and
+/// what in it text before it could have opened.
+///
+/// Each is a set of sorts of markers, one bit per sort. A text whose
+/// `offers` meet none of the `shows` of the text after it, and that does
+/// not read on, reads the same with that text after it: nothing of the
+/// two pairs up.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpanEnds {
+    /// The markers that could open, and found no partner here.
+    pub offers: u64,
+    /// The markers that could close, and found no partner here.
+    pub shows: u64,
+}
+
+impl SpanEnds {
+    /// Each sort of run of attention markers ([`SpanEnds::attention`]):
+    /// runs of texts pair as each text is, so they tie no texts to be
+    /// read as one, and what pairs them is told to each.
+    pub const RUNS: u64 = (1 << 6) - 1;
+    /// A label start that no `]` followed; a `]` with no start, or with
+    /// one in the text before; or a link that a label start of the text
+    /// before leaves none.
+    pub const LABEL: u64 = 1 << 6;
+    /// A construct that a byte refuses read up to the end of the text:
+    /// what it is turns on the text after, whatever that is.
+    pub const MORE: u64 = 1 << 7;
+    /// A citation key that ends the text, or a bracket that starts it:
+    /// the bracket after a key is its suffix.
+    pub const KEY: u64 = 1 << 24;
+    /// A `;` or a citation key that a bracket around the text holds as
+    /// its own: where that bracket is a group of citations, each tells
+    /// where a citation starts or ends.
+    pub const SECTION: u64 = 1 << 40;
+    /// How many sorts of runs of backticks there are: a run of this
+    /// size or more is one sort.
+    const TICKS: usize = 16;
+    /// What a construct that the end of the text stopped waits for, and
+    /// the text that holds one: `>`, `)`, `]`, `}`, `$`, and `%%`.
+    const CHEVRON: u64 = 1 << 25;
+    const PAREN: u64 = 1 << 26;
+    const SQUARE: u64 = 1 << 27;
+    const BRACE: u64 = 1 << 28;
+    const DOLLAR: u64 = 1 << 29;
+    pub const PERCENT: u64 = 1 << 30;
+    /// What a title that the end of the text stopped scans for, by the
+    /// marker that opened it: a `"`, a `'`, or a parenthesis. A title
+    /// reads each byte but those as it is, so of the text after it what
+    /// tells is the first that holds one.
+    const TITLE_QUOTE: u64 = 1 << 31;
+    const TITLE_APOSTROPHE: u64 = 1 << 32;
+    const TITLE_PAREN: u64 = 1 << 33;
+    /// Each loose end that scans: text after it is not read as one with
+    /// it, and is asked where it shows the end.
+    pub const SCANS: u64 =
+        Self::TITLE_QUOTE | Self::TITLE_APOSTROPHE | Self::TITLE_PAREN | Self::RAWS;
+    /// What raw text that the end of the text stopped scans for: text that
+    /// each other construct is no part of, so that the text after it, once
+    /// it shows the end, is read from in the raw text ([`LexMode`]).
+    pub const RAWS: u64 = (((1 << Self::TICKS) - 1) << 8)
+        | Self::PERCENT
+        | Self::DOLLARS
+        | Self::ROUND
+        | Self::BRACKET
+        | Self::CLOSE_COMMENT
+        | Self::CLOSE_CDATA
+        | Self::CLOSE_INSTRUCTION;
+    /// What HTML that its closer alone ends, and that the end of the text
+    /// stopped, scans for: `-->`, `]]>`, or `?>`.
+    pub const CLOSE_COMMENT: u64 = 1 << 37;
+    pub const CLOSE_CDATA: u64 = 1 << 38;
+    pub const CLOSE_INSTRUCTION: u64 = 1 << 39;
+    /// What a formula that the end of the text stopped scans for, by its
+    /// form: `$$`, or two backslashes and the bracket that closes it.
+    pub const DOLLARS: u64 = 1 << 34;
+    pub const ROUND: u64 = 1 << 35;
+    pub const BRACKET: u64 = 1 << 36;
+
+    /// What a title that `close` closes scans for.
+    #[must_use]
+    pub fn title(close: u8) -> u64 {
+        match close {
+            b'"' => Self::TITLE_QUOTE,
+            b'\'' => Self::TITLE_APOSTROPHE,
+            _ => Self::TITLE_PAREN,
+        }
+    }
+
+    /// The sort of the attention marker `byte`.
+    #[must_use]
+    pub fn attention(byte: u8) -> u64 {
+        match byte {
+            b'*' => 1,
+            b'_' => 1 << 1,
+            b'~' => 1 << 2,
+            b'^' => 1 << 3,
+            b'=' => 1 << 4,
+            _ => 1 << 5,
+        }
+    }
+
+    /// The sort of a run of `size` backticks.
+    #[must_use]
+    pub fn ticks(size: usize) -> u64 {
+        1 << (8 + size.clamp(1, Self::TICKS) - 1)
+    }
+
+    /// What a construct that starts at `byte`, and that the end of the
+    /// text stopped, waits for: each construct that starts there ends in
+    /// one of these bytes, so text with none of them leaves it as it is.
+    /// One that starts at another byte reads on, whatever comes. Code
+    /// waits for a run of its size, which its marker tells.
+    #[must_use]
+    pub fn waits(byte: u8) -> u64 {
+        match byte {
+            b'`' => 0,
+            b'<' => Self::CHEVRON,
+            b'(' => Self::PAREN,
+            b'[' | b'^' => Self::SQUARE,
+            b'{' | b'@' => Self::BRACE,
+            b'$' => Self::DOLLAR,
+            b'%' => Self::PERCENT,
+            b']' | b'!' => Self::PAREN | Self::SQUARE | Self::BRACE,
+            b':' => Self::SQUARE | Self::BRACE,
+            b'\\' => Self::PAREN | Self::SQUARE,
+            _ => Self::MORE,
+        }
+    }
+
+    /// What the bytes of a text show, whatever they are read as: each run
+    /// of backticks could close code that a run of its size opened before,
+    /// and each byte that ends a construct could end one that waits.
+    #[must_use]
+    pub fn lexical(bytes: &[u8]) -> u64 {
+        let mut shows = 0;
+        let mut size = 0;
+        let mut before = 0;
+        let mut last = [0; 2];
+        let mut slashes = 0;
+        for byte in bytes.iter().copied().chain([0]) {
+            let pair = before == byte;
+            let two = last;
+            last = [two[1], byte];
+            before = byte;
+            // Two backslashes or more are right before the byte.
+            let escaped = slashes > 1;
+            slashes = if byte == b'\\' { slashes + 1 } else { 0 };
+            if byte == b'`' {
+                size += 1;
+                continue;
+            }
+            if size > 0 {
+                shows |= Self::ticks(size);
+                size = 0;
+            }
+            shows |= match byte {
+                b'>' if two == *b"--" => Self::CHEVRON | Self::CLOSE_COMMENT,
+                b'>' if two == *b"]]" => Self::CHEVRON | Self::CLOSE_CDATA,
+                b'>' if two[1] == b'?' => Self::CHEVRON | Self::CLOSE_INSTRUCTION,
+                b'>' => Self::CHEVRON,
+                b'(' => Self::TITLE_PAREN,
+                b')' if escaped => Self::PAREN | Self::TITLE_PAREN | Self::ROUND,
+                b')' => Self::PAREN | Self::TITLE_PAREN,
+                b']' if escaped => Self::SQUARE | Self::BRACKET,
+                b']' => Self::SQUARE,
+                b'}' => Self::BRACE,
+                b'$' if pair => Self::DOLLAR | Self::DOLLARS,
+                b'$' => Self::DOLLAR,
+                b'%' if pair => Self::PERCENT,
+                b'"' => Self::TITLE_QUOTE,
+                b'\'' => Self::TITLE_APOSTROPHE,
+                _ => 0,
+            };
+        }
+        shows
+    }
+
+    /// The ends of this text and of `other`, a text of its own.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            offers: self.offers | other.offers,
+            shows: self.shows | other.shows,
+        }
+    }
+}
+
+/// Whether a construct that did not form could still have: the one rule
+/// that tells an unclosed marker from literal text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Miss {
+    /// The input ended while the construct could still complete.
+    Exhausted,
+    /// The byte at `at` made completion impossible.
+    Refused {
+        /// Index of that byte.
+        at: usize,
+    },
+}
+
+/// The construct tried last that did not form, after it read a byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Missed {
+    /// Where it started.
+    pub start: usize,
+    /// Where its opener ends, when it read all of it: a construct that
+    /// stopped in its opener has none.
+    pub opener: Option<usize>,
+    /// Whether it could still have formed.
+    pub miss: Miss,
+    /// Whether what stopped it scans: it waits for what it scans for
+    /// alone.
+    pub scans: bool,
+}
+
+impl Missed {
+    /// The marker the bytes at the start are, as text: the opener of a
+    /// construct that the end of the input stopped is unclosed, and what a
+    /// byte refused, or what did not come to a whole opener, is literal.
+    pub fn marker(&self) -> (usize, Name) {
+        match (self.opener, self.miss) {
+            (Some(end), Miss::Exhausted) => (end, Name::MarkerUnclosed),
+            (Some(end), Miss::Refused { .. }) => (end, Name::MarkerLiteral),
+            (None, _) => (self.start + 1, Name::MarkerLiteral),
+        }
+    }
+}
+
 /// Container state of the document tokenizer.
 #[derive(Debug, Default)]
 pub struct Document<'a> {
@@ -295,12 +742,27 @@ pub struct Document<'a> {
     pub open: bool,
 }
 
+/// What a line is to its containers, as the document told.
+#[derive(Clone, Debug)]
+struct LineMarks {
+    lazy: bool,
+    pierce: bool,
+    closing: bool,
+    /// [`Ahead::count`] of the line.
+    count: usize,
+    /// [`Ahead::stack`] of the line.
+    stack: Rc<[ContainerState]>,
+}
+
 /// State of a lookahead over later lines ([`ahead`][crate::ahead]).
 #[derive(Debug, Default)]
 pub struct Ahead {
-    /// Containers around the flow of the current line, set by the document
-    /// before it feeds the line to its flow.
+    /// The containers that are open at the current line, set by the
+    /// document before it feeds the line to its flow.
     pub stack: Vec<ContainerState>,
+    /// How much of them are around the flow of the current line, when it
+    /// does not go on with content: a lax line closes the others then.
+    pub count: usize,
     /// State a later line is tested with, in a lookahead tokenizer.
     pub test: Option<StateName>,
     /// Whether a later line passed the test, in a lookahead tokenizer.
@@ -315,13 +777,18 @@ pub struct Labels {
     /// Usable label starts.
     pub starts: Vec<LabelStart>,
     /// Unusable label starts.
-    pub loose: Vec<LabelStart>,
+    pub loose: Vec<(LabelStart, Name)>,
     /// Matched images, links, and footnote calls.
     pub pairs: Vec<Label>,
     /// Brackets whose `]` matched nothing, in the order they close.
     pub shut: Vec<Shut>,
     /// The event index and byte index of the `]` tried last.
     pub close: (usize, usize),
+    /// Each `]` that closed a start of text before this one: the index
+    /// of its event, and where the text goes on after what it made.
+    pub ends: Vec<(usize, Cursor)>,
+    /// Where the title markers of the resource tried last are.
+    pub quotes: Vec<usize>,
 }
 
 /// A bracket whose `]` matched nothing.
@@ -360,6 +827,12 @@ impl Definitions {
 pub struct Tokenizer<'a> {
     /// Jump between line endings.
     column_start: Vec<(usize, usize)>,
+    /// What each line is to its containers, as the document told when it
+    /// fed the line ([`Tokenizer::lazy`], [`Tokenizer::pierce`],
+    /// [`Tokenizer::closing`], and the containers of [`Tokenizer::ahead`]),
+    /// by its offset from the first line: an attempt that reverts to a
+    /// line is at what that line is again.
+    line_marks: Vec<Option<LineMarks>>,
     // First line where this tokenizer starts.
     first_line: usize,
     /// Current point after the last line ending (excluding jump).
@@ -399,10 +872,68 @@ pub struct Tokenizer<'a> {
     pub definitions: Definitions,
     /// Semantic definitions probed (hits and misses) by this tokenizer.
     pub probed_defs: Vec<DefKey>,
+    /// The definition last asked for, until what is read turns on it.
+    asked: Option<DefKey>,
     /// Custom inline tokens matched during this tokenizer pass.
     pub custom_tokens: Vec<(usize, usize, String, bool)>,
     /// Bytes rolled back by failed attempts.
     pub failed_bytes: usize,
+    /// Furthest byte offset a lookahead of this tokenizer inspected. Not
+    /// rolled back with a failed attempt: what was read was read.
+    pub seen: usize,
+    /// How far the text was asked what a line is ([`ParseState::line_end`],
+    /// [`ParseState::row`]): what was read turns on the bytes up to there,
+    /// and none of them was needed in the window.
+    pub far: usize,
+    /// Count of definition lookups this tokenizer made.
+    pub lookups: usize,
+    /// Markers that are text in bytes the text has not come to, by where
+    /// they start: where they end and the name that tells what they could
+    /// have been. The data construct reads each as an event of that name.
+    pub marks: BTreeMap<usize, (usize, Name)>,
+    /// The construct tried last, at the furthest start, that did not form.
+    pub missed: Option<Missed>,
+    /// The loose ends of the text read so far.
+    pub ends: SpanEnds,
+    /// Set by a construct whose `State::Nok` is passed on now: the input
+    /// ended where it could still form. Else a byte refused it.
+    miss: Option<Miss>,
+    /// What the construct that the end of the input stopped scans for,
+    /// when it reads each other byte as it is: none when what stopped
+    /// could turn on each byte after.
+    awaits: u64,
+    /// Where each outermost construct starts that a scan stopped in, and
+    /// what the scan is for.
+    pub stops: Vec<(usize, u64)>,
+    /// Where each outermost construct starts whose scan the text after
+    /// refuses: it does not go on from `seam`, nor at the end of the input.
+    pub bars: Vec<usize>,
+    /// Where the text after starts, when it is fed too.
+    pub seam: usize,
+    /// What the text starts in, and what it ends in.
+    pub lex: (LexMode, LexMode),
+    /// Where the opener of raw text starts that the text after is known
+    /// to close: the raw text goes on to the end of the input.
+    pub opens: Option<usize>,
+    /// Where the raw text starts that goes on from the text before, and
+    /// where the raw text starts that goes on in the text after.
+    pub shares: (Option<usize>, Option<usize>),
+    /// The runs of attention markers in no construct of the text, as they
+    /// are written, and how much whitespace the text has: set where the
+    /// text has such a run.
+    pub lots: Vec<Lot>,
+    pub spaces: Option<usize>,
+    /// How those runs pair, where the text around tells: runs of it pair
+    /// with runs of this text.
+    pub ties: Option<Vec<Pair>>,
+    /// How much events at the start of the text enter nodes that the text
+    /// before opened, and how much at its end exit nodes that the text
+    /// after closes: they hold no bytes, and the text is between them.
+    pub halves: (usize, usize),
+    /// The brackets of the text and those of the text around it.
+    pub brackets: Brackets,
+    /// Where each `]` is that found no start, of the text or before it.
+    pub lone: BTreeSet<usize>,
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -427,6 +958,9 @@ pub struct Tokenizer<'a> {
     ///
     /// Used when tokenizing [document content][crate::construct::document].
     pub term: Option<usize>,
+    /// Whether the first row of a table in the events goes on a row before
+    /// them, after a pipe of it: the document of a tile that starts there.
+    pub resumed: bool,
     /// An index a construct's check or failed attempt leaves for the attempt
     /// after it: where the check found its construct ends, or what the
     /// attempt read.
@@ -436,11 +970,18 @@ pub struct Tokenizer<'a> {
     pub cell: bool,
     /// Multi-line flow construct open across line or tile borders.
     pub flow: FlowState,
+    /// Whether the content at the end of the tile goes on after it: its
+    /// last line ending is in it, as the line endings before are.
+    pub runs_on: bool,
+    /// Whether the text goes on before where it starts here, and after
+    /// where it ends here: a tile was cut in its line there, so that end
+    /// of it is no end of its line.
+    pub seams: (bool, bool),
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
     /// a stretch once, not once per start in it.
-    barren: BTreeMap<u16, (usize, usize)>,
+    barren: BTreeMap<u16, (usize, usize, Miss)>,
     /// Where the scan of the construct that uses `barren` started.
     scan: usize,
     /// The last run of spaces and tabs [`Tokenizer::blank`][] read: where
@@ -461,6 +1002,7 @@ impl<'a> Tokenizer<'a> {
             current: None,
             // To do: reserve size when feeding?
             column_start: vec![],
+            line_marks: vec![],
             first_line: point.line,
             line_start: point.clone(),
             consumed: true,
@@ -471,11 +1013,33 @@ impl<'a> Tokenizer<'a> {
             parse_state,
             document: Document::default(),
             ahead: Ahead::default(),
+            resumed: false,
             labels: Labels::default(),
             definitions: Definitions::default(),
             probed_defs: vec![],
+            asked: None,
             custom_tokens: vec![],
             failed_bytes: 0,
+            seen: 0,
+            far: 0,
+            lookups: 0,
+            marks: BTreeMap::new(),
+            missed: None,
+            ends: SpanEnds::default(),
+            miss: None,
+            awaits: 0,
+            stops: Vec::new(),
+            bars: Vec::new(),
+            seam: usize::MAX,
+            lex: (LexMode::Text, LexMode::Text),
+            opens: None,
+            shares: (None, None),
+            lots: Vec::new(),
+            spaces: None,
+            ties: None,
+            halves: (0, 0),
+            brackets: Brackets::default(),
+            lone: BTreeSet::new(),
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -491,6 +1055,8 @@ impl<'a> Tokenizer<'a> {
             mark: 0,
             cell: false,
             flow: FlowState::Idle,
+            runs_on: false,
+            seams: (false, false),
             resolvers: vec![],
         }
     }
@@ -512,11 +1078,30 @@ impl<'a> Tokenizer<'a> {
     }
 
     pub fn probe_link(&mut self, normalized: &str) -> bool {
-        let key = DefKey::LinkRef(normalized.to_string());
-        if !self.probed_defs.contains(&key) {
-            self.probed_defs.push(key);
+        let found = self.ask_link(Some(normalized));
+        self.keep_asked();
+        found
+    }
+
+    /// Whether `normalized` names a link definition, where what is read
+    /// may not turn on it: the content is one that asked only once
+    /// [`Tokenizer::keep_asked`] says the answer was used. `None` asks for
+    /// nothing, and forgets what was asked before.
+    pub fn ask_link(&mut self, normalized: Option<&str>) -> bool {
+        self.asked = normalized.map(|label| DefKey::LinkRef(label.to_string()));
+        normalized.is_some_and(|label| {
+            self.lookups += 1;
+            self.parse_state.check_link(label)
+        })
+    }
+
+    /// What is read turned on the answer to the last [`Tokenizer::ask_link`].
+    pub fn keep_asked(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            if !self.probed_defs.contains(&asked) {
+                self.probed_defs.push(asked);
+            }
         }
-        self.parse_state.check_link(normalized)
     }
 
     pub fn probe_note(&mut self, normalized: &str) -> bool {
@@ -524,16 +1109,282 @@ impl<'a> Tokenizer<'a> {
         if !self.probed_defs.contains(&key) {
             self.probed_defs.push(key);
         }
+        self.lookups += 1;
         self.parse_state.check_note(normalized)
     }
 
+    /// Record that a lookahead inspected the input up to `end_offset`.
+    pub fn note_seen(&mut self, end_offset: usize) {
+        self.seen = self.seen.max(end_offset);
+    }
+
+    /// Record that what a line is was asked of the text up to `end`.
+    pub fn note_far(&mut self, end: usize) {
+        self.far = self.far.max(end);
+    }
+
+    /// How far what this tokenizer or the flow tokenizer it owns read
+    /// turns on the text: what it inspected, and what it asked.
+    pub fn reach_end(&self) -> usize {
+        let own = self.seen.max(self.far);
+        self.document
+            .child
+            .as_ref()
+            .map_or(own, |child| own.max(child.seen).max(child.far))
+    }
+
+    /// Furthest offset this tokenizer or the flow tokenizer it owns inspected.
+    pub fn seen_end(&self) -> usize {
+        self.document
+            .child
+            .as_ref()
+            .map_or(self.seen, |child| self.seen.max(child.seen))
+    }
+
     /// Start a scan for `key` here: whether it finds none, as a scan for it
-    /// from here or earlier that stopped past here did.
+    /// from here or earlier that stopped past here did. The `State::Nok`
+    /// returned for it then misses as that scan did.
     pub fn scan(&mut self, key: u16) -> bool {
         self.scan = self.point.index;
-        self.barren
+        let known = self
+            .barren
             .get(&key)
-            .is_some_and(|(from, to)| *from <= self.point.index && self.point.index < *to)
+            .filter(|(from, to, _)| *from <= self.point.index && self.point.index < *to)
+            .map(|(_, _, miss)| *miss);
+        if let Some(miss) = known {
+            self.miss = Some(miss);
+        }
+        known.is_some()
+    }
+
+    /// Record that the bytes `start..end`, which the text has not come
+    /// to, are a marker that is text.
+    pub fn mark(&mut self, start: usize, end: usize, name: Name) {
+        if start < end {
+            self.marks.insert(start, (end, name));
+        }
+    }
+
+    /// The marker that is text and starts here: where it ends and its
+    /// name. One a construct recorded stands before the one the construct
+    /// tried last here tells; markers before here are of text that was
+    /// read otherwise, and are let go.
+    pub fn marker_here(&mut self) -> Option<(usize, Name)> {
+        let at = self.point.index;
+        while self
+            .marks
+            .first_key_value()
+            .is_some_and(|(start, _)| *start < at)
+        {
+            self.marks.pop_first();
+        }
+        // A marker is punctuation: a construct that starts at a letter
+        // (a literal autolink) and does not form leaves the letter.
+        let mark = self.parse_state.bytes[at].is_ascii_punctuation();
+        let tried = self.missed.filter(|missed| mark && missed.start == at);
+        let found = self
+            .marks
+            .remove(&at)
+            .or_else(|| tried.map(|missed| missed.marker()));
+        // What the end of the text stopped is a loose end of it: code
+        // waits for a run of its size, and nothing else refuses it; what
+        // else was stopped reads on, but for what scans, which waits for
+        // what it scans for alone. A `]` with no start could close.
+        match found {
+            Some((_, Name::MarkerUnclosed)) if tried.is_none_or(|missed| !missed.scans) => {
+                let ticks = self.parse_state.bytes[at..]
+                    .iter()
+                    .take_while(|byte| **byte == b'`')
+                    .count();
+                self.ends.offers |= if ticks > 0 {
+                    SpanEnds::ticks(ticks)
+                } else {
+                    SpanEnds::waits(self.parse_state.bytes[at])
+                };
+            }
+            Some((_, Name::MarkerUnmatched)) => self.ends.shows |= SpanEnds::LABEL,
+            _ => {}
+        }
+        found
+    }
+
+    /// Whether a recorded marker starts here.
+    pub fn marked_here(&self) -> bool {
+        self.marks.contains_key(&self.point.index)
+    }
+
+    /// The opener of the construct that is tried is whole, and ends here:
+    /// when the construct does not form, it is a marker that is text.
+    pub fn opened(&mut self) {
+        let end = self.point.index;
+        if let Some(attempt) = self
+            .attempts
+            .iter_mut()
+            .rev()
+            .find(|attempt| attempt.spot.is_some())
+        {
+            attempt.opener = Some(end);
+        }
+    }
+
+    /// The opener of the construct that is tried, and that started at
+    /// `start`, is whole and ends at `end`. A construct that is a part of
+    /// another, with no attempt of its own, is not what is tried: its
+    /// opener is none.
+    pub fn opened_as(&mut self, start: usize, end: usize) {
+        if let Some(attempt) = self
+            .attempts
+            .iter_mut()
+            .rev()
+            .find(|attempt| attempt.spot.is_some())
+        {
+            if attempt
+                .spot
+                .as_ref()
+                .is_some_and(|spot| spot.point.index == start)
+            {
+                attempt.opener = Some(end);
+            }
+        }
+    }
+
+    /// The input ended where the construct that is tried could still
+    /// form: the `State::Nok` to return for it.
+    pub fn exhaust(&mut self) -> State {
+        if self.barred() {
+            self.refuse();
+        } else {
+            self.miss = Some(Miss::Exhausted);
+        }
+        State::Nok
+    }
+
+    /// The input ended in a construct that scans for `sort` and reads
+    /// each other byte as it is: the `State::Nok` to return for it. Text
+    /// after that shows none of `sort` leaves it as it is.
+    pub fn exhaust_in(&mut self, sort: u64) -> State {
+        let state = self.exhaust();
+        if self.exhausted() {
+            self.awaits = sort;
+        }
+        state
+    }
+
+    /// The raw text `name` that is open reaches the end of the input.
+    /// Whether it goes on in the text after, which it does in `mode`: it
+    /// went on from the text before, or the text after is known to close
+    /// its opener.
+    pub fn share(&mut self, name: Name, mode: LexMode) -> bool {
+        let start = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.kind == Kind::Enter && event.name == name)
+            .map(|event| event.point.index);
+        if start.is_none() || (start != self.shares.0 && start != self.opens) {
+            return false;
+        }
+        self.shares.1 = start;
+        self.lex.1 = mode;
+        true
+    }
+
+    /// Where the outermost construct that is tried starts.
+    pub fn outer(&self) -> Option<usize> {
+        self.attempts
+            .iter()
+            .find_map(|attempt| attempt.spot.as_ref())
+            .map(|spot| spot.point.index)
+    }
+
+    /// Whether the scan of the construct that is tried is refused here:
+    /// the text after the seam is known to refuse it.
+    pub fn barred(&self) -> bool {
+        !self.bars.is_empty()
+            && (self.current.is_none() || self.point.index >= self.seam)
+            && self.outer().is_some_and(|start| self.bars.contains(&start))
+    }
+
+    /// The `State::Nok` of a construct at a byte it does not go on from:
+    /// where that is the end of the input, the construct could still form.
+    /// A construct that the end itself refuses returns `State::Nok`.
+    pub fn stop(&mut self) -> State {
+        if self.current.is_none() || self.barred() {
+            self.exhaust()
+        } else {
+            State::Nok
+        }
+    }
+
+    /// Whether the `State::Nok` that ended a run is of a construct that
+    /// the end of the input stopped: more input could form it.
+    pub fn exhausted(&self) -> bool {
+        self.miss == Some(Miss::Exhausted)
+    }
+
+    /// The `State::Nok` returned now is final: more input does not form
+    /// what was tried, though a part of it ran out of input.
+    pub fn refuse(&mut self) {
+        self.miss = Some(Miss::Refused {
+            at: self.point.index.saturating_sub(1),
+        });
+        self.awaits = 0;
+    }
+
+    /// Record the attempt from `spot` that is undone, when it read a
+    /// byte: where its opener ends, and whether it could still have
+    /// formed. Of the attempts at one start, one that the end of the input
+    /// stopped after its opener stands, and of those the widest opener.
+    fn miss_from(&mut self, spot: &Spot, opener: Option<usize>) {
+        let start = spot.point.index;
+        if self.point.index <= start {
+            return;
+        }
+        let miss = self.miss.unwrap_or(Miss::Refused {
+            at: self.point.index,
+        });
+        // What the end of the text stopped is a loose end, whatever it is
+        // read as here: it waits for what ends the construct that it is a
+        // part of, the outermost one that is tried.
+        // What scans waits for what it scans for alone, and is asked of
+        // the text after; what else stopped is read with that text.
+        if miss == Miss::Exhausted {
+            let outer = self.outer().unwrap_or(start);
+            if self.awaits == 0 {
+                self.ends.offers |= SpanEnds::waits(self.parse_state.bytes[outer]);
+            } else {
+                self.ends.offers |= self.awaits;
+                // The text is read forward: a start that is known is the
+                // last one.
+                debug_assert!(
+                    self.stops.last().is_none_or(|(start, _)| *start <= outer),
+                    "expected stops in the order of the text"
+                );
+                if self.stops.last().is_none_or(|(start, _)| *start != outer) {
+                    self.stops.push((outer, self.awaits));
+                }
+            }
+        }
+        let new = Missed {
+            start,
+            opener,
+            miss,
+            scans: miss == Miss::Exhausted && self.awaits != 0,
+        };
+        // An unclosed opener stands before a literal one, that before no
+        // opener, and of two alike the wider.
+        let rank = |missed: &Missed| match (missed.opener, missed.miss) {
+            (Some(end), Miss::Exhausted) => (2, end),
+            (Some(end), Miss::Refused { .. }) => (1, end),
+            (None, _) => (0, 0),
+        };
+        if self
+            .missed
+            .is_some_and(|known| known.start == start && rank(&known) >= rank(&new))
+        {
+            return;
+        }
+        self.missed = Some(new);
     }
 
     /// Whether the rest of the line is blank: spaces and tabs, then a line
@@ -563,20 +1414,28 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// After a state returned `state`: what goes on does not miss.
+    fn settle(&mut self, state: &State) {
+        if matches!(state, State::Next(_) | State::Redo(_)) {
+            self.miss = None;
+            self.awaits = 0;
+        }
+    }
+
     /// Whether a check is open, so that what is read now is undone.
     pub fn tentative(&self) -> bool {
         self.checks > 0
     }
 
     /// The scan for `key` found none, here: a scan for it from where it
-    /// started up to here finds none too.
-    pub fn barren(&mut self, key: u16) {
+    /// started up to here finds none too, for the same reason.
+    pub fn barren(&mut self, key: u16, miss: Miss) {
         let to = self.point.index;
         let from = match self.barren.get(&key) {
-            Some((from, end)) if *end == to => (*from).min(self.scan),
+            Some((from, end, _)) if *end == to => (*from).min(self.scan),
             _ => self.scan,
         };
-        self.barren.insert(key, (from, to));
+        self.barren.insert(key, (from, to, miss));
     }
 
     /// Register a resolver.
@@ -591,6 +1450,7 @@ impl<'a> Tokenizer<'a> {
         matches!(
             self.labels.starts.last(),
             Some(start) if start.kind == LabelKind::Note
+                && start.outer.is_none()
                 && self.events[start.start.1].point.index == self.point.index
         )
     }
@@ -622,6 +1482,7 @@ impl<'a> Tokenizer<'a> {
 
         let at = point.line - self.first_line;
         self.line_set(at, (point.index, point.vs));
+        self.marks_set(at);
 
         // A tokenizer first fed at a later line moves to it.
         if self.point.line < point.line {
@@ -643,6 +1504,60 @@ impl<'a> Tokenizer<'a> {
         } else {
             self.column_start.resize(at, (0, 0));
             self.column_start.push(info);
+        }
+    }
+
+    /// Keep what the line `at` lines after the first is to its containers:
+    /// what the tokenizer holds now.
+    fn marks_set(&mut self, at: usize) {
+        if at >= self.line_marks.len() {
+            self.line_marks.resize(at + 1, None);
+        }
+        // Lines in the same containers share them.
+        let stack = at
+            .checked_sub(1)
+            .and_then(|before| self.line_marks[before].as_ref())
+            .or(self.line_marks[at].as_ref())
+            .filter(|marks| marks.stack[..] == self.ahead.stack[..])
+            .map_or_else(
+                || Rc::from(&self.ahead.stack[..]),
+                |marks| Rc::clone(&marks.stack),
+            );
+        self.line_marks[at] = Some(LineMarks {
+            lazy: self.lazy,
+            pierce: self.pierce,
+            closing: self.closing,
+            count: self.ahead.count,
+            stack,
+        });
+    }
+
+    /// Keep what the line that the tokenizer is at is to its containers,
+    /// after a change to it.
+    pub fn mark_line(&mut self) {
+        self.marks_set(self.point.line - self.first_line);
+    }
+
+    /// Whether `line` opens a container, as the document told.
+    pub fn pierced(&self, line: usize) -> bool {
+        line.checked_sub(self.first_line)
+            .and_then(|at| self.line_marks.get(at))
+            .is_some_and(|marks| marks.as_ref().is_some_and(|marks| marks.pierce))
+    }
+
+    /// Hold what the line that the tokenizer is at is to its containers,
+    /// when that was told.
+    fn marks_load(&mut self) {
+        let at = self.point.line - self.first_line;
+        if let Some(Some(marks)) = self.line_marks.get(at) {
+            self.lazy = marks.lazy;
+            self.pierce = marks.pierce;
+            self.closing = marks.closing;
+            self.ahead.count = marks.count;
+            if self.ahead.stack[..] != marks.stack[..] {
+                self.ahead.stack.clear();
+                self.ahead.stack.extend_from_slice(&marks.stack);
+            }
         }
     }
 
@@ -704,6 +1619,7 @@ impl<'a> Tokenizer<'a> {
                     }
 
                     self.line_start = self.point.clone();
+                    self.marks_load();
 
                     self.account_for_potential_skip();
                 } else if !continues(byte) {
@@ -741,7 +1657,7 @@ impl<'a> Tokenizer<'a> {
         let mut point = self.point.clone();
 
         debug_assert!(
-            current == Name::CodeFenced
+            matches!(current, Name::CodeFenced | Name::FormulaFlow)
                 || current != previous.name
                 || previous.point.index != point.index
                 || previous.point.vs != point.vs,
@@ -791,6 +1707,7 @@ impl<'a> Tokenizer<'a> {
         self.current = previous.current;
         self.point = previous.point;
         self.line_start = previous.line_start;
+        self.marks_load();
         debug_assert!(
             self.events.len() >= previous.events_len,
             "expected to restore less events than before"
@@ -814,6 +1731,7 @@ impl<'a> Tokenizer<'a> {
         let attempt = Attempt {
             kind: AttemptKind::Check,
             spot,
+            opener: None,
             ok,
             nok,
         };
@@ -836,6 +1754,7 @@ impl<'a> Tokenizer<'a> {
         let attempt = Attempt {
             kind: AttemptKind::Attempt,
             spot,
+            opener: None,
             ok,
             nok,
         };
@@ -858,12 +1777,14 @@ impl<'a> Tokenizer<'a> {
         let mut value = Subresult {
             done: false,
             definitions: core::mem::take(&mut self.definitions),
+            unsettled: false,
         };
         let resolvers = self.resolvers.split_off(0);
         let mut index = 0;
         while index < resolvers.len() {
             if let Some(mut result) = call_resolve(self, resolvers[index]) {
                 value.definitions.append(&mut result.definitions);
+                value.unsettled |= result.unsettled;
             }
             index += 1;
         }
@@ -884,6 +1805,7 @@ impl<'a> Tokenizer<'a> {
             Subresult {
                 done: false,
                 definitions: core::mem::take(&mut self.definitions),
+                unsettled: false,
             }
         }
     }
@@ -960,6 +1882,7 @@ fn push_steps(
                             if attempt.kind == AttemptKind::Attempt && state == State::Nok {
                                 tokenizer.failed_bytes +=
                                     tokenizer.point.index.saturating_sub(spot.point.index);
+                                tokenizer.miss_from(&spot, attempt.opener);
                             }
                             tokenizer.free(spot);
                         }
@@ -1001,10 +1924,12 @@ fn push_steps(
 
                     tokenizer.expect(byte);
                     state = call(tokenizer, name);
+                    tokenizer.settle(&state);
                 }
             }
             State::Redo(name) => {
                 state = call(tokenizer, name);
+                tokenizer.settle(&state);
             }
         }
     }

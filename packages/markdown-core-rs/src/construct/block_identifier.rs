@@ -25,6 +25,8 @@
 //! ## Tokens
 //!
 //! * [`BlockIdentifier`][Name::BlockIdentifier]
+//! * [`BlockIdentifierMarker`][Name::BlockIdentifierMarker]
+//! * [`BlockIdentifierValue`][Name::BlockIdentifierValue]
 //! * [`BlockIdentifierLine`][Name::BlockIdentifierLine]
 //! * [`BlockIdentifierTail`][Name::BlockIdentifierTail]
 //!
@@ -184,6 +186,7 @@ pub fn tail(tokenizer: &mut Tokenizer) {
     };
     let old = tokenizer.events.split_off(from);
     let mut rest = &old[..];
+    let mut tails = Vec::new();
     if keep > 0 {
         let cut = advance(bytes, &old[0].point, cut_index);
         let mut enter = old[0].clone();
@@ -195,77 +198,101 @@ pub fn tail(tokenizer: &mut Tokenizer) {
         tokenizer.events.push(enter);
         tokenizer.events.push(exit);
         if cut.index < old[1].point.index {
-            tokenizer.events.push(dormant(Kind::Enter, cut));
-            tokenizer
-                .events
-                .push(dormant(Kind::Exit, old[1].point.clone()));
+            tails.push((cut, old[1].point.clone()));
         }
         rest = &old[2..];
     }
-    for event in rest {
-        tokenizer
-            .events
-            .push(dormant(event.kind.clone(), event.point.clone()));
+    for pair in rest.chunks(2) {
+        debug_assert!(
+            pair[0].kind == Kind::Enter && pair[1].kind == Kind::Exit,
+            "expected the leaves of a paragraph"
+        );
+        tails.push((pair[0].point.clone(), pair[1].point.clone()));
     }
-    tokenizer.events.push(Event {
-        kind: Kind::Enter,
-        name: Name::BlockIdentifier,
-        point: start,
-        link: None,
-    });
-    tokenizer.events.push(Event {
-        kind: Kind::Exit,
-        name: Name::BlockIdentifier,
-        point: end,
-        link: None,
-    });
-}
-
-/// An event of the tail of a paragraph after its identifier is cut.
-fn dormant(kind: Kind, point: Point) -> Event {
-    Event {
-        kind,
-        name: Name::BlockIdentifierTail,
-        point,
-        link: None,
+    // The tail around the identifier is whitespace: each stretch of it is
+    // an event, and the identifier is one between them, around its markers
+    // and its value.
+    let open = advance(bytes, &start, start.index + 1);
+    let close = advance(bytes, &open, end.index - 1);
+    let mut push = |kind, name, point: &Point| {
+        tokenizer.events.push(Event {
+            kind,
+            name,
+            point: point.clone(),
+            link: None,
+        });
+    };
+    for (from, to) in tails {
+        let holds = from.index <= start.index && end.index <= to.index;
+        let spaces = if holds {
+            [(&from, &start), (&end, &to)]
+        } else {
+            [(&from, &to), (&to, &to)]
+        };
+        for (at, (from, to)) in spaces.into_iter().enumerate() {
+            if at == 1 && holds {
+                push(Kind::Enter, Name::BlockIdentifier, &start);
+                for (name, from, to) in [
+                    (Name::BlockIdentifierMarker, &start, &open),
+                    (Name::BlockIdentifierValue, &open, &close),
+                    (Name::BlockIdentifierMarker, &close, &end),
+                ] {
+                    push(Kind::Enter, name, from);
+                    push(Kind::Exit, name, to);
+                }
+                push(Kind::Exit, Name::BlockIdentifier, &end);
+            }
+            if from.index < to.index {
+                push(Kind::Enter, Name::BlockIdentifierTail, from);
+                push(Kind::Exit, Name::BlockIdentifierTail, to);
+            }
+        }
     }
 }
 
 /// Give the paragraph from `enter` to `exit` its identifier back, as data:
 /// a setext heading has no identifier.
 pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
-    let mut last: Option<usize> = None;
+    // The data before: where it enters and where it exits.
+    let mut last: Option<(usize, usize)> = None;
     let mut index = enter + 1;
     while index < exit {
         let name = tokenizer.events[index].name;
-        if name == Name::BlockIdentifier {
-            tokenizer.map.add(index, 2, vec![]);
-            index += 2;
+        if tokenizer.events[index].kind == Kind::Exit {
+            index += 1;
             continue;
         }
+        // The identifier is a stretch of the tail as the others are: its
+        // markers and its value are no events.
+        let close = if name == Name::BlockIdentifier {
+            tokenizer.map.add(index + 1, 6, vec![]);
+            index + 7
+        } else {
+            index + 1
+        };
+        let tail = matches!(name, Name::BlockIdentifier | Name::BlockIdentifierTail);
         // A tail right after the data it was cut from joins it again.
-        let touches = name == Name::BlockIdentifierTail
-            && tokenizer.events[index].kind == Kind::Enter
-            && matches!(last, Some(previous) if tokenizer.events[previous + 1].point.index
+        let touches = tail
+            && matches!(last, Some((_, previous)) if tokenizer.events[previous].point.index
                 == tokenizer.events[index].point.index);
-        if let (true, Some(previous)) = (touches, last) {
-            tokenizer.events[previous + 1].point = tokenizer.events[index + 1].point.clone();
-            tokenizer.map.add(index, 2, vec![]);
-            index += 2;
+        if let (true, Some((_, previous))) = (touches, last) {
+            tokenizer.events[previous].point = tokenizer.events[close].point.clone();
+            tokenizer.map.add(index, 1, vec![]);
+            tokenizer.map.add(close, 1, vec![]);
+            index = close + 1;
             continue;
         }
-        if name == Name::BlockIdentifierTail {
+        if tail {
             tokenizer.events[index].name = Name::Data;
-            tokenizer.events[index + 1].name = Name::Data;
+            tokenizer.events[close].name = Name::Data;
             tokenizer.events[index].link = Some(Link {
-                previous: last,
+                previous: None,
                 next: None,
                 content: Content::Text,
             });
         }
-        if tokenizer.events[index].name == Name::Data && tokenizer.events[index].kind == Kind::Enter
-        {
-            if let Some(previous) = last {
+        if tokenizer.events[index].name == Name::Data {
+            if let Some((previous, _)) = last {
                 if let Some(link) = tokenizer.events[previous].link.as_mut() {
                     link.next = Some(index);
                 }
@@ -273,9 +300,9 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
                     link.previous = Some(previous);
                 }
             }
-            last = Some(index);
+            last = Some((index, close));
         }
-        index += 1;
+        index = close + 1;
     }
 }
 
@@ -290,10 +317,9 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
 fn start(tokenizer: &mut Tokenizer) -> State {
     // A line in a paragraph is the paragraph’s, one after a table row the
     // table’s, and one a body marker is near may be a term.
-    if tokenizer.interrupt
-        || table::open(tokenizer)
-        || definition_term::near(tokenizer.parse_state.bytes, tokenizer.point.index)
-    {
+    let (near, _, reach) = definition_term::near(tokenizer.parse_state, tokenizer.point.index);
+    tokenizer.note_far(reach);
+    if tokenizer.interrupt || table::open(tokenizer) || near {
         return State::Nok;
     }
     tokenizer.enter(Name::BlockIdentifierLine);
@@ -317,7 +343,9 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 fn before(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'#') {
         tokenizer.enter(Name::BlockIdentifier);
+        tokenizer.enter(Name::BlockIdentifierMarker);
         tokenizer.consume();
+        tokenizer.exit(Name::BlockIdentifierMarker);
         State::Next(StateName::BlockIdentifier(Step::Inside { size: 0 }))
     } else {
         State::Nok
@@ -333,11 +361,17 @@ fn before(tokenizer: &mut Tokenizer) -> State {
 fn inside(tokenizer: &mut Tokenizer, size: usize) -> State {
     match tokenizer.current {
         Some(byte) if inner(byte) => {
+            if size == 0 {
+                tokenizer.enter(Name::BlockIdentifierValue);
+            }
             tokenizer.consume();
             State::Next(StateName::BlockIdentifier(Step::Inside { size: size + 1 }))
         }
         Some(b'#') if size > 0 => {
+            tokenizer.exit(Name::BlockIdentifierValue);
+            tokenizer.enter(Name::BlockIdentifierMarker);
             tokenizer.consume();
+            tokenizer.exit(Name::BlockIdentifierMarker);
             State::Next(StateName::BlockIdentifier(Step::Close))
         }
         _ => State::Nok,
@@ -370,8 +404,9 @@ fn close(tokenizer: &mut Tokenizer) -> State {
 ///        ^
 /// ```
 fn after(tokenizer: &mut Tokenizer) -> State {
+    let at_end = tokenizer.current.is_none() && end(tokenizer);
     match tokenizer.current {
-        None if end(tokenizer) => State::Redo(StateName::BlockIdentifier(Step::Done)),
+        None if at_end => State::Redo(StateName::BlockIdentifier(Step::Done)),
         Some(b'\n') => {
             // Until the line after says, the line may be a paragraph's: what
             // starts there is read as if it interrupts one (`#b#` over `-`
@@ -398,11 +433,12 @@ fn after(tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn follow(tokenizer: &mut Tokenizer) -> State {
+    let at_end = !tokenizer.pierce && tokenizer.current.is_none() && end(tokenizer);
     match tokenizer.current {
         // A line that opens a container is content that follows, even when
         // the input ends in it.
         _ if tokenizer.pierce => State::Nok,
-        None if end(tokenizer) => State::Ok,
+        None if at_end => State::Ok,
         // The end of a container, at a line that closes it or holds no
         // more of it, is content that follows, and so is a line of other
         // containers.
@@ -423,12 +459,11 @@ fn follow(tokenizer: &mut Tokenizer) -> State {
 /// Whether the cursor is at the end of the input, which may stand for the
 /// blank line after an identifier line, rather than at the end of its
 /// container.
-fn end(tokenizer: &Tokenizer) -> bool {
+fn end(tokenizer: &mut Tokenizer) -> bool {
     let at_end = tokenizer.point.index >= tokenizer.parse_state.bytes.len();
     if at_end {
-        tokenizer
-            .parse_state
-            .note_seen(tokenizer.parse_state.bytes.len());
+        let len = tokenizer.parse_state.bytes.len();
+        tokenizer.note_seen(len);
     }
     at_end
 }

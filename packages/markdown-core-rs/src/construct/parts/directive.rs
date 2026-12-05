@@ -106,7 +106,7 @@ fn label_start(tokenizer: &mut Tokenizer, line: bool) -> State {
 /// ```
 fn label_before(tokenizer: &mut Tokenizer, depth: usize, connect: bool, line: bool) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => tokenizer.stop(),
         Some(b']') if depth == 0 => State::Redo(StateName::Directive(Step::LabelClose)),
         _ => {
             tokenizer.enter_link(
@@ -134,8 +134,8 @@ fn label_before(tokenizer: &mut Tokenizer, depth: usize, connect: bool, line: bo
 /// ```
 fn label_inside(tokenizer: &mut Tokenizer, depth: usize, line: bool) -> State {
     match tokenizer.current {
-        None => State::Nok,
-        Some(b'\n') if line => State::Nok,
+        None => tokenizer.stop(),
+        Some(b'\n') if line => tokenizer.stop(),
         Some(b']') if depth == 0 => {
             tokenizer.exit(Name::DirectiveLabelText);
             State::Redo(StateName::Directive(Step::LabelClose))
@@ -149,7 +149,7 @@ fn label_inside(tokenizer: &mut Tokenizer, depth: usize, line: bool) -> State {
                 line,
             }))
         }
-        Some(b'[') if depth == LABEL_DEPTH_MAX => State::Nok,
+        Some(b'[') if depth == LABEL_DEPTH_MAX => tokenizer.stop(),
         Some(byte) => {
             tokenizer.consume();
             State::Next(StateName::Directive(match byte {
@@ -266,7 +266,7 @@ fn block_eol(tokenizer: &mut Tokenizer) -> State {
     if matches!(tokenizer.current, None | Some(b'\n')) {
         State::Ok
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 

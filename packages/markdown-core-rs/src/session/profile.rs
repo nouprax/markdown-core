@@ -2,6 +2,7 @@
 //! and custom rule registration.
 
 use crate::ast::Bounds;
+pub use crate::session::features::{Base, Feature};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -74,61 +75,6 @@ pub enum Phase {
     PostText,
 }
 
-/// Optional dialect extensions grouped by atomic feature identity.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Feature {
-    Tables,
-    Strikethrough,
-    TaskList,
-    AutolinkLiteral,
-    Footnotes,
-    InlineNotes,
-    CrossLinks,
-    Callouts,
-    Comments,
-    Marks,
-    Insertions,
-    Superscripts,
-    Subscripts,
-    Spans,
-    Attributes,
-    BlockIdentifiers,
-    Properties,
-    Formulas,
-    Directives,
-    DefinitionLists,
-    Citations,
-    Topics,
-}
-
-impl Feature {
-    /// Every optional dialect feature enabled in the canonical Markdown Core profile.
-    pub const ALL: [Self; 22] = [
-        Self::Tables,
-        Self::Strikethrough,
-        Self::TaskList,
-        Self::AutolinkLiteral,
-        Self::Footnotes,
-        Self::InlineNotes,
-        Self::CrossLinks,
-        Self::Callouts,
-        Self::Comments,
-        Self::Marks,
-        Self::Insertions,
-        Self::Superscripts,
-        Self::Subscripts,
-        Self::Spans,
-        Self::Attributes,
-        Self::BlockIdentifiers,
-        Self::Properties,
-        Self::Formulas,
-        Self::Directives,
-        Self::DefinitionLists,
-        Self::Citations,
-        Self::Topics,
-    ];
-}
-
 /// Enabled feature mask of a [`DialectProfile`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct FeatureSet {
@@ -163,6 +109,116 @@ impl FeatureSet {
     /// Disable `feature`.
     pub fn remove(&mut self, feature: Feature) {
         self.enabled.remove(&feature);
+    }
+
+    /// No feature.
+    pub fn none() -> Self {
+        Self::commonmark()
+    }
+
+    /// The features of `base`.
+    pub fn of(base: Base) -> Self {
+        match base {
+            Base::Core => Self::core(),
+            Base::CommonMark => Self::commonmark(),
+        }
+    }
+
+    /// The enabled features, in the order of their codes.
+    pub fn iter(&self) -> impl Iterator<Item = Feature> + '_ {
+        self.enabled.iter().copied()
+    }
+}
+
+impl FromIterator<Feature> for FeatureSet {
+    fn from_iter<T: IntoIterator<Item = Feature>>(features: T) -> Self {
+        Self {
+            enabled: features.into_iter().collect(),
+        }
+    }
+}
+
+/// A profile as a host names it: a base, and the features to add to it and
+/// to take from it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileChoice {
+    pub base: Base,
+    /// Added to the base.
+    pub enable: FeatureSet,
+    /// Removed from the base.
+    pub disable: FeatureSet,
+}
+
+impl ProfileChoice {
+    /// `base` as it is.
+    pub fn of(base: Base) -> Self {
+        Self {
+            base,
+            enable: FeatureSet::none(),
+            disable: FeatureSet::none(),
+        }
+    }
+
+    /// The choice read from the codes of a base and of two feature lists.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::UnknownBase`] or [`ProfileError::UnknownFeature`]
+    /// for a code that names none.
+    pub fn from_codes(base: u8, enable: &[u16], disable: &[u16]) -> Result<Self, ProfileError> {
+        let base = Base::from_code(base).ok_or(ProfileError::UnknownBase(base))?;
+        let read = |codes: &[u16]| {
+            codes
+                .iter()
+                .map(|code| Feature::from_code(*code).ok_or(ProfileError::UnknownFeature(*code)))
+                .collect::<Result<FeatureSet, ProfileError>>()
+        };
+        Ok(Self {
+            base,
+            enable: read(enable)?,
+            disable: read(disable)?,
+        })
+    }
+
+    /// The features the choice leaves enabled.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::ContradictedFeature`] for a feature both enabled and
+    /// disabled, and [`ProfileError::AbsentFeature`] for an enabled feature
+    /// whose required feature is not.
+    pub fn features(&self) -> Result<FeatureSet, ProfileError> {
+        if let Some(feature) = self.enable.iter().find(|one| self.disable.contains(*one)) {
+            return Err(ProfileError::ContradictedFeature(feature));
+        }
+        let mut features = FeatureSet::of(self.base);
+        for feature in self.enable.iter() {
+            features.insert(feature);
+        }
+        for feature in self.disable.iter() {
+            features.remove(feature);
+        }
+        features.check()?;
+        Ok(features)
+    }
+}
+
+impl FeatureSet {
+    /// Each enabled feature has the features it requires.
+    fn check(&self) -> Result<(), ProfileError> {
+        for feature in self.iter() {
+            if let Some(absent) = feature
+                .requires()
+                .iter()
+                .find(|required| !self.contains(**required))
+            {
+                return Err(ProfileError::AbsentFeature {
+                    feature,
+                    absent: *absent,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -213,6 +269,17 @@ pub enum ProfileError {
         second: RuleId,
         byte: u8,
     },
+    /// `feature` is enabled and `absent`, which it requires, is not.
+    AbsentFeature {
+        feature: Feature,
+        absent: Feature,
+    },
+    /// The feature is both enabled and disabled.
+    ContradictedFeature(Feature),
+    /// No feature has this code.
+    UnknownFeature(u16),
+    /// No base has this code.
+    UnknownBase(u8),
 }
 
 /// Immutable compiled dialect profile shared across revisions.
@@ -245,6 +312,16 @@ impl DialectProfile {
         ProfileBuilder::with_features(FeatureSet::commonmark())
             .build()
             .expect("commonmark profile must validate")
+    }
+
+    /// Build and validate the profile of `choice`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError`] when the choice enables and disables one feature
+    /// or leaves a feature without one it requires.
+    pub fn from_choice(choice: &ProfileChoice) -> Result<Self, ProfileError> {
+        ProfileBuilder::with_features(choice.features()?).build()
     }
 
     /// Deterministic structural fingerprint of this profile.
@@ -350,9 +427,11 @@ impl ProfileBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`ProfileError`] if a duplicate ID, absent required rule, loop,
-    /// or unordered starter collision exists among active rules.
+    /// Returns [`ProfileError`] if a feature lacks one it requires, or a
+    /// duplicate ID, absent required rule, loop, or unordered starter
+    /// collision exists among active rules.
     pub fn build(self) -> Result<DialectProfile, ProfileError> {
+        self.features.check()?;
         let mut seen = BTreeSet::new();
         for rule in &self.rules {
             if !seen.insert(rule.id) {
@@ -616,56 +695,56 @@ fn builtin_rules() -> Vec<RuleSpec> {
         false,
     );
 
-    add(
-        &mut rules,
-        RuleId::BLOCK_QUOTE,
-        "block_quote",
-        Phase::Container,
-        None,
-        b"\t >",
-        &[RuleId::LIST_ITEM],
-        true,
-    );
-    add(
-        &mut rules,
-        RuleId::LIST_ITEM,
-        "list_item",
-        Phase::Container,
-        None,
-        b"\t *+-0123456789",
-        &[RuleId::FOOTNOTE_DEF],
-        true,
-    );
-    add(
-        &mut rules,
-        RuleId::FOOTNOTE_DEF,
-        "footnote_definition",
-        Phase::Container,
-        Some(Feature::Footnotes),
-        b"\t [",
-        &[RuleId::DIRECTIVE_CONTAINER, RuleId::DEFINITION_BODY],
-        true,
-    );
-    add(
-        &mut rules,
-        RuleId::DIRECTIVE_CONTAINER,
-        "directive_container",
-        Phase::Container,
-        Some(Feature::Directives),
-        b"\t :",
-        &[RuleId::DEFINITION_BODY],
-        true,
-    );
-    add(
-        &mut rules,
-        RuleId::DEFINITION_BODY,
-        "definition_body",
-        Phase::Container,
-        Some(Feature::DefinitionLists),
-        b"\t :",
-        &[],
-        false,
-    );
+    // Each rule of a chain is before each one after it, so the order holds
+    // whichever of them a profile leaves out.
+    let container_chain: &[FlowRow] = &[
+        (RuleId::BLOCK_QUOTE, "block_quote", None, b"\t >", true),
+        (
+            RuleId::LIST_ITEM,
+            "list_item",
+            None,
+            b"\t *+-0123456789",
+            true,
+        ),
+        (
+            RuleId::FOOTNOTE_DEF,
+            "footnote_definition",
+            Some(Feature::Footnotes),
+            b"\t [",
+            true,
+        ),
+        (
+            RuleId::DIRECTIVE_CONTAINER,
+            "directive_container",
+            Some(Feature::Directives),
+            b"\t :",
+            true,
+        ),
+        (
+            RuleId::DEFINITION_BODY,
+            "definition_body",
+            Some(Feature::DefinitionLists),
+            b"\t :",
+            false,
+        ),
+    ];
+    for idx in 0..container_chain.len() {
+        let (id, name, feature, starters, interrupt) = container_chain[idx];
+        let later: Vec<RuleId> = container_chain[(idx + 1)..]
+            .iter()
+            .map(|entry| entry.0)
+            .collect();
+        add(
+            &mut rules,
+            id,
+            name,
+            Phase::Container,
+            feature,
+            starters,
+            &later,
+            interrupt,
+        );
+    }
 
     let flow_chain: &[FlowRow] = &[
         (RuleId::BLANK_LINE, "blank_line", None, b"\t \n\r", true),

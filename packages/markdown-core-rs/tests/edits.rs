@@ -13,11 +13,26 @@ use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{
-    parse_oneshot, DialectProfile, Edit, Feature, Position, ProfileBuilder, Revision, Scope,
-    Session, SessionError, Side, Snapshot, Unit,
+    parse_oneshot, Cause, DialectProfile, Edit, EditDiff, Feature, OwnerId, Position,
+    ProfileBuilder, Revision, Scope, Session, SessionError, Side, Snapshot, Unit,
 };
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
+
+mod checks;
+mod diffs;
+
+/// A session over `source`: one that cuts the rows of a table short when
+/// `short`, so that the rows here do what wide ones do.
+fn open(source: &str, profile: DialectProfile, short: bool) -> Session {
+    let switches = FaultSwitch {
+        row_tile: short.then_some((2, 16)),
+        prose_span: short.then_some(4),
+        window: short.then_some(24),
+        ..FaultSwitch::default()
+    };
+    Session::open_with_switches(source, profile, Unit::Utf8, switches).expect("open")
+}
 
 const FENCE: &str = "````````````````````````````````";
 
@@ -345,77 +360,84 @@ fn three_path_equivalence_across_all_fixtures_and_upstream() {
             case.file, case.number, src
         );
 
-        let fresh_sess = Session::open(src, DialectProfile::core()).expect("open fresh");
-        let fresh_snap = fresh_sess.snapshot();
-        if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
-            panic!(
-                "{} example {} fresh bounds: {detail}",
-                case.file, case.number
-            );
-        }
+        for short in [false, true] {
+            let fresh_sess = open(src, DialectProfile::core(), short);
+            let fresh_snap = fresh_sess.snapshot();
+            if let Err(detail) = check_snap_block_bounds(&fresh_snap, &full_ast) {
+                panic!(
+                    "{} example {} fresh bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            checks::check_nodes(src, &fresh_snap);
+            checks::check_tokens(src, &fresh_snap);
 
-        // Incremental build & edit-restore check on the same fixture!
-        let split = mid_char_split(src);
-        let mut session = Session::open(&src[..split], DialectProfile::core()).expect("open half");
-        let mut rev = session.snapshot().revision();
-        if split < src.len() {
-            let (s1, _) = session
-                .submit_edits(rev, &[Edit::insert(split, &src[split..])])
-                .expect("append second half");
-            rev = s1.revision();
-        }
-        let inc_snap = session.snapshot();
-        let inc_ast = inc_snap.materialize_ast();
-        assert_eq!(
-            inc_ast, full_ast,
-            "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
-            case.file, case.number, src
-        );
-        if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
-            panic!(
-                "{} example {} two-step bounds: {detail}",
-                case.file, case.number
+            // Incremental build & edit-restore check on the same fixture!
+            let split = mid_char_split(src);
+            let mut session = open(&src[..split], DialectProfile::core(), short);
+            let mut rev = session.snapshot().revision();
+            if split < src.len() {
+                let (s1, _) = session
+                    .submit_edits(rev, &[Edit::insert(split, &src[split..])])
+                    .expect("append second half");
+                rev = s1.revision();
+            }
+            let inc_snap = session.snapshot();
+            let inc_ast = inc_snap.materialize_ast();
+            assert_eq!(
+                inc_ast, full_ast,
+                "{} example {}: incremental two-step AST differs from new_full\nsrc: {:?}",
+                case.file, case.number, src
             );
-        }
+            if let Err(detail) = check_snap_block_bounds(&inc_snap, &inc_ast) {
+                panic!(
+                    "{} example {} two-step bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            checks::check_same(src, &inc_snap, &fresh_snap);
 
-        // Perturb at `split` and undo back to `src`, verifying exact convergence!
-        let (s_mut, _) = session
-            .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
-            .expect("insert perturbation");
-        let mut_text = s_mut.text();
-        let mut_ast = s_mut.materialize_ast();
-        assert_eq!(
-            mut_ast,
-            parse_oneshot(&mut_text),
-            "{} example {}: perturbed incremental AST differs from oneshot",
-            case.file,
-            case.number
-        );
-        if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
-            panic!(
-                "{} example {} perturbed bounds: {detail}",
-                case.file, case.number
+            // Perturb at `split` and undo back to `src`, verifying exact convergence!
+            let (s_mut, _) = session
+                .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
+                .expect("insert perturbation");
+            let mut_text = s_mut.text();
+            let mut_ast = s_mut.materialize_ast();
+            assert_eq!(
+                mut_ast,
+                parse_oneshot(&mut_text),
+                "{} example {}: perturbed incremental AST differs from oneshot",
+                case.file,
+                case.number
             );
-        }
-        let (s_restored, _) = session
-            .submit_edits(
-                s_mut.revision(),
-                &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
-            )
-            .expect("undo perturbation");
-        assert_eq!(
-            s_restored.materialize_ast(),
-            full_ast,
-            "{} example {}: restored incremental AST differs from new_full\nsrc: {:?}",
-            case.file,
-            case.number,
-            src
-        );
-        if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
-            panic!(
-                "{} example {} restored bounds: {detail}",
-                case.file, case.number
+            checks::check_nodes(&mut_text, &s_mut);
+            checks::check_tokens(&mut_text, &s_mut);
+            if let Err(detail) = check_snap_block_bounds(&s_mut, &mut_ast) {
+                panic!(
+                    "{} example {} perturbed bounds: {detail}",
+                    case.file, case.number
+                );
+            }
+            let (s_restored, _) = session
+                .submit_edits(
+                    s_mut.revision(),
+                    &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
+                )
+                .expect("undo perturbation");
+            assert_eq!(
+                s_restored.materialize_ast(),
+                full_ast,
+                "{} example {}: restored incremental AST differs from new_full\nsrc: {:?}",
+                case.file,
+                case.number,
+                src
             );
+            if let Err(detail) = check_snap_block_bounds(&s_restored, &full_ast) {
+                panic!(
+                    "{} example {} restored bounds: {detail}",
+                    case.file, case.number
+                );
+            }
         }
     }
 }
@@ -665,6 +687,9 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: true,
         drop_miss_deps: false,
         weak_fence_check: false,
+        row_tile: None,
+        prose_span: None,
+        window: None,
     });
     let b10 = s_broken_reuse.snapshot().block_bounds_at(10).expect("b10");
     let (snap_no_reuse, _) = s_broken_reuse
@@ -688,6 +713,9 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: false,
         drop_miss_deps: true,
         weak_fence_check: false,
+        row_tile: None,
+        prose_span: None,
+        window: None,
     });
     // Replace `[id]` with `[id2]` while `drop_miss_deps` is active so its miss edge is dropped!
     let (s_re, _) = s_broken_miss
@@ -710,6 +738,9 @@ fn fault_switches_break_invariants_when_active() {
         no_reuse: false,
         drop_miss_deps: false,
         weak_fence_check: true,
+        row_tile: None,
+        prose_span: None,
+        window: None,
     });
     let (s_f, _) = s_broken_fence
         .submit_edits(Revision(1), &[Edit::replace(0, 3, "~~~~")])
@@ -725,7 +756,9 @@ fn fault_switches_break_invariants_when_active() {
 enum FuzzStep {
     Lone(Edit),
     Dual(Edit, Edit),
-    SwitchProfile(bool),
+    /// To the core profile (0), one with some features off (1), or
+    /// CommonMark (2): the edit suites run under both bases (A8.5).
+    SwitchProfile(u8),
 }
 
 struct XorState(u64);
@@ -781,19 +814,53 @@ const PIECES: &[&str] = &[
     "~",
     "`",
     "[id]",
+    "[",
+    "]",
+    "](u)",
+    "][id]",
+    "]{.c}",
+    "^[",
+    "![",
+    " www.ex.am ",
+    "[t](u \"",
+    "\" ",
+    "\")",
+    "\\\"",
+    "'",
+    "(u 'a",
     "\n\n[id]: /url \"title\"\n\n",
     "[[Wiki|Alias]]",
     "![[embed.png]]",
     "[^fn]",
     "\n\n[^fn]: note text\n\n",
+    "@k",
+    ";",
+    " @b; ",
+    "[@a ",
+    "@k [",
     "$x+1$",
     "$$\na=b\n$$\n",
     "%%comment%%",
+    "%%",
+    "$$",
+    "\\\\(",
+    "\\\\)",
+    "\\\\[x\\\\]",
+    "<!--",
+    "-->",
+    "<![CDATA[",
+    "]]>",
+    "<?x",
+    "?>",
     "{.cls # anchor}",
     "Term\n:   Def\n",
     ":::box\ninner\n:::\n",
     "::: box\ninner\n:::\n",
     "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+    "|",
+    " | x",
+    "| a | b || d \\| e | f |\n",
+    "|:-|-:|:-:|-|-|\n",
     "#id#\n",
     "> ```\n",
     "- > ```\n",
@@ -804,46 +871,50 @@ const PIECES: &[&str] = &[
     "👨‍👩‍👧‍👦",
 ];
 
-fn profile_for_mode(minimal: bool) -> DialectProfile {
-    if minimal {
-        let mut fset = markdown_core::session::FeatureSet::core();
-        fset.remove(Feature::CrossLinks);
-        fset.remove(Feature::Formulas);
-        fset.remove(Feature::Marks);
-        ProfileBuilder::with_features(fset)
-            .build()
-            .expect("minimal profile")
+fn profile_for_mode(mode: u8) -> DialectProfile {
+    use markdown_core::session::{Base, ProfileChoice};
+    let mut choice = ProfileChoice::of(if mode == 2 {
+        Base::CommonMark
     } else {
-        DialectProfile::core()
+        Base::Core
+    });
+    if mode == 1 {
+        for feature in [Feature::CrossLinks, Feature::Formulas, Feature::Marks] {
+            choice.disable.insert(feature);
+        }
     }
+    DialectProfile::from_choice(&choice).expect("expected a profile")
 }
 
-fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)> {
-    let mut session = Session::open(initial, DialectProfile::core()).expect("open fuzz session");
-    let mut mode_minimal = false;
-    let mut prev_ast = session.snapshot().materialize_ast();
-
+fn check_trace(initial: &str, steps: &[FuzzStep], short: bool) -> Result<(), (usize, String)> {
+    let mut session = open(initial, DialectProfile::core(), short);
+    let mut mode_minimal = 0u8;
     for (idx, step) in steps.iter().enumerate() {
-        let rev = session.snapshot().revision();
-        let (_, diff) = match step {
+        let before = session.snapshot();
+        let rev = before.revision();
+        // A step that panics fails as one that reads wrong does: its trace
+        // is shrunk too.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match step {
             FuzzStep::Lone(ed) => session
                 .submit_edits(rev, std::slice::from_ref(ed))
                 .expect("valid lone fuzz edit"),
             FuzzStep::Dual(e1, e2) => session
                 .submit_edits(rev, &[e1.clone(), e2.clone()])
                 .expect("valid dual fuzz edit"),
-            FuzzStep::SwitchProfile(min) => {
-                mode_minimal = *min;
-                session
-                    .set_profile(rev, profile_for_mode(mode_minimal))
-                    .expect("valid profile switch")
-            }
+            FuzzStep::SwitchProfile(min) => session
+                .set_profile(rev, profile_for_mode(*min))
+                .expect("valid profile switch"),
+        }));
+        let Ok((made, diff)) = done else {
+            return Err((idx, format!("step {idx} panicked on {:?}", before.text())));
         };
+        if let FuzzStep::SwitchProfile(min) = step {
+            mode_minimal = *min;
+        }
 
         let snap = session.snapshot();
         let cur_text = snap.text();
-        let fresh_session =
-            Session::open(&cur_text, profile_for_mode(mode_minimal)).expect("fresh session");
+        let fresh_session = open(&cur_text, profile_for_mode(mode_minimal), short);
         let fresh_snap = fresh_session.snapshot();
         let inc_ast = snap.materialize_ast();
         let fresh_ast = fresh_snap.materialize_ast();
@@ -861,258 +932,101 @@ fn check_trace(initial: &str, steps: &[FuzzStep]) -> Result<(), (usize, String)>
         if let Err(detail) = check_snap_block_bounds(&snap, &inc_ast) {
             return Err((idx, format!("step {idx} inc bounds: {detail}")));
         }
+        if let Err(detail) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checks::check_nodes(&cur_text, &snap);
+            checks::check_tokens(&cur_text, &snap);
+            checks::check_same(&cur_text, &snap, &fresh_snap);
+            diffs::check_diff(&cur_text, &before, &snap, &diff);
+            // A4.3: a whole pass is for a new profile alone. The counters
+            // are those of this step: one that changes nothing makes no
+            // snapshot, and the session's is still what the step before
+            // left.
+            assert!(
+                matches!(step, FuzzStep::SwitchProfile(_))
+                    || made.counters().fallback_reasons.is_empty(),
+                "a fallback with no new profile"
+            );
+        })) {
+            let text = detail
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    detail
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                })
+                .unwrap_or_default();
+            return Err((idx, format!("step {idx} tiles: {text}")));
+        }
         if let Err(detail) = check_snap_block_bounds(&fresh_snap, &fresh_ast) {
             return Err((idx, format!("step {idx} fresh bounds: {detail}")));
         }
-        if let Err(detail) = check_diff_completeness(&prev_ast, &inc_ast, &diff) {
-            return Err((
-                idx,
-                format!("step {idx} diff completeness on {cur_text:?}: {detail}\ndiff={diff:?}"),
-            ));
-        }
-        if !mode_minimal {
+        if mode_minimal == 0 {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
                 return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
             }
         }
-        prev_ast = inc_ast;
     }
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CodeStamp {
-    is_formula: bool,
-    info: Option<String>,
-    language: Option<String>,
-    literal: String,
-    closed: bool,
-    anchor: Option<String>,
-    attributes: markdown_core::ast::Attributes,
-    span_len: usize,
+/// The tiles of `diff` whose bytes changed and that are on both sides, as
+/// owner, old bounds and new bounds.
+fn replaced(diff: &EditDiff) -> Vec<(OwnerId, Bounds, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.causes.has(Cause::Text))
+        .filter_map(|tile| Some((tile.owner, tile.before?, tile.after?)))
+        .collect()
 }
 
-struct AstCensus {
-    codes: Vec<CodeStamp>,
-    table_cols: Vec<Vec<markdown_core::ast::Flow>>,
-    list_modes: Vec<bool>,
+/// The new tiles of `diff`.
+fn inserted(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.before.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
+        .collect()
 }
 
-fn collect_ast_census(root: &markdown_core::ast::Node) -> AstCensus {
-    let mut codes = Vec::new();
-    let mut table_cols = Vec::new();
-    let mut list_modes = Vec::new();
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            Kind::Document { metadata, content } => {
-                if let Some(meta) = metadata {
-                    stack.push(meta);
-                }
-                stack.extend(content.iter());
-            }
-            Kind::Callout { content, .. }
-            | Kind::ListItem { content, .. }
-            | Kind::DirectiveBlock { content, .. }
-            | Kind::Footnote { content, .. } => {
-                stack.extend(content.iter());
-            }
-            Kind::List { tight, items, .. } => {
-                list_modes.push(*tight);
-                stack.extend(items.iter());
-            }
-            Kind::DefinitionList { definitions } => {
-                stack.extend(definitions.iter());
-            }
-            Kind::Definition { bodies, .. } => {
-                for sub in bodies {
-                    stack.extend(sub.iter());
-                }
-            }
-            Kind::Table { columns, .. } => {
-                table_cols.push(columns.clone());
-            }
-            Kind::CodeBlock {
-                info,
-                language,
-                literal,
-                fenced: true,
-                closed,
-            } => {
-                codes.push(CodeStamp {
-                    is_formula: false,
-                    info: info.clone(),
-                    language: language.clone(),
-                    literal: literal.clone(),
-                    closed: *closed,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                });
-            }
-            Kind::FormulaBlock { literal } => {
-                codes.push(CodeStamp {
-                    is_formula: true,
-                    info: None,
-                    language: None,
-                    literal: literal.clone(),
-                    closed: true,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                });
-            }
-            _ => {}
-        }
-    }
-    AstCensus {
-        codes,
-        table_cols,
-        list_modes,
-    }
+/// The tiles of `diff` that are no more.
+fn removed(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.after.is_none())
+        .filter_map(|tile| Some((tile.owner, tile.before?)))
+        .collect()
 }
 
-fn fuse_new_spans(diff: &markdown_core::session::EditDiff) -> Vec<Bounds> {
-    let mut raw = Vec::new();
-    for &(_, _, nb) in &diff.replaced_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in &diff.inserted_owners {
-        raw.push(nb);
-    }
-    for &(_, nb) in &diff.semantic_owners {
-        raw.push(nb);
-    }
-    raw.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
-    let mut fused: Vec<Bounds> = Vec::with_capacity(raw.len());
-    for sp in raw {
-        if let Some(last) = fused.last_mut() {
-            if sp.start <= last.end {
-                last.end = last.end.max(sp.end);
-                continue;
-            }
-        }
-        fused.push(sp);
-    }
-    fused
+/// The tiles of `diff` whose bytes are as they were, with where each is.
+fn remote(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| !tile.causes.has(Cause::Text) && tile.before.is_some())
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
+        .collect()
 }
 
-fn span_in_fused(fused: &[Bounds], aim: Bounds) -> bool {
-    let idx = fused.partition_point(|b| b.start <= aim.start);
-    idx > 0 && fused[idx - 1].end >= aim.end
+/// The tiles of `diff` that are in a container which is another, with
+/// where each is.
+fn held(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
+    diff.tiles
+        .iter()
+        .filter(|tile| tile.causes.has(Cause::Container))
+        .filter_map(|tile| Some((tile.owner, tile.after?)))
+        .collect()
 }
 
-fn check_diff_completeness(
-    prev_ast: &markdown_core::ast::Node,
-    next_ast: &markdown_core::ast::Node,
-    diff: &markdown_core::session::EditDiff,
-) -> Result<(), String> {
-    if diff.is_vacant() {
-        return Ok(());
-    }
-    let prev_census = collect_ast_census(prev_ast);
-    let fused_new = fuse_new_spans(diff);
-    let mut stack = vec![next_ast];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            Kind::Document { metadata, content } => {
-                if let Some(meta) = metadata {
-                    stack.push(meta);
-                }
-                stack.extend(content.iter());
-            }
-            Kind::Callout { content, .. }
-            | Kind::ListItem { content, .. }
-            | Kind::DirectiveBlock { content, .. }
-            | Kind::Footnote { content, .. } => {
-                stack.extend(content.iter());
-            }
-            Kind::List { tight, items, .. } => {
-                if !span_in_fused(&fused_new, cur.span)
-                    && items.iter().any(|it| !span_in_fused(&fused_new, it.span))
-                    && !prev_census.list_modes.contains(tight)
-                {
-                    return Err(format!(
-                        "List at {:?} flipped tight={tight} without semantic_owners",
-                        cur.span
-                    ));
-                }
-                stack.extend(items.iter());
-            }
-            Kind::DefinitionList { definitions } => {
-                stack.extend(definitions.iter());
-            }
-            Kind::Definition { bodies, .. } => {
-                for sub in bodies {
-                    stack.extend(sub.iter());
-                }
-            }
-            Kind::Table {
-                columns, content, ..
-            } => {
-                if !span_in_fused(&fused_new, cur.span)
-                    && content.iter().any(|r| !span_in_fused(&fused_new, r.span))
-                    && !prev_census.table_cols.contains(columns)
-                {
-                    return Err(format!(
-                        "Table at {:?} modified columns={columns:?} without semantic_owners",
-                        cur.span
-                    ));
-                }
-            }
-            Kind::CodeBlock {
-                info,
-                language,
-                literal,
-                fenced: true,
-                closed,
-            } if !span_in_fused(&fused_new, cur.span) => {
-                let stamp = CodeStamp {
-                    is_formula: false,
-                    info: info.clone(),
-                    language: language.clone(),
-                    literal: literal.clone(),
-                    closed: *closed,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                };
-                if !prev_census.codes.contains(&stamp) {
-                    return Err(format!(
-                        "CodeBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
-                        cur.span
-                    ));
-                }
-            }
-            Kind::FormulaBlock { literal } if !span_in_fused(&fused_new, cur.span) => {
-                let stamp = CodeStamp {
-                    is_formula: true,
-                    info: None,
-                    language: None,
-                    literal: literal.clone(),
-                    closed: true,
-                    anchor: cur.anchor.clone(),
-                    attributes: cur.attributes.clone(),
-                    span_len: cur.span.end - cur.span.start,
-                };
-                if !prev_census.codes.contains(&stamp) {
-                    return Err(format!(
-                        "FormulaBlock at {:?} modified without EditDiff invalidation: {stamp:?}",
-                        cur.span
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+/// The bounds that the tiles of `list` cover, from the first to the last.
+fn hull(list: &[(OwnerId, Bounds)]) -> Option<Bounds> {
+    Some(Bounds::new(list.first()?.1.start, list.last()?.1.end))
 }
 
-fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
+fn shrink_steps(initial: &str, bad_trace: &[FuzzStep], short: bool) -> Vec<FuzzStep> {
     let mut cur = bad_trace.to_vec();
     // Truncate suffix past first broken step.
-    if let Err((fail_at, _)) = check_trace(initial, &cur) {
+    if let Err((fail_at, _)) = check_trace(initial, &cur, short) {
         cur.truncate(fail_at + 1);
     }
     // Delta-remove unneeded intermediate steps whenever remaining trace remains valid and still fails!
@@ -1120,7 +1034,9 @@ fn shrink_steps(initial: &str, bad_trace: &[FuzzStep]) -> Vec<FuzzStep> {
     while idx + 1 < cur.len() {
         let mut candidate = cur.clone();
         candidate.remove(idx);
-        if valid_step_sequence(initial, &candidate) && check_trace(initial, &candidate).is_err() {
+        if valid_step_sequence(initial, &candidate)
+            && check_trace(initial, &candidate, short).is_err()
+        {
             cur = candidate;
         } else {
             idx += 1;
@@ -1161,16 +1077,28 @@ fn seeded_random_edit_sessions_with_shrinker() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100);
+    // The first seed: a stretch of seeds is run again from there.
+    let first_seed: u64 = env::var("FUZZ_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
 
+    // Lines that hold more than a label does, with brackets around it.
+    let far = words(900);
+    let link = format!("[a {far}b](u) c\n");
+    let note = format!("*x ^[n {far}www.ex.am d] e* [f\n");
     let starters = [
         "",
         "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n",
         "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
         "Line 1\r\nLine 2\r\n\r\n猫🦀 text",
         &"word ".repeat(300),
+        &link,
+        &note,
+        "| a | b | c | d | e | f | g |\n|-|-|-|-|-|-|-|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |\n> | h | i | j |\n> |:-|-|-:|\n> | 8 | 9 | 0 |\n",
     ];
 
-    for seed in 1..=seed_count {
+    for seed in first_seed..first_seed + seed_count {
         let mut rand_state = XorState::new((seed << 17) ^ 0x517C_C1B7_2722_0A95);
         let init = starters[(seed as usize) % starters.len()];
         let mut shadow = String::from(init);
@@ -1192,7 +1120,7 @@ fn seeded_random_edit_sessions_with_shrinker() {
                 shadow = prev;
                 steps.push(FuzzStep::Lone(ed));
             } else if roll == 2 && step_idx % 7 == 0 {
-                let min_flag = rand_state.pick(2) == 1;
+                let min_flag = u8::try_from(rand_state.pick(3)).expect("a mode");
                 steps.push(FuzzStep::SwitchProfile(min_flag));
             } else if roll <= 5 && shadow.len() >= 8 {
                 // Disjoint dual edit
@@ -1242,12 +1170,14 @@ fn seeded_random_edit_sessions_with_shrinker() {
             }
         }
 
-        if let Err((_, detail)) = check_trace(init, &steps) {
-            let minimal_steps = shrink_steps(init, &steps);
+        // Each other seed cuts the rows of a table short.
+        let short = seed % 2 == 0;
+        if let Err((_, detail)) = check_trace(init, &steps, short) {
+            let minimal_steps = shrink_steps(init, &steps, short);
             let (_, shrunk_detail) =
-                check_trace(init, &minimal_steps).expect_err("shrunk trace must still fail");
+                check_trace(init, &minimal_steps, short).expect_err("shrunk trace must still fail");
             panic!(
-                "Seed {seed} failed!\nOriginal failure: {detail}\nShrunk ({} -> {} steps): {shrunk_detail}\nMinimal replay init={init:?}\nsteps={minimal_steps:#?}",
+                "Seed {seed} (short rows: {short}) failed!\nOriginal failure: {detail}\nShrunk ({} -> {} steps): {shrunk_detail}\nMinimal replay init={init:?}\nsteps={minimal_steps:#?}",
                 steps.len(),
                 minimal_steps.len()
             );
@@ -1309,8 +1239,8 @@ fn editor_consumer_contract_flow() {
         .expect("update ref url");
     assert_eq!(diff.base_revision, Revision(1));
     assert_eq!(diff.new_revision, Revision(2));
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert_eq!(diff.semantic_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert_eq!(remote(&diff).len(), 1);
     assert_eq!(
         s2.resolve_reference("ref").expect("winner v2").destination,
         "/v2"
@@ -1491,7 +1421,7 @@ fn persistent_index_shares_untouched_shards() {
             &[Edit::replace(url_pos, url_pos + 5, "/v750")],
         )
         .expect("update 1 of 1500 defs");
-    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert_eq!(remote(&diff3).len(), 1);
     assert!(
         s2.shared_index_leaves(&s3) >= 4095,
         "updating 1 definition must share >= 4095 / 4096 DefLeaf shards, got {}",
@@ -1506,7 +1436,7 @@ fn utf16_session_edits_and_astral_borders() {
     let mut u16_session = Session::open_with_unit("hi 😀 ok", DialectProfile::core(), Unit::Utf16)
         .expect("open utf16");
     assert_eq!(u16_session.unit(), Unit::Utf16);
-    assert_eq!(u16_session.snapshot().len_utf16(), 8);
+    assert_eq!(u16_session.snapshot().source_text().len(Unit::Utf16), 8);
 
     // Offset 4 lands between high and low UTF-16 code units of "😀" -> rejected without mutation!
     assert_eq!(
@@ -1657,11 +1587,11 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
     assert!(cnt.scanned_bytes < 256);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.inserted_owners.is_empty());
-    assert!(diff.removed_owners.is_empty());
-    assert!(diff.semantic_owners.is_empty());
-    let rep_bounds = diff.replaced_owners[0].1;
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(inserted(&diff).is_empty());
+    assert!(removed(&diff).is_empty());
+    assert!(remote(&diff).is_empty());
+    let rep_bounds = replaced(&diff)[0].1;
     assert!(rep_bounds.end - rep_bounds.start < 64);
     assert_eq!(snap1.shared_tile_addr(0), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(9_999), Some(addr_tail));
@@ -1698,8 +1628,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_999), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1735,8 +1665,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.shared_tile_addr(1), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1766,8 +1696,8 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
-    assert!(diff.replaced_owners[0].1.end - diff.replaced_owners[0].1.start < 64);
+    assert_eq!(replaced(&diff).len(), 1);
+    assert!(replaced(&diff)[0].1.end - replaced(&diff)[0].1.start < 64);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // 5. 5,000-paragraph DefinitionList + peer DefinitionBody
@@ -1796,7 +1726,7 @@ fn container_interior_localized_updates_across_five_kinds() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 8, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // Also edit the peer DefinitionBody at the end!
@@ -1814,7 +1744,7 @@ fn container_interior_localized_updates_across_five_kinds() {
         )
         .expect("edit peer def body");
     assert!(snap2.counters().block_lines <= 8);
-    assert_eq!(diff2.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff2).len(), 1);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 6. Deeply nested multi-container (`> - :::box` over 2,000 blocks)
@@ -1841,7 +1771,7 @@ fn container_interior_localized_updates_across_five_kinds() {
         .expect("edit nested interior");
     assert!(snap1.counters().block_lines <= 8);
     assert_eq!(snap1.counters().inline_hosts, 1);
-    assert_eq!(diff.replaced_owners.len(), 1);
+    assert_eq!(replaced(&diff).len(), 1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 }
 
@@ -1866,13 +1796,11 @@ fn container_list_tight_semantic_flip_and_splits() {
         "block_lines={}",
         snap1.counters().block_lines
     );
-    assert_eq!(
-        diff1.semantic_owners.len(),
-        1,
-        "expected enclosing List in semantic_owners, diff={diff1:?}"
-    );
-    let outer_list_bounds = diff1.semantic_owners[0].1;
+    // The list is loose now: each of its tiles is in a list that is another.
+    assert!(held(&diff1).len() >= 4_999, "{}", held(&diff1).len());
+    let outer_list_bounds = hull(&held(&diff1)).expect("expected tiles");
     assert!(outer_list_bounds.end - outer_list_bounds.start > 50_000);
+    diffs::check_diff("loose list", &snap0, &snap1, &diff1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
 
     // Flip loose -> tight by deleting `>\n`
@@ -1881,7 +1809,7 @@ fn container_list_tight_semantic_flip_and_splits() {
         .submit_edits(rev2, &[Edit::delete(mid_bounds.end, mid_bounds.end + 2)])
         .expect("delete blank line in loose list");
     assert!(snap2.counters().block_lines <= 12);
-    assert_eq!(diff2.semantic_owners.len(), 1);
+    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 2. Container-splitting & re-joining edits (`BlockQuote` split & merge, `Directive` early close)
@@ -1974,8 +1902,8 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 1);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert!(remote(&diff1).is_empty());
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(14_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1990,13 +1918,11 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         )
         .expect("insert second block inside outer item");
     assert!(snap2.counters().block_lines <= 8);
-    assert_eq!(
-        diff2.semantic_owners.len(),
-        1,
-        "outer List tight flip must report head owner in semantic_owners: {diff2:?}"
-    );
-    let outer_bounds = diff2.semantic_owners[0].1;
-    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
+    // The outer list is loose now: each tile of the document is in it.
+    assert!(held(&diff2).len() >= 14_999, "{}", held(&diff2).len());
+    let outer_bounds = hull(&held(&diff2)).expect("expected tiles");
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes()));
+    diffs::check_diff("loose outer list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 3. Delete that extra block -> flips OUTER List.tight false -> true!
@@ -2005,7 +1931,7 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
         .expect("remove extra block inside outer item");
     assert!(snap3.counters().block_lines <= 8);
-    assert_eq!(diff3.semantic_owners.len(), 1);
+    assert!(held(&diff3).len() >= 14_999, "{}", held(&diff3).len());
     assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
 }
 
@@ -2047,8 +1973,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 3);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert!(diff1.semantic_owners.is_empty());
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert!(remote(&diff1).is_empty());
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -2062,11 +1988,9 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("flip table alignment");
     assert!(snap2.counters().block_lines <= 6);
     assert!(snap2.counters().reused_blocks >= 4_999);
-    assert_eq!(diff2.semantic_owners.len(), 1);
-    assert_eq!(
-        diff2.semantic_owners[0].1,
-        Bounds::new(0, snap2.len_bytes() - 1)
-    );
+    // Each row is in a table whose columns are others.
+    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    diffs::check_diff("table columns", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 3. `#row2#` without a preceding blank line is parsed as a TableRow, NOT a table anchor!
@@ -2088,8 +2012,9 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
         .expect("replace lead block and header alignment");
     assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
-    assert_eq!(lt_diff.semantic_owners.len(), 1);
-    assert_eq!(lt_diff.semantic_owners[0].1, Bounds::new(3, 19));
+    assert_eq!(remote(&lt_diff).len(), 2, "{lt_diff:?}");
+    assert_eq!(hull(&remote(&lt_diff)), Some(Bounds::new(12, 20)));
+    diffs::check_diff(lead_tbl, &lts0, &lts1, &lt_diff);
 
     // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
     let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
@@ -2103,11 +2028,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("split table mid-body");
     assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
-    assert_eq!(sp_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        sp_diff.semantic_owners[0].1,
-        sps1.block_bounds_at(1).expect("second table bounds")
-    );
+    assert_eq!(held(&sp_diff).len(), 2, "{sp_diff:?}");
+    diffs::check_diff(split_tbl, &sps0, &sps1, &sp_diff);
 
     // 6. Merging two tables by deleting the second header reports the merged outer table span!
     let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
@@ -2118,11 +2040,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
         .expect("delete second header");
     assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
-    assert_eq!(fu_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        fu_diff.semantic_owners[0].1,
-        fus1.block_bounds_at(0).expect("merged table bounds")
-    );
+    assert_eq!(held(&fu_diff).len(), 2, "{fu_diff:?}");
+    diffs::check_diff(fuse_tbl, &fus0, &fus1, &fu_diff);
 
     // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
     let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
@@ -2135,11 +2054,223 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("replace lead block and flip list tight");
     assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
-    assert_eq!(ll_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        ll_diff.semantic_owners[0].1,
-        lls1.block_bounds_at(1).expect("list bounds")
-    );
+    assert_eq!(held(&ll_diff).len(), 3, "{ll_diff:?}");
+    diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
+}
+
+/// A row of much cells is in more than one tile, each of a bound size, and
+/// reads as the row of the whole document does; an edit in a cell of the
+/// head row, of the delimiter row or of a body row reads again no more
+/// than the tile it is in and the first tile of the head row, which told
+/// that the two rows make a table.
+#[test]
+fn a_wide_row_is_cut_at_cells_and_edited_in_place() {
+    const CELLS: usize = 1_000;
+    let mut src = String::new();
+    for cell in ["| h00000 ", "| ------ ", "| c00000 ", "| d00000 "] {
+        src.push_str(&cell.repeat(CELLS));
+        src.push_str("|\n");
+    }
+    let line = src.len() / 4;
+    let mut session = Session::open(&src, DialectProfile::core()).expect("open");
+    let first = session.snapshot();
+    assert_eq!(first.block_count(), 1);
+    // Each row is one tile, kept in pieces.
+    assert_eq!(first.tile_count(), 4);
+    assert!(first.piece_count() >= 4 * (CELLS / 64));
+    for piece in 0..first.piece_count() {
+        let bounds = first.piece_bounds_at(piece).expect("piece");
+        assert!(bounds.end - bounds.start <= 1_024 + 16, "piece {piece}");
+    }
+    assert_eq!(first.materialize_ast(), baseline_parse(&src));
+    checks::check_nodes(&src, &first);
+    checks::check_tokens(&src, &first);
+
+    // The middle cell of each row, and then the first cell of the head row.
+    let places = [line / 2, line + line / 2, 2 * line + line / 2, 3];
+    for (step, at) in places.into_iter().enumerate() {
+        let before = session.snapshot();
+        let at = at / 9 * 9 + 3;
+        let text = if step == 1 { "-" } else { "x" };
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::replace(at, at + 1, text)])
+            .expect("edit a cell");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 3 * 1_024,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+    }
+}
+
+/// Two bytes that change side by side, one at the end of a word of the
+/// sum of a tile and one at the start of the next, do not cancel.
+#[test]
+fn a_line_of_code_that_reads_otherwise_is_told() {
+    let source = "```\n$x+1$d.-`a[^fn]: no🦀e text\n```\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(19, 21, "**")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The line end of a tile is of the innermost container that does not end
+/// in the tile: a tile where one more container ends reads otherwise.
+#[test]
+fn a_tile_where_one_more_container_ends_is_told() {
+    let source = ">- a\nb\n> ```\n\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(7, 12, "# `")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The level of a setext heading is of the heading around its lines: the
+/// line before another underline reads as it did.
+#[test]
+fn a_line_under_another_underline_reads_as_it_did() {
+    let source = "a\nb\n---\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(4, 7, "===")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The attributes that end the last line of a setext heading are read
+/// from where they start: a line is cut in none that could end it, so the
+/// underline that comes after finds them whole.
+#[test]
+fn a_line_is_cut_in_no_attributes_that_could_end_it() {
+    for source in [
+        "a {n] anc |}\n=",
+        "word one two {.cls key=val more} \n=\n",
+        "word one {a} two three {b=c four five}\n-\n",
+        "word one \\{a two three four five six}\n=\n",
+    ] {
+        let session = open(source, DialectProfile::core(), true);
+        assert_eq!(
+            session.snapshot().materialize_ast(),
+            baseline_parse(source),
+            "{source:?}"
+        );
+    }
+    let words = "word ".repeat(300);
+    let source = format!("{words}{{.cls {words}key=val}}\n\nafter\n");
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let at = source.len() - "\nafter\n".len();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(at, at, "===\n")])
+        .expect("insert");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// What a line longer than the window of its first piece is, is asked
+/// of the text: a head row of a table, a term of a definition, and a line
+/// that is neither read as the whole text does, and an edit of the line
+/// after turns the one into the other.
+#[test]
+fn a_line_wider_than_its_window_is_what_the_text_tells() {
+    let cells = "cell | ".repeat(900);
+    let words = "word ".repeat(1200);
+    let rule = "- | ".repeat(900);
+    for (line, next, other) in [
+        (
+            format!("| {cells}"),
+            format!("| {rule}"),
+            "| - |".to_string(),
+        ),
+        (
+            format!("{cells}end"),
+            format!("{rule}-"),
+            "para".to_string(),
+        ),
+        (
+            format!("> | {cells}"),
+            format!("> | {rule}"),
+            format!("| {rule}"),
+        ),
+        (
+            format!("- {cells}end"),
+            format!("  {rule}-"),
+            format!(" {rule}-"),
+        ),
+        (words.clone(), ": body".to_string(), "body".to_string()),
+        (words.clone(), "===".to_string(), "= =".to_string()),
+        (
+            format!("{words}| a"),
+            "-|-".to_string(),
+            "-|-|-".to_string(),
+        ),
+    ] {
+        for (first, then) in [(&next, &other), (&other, &next)] {
+            let source = format!("lead\n\n{line}\n{first}\n\nafter\n");
+            let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+            let before = session.snapshot();
+            assert_eq!(before.materialize_ast(), baseline_parse(&source));
+            let at = "lead\n\n".len() + line.len() + 1;
+            let (after, diff) = session
+                .submit_edits(
+                    before.revision(),
+                    &[Edit::replace(at, at + first.len(), then.as_str())],
+                )
+                .expect("replace");
+            assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+            diffs::check_diff(&after.text(), &before, &after, &diff);
+        }
+    }
+}
+
+/// A tile that is cut in other pieces and reads the same is as it was:
+/// how its constructs are counted turns on its cuts, and is no part of
+/// what it reads as.
+#[test]
+fn a_tile_cut_in_other_pieces_that_reads_the_same_is_not_told() {
+    let source = "1.  b || d \\| e | f |\n:   Def\n";
+    let mut session = open(source, DialectProfile::core(), true);
+    let before = session.snapshot();
+    let at = source.find(':').expect("a marker") + 1;
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(at, at, "*")])
+        .expect("insert");
+    assert_ne!(before.piece_count(), after.piece_count());
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// What is read for one edit can end where another edit ends: the tile
+/// that the other edit is in is read again too.
+#[test]
+fn a_tile_that_another_edit_is_in_is_read() {
+    let source = "P [id].\n\n[id]: /home\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let edits = [
+        Edit::replace(1, 1, "{.cls # anchor}"),
+        Edit::replace(9, 12, "\n"),
+    ];
+    let (after, diff) = session
+        .submit_edits(before.revision(), &edits)
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
 #[test]
@@ -2180,12 +2311,10 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(cnt.full_fallbacks, 0);
     assert!(cnt.block_lines <= 6, "block_lines={}", cnt.block_lines);
     assert_eq!(cnt.inline_hosts, 0);
-    assert_eq!(diff1.replaced_owners.len(), 1);
-    assert_eq!(diff1.semantic_owners.len(), 1);
-    assert_eq!(
-        diff1.semantic_owners[0].1,
-        Bounds::new(0, snap1.len_bytes() - 1)
-    );
+    // A line of code is its tile alone: no other reads otherwise.
+    assert_eq!(replaced(&diff1).len(), 1);
+    assert_eq!(diff1.tiles.len(), 1);
+    diffs::check_diff("code line", &snap0, &snap1, &diff1);
     assert_eq!(snap1.shared_tile_addr(10), Some(addr_head));
     assert_eq!(snap1.shared_tile_addr(4_990), Some(addr_tail));
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -2255,7 +2384,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
             &[Edit::replace(lb_pos, lb_pos + 10, "let b = 5;")],
         )
         .expect("edit list code");
-    assert_eq!(ldiff.semantic_owners.len(), 1);
+    assert_eq!(ldiff.tiles.len(), 1, "{ldiff:?}");
     assert_eq!(ls1.materialize_ast(), baseline_parse(&ls1.text()));
 
     // 6. Unclosed container fences across blank-line exits preserve enclosing item bounds and anchor fusion!
@@ -2270,6 +2399,13 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         "> ```\n> a\n>\n\n#id#\n",
         "- > ```\n\n#id#\n",
         "\n#id#\n",
+        // A list that took an identifier line takes no further item.
+        "- a\n\n#id#\n- b\n",
+        "- a\n\n#id#\n\n- b\n",
+        "- a\n- b\n\n#id#\n- c\n\n#k#\n",
+        "> [!note]\n> x\n\n#id#\n- b\n",
+        "| a |\n| - |\n| 1 |\n\n#id#\n| 2 |\n",
+        "- a\n\n  x\n\n#id#\n- b\n\n  y\n",
     ] {
         let sess = Session::open(sample, DialectProfile::core()).expect("open container fence");
         let snap = sess.snapshot();
@@ -2312,30 +2448,19 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(del_s0.revision(), &[Edit::delete(6, 8)])
         .expect("delete interior code line b");
     assert_eq!(del_s1.materialize_ast(), baseline_parse(&del_s1.text()));
-    assert_eq!(del_diff.removed_owners.len(), 1);
-    assert!(del_diff.replaced_owners.is_empty());
-    assert_eq!(del_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        del_diff.semantic_owners[0].1,
-        del_s1.block_bounds_at(0).expect("code bounds")
-    );
-    check_diff_completeness(
-        &del_s0.materialize_ast(),
-        &del_s1.materialize_ast(),
-        &del_diff,
-    )
-    .expect("complete diff on line deletion");
+    assert_eq!(removed(&del_diff).len(), 1);
+    assert!(replaced(&del_diff).is_empty());
+    assert_eq!(del_diff.tiles.len(), 1, "{del_diff:?}");
+    diffs::check_diff("line deletion", &del_s0, &del_s1, &del_diff);
 
     // Deleting ALL remaining interior code lines (`"a\nc\n"`) also reports enclosing fence!
     let (del_s2, all_diff) = del_sess
         .submit_edits(del_s1.revision(), &[Edit::delete(4, 8)])
         .expect("delete all interior code lines");
     assert_eq!(del_s2.materialize_ast(), baseline_parse(&del_s2.text()));
-    assert_eq!(all_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        all_diff.semantic_owners[0].1,
-        del_s2.block_bounds_at(0).expect("vacant code bounds")
-    );
+    assert_eq!(removed(&all_diff).len(), 2, "{all_diff:?}");
+    assert_eq!(all_diff.tiles.len(), 2);
+    diffs::check_diff("all lines deleted", &del_s1, &del_s2, &all_diff);
 
     // 8. Deleting a second adjacent fenced code block does NOT falsely invalidate the first!
     let pair_code = "```\na\n```\n```\nb\n```\n\nafter\n";
@@ -2345,9 +2470,9 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(pair_s0.revision(), &[Edit::delete(10, 21)])
         .expect("delete second code block");
     assert_eq!(pair_s1.materialize_ast(), baseline_parse(&pair_s1.text()));
-    assert!(pair_diff.replaced_owners.is_empty());
-    assert!(pair_diff.inserted_owners.is_empty());
-    assert!(pair_diff.semantic_owners.is_empty());
+    assert!(replaced(&pair_diff).is_empty());
+    assert!(inserted(&pair_diff).is_empty());
+    assert!(remote(&pair_diff).is_empty());
 
     // Merging two fenced code blocks by deleting `"```\n```\n"` reports the fused block!
     let mut fuse_code_sess =
@@ -2357,11 +2482,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(fc_s0.revision(), &[Edit::delete(6, 14)])
         .expect("fuse two fenced code blocks");
     assert_eq!(fc_s1.materialize_ast(), baseline_parse(&fc_s1.text()));
-    assert_eq!(fc_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        fc_diff.semantic_owners[0].1,
-        fc_s1.block_bounds_at(0).expect("fused code bounds")
-    );
+    diffs::check_diff("fused code", &fc_s0, &fc_s1, &fc_diff);
 
     // 9. Shrinking a 2-tile loose list to 1 reused tile (`false -> true`) and nested container list flips!
     let mut sl_sess = Session::open("- a\n\n- b\n\nafter\n", DialectProfile::core())
@@ -2371,13 +2492,10 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         .submit_edits(sl_s0.revision(), &[Edit::delete(5, 10)])
         .expect("delete second list item");
     assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
-    assert!(sl_diff.replaced_owners.is_empty());
-    assert!(sl_diff.inserted_owners.is_empty());
-    assert_eq!(sl_diff.semantic_owners.len(), 1);
-    assert_eq!(
-        sl_diff.semantic_owners[0].1,
-        sl_s1.block_bounds_at(0).expect("shrunk list bounds")
-    );
+    assert!(replaced(&sl_diff).is_empty());
+    assert!(inserted(&sl_diff).is_empty());
+    assert_eq!(held(&sl_diff).len(), 1, "{sl_diff:?}");
+    diffs::check_diff("shrunk list", &sl_s0, &sl_s1, &sl_diff);
 
     let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
     let mut dl_sess = Session::open(deep_lead, DialectProfile::core()).expect("open deep lead");
@@ -2389,5 +2507,1313 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         )
         .expect("replace lead block and flip nested callout list tight");
     assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
-    assert_eq!(dl_diff.semantic_owners.len(), 1);
+    assert_eq!(held(&dl_diff).len(), 3, "{dl_diff:?}");
+    diffs::check_diff(deep_lead, &dl_s0, &dl_s1, &dl_diff);
+}
+
+/// An identifier line is a paragraph where no block takes its identifier,
+/// and none of its own where one does: the tile of the line reads
+/// otherwise when the block before it comes or goes.
+#[test]
+fn anchor_line_that_attaches_is_a_structure_cause() {
+    for short in [false, true] {
+        let steps = [FuzzStep::Lone(Edit::replace(1, 8, ":::\n"))];
+        check_trace("> a\n:::a\n#id#\n", &steps, short).unwrap();
+    }
+}
+
+/// The tile of the frontmatter ends with the line that closes it: the
+/// metadata is in no container, whatever the line after it opens.
+#[test]
+fn metadata_is_in_no_container_of_a_path() {
+    for source in [
+        "---\n---\n- ",
+        "---\n---\n\n- ",
+        "---\n---\n1. ",
+        "---\na: b\n---\n- ",
+        "---\n---\n> ",
+    ] {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            checks::check_nodes(source, &snapshot);
+            checks::check_tokens(source, &snapshot);
+            assert_eq!(snapshot.tile_count(), 2, "tiles of {source:?}");
+        }
+    }
+}
+
+/// The lines of a paragraph that a tile has each of are a node of it, and
+/// those of a paragraph with a line in another tile are in a container: a
+/// tile reads otherwise when the line before it takes its lines in.
+#[test]
+fn lines_that_another_tile_takes_in_are_a_structure_cause() {
+    for short in [false, true] {
+        let steps = [FuzzStep::Lone(Edit::replace(4, 6, "- x"))];
+        check_trace(":::box\ninn{.cls # anchor}:\n", &steps, short).unwrap();
+    }
+}
+
+/// A text, and edits of it in turn: each replaces the bytes from the
+/// first offset to the second.
+type Trace<'a> = (&'a str, &'a [(usize, usize, &'a str)]);
+
+/// Each text of `cases` reads as the oracle reads it, in lines and in
+/// short pieces, and so after each of its edits.
+fn check_traces(cases: &[Trace]) {
+    for (source, edits) in cases {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(source));
+            checks::check_nodes(source, &snapshot);
+            let steps: Vec<FuzzStep> = edits
+                .iter()
+                .map(|(start, end, text)| FuzzStep::Lone(Edit::replace(*start, *end, *text)))
+                .collect();
+            check_trace(source, &steps, short)
+                .unwrap_or_else(|(step, what)| panic!("{source:?} step {step}: {what}"));
+        }
+    }
+}
+
+/// A title that the end of a line stops is asked of the text after it:
+/// it forms, is refused, or stays as the line reads it alone, and reads
+/// again when that text settles it otherwise, wherever the edit is: at
+/// what closes it, after that, between the two, or where the paragraph is
+/// cut or goes on.
+#[test]
+fn a_title_that_a_line_stops_reads_as_the_text_after_settles_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a [t](u \"x\nb c\")\nd\n",
+            &[(14, 15, ""), (14, 14, "\""), (15, 15, " e"), (15, 17, "")],
+        ),
+        // The end comes, is kept by a backslash, and is refused.
+        (
+            "a [t](u \"x\nb c\nd\n",
+            &[(14, 14, "\")"), (14, 14, "\\"), (14, 15, ""), (15, 15, "e")],
+        ),
+        // A line between shows no end and tells nothing.
+        (
+            "[t](u 'x\nb\nc' )\n",
+            &[(9, 10, "bb"), (9, 11, "'"), (9, 10, "(")],
+        ),
+        // The paragraph is cut before the end, and goes on to it again.
+        (
+            "[t](u \"x\nb\nc\")\n",
+            &[(10, 10, "\n"), (10, 11, ""), (9, 9, "- "), (9, 11, "")],
+        ),
+        // An end that goes, where the line with the title stays.
+        ("a\n[t](u \"x\n~~\"\nb\n", &[(13, 14, ""), (13, 13, "\")")]),
+        // Two titles, the one in the other's reach.
+        (
+            "[t](u \"x\n[s](v \"y\nz\")\n",
+            &[(20, 21, ""), (20, 20, "\""), (9, 9, "\")"), (9, 11, "")],
+        ),
+        // The title is in lines that a code span unites, and lines that a
+        // bracket unites hold its end.
+        (
+            "`\n`[t](u \"\n![[e\ned.\")ng]]\n",
+            &[(11, 12, ""), (11, 11, "!"), (22, 22, "x"), (0, 1, "")],
+        ),
+        // A code span that lines unite holds the start: the end that comes
+        // forms no title.
+        ("a\n`[t](u \"x\n` b\nc\n", &[(17, 17, "\")")]),
+        // The title starts before lines that a code span united.
+        ("x\n`a\nb`\nc\")\n", &[(0, 0, "[t](u \""), (0, 1, "")]),
+        // A title in parentheses.
+        (
+            "[t](u (x\nb)) c\n",
+            &[(10, 11, ""), (10, 10, ")"), (8, 8, " (")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// Code that the end of a line stops goes on in the lines after it, to
+/// the first that shows a run of its size: each line is read alone, as
+/// text that starts in the code, and is read again when what the lines
+/// before it end in is other.
+#[test]
+fn code_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a `x\nb c` d\ne\n",
+            &[(8, 9, ""), (8, 8, "`"), (6, 6, "*"), (0, 0, "*")],
+        ),
+        // A line between is all code, and the end moves to it.
+        (
+            "a ``x\n  b *c*\n d`` e\n",
+            &[(9, 9, "y"), (9, 9, "`"), (9, 9, "`"), (9, 11, "")],
+        ),
+        // The opener goes: each line after it is text again.
+        (
+            "a `x\nb [c](d)\ne` f `g\nh` i\n",
+            &[(2, 3, ""), (2, 2, "`")],
+        ),
+        // A space at each end is the sequences', of all the lines.
+        ("` a\nb `{.c}\n", &[(3, 3, "d")]),
+        // The lines are of a container.
+        (
+            "> a `x\n> b` c\n\n- `d\n  e`\n",
+            &[(9, 9, "y"), (2, 2, "`")],
+        ),
+        // The paragraph ends before the end comes.
+        ("a `x\nb\n\nc` d\n", &[(7, 8, ""), (7, 7, "\n")]),
+        // The paragraph is cut after the line that opens.
+        ("> a `x\n> y` b\n", &[(7, 7, "\n\nprobe\n\n")]),
+        // Runs of other sizes are of the code.
+        ("a ``x `\nb ``` c\nd`` e\n", &[(11, 12, ""), (11, 11, "`")]),
+    ];
+    check_traces(cases);
+}
+
+/// A title that no text after closes costs what its line costs: the text
+/// between it and the first that shows what could close it is not read,
+/// however long the line.
+#[test]
+fn a_title_with_no_end_reads_no_more_of_a_wide_line() {
+    let cost = |words: usize, end: bool| {
+        let mut source: String = (0..words).map(|word| format!("word {word:05} ")).collect();
+        let at = source.len() / 2;
+        if end {
+            source.push_str("\" x)");
+        }
+        source.push('\n');
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut most = 0;
+        for (count, text) in ["[", "t", "]", "(", "u", " ", "\"", "x", "y"]
+            .iter()
+            .enumerate()
+        {
+            let rev = session.snapshot().revision();
+            let (snapshot, _) = session
+                .submit_edits(rev, &[Edit::insert(at + count, *text)])
+                .expect("edit");
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(&snapshot.text()));
+            most = most.max(snapshot.counters().inline_bytes);
+        }
+        most
+    };
+    for end in [false, true] {
+        for words in [4_000, 32_000] {
+            let most = cost(words, end);
+            assert!(most <= 16 << 10, "end {end}: {most} bytes of {words} words");
+        }
+    }
+}
+
+/// A comment that the end of a line stops goes on in the lines after it,
+/// to the first that shows `%%`, as code does: what opens first holds the
+/// other.
+#[test]
+fn a_comment_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a %%x\nb *c%% d\ne\n",
+            &[(10, 12, ""), (10, 10, "%%"), (2, 3, ""), (2, 2, "%")],
+        ),
+        // A line between is all comment, after spaces that are not its.
+        (
+            "a %%x\n   b `c`\n d%% e\n",
+            &[(9, 9, "y"), (9, 9, "%"), (9, 9, "%"), (9, 11, "")],
+        ),
+        // Code in the comment, and a comment in code.
+        (
+            "a %%x `y\nz%% w` v\n",
+            &[(6, 7, ""), (2, 4, ""), (2, 2, "`")],
+        ),
+        ("a `x %%y\nz` w%% v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // A lone sign closes nothing.
+        ("%%a\n50% b\nc %%\n", &[(7, 7, "%"), (7, 8, "")]),
+        // The lines are of a container.
+        ("> a %%x\n> b%% c\n", &[(7, 7, "\n")]),
+    ];
+    check_traces(cases);
+}
+
+/// A formula that its closer alone ends, and that the end of a line
+/// stops, goes on in the lines after it as code does. One in single
+/// dollars ends by what is around its closer too, and is read as one with
+/// the lines that could hold it.
+#[test]
+fn a_formula_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a $$x\nb *c$$ d\ne\n",
+            &[(10, 12, ""), (10, 10, "$$"), (2, 3, ""), (2, 2, "$")],
+        ),
+        // A line between is all formula, and spaces at the ends go.
+        (
+            "a $$ x\n   b `c`\n d $$ e\n",
+            &[(10, 10, "y"), (10, 10, "$"), (10, 10, "$"), (10, 12, "")],
+        ),
+        // The forms in backslashes, and a bracket that a backslash holds.
+        (
+            "a \\\\(x\nb \\) c\nd\\\\) e\n",
+            &[(19, 20, ""), (19, 19, ")"), (2, 3, "")],
+        ),
+        (
+            "a \\\\[x\nb ] c\nd\\\\] e\n",
+            &[(9, 9, "\\\\"), (9, 11, ""), (3, 3, "\\")],
+        ),
+        // Code in the formula, and a formula in code.
+        (
+            "a $$x `y\nz$$ w` v\n",
+            &[(6, 7, ""), (2, 4, ""), (2, 2, "`")],
+        ),
+        ("a `x $$y\nz` w$$ v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // Single dollars.
+        ("a $x\nb$ c $$d\ne$ f$$\n", &[(6, 7, ""), (6, 6, "$")]),
+    ];
+    check_traces(cases);
+}
+
+/// HTML that its closer alone ends (a comment, character data, an
+/// instruction), and that the end of a line stops, goes on in the lines
+/// after it as code does. A tag does not: what it is turns on each byte.
+#[test]
+fn html_that_a_line_stops_reads_on_in_the_lines_after_it() {
+    let cases: &[Trace] = &[
+        // Formed, then with no end, then formed again.
+        (
+            "a <!--x\nb *c--> d\ne\n",
+            &[(12, 15, ""), (12, 12, "-->"), (2, 3, ""), (2, 2, "<")],
+        ),
+        // A line between is all comment, after spaces that are not its.
+        (
+            "a <!-- x\n   b `c`\n d --> e\n",
+            &[(12, 12, "y"), (12, 12, "--"), (14, 14, ">"), (12, 15, "")],
+        ),
+        // A comment that is empty, and one that ends at its opener.
+        (
+            "a <!-->x\nb--> c\n",
+            &[(5, 6, ""), (5, 5, "-"), (5, 5, ">")],
+        ),
+        // Character data and an instruction.
+        (
+            "a <![CDATA[x\nb ]> c\nd]]> e\n",
+            &[(15, 15, "]"), (15, 16, ""), (3, 4, "")],
+        ),
+        (
+            "a <?x\nb > c\nd?> e\n",
+            &[(8, 8, "?"), (8, 9, ""), (3, 4, "")],
+        ),
+        // Code in a comment, and a comment in code.
+        (
+            "a <!--x `y\nz--> w` v\n",
+            &[(8, 9, ""), (2, 6, ""), (2, 2, "`")],
+        ),
+        ("a `x <!--y\nz` w--> v\n", &[(2, 3, ""), (4, 4, "`")]),
+        // A tag, whose lines are read as one.
+        ("a <b c=\"x\ny\"> d\n", &[(9, 9, ">"), (9, 10, "")]),
+    ];
+    check_traces(cases);
+}
+
+/// A tile that stays keeps its owner where lines before it are written
+/// over from where a tile started: that tile started where the edit
+/// wrote, and the one that stays after what it wrote.
+#[test]
+fn a_tile_after_lines_that_are_written_over_keeps_its_owner() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(59, 59, ":::box\ninner\n:::\n")),
+        FuzzStep::SwitchProfile(2),
+        FuzzStep::Dual(
+            Edit::replace(16, 19, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(57, 60, "[t](u \""),
+        ),
+        FuzzStep::Lone(Edit::replace(0, 38, "\n\n````\n`\n\r\n | x")),
+        FuzzStep::Lone(Edit::replace(5, 5, "```rust\n")),
+        FuzzStep::Lone(Edit::replace(4, 7, "[^fn]")),
+        FuzzStep::Lone(Edit::replace(20, 25, "~~~\n")),
+        FuzzStep::Lone(Edit::replace(15, 20, ":::box\ninner\n:::\n")),
+    ];
+    let source = "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n";
+    check_trace(source, &steps, false).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// A letter that comes in code costs what its piece costs, however wide
+/// the line the code is in and however much lines it has: the pieces
+/// around the one with the letter are not read.
+#[test]
+fn a_letter_in_code_reads_no_more_of_wide_code() {
+    let cost = |words: usize, lines: bool| {
+        let end = if lines { "\n" } else { " " };
+        let body: String = (0..words)
+            .map(|word| format!("word {word:05}{end}"))
+            .collect();
+        let source = format!("a `{body}` b\n");
+        let at = source.len() / 2;
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut most = 0;
+        for (count, text) in ["x", "*", "[", "y"].iter().enumerate() {
+            let rev = session.snapshot().revision();
+            let (snapshot, _) = session
+                .submit_edits(rev, &[Edit::insert(at + count, *text)])
+                .expect("edit");
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(&snapshot.text()));
+            most = most.max(snapshot.counters().inline_bytes);
+        }
+        most
+    };
+    for lines in [false, true] {
+        for words in [1 << 10, 1 << 14] {
+            let most = cost(words, lines);
+            assert!(
+                most <= 16 << 10,
+                "lines {lines}: {most} bytes of {words} words"
+            );
+        }
+    }
+}
+
+/// The fence of a line with a backtick after it is no fence: the first
+/// piece of a long line reads otherwise when that backtick goes or comes,
+/// far in the line.
+#[test]
+fn a_fence_line_turns_on_a_backtick_far_in_it() {
+    for short in [false, true] {
+        let steps = [
+            FuzzStep::Lone(Edit::replace(28, 29, "")),
+            FuzzStep::Lone(Edit::replace(20, 20, "`")),
+        ];
+        check_trace("a\n\n```one two three four fi`e six\nb\n", &steps, short).unwrap();
+    }
+}
+
+/// An identifier on the first line of a list item, in its first block,
+/// names the item, in whatever piece of the line it is: it names the
+/// paragraph when a line before it is of the paragraph too, and when the
+/// item has other content first.
+#[test]
+fn an_identifier_far_in_the_first_line_of_an_item_names_the_item() {
+    let cases: &[Trace] = &[
+        (
+            "- one two three four five six seven #id#
+
+after
+",
+            &[
+                (36, 40, ""),
+                (35, 35, " #id#"),
+                (
+                    10, 10, "\
+  ",
+                ),
+                (10, 14, ""),
+            ],
+        ),
+        (
+            "- - one two three four five six seven #id#
+",
+            &[(2, 4, ""), (2, 2, "> "), (2, 4, "- ")],
+        ),
+        (
+            "1. one two three four
+   five six seven eight #id#
+",
+            &[(21, 25, " "), (21, 22, "\n   ")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// Runs of attention markers pair across the pieces of a paragraph, and
+/// across its lines, as they do in one text: each piece is read alone,
+/// and those whose runs pair with runs elsewhere are told so, wherever
+/// the edit is that makes a pair, takes one away, or turns it to another.
+#[test]
+fn runs_of_markers_pair_across_the_pieces_of_a_paragraph() {
+    let cases: &[Trace] = &[
+        // A pair in one line: its closer goes and comes.
+        (
+            "*aaaa bbbb cccc dddd* eeee\n",
+            &[(20, 21, ""), (20, 20, "*"), (0, 1, ""), (0, 0, "*")],
+        ),
+        // A pair across lines, and a letter between its runs.
+        (
+            "*aaaa bbbb\ncccc dddd* eeee\nffff\n",
+            &[(13, 13, "x"), (20, 21, ""), (20, 20, "*"), (0, 1, "_")],
+        ),
+        // The run that closes one pair opens no other: each run of a piece
+        // tells, and none of them alone.
+        (
+            "*xxxx yyyy**zzzz* wwww**\n",
+            &[(0, 1, ""), (0, 0, "*"), (22, 24, ""), (22, 22, "**")],
+        ),
+        // A pair in a pair.
+        (
+            "**aaaa *bbbb\ncccc* dddd** eeee\n",
+            &[(17, 18, ""), (17, 17, "*"), (23, 25, ""), (0, 2, "")],
+        ),
+        // A pair takes the opener between its runs away.
+        (
+            "*aaaa _bbbb cccc* dddd_\n",
+            &[(16, 17, ""), (16, 16, "*"), (0, 1, ""), (0, 0, "*")],
+        ),
+        // A word body holds no whitespace, and no line ending.
+        (
+            "x^aaaa\nbbbb^ cccc ~dddd eeee~\n",
+            &[(6, 7, ""), (6, 6, " "), (6, 7, "\n")],
+        ),
+        // Three lines, and runs that the rule of three tells apart.
+        (
+            "***aaaa bbbb\ncccc** dddd\neeee* ffff\n",
+            &[(17, 19, ""), (17, 17, "**"), (29, 30, ""), (0, 3, "*")],
+        ),
+        // The whitespace that starts a line and that ends one is the
+        // paragraph's, in a node that the line before left open too.
+        (
+            "==aaaa  \n  bbbb== cccc\n",
+            &[(11, 11, "x"), (0, 2, ""), (0, 0, "=="), (8, 9, " ")],
+        ),
+        // In a quote and in an item of a list.
+        (
+            "> *aaaa bbbb\n> cccc dddd* eeee\n\n- ~~aaaa bbbb\n  cccc~~ dddd\n",
+            &[(24, 25, ""), (24, 24, "*"), (53, 55, ""), (53, 53, "~~")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// Words with no markers, `count` of them: a line of them is cut where
+/// its words tell, and holds more than a label does when `count` is
+/// `900`.
+fn words(count: usize) -> String {
+    (0..count)
+        .map(|at| format!("w{} ", at * 7919 % 1000))
+        .collect()
+}
+
+/// A text, the places of its bytes to take out and put back, and the
+/// edits of it: from where, to where, and the text to put there.
+type Marked<'a> = (String, Vec<usize>, Vec<(usize, usize, &'a str)>);
+
+/// Each text of `cases` reads as the oracle reads it, in lines and in
+/// short pieces: as it is, with each of its bytes at `marks` taken out
+/// and put back in turn, and after each of its edits.
+fn check_marks(cases: &[Marked<'_>]) {
+    for (source, marks, edits) in cases {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(source));
+            checks::check_nodes(source, &snapshot);
+            checks::check_tokens(source, &snapshot);
+            let mut steps: Vec<FuzzStep> = vec![];
+            for at in marks {
+                steps.push(FuzzStep::Lone(Edit::delete(*at, *at + 1)));
+                steps.push(FuzzStep::Lone(Edit::insert(*at, &source[*at..=*at])));
+            }
+            for (start, end, text) in edits {
+                steps.push(FuzzStep::Lone(Edit::replace(*start, *end, *text)));
+            }
+            check_trace(source, &steps, short).unwrap_or_else(|(step, what)| {
+                let what: String = what.chars().take(400).collect();
+                panic!("{:.40} step {step}: {what}", source)
+            });
+        }
+    }
+}
+
+/// Brackets pair across the pieces of a paragraph, each piece read
+/// alone: a label start and a `]` more than a label apart make a link,
+/// an image, a span or an inline note, as the text after the `]` tells,
+/// and nothing that a label names. The runs of attention markers pair in
+/// the node of the label they are in, a link in the label leaves its
+/// start no link, and a link with no brackets is none after a start that
+/// is open.
+#[test]
+fn brackets_pair_across_the_pieces_of_a_paragraph() {
+    let far = words(900);
+    let lines: String = (0..220)
+        .map(|at| format!("some words in line {at}\n"))
+        .collect();
+    let end = |head: &str| head.len() + far.len();
+    let cases = vec![
+        // A link, whose resource the text after the `]` holds.
+        (
+            format!("[a {far}b](http://x.z \"t\") c\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2, end("[a ") + 14],
+            vec![(1, 1, "[x](v) "), (1, 8, ""), (1, 1, "*"), (0, 2, "[")],
+        ),
+        // One over lines.
+        (
+            format!("x [a\n{lines}b](u) *c\n{lines}d* e\n"),
+            vec![2, 5 + lines.len() + 1, 5 + lines.len() + 7],
+            vec![(40, 40, "]"), (40, 41, ""), (40, 40, "[")],
+        ),
+        // Runs pair in the label, and around it.
+        (
+            format!("*a [b {far}c* d](u) e*\n"),
+            vec![0, 3, end("*a [b ") + 1, end("*a [b ") + 4],
+            vec![],
+        ),
+        (
+            format!("[a {far}*b {far}c](u) d* e\n"),
+            vec![0, end("[a "), 2 * end("[a ") + 1],
+            vec![],
+        ),
+        // An image with dimensions, a span, an inline note.
+        (
+            format!("![alt {far}|100x200](src) c\n"),
+            vec![0, 1, end("![alt "), end("![alt ") + 8],
+            vec![],
+        ),
+        (
+            format!("[a {far}b]{{.cls}} c\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2],
+            vec![],
+        ),
+        (
+            format!("^[note {far}end] after\n"),
+            vec![0, 1, end("^[note ") + 3],
+            vec![],
+        ),
+        // A full reference, and what a label alone would name.
+        (
+            format!("[a {far}b][ref] c\n\n[ref]: /url\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2],
+            vec![],
+        ),
+        (
+            format!("[a {far}b] c [^n {far}d](u) e\n"),
+            vec![0, end("[a ") + 1],
+            vec![],
+        ),
+        // A link in the label, and a label in a label.
+        (
+            format!("[a [b](c) {far}d](e) f\n"),
+            vec![0, 3, 5, end("[a [b](c) ") + 1],
+            vec![],
+        ),
+        (
+            format!("[a {far}[b {far}c](u) {far}d](v) e\n"),
+            vec![0, end("[a "), 2 * end("[a ") + 1, 3 * end("[a ") + 8],
+            vec![],
+        ),
+        (
+            format!("a {far}] b {far}[c {far}d](u) e] f\n"),
+            vec![end("a "), 2 * end("a ") + 2, 3 * end("a ") + 4],
+            vec![],
+        ),
+        // A link with no brackets is none in a label that is open.
+        (
+            format!("[a {far}www.example.com b\n{far}http://x.z c\n"),
+            vec![0],
+            vec![(end("[a ") + 18, end("[a ") + 18, "]"), (0, 1, "^[")],
+        ),
+        // A start and a `]` that come to be a label apart, and less.
+        (
+            format!("[a {}b](u) c\n", words(500)),
+            vec![0],
+            vec![
+                (3, 3, "more words "),
+                (3, 3, &far),
+                (3, 3 + far.len(), ""),
+                (3, 14, ""),
+            ],
+        ),
+    ];
+    check_marks(&cases);
+}
+
+/// A bracket is a group of citations, or the tail of a key, whatever it
+/// holds and however much: what is between its start and its `]` tells
+/// with none of it read again, and each `;` and each key of it that comes
+/// or goes tells anew.
+#[test]
+fn citations_pair_across_the_pieces_of_a_paragraph() {
+    let far = words(900);
+    let end = |head: &str| head.len() + far.len();
+    let cases = vec![
+        // A group, whose keys are far from each other and from its ends.
+        (
+            format!("x [see @a, p. 1 {far}; {far}@b and {far}] y\n"),
+            vec![
+                2,
+                end("x [see @a, p. 1 "),
+                2 * far.len() + 18,
+                3 * far.len() + 25,
+            ],
+            vec![(7, 8, ""), (7, 7, "@"), (2, 3, ""), (2, 2, "![")],
+        ),
+        // A section with no key leaves it brackets, and a tail.
+        (
+            format!("[@a; {far}no key {far}; @c]\n"),
+            vec![0, 3, 2 * far.len() + 12],
+            vec![],
+        ),
+        (
+            format!("x @a [p. 1 {far}; {far}@b] y\n"),
+            vec![2, 5, end("x @a [p. 1 "), 2 * far.len() + 15],
+            vec![(2, 2, "["), (2, 3, "")],
+        ),
+        // Brackets in a group are held in it, as they are closed or not.
+        (
+            format!("[@a [b; {far}c](u) {far}; see [x; {far}y] @b {far}] z\n"),
+            vec![0, 4, end("[@a [b; ") + 1],
+            vec![],
+        ),
+        (
+            format!("[@a; [@b {far}; @c]; {far}@d]\n"),
+            vec![0, 5, end("[@a; [@b ")],
+            vec![],
+        ),
+        // An inline note holds more than spaces and tabs.
+        (
+            format!("a ^[ {far}] b ^[ \t ] c\n"),
+            vec![2, 3],
+            vec![(5, 5 + far.len(), ""), (5, 5, "x")],
+        ),
+    ];
+    check_marks(&cases);
+}
+
+/// A `www.` that the whitespace after it ends in a piece is a link, as
+/// the word that the next piece starts with is the text after it.
+#[test]
+fn a_bare_link_ends_where_a_piece_ends() {
+    for source in ["a www. x.am b\n", "x[i](u) 1  www. x.am **\n"] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A scan that the end of a line stops is asked of the text after it as
+/// the line was read: in the label that is open before it, where a bare
+/// link is none and leaves the opener of raw text one.
+#[test]
+fn a_scan_is_asked_in_the_brackets_around_it() {
+    for source in ["d[\nwww.`\n`", "d[\nwww.x$$\n|$$\n", "d[\nwww.x%%\n|%%\n"] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A title that the text after its tile closes forms in the pass that
+/// reads a tile before it line by line again: raw text opens in that one.
+#[test]
+fn a_scan_settles_while_a_tile_is_read_apart() {
+    let steps = [FuzzStep::Lone(Edit::replace(23, 24, "[t](u \""))];
+    if let Err((_, detail)) = check_trace("word r[%% o]rd word word w\")rd ", &steps, true) {
+        panic!("{detail}");
+    }
+}
+
+/// Brackets that chain, each start a label or less before a `]` in a
+/// piece after it, are each read in their own piece, which is told what
+/// is open before it, however the text was cut when it was read first.
+#[test]
+fn brackets_that_chain_are_read_in_their_pieces() {
+    let steps = [FuzzStep::Lone(Edit::replace(2, 7, "<![CDATA["))];
+    if let Err((_, detail)) = check_trace(": ord wod w][  f\n]\n)", &steps, true) {
+        panic!("{detail}");
+    }
+}
+
+/// An identifier line is content with a lax line after it: where a tile
+/// ends between the two, the containers of the identifier line stay open,
+/// and the lax line is read as what interrupts that content, or goes on
+/// with it.
+#[test]
+fn a_lax_line_is_read_after_an_identifier_line() {
+    for source in [
+        ">#d#\nh|||\n>-|-|-\n>x\n",
+        ">#d#\nh|||\n>-|-|-\n",
+        ">#d#\nh\n>x\n",
+        ">#d#\n>h|||\n>-|-|-\n",
+        ">#d#\n# h\n",
+        ">#d#\n- h\n>x\n",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A start that is text where the suffix of a citation starts, in a
+/// piece before the one of its `]`, is in that suffix: a bracket right
+/// after the first key of a section of a group around it is no tail.
+#[test]
+fn a_start_that_is_text_is_in_the_suffix_it_starts() {
+    let far = words(400);
+    for source in [
+        format!("[a @k [6 {far}w]] c\n"),
+        format!("[a @k [6 {far}w]; @b] c\n"),
+        format!("[a @k [6 {far}w] {far}] c\n"),
+        format!("[@k [6 {far}w]] c\n"),
+        format!("@i [a @k [6 {far}w]] c\n"),
+        format!("[a {far} @k [6 {far}w]]>89 b](u) c\n"),
+        "`Term\n[@a [x] Def\nng]]=|<\r\nDAT](u) c\n".to_string(),
+    ] {
+        for short in [true, false] {
+            let snapshot = open(&source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(&source),
+                "{:.40} {short}",
+                source
+            );
+        }
+    }
+}
+
+/// A piece that was told of a bracket around it, whose text turns to
+/// raw text that holds none of the bracket, is told so: the key of a
+/// group, a start that a `]` far after it closed, in a code span that
+/// an edit opens before them.
+#[test]
+fn a_piece_that_turns_raw_is_told_no_bracket() {
+    let far = words(300);
+    for source in [
+        format!("[a w2 {far} @k [3 {far} w` {far} w3]] c\n"),
+        format!("[a w2 {far} @k {far} w` {far} w3] c\n"),
+        format!("[a w2 {far} @k w` {far} w3] c\n"),
+        format!("[a w2 {far} [3 {far} w` {far} w3](u)](v) c\n"),
+    ] {
+        for short in [true, false] {
+            let steps = [
+                FuzzStep::Lone(Edit::insert(5, "`")),
+                FuzzStep::Lone(Edit::delete(5, 6)),
+            ];
+            check_trace(&source, &steps, short).unwrap_or_else(|(step, what)| {
+                let what: String = what.chars().take(400).collect();
+                panic!("{:.40} step {step}: {what}", source)
+            });
+        }
+    }
+}
+
+/// A section of citations that ends with the piece before its key
+/// holds what is before the whitespace that the piece ends with: a
+/// space after a backslash is of it, and the spaces before a line
+/// ending are not.
+#[test]
+fn a_section_ends_before_the_whitespace_of_its_piece() {
+    let far = words(300);
+    for source in [
+        "[ [W. \n@k]]".to_string(),
+        "[ [W.  \n@k]]".to_string(),
+        "[ [W.\\\n@k]]".to_string(),
+        "[ [W.\\   \n@k]]".to_string(),
+        "[ [W.\\ \n@k]]".to_string(),
+        "[ [W. \\ \n@k]]".to_string(),
+        "[ [W. \\\t\n@k]]".to_string(),
+        format!("[{far}W\\  @k]"),
+        format!("[{far}W  @k]"),
+        format!("[{far}W \n@k]"),
+        format!("[{far}W\t \n@k; {far} \n ; @b {far} \n ]"),
+    ] {
+        for short in [true, false] {
+            let snapshot = open(&source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(&source),
+                "{:.40} {short}",
+                source
+            );
+        }
+    }
+}
+
+/// A link with no brackets is none in a label that is open: after a
+/// `]` of its text that closes a start of the text before, the start
+/// below that one tells.
+#[test]
+fn a_bare_link_is_told_the_start_that_a_close_leaves_open() {
+    for source in [
+        "[@a ^[w\nlia] www.ex.am x",
+        "[^[w\nlia] www.ex.am x",
+        "[@a [w\nlia] www.ex.am x",
+        "^[a [w\nlia] www.ex.am x",
+        "[a [b [w\nlia] c] www.ex.am x",
+        "[@a\nlia www.ex.am x",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A key after the first of its section has its tail: where the first
+/// is in a piece before, the piece of the tail is told so.
+#[test]
+fn a_tail_in_a_section_that_has_its_key_is_a_tail() {
+    for source in [
+        "x [@a\n@k [a]]\n",
+        "x [@a u\n@k [%a]]\n",
+        "[b @a\n@k [a]; @c]\n",
+        "[b @a\nc @k [a]]\n",
+        "[b @a\n@k [a]\nc]\n",
+        "[b\n@k [a]\nc]\n",
+        "[b\n@k [a]]\n",
+        "[b @a;\n@k [a]]\n",
+        "@i [b @a\n@k [a]]\n",
+        "@i [b\n@k [a]]\n",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A tile that united lines, for a `]` whose attributes go on in the
+/// line after, is told that a `]` before it closed the start: its lines
+/// are read alone again, and are tiles of their own with no such scan.
+#[test]
+fn a_tile_told_no_start_unites_its_lines_no_more() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(15, 20, "^[")),
+        FuzzStep::Lone(Edit::replace(16, 16, "]")),
+        FuzzStep::Lone(Edit::replace(85, 85, "![[embed.png]]")),
+        FuzzStep::Lone(Edit::replace(85, 90, "]{.c}")),
+        FuzzStep::Lone(Edit::replace(65, 75, "- ")),
+        FuzzStep::Lone(Edit::replace(11, 14, "$$")),
+        FuzzStep::Dual(
+            Edit::replace(3, 6, "- > ```\n"),
+            Edit::replace(81, 84, "=="),
+        ),
+        FuzzStep::Dual(
+            Edit::replace(15, 18, "~"),
+            Edit::replace(83, 86, "> [!note] Callout\n"),
+        ),
+        FuzzStep::Dual(
+            Edit::replace(54, 54, "]"),
+            Edit::replace(65, 71, "[[Wiki|Alias]]"),
+        ),
+    ];
+    if let Err((_, detail)) = check_trace(&"word ".repeat(300), &steps, true) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
+}
+
+/// A line with a `]` that was told a start before it, which an edit
+/// takes away, is told so before what it scanned for after the `]`
+/// ties it to the lines after it.
+#[test]
+fn a_line_is_told_no_start_before_its_scan_ties_it() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(1734, 1738, "![[embed.png]]")),
+        FuzzStep::Lone(Edit::replace(3704, 3707, "\n\n[^fn]: note text\n\n")),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            50,
+            "e\u{301}ATA[: ~猫inner\n::[t](++u \"\n1. [~~ki|Alias]~~",
+        )),
+        FuzzStep::Dual(
+            Edit::replace(25, 25, "\r\n"),
+            Edit::replace(40, 41, "][id]"),
+        ),
+        FuzzStep::Lone(Edit::replace(28, 31, "^")),
+        FuzzStep::Lone(Edit::replace(17, 22, "::: box\ninner\n:::\n")),
+        FuzzStep::Dual(
+            Edit::replace(4, 7, "#id#\n"),
+            Edit::replace(43, 46, ":::box\ninner\n:::\n"),
+        ),
+    ];
+    let source = format!("[a {}b](u) c\n", words(900));
+    if let Err((_, detail)) = check_trace(&source, &steps, false) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
+}
+
+/// A key has its tail past the spaces of a hard break and its line
+/// ending: the line of the key offers it to the line after.
+#[test]
+fn a_key_before_a_hard_break_has_its_tail() {
+    for source in [
+        "@a  \n[x] ",
+        "'-[@a  \n[x] ",
+        "@a   \n [x; @b] c",
+        "@a\\\n[x]",
+        "@a  \n\n[x]",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A line that ends with a key offers it to a bracket that starts the
+/// line after, whatever the line was told of the bracket around the
+/// key: the lines are tied as they are when each is read first.
+#[test]
+fn a_key_is_offered_in_a_bracket_that_is_told() {
+    for short in [true, false] {
+        let steps = [FuzzStep::Lone(Edit::replace(22, 23, "[t](u \""))];
+        let source = "[`[@a \n[^ ]]a](u) t\" \nx\n";
+        if let Err((_, detail)) = check_trace(source, &steps, short) {
+            let detail: String = detail.chars().take(400).collect();
+            panic!("{detail}");
+        }
+    }
+}
+
+/// A section that holds nothing in the piece it starts in ends where
+/// it starts: the citation of a key whose tail has its `]` in the line
+/// after ends where the bracket opens.
+#[test]
+fn a_section_that_holds_none_ends_where_it_starts() {
+    for source in [
+        "@k [\n]",
+        "@k [ \n ]",
+        "x @k [\n] x",
+        "@k [;\n]",
+        "[@a; \n]",
+        "[@a; \n; ]",
+        "[ \n @a]",
+        "[x; \n@a]",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// The brackets of the lines are paired once what each line scans for
+/// is settled: a `[` in raw text that the lines after close is no start
+/// that a `]` after it is told.
+#[test]
+fn brackets_pair_after_raw_text_is_settled() {
+    let steps = [
+        FuzzStep::Dual(
+            Edit::replace(229, 232, "{.cls # anchor}"),
+            Edit::replace(833, 836, "][id]"),
+        ),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            106,
+            "\n![*\n[!~~~\n| b || d \\| e | f |\n::: box\ninner\n:::\ne#id#\n[Wiki|A==; ias]]a=b\n$$~~t](\" \nd\"[x\r)p[x] g\\\"]]",
+        )),
+        FuzzStep::Lone(Edit::replace(1, 2, "[x] ")),
+        FuzzStep::Dual(
+            Edit::replace(32, 35, "<![CDATA["),
+            Edit::replace(59, 62, "::: box\ninner\n:::\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(66, 71, "]]>")),
+        FuzzStep::Lone(Edit::replace(3, 7, "*")),
+        FuzzStep::Lone(Edit::replace(2, 5, "```\n\n")),
+        FuzzStep::Lone(Edit::replace(11, 13, "> ")),
+    ];
+    if let Err((_, detail)) = check_trace(&"word ".repeat(300), &steps, true) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
+}
+
+/// Each part of a delimiter row tells the alignments of its cells, and no
+/// tile holds those of the whole table: a part of a row shows the columns
+/// that it has cells in, and a colon typed in the delimiter row tells
+/// each tile of the table that shows its column.
+#[test]
+fn a_part_of_a_delimiter_row_tells_its_columns() {
+    let source = "| a | b | c | d | e |\n| - | - | - | - | - |\n| 1 | 2 | 3 | 4 | 5 |\n| 6 | 7 |\n| 1 | 2 | 3 | 4 | 5 |\n\nend\n";
+    let rule = source.find("| -").expect("the delimiter row");
+    for short in [true, false] {
+        for column in 0..5 {
+            let mut session = open(source, DialectProfile::core(), short);
+            let mut before = session.snapshot();
+            checks::check_nodes(source, &before);
+            // A colon before the dashes of the column, then one after
+            // them, then the first one goes.
+            let at = rule + 4 * column + 2;
+            let edits = [
+                Edit::insert(at, ":"),
+                Edit::insert(at + 2, ":"),
+                Edit::delete(at, at + 1),
+            ];
+            for (step, edit) in edits.into_iter().enumerate() {
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[edit])
+                    .expect("edit the delimiter row");
+                let now = after.text();
+                let told = format!("{now:?} column {column} step {step} short {short}");
+                assert_eq!(after.materialize_ast(), baseline_parse(&now), "{told}");
+                let fresh = open(&now, DialectProfile::core(), short);
+                checks::check_same(&now, &after, &fresh.snapshot());
+                checks::check_nodes(&now, &after);
+                diffs::check_diff(&now, &before, &after, &diff);
+                before = after;
+            }
+        }
+    }
+}
+
+/// A colon typed in a cell of the delimiter row of a wide table reads
+/// again the piece it is in and the first piece of the head row, which
+/// asks whether the two rows make a table: the alignments of the other
+/// columns are in the pieces that tell them.
+#[test]
+fn a_colon_in_a_wide_delimiter_row_is_read_in_its_piece() {
+    const CELLS: usize = 1_000;
+    let mut source = String::new();
+    for cell in ["| h00000 ", "| ------ ", "| c00000 ", "| d "] {
+        source.push_str(&cell.repeat(CELLS));
+        source.push_str("|\n");
+    }
+    let line = 9 * CELLS + 2;
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    for column in [0, 63, 64, 500, 999] {
+        let at = line + 9 * column + 2;
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::replace(at, at + 1, ":")])
+            .expect("edit the delimiter row");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "{column}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        checks::check_nodes(&now, &after);
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 3 * 1_024,
+            "column {column} scanned {}",
+            counters.scanned_bytes
+        );
+        before = after;
+    }
+}
+
+/// A piece of a long line of a paragraph that the line goes on after has
+/// more than 512 bytes and no more than 2048, wherever its words fall:
+/// but for a word that is longer, which is in one piece. A letter typed
+/// in the line leaves it cut as a line that was never edited is.
+#[test]
+fn a_piece_of_a_line_is_of_a_bound_size() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut source = String::new();
+    while source.len() < 400_000 {
+        let size = 1 + next() % 9;
+        for _ in 0..size {
+            source.push(char::from(
+                b'a' + u8::try_from(next() % 26).expect("a letter"),
+            ));
+        }
+        source.push(' ');
+    }
+    let word = source.len();
+    source.push_str(&"w".repeat(5_000));
+    source.push_str(" end of the line\n");
+    let sizes = |snapshot: &Snapshot, text: &str| {
+        let count = snapshot.piece_count();
+        for piece in 0..count {
+            let bounds = snapshot.piece_bounds_at(piece).expect("piece");
+            let size = bounds.end - bounds.start;
+            let wide = text[bounds.start..bounds.end].contains("wwww");
+            assert!(size <= 2_048 || wide, "piece {piece} has {size} bytes");
+            assert!(size > 512 || piece + 1 == count, "piece {piece} has {size}");
+            assert!(
+                !wide || size <= 5_000 + 2 * 2_048,
+                "piece {piece} has {size}"
+            );
+        }
+        count
+    };
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(sizes(&before, &source) >= word / 2_048);
+    assert_eq!(before.materialize_ast(), baseline_parse(&source));
+    for at in [word / 2, 600, word - 3, word + 2_500] {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::insert(at, "x")])
+            .expect("edit the line");
+        let now = after.text();
+        sizes(&after, &now);
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "{at}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        before = after;
+    }
+}
+
+/// A line of the same words over and over tells no best place to cut it
+/// at, and is cut where it was before: bytes typed in it move no cut
+/// after them, so the pieces after the one they are in are kept.
+#[test]
+fn a_line_of_the_same_words_is_cut_where_it_was() {
+    let source = format!("{}end\n", "word ".repeat(20_000));
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(before.piece_count() >= source.len() / 2_048);
+    let edits = [
+        Edit::insert(50_002, "abc"),
+        Edit::insert(50_002, "abc"),
+        Edit::insert(20_000, " new word"),
+        Edit::delete(70_001, 70_009),
+        Edit::insert(3, "xyz"),
+        Edit::insert(99_990, "abc"),
+    ];
+    for (step, edit) in edits.into_iter().enumerate() {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[edit])
+            .expect("edit the line");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 4 * 2_048,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+        for piece in 0..after.piece_count() {
+            let bounds = after.piece_bounds_at(piece).expect("piece");
+            assert!(
+                bounds.end - bounds.start <= 2_048,
+                "step {step} piece {piece}"
+            );
+        }
+        before = after;
+    }
+}
+
+/// A body line of a fenced block is cut as a line of a paragraph is: an
+/// edit in it reads the pieces around it, and the block reads as it does
+/// whole.
+#[test]
+fn a_line_of_a_fenced_block_is_cut_in_its_line() {
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut line = String::new();
+    while line.len() < 60_000 {
+        let size = 1 + next() % 9;
+        for _ in 0..size {
+            line.push(char::from(
+                b'a' + u8::try_from(next() % 26).expect("a letter"),
+            ));
+        }
+        line.push(if next() % 7 == 0 { '\t' } else { ' ' });
+    }
+    let cases = [
+        ("```rust\n", "\nlast line\n```\n\nafter\n"),
+        ("> - ~~~\n>   first\n>   ", "\n>   ~~~\n"),
+        ("$$\n", "\n$$\n\nafter\n"),
+        ("```\n", ""),
+    ];
+    for (head, tail) in cases {
+        let source = format!("before\n\n{head}{line}end{tail}");
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut before = session.snapshot();
+        assert!(
+            before.piece_count() >= line.len() / 2_048,
+            "{head:?} has {} pieces",
+            before.piece_count()
+        );
+        assert_eq!(
+            before.materialize_ast(),
+            baseline_parse(&source),
+            "{head:?}"
+        );
+        let fresh = Session::open(&source, DialectProfile::core()).expect("open");
+        checks::check_same(&source, &before, &fresh.snapshot());
+        let from = 8 + head.len();
+        // The line is one token, however it is cut.
+        let tile = before.tile_at_byte(from + 100).expect("a tile");
+        let tokens = before.tile_tokens(tile).expect("tokens");
+        let token = tokens
+            .iter()
+            .find(|token| token.bounds.start <= from + 100 && from + 100 < token.bounds.end)
+            .expect("a token");
+        assert_eq!(
+            (token.bounds.start, token.bounds.end),
+            (from, from + line.len() + 3),
+            "{head:?}"
+        );
+        let edits = [
+            Edit::insert(from + 30_001, "abc"),
+            Edit::delete(from + 10_000, from + 10_007),
+            Edit::insert(from + 2, "x y"),
+            Edit::insert(from + 59_000, "\n"),
+            Edit::insert(from + 45_000, "```"),
+        ];
+        for (step, edit) in edits.into_iter().enumerate() {
+            let (after, diff) = session
+                .submit_edits(before.revision(), &[edit])
+                .expect("edit the line");
+            let now = after.text();
+            assert_eq!(
+                after.materialize_ast(),
+                baseline_parse(&now),
+                "{head:?} step {step}"
+            );
+            let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+            checks::check_same(&now, &after, &fresh.snapshot());
+            diffs::check_diff(&now, &before, &after, &diff);
+            let counters = after.counters();
+            assert_eq!(counters.full_fallbacks, 0);
+            assert!(
+                counters.scanned_bytes <= 6 * 2_048,
+                "{head:?} step {step} scanned {}",
+                counters.scanned_bytes
+            );
+            for piece in 0..after.piece_count() {
+                let bounds = after.piece_bounds_at(piece).expect("piece");
+                assert!(
+                    bounds.end - bounds.start <= 2_048,
+                    "{head:?} step {step} piece {piece}"
+                );
+            }
+            before = after;
+        }
+    }
 }

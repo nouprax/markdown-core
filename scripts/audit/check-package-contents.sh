@@ -23,10 +23,13 @@ if grep -R -I -n -E "$retired_parser_api_pattern" \
 fi
 
 cmp LICENSE packages/es-markdown-core/LICENSE
+# A session's snapshots and their tokens are the editor surface
+# (docs/architecture/editor-integration.md §6), so those two words are not
+# retired ones.
 node packages/es-markdown-core/scripts/build.mjs >/dev/null
 find packages/es-markdown-core/dist -type f -name '*.d.ts' \
     ! -path '*/runtime/*' ! -path '*/wire/*' -exec grep -H -n -E \
-    '\b(render|feed|stream|snapshot|delta|diagnostic|CST|Concrete|ConcreteSyntax|Token|Trivia|Recovery|set[A-Z]|insert|append|prepend|replace|unlink|nativeHandle|pointer|memory|wasm)\b' \
+    '\b(render|feed|stream|delta|diagnostic|CST|Concrete|ConcreteSyntax|Trivia|Recovery|set[A-Z]|insert|append|prepend|replace|unlink|nativeHandle|pointer|memory|wasm)\b' \
     {} + | grep -v -E '/session\.d\.ts:[0-9]+:[[:space:]]*append\(' >"$temp_dir/es-retired-declarations.txt" || true
 if [ -s "$temp_dir/es-retired-declarations.txt" ]; then
     cat "$temp_dir/es-retired-declarations.txt"

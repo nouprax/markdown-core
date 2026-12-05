@@ -103,13 +103,15 @@ use crate::construct::parts::space_or_tab::{
     space_or_tab_with_options, Options as SpaceOrTabOptions,
 };
 use crate::construct::{blank_line, parts};
-use crate::event::Name;
+use crate::event::{Event, Kind, Name};
+use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::{
     constant::{HTML_BLOCK_NAMES, HTML_CDATA_PREFIX, HTML_RAW_NAMES, HTML_RAW_SIZE_MAX, TAB_SIZE},
     slice::Slice,
 };
+use core::ops::Range;
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Bytes(b"\t <");
@@ -835,12 +837,110 @@ fn continuation_close(tokenizer: &mut Tokenizer) -> State {
 ///               ^
 /// ```
 fn continuation_after(tokenizer: &mut Tokenizer) -> State {
+    sequences(tokenizer);
     tokenizer.exit(Name::HtmlFlow);
     // Feel free to interrupt.
     tokenizer.interrupt = false;
     // No longer concrete.
     tokenizer.concrete = false;
     State::Ok
+}
+
+/// The sequences of the HTML block whose text is `html`, when it holds
+/// one comment that its own `-->` closes, with whitespace alone after
+/// that: where its `<!--` is, and where what closes it is (the `>` of
+/// `<!-->`).
+pub fn comment(html: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let lead = html.len() - html.trim_start_matches([' ', '\t']).len();
+    let rest = &html[lead..];
+    if !rest.starts_with("<!--") {
+        return None;
+    }
+    let close = rest[2..].find("-->")? + 2;
+    if !rest[close + 3..]
+        .trim_end_matches([' ', '\t', '\n'])
+        .is_empty()
+    {
+        return None;
+    }
+    let open = lead..lead + 4;
+    Some((open.clone(), (lead + close).max(open.end)..lead + close + 3))
+}
+
+/// Where comments are a feature, the `<!--` and the `-->` of the HTML
+/// block that ends here, when it is a comment, are its sequences.
+fn sequences(tokenizer: &mut Tokenizer) {
+    if !tokenizer.has_feature(Feature::Comments) {
+        return;
+    }
+    let bytes = tokenizer.parse_state.bytes;
+    let mut first = tokenizer.events.len();
+    while tokenizer.events[first - 1].name != Name::HtmlFlow {
+        first -= 1;
+    }
+    // The text of the block, a line of it a line feed after its data, and
+    // where in it each data token starts.
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    for (index, event) in tokenizer.events.iter().enumerate().skip(first) {
+        if event.kind != Kind::Enter {
+            continue;
+        }
+        match event.name {
+            Name::HtmlFlowData => {
+                let end = tokenizer.events[index + 1].point.index;
+                parts.push((text.len(), index));
+                text.push_str(&String::from_utf8_lossy(&bytes[event.point.index..end]));
+            }
+            Name::LineEnding => text.push('\n'),
+            _ => {}
+        }
+    }
+    let Some((open, close)) = comment(&text) else {
+        return;
+    };
+    // The token each sequence is in, and the cuts in it.
+    let part = |at: usize| parts.partition_point(|(start, _)| *start <= at) - 1;
+    let mut cuts: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    for range in [open, close] {
+        let (start, index) = parts[part(range.start)];
+        let cut = (range.start - start, range.end - start);
+        match cuts.last_mut() {
+            Some((known, list)) if *known == index => list.push(cut),
+            _ => cuts.push((index, vec![cut])),
+        }
+    }
+    for (index, list) in cuts.into_iter().rev() {
+        let enter = tokenizer.events[index].clone();
+        let exit = tokenizer.events[index + 1].clone();
+        let base = enter.point.index;
+        let mut events = Vec::new();
+        let mut point = enter.point.clone();
+        let mut piece = |name: Name, to: usize, events: &mut Vec<Event>| {
+            if base + to > point.index {
+                let next = point.shift_to(bytes, base + to);
+                events.push(Event {
+                    kind: Kind::Enter,
+                    name,
+                    point: point.clone(),
+                    link: None,
+                });
+                events.push(Event {
+                    kind: Kind::Exit,
+                    name,
+                    point: next.clone(),
+                    link: None,
+                });
+                point = next;
+            }
+        };
+        for (from, to) in list {
+            piece(Name::HtmlFlowData, from, &mut events);
+            piece(Name::HtmlCommentSequence, to, &mut events);
+        }
+        piece(Name::HtmlFlowData, exit.point.index - base, &mut events);
+        tokenizer.events.splice(index..index + 2, events);
+    }
 }
 
 /// Before eol, expecting blank line.

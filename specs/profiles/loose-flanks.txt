@@ -1,0 +1,899 @@
+# LooseFlanks
+
+A delimiter run next to punctuation opens and closes by the whitespace around it alone.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -LooseFlanks`
+- `commonmark +LooseFlanks`
+- `commonmark`
+
+The run closes after punctuation and before a letter.
+
+```````````````````````````````` example core
+**Note:**text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="Note:" children=0
+    └── Text scope=1:10..1:13 anchor=null attributes={} literal="text" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+**Note:**text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="**Note:**text" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+**Note:**text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="Note:" children=0
+    └── Text scope=1:10..1:13 anchor=null attributes={} literal="text" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+**Note:**text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="**Note:**text" children=0
+````````````````````````````````
+
+CommonMark example 352.
+
+```````````````````````````````` example core
+a*"foo"*
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    └── Emphasis scope=1:2..1:8 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:7 anchor=null attributes={} literal="\"foo\"" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a*"foo"*
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a*"foo"*
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    └── Emphasis scope=1:2..1:8 anchor=null attributes={} children=1
+        └── Text scope=1:3..1:7 anchor=null attributes={} literal="\"foo\"" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a*"foo"*
+.
+Document scope=1:1..1:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:8 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:8 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````
+
+CommonMark example 380.
+
+```````````````````````````````` example core
+a**"foo"**
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    └── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+        └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a**"foo"**
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a**\"foo\"**" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a**"foo"**
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    └── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+        └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a**"foo"**
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a**\"foo\"**" children=0
+````````````````````````````````
+
+CommonMark example 354.
+
+```````````````````````````````` example core
+*$*alpha.
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="$" children=0
+    └── Text scope=1:4..1:9 anchor=null attributes={} literal="alpha." children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+*$*alpha.
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="*$*alpha." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+*$*alpha.
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="$" children=0
+    └── Text scope=1:4..1:9 anchor=null attributes={} literal="alpha." children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+*$*alpha.
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="*$*alpha." children=0
+````````````````````````````````
+
+CommonMark example 368.
+
+```````````````````````````````` example core
+*(*foo)
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+    └── Text scope=1:4..1:7 anchor=null attributes={} literal="foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+*(*foo)
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="*(*foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+*(*foo)
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=2
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+    └── Text scope=1:4..1:7 anchor=null attributes={} literal="foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+*(*foo)
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="*(*foo)" children=0
+````````````````````````````````
+
+CommonMark example 392.
+
+```````````````````````````````` example core
+**(**foo)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="(" children=0
+    └── Text scope=1:6..1:9 anchor=null attributes={} literal="foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+**(**foo)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="**(**foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+**(**foo)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="(" children=0
+    └── Text scope=1:6..1:9 anchor=null attributes={} literal="foo)" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+**(**foo)
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:9 anchor=null attributes={} literal="**(**foo)" children=0
+````````````````````````````````
+
+CommonMark example 369: strict nests, loose pairs the first two runs and the last two.
+
+```````````````````````````````` example core
+*(*foo*)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+    ├── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+    └── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+*(*foo*)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+*(*foo*)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Emphasis scope=1:1..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+    ├── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+    └── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+*(*foo*)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+The other sign nests against punctuation under each profile.
+
+```````````````````````````````` example core
+*(_foo_)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+*(_foo_)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+*(_foo_)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+*(_foo_)*
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=1
+    └── Emphasis scope=1:1..1:9 anchor=null attributes={} children=3
+        ├── Text scope=1:2..1:2 anchor=null attributes={} literal="(" children=0
+        ├── Emphasis scope=1:3..1:7 anchor=null attributes={} children=1
+        │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="foo" children=0
+        └── Text scope=1:8..1:8 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+CJK punctuation inside the runs, CJK letters outside.
+
+```````````````````````````````` example core
+这是**“引号”**文字，**加粗。**然后，**（括号）**后
+.
+Document scope=1:1..1:72 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:72 anchor=null attributes={} children=7
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="这是" children=0
+    ├── Strong scope=1:7..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:20 anchor=null attributes={} literal="“引号”" children=0
+    ├── Text scope=1:23..1:31 anchor=null attributes={} literal="文字，" children=0
+    ├── Strong scope=1:32..1:44 anchor=null attributes={} children=1
+    │   └── Text scope=1:34..1:42 anchor=null attributes={} literal="加粗。" children=0
+    ├── Text scope=1:45..1:53 anchor=null attributes={} literal="然后，" children=0
+    ├── Strong scope=1:54..1:69 anchor=null attributes={} children=1
+    │   └── Text scope=1:56..1:67 anchor=null attributes={} literal="（括号）" children=0
+    └── Text scope=1:70..1:72 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+这是**“引号”**文字，**加粗。**然后，**（括号）**后
+.
+Document scope=1:1..1:72 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:72 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:42 anchor=null attributes={} literal="这是**“引号”**文字，**加粗。" children=0
+    ├── Strong scope=1:43..1:55 anchor=null attributes={} children=1
+    │   └── Text scope=1:45..1:53 anchor=null attributes={} literal="然后，" children=0
+    └── Text scope=1:56..1:72 anchor=null attributes={} literal="（括号）**后" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+这是**“引号”**文字，**加粗。**然后，**（括号）**后
+.
+Document scope=1:1..1:72 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:72 anchor=null attributes={} children=7
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="这是" children=0
+    ├── Strong scope=1:7..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:20 anchor=null attributes={} literal="“引号”" children=0
+    ├── Text scope=1:23..1:31 anchor=null attributes={} literal="文字，" children=0
+    ├── Strong scope=1:32..1:44 anchor=null attributes={} children=1
+    │   └── Text scope=1:34..1:42 anchor=null attributes={} literal="加粗。" children=0
+    ├── Text scope=1:45..1:53 anchor=null attributes={} literal="然后，" children=0
+    ├── Strong scope=1:54..1:69 anchor=null attributes={} children=1
+    │   └── Text scope=1:56..1:67 anchor=null attributes={} literal="（括号）" children=0
+    └── Text scope=1:70..1:72 anchor=null attributes={} literal="后" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+这是**“引号”**文字，**加粗。**然后，**（括号）**后
+.
+Document scope=1:1..1:72 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:72 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:42 anchor=null attributes={} literal="这是**“引号”**文字，**加粗。" children=0
+    ├── Strong scope=1:43..1:55 anchor=null attributes={} children=1
+    │   └── Text scope=1:45..1:53 anchor=null attributes={} literal="然后，" children=0
+    └── Text scope=1:56..1:72 anchor=null attributes={} literal="（括号）**后" children=0
+````````````````````````````````
+
+Fullwidth punctuation and kana.
+
+```````````````````````````````` example core
+テキスト**「強調」**です
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:12 anchor=null attributes={} literal="テキスト" children=0
+    ├── Strong scope=1:13..1:28 anchor=null attributes={} children=1
+    │   └── Text scope=1:15..1:26 anchor=null attributes={} literal="「強調」" children=0
+    └── Text scope=1:29..1:34 anchor=null attributes={} literal="です" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+テキスト**「強調」**です
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:34 anchor=null attributes={} literal="テキスト**「強調」**です" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+テキスト**「強調」**です
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:12 anchor=null attributes={} literal="テキスト" children=0
+    ├── Strong scope=1:13..1:28 anchor=null attributes={} children=1
+    │   └── Text scope=1:15..1:26 anchor=null attributes={} literal="「強調」" children=0
+    └── Text scope=1:29..1:34 anchor=null attributes={} literal="です" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+テキスト**「強調」**です
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:34 anchor=null attributes={} literal="テキスト**「強調」**です" children=0
+````````````````````````````````
+
+Strikethrough.
+
+```````````````````````````````` example core
+a~~(gone)~~b
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=1:2..1:11 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:9 anchor=null attributes={} literal="(gone)" children=0
+    └── Text scope=1:12..1:12 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a~~(gone)~~b
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="a~~(gone)~~b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a~~(gone)~~b
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="a~~(gone)~~b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a~~(gone)~~b
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="a~~(gone)~~b" children=0
+````````````````````````````````
+
+Marks.
+
+```````````````````````````````` example core
+a==(marked)==b
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Mark scope=1:2..1:13 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:11 anchor=null attributes={} literal="(marked)" children=0
+    └── Text scope=1:14..1:14 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a==(marked)==b
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="a==(marked)==b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a==(marked)==b
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="a==(marked)==b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a==(marked)==b
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="a==(marked)==b" children=0
+````````````````````````````````
+
+Insertions.
+
+```````````````````````````````` example core
+a++(added)++b
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Insertion scope=1:2..1:12 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:10 anchor=null attributes={} literal="(added)" children=0
+    └── Text scope=1:13..1:13 anchor=null attributes={} literal="b" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a++(added)++b
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="a++(added)++b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a++(added)++b
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="a++(added)++b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a++(added)++b
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="a++(added)++b" children=0
+````````````````````````````````
+
+Subscripts pair on what is inside them, and never asked what is outside: the same under each profile.
+
+```````````````````````````````` example core
+H~(2)~O
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="H" children=0
+    ├── Subscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="(2)" children=0
+    └── Text scope=1:7..1:7 anchor=null attributes={} literal="O" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+H~(2)~O
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="H" children=0
+    ├── Subscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="(2)" children=0
+    └── Text scope=1:7..1:7 anchor=null attributes={} literal="O" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+H~(2)~O
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="H~(2)~O" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+H~(2)~O
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="H~(2)~O" children=0
+````````````````````````````````
+
+Superscripts too.
+
+```````````````````````````````` example core
+x^(2)^y
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+    ├── Superscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="(2)" children=0
+    └── Text scope=1:7..1:7 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+x^(2)^y
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="x" children=0
+    ├── Superscript scope=1:2..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="(2)" children=0
+    └── Text scope=1:7..1:7 anchor=null attributes={} literal="y" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+x^(2)^y
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="x^(2)^y" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+x^(2)^y
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="x^(2)^y" children=0
+````````````````````````````````
+
+The underscore keeps its word rule: this stays text under each profile.
+
+```````````````````````````````` example core
+__Note:__text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="__Note:__text" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+__Note:__text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="__Note:__text" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+__Note:__text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="__Note:__text" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+__Note:__text
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:13 anchor=null attributes={} literal="__Note:__text" children=0
+````````````````````````````````
+
+An underscore run inside a word, before punctuation: text under each profile.
+
+```````````````````````````````` example core
+a_(b)_
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="a_(b)_" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a_(b)_
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="a_(b)_" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a_(b)_
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="a_(b)_" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a_(b)_
+.
+Document scope=1:1..1:6 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:6 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:6 anchor=null attributes={} literal="a_(b)_" children=0
+````````````````````````````````
+
+An underscore run with punctuation outside it reads the same under each profile.
+
+```````````````````````````````` example core
+(_a_)
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Emphasis scope=1:2..1:4 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── Text scope=1:5..1:5 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+(_a_)
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Emphasis scope=1:2..1:4 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── Text scope=1:5..1:5 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+(_a_)
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Emphasis scope=1:2..1:4 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── Text scope=1:5..1:5 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+(_a_)
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="(" children=0
+    ├── Emphasis scope=1:2..1:4 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── Text scope=1:5..1:5 anchor=null attributes={} literal=")" children=0
+````````````````````````````````
+
+Whitespace decides under each profile: these runs flank nothing.
+
+```````````````````````````````` example core
+** not strong **
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="** not strong **" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+** not strong **
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="** not strong **" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+** not strong **
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="** not strong **" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+** not strong **
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="** not strong **" children=0
+````````````````````````````````
+
+A run after whitespace and before punctuation opens under each profile.
+
+```````````````````````````````` example core
+a *"foo"* b
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Emphasis scope=1:3..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a *"foo"* b
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Emphasis scope=1:3..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a *"foo"* b
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Emphasis scope=1:3..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a *"foo"* b
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Emphasis scope=1:3..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="\"foo\"" children=0
+    └── Text scope=1:10..1:11 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+Closing after punctuation, opening before it.
+
+```````````````````````````````` example core
+**a.**b **(c)**d
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=4
+    ├── Strong scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:4 anchor=null attributes={} literal="a." children=0
+    ├── Text scope=1:7..1:8 anchor=null attributes={} literal="b " children=0
+    ├── Strong scope=1:9..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:11..1:13 anchor=null attributes={} literal="(c)" children=0
+    └── Text scope=1:16..1:16 anchor=null attributes={} literal="d" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+**a.**b **(c)**d
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="**a.**b **(c)**d" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+**a.**b **(c)**d
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=4
+    ├── Strong scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:4 anchor=null attributes={} literal="a." children=0
+    ├── Text scope=1:7..1:8 anchor=null attributes={} literal="b " children=0
+    ├── Strong scope=1:9..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:11..1:13 anchor=null attributes={} literal="(c)" children=0
+    └── Text scope=1:16..1:16 anchor=null attributes={} literal="d" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+**a.**b **(c)**d
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:16 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:16 anchor=null attributes={} literal="**a.**b **(c)**d" children=0
+````````````````````````````````
+
+An escaped sign is text.
+
+```````````````````````````````` example core
+a\*"foo"\*
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -LooseFlanks
+a\*"foo"\*
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +LooseFlanks
+a\*"foo"\*
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a\*"foo"\*
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:10 anchor=null attributes={} literal="a*\"foo\"*" children=0
+````````````````````````````````

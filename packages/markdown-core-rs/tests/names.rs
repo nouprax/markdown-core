@@ -12,10 +12,16 @@ use std::path::{Path, PathBuf};
 
 /// Names defined outside this crate.
 const OUTSIDE: &[&str] = &[
+    "Layout",
+    "from_size_align",
     "copy_from_slice",
     "sort_by",
     "Copy",
+    "Greater",
     "Ordering",
+    "Sync",
+    "wrapping_add",
+    "wrapping_mul",
     "__sanitizer_cov_trace_pc_guard",
     "__sanitizer_cov_trace_pc_guard_init",
     "cfg_attr",

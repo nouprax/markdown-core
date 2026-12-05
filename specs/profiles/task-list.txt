@@ -1,0 +1,288 @@
+# TaskList
+
+Task list items.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -TaskList`
+- `commonmark +TaskList`
+- `commonmark`
+
+Open and done items.
+
+```````````````````````````````` example core
+- [ ] open
+- [x] done
+.
+Document scope=1:1..2:10 anchor=null attributes={} children=1
+└── List scope=1:1..2:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:10 anchor=null attributes={} status=open children=1
+    │   └── Paragraph scope=1:7..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:7..1:10 anchor=null attributes={} literal="open" children=0
+    └── ListItem scope=2:1..2:10 anchor=null attributes={} status=done children=1
+        └── Paragraph scope=2:7..2:10 anchor=null attributes={} children=1
+            └── Text scope=2:7..2:10 anchor=null attributes={} literal="done" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -TaskList
+- [ ] open
+- [x] done
+.
+Document scope=1:1..2:10 anchor=null attributes={} children=1
+└── List scope=1:1..2:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:10 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:3..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:3..1:10 anchor=null attributes={} literal="[ ] open" children=0
+    └── ListItem scope=2:1..2:10 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=2:3..2:10 anchor=null attributes={} children=1
+            └── Text scope=2:3..2:10 anchor=null attributes={} literal="[x] done" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +TaskList
+- [ ] open
+- [x] done
+.
+Document scope=1:1..2:10 anchor=null attributes={} children=1
+└── List scope=1:1..2:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:10 anchor=null attributes={} status=open children=1
+    │   └── Paragraph scope=1:7..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:7..1:10 anchor=null attributes={} literal="open" children=0
+    └── ListItem scope=2:1..2:10 anchor=null attributes={} status=done children=1
+        └── Paragraph scope=2:7..2:10 anchor=null attributes={} children=1
+            └── Text scope=2:7..2:10 anchor=null attributes={} literal="done" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+- [ ] open
+- [x] done
+.
+Document scope=1:1..2:10 anchor=null attributes={} children=1
+└── List scope=1:1..2:10 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..1:10 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:3..1:10 anchor=null attributes={} children=1
+    │       └── Text scope=1:3..1:10 anchor=null attributes={} literal="[ ] open" children=0
+    └── ListItem scope=2:1..2:10 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=2:3..2:10 anchor=null attributes={} children=1
+            └── Text scope=2:3..2:10 anchor=null attributes={} literal="[x] done" children=0
+````````````````````````````````
+
+Nested, beside a plain item.
+
+```````````````````````````````` example core
+- [ ] a
+  - [x] b
+- plain
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=1
+└── List scope=1:1..3:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..2:9 anchor=null attributes={} status=open children=2
+    │   ├── Paragraph scope=1:7..1:7 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:7..1:7 anchor=null attributes={} literal="a" children=0
+    │   └── List scope=2:3..2:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │       └── ListItem scope=2:3..2:9 anchor=null attributes={} status=done children=1
+    │           └── Paragraph scope=2:9..2:9 anchor=null attributes={} children=1
+    │               └── Text scope=2:9..2:9 anchor=null attributes={} literal="b" children=0
+    └── ListItem scope=3:1..3:7 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            └── Text scope=3:3..3:7 anchor=null attributes={} literal="plain" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -TaskList
+- [ ] a
+  - [x] b
+- plain
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=1
+└── List scope=1:1..3:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..2:9 anchor=null attributes={} status=null children=2
+    │   ├── Paragraph scope=1:3..1:7 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="[ ] a" children=0
+    │   └── List scope=2:3..2:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │       └── ListItem scope=2:3..2:9 anchor=null attributes={} status=null children=1
+    │           └── Paragraph scope=2:5..2:9 anchor=null attributes={} children=1
+    │               └── Text scope=2:5..2:9 anchor=null attributes={} literal="[x] b" children=0
+    └── ListItem scope=3:1..3:7 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            └── Text scope=3:3..3:7 anchor=null attributes={} literal="plain" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +TaskList
+- [ ] a
+  - [x] b
+- plain
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=1
+└── List scope=1:1..3:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..2:9 anchor=null attributes={} status=open children=2
+    │   ├── Paragraph scope=1:7..1:7 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:7..1:7 anchor=null attributes={} literal="a" children=0
+    │   └── List scope=2:3..2:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │       └── ListItem scope=2:3..2:9 anchor=null attributes={} status=done children=1
+    │           └── Paragraph scope=2:9..2:9 anchor=null attributes={} children=1
+    │               └── Text scope=2:9..2:9 anchor=null attributes={} literal="b" children=0
+    └── ListItem scope=3:1..3:7 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            └── Text scope=3:3..3:7 anchor=null attributes={} literal="plain" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+- [ ] a
+  - [x] b
+- plain
+.
+Document scope=1:1..3:7 anchor=null attributes={} children=1
+└── List scope=1:1..3:7 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=2
+    ├── ListItem scope=1:1..2:9 anchor=null attributes={} status=null children=2
+    │   ├── Paragraph scope=1:3..1:7 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="[ ] a" children=0
+    │   └── List scope=2:3..2:9 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    │       └── ListItem scope=2:3..2:9 anchor=null attributes={} status=null children=1
+    │           └── Paragraph scope=2:5..2:9 anchor=null attributes={} children=1
+    │               └── Text scope=2:5..2:9 anchor=null attributes={} literal="[x] b" children=0
+    └── ListItem scope=3:1..3:7 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            └── Text scope=3:3..3:7 anchor=null attributes={} literal="plain" children=0
+````````````````````````````````
+
+Ordered items, and an upper-case mark.
+
+```````````````````````````````` example core
+1. [X] done
+2. [ ] open
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── List scope=1:1..2:11 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=2
+    ├── ListItem scope=1:1..1:11 anchor=null attributes={} status=done children=1
+    │   └── Paragraph scope=1:8..1:11 anchor=null attributes={} children=1
+    │       └── Text scope=1:8..1:11 anchor=null attributes={} literal="done" children=0
+    └── ListItem scope=2:1..2:11 anchor=null attributes={} status=open children=1
+        └── Paragraph scope=2:8..2:11 anchor=null attributes={} children=1
+            └── Text scope=2:8..2:11 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -TaskList
+1. [X] done
+2. [ ] open
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── List scope=1:1..2:11 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=2
+    ├── ListItem scope=1:1..1:11 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:4..1:11 anchor=null attributes={} children=1
+    │       └── Text scope=1:4..1:11 anchor=null attributes={} literal="[X] done" children=0
+    └── ListItem scope=2:1..2:11 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=2:4..2:11 anchor=null attributes={} children=1
+            └── Text scope=2:4..2:11 anchor=null attributes={} literal="[ ] open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +TaskList
+1. [X] done
+2. [ ] open
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── List scope=1:1..2:11 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=2
+    ├── ListItem scope=1:1..1:11 anchor=null attributes={} status=done children=1
+    │   └── Paragraph scope=1:8..1:11 anchor=null attributes={} children=1
+    │       └── Text scope=1:8..1:11 anchor=null attributes={} literal="done" children=0
+    └── ListItem scope=2:1..2:11 anchor=null attributes={} status=open children=1
+        └── Paragraph scope=2:8..2:11 anchor=null attributes={} children=1
+            └── Text scope=2:8..2:11 anchor=null attributes={} literal="open" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+1. [X] done
+2. [ ] open
+.
+Document scope=1:1..2:11 anchor=null attributes={} children=1
+└── List scope=1:1..2:11 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=2
+    ├── ListItem scope=1:1..1:11 anchor=null attributes={} status=null children=1
+    │   └── Paragraph scope=1:4..1:11 anchor=null attributes={} children=1
+    │       └── Text scope=1:4..1:11 anchor=null attributes={} literal="[X] done" children=0
+    └── ListItem scope=2:1..2:11 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=2:4..2:11 anchor=null attributes={} children=1
+            └── Text scope=2:4..2:11 anchor=null attributes={} literal="[ ] open" children=0
+````````````````````````````````
+
+A box that is not at the start of the item is text.
+
+```````````````````````````````` example core
+- text [ ] later
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── List scope=1:1..1:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:16 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:16 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:16 anchor=null attributes={} literal="text [ ] later" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -TaskList
+- text [ ] later
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── List scope=1:1..1:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:16 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:16 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:16 anchor=null attributes={} literal="text [ ] later" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +TaskList
+- text [ ] later
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── List scope=1:1..1:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:16 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:16 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:16 anchor=null attributes={} literal="text [ ] later" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+- text [ ] later
+.
+Document scope=1:1..1:16 anchor=null attributes={} children=1
+└── List scope=1:1..1:16 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:16 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:16 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:16 anchor=null attributes={} literal="text [ ] later" children=0
+````````````````````````````````
+
+A box with no text after it is text.
+
+```````````````````````````````` example core
+- [ ]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── List scope=1:1..1:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:5 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:5 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:5 anchor=null attributes={} literal="[ ]" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -TaskList
+- [ ]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── List scope=1:1..1:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:5 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:5 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:5 anchor=null attributes={} literal="[ ]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +TaskList
+- [ ]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── List scope=1:1..1:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:5 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:5 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:5 anchor=null attributes={} literal="[ ]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+- [ ]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── List scope=1:1..1:5 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..1:5 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..1:5 anchor=null attributes={} children=1
+            └── Text scope=1:3..1:5 anchor=null attributes={} literal="[ ]" children=0
+````````````````````````````````

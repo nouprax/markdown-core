@@ -48,7 +48,7 @@ use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes this construct can start at in text.
@@ -74,6 +74,18 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// At the start of text that a comment from the text before goes on in.
+///
+/// ```markdown
+/// > | b%% c
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::Comment);
+    State::Redo(StateName::Comment(Step::Line))
+}
+
 /// After the first sign of the opener.
 ///
 /// ```markdown
@@ -84,6 +96,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'%') {
         tokenizer.consume();
         tokenizer.exit(Name::CommentSequence);
+        tokenizer.opened();
         State::Next(StateName::Comment(Step::Between))
     } else {
         State::Nok
@@ -98,7 +111,16 @@ fn open(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        // The text ended with the comment open: it goes on in the text
+        // after, or waits for a closer.
+        None => {
+            if tokenizer.share(Name::Comment, LexMode::Comment) {
+                tokenizer.exit(Name::Comment);
+                State::Ok
+            } else {
+                tokenizer.exhaust_in(SpanEnds::PERCENT)
+            }
+        }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();
@@ -409,6 +431,7 @@ fn fence_after(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume,
     Open,
     Between,
     Line,
@@ -440,6 +463,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume => resume(tokenizer),
         Step::Open => open(tokenizer),
         Step::Between => between(tokenizer),
         Step::Line => line(tokenizer),

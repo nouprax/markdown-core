@@ -1,0 +1,226 @@
+# Strikethrough
+
+Strikethrough.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Strikethrough`
+- `commonmark +Strikethrough`
+- `commonmark`
+
+Two tildes strike; one is a subscript where subscripts are on.
+
+```````````````````````````````` example core
+~~gone~~ and ~one~ stay
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:23 anchor=null attributes={} children=4
+    ├── Strikethrough scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:6 anchor=null attributes={} literal="gone" children=0
+    ├── Text scope=1:9..1:13 anchor=null attributes={} literal=" and " children=0
+    ├── Subscript scope=1:14..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:15..1:17 anchor=null attributes={} literal="one" children=0
+    └── Text scope=1:19..1:23 anchor=null attributes={} literal=" stay" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Strikethrough
+~~gone~~ and ~one~ stay
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:23 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:13 anchor=null attributes={} literal="~~gone~~ and " children=0
+    ├── Subscript scope=1:14..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:15..1:17 anchor=null attributes={} literal="one" children=0
+    └── Text scope=1:19..1:23 anchor=null attributes={} literal=" stay" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Strikethrough
+~~gone~~ and ~one~ stay
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:23 anchor=null attributes={} children=2
+    ├── Strikethrough scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:6 anchor=null attributes={} literal="gone" children=0
+    └── Text scope=1:9..1:23 anchor=null attributes={} literal=" and ~one~ stay" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+~~gone~~ and ~one~ stay
+.
+Document scope=1:1..1:23 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:23 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:23 anchor=null attributes={} literal="~~gone~~ and ~one~ stay" children=0
+````````````````````````````````
+
+Other formatting inside.
+
+```````````````````````````````` example core
+a ~~b *c* d~~ e
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Strikethrough scope=1:3..1:13 anchor=null attributes={} children=3
+    │   ├── Text scope=1:5..1:6 anchor=null attributes={} literal="b " children=0
+    │   ├── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:8..1:8 anchor=null attributes={} literal="c" children=0
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal=" d" children=0
+    └── Text scope=1:14..1:15 anchor=null attributes={} literal=" e" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Strikethrough
+a ~~b *c* d~~ e
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="a ~~b " children=0
+    ├── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:8..1:8 anchor=null attributes={} literal="c" children=0
+    └── Text scope=1:10..1:15 anchor=null attributes={} literal=" d~~ e" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Strikethrough
+a ~~b *c* d~~ e
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Strikethrough scope=1:3..1:13 anchor=null attributes={} children=3
+    │   ├── Text scope=1:5..1:6 anchor=null attributes={} literal="b " children=0
+    │   ├── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+    │   │   └── Text scope=1:8..1:8 anchor=null attributes={} literal="c" children=0
+    │   └── Text scope=1:10..1:11 anchor=null attributes={} literal=" d" children=0
+    └── Text scope=1:14..1:15 anchor=null attributes={} literal=" e" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a ~~b *c* d~~ e
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="a ~~b " children=0
+    ├── Emphasis scope=1:7..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:8..1:8 anchor=null attributes={} literal="c" children=0
+    └── Text scope=1:10..1:15 anchor=null attributes={} literal=" d~~ e" children=0
+````````````````````````````````
+
+Runs that flank nothing.
+
+```````````````````````````````` example core
+a ~~ b ~~ c
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="a ~~ b ~~ c" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Strikethrough
+a ~~ b ~~ c
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="a ~~ b ~~ c" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Strikethrough
+a ~~ b ~~ c
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="a ~~ b ~~ c" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a ~~ b ~~ c
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="a ~~ b ~~ c" children=0
+````````````````````````````````
+
+Across a soft line break.
+
+```````````````````````````````` example core
+~~first
+second~~
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:8 anchor=null attributes={} children=1
+    └── Strikethrough scope=1:1..2:8 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:7 anchor=null attributes={} literal="first" children=0
+        ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:1..2:6 anchor=null attributes={} literal="second" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Strikethrough
+~~first
+second~~
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:8 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="~~first" children=0
+    ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:8 anchor=null attributes={} literal="second~~" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Strikethrough
+~~first
+second~~
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:8 anchor=null attributes={} children=1
+    └── Strikethrough scope=1:1..2:8 anchor=null attributes={} children=3
+        ├── Text scope=1:3..1:7 anchor=null attributes={} literal="first" children=0
+        ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+        └── Text scope=2:1..2:6 anchor=null attributes={} literal="second" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+~~first
+second~~
+.
+Document scope=1:1..2:8 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:8 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="~~first" children=0
+    ├── SoftBreak scope=1:8..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:8 anchor=null attributes={} literal="second~~" children=0
+````````````````````````````````
+
+Three tildes on a line of their own fence code under each profile.
+
+```````````````````````````````` example core
+~~~
+code
+~~~
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=null language=null literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Strikethrough
+~~~
+code
+~~~
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=null language=null literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Strikethrough
+~~~
+code
+~~~
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=null language=null literal="code\n" fenced=true closed=true children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+~~~
+code
+~~~
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── CodeBlock scope=1:1..3:3 anchor=null attributes={} info=null language=null literal="code\n" fenced=true closed=true children=0
+````````````````````````````````

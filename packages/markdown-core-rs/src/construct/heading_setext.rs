@@ -73,11 +73,11 @@
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::construct::{block_identifier, content, parts};
-use crate::event::{Kind, Name};
+use crate::event::{Content, Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, Tokenizer};
 use crate::util::{constant::TAB_SIZE, skip, slice::advance};
 
 /// Bytes this construct can start at.
@@ -103,7 +103,16 @@ fn start(tokenizer: &mut Tokenizer) -> State {
             .name,
         )
     };
-    if tokenizer.lazy || tokenizer.pierce || before != Some(Name::Content) {
+    if tokenizer.lazy || tokenizer.pierce {
+        return State::Nok;
+    }
+    // Content is open where the tile starts, and the tile before holds
+    // none of its paragraph: lines of a paragraph are not cut from what
+    // underlines them, so that content is definitions alone.
+    if before.is_none() && tokenizer.flow == FlowState::Paragraph && shaped(tokenizer) {
+        return State::Redo(StateName::Content(content::Step::ChunkStart));
+    }
+    if before != Some(Name::Content) {
         return State::Nok;
     }
     // Content of definitions alone has no paragraph to underline: the line
@@ -159,6 +168,10 @@ fn barren(tokenizer: &Tokenizer) -> bool {
             Name::Content if events[index].kind == Kind::Exit => {
                 index -= 1;
                 enters.push(index);
+                // A line that opens a container starts its content.
+                if tokenizer.pierced(events[index].point.line) {
+                    break;
+                }
             }
             _ => break,
         }
@@ -166,6 +179,15 @@ fn barren(tokenizer: &Tokenizer) -> bool {
     let Some(&first) = enters.last() else {
         return false;
     };
+    // Content that was open where the tile starts is lines of its
+    // paragraph.
+    if events[first]
+        .link
+        .as_ref()
+        .is_some_and(|link| link.content == Content::Prose)
+    {
+        return false;
+    }
     // A definition starts with its label, after the spaces and tabs that a
     // chunk can start with.
     let bytes = tokenizer.parse_state.bytes;
@@ -393,11 +415,35 @@ fn tail(tokenizer: &mut Tokenizer, exit: usize) {
                 link.next = None;
             }
             let point = advance(bytes, &tokenizer.events[previous].point, to);
+            // The whitespace and line ending the text line ends with are
+            // no longer its data: they go after the text as what they are.
+            let line = tokenizer.events[previous + 1].point.clone();
+            let mut stop = line.index;
+            while stop > to && matches!(bytes[stop - 1], b'\n' | b'\r') {
+                stop -= 1;
+            }
+            let ending = advance(bytes, &point, stop);
+            let mut between = Vec::new();
+            for (name, from, until) in [
+                (Name::SpaceOrTab, &point, &ending),
+                (Name::LineEnding, &ending, &line),
+            ] {
+                if from.index < until.index {
+                    for (kind, place) in [(Kind::Enter, from), (Kind::Exit, until)] {
+                        between.push(Event {
+                            kind,
+                            name,
+                            point: place.clone(),
+                            link: None,
+                        });
+                    }
+                }
+            }
             tokenizer.events[previous + 1].point = point.clone();
             tokenizer.events[exit].point = point;
             // What is between the lines (container prefixes) goes after the
             // text, before the attributes.
-            let between = tokenizer.events[previous + 2..enter].to_vec();
+            between.extend_from_slice(&tokenizer.events[previous + 2..enter]);
             tokenizer.map.add(previous + 2, data - previous - 1, vec![]);
             tokenizer.map.add(exit + 1, 0, between);
         } else {

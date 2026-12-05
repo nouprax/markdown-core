@@ -7,11 +7,15 @@
 //! contract's order, then the node's own record carrying their counts. The
 //! walk is an explicit stack, so neither the encoder nor a reader recurses.
 
+use crate::ast::Bounds;
 use crate::ast::{
     Delimiter, Destination, Dimensions, Fields, Flavor, Flow, Item, Kind, Mode, Node, Note,
     Placement, Referent, Scalar, Status, Value,
 };
-use crate::session::{Edit, EditDiff, SessionError};
+use crate::session::{
+    Class, Edit, EditDiff, MarkRole, MarkState, Partner, ProfileError, SessionError, SourceText,
+    TileNodes, Token, TokenOwner, Unit,
+};
 use crate::util::classes::normalize_label;
 
 /// The magic of a message.
@@ -24,6 +28,10 @@ const FAILURE: u8 = 1;
 const DIFF: u8 = 2;
 /// The status of a message that holds a session's UTF-8 source text.
 const TEXT: u8 = 3;
+/// The status of a message that holds the tokens of a tile.
+const TOKENS: u8 = 4;
+/// The status of a message that holds the nodes of a tile.
+const NODES: u8 = 5;
 /// The failure a message reports when an offset or document size is out of bounds.
 pub const BOUNDS: u32 = 2;
 /// The failure a message reports when a session edit's `base_revision` is stale.
@@ -32,6 +40,10 @@ pub const STALE: u32 = 4;
 pub const BAD_EDIT: u32 = 5;
 /// The failure a message reports when a session handle is closed.
 pub const CLOSED: u32 = 6;
+
+/// The failure a message reports when a profile is refused: the failure's
+/// `u32` is followed by which refusal it is and the two codes it names.
+pub const PROFILE: u32 = 7;
 
 /// The message of `source`: its document, or a failure.
 pub fn parse(source: &str) -> Vec<u8> {
@@ -51,44 +63,186 @@ pub fn error_wire(err: &SessionError) -> Vec<u8> {
         SessionError::StaleRevision { .. } => failure(STALE),
         SessionError::EditOverlap { .. }
         | SessionError::BorderInsert { .. }
-        | SessionError::InvalidProfile(_)
         | SessionError::Unimplemented => failure(BAD_EDIT),
+        SessionError::InvalidProfile(refusal) => profile_failure(refusal),
     }
 }
 
+/// A failure message for a refused profile (`status = 1`, failure `7`):
+/// `u8` which refusal (`1` a feature without one it requires, `2` a feature
+/// both enabled and disabled, `3` a feature code that names none, `4` a base
+/// code that names none, `0` a refusal of custom rules, which no host across
+/// the C ABI can cause), then two `u16`: the feature and the one it lacks,
+/// or the code refused and `0`.
+pub fn profile_failure(refusal: &ProfileError) -> Vec<u8> {
+    let (which, first, second) = match refusal {
+        ProfileError::AbsentFeature { feature, absent } => (1, feature.code(), absent.code()),
+        ProfileError::ContradictedFeature(feature) => (2, feature.code(), 0),
+        ProfileError::UnknownFeature(code) => (3, *code, 0),
+        ProfileError::UnknownBase(code) => (4, u16::from(*code), 0),
+        ProfileError::DuplicateRule(_)
+        | ProfileError::AbsentRequired { .. }
+        | ProfileError::OrderLoop(_)
+        | ProfileError::UnorderedConflict { .. } => (0, 0, 0),
+    };
+    let mut out = Out::new(FAILURE);
+    out.u32(PROFILE);
+    out.u8(which);
+    out.bytes.extend_from_slice(&first.to_le_bytes());
+    out.bytes.extend_from_slice(&second.to_le_bytes());
+    out.seal().expect("a failure message fits")
+}
+
+/// Encode the tokens of the tile at `bounds` into an `MCB4` message
+/// (`status = 4`), each offset in `unit`.
+pub fn encode_tile_tokens(
+    bounds: Bounds,
+    tokens: &[Token],
+    text: SourceText<'_>,
+    unit: Unit,
+) -> Vec<u8> {
+    let mut out = Out::new(TOKENS);
+    out.bounds(bounds, text, unit);
+    out.count(tokens.len());
+    for token in tokens {
+        out.bounds(token.bounds, text, unit);
+        let (class, mark) = match token.class {
+            Class::Content => (0, None),
+            Class::Delimiter(mark) => (1, Some(mark)),
+            Class::Prefix => (2, None),
+            Class::Space => (3, None),
+            Class::Literal => (4, None),
+        };
+        out.u8(class);
+        if let Some(mark) = mark {
+            out.u8(match mark.role {
+                MarkRole::Open => 0,
+                MarkRole::Close => 1,
+                MarkRole::Inner => 2,
+            });
+            out.u8(match mark.state {
+                MarkState::Paired => 0,
+                MarkState::Unclosed => 1,
+                MarkState::Unmatched => 2,
+                MarkState::Unresolved => 3,
+            });
+            match mark.partner {
+                None => out.u8(0),
+                Some(Partner::Local(index)) => {
+                    out.u8(1);
+                    out.u32(index);
+                }
+                Some(Partner::Container(depth)) => {
+                    out.u8(2);
+                    out.u32(u32::from(depth));
+                }
+                Some(Partner::Apart) => out.u8(3),
+            }
+        }
+        match token.owner {
+            TokenOwner::Node(ordinal) => {
+                out.u8(0);
+                out.u32(ordinal);
+            }
+            TokenOwner::Container(depth) => {
+                out.u8(1);
+                out.u32(u32::from(depth));
+            }
+            TokenOwner::Tile => out.u8(2),
+        }
+    }
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// Encode what a tile adds to the document into an `MCB4` message
+/// (`status = 5`), each offset in `unit`: the tile, what each head of its
+/// path tells beside its node, its share of a fenced block, then the nodes
+/// of the tile and the nodes of the heads as the records and tables of a
+/// document whose content they are, in that order.
+pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) -> Vec<u8> {
+    let mut out = Out::new(NODES);
+    out.bounds(tile.bounds, text, unit);
+    out.count(tile.path.len());
+    // The node of each head is a record of the document: the last ones of
+    // its content, in the order of the path, so that the place of a node
+    // of the tile among the records is what it is with no head.
+    let mut content = core::mem::take(&mut tile.nodes);
+    for head in tile.path {
+        out.u32(head.slot);
+        out.bool(head.offset.is_some());
+        if let Some(offset) = head.offset {
+            out.u32(offset);
+        }
+        out.bool(head.closed);
+        out.bool(head.opener.is_some());
+        if let Some(opener) = head.opener {
+            out.bounds(opener.bounds, text, unit);
+            out.u32(opener.head_nodes);
+        }
+        content.push(head.shell);
+    }
+    out.bool(tile.piece.is_some());
+    if let Some(piece) = &tile.piece {
+        out.bounds(piece.bounds, text, unit);
+        out.text(&piece.literal);
+    }
+    // The spans of the nodes, in `unit`.
+    let mut over = false;
+    let mut left: Vec<&mut Node> = content.iter_mut().collect();
+    while let Some(node) = left.pop() {
+        match text.bounds_in(node.span, unit) {
+            Ok(span) => node.span = span,
+            Err(_) => over = true,
+        }
+        left.extend(node.owned_mut());
+    }
+    let span = text.bounds_in(tile.bounds, unit).unwrap_or(tile.bounds);
+    let document = Node {
+        span,
+        anchor: None,
+        attributes: crate::ast::Attributes::default(),
+        kind: Kind::Document {
+            metadata: None,
+            content,
+        },
+    };
+    out.over |= over;
+    out.document(&document);
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
 /// Encode a committed [`EditDiff`] into an `MCB4` message (`status = 2`).
-pub fn encode_diff(diff: &EditDiff) -> Vec<u8> {
+///
+/// Each offset is in `unit`: one of the text before the edit is counted in
+/// `before`, and one of the text after it in `after`.
+pub fn encode_diff(
+    diff: &EditDiff,
+    before: SourceText<'_>,
+    after: SourceText<'_>,
+    unit: Unit,
+) -> Vec<u8> {
     let mut out = Out::new(DIFF);
     out.u64(diff.base_revision.0);
     out.u64(diff.new_revision.0);
     out.count(diff.text_edits.len());
     for edit in &diff.text_edits {
-        out.offset(edit.old_range.start);
-        out.offset(edit.old_range.end);
-        out.offset(edit.new_range.start);
-        out.offset(edit.new_range.end);
+        out.bounds(edit.old_range, before, unit);
+        out.bounds(edit.new_range, after, unit);
     }
-    out.count(diff.removed_owners.len());
-    for (_, span) in &diff.removed_owners {
-        out.offset(span.start);
-        out.offset(span.end);
-    }
-    out.count(diff.inserted_owners.len());
-    for (_, span) in &diff.inserted_owners {
-        out.offset(span.start);
-        out.offset(span.end);
-    }
-    out.count(diff.replaced_owners.len());
-    for (_, old_span, new_span) in &diff.replaced_owners {
-        out.offset(old_span.start);
-        out.offset(old_span.end);
-        out.offset(new_span.start);
-        out.offset(new_span.end);
-    }
-    out.count(diff.semantic_owners.len());
-    for (_, span) in &diff.semantic_owners {
-        out.offset(span.start);
-        out.offset(span.end);
+    out.count(diff.tiles.len());
+    for tile in &diff.tiles {
+        out.u64(tile.owner.0);
+        out.bool(tile.before.is_some());
+        if let Some(old) = tile.before {
+            out.bounds(old, before, unit);
+        }
+        // A tile that is has a part that reads otherwise.
+        out.bool(tile.after.is_some());
+        if let (Some(new), Some(part)) = (tile.after, tile.touched) {
+            out.bounds(new, after, unit);
+            out.bounds(part, after, unit);
+        }
+        out.u8(tile.causes.bits());
     }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }
@@ -170,51 +324,7 @@ fn failure(status: u32) -> Vec<u8> {
 /// The message of `document`, or none when it outgrows a `u32` length.
 pub fn encode(document: &Node) -> Option<Vec<u8>> {
     let mut out = Out::new(DOCUMENT);
-    let mut tables = Tables::default();
-    let mut stack = vec![Step::Visit(document)];
-    // Ids number the nodes from 1 in canonical walk order, as they enter.
-    let mut next = 0;
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Visit(node) => {
-                next += 1;
-                stack.push(Step::Record(node, next));
-                let mut fields = vec![];
-                node_fields(node, &mut fields);
-                for field in fields.into_iter().rev() {
-                    match field {
-                        Field::One(Some(node)) => stack.push(Step::Visit(node)),
-                        Field::Nodes(nodes) if !nodes.is_empty() => {
-                            stack.push(Step::Nodes(nodes, 0));
-                        }
-                        Field::Bodies(bodies) if !bodies.is_empty() => {
-                            stack.push(Step::Bodies(bodies, 0));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Step::Nodes(nodes, index) => {
-                if index + 1 < nodes.len() {
-                    stack.push(Step::Nodes(nodes, index + 1));
-                }
-                stack.push(Step::Visit(&nodes[index]));
-            }
-            Step::Bodies(bodies, index) => {
-                if index + 1 < bodies.len() {
-                    stack.push(Step::Bodies(bodies, index + 1));
-                }
-                if !bodies[index].is_empty() {
-                    stack.push(Step::Nodes(&bodies[index], 0));
-                }
-            }
-            Step::Record(node, id) => {
-                tables.record(node, id);
-                out.record(node, id);
-            }
-        }
-    }
-    tables.write(&mut out);
+    out.document(document);
     out.seal()
 }
 
@@ -445,6 +555,108 @@ impl Out {
         Some(self.bytes)
     }
 
+    /// The records of `document` in post-order, then its tables.
+    fn document(&mut self, document: &Node) {
+        let mut tables = Tables::default();
+        let mut stack = vec![Step::Visit(document)];
+        // Ids number the nodes from 1 in canonical walk order, as they enter.
+        let mut next = 0;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(node) => {
+                    next += 1;
+                    stack.push(Step::Record(node, next));
+                    let mut fields = vec![];
+                    node_fields(node, &mut fields);
+                    for field in fields.into_iter().rev() {
+                        match field {
+                            Field::One(Some(node)) => stack.push(Step::Visit(node)),
+                            Field::Nodes(nodes) if !nodes.is_empty() => {
+                                stack.push(Step::Nodes(nodes, 0));
+                            }
+                            Field::Bodies(bodies) if !bodies.is_empty() => {
+                                stack.push(Step::Bodies(bodies, 0));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Step::Nodes(nodes, index) => {
+                    if index + 1 < nodes.len() {
+                        stack.push(Step::Nodes(nodes, index + 1));
+                    }
+                    stack.push(Step::Visit(&nodes[index]));
+                }
+                Step::Bodies(bodies, index) => {
+                    if index + 1 < bodies.len() {
+                        stack.push(Step::Bodies(bodies, index + 1));
+                    }
+                    if !bodies[index].is_empty() {
+                        stack.push(Step::Nodes(&bodies[index], 0));
+                    }
+                }
+                Step::Record(node, id) => {
+                    tables.record(node, id);
+                    self.record(node, id);
+                }
+            }
+        }
+        tables.write(self);
+    }
+
+    fn attributes(&mut self, attributes: &crate::ast::Attributes) {
+        self.count(attributes.classes.len());
+        for class in &attributes.classes {
+            self.text(class);
+        }
+        self.count(attributes.records.len());
+        for record in &attributes.records {
+            self.text(&record.name);
+            self.text(&record.value);
+        }
+    }
+
+    fn flavor(&mut self, flavor: Flavor) {
+        self.u8(match flavor {
+            Flavor::Bullet => 0,
+            Flavor::Ordered => 1,
+        });
+    }
+
+    fn delimiter(&mut self, delimiter: Option<Delimiter>) {
+        self.bool(delimiter.is_some());
+        if let Some(delimiter) = delimiter {
+            self.u8(match delimiter {
+                Delimiter::Period => 0,
+                Delimiter::Parenthesis => 1,
+            });
+        }
+    }
+
+    fn status(&mut self, status: Option<Status>) {
+        self.bool(status.is_some());
+        if let Some(status) = status {
+            self.u8(match status {
+                Status::Open => 0,
+                Status::Done => 1,
+                Status::Question => 2,
+                Status::Cancelled => 3,
+            });
+        }
+    }
+
+    fn columns(&mut self, columns: &[Flow]) {
+        self.count(columns.len());
+        for column in columns {
+            self.u8(match column {
+                Flow::None => 0,
+                Flow::Left => 1,
+                Flow::Center => 2,
+                Flow::Right => 3,
+            });
+        }
+    }
+
     fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
@@ -495,6 +707,14 @@ impl Out {
     /// A byte offset of the source.
     fn offset(&mut self, value: usize) {
         self.count(value);
+    }
+
+    /// Byte `bounds` of `text`, in `unit`. An offset that is at no
+    /// character fails the message, as one that is too large does.
+    fn bounds(&mut self, bounds: Bounds, text: SourceText<'_>, unit: Unit) {
+        for at in [bounds.start, bounds.end] {
+            self.count(text.to_unit(at, unit).unwrap_or(usize::MAX));
+        }
     }
 
     fn destination(&mut self, dest: &Destination) {
@@ -585,15 +805,7 @@ impl Out {
         self.offset(node.span.start);
         self.offset(node.span.end);
         self.opt_text(node.anchor.as_deref());
-        self.count(node.attributes.classes.len());
-        for class in &node.attributes.classes {
-            self.text(class);
-        }
-        self.count(node.attributes.records.len());
-        for record in &node.attributes.records {
-            self.text(&record.name);
-            self.text(&record.value);
-        }
+        self.attributes(&node.attributes);
         match &node.kind {
             Kind::Document { metadata, content } => {
                 self.count(content.len());
@@ -629,31 +841,14 @@ impl Out {
                 tight,
                 items,
             } => {
-                self.u8(match flavor {
-                    Flavor::Bullet => 0,
-                    Flavor::Ordered => 1,
-                });
+                self.flavor(*flavor);
                 self.opt_int(start.map(|start| i64::try_from(start).unwrap_or(i64::MAX)));
-                self.bool(delimiter.is_some());
-                if let Some(delimiter) = delimiter {
-                    self.u8(match delimiter {
-                        Delimiter::Period => 0,
-                        Delimiter::Parenthesis => 1,
-                    });
-                }
+                self.delimiter(*delimiter);
                 self.bool(*tight);
                 self.count(items.len());
             }
             Kind::ListItem { status, content } => {
-                self.bool(status.is_some());
-                if let Some(status) = status {
-                    self.u8(match status {
-                        Status::Open => 0,
-                        Status::Done => 1,
-                        Status::Question => 2,
-                        Status::Cancelled => 3,
-                    });
-                }
+                self.status(*status);
                 self.count(content.len());
             }
             Kind::CodeBlock {
@@ -688,15 +883,7 @@ impl Out {
                 head,
                 content,
             } => {
-                self.count(columns.len());
-                for column in columns {
-                    self.u8(match column {
-                        Flow::None => 0,
-                        Flow::Left => 1,
-                        Flow::Center => 2,
-                        Flow::Right => 3,
-                    });
-                }
+                self.columns(columns);
                 self.count(head.len());
                 self.count(content.len());
             }

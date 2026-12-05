@@ -20,6 +20,15 @@ internal object WireDecoder {
     /** Decodes a source text message (`status = 3`) or throws on failure (`status = 1`). */
     fun decodeText(message: ByteArray): String = Reader(message, TextUnit.UTF8).decodeText()
 
+    /** Decodes a tile token message (`status = 4`) or throws on failure (`status = 1`). */
+    fun decodeTokens(message: ByteArray): kotlin.collections.List<Token> = Reader(message, TextUnit.UTF8).decodeTokens()
+
+    /** Decodes a tile node message (`status = 5`) or throws on failure (`status = 1`). */
+    fun decodeTile(
+        message: ByteArray,
+        unit: TextUnit,
+    ): TileNodes = Reader(message, unit).decodeTile()
+
     /** Encodes [edits] into the binary request buffer read by `markdown_core_session_edit`. */
     fun encodeEdits(edits: kotlin.collections.List<Edit>): ByteArray {
         val textArrays =
@@ -82,7 +91,11 @@ internal object WireDecoder {
             4 to ErrorCode.STALE_REVISION,
             5 to ErrorCode.INVALID_EDIT,
             6 to ErrorCode.SESSION_CLOSED,
+            7 to ErrorCode.INVALID_PROFILE,
         )
+
+    /** The byte size of what follows the status of a refused profile: which refusal, and two codes. */
+    private const val REFUSAL_SIZE = 5
 
     /** The failure a message's `u32` [status] code carries. */
     fun failure(status: Int): MarkdownCoreException =
@@ -95,6 +108,10 @@ internal object WireDecoder {
     private val flows = listOf(Flow.NONE, Flow.LEFT, Flow.CENTER, Flow.RIGHT)
     private val placements = listOf(Placement.EMBEDDED, Placement.STANDALONE)
     private val bibModes = listOf(BibMode.NORMAL, BibMode.AUTHOR_IN_TEXT, BibMode.SUPPRESS_AUTHOR)
+    private val tokenClasses =
+        listOf(TokenClass.CONTENT, TokenClass.DELIMITER, TokenClass.PREFIX, TokenClass.SPACE, TokenClass.LITERAL)
+    private val markRoles = listOf(MarkRole.OPEN, MarkRole.CLOSE, MarkRole.INNER)
+    private val markStates = listOf(MarkState.PAIRED, MarkState.UNCLOSED, MarkState.UNMATCHED, MarkState.UNRESOLVED)
 
     private class Reader(
         private val bytes: ByteArray,
@@ -121,18 +138,22 @@ internal object WireDecoder {
             val baseRevision = int()
             val newRevision = int()
             val textEdits = list { CommittedEdit(Bounds(u32(), u32()), Bounds(u32(), u32())) }
-            val removed = list { Bounds(u32(), u32()) }
-            val inserted = list { Bounds(u32(), u32()) }
-            val replaced = list { ReplacedBounds(Bounds(u32(), u32()), Bounds(u32(), u32())) }
-            val semantic = list { Bounds(u32(), u32()) }
+            val tiles =
+                list {
+                    val owner = int()
+                    val before = if (u8() != 0) Bounds(u32(), u32()) else null
+                    val here = u8() != 0
+                    val after = if (here) Bounds(u32(), u32()) else null
+                    val touched = if (here) Bounds(u32(), u32()) else null
+                    val bits = u8()
+                    val causes = Cause.entries.filter { bits and (1 shl it.ordinal) != 0 }
+                    TileDelta(owner, before, after, touched, causes.toSet())
+                }
             return EditDiff(
                 baseRevision = baseRevision,
                 newRevision = newRevision,
                 textEdits = textEdits,
-                removed = removed,
-                inserted = inserted,
-                replaced = replaced,
-                semantic = semantic,
+                tiles = tiles,
             )
         }
 
@@ -142,8 +163,98 @@ internal object WireDecoder {
             return string()
         }
 
-        /** A failure's body is its `u32` status code alone. */
-        private fun failure(): MarkdownCoreException = failure(count())
+        fun decodeTokens(): kotlin.collections.List<Token> {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            bounds()
+            return list {
+                val bounds = bounds()
+                val tokenClass = index(tokenClasses)
+                val mark =
+                    if (tokenClass == TokenClass.DELIMITER) {
+                        val role = index(markRoles)
+                        val state = index(markStates)
+                        val partner =
+                            when (u8()) {
+                                1 -> Partner.Local(count())
+                                2 -> Partner.Container(count())
+                                3 -> Partner.Apart
+                                else -> null
+                            }
+                        DelimiterMark(role, state, partner)
+                    } else {
+                        null
+                    }
+                val owner =
+                    when (u8()) {
+                        0 -> TokenOwner.Node(count())
+                        1 -> TokenOwner.Container(count())
+                        else -> TokenOwner.Tile
+                    }
+                Token(bounds, tokenClass, mark, owner)
+            }
+        }
+
+        fun decodeTile(): TileNodes {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            val bounds = bounds()
+            val heads =
+                list {
+                    Head(
+                        slot = count(),
+                        offset = optional { count() },
+                        closed = u8() != 0,
+                        opener = optional { ContainerOpener(bounds(), count()) },
+                    )
+                }
+            val piece = optional { LeafPiece(bounds(), string()) }
+            // The content of the message's document, whose record is the last: the nodes, and then
+            // the node of each head, in the order of the path.
+            while (offset < bytes.size) record()
+            val content = (nodes[0] as Document).content
+            val count = content.size - heads.size
+            val path =
+                heads.mapIndexed { place, head ->
+                    NodeHead(content[count + place], head.slot, head.offset, head.closed, head.opener)
+                }
+            return TileNodes(bounds, path, content.take(count), piece)
+        }
+
+        private fun bounds(): Bounds = Bounds(u32(), u32())
+
+        /** What a head of a path tells beside its node. */
+        private class Head(
+            val slot: Int,
+            val offset: Int?,
+            val closed: Boolean,
+            val opener: ContainerOpener?,
+        )
+
+        /**
+         * A failure's body is its `u32` status code, and for a refused profile
+         * which refusal it is and the two codes it names.
+         */
+        private fun failure(): MarkdownCoreException {
+            val status = count()
+            if (errorCodes[status] != ErrorCode.INVALID_PROFILE || bytes.size < offset + REFUSAL_SIZE) {
+                return failure(status)
+            }
+            val which = u8()
+            val first = little(take(2), 2).toInt()
+            val second = little(take(2), 2).toInt()
+            val feature = Feature.from(first)
+            val absent = Feature.from(second)
+            val refusal: ProfileRefusal? =
+                when {
+                    which == 1 && feature != null && absent != null -> ProfileRefusal.AbsentFeature(feature, absent)
+                    which == 2 && feature != null -> ProfileRefusal.ContradictedFeature(feature)
+                    which == 3 -> ProfileRefusal.UnknownFeature(first)
+                    which == 4 -> ProfileRefusal.UnknownBase(first)
+                    else -> null
+                }
+            return MarkdownCoreException(ErrorCode.INVALID_PROFILE, refusal)
+        }
 
         // ---- Records -----------------------------------------------------------
 

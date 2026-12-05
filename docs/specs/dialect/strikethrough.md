@@ -21,8 +21,10 @@ content but included in the node's scope.
 The strikethrough contains text and nested emphasis. Links and other inline
 syntax can also appear inside it. The opening pair must not be followed by
 [Unicode whitespace](../dialect.md#whitespace) and the closing pair must not be
-preceded by it, following CommonMark's asterisk flanking rules without the rule
-of three. Intraword strikethrough is allowed.
+preceded by it. Whitespace alone decides: punctuation next to a pair does not
+keep it from opening or closing (see [Delimiters next to
+punctuation](emphasis.md#delimiters-next-to-punctuation)), and the rule of
+three does not apply. Intraword strikethrough is allowed.
 
 ## Literal tildes
 

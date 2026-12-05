@@ -30,14 +30,14 @@ Document scope=1:1..16:14 anchor=null attributes={} children=7
 │           └── Citation scope=3:58..3:59 anchor=null attributes={} referent=footnote(label="n") children=0
 │               ├── CitationPrefix children=0
 │               └── CitationSuffix children=0
-├── Paragraph scope=5:1..5:53 anchor=null attributes={} children=1
-│   └── Insertion scope=5:1..5:53 anchor=null attributes={} children=10
-│       ├── Text scope=5:3..5:4 anchor=null attributes={} literal="a " children=0
-│       ├── Comment scope=5:5..5:15 anchor=null attributes={} literal="++raw++" children=0
-│       ├── Text scope=5:16..5:16 anchor=null attributes={} literal=" " children=0
-│       ├── HTML scope=5:17..5:19 anchor=null attributes={} literal="<b>" children=0
-│       ├── Insertion scope=5:20..5:27 anchor=null attributes={} children=1
-│       │   └── Text scope=5:22..5:25 anchor=null attributes={} literal="live" children=0
+├── Paragraph scope=5:1..5:53 anchor=null attributes={} children=3
+│   ├── Insertion scope=5:1..5:21 anchor=null attributes={} children=4
+│   │   ├── Text scope=5:3..5:4 anchor=null attributes={} literal="a " children=0
+│   │   ├── Comment scope=5:5..5:15 anchor=null attributes={} literal="++raw++" children=0
+│   │   ├── Text scope=5:16..5:16 anchor=null attributes={} literal=" " children=0
+│   │   └── HTML scope=5:17..5:19 anchor=null attributes={} literal="<b>" children=0
+│   ├── Text scope=5:22..5:25 anchor=null attributes={} literal="live" children=0
+│   └── Insertion scope=5:26..5:53 anchor=null attributes={} children=5
 │       ├── HTML scope=5:28..5:31 anchor=null attributes={} literal="</b>" children=0
 │       ├── Text scope=5:32..5:32 anchor=null attributes={} literal=" " children=0
 │       ├── Formula scope=5:33..5:41 anchor=null attributes={} mode=embedded literal="++raw++" children=0

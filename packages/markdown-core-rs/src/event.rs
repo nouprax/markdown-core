@@ -611,6 +611,27 @@ pub enum Name {
     ///       ^^
     /// ```
     CitationMarker,
+    /// Bracket of the tail of a key whose first section is the suffix of
+    /// the key: the `[` is in the citation of the key and the `]` in the
+    /// cite, so the two are of no one node.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`LabelLink`][Name::LabelLink],
+    ///   [`LabelEnd`][Name::LabelEnd]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`label_end`][crate::construct::label_end]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a @b [p. 1] c
+    ///          ^    ^
+    /// ```
+    CitationSuffixMarker,
     /// Brace around a braced citation key.
     ///
     /// ## Info
@@ -1474,6 +1495,24 @@ pub enum Name {
     ///       ^^ ^^
     /// ```
     CommentSequence,
+    /// The sequence that opens or closes an HTML comment, where comments
+    /// are a feature.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`HtmlText`][Name::HtmlText],
+    ///   [`HtmlFlow`][Name::HtmlFlow]
+    /// * **Content model**:
+    ///   void
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a <!--b--> c
+    ///       ^^^^ ^^^
+    /// ```
+    HtmlCommentSequence,
     /// Comment text.
     ///
     /// ## Info
@@ -3247,7 +3286,8 @@ pub enum Name {
     /// * **Context**:
     ///   [`Paragraph`][Name::Paragraph]
     /// * **Content model**:
-    ///   void
+    ///   [`BlockIdentifierMarker`][Name::BlockIdentifierMarker],
+    ///   [`BlockIdentifierValue`][Name::BlockIdentifierValue]
     /// * **Construct**:
     ///   [`block_identifier`][crate::construct::block_identifier]
     ///
@@ -3258,6 +3298,42 @@ pub enum Name {
     ///       ^^^
     /// ```
     BlockIdentifier,
+    /// Block identifier marker: a `#` around the value.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`BlockIdentifier`][Name::BlockIdentifier]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`block_identifier`][crate::construct::block_identifier]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a #b#
+    ///       ^ ^
+    /// ```
+    BlockIdentifierMarker,
+    /// Block identifier value: the name between the markers.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`BlockIdentifier`][Name::BlockIdentifier]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`block_identifier`][crate::construct::block_identifier]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a #b#
+    ///        ^
+    /// ```
+    BlockIdentifierValue,
     /// Block identifier tail: what a block identifier cut from the end of a
     /// paragraph, itself and the whitespace around it.
     ///
@@ -3943,6 +4019,52 @@ pub enum Name {
     ///     ^ ^ ^
     /// ```
     ThematicBreakSequence,
+    /// A marker that could open a construct whose attempt reached the end
+    /// of its text with no byte to refuse it.
+    ///
+    /// ```markdown
+    /// > | a **b
+    ///       ^^
+    /// ```
+    MarkerUnclosed,
+    /// A marker inside a construct that reached the end of its text with no
+    /// byte to refuse it.
+    ///
+    /// ```markdown
+    /// > | a [b](c
+    ///         ^^
+    /// ```
+    MarkerUnclosedInner,
+    /// A marker that could close a construct and found no partner.
+    ///
+    /// ```markdown
+    /// > | a b** c
+    ///        ^^
+    /// ```
+    MarkerUnmatched,
+    /// The start of a balanced label that neither a resource nor a
+    /// definition makes a link.
+    ///
+    /// ```markdown
+    /// > | a [b] c
+    ///       ^
+    /// ```
+    MarkerUnresolvedOpen,
+    /// The end of a balanced label that neither a resource nor a definition
+    /// makes a link.
+    ///
+    /// ```markdown
+    /// > | a [b] c
+    ///         ^
+    /// ```
+    MarkerUnresolvedClose,
+    /// Marker bytes a byte or their neighbours refused.
+    ///
+    /// ```markdown
+    /// > | a ** b
+    ///       ^^
+    /// ```
+    MarkerLiteral,
     /// Span matched by a custom inline rule registered in [`crate::session::DialectProfile`].
     CustomToken,
 }
@@ -4051,7 +4173,13 @@ impl Name {
             Name::DirectiveLeaf => Role::Block(Block::DirectiveLeaf),
             Name::DirectiveContainer => Role::Block(Block::DirectiveContainer),
             Name::DefinitionList => Role::Block(Block::DefinitionList),
-            Name::Data => Role::Inline(Inline::Data),
+            Name::Data
+            | Name::MarkerUnclosed
+            | Name::MarkerUnclosedInner
+            | Name::MarkerUnmatched
+            | Name::MarkerUnresolvedOpen
+            | Name::MarkerUnresolvedClose
+            | Name::MarkerLiteral => Role::Inline(Inline::Data),
             Name::CharacterEscape => Role::Inline(Inline::CharacterEscape),
             Name::CharacterReference => Role::Inline(Inline::CharacterReference),
             Name::HardBreakTail => Role::Inline(Inline::HardBreakTail),
@@ -4127,6 +4255,7 @@ impl Name {
             | Name::CitationPrefix
             | Name::CitationSuffix
             | Name::CitationMarker
+            | Name::CitationSuffixMarker
             | Name::CitationBrace
             | Name::CitationKeyText
             | Name::CrossLinkSeparator
@@ -4135,6 +4264,7 @@ impl Name {
             | Name::TopicText
             | Name::CommentFence
             | Name::CommentSequence
+            | Name::HtmlCommentSequence
             | Name::CommentText
             | Name::Content
             | Name::DefinitionItem
@@ -4211,6 +4341,8 @@ impl Name {
             | Name::ListItemPrefix
             | Name::ListItemValue
             | Name::BlockIdentifier
+            | Name::BlockIdentifierMarker
+            | Name::BlockIdentifierValue
             | Name::BlockIdentifierTail
             | Name::FormulaFence
             | Name::FormulaSequence
@@ -4248,7 +4380,7 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 95] = [
+pub const VOID_EVENTS: [Name; 104] = [
     Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
@@ -4311,7 +4443,8 @@ pub const VOID_EVENTS: [Name; 95] = [
     Name::LineEnding,
     Name::ListItemMarker,
     Name::ListItemValue,
-    Name::BlockIdentifier,
+    Name::BlockIdentifierMarker,
+    Name::BlockIdentifierValue,
     Name::BlockIdentifierTail,
     Name::FormulaSequence,
     Name::FormulaChunk,
@@ -4329,6 +4462,7 @@ pub const VOID_EVENTS: [Name; 95] = [
     Name::DirectiveLabelMarker,
     Name::DirectiveLabelText,
     Name::CitationMarker,
+    Name::CitationSuffixMarker,
     Name::CitationBrace,
     Name::CitationKeyText,
     Name::CrossLinkSeparator,
@@ -4336,6 +4470,7 @@ pub const VOID_EVENTS: [Name; 95] = [
     Name::TopicMarker,
     Name::TopicText,
     Name::CommentSequence,
+    Name::HtmlCommentSequence,
     Name::CommentText,
     Name::ReferenceMarker,
     Name::ResourceMarker,
@@ -4344,7 +4479,279 @@ pub const VOID_EVENTS: [Name; 95] = [
     Name::ContainerIndent,
     Name::StrongSequence,
     Name::ThematicBreakSequence,
+    Name::MarkerUnclosed,
+    Name::MarkerUnclosedInner,
+    Name::MarkerUnmatched,
+    Name::MarkerUnresolvedOpen,
+    Name::MarkerUnresolvedClose,
+    Name::MarkerLiteral,
 ];
+
+/// What the bytes of an event are to a reader of the source.
+///
+/// Every [`Name`][] has exactly one sort, so a new name has to be placed
+/// here. The first twelve are sorts of leaves, which hold bytes of their
+/// own; the last two are sorts of events that hold other events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sort {
+    /// Text the node presents.
+    Content,
+    /// A marker that formed its construct.
+    Delimiter,
+    /// A marker that formed its construct alone: it pairs with no other.
+    Lone,
+    /// What continues a container on a line.
+    Prefix,
+    /// Whitespace and line endings.
+    Space,
+    /// Marker bytes that were refused.
+    Literal,
+    /// See [`Name::MarkerUnclosed`][].
+    Unclosed,
+    /// See [`Name::MarkerUnclosedInner`][].
+    UnclosedInner,
+    /// See [`Name::MarkerUnmatched`][].
+    Unmatched,
+    /// See [`Name::MarkerUnresolvedOpen`][].
+    UnresolvedOpen,
+    /// See [`Name::MarkerUnresolvedClose`][].
+    UnresolvedClose,
+    /// A construct: the delimiters in it, outside the constructs in it,
+    /// pair with each other.
+    Whole,
+    /// A part of a construct: its delimiters are the construct's.
+    Part,
+}
+
+impl Name {
+    /// The sort of this name.
+    #[allow(clippy::too_many_lines)]
+    pub fn sort(self) -> Sort {
+        match self {
+            Name::AttributeId
+            | Name::AttributeClass
+            | Name::AttributeNameText
+            | Name::AttributeValueText
+            | Name::AutolinkEmail
+            | Name::AutolinkProtocol
+            | Name::CharacterReferenceValue
+            | Name::CodeFlowChunk
+            | Name::CodeTextData
+            | Name::Data
+            | Name::FrontmatterChunk
+            | Name::AutolinkLiteralEmail
+            | Name::AutolinkLiteralMailto
+            | Name::AutolinkLiteralProtocol
+            | Name::AutolinkLiteralWww
+            | Name::AutolinkLiteralXmpp
+            | Name::HtmlFlowData
+            | Name::HtmlTextData
+            | Name::FormulaChunk
+            | Name::FormulaText
+            | Name::CalloutVariant
+            | Name::CommentChunk
+            | Name::CrossLinkLabel
+            | Name::DirectiveNameText
+            | Name::DirectiveLabelText
+            | Name::CitationKeyText
+            | Name::CrossLinkDest
+            | Name::TopicText
+            | Name::CommentText
+            | Name::BlockIdentifierValue
+            | Name::CustomToken => Sort::Content,
+            Name::AttributesMarker
+            | Name::AttributeEquals
+            | Name::AttributeValueMarker
+            | Name::AttentionSequence
+            | Name::AutolinkMarker
+            | Name::CharacterEscapeMarker
+            | Name::CharacterReferenceMarker
+            | Name::CharacterReferenceMarkerHexadecimal
+            | Name::CharacterReferenceMarkerNumeric
+            | Name::CharacterReferenceMarkerSemi
+            | Name::CodeFencedFenceSequence
+            | Name::CodeTextSequence
+            | Name::DefinitionDestinationLiteralMarker
+            | Name::DefinitionLabelMarker
+            | Name::DefinitionMarker
+            | Name::DefinitionTitleMarker
+            | Name::EmphasisSequence
+            | Name::FootnoteCallMarker
+            | Name::FootnoteDefinitionLabelMarker
+            | Name::FootnoteDefinitionMarker
+            | Name::StrikethroughSequence
+            | Name::InsertionSequence
+            | Name::MarkSequence
+            | Name::SubscriptSequence
+            | Name::SuperscriptSequence
+            | Name::TaskListItemMarker
+            | Name::TaskListItemValue
+            | Name::FrontmatterSequence
+            | Name::HeadingAtxSequence
+            | Name::LabelImageMarker
+            | Name::LabelNoteMarker
+            | Name::LabelMarker
+            | Name::FormulaSequence
+            | Name::CalloutMarker
+            | Name::CrossLinkMarker
+            | Name::DirectiveTextMarker
+            | Name::DirectiveLeafSequence
+            | Name::DirectiveContainerSequence
+            | Name::DirectiveLabelMarker
+            | Name::CitationMarker
+            | Name::CitationBrace
+            | Name::CrossLinkSeparator
+            | Name::TopicMarker
+            | Name::CommentSequence
+            | Name::HtmlCommentSequence
+            | Name::ReferenceMarker
+            | Name::ResourceMarker
+            | Name::ResourceTitleMarker
+            | Name::StrongSequence
+            | Name::BlockIdentifierMarker
+            | Name::ResourceDestinationLiteralMarker => Sort::Delimiter,
+            Name::HardBreakEscape
+            | Name::HardBreakTail
+            | Name::CitationSuffixMarker
+            | Name::TableCellDivider
+            | Name::TableDelimiterMarker
+            | Name::TableDelimiterFiller
+            | Name::ThematicBreakSequence
+            | Name::DefinitionBodyMarker
+            | Name::CalloutFold
+            | Name::HeadingSetextUnderlineSequence => Sort::Lone,
+            Name::BlockQuoteMarker
+            | Name::ListItemMarker
+            | Name::ListItemValue
+            | Name::ContainerIndent => Sort::Prefix,
+            Name::BlankLineEnding
+            | Name::LineEnding
+            | Name::SpaceOrTab
+            | Name::BlockIdentifierTail => Sort::Space,
+            Name::CharacterEscapeValue | Name::MarkerLiteral => Sort::Literal,
+            Name::MarkerUnclosed => Sort::Unclosed,
+            Name::MarkerUnclosedInner => Sort::UnclosedInner,
+            Name::MarkerUnmatched => Sort::Unmatched,
+            Name::MarkerUnresolvedOpen => Sort::UnresolvedOpen,
+            Name::MarkerUnresolvedClose => Sort::UnresolvedClose,
+            Name::Label
+            | Name::LabelLink
+            | Name::LabelImage
+            | Name::LabelNote
+            | Name::LabelEnd
+            | Name::Resource
+            | Name::Reference
+            | Name::FootnoteCallLabel
+            | Name::CodeFencedFence
+            | Name::FormulaFence
+            | Name::FrontmatterFence
+            | Name::CommentFence
+            | Name::DirectiveContainerFence
+            | Name::CitationPrefix
+            | Name::CitationSuffix => Sort::Part,
+            Name::Autolink
+            | Name::BlockQuote
+            | Name::BlockQuotePrefix
+            | Name::Callout
+            | Name::CalloutTitle
+            | Name::DirectiveLeaf
+            | Name::DirectiveContainer
+            | Name::Span
+            | Name::DirectiveText
+            | Name::DirectiveLabel
+            | Name::Cite
+            | Name::Citation
+            | Name::CitationKey
+            | Name::CrossLink
+            | Name::Attributes
+            | Name::AttributeRecord
+            | Name::AttributeValue
+            | Name::Topic
+            | Name::CharacterEscape
+            | Name::CharacterReference
+            | Name::CodeFenced
+            | Name::CodeFencedFenceInfo
+            | Name::CodeFencedFenceMeta
+            | Name::CodeIndented
+            | Name::CodeText
+            | Name::Comment
+            | Name::CommentFlow
+            | Name::Content
+            | Name::Definition
+            | Name::DefinitionDestination
+            | Name::DefinitionDestinationLiteral
+            | Name::DefinitionDestinationRaw
+            | Name::DefinitionDestinationText
+            | Name::DefinitionLabel
+            | Name::DefinitionLabelText
+            | Name::DefinitionTitle
+            | Name::DefinitionTitleText
+            | Name::Emphasis
+            | Name::EmphasisText
+            | Name::Frontmatter
+            | Name::FootnoteCall
+            | Name::FootnoteDefinition
+            | Name::FootnoteDefinitionPrefix
+            | Name::FootnoteDefinitionLabel
+            | Name::FootnoteDefinitionLabelText
+            | Name::Strikethrough
+            | Name::StrikethroughText
+            | Name::Insertion
+            | Name::InsertionText
+            | Name::Mark
+            | Name::MarkText
+            | Name::Subscript
+            | Name::SubscriptText
+            | Name::Superscript
+            | Name::SuperscriptText
+            | Name::Table
+            | Name::TableBody
+            | Name::TableCell
+            | Name::TableCellText
+            | Name::TableDelimiterRow
+            | Name::TableDelimiterCell
+            | Name::TableDelimiterCellValue
+            | Name::TableHead
+            | Name::TableRow
+            | Name::TaskListItemCheck
+            | Name::HeadingAtx
+            | Name::HeadingAtxText
+            | Name::HeadingSetext
+            | Name::HeadingSetextText
+            | Name::HeadingSetextUnderline
+            | Name::HtmlFlow
+            | Name::HtmlText
+            | Name::Image
+            | Name::LabelText
+            | Name::Note
+            | Name::Link
+            | Name::ListItem
+            | Name::ListItemPrefix
+            | Name::ListOrdered
+            | Name::ListUnordered
+            | Name::BlockIdentifierLine
+            | Name::BlockIdentifier
+            | Name::Formula
+            | Name::FormulaFlow
+            | Name::Paragraph
+            | Name::ReferenceText
+            | Name::ResourceDestination
+            | Name::ResourceDestinationLiteral
+            | Name::ResourceDestinationRaw
+            | Name::ResourceDestinationText
+            | Name::ResourceTitle
+            | Name::ResourceTitleText
+            | Name::DefinitionList
+            | Name::DefinitionItem
+            | Name::DefinitionTerm
+            | Name::DefinitionBody
+            | Name::DefinitionBodyPrefix
+            | Name::Strong
+            | Name::StrongText
+            | Name::ThematicBreak => Sort::Whole,
+        }
+    }
+}
 
 /// Embedded content type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4354,6 +4761,9 @@ pub enum Content {
     /// Represents [content][crate::construct::content].
     #[allow(clippy::enum_variant_names)]
     Content,
+    /// Represents the rest of [content][crate::construct::content] whose
+    /// paragraph started before the tile: more lines of that paragraph.
+    Prose,
     /// Represents [string content][crate::construct::string].
     String,
     /// Represents [text content][crate::construct::text].
