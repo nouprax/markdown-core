@@ -1169,7 +1169,13 @@ impl<'a> Tokenizer<'a> {
                 self.ends.offers |= SpanEnds::waits(self.parse_state.bytes[outer]);
             } else {
                 self.ends.offers |= self.awaits;
-                if !self.stops.iter().any(|(start, _)| *start == outer) {
+                // The text is read forward: a start that is known is the
+                // last one.
+                debug_assert!(
+                    self.stops.last().is_none_or(|(start, _)| *start <= outer),
+                    "expected stops in the order of the text"
+                );
+                if self.stops.last().is_none_or(|(start, _)| *start != outer) {
                     self.stops.push((outer, self.awaits));
                 }
             }
