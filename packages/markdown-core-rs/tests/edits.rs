@@ -3575,7 +3575,7 @@ fn a_part_of_a_delimiter_row_tells_its_columns() {
                 let fresh = open(&now, DialectProfile::core(), short);
                 checks::check_same(&now, &after, &fresh.snapshot());
                 checks::check_nodes(&now, &after);
-                diffs::check_diff(&told, &before, &after, &diff);
+                diffs::check_diff(&now, &before, &after, &diff);
                 before = after;
             }
         }
@@ -3607,7 +3607,7 @@ fn a_colon_in_a_wide_delimiter_row_is_read_in_its_piece() {
         let fresh = Session::open(&now, DialectProfile::core()).expect("open");
         checks::check_same(&now, &after, &fresh.snapshot());
         checks::check_nodes(&now, &after);
-        diffs::check_diff(&format!("column {column}"), &before, &after, &diff);
+        diffs::check_diff(&now, &before, &after, &diff);
         let counters = after.counters();
         assert_eq!(counters.full_fallbacks, 0);
         assert!(
@@ -3615,6 +3615,65 @@ fn a_colon_in_a_wide_delimiter_row_is_read_in_its_piece() {
             "column {column} scanned {}",
             counters.scanned_bytes
         );
+        before = after;
+    }
+}
+
+/// A piece of a long line of a paragraph that the line goes on after has
+/// more than 512 bytes and no more than 2048, wherever its words fall:
+/// but for a word that is longer, which is in one piece. A letter typed
+/// in the line leaves it cut as a line that was never edited is.
+#[test]
+fn a_piece_of_a_line_is_of_a_bound_size() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut source = String::new();
+    while source.len() < 400_000 {
+        let size = 1 + next() % 9;
+        for _ in 0..size {
+            source.push(char::from(
+                b'a' + u8::try_from(next() % 26).expect("a letter"),
+            ));
+        }
+        source.push(' ');
+    }
+    let word = source.len();
+    source.push_str(&"w".repeat(5_000));
+    source.push_str(" end of the line\n");
+    let sizes = |snapshot: &Snapshot, text: &str| {
+        let count = snapshot.piece_count();
+        for piece in 0..count {
+            let bounds = snapshot.piece_bounds_at(piece).expect("piece");
+            let size = bounds.end - bounds.start;
+            let wide = text[bounds.start..bounds.end].contains("wwww");
+            assert!(size <= 2_048 || wide, "piece {piece} has {size} bytes");
+            assert!(size > 512 || piece + 1 == count, "piece {piece} has {size}");
+            assert!(
+                !wide || size <= 5_000 + 2 * 2_048,
+                "piece {piece} has {size}"
+            );
+        }
+        count
+    };
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(sizes(&before, &source) >= word / 2_048);
+    assert_eq!(before.materialize_ast(), baseline_parse(&source));
+    for at in [word / 2, 600, word - 3, word + 2_500] {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::insert(at, "x")])
+            .expect("edit the line");
+        let now = after.text();
+        sizes(&after, &now);
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "{at}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
         before = after;
     }
 }

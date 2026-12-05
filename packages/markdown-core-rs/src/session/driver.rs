@@ -38,19 +38,24 @@ use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
 
-/// A row of a table is cut after the pipe that closes each cell whose
-/// count in the row is a multiple of this: where the row is cut turns on
-/// its cells, so that bytes written in a cell move no cut after it.
+/// A row of a table is cut after a pipe that closes a cell whose count in
+/// the row is a multiple of this, where the piece is half of `ROW_BYTES`
+/// by then: where the row is cut turns on its cells, so that bytes
+/// written in a cell move no cut after it.
 const ROW_CELLS: usize = 64;
 
-/// A row of a table is cut after the first pipe that is this far in a tile
-/// of it: no tile of a row is much larger, but for a cell that is.
+/// A row of a table is cut after the first pipe that is this far in a
+/// piece of it: no piece of a row is much larger, but for a cell that is,
+/// and none that the row goes on after is less than half of it.
 const ROW_BYTES: usize = 1024;
 
 /// How far around a delimiter of a long line of a paragraph the line is
 /// looked at for a better one to cut it at: a tile of such a line has
 /// more than this much bytes, and about twice as much.
 const PROSE_SPAN: usize = 512;
+/// How much times `PROSE_SPAN` a piece of a line of a paragraph is at
+/// most, but for a word that is longer.
+const PIECE_SPANS: usize = 4;
 /// How much of a line is read to tell what it starts with.
 const PROBE_BYTES: usize = 256;
 
@@ -5204,15 +5209,21 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
 /// delimiter of the line less than `span` bytes before it, and no worse
 /// than each that is no more than `span` bytes after it. The start of the
 /// line, and where it was cut before, are better than each delimiter, and
-/// so is its end: a tile of a line has more than `span` bytes. Each part
-/// of the rule is of the bytes of the line alone, so a line is cut at the
-/// same places however it came to be, and a change of it moves the cuts
-/// near it alone. `whole` tells that the text ends where the window does.
+/// so is its end: a piece of a line has more than `span` bytes. It has no
+/// more than `PIECE_SPANS` times as much: where no such delimiter is that
+/// near, the line is cut at the best one that is, the first of those as
+/// good, and where none is there at all, at the first one after: a word
+/// is in one piece, however long it is. Each part of the rule is of the
+/// bytes of the line alone, so a line is cut at the same places however
+/// it came to be, and a change of it moves the cuts near it alone.
+/// `whole` tells that the text ends where the window does.
 fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool) -> ProseCut {
     // The delimiters of the last `span` bytes that are the best of those
     // after them so far, in order: the first is the best of all.
     let mut recent: VecDeque<(usize, u64)> = VecDeque::new();
     let mut found: Option<(usize, u64)> = None;
+    // The best delimiter that the line can be cut at so far.
+    let mut best: Option<(usize, u64)> = None;
     let mut seen = from;
     for at in from + 1..window.len() {
         if matches!(window[at], b'\n' | b'\r') {
@@ -5222,6 +5233,11 @@ fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool)
             if at > cut + span {
                 return ProseCut::At((cut, seen.max(at + 1)));
             }
+        }
+        // The piece, and the line ending after it when it is the last of
+        // its line, would be more than the most a piece is.
+        if let Some((cut, _)) = best.filter(|_| at + 2 > from + PIECE_SPANS * span) {
+            return ProseCut::At((cut, seen.max(at + 1)));
         }
         let Ok(rank) = delimiter(window, at, whole) else {
             return ProseCut::Wider;
@@ -5236,12 +5252,13 @@ fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool)
         if found.is_some_and(|(_, best)| rank < best) {
             found = None;
         }
-        if found.is_none()
-            && at > from + span
-            && at > floor
-            && recent.front().is_none_or(|(_, least)| rank < *least)
-        {
-            found = Some((at, rank));
+        if at > from + span && at > floor {
+            if found.is_none() && recent.front().is_none_or(|(_, least)| rank < *least) {
+                found = Some((at, rank));
+            }
+            if best.is_none_or(|(_, least)| rank < least) {
+                best = Some((at, rank));
+            }
         }
         while recent.back().is_some_and(|(_, other)| *other >= rank) {
             recent.pop_back();
@@ -5285,8 +5302,8 @@ fn pipe_from(window: &[u8], from: usize, end: usize) -> Option<usize> {
 
 /// Where the row of a table that goes on from `from`, in a tile or a line
 /// that starts at `start`, is cut: after the first pipe that closes a cell
-/// which is one of each `per.0` of its row, or is `per.1` bytes on, and
-/// has more of the row after it. `cells` cells of the row ended before
+/// which is one of each `per.0` of its row and is half of `per.1` bytes
+/// on, or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
 /// `from`, and `fresh` tells that the row starts there: a pipe that starts
 /// it closes no cell. The line is `whole` in the window when its end is.
 fn row_cut(
@@ -5312,7 +5329,8 @@ fn row_cut(
         }
         lead = false;
         cells += 1;
-        if cells % per.0 != 0 && at - start < per.1 {
+        let size = at - start;
+        if size < per.1 && (!cells.is_multiple_of(per.0) || 2 * size < per.1) {
             continue;
         }
         return match window[at..end].iter().position(|byte| !blank(byte)) {
