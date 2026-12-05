@@ -114,6 +114,7 @@
 use crate::choice::Starts;
 use crate::construct::parts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::{Content, Link, Name};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
@@ -247,16 +248,7 @@ fn info_before(tokenizer: &mut Tokenizer, fence: Fence) -> State {
     match tokenizer.current {
         None | Some(b'\n') => {
             tokenizer.exit(Name::CodeFencedFence);
-            // Do not form containers.
-            tokenizer.concrete = true;
-            tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
-            tokenizer.check(
-                State::Next(StateName::RawFlow(Step::AtNonLazyBreak { fence })),
-                State::Next(StateName::RawFlow(Step::After)),
-            );
-            State::Redo(StateName::NonLazyContinuation(
-                parts::non_lazy_continuation::Step::Start,
-            ))
+            raw_lines::open(tokenizer, RawLeaf::Code(fence))
         }
         // Attributes that end the line, or info.
         Some(b'{') => {
@@ -474,26 +466,6 @@ fn field_step(fence: Fence, meta: bool) -> StateName {
     })
 }
 
-/// At eol/eof in raw, before a non-lazy closing fence or content.
-///
-/// ```markdown
-/// > | ~~~js
-///          ^
-/// > | console.log(1)
-///                   ^
-///   | ~~~
-/// ```
-fn at_non_lazy_break(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    tokenizer.attempt(
-        State::Next(StateName::RawFlow(Step::After)),
-        State::Next(StateName::RawFlow(Step::ContentBefore { fence })),
-    );
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::RawFlow(Step::CloseStart { fence }))
-}
-
 /// Before closing fence, at optional whitespace.
 ///
 /// ```markdown
@@ -584,152 +556,10 @@ fn sequence_close_after(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
-/// Before raw content, not a closing fence, at eol.
-///
-/// ```markdown
-///   | ~~~js
-/// > | console.log(1)
-///                   ^
-///   | ~~~
-/// ```
-fn content_before(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::RawFlow(Step::ContentStart { fence }))
-}
-
-/// Before raw content, not a closing fence.
-///
-/// ```markdown
-///   | ~~~js
-/// > | console.log(1)
-///     ^
-///   | ~~~
-/// ```
-fn content_start(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
-        tokenizer.attempt(
-            State::Next(StateName::RawFlow(Step::BeforeContentChunk { fence })),
-            State::Nok,
-        );
-        State::Redo(space_or_tab_min_max(0, fence.prefix))
-    } else {
-        State::Redo(StateName::RawFlow(Step::BeforeContentChunk { fence }))
-    }
-}
-
-/// Before raw content, after optional prefix.
-///
-/// ```markdown
-///   | ~~~js
-/// > | console.log(1)
-///     ^
-///   | ~~~
-/// ```
-fn before_content_chunk(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => {
-            tokenizer.check(
-                State::Next(StateName::RawFlow(Step::AtNonLazyBreak { fence })),
-                State::Next(StateName::RawFlow(Step::After)),
-            );
-            State::Redo(StateName::NonLazyContinuation(
-                parts::non_lazy_continuation::Step::Start,
-            ))
-        }
-        _ => {
-            tokenizer.enter(Name::CodeFlowChunk);
-            State::Redo(StateName::RawFlow(Step::ContentChunk { fence }))
-        }
-    }
-}
-
-/// In raw content.
-///
-/// ```markdown
-///   | ~~~js
-/// > | console.log(1)
-///     ^^^^^^^^^^^^^^
-///   | ~~~
-/// ```
-fn content_chunk(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => {
-            tokenizer.exit(Name::CodeFlowChunk);
-            State::Redo(StateName::RawFlow(Step::BeforeContentChunk { fence }))
-        }
-        _ => {
-            tokenizer.consume();
-            State::Next(StateName::RawFlow(Step::ContentChunk { fence }))
-        }
-    }
-}
-
-/// After raw.
-///
-/// ```markdown
-///   | ~~~js
-///   | console.log(1)
-/// > | ~~~
-///        ^
-/// ```
-fn after(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.exit(Name::CodeFenced);
-    // Feel free to interrupt.
-    tokenizer.interrupt = false;
-    // No longer concrete.
-    tokenizer.concrete = false;
-    tokenizer.flow = crate::tokenizer::FlowState::Idle;
-    State::Ok
-}
-
-/// Start of a tile resuming an already-open `fence`.
-fn resume_line(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    if tokenizer.lazy || tokenizer.pierce || tokenizer.current.is_none() {
-        tokenizer.flow = crate::tokenizer::FlowState::Idle;
-        tokenizer.interrupt = false;
-        tokenizer.concrete = false;
-        if tokenizer.current.is_none() {
-            State::Ok
-        } else {
-            State::Redo(StateName::Flow(crate::construct::flow::Step::Start))
-        }
-    } else {
-        tokenizer.enter(Name::CodeFenced);
-        tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
-        tokenizer.concrete = true;
-        tokenizer.attempt(
-            State::Next(StateName::Flow(crate::construct::flow::Step::After)),
-            State::Nok,
-        );
-        tokenizer.attempt(
-            State::Next(StateName::RawFlow(Step::After)),
-            State::Next(StateName::RawFlow(Step::ContentStart { fence })),
-        );
-        State::Redo(StateName::RawFlow(Step::CloseStart { fence }))
-    }
-}
-
-/// Start of a tile in a content line of an already-open `fence`: the line
-/// goes on where the tile before was cut.
-fn resume_chunk(tokenizer: &mut Tokenizer, fence: Fence) -> State {
-    tokenizer.enter(Name::CodeFenced);
-    tokenizer.flow = crate::tokenizer::FlowState::Fence(fence);
-    tokenizer.concrete = true;
-    tokenizer.attempt(
-        State::Next(StateName::Flow(crate::construct::flow::Step::After)),
-        State::Nok,
-    );
-    State::Redo(StateName::RawFlow(Step::BeforeContentChunk { fence }))
-}
-
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
-    ResumeLine { fence: Fence },
-    ResumeChunk { fence: Fence },
     BeforeSequenceOpen,
     SequenceOpen { fence: Fence },
     InfoBefore { fence: Fence },
@@ -740,16 +570,10 @@ pub enum Step {
     FieldClose { fence: Fence, meta: bool },
     FieldByte { fence: Fence, meta: bool },
     FieldEscape { fence: Fence, meta: bool },
-    AtNonLazyBreak { fence: Fence },
     CloseStart { fence: Fence },
     BeforeSequenceClose { fence: Fence },
     SequenceClose { fence: Fence, close: usize },
     SequenceCloseAfter,
-    ContentBefore { fence: Fence },
-    ContentStart { fence: Fence },
-    BeforeContentChunk { fence: Fence },
-    ContentChunk { fence: Fence },
-    After,
 }
 
 impl From<Step> for StateName {
@@ -762,8 +586,6 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
-        Step::ResumeLine { fence } => resume_line(tokenizer, fence),
-        Step::ResumeChunk { fence } => resume_chunk(tokenizer, fence),
         Step::BeforeSequenceOpen => before_sequence_open(tokenizer),
         Step::SequenceOpen { fence } => sequence_open(tokenizer, fence),
         Step::InfoBefore { fence } => info_before(tokenizer, fence),
@@ -774,15 +596,9 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::FieldClose { fence, meta } => field_close(tokenizer, fence, meta),
         Step::FieldByte { fence, meta } => field_byte(tokenizer, fence, meta),
         Step::FieldEscape { fence, meta } => field_escape(tokenizer, fence, meta),
-        Step::AtNonLazyBreak { fence } => at_non_lazy_break(tokenizer, fence),
         Step::CloseStart { fence } => close_start(tokenizer, fence),
         Step::BeforeSequenceClose { fence } => before_sequence_close(tokenizer, fence),
         Step::SequenceClose { fence, close } => sequence_close(tokenizer, fence, close),
         Step::SequenceCloseAfter => sequence_close_after(tokenizer),
-        Step::ContentBefore { fence } => content_before(tokenizer, fence),
-        Step::ContentStart { fence } => content_start(tokenizer, fence),
-        Step::BeforeContentChunk { fence } => before_content_chunk(tokenizer, fence),
-        Step::ContentChunk { fence } => content_chunk(tokenizer, fence),
-        Step::After => after(tokenizer),
     }
 }

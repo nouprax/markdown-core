@@ -2724,7 +2724,7 @@ pub(crate) fn compile_tile_items(
         cur_to = compiler.exits[chosen];
     }
 
-    let resumed_code_enter = if matches!(input.entry_flow, FlowState::Fence(_)) {
+    let resumed_code_enter = if matches!(input.entry_flow, FlowState::Raw(_)) {
         let (in_scope_from, in_scope_to) = if d_in == 0 {
             (0usize, input.events.len())
         } else {
@@ -2754,7 +2754,7 @@ pub(crate) fn compile_tile_items(
         None
     };
 
-    let open_code_enter = if matches!(input.exit_flow, FlowState::Fence(_)) {
+    let open_code_enter = if matches!(input.exit_flow, FlowState::Raw(_)) {
         compiler
             .children(cur_from, cur_to)
             .into_iter()

@@ -141,7 +141,7 @@ impl CheckpointState {
     #[must_use]
     pub fn in_line(&self) -> bool {
         self.pos == LinePos::MidLine
-            && matches!(self.flow, FlowState::Paragraph | FlowState::Fence(_))
+            && matches!(self.flow, FlowState::Paragraph | FlowState::Raw(_))
     }
 
     /// Whether a tile ends here: a piece that ends in a line does not end
@@ -497,7 +497,7 @@ impl TileRecord {
     pub(crate) fn leaves(&self, base: usize, units: &mut Units, list: &mut Vec<Leaf>) {
         let from = list.len();
         let raw = |state: &CheckpointState| {
-            state.pos == LinePos::MidLine && matches!(state.flow, FlowState::Fence(_))
+            state.pos == LinePos::MidLine && matches!(state.flow, FlowState::Raw(_))
         };
         leaves(
             base,

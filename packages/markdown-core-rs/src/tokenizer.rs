@@ -97,8 +97,8 @@ pub enum FlowState {
         /// How much cells the row has before the border.
         cells: usize,
     },
-    /// Open fenced code or fenced formula block.
-    Fence(crate::construct::raw_flow::Fence),
+    /// A raw leaf is open: its lines are kept as written.
+    Raw(crate::construct::raw_lines::RawLeaf),
     /// Content is open at the border: the line after the border goes on
     /// with its paragraph, or is read as what interrupts it.
     Paragraph,

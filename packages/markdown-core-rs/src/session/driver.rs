@@ -5,6 +5,7 @@ use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::citation::CiteScan;
 use crate::construct::parts::attributes;
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role, Sort};
 use crate::parser::ParseState;
@@ -5149,7 +5150,6 @@ fn content_at(
     fed: &mut usize,
     at: usize,
 ) -> Option<FlowState> {
-    use crate::construct::{formula, raw_flow};
     *state = tok.push((*fed, 0), (at, 0), state.clone());
     *fed = at;
     if *state != State::Next(StateName::Document(document::Step::FlowInside)) {
@@ -5160,10 +5160,9 @@ fn content_at(
         Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
             Some(FlowState::Paragraph)
         }
-        Some(State::Next(
-            StateName::RawFlow(raw_flow::Step::ContentChunk { .. })
-            | StateName::Formula(formula::Step::FlowChunk { .. }),
-        )) => tok.document.child.as_ref().map(|child| child.flow),
+        Some(State::Next(StateName::RawLines(raw_lines::Step::Chunk {
+            leaf: leaf @ (RawLeaf::Code(_) | RawLeaf::Formula(_)),
+        }))) => Some(FlowState::Raw(leaf)),
         _ => None,
     }
 }
