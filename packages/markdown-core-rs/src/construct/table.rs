@@ -286,6 +286,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
         columns,
         sort: RowSort::Head,
         cells: 0,
+        text: false,
     };
     tokenizer.enter(Name::TableHead);
     tokenizer.enter(Name::TableRow);
@@ -461,6 +462,7 @@ fn body_start(tokenizer: &mut Tokenizer) -> State {
         columns,
         sort: RowSort::Body,
         cells: 0,
+        text: false,
     };
     tokenizer.enter(Name::TableRow);
     State::Redo(StateName::Table(Step::Row))
@@ -516,8 +518,8 @@ fn row(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None | Some(b'\n') => row_end(tokenizer),
         Some(b'\t' | b' ') => {
-            tokenizer.attempt(State::Next(StateName::Table(Step::Row)), State::Nok);
-            State::Redo(space_or_tab())
+            tokenizer.enter(Name::SpaceOrTab);
+            State::Redo(StateName::Table(Step::RowSpace))
         }
         Some(b'|') => {
             tokenizer.enter(Name::TableCellDivider);
@@ -531,6 +533,31 @@ fn row(tokenizer: &mut Tokenizer) -> State {
             State::Redo(StateName::Table(Step::RowData))
         }
     }
+}
+
+/// In whitespace of a row.
+///
+/// ```markdown
+///   | | a |
+///   | | - |
+/// > | | b c |
+///        ^
+/// ```
+fn row_space(tokenizer: &mut Tokenizer) -> State {
+    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
+        tokenizer.consume();
+        State::Next(StateName::Table(Step::RowSpace))
+    } else {
+        tokenizer.exit(Name::SpaceOrTab);
+        State::Redo(StateName::Table(Step::Row))
+    }
+}
+
+/// Whether a tile can end before the byte that the step `name` is at, in
+/// the text of a cell: in its whitespace or in its content, with the row
+/// open, to go on in the tile after ([`Step::Resume`]).
+pub fn cuts(name: StateName) -> bool {
+    matches!(name, StateName::Table(Step::RowSpace | Step::RowData))
 }
 
 /// At the end of a row, or where a tile ends in it.
@@ -560,6 +587,7 @@ fn row_end(tokenizer: &mut Tokenizer) -> State {
         columns,
         sort: RowSort::Rule,
         cells: 0,
+        text: false,
     };
     State::Next(StateName::Table(Step::Rule))
 }
@@ -796,6 +824,15 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             if in_table {
                 last_table_end = index;
             }
+            // The text of a cell that the tile ends in goes on to where
+            // the tile ends, whatever is there.
+            let cut = tokenizer.seams.1
+                && event.point.index == tokenizer.point.index
+                && tokenizer.events[index - 1].name != Name::TableCellDivider;
+            if cut && cell.2 != 0 {
+                cell.3 = index - 1;
+                tokenizer.events[index - 1].name = Name::Data;
+            }
             if last_cell.1 != 0 {
                 cell.0 = cell.1;
                 flush_cell(tokenizer, last_cell, in_delimiter_row, Some(index));
@@ -979,6 +1016,7 @@ pub enum Step {
     BodyStart,
     Resume,
     Row,
+    RowSpace,
     RowData,
     RowEscape,
     Rule,
@@ -999,6 +1037,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::BodyStart => body_start(tokenizer),
         Step::Resume => resume(tokenizer),
         Step::Row => row(tokenizer),
+        Step::RowSpace => row_space(tokenizer),
         Step::RowData => row_data(tokenizer),
         Step::RowEscape => row_escape(tokenizer),
         Step::Rule => rule(tokenizer),

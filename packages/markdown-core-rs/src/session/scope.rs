@@ -293,7 +293,7 @@ impl ScopeStats {
             CloseTail::Callout { rel_end }
             | CloseTail::Footnote { rel_end }
             | CloseTail::DefBody { rel_end }
-            | CloseTail::TableRow { rel_end } => (*rel_end, false, false),
+            | CloseTail::TableRow { rel_end, .. } => (*rel_end, false, false),
             CloseTail::Directive {
                 rel_end,
                 fence_closed,

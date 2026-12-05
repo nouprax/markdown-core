@@ -10,8 +10,8 @@
 //! * [GFM: Footnote definition][crate::construct::footnote_definition]
 
 use crate::construct::{
-    block_quote, definition_body, directive_container, flow, footnote_definition, heading_atx,
-    list_item, raw_lines, table,
+    block_quote, callout, definition_body, directive_container, flow, footnote_definition,
+    heading_atx, list_item, raw_lines, table,
 };
 use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::parser::ParseState;
@@ -162,6 +162,10 @@ pub fn prepare_tile(
             )));
         }
     }
+    // The header of a callout is open to a lax line.
+    if flow == FlowState::Lax {
+        tokenizer.document.open = true;
+    }
     if let FlowState::Raw(leaf) = flow {
         child.concrete = leaf.concrete();
         // The tile starts in a line of the leaf, or with one.
@@ -172,10 +176,11 @@ pub fn prepare_tile(
                 mid,
             })));
     }
-    if let FlowState::Line(LineLeaf::Heading(level)) = flow {
-        tokenizer.document.state = Some(State::Next(StateName::HeadingAtx(
-            heading_atx::Step::Resume { level },
-        )));
+    if let FlowState::Line(leaf) = flow {
+        tokenizer.document.state = Some(State::Next(match leaf {
+            LineLeaf::Heading(level) => StateName::HeadingAtx(heading_atx::Step::Resume { level }),
+            LineLeaf::Title => StateName::Callout(callout::Step::Resume),
+        }));
     }
     if let FlowState::TableRow { sort, .. } = flow {
         tokenizer.document.state = Some(State::Next(StateName::Table(table::Step::Resume)));
@@ -539,6 +544,12 @@ pub fn finish_cut_tile(
         // there closes after it.
         tokenizer.exit(Name::Data);
         tokenizer.document.exits.push(None);
+        // A container that the line left ends before the line, as it
+        // does where the line is read to its end.
+        if keep_stack_len < tokenizer.document.stack.len() {
+            tokenizer.document.continued = keep_stack_len;
+            exit_containers(tokenizer, &Phase::After);
+        }
     }
     {
         let after = tokenizer.point.line;
@@ -828,7 +839,11 @@ fn exit_containers(tokenizer: &mut Tokenizer, phase: &Phase) {
 
         if !exits.is_empty() {
             if *phase == Phase::After && tokenizer.document.exits.len() < 2 {
-                let insert_at = tokenizer.stack.len().min(tokenizer.events.len());
+                // The line is the first of its tile: what it left was
+                // open before the tile, and ends after the enters of
+                // each container that was.
+                let insert_at =
+                    (tokenizer.document.continued + exits.len()).min(tokenizer.events.len());
                 if let Some(first_ev) = tokenizer.events.first().cloned() {
                     for ev in &mut exits {
                         ev.point = first_ev.point.clone();

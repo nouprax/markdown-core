@@ -584,12 +584,7 @@ impl<'a> Compiler<'a> {
                     .child(index, Name::HeadingAtxSequence)
                     .map_or(1, |sequence| self.text(sequence).len());
                 let content = match self.child(index, Name::HeadingAtxText) {
-                    // Text that a tile was cut in keeps the whitespace at
-                    // its end, which the text after it goes on from.
-                    Some(text) => {
-                        let whole = !(self.cut_line && self.end(text) == self.bytes.len());
-                        self.content_range(text + 1, self.exits[text], whole)
-                    }
+                    Some(text) => self.line_content(text),
                     None => vec![],
                 };
                 Node::new(
@@ -858,7 +853,9 @@ impl<'a> Compiler<'a> {
         node
     }
 
-    /// The variant, fold, and title of the callout header at `index`.
+    /// The variant, fold, and title of the callout header at `index`: no
+    /// title where the tile ends in it, which is then in lines of its own
+    /// ([`Self::title_lines`]).
     fn callout(&mut self, index: usize) -> (Option<String>, Option<bool>, Option<Vec<Node>>) {
         let variant = self
             .child(index, Name::CalloutVariant)
@@ -866,11 +863,36 @@ impl<'a> Compiler<'a> {
         let collapsed = self
             .child(index, Name::CalloutFold)
             .map(|part| self.text(part) == "-");
+        let cut = self.cut_line && self.end(index) == self.bytes.len();
         let title = self
             .child(index, Name::CalloutTitle)
+            .filter(|_| !cut)
             .map(|part| self.content(part))
             .filter(|nodes| !nodes.is_empty());
         (variant, collapsed, title)
+    }
+
+    /// The lines that the tile holds of the title of the callout header
+    /// at `index`, which the tile starts or ends in: a callout that holds
+    /// them alone, with the attributes that end the line where the tile
+    /// has them.
+    fn title_lines(&mut self, index: usize) -> Node {
+        let title = self.child(index, Name::CalloutTitle);
+        let content = title.map_or_else(Vec::new, |part| self.line_content(part));
+        let start = title.map_or(self.start(index), |part| self.start(part));
+        let mut node = Node::new(
+            Kind::Callout {
+                variant: None,
+                collapsed: None,
+                title: Some(content),
+                content: vec![],
+            },
+            self.span(start, self.end(index)),
+        );
+        if let Some(attributes) = self.child(index, Name::Attributes) {
+            self.attributes(attributes, &mut node);
+        }
+        node
     }
 
     fn literal_lines(&self, index: usize, data: &[Name]) -> String {
@@ -1424,22 +1446,33 @@ impl<'a> Compiler<'a> {
     }
 
     fn table_row(&mut self, index: usize, columns: usize) -> Node {
-        let cells = self.row_cells(index, (None, columns), true);
-        let span = self.span(self.lead(index), self.end(index));
+        let (mut cells, _) = self.row_cells(index, (None, columns), false);
+        // A absent cell takes the last byte of its row.
+        let end = self.end(index);
+        let start = end.saturating_sub(1).max(self.start(index));
+        while cells.len() < columns {
+            cells.push(Node::new(
+                Kind::TableCell { content: vec![] },
+                Bounds::new(start, end),
+            ));
+        }
+        let span = self.span(self.lead(index), end);
         Node::new(Kind::TableRow { cells }, span)
     }
 
     /// The cells that the row at `index` has here, of a table of `columns`
     /// columns. In a tile that starts in the row, `before` of its cells
     /// are in tiles before, and the pipe before the tile opens the first
-    /// cell here. The row has no more cells than its table has columns,
-    /// and a row that ends here (`ends`) has as much.
+    /// cell here. The row has no more cells than its table has columns.
+    /// A tile that ends in the text of a cell (`cut`) has what is here of
+    /// that cell as the last one, also when none of its text is: whether
+    /// it is one of the cells of the row is told with them.
     fn row_cells(
         &mut self,
         index: usize,
         (before, columns): (Option<usize>, usize),
-        ends: bool,
-    ) -> Vec<Node> {
+        cut: bool,
+    ) -> (Vec<Node>, bool) {
         let mut cells = vec![];
         for child in self.inside(index) {
             if self.name(child) != Name::TableCell {
@@ -1447,7 +1480,7 @@ impl<'a> Compiler<'a> {
             }
             self.cell = true;
             let content = match self.child(child, Name::TableCellText) {
-                Some(text) => self.content(text),
+                Some(text) => self.line_content(text),
                 None => vec![],
             };
             self.cell = false;
@@ -1498,17 +1531,18 @@ impl<'a> Compiler<'a> {
             ));
         }
         let left = columns.saturating_sub(before.unwrap_or(0));
-        // A missing cell takes the last byte of its row.
+        // The cell that the tile ends in starts after the pipe that
+        // closes the last one here.
         let end = self.end(index);
-        let start = end.saturating_sub(1).max(self.start(index));
-        while ends && cells.len() < left {
+        if cut && cells.last().is_none_or(|cell| cell.span.end < end) {
             cells.push(Node::new(
                 Kind::TableCell { content: vec![] },
-                Bounds::new(start, end),
+                Bounds::new(end, end),
             ));
         }
+        let kept = cells.len() <= left;
         cells.truncate(left);
-        cells
+        (cells, cut && kept)
     }
 
     // Strings.
@@ -1574,6 +1608,14 @@ impl<'a> Compiler<'a> {
     /// The inline content of the block content token at `index`.
     fn content(&mut self, index: usize) -> Vec<Node> {
         self.content_range(index + 1, self.exits[index], true)
+    }
+
+    /// The inline content of the text at `index`, which is of one line.
+    /// Text that a tile was cut in keeps the whitespace at its end, which
+    /// the text after it goes on from.
+    fn line_content(&mut self, index: usize) -> Vec<Node> {
+        let whole = !(self.cut_line && self.end(index) == self.bytes.len());
+        self.content_range(index + 1, self.exits[index], whole)
     }
 
     /// The inline content of the inline token at `index`: a label or a
@@ -2799,11 +2841,10 @@ pub(crate) fn compile_tile_items(
             .children(from, to)
             .into_iter()
             .find(|&ch| !between(compiler.name(ch)))
-            .filter(|&ch| {
-                matches!(
-                    compiler.name(ch),
-                    Name::Paragraph | Name::HeadingSetext | Name::HeadingAtx
-                )
+            .filter(|&ch| match input.entry_flow {
+                FlowState::Line(LineLeaf::Heading(_)) => compiler.name(ch) == Name::HeadingAtx,
+                FlowState::Line(LineLeaf::Title) => compiler.name(ch) == Name::Callout,
+                _ => matches!(compiler.name(ch), Name::Paragraph | Name::HeadingSetext),
             })
     } else {
         None
@@ -3093,6 +3134,29 @@ pub(crate) fn compile_tile_items(
                             open,
                             lines: LeafLines::Raw { text, sealed },
                         }));
+                    } else if ch_name == Name::Callout {
+                        // The title of a header that a tile starts or
+                        // ends in is lines of text, as those of a heading
+                        // are: the header is in the first of them.
+                        let resumed = resumed_prose_enter == Some(ch);
+                        let open = input.exit_mid && compiler.end(ch) == compiler.bytes.len();
+                        if resumed || open {
+                            out.push(TileItem::Node(TileNode::Leaf {
+                                node: compiler.title_lines(ch),
+                                resumed,
+                                seam: resumed && input.entry_mid,
+                                open,
+                                lines: LeafLines::Text {
+                                    lead: false,
+                                    tail: false,
+                                    ends: SpanEnds::default(),
+                                    spans: Balance::default(),
+                                    width: Width::default(),
+                                    rest: 0,
+                                    floor: false,
+                                },
+                            }));
+                        }
                     } else if ch_name == Name::Frontmatter {
                         out.push(TileItem::Node(TileNode::Block(compiler.metadata(ch))));
                     } else if let Some(mut node) = compiler.block(ch) {
@@ -3259,12 +3323,41 @@ impl Compiler<'_> {
             }));
         }
         let cells = before.map(|(_, cells)| cells);
-        for cell in self.row_cells(index, (cells, count), !open) {
-            out.push(TileItem::Node(TileNode::Block(cell)));
+        // The cell whose text the tile starts in, and the one whose text
+        // it ends in: lines of a text leaf, as those of a paragraph are.
+        let lead = before.is_some() && input.entry_flow.text();
+        let cut = open && input.exit_flow.text();
+        let left = count.saturating_sub(cells.unwrap_or(0));
+        let (cells, tail) = self.row_cells(index, (cells, count), cut);
+        let absent = left - cells.len();
+        let last = cells.len().checked_sub(1);
+        for (at, node) in cells.into_iter().enumerate() {
+            let resumed = lead && at == 0;
+            let open = tail && Some(at) == last;
+            out.push(TileItem::Node(if resumed || open {
+                TileNode::Leaf {
+                    node,
+                    resumed,
+                    seam: resumed,
+                    open,
+                    lines: LeafLines::Text {
+                        lead: false,
+                        tail: false,
+                        ends: SpanEnds::default(),
+                        spans: Balance::default(),
+                        width: Width::default(),
+                        rest: 0,
+                        floor: false,
+                    },
+                }
+            } else {
+                TileNode::Block(node)
+            }));
         }
         if !open {
             out.push(TileItem::Close(CloseTail::TableRow {
                 rel_end: self.end(index),
+                absent,
             }));
         }
     }

@@ -345,8 +345,11 @@ pub enum CloseTail {
     DefBody {
         rel_end: usize,
     },
+    /// The row is `absent` cells short of the columns of its table:
+    /// each is an empty cell at its last byte.
     TableRow {
         rel_end: usize,
+        absent: usize,
     },
 }
 
@@ -846,6 +849,19 @@ pub(crate) fn chain_break(items: &[TileItem]) -> Option<usize> {
                     Chain::Vacant | Chain::Table,
                     TileNode::TableRow { .. } | TileNode::TableRule { .. },
                 ) => Some(Chain::Table),
+                // The last lines of a leaf of one line end it where its
+                // line ends: what is after them is after a complete block.
+                (
+                    Chain::Vacant,
+                    TileNode::Leaf {
+                        node,
+                        open: false,
+                        lines: LeafLines::Text { .. },
+                        ..
+                    },
+                ) if matches!(node.kind, Kind::Heading { .. } | Kind::Callout { .. }) => {
+                    Some(Chain::Plain)
+                }
                 (Chain::Vacant, _) => Some(Chain::Sole),
                 _ => None,
             },
@@ -2258,6 +2274,11 @@ fn own_mark(rec: &TileRecord) -> u64 {
             // field of the list, and where a container ends in the tile
             // is of the containers around it, which the walk tells: the
             // tile reads the same with each.
+            // But for the cells that a row is absent where it ends.
+            TileItem::Close(CloseTail::TableRow { absent, .. }) => {
+                mark.word(1);
+                mark.size(*absent);
+            }
             TileItem::ItemStep { .. } | TileItem::Close(_) => {}
             TileItem::Node(TileNode::Block(node)) => {
                 mark.word(2);

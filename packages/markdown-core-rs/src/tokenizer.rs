@@ -96,6 +96,9 @@ pub enum FlowState {
         sort: RowSort,
         /// How much cells the row has before the border.
         cells: usize,
+        /// Whether the border is in the text of a cell, which goes on
+        /// after it: that cell is none of those before.
+        text: bool,
     },
     /// A raw leaf is open: its lines are kept as written.
     Raw(crate::construct::raw_lines::RawLeaf),
@@ -105,14 +108,21 @@ pub enum FlowState {
     /// A leaf of one line is open at a border in that line: the line goes
     /// on after the border with the text of the leaf.
     Line(LineLeaf),
+    /// The header of a callout ended at the border, and the line after
+    /// the border is a lax one: the content that it starts is the first
+    /// of the callout.
+    Lax,
 }
 
 impl FlowState {
-    /// Whether text is open at the border: that of a paragraph, or of a
-    /// leaf of one line.
+    /// Whether text is open at the border: that of a paragraph, of a
+    /// leaf of one line, or of a cell.
     #[must_use]
     pub fn text(self) -> bool {
-        matches!(self, Self::Paragraph | Self::Line(_))
+        matches!(
+            self,
+            Self::Paragraph | Self::Line(_) | Self::TableRow { text: true, .. }
+        )
     }
 }
 
@@ -121,6 +131,8 @@ impl FlowState {
 pub enum LineLeaf {
     /// A heading with an opening sequence of this size.
     Heading(u8),
+    /// The header of a callout, in its title.
+    Title,
 }
 
 /// A row of a table, by its place in it.

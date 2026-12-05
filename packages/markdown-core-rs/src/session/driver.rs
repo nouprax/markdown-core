@@ -6,7 +6,7 @@ use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::citation::CiteScan;
 use crate::construct::parts::attributes;
 use crate::construct::raw_lines;
-use crate::construct::{content, document, heading, heading_atx, string, text};
+use crate::construct::{callout, content, document, heading, heading_atx, string, table, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role, Sort};
 use crate::parser::ParseState;
 use crate::session::drive::{Around, Head, Reader};
@@ -26,7 +26,7 @@ use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
 use crate::tokenizer::{
     Author, Container, ContainerState, Definitions, Far, Fate, Floor, FlowState, LabelKind,
-    LabelStart, LexMode, LinePos, Outer, Resume, SpanEnds, Tokenizer,
+    LabelStart, LexMode, LineLeaf, LinePos, Outer, Resume, RowSort, SpanEnds, Tokenizer,
 };
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
@@ -165,6 +165,9 @@ struct Limit {
     /// before it, the line is one of that content, or interrupts it from
     /// where it is.
     starts: bool,
+    /// Whether the line there was read as a lax one: in each container
+    /// that was open before it.
+    lax: bool,
 }
 
 /// What one scan from the start of a tile comes to.
@@ -1491,7 +1494,6 @@ fn replace_tiles(
                                         seams(&o_rec.entry_state, &o_rec.exit_state),
                                         &h.rel_pieces,
                                         o_rec.tile_bytes,
-                                        h.in_table_cell,
                                     ),
                                 ),
                             );
@@ -1572,7 +1574,6 @@ fn replace_tiles(
                             seams(&raw.entry_state, &raw.exit_state),
                             &rh.rel_pieces,
                             raw.tile_bytes,
-                            rh.in_table_cell,
                         );
                         reusable_old_hosts
                             .remove(&(
@@ -1924,7 +1925,7 @@ struct ProseAt {
 /// The lines of a paragraph that `rec` holds, when it holds lines of one
 /// that has lines in other tiles.
 fn prose_of(rec: &TileRecord) -> Option<ProseAt> {
-    let mut depth = rec.entry_state.containers.len();
+    let mut depth = rec.entry_state.depth();
     for (item, each) in rec.rel_items.iter().enumerate() {
         match each {
             TileItem::Open(_) => depth += 1,
@@ -2204,7 +2205,6 @@ fn ask(
             seams(&rec.entry_state, &rec.exit_state),
             &host.rel_pieces,
             rec.tile_bytes,
-            false,
         )
         .0;
         tok.seams = (before, open);
@@ -4485,6 +4485,7 @@ fn scan_tile_at(
                     at,
                     prose: true,
                     starts: false,
+                    lax: false,
                 });
                 continue;
             }
@@ -4531,24 +4532,34 @@ fn scan_tile_at(
         // A paragraph or a table starts at the line: with content open
         // before it, the line is one of that content, or interrupts it
         // from where it is.
+        // A leaf of one line is none of that content: it ends each
+        // container that its line leaves.
         let starts = items.iter().any(|item| {
-            matches!(
-                item,
-                TileItem::Node(
-                    TileNode::Leaf {
-                        resumed: false,
-                        lines: LeafLines::Text { .. },
-                        ..
-                    } | TileNode::TableStart { .. }
-                ) | TileItem::Open(OpenHead::TableRow { head: true, .. })
-            ) && item.start() == broke
+            let content = match item {
+                TileItem::Node(TileNode::Leaf {
+                    node,
+                    resumed: false,
+                    lines: LeafLines::Text { .. },
+                    ..
+                }) => matches!(node.kind, Kind::Paragraph { .. }),
+                TileItem::Node(TileNode::TableStart { .. })
+                | TileItem::Open(OpenHead::TableRow { head: true, .. }) => true,
+                _ => false,
+            };
+            content && item.start() == broke
         });
+        // No container ended before the item: its line left none.
+        let lax = !items
+            .iter()
+            .take_while(|item| item.start() != broke)
+            .any(|item| matches!(item, TileItem::Close(_)));
         match cut {
             Some(at) if at > 0 && limit.is_none_or(|limit| at < limit.at) => {
                 limit = Some(Limit {
                     at,
                     prose: false,
                     starts,
+                    lax,
                 });
             }
             _ => {
@@ -4574,6 +4585,7 @@ fn scan_tile_once(
 ) -> Scan {
     let in_prose = limit.is_some_and(|limit| limit.prose);
     let starts = limit.is_some_and(|limit| limit.starts);
+    let was_lax = limit.is_some_and(|limit| limit.lax);
     let mut limit = limit.map(|limit| limit.at);
     let doc_len = store.len_bytes();
     let in_frames = &entry_state.containers;
@@ -4658,10 +4670,11 @@ fn scan_tile_once(
         let mut keep_stack_len = 0usize;
         let mut cut_pierced = false;
         let mut cut_content = false;
+        let mut cut_lax = false;
         let mut cut_prose = false;
         // How much cells of the row that the tile was cut in ended before
-        // the cut.
-        let mut cut_row: Option<usize> = None;
+        // the cut, and whether the cut is in the text of a cell.
+        let mut cut_row: Option<(usize, bool)> = None;
         // The tile was cut in a line of this flow: one of a paragraph, of
         // a heading, or of a leaf that keeps its lines as written.
         let mut cut_line: Option<FlowState> = None;
@@ -4682,14 +4695,22 @@ fn scan_tile_once(
             // The line of a paragraph that goes on here needs no end in
             // the window when it is cut before that.
             let part = mid && !in_row && cur == 0;
+            // Where the row is cut, and whether in the text of a cell.
             let mut cut = None;
+            let words =
+                |sort: RowSort| (sort != RowSort::Rule).then_some((kept, span, floor, win_at_eof));
             if resumed {
-                let cells = match entry_state.flow {
-                    FlowState::TableRow { cells, .. } => cells,
-                    _ => 0,
+                let (cells, text, words) = match entry_state.flow {
+                    FlowState::TableRow {
+                        cells, text, sort, ..
+                    } => (cells, text, words(sort)),
+                    _ => (0, false, None),
                 };
-                match row_cut(&window, (0, 0), whole, (cells, false), per) {
-                    RowCut::At(found) => cut = Some(found),
+                // The cell whose text goes on here ends its tile.
+                let each = if text { (1, 0) } else { per };
+                match row_part(&window, (0, 0), whole, (cells, false), each, words, None) {
+                    RowCut::At(found) => cut = Some((found, false)),
+                    RowCut::Text(found) => cut = Some((found, true)),
                     RowCut::Wider => {
                         need_wider = true;
                         break;
@@ -4736,32 +4757,54 @@ fn scan_tile_once(
             let mut content = split
                 .filter(|_| split_first)
                 .and_then(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
+            // The line is a row there, in the text of a cell: a cell
+            // that is cut in its text can be cut at that place.
+            let held = split.filter(|_| split_first && content.is_none() && in_cell(&tok));
             if content.is_none() {
-                if let Some(pipe) = pipe {
+                if let Some(pipe) = pipe.filter(|_| held.is_none()) {
                     state = tok.push((fed, 0), (pipe + 1, 0), state);
                     fed = pipe + 1;
                     if state == State::Next(StateName::Document(document::Step::FlowInside)) {
                         document::feed_flow(&mut tok);
-                        let row =
-                            tok.document.child.as_ref().is_some_and(|child| {
-                                matches!(child.flow, FlowState::TableRow { .. })
-                            });
-                        let from = tok
-                            .document
-                            .data
-                            .map(|data| tok.events[data].point.index)
-                            .filter(|_| row);
-                        if let Some(from) = from {
-                            if let RowCut::At(found) =
-                                row_cut(&window, (from, cur), true, (0, true), per)
-                            {
-                                cut = Some(found);
-                            }
+                    }
+                }
+                let row = (state == State::Next(StateName::Document(document::Step::FlowInside)))
+                    .then(|| match tok.document.child.as_ref()?.flow {
+                        FlowState::TableRow { sort, .. } => Some(sort),
+                        _ => None,
+                    })
+                    .flatten();
+                let from = tok
+                    .document
+                    .data
+                    .map(|data| tok.events[data].point.index)
+                    .zip(row.filter(|_| !resumed));
+                if let Some((from, sort)) = from {
+                    let fed = held.or(Some((fed, 0)));
+                    match row_part(&window, (from, cur), true, (0, true), per, words(sort), fed) {
+                        RowCut::At(found) => cut = Some((found, false)),
+                        RowCut::Text(found) => cut = Some((found, true)),
+                        RowCut::Wider => {
+                            need_wider = true;
+                            break;
                         }
+                        RowCut::None => {}
                     }
                 }
             }
-            if let Some((at, cells, seen)) = cut {
+            // The text of a cell is cut where the row is in it.
+            if let Some(((at, _, _), true)) = cut {
+                state = tok.push((fed, 0), (at, 0), state);
+                fed = at;
+                document::feed_flow(&mut tok);
+                if !in_cell(&tok) {
+                    cut = None;
+                    if resumed {
+                        limit = Some(l_end);
+                    }
+                }
+            }
+            if let Some(((at, cells, seen), text)) = cut {
                 state = tok.push((fed, 0), (at, 0), state);
                 document::feed_flow(&mut tok);
                 lines_fed += 1;
@@ -4781,7 +4824,7 @@ fn scan_tile_once(
                 } else {
                     tok.document.continued
                 };
-                cut_row = Some(cells);
+                cut_row = Some((cells, text));
                 cut_seen = seen;
                 break;
             }
@@ -4806,6 +4849,12 @@ fn scan_tile_once(
                         .iter()
                         .take_while(|frame| frame.resume != Resume::Exited)
                         .count();
+                    // A leaf of one line is no lax line: it is in the
+                    // containers that its line goes on with, and in no
+                    // other that the line before left open.
+                    if matches!(content, Some(FlowState::Line(_))) {
+                        keep_stack_len = keep_stack_len.min(tok.document.continued);
+                    }
                     cut_line = content;
                     cut_seen = seen;
                     break;
@@ -4947,7 +4996,23 @@ fn scan_tile_once(
                         content_open(child)
                             || (lax && child.stack.as_slice() == [Name::BlockIdentifierLine])
                     });
-                    let on = forced && (in_prose || (starts && content));
+                    // The header of a callout takes a lax line as the
+                    // first content of the callout.
+                    let header = lax
+                        && was_lax
+                        && tok.document.child.as_ref().is_some_and(|child| {
+                            child.stack.is_empty()
+                                && child.events.last().is_some_and(|last| {
+                                    let end = skip::opt_back(
+                                        &child.events,
+                                        child.events.len() - 1,
+                                        &[Name::LineEnding],
+                                    );
+                                    last.name == Name::LineEnding
+                                        && child.events[end].name == Name::Callout
+                                })
+                        });
+                    let on = forced && (in_prose || (starts && (content || header)));
                     let keep = if on {
                         // What closed where the tile started is not open.
                         Some(
@@ -4969,6 +5034,7 @@ fn scan_tile_once(
                         cut_pierced = probe.pierced && !on;
                         (cut_more, cut_seen) = leaf_runs(&tok, &probe, &window, l_end, next_end);
                         cut_content = content;
+                        cut_lax = on && header && !content;
                         cut_prose = forced && in_prose;
                         probed = next_end;
                         done_scan = true;
@@ -5025,7 +5091,8 @@ fn scan_tile_once(
             .as_ref()
             .map_or(FlowState::Idle, |child| child.flow);
         let (exit_flow, keep_flow_open) =
-            if let (Some(cells), FlowState::TableRow { columns, sort, .. }) = (cut_row, child_flow)
+            if let (Some((cells, text)), FlowState::TableRow { columns, sort, .. }) =
+                (cut_row, child_flow)
             {
                 // The row goes on after the cut.
                 (
@@ -5033,6 +5100,7 @@ fn scan_tile_once(
                         columns,
                         sort,
                         cells,
+                        text,
                     },
                     true,
                 )
@@ -5072,6 +5140,8 @@ fn scan_tile_once(
         let exit_flow =
             if cut_prose || (exit_flow == FlowState::Idle && cut_content && !cut_pierced) {
                 FlowState::Paragraph
+            } else if exit_flow == FlowState::Idle && cut_lax {
+                FlowState::Lax
             } else {
                 exit_flow
             };
@@ -5093,10 +5163,15 @@ fn scan_tile_once(
             .unsettled
         };
 
-        // Attributes that end the line of a setext heading are read from
-        // the last of its line: no line is cut in what could be those.
+        // Attributes that end the line of a setext heading, or the title
+        // of a callout, are read from the last of its line: no line is
+        // cut in what could be those.
+        let tailed = matches!(
+            cut_line,
+            Some(FlowState::Paragraph | FlowState::Line(LineLeaf::Title))
+        );
         let unsettled = unsettled
-            || (cut_line == Some(FlowState::Paragraph) && {
+            || (tailed && {
                 let line = window[..cut_rel]
                     .iter()
                     .rposition(|byte| matches!(byte, b'\n' | b'\r'))
@@ -5197,12 +5272,15 @@ fn content_at(
         Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
             Some(FlowState::Paragraph)
         }
-        Some(State::Next(name)) if raw_lines::cuts(name) || heading_atx::cuts(name) => tok
-            .document
-            .child
-            .as_ref()
-            .map(|child| child.flow)
-            .filter(|flow| matches!(flow, FlowState::Raw(_) | FlowState::Line(_))),
+        Some(State::Next(name))
+            if raw_lines::cuts(name) || heading_atx::cuts(name) || callout::cuts(name) =>
+        {
+            tok.document
+                .child
+                .as_ref()
+                .map(|child| child.flow)
+                .filter(|flow| matches!(flow, FlowState::Raw(_) | FlowState::Line(_)))
+        }
         _ => None,
     }
 }
@@ -5369,6 +5447,9 @@ enum RowCut {
     /// After a pipe, at this place: this much cells of the row ended
     /// before it, and the bytes up to the last place told so.
     At((usize, usize, usize)),
+    /// In the text of a cell, at this place: this much cells of the row
+    /// ended before it, and the bytes up to the last place told so.
+    Text((usize, usize, usize)),
     /// Not in its line.
     None,
     /// Where more of the line tells.
@@ -5398,12 +5479,16 @@ fn pipe_from(window: &[u8], from: usize, end: usize) -> Option<usize> {
 /// on, or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
 /// `from`, and `fresh` tells that the row starts there: a pipe that starts
 /// it closes no cell. The line is `whole` in the window when its end is.
+/// A cell before that pipe that is more than `most` bytes is cut in its
+/// text, and is told as [`RowCut::Text`], with where it starts; the row
+/// is cut at the pipe before it when cells of it ended after `from`.
 fn row_cut(
     window: &[u8],
     (from, start): (usize, usize),
     whole: bool,
     (mut cells, fresh): (usize, bool),
     per: (usize, usize),
+    most: usize,
 ) -> RowCut {
     let end = window[from..]
         .iter()
@@ -5413,7 +5498,23 @@ fn row_cut(
     let mut at = from;
     // Whether the row has no more than spaces and tabs so far.
     let mut lead = fresh;
-    while let Some(pipe) = pipe_from(window, at, end) {
+    // How much cells ended after `from`.
+    let mut here = 0;
+    loop {
+        let pipe = pipe_from(window, at, end);
+        let stop = pipe.unwrap_or(end);
+        // The pieces of a cell that is cut in its text are in tiles of
+        // their own: the tile of the cells before it ends at its pipe.
+        match window[at..stop].iter().position(|byte| !blank(byte)) {
+            Some(more) if stop - at > most && here > 0 => {
+                return RowCut::At((at, cells, at + more + 1));
+            }
+            Some(_) if stop - at > most => return RowCut::Text((at, cells, 0)),
+            _ => {}
+        }
+        let Some(pipe) = pipe else {
+            break;
+        };
         at = pipe + 1;
         if lead && window[from..pipe].iter().all(blank) {
             lead = false;
@@ -5421,6 +5522,7 @@ fn row_cut(
         }
         lead = false;
         cells += 1;
+        here += 1;
         let size = at - start;
         if size < per.1 && (!cells.is_multiple_of(per.0) || 2 * size < per.1) {
             continue;
@@ -5436,6 +5538,54 @@ fn row_cut(
     } else {
         RowCut::Wider
     }
+}
+
+/// Where a row of a table is cut ([`row_cut`]): after a pipe, or in the
+/// text of a cell that is more than a piece of a line, where its words
+/// tell as those of a line of a paragraph do ([`prose_cut`], with what it
+/// is told: the places `kept`, the `span`, the `floor`, and whether the
+/// text ends where the window does). `fed` is how far the row was read,
+/// and the bytes seen to tell so when that place is one where its words
+/// tell.
+fn row_part(
+    window: &[u8],
+    place: (usize, usize),
+    whole: bool,
+    state: (usize, bool),
+    per: (usize, usize),
+    words: Option<(&[usize], usize, usize, bool)>,
+    fed: Option<(usize, usize)>,
+) -> RowCut {
+    // The cells of a delimiter row hold no words.
+    let Some((kept, span, floor, ends)) = words else {
+        return row_cut(window, place, whole, state, per, usize::MAX);
+    };
+    let (from, cells) = match row_cut(window, place, whole, state, per, PIECE_SPANS * span) {
+        RowCut::Text((from, cells, _)) => (from, cells),
+        other => return other,
+    };
+    let (read, seen) = fed.unwrap_or((from, 0));
+    let end = window[from..]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(window.len(), |at| from + at);
+    let end = pipe_from(window, from, end).unwrap_or(end);
+    // The place that the row was read to is in the cell: one where the
+    // words of the line tell.
+    if seen > 0 && (from..end).contains(&read) {
+        return RowCut::Text((read, cells, seen));
+    }
+    match prose_cut(window, (from, floor), kept, span, ends) {
+        ProseCut::At((at, seen)) if at >= read && at < end => RowCut::Text((at, cells, seen)),
+        ProseCut::Wider => RowCut::Wider,
+        _ => row_cut(window, place, whole, state, per, usize::MAX),
+    }
+}
+
+/// Whether the flow of the line that was read is in the text of a cell,
+/// where a tile can end.
+fn in_cell(tok: &Tokenizer) -> bool {
+    matches!(tok.document.state, Some(State::Next(name)) if table::cuts(name))
 }
 
 /// Where the first line after `floor` starts that is known to go on with
@@ -5901,7 +6051,8 @@ struct HostEnv<'a> {
 }
 
 /// Whether a tile between the states `entry` and `exit` starts, and
-/// whether it ends, in a line of text: of a paragraph, or of a heading.
+/// whether it ends, in a line of text: of a paragraph, of a heading, or
+/// of a cell.
 fn seams(entry: &CheckpointState, exit: &CheckpointState) -> (bool, bool) {
     let cut = |state: &CheckpointState| state.pos == LinePos::MidLine && state.flow.text();
     (cut(entry), cut(exit))
@@ -5910,15 +6061,10 @@ fn seams(entry: &CheckpointState, exit: &CheckpointState) -> (bool, bool) {
 /// Whether the text of a host goes on before its first piece, and whether
 /// after its last: the text of the line that its tile starts in, or ends
 /// in, where the tile has the `seams` and is `tile_bytes` long.
-fn host_seams(
-    seams: (bool, bool),
-    pieces: &[Bounds],
-    tile_bytes: usize,
-    in_table_cell: bool,
-) -> (bool, bool) {
+fn host_seams(seams: (bool, bool), pieces: &[Bounds], tile_bytes: usize) -> (bool, bool) {
     (
-        !in_table_cell && seams.0 && pieces.first().is_some_and(|piece| piece.start == 0),
-        !in_table_cell && seams.1 && pieces.last().is_some_and(|piece| piece.end == tile_bytes),
+        seams.0 && pieces.first().is_some_and(|piece| piece.start == 0),
+        seams.1 && pieces.last().is_some_and(|piece| piece.end == tile_bytes),
     )
 }
 
@@ -6019,7 +6165,7 @@ fn run_inline_host(
     let head = &env.block_events[head_event_idx];
     let mut tok = Tokenizer::new(head.point.clone(), &ps);
     tok.cell = in_table_cell;
-    tok.seams = host_seams(env.seams, rel_pieces, env.tile_bytes.len(), in_table_cell);
+    tok.seams = host_seams(env.seams, rel_pieces, env.tile_bytes.len());
     tok.bars = bars.iter().map(|(start, _)| *start).collect();
     tok.lex.0 = told.enter;
     tok.opens = told.opens.map(|(start, _)| start);

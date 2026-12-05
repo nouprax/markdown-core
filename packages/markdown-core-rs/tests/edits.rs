@@ -4409,6 +4409,10 @@ fn a_line_of_a_heading_is_cut_in_its_line() {
         format!("# [{}](u) x\n\n# {}\n", words(40), words(40)),
         format!("para\n# {}\\\n", words(40)),
         format!("# {}{{.a}} {}\n", words(30), words(30)),
+        // A heading after a line that a paragraph could go on from is
+        // no line of that paragraph.
+        "- A\n#\n m\n".to_string(),
+        format!("- A\n# {}\n m\n", words(40)),
     ]
     .into_iter()
     .map(|source| {
@@ -4450,6 +4454,179 @@ fn a_line_of_a_heading_is_cut_in_its_line() {
         let (after, diff) = session
             .submit_edits(before.revision(), &[edit])
             .expect("edit the line");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 4 * 2_048,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+        before = after;
+    }
+}
+
+/// The title of a callout is cut as a line of a paragraph is: the pieces
+/// after the first, which has the header, go on with the title, and the
+/// last of them has the attributes that end the line. An edit in the
+/// line reads the pieces around it, and the callout reads as it does
+/// whole.
+#[test]
+fn a_title_of_a_callout_is_cut_in_its_line() {
+    let cases: Vec<Marked<'_>> = [
+        format!("> [!note] {}\n> body\n\npara\n", words(60)),
+        format!("> [!tip]- a *{}* b {{#id .c}}\n> x\n", words(40)),
+        format!("> [!note] {}\n", words(50)),
+        format!("- > [!warn]+ {}`{}` {{.a}}\n  > y\n", words(50), words(30)),
+        format!("> [!note] a `{} {{.b}}`\nlax\n", words(40)),
+        format!("> > [!x] [{}](u) x\n> > in\n> out\n", words(40)),
+        format!("para\n> [!note] {}\\\n", words(40)),
+        format!("> [!note] {}{{.a}} {}\n> body\n", words(30), words(30)),
+        format!(
+            "> [!note] {} {{#a}}\n\n> [!note] {}\n",
+            words(40),
+            words(40)
+        ),
+        // No piece ends in what could be the attributes of the line.
+        "> [!note] \0Read **this** {#n .c k=1}\n> body\n".to_string(),
+        format!("> [!note] {} {{#n .c k=1 .d .e .f}}\nlax\n", words(20)),
+    ]
+    .into_iter()
+    .map(|source| {
+        let end = source.len();
+        let mid = end / 2;
+        let marks = vec![0, 1, 2, 3, 8, mid, end - 2, end - 1];
+        let edits = vec![
+            (mid, mid, "x"),
+            (mid, mid, "\n"),
+            (mid, mid, "\n> "),
+            (mid, mid, "`"),
+            (mid, mid, " {.z}"),
+            (3, 3, "x"),
+            (0, 0, "\\"),
+        ];
+        (source, marks, edits)
+    })
+    .collect();
+    check_marks(&cases);
+
+    let source = format!(
+        "para\n\n> [!note] {}end {{#id}}\n> body\n\nmore\n",
+        "word ".repeat(80_000)
+    );
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(before.piece_count() >= source.len() / 2_048);
+    assert_eq!(before.materialize_ast(), baseline_parse(&source));
+    checks::check_nodes(&source, &before);
+    checks::check_tokens(&source, &before);
+    let edits = [
+        Edit::insert(200_002, "abc"),
+        Edit::insert(200_002, "*"),
+        Edit::insert(300_000, "*"),
+        Edit::insert(20_000, " new word"),
+        Edit::delete(70_001, 70_009),
+        Edit::insert(source.len() - 30, "x"),
+        Edit::insert(20, "x"),
+    ];
+    for (step, edit) in edits.into_iter().enumerate() {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[edit])
+            .expect("edit the line");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 4 * 2_048,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+        before = after;
+    }
+}
+
+/// A cell of a row is cut in its text where it is more than a piece of a
+/// line: the pieces go on with its text, as those of a line of a
+/// paragraph do, and the piece that the cell ends in ends after its pipe.
+/// An edit in the cell reads the pieces around it, and the table reads as
+/// it does whole.
+#[test]
+fn a_cell_is_cut_in_its_text() {
+    let cases: Vec<Marked<'_>> = [
+        format!("| a | b |\n| - | - |\n| {}| c |\n", words(40)),
+        format!("a | b\n- | -\n{}| c\n", words(40)),
+        format!("| {}| b |\n| - | - |\n| c | d |\n", words(40)),
+        format!(
+            "| a | b |\n| - | - |\n| x *{}* y | `{}` |\n",
+            words(30),
+            words(20)
+        ),
+        format!("| a |\n| - |\n| b | {}|\n", words(40)),
+        format!("| a | b |\n| - | - |\n| c | {}\n", words(40)),
+        format!("> | a | b |\n> | - | - |\n> | {}| c |\n\npara\n", words(40)),
+        format!("| a |\n| - |\n| {}\\| {}|\n", words(20), words(20)),
+        format!(
+            "| a | b |\n| - | - |\n| {}| {}|\n| d | e |\n",
+            words(40),
+            words(40)
+        ),
+        format!(
+            "| a | b |\n| - | - |\n|      {}|[{}](u) |\n",
+            words(30),
+            words(30)
+        ),
+    ]
+    .into_iter()
+    .map(|source| {
+        let end = source.len();
+        let mid = end * 2 / 3;
+        let row = source.find("w0").expect("the cell");
+        let marks = vec![0, row - 1, row, mid, end - 3, end - 2];
+        let edits = vec![
+            (mid, mid, "x"),
+            (mid, mid, " | "),
+            (mid, mid, "\n"),
+            (mid, mid, "`"),
+            (end - 1, end - 1, " |"),
+            (row, row, "*"),
+            (0, 0, "\\"),
+        ];
+        (source, marks, edits)
+    })
+    .collect();
+    check_marks(&cases);
+
+    let source = format!(
+        "| a | b | c |\n| - | - | - |\n| one | {}end | two |\n| x | y | z |\n",
+        "word ".repeat(80_000)
+    );
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(before.piece_count() >= source.len() / 2_048);
+    assert_eq!(before.materialize_ast(), baseline_parse(&source));
+    checks::check_nodes(&source, &before);
+    checks::check_tokens(&source, &before);
+    let edits = [
+        Edit::insert(200_002, "abc"),
+        Edit::insert(200_002, "*"),
+        Edit::insert(300_000, "*"),
+        Edit::insert(20_000, " new word"),
+        Edit::delete(70_001, 70_009),
+        Edit::insert(source.len() - 30, "x"),
+        Edit::insert(40, "x"),
+    ];
+    for (step, edit) in edits.into_iter().enumerate() {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[edit])
+            .expect("edit the cell");
         let now = after.text();
         assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
         let fresh = Session::open(&now, DialectProfile::core()).expect("open");

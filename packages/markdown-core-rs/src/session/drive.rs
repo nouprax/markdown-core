@@ -552,6 +552,7 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
             level,
             content: rest,
         },
+        Kind::TableCell { .. } => Kind::TableCell { content: rest },
         Kind::Footnote { label, .. } => Kind::Footnote {
             label,
             content: rest,
@@ -709,6 +710,9 @@ struct Level<'a, I> {
     /// Whether a peer of it may be before the stretch, and none was in
     /// the stretch so far.
     lead: bool,
+    /// How much of its items are of its head and came as lines of their
+    /// own: those of the title of a callout.
+    heads: usize,
 }
 
 impl<'a, I> Level<'a, I> {
@@ -719,6 +723,7 @@ impl<'a, I> Level<'a, I> {
             run: None,
             total: TileStats::default(),
             lead,
+            heads: 0,
         }
     }
 }
@@ -849,9 +854,24 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         );
         self.fold(sum);
         // The nodes of the text that the pieces close and leave open.
+        // The last of them tells whether the text that the run is of ends
+        // in them: that of a cell does, before the last piece of its row.
+        let ended = tree
+            .tile_at(stop - 1)
+            .and_then(|(start, rec)| match rec.rel_items.last()? {
+                TileItem::Node(TileNode::Leaf { node, open, .. }) => {
+                    Some((node, start + node.span.end, !*open))
+                }
+                _ => None,
+            });
         if let Some(run) = self.levels.last_mut().and_then(|level| level.run.as_mut()) {
             run.open =
                 run.open.saturating_sub(sum.spans.closes as usize) + sum.spans.opens as usize;
+            if let Some((node, end, ended)) = ended {
+                run.ends.1 = ended;
+                run.tail = Some(node);
+                run.stretch(end, end);
+            }
         }
         *base += sum.bytes;
         self.cursor = self.cursor.max(*base);
@@ -1113,7 +1133,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     },
             } => {
                 // Each line ends with the node of its line ending.
-                let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
+                let (Kind::Paragraph { content }
+                | Kind::Heading { content, .. }
+                | Kind::TableCell { content }
+                | Kind::Callout {
+                    title: Some(content),
+                    ..
+                }) = &node.kind
                 else {
                     return;
                 };
@@ -1174,16 +1200,29 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             return;
         }
         self.flush(self.levels.len() - 1, true);
-        let Some(level) = self.levels.pop() else {
+        let Some(mut level) = self.levels.pop() else {
             return;
         };
+        // A row has a cell for each column of its table: a absent one
+        // takes its last byte.
+        if let CloseTail::TableRow { rel_end, absent } = tail {
+            let cell = Node::new(
+                Kind::TableCell { content: vec![] },
+                Bounds::new(rel_end.saturating_sub(1), *rel_end),
+            );
+            for _ in 0..*absent {
+                level
+                    .items
+                    .push(place(self.sink, &mut self.cursor, &cell, base));
+            }
+        }
         let end = base
             + match tail {
                 CloseTail::Callout { rel_end }
                 | CloseTail::Directive { rel_end, .. }
                 | CloseTail::Footnote { rel_end }
                 | CloseTail::DefBody { rel_end }
-                | CloseTail::TableRow { rel_end } => *rel_end,
+                | CloseTail::TableRow { rel_end, .. } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
             };
         let total = level.total.combine(&piece);
@@ -1212,6 +1251,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 // The run is this container.
                 let mut items = level.items;
                 run.items.append(&mut items);
+                run.lead += level.heads;
             }
             OpenHead::ListItem {
                 rel_start,
@@ -1458,18 +1498,26 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 anchor,
                 attributes,
                 ..
-            }) => (
-                Kind::Callout {
-                    variant: variant.clone(),
-                    collapsed: *collapsed,
-                    title: None,
-                    content: vec![],
-                },
-                anchor.clone().or(whole.anchor),
-                attributes.clone(),
-                true,
-                rel_title.as_ref().map_or(0, Vec::len),
-            ),
+            }) => {
+                // A title in lines of its own ends with the attributes
+                // that end its line.
+                let tail = self.reader.title_tail(whole.first, depth);
+                (
+                    Kind::Callout {
+                        variant: variant.clone(),
+                        collapsed: *collapsed,
+                        title: None,
+                        content: vec![],
+                    },
+                    anchor
+                        .clone()
+                        .or_else(|| tail.and_then(|tail| tail.anchor.clone()))
+                        .or(whole.anchor),
+                    tail.map_or(attributes, |tail| &tail.attributes).clone(),
+                    true,
+                    rel_title.as_ref().map_or(run.lead, Vec::len),
+                )
+            }
             TileItem::Open(OpenHead::Directive {
                 name,
                 rel_label,
@@ -1604,6 +1652,15 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         level: *level,
                         content: vec![],
                     },
+                    Kind::TableCell { .. } => Kind::TableCell { content: vec![] },
+                    // The lines of a title are of the head of their
+                    // callout.
+                    Kind::Callout { .. } => {
+                        let count = run.items.len();
+                        out.append(&mut run.items);
+                        self.levels[depth].heads += count;
+                        return;
+                    }
                     _ => Kind::Paragraph { content: vec![] },
                 };
                 // An identifier on the first line of a list item, in its
@@ -2040,6 +2097,25 @@ impl<'a> Reader<'a> {
         out
     }
 
+    /// The last lines of the title of the callout that `open` opens at
+    /// `depth`, where its title is in lines of its own: they have the
+    /// attributes that end its line.
+    pub(crate) fn title_tail(&self, open: Spot, depth: usize) -> Option<&'a Node> {
+        let first = Spot {
+            tile: open.tile,
+            item: open.item + 1,
+        };
+        let titled = |node: &Node| matches!(node.kind, Kind::Callout { .. });
+        match self.item(first)?.1 {
+            TileItem::Node(TileNode::Leaf { node, .. }) if titled(node) => self
+                .peers(first, depth + 1)?
+                .0
+                .tail
+                .filter(|tail| titled(tail)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn item(&self, spot: Spot) -> Option<(usize, &'a TileItem)> {
         let (base, rec) = self.tree.tile_at(spot.tile)?;
         rec.rel_items.get(spot.item).map(|item| (base, item))
@@ -2091,7 +2167,7 @@ impl<'a> Reader<'a> {
                     CloseTail::ListItem {
                         rel_item_end: end, ..
                     }
-                    | CloseTail::TableRow { rel_end: end },
+                    | CloseTail::TableRow { rel_end: end, .. },
                 ),
             )) => stop + end,
             _ => self.end,
