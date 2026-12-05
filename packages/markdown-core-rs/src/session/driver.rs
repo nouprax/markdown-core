@@ -1339,8 +1339,7 @@ fn replace_tiles(
             let kept: Vec<usize> = (old_idx..old_tile_count)
                 .filter_map(|at| {
                     let (start, rec) = prior.tree.tile_at(at)?;
-                    let cut = rec.entry_state.pos == LinePos::MidLine
-                        && rec.entry_state.flow == FlowState::Paragraph;
+                    let cut = rec.entry_state.in_line();
                     Some((pos_map.old_to_new(start, Side::Right), cut))
                 })
                 .skip_while(|(moved, _)| *moved <= cur_new_pos)
@@ -4619,8 +4618,9 @@ fn scan_tile_once(
         // How much cells of the row that the tile was cut in ended before
         // the cut.
         let mut cut_row: Option<usize> = None;
-        // The tile was cut in a line of a paragraph.
-        let mut cut_line = false;
+        // The tile was cut in a line of this flow: one of a paragraph, or
+        // of the body of a fenced block.
+        let mut cut_line: Option<FlowState> = None;
         // Where the line ends that the tile was cut before: what the cut
         // is turns on it.
         let mut probed = 0usize;
@@ -4694,9 +4694,10 @@ fn scan_tile_once(
                 .flatten();
             // The cut that is first in the line is tried first.
             let split_first = split.is_some_and(|(at, _)| pipe.is_none_or(|pipe| at <= pipe));
-            let mut content = split_first
-                && split.is_some_and(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
-            if !content {
+            let mut content = split
+                .filter(|_| split_first)
+                .and_then(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
+            if content.is_none() {
                 if let Some(pipe) = pipe {
                     state = tok.push((fed, 0), (pipe + 1, 0), state);
                     fed = pipe + 1;
@@ -4746,11 +4747,12 @@ fn scan_tile_once(
                 break;
             }
             if let Some((at, seen)) = split {
-                content =
-                    content || (!split_first && content_at(&mut tok, &mut state, &mut fed, at));
+                if !split_first && content.is_none() {
+                    content = content_at(&mut tok, &mut state, &mut fed, at);
+                }
                 // The line is content as far as it was read: a tile ends
                 // there.
-                if content {
+                if content.is_some() {
                     if tok.seen_end() >= window.len() && !win_at_eof {
                         need_wider = true;
                         break;
@@ -4765,7 +4767,7 @@ fn scan_tile_once(
                         .iter()
                         .take_while(|frame| frame.resume != Resume::Exited)
                         .count();
-                    cut_line = true;
+                    cut_line = content;
                     cut_seen = seen;
                     break;
                 }
@@ -4967,7 +4969,7 @@ fn scan_tile_once(
             .iter()
             .take_while(|c| c.resume == Resume::Open)
             .count();
-        let exited = (!cut_at_eof && cut_row.is_none() && !cut_line)
+        let exited = (!cut_at_eof && cut_row.is_none() && cut_line.is_none())
             .then(|| {
                 tok.document
                     .stack
@@ -4994,9 +4996,9 @@ fn scan_tile_once(
                     },
                     true,
                 )
-            } else if cut_line {
+            } else if let Some(flow) = cut_line {
                 // The line goes on after the cut.
-                (FlowState::Paragraph, true)
+                (flow, true)
             } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
                     if matches!(
@@ -5037,7 +5039,7 @@ fn scan_tile_once(
                 exit_flow
             };
 
-        let exit_pos = if cut_row.is_some() || cut_line {
+        let exit_pos = if cut_row.is_some() || cut_line.is_some() {
             LinePos::MidLine
         } else {
             LinePos::LineStart
@@ -5057,7 +5059,7 @@ fn scan_tile_once(
         // Attributes that end the line of a setext heading are read from
         // the last of its line: no line is cut in what could be those.
         let unsettled = unsettled
-            || (cut_line && {
+            || (cut_line == Some(FlowState::Paragraph) && {
                 let line = window[..cut_rel]
                     .iter()
                     .rposition(|byte| matches!(byte, b'\n' | b'\r'))
@@ -5138,16 +5140,32 @@ fn scan_tile_once(
     }
 }
 
-/// Read the line on to `at`, and tell whether the flow is in content
-/// there.
-fn content_at(tok: &mut Tokenizer, state: &mut State, fed: &mut usize, at: usize) -> bool {
+/// Read the line on to `at`, and tell the flow that is in text there
+/// which goes on with the bytes after it as it would from there alone:
+/// the content of a paragraph, or a body line of a fenced block.
+fn content_at(
+    tok: &mut Tokenizer,
+    state: &mut State,
+    fed: &mut usize,
+    at: usize,
+) -> Option<FlowState> {
+    use crate::construct::{formula, raw_flow};
     *state = tok.push((*fed, 0), (at, 0), state.clone());
     *fed = at;
     if *state != State::Next(StateName::Document(document::Step::FlowInside)) {
-        return false;
+        return None;
     }
     document::feed_flow(tok);
-    tok.document.state == Some(State::Next(StateName::Content(content::Step::ChunkInside)))
+    match tok.document.state {
+        Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
+            Some(FlowState::Paragraph)
+        }
+        Some(State::Next(
+            StateName::RawFlow(raw_flow::Step::ContentChunk { .. })
+            | StateName::Formula(formula::Step::FlowChunk { .. }),
+        )) => tok.document.child.as_ref().map(|child| child.flow),
+        _ => None,
+    }
 }
 
 /// Where the window shows that a line of a paragraph is cut.

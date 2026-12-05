@@ -136,6 +136,14 @@ impl CheckpointState {
             )
     }
 
+    /// Whether a line of text is cut here: one of a paragraph, or of the
+    /// body of a fenced block.
+    #[must_use]
+    pub fn in_line(&self) -> bool {
+        self.pos == LinePos::MidLine
+            && matches!(self.flow, FlowState::Paragraph | FlowState::Fence(_))
+    }
+
     /// Whether a tile ends here: a piece that ends in a line does not end
     /// the tile of that line.
     #[must_use]
@@ -488,11 +496,21 @@ impl TileRecord {
     /// in its tile, which hold the constructs that `units` tells of.
     pub(crate) fn leaves(&self, base: usize, units: &mut Units, list: &mut Vec<Leaf>) {
         let from = list.len();
-        leaves(base, (&self.block_events, None), units, list);
+        let raw = |state: &CheckpointState| {
+            state.pos == LinePos::MidLine && matches!(state.flow, FlowState::Fence(_))
+        };
+        leaves(
+            base,
+            (&self.block_events, None),
+            (raw(&self.entry_state), raw(&self.exit_state)),
+            units,
+            list,
+        );
         for host in &self.hosts {
             leaves(
                 base,
                 (&host.data.sub_events, Some(host.data.halves)),
+                (false, false),
                 units,
                 list,
             );
@@ -587,6 +605,9 @@ pub(crate) struct Units {
     pub open: Vec<u32>,
     /// Those that were open where the stretch starts.
     pub before: Vec<u32>,
+    /// The fenced block that the walk is in a body line of, where a piece
+    /// was cut in that line: it goes on in the next piece.
+    raw: Option<u32>,
 }
 
 impl Units {
@@ -598,6 +619,7 @@ impl Units {
             count: 2 * open,
             open: list.clone(),
             before: list,
+            raw: None,
         }
     }
 
@@ -610,10 +632,13 @@ impl Units {
 /// The leaves of `events`, which are relative to `base`: those of a
 /// region of text, whose first constructs a run of another piece opened
 /// and whose last ones a run of another piece closes, as much as `halves`
-/// tells, or those of the block.
+/// tells, or those of the block. `raw` tells whether the piece starts, and
+/// whether it ends, in a body line of a fenced block: the chunk of that
+/// line here is one leaf with the chunk of it in the piece on that side.
 fn leaves(
     base: usize,
     (events, halves): (&[Event], Option<(usize, usize)>),
+    raw: (bool, bool),
     units: &mut Units,
     list: &mut Vec<Leaf>,
 ) {
@@ -646,6 +671,9 @@ fn leaves(
     let mut left: Vec<u32> = vec![];
     let mut stack: Vec<(u32, bool, u16)> = vec![];
     let (mut unit, mut fence, mut frames) = (around, false, 0);
+    // The fenced block that the piece starts in, and the last one of it.
+    let mut resumed = None;
+    let mut fenced = None;
     let mut index = 0;
     while index < events.len() {
         let event = &events[index];
@@ -691,6 +719,14 @@ fn leaves(
             Sort::Whole => {
                 unit = units.next();
                 fence = false;
+                if block && matches!(event.name, Name::CodeFenced | Name::FormulaFlow) {
+                    if raw.0 && fenced.is_none() {
+                        // It goes on from the piece before.
+                        unit = units.raw.unwrap_or(unit);
+                        resumed = Some(unit);
+                    }
+                    fenced = Some(unit);
+                }
             }
             Sort::Part => {
                 fence |= matches!(
@@ -724,6 +760,19 @@ fn leaves(
     level.sort_unstable();
     for leaf in &mut list[from..] {
         leaf.loose = level.binary_search(&leaf.unit).is_ok();
+    }
+    if block {
+        let chunk = |leaf: &Leaf, unit: Option<u32>| {
+            Some(leaf.unit) == unit && matches!(leaf.name, Name::CodeFlowChunk | Name::FormulaChunk)
+        };
+        if let Some(leaf) = list[from..].first_mut().filter(|leaf| chunk(leaf, resumed)) {
+            leaf.loose = true;
+        }
+        let open = fenced.filter(|_| raw.1);
+        if let Some(leaf) = list[from..].last_mut().filter(|leaf| chunk(leaf, open)) {
+            leaf.loose = true;
+        }
+        units.raw = open;
     }
 }
 

@@ -714,6 +714,19 @@ fn flow_resume(tokenizer: &mut Tokenizer, form: Form) -> State {
     }
 }
 
+/// Start of a tile in a body line of an already-open block: the line goes
+/// on where the tile before was cut.
+fn flow_resume_chunk(tokenizer: &mut Tokenizer, form: Form) -> State {
+    tokenizer.enter(Name::FormulaFlow);
+    tokenizer.flow = FlowState::Fence(form.fence());
+    tokenizer.concrete = true;
+    tokenizer.attempt(
+        State::Next(StateName::Flow(crate::construct::flow::Step::After)),
+        State::Nok,
+    );
+    State::Redo(StateName::Formula(Step::FlowLine { form }))
+}
+
 /// Start of a fence line; `form` is that of the opening fence for a
 /// closing one, and `indent` the most indent it can have.
 ///
@@ -865,6 +878,9 @@ pub enum Step {
     FlowResume {
         form: Form,
     },
+    FlowResumeChunk {
+        form: Form,
+    },
     FenceStart {
         form: Option<Form>,
         indent: usize,
@@ -908,6 +924,7 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::FlowChunk { form } => flow_chunk(tokenizer, form),
         Step::FlowAfter => flow_after(tokenizer),
         Step::FlowResume { form } => flow_resume(tokenizer, form),
+        Step::FlowResumeChunk { form } => flow_resume_chunk(tokenizer, form),
         Step::FenceStart { form, indent } => fence_start(tokenizer, form, indent),
         Step::FenceBefore { form } => fence_before(tokenizer, form),
         Step::FenceSequence { form, size, open } => fence_sequence(tokenizer, form, size, open),

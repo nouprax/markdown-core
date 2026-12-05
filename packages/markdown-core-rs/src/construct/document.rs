@@ -10,8 +10,8 @@
 //! * [GFM: Footnote definition][crate::construct::footnote_definition]
 
 use crate::construct::{
-    block_quote, definition_body, directive_container, flow, footnote_definition, frontmatter,
-    list_item, table,
+    block_quote, definition_body, directive_container, flow, footnote_definition, formula,
+    frontmatter, list_item, raw_flow, table,
 };
 use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::parser::ParseState;
@@ -158,14 +158,14 @@ pub fn prepare_tile(
     }
     if let FlowState::Fence(fence) = flow {
         child.concrete = true;
-        tokenizer.document.state = Some(State::Next(
-            match crate::construct::formula::Form::of(fence) {
-                Some(form) => {
-                    StateName::Formula(crate::construct::formula::Step::FlowResume { form })
-                }
-                None => StateName::RawFlow(crate::construct::raw_flow::Step::ResumeLine { fence }),
-            },
-        ));
+        // The tile starts in a line of the block, or with one.
+        let mid = pos == LinePos::MidLine;
+        tokenizer.document.state = Some(State::Next(match formula::Form::of(fence) {
+            Some(form) if mid => StateName::Formula(formula::Step::FlowResumeChunk { form }),
+            Some(form) => StateName::Formula(formula::Step::FlowResume { form }),
+            None if mid => StateName::RawFlow(raw_flow::Step::ResumeChunk { fence }),
+            None => StateName::RawFlow(raw_flow::Step::ResumeLine { fence }),
+        }));
     }
     if let FlowState::TableRow { sort, .. } = flow {
         tokenizer.document.state = Some(State::Next(StateName::Table(table::Step::Resume)));

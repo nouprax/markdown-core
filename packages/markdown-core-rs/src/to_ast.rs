@@ -1080,12 +1080,15 @@ impl<'a> Compiler<'a> {
                     .push_str(&self.value(child));
             }
         }
-        if finishes {
-            if let Some(text) = line {
+        if let Some(text) = line {
+            if finishes {
                 if !text.is_empty() || (fences < 2 && self.holds_line(index, start)) {
                     literal.push_str(&text);
                     literal.push('\n');
                 }
+            } else if self.cut_line {
+                // The tile ends in the line: the rest of it is after.
+                literal.push_str(&text);
             }
         }
         literal

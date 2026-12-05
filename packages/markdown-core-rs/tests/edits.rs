@@ -3721,3 +3721,99 @@ fn a_line_of_the_same_words_is_cut_where_it_was() {
         before = after;
     }
 }
+
+/// A body line of a fenced block is cut as a line of a paragraph is: an
+/// edit in it reads the pieces around it, and the block reads as it does
+/// whole.
+#[test]
+fn a_line_of_a_fenced_block_is_cut_in_its_line() {
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut line = String::new();
+    while line.len() < 60_000 {
+        let size = 1 + next() % 9;
+        for _ in 0..size {
+            line.push(char::from(
+                b'a' + u8::try_from(next() % 26).expect("a letter"),
+            ));
+        }
+        line.push(if next() % 7 == 0 { '\t' } else { ' ' });
+    }
+    let cases = [
+        ("```rust\n", "\nlast line\n```\n\nafter\n"),
+        ("> - ~~~\n>   first\n>   ", "\n>   ~~~\n"),
+        ("$$\n", "\n$$\n\nafter\n"),
+        ("```\n", ""),
+    ];
+    for (head, tail) in cases {
+        let source = format!("before\n\n{head}{line}end{tail}");
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut before = session.snapshot();
+        assert!(
+            before.piece_count() >= line.len() / 2_048,
+            "{head:?} has {} pieces",
+            before.piece_count()
+        );
+        assert_eq!(
+            before.materialize_ast(),
+            baseline_parse(&source),
+            "{head:?}"
+        );
+        let fresh = Session::open(&source, DialectProfile::core()).expect("open");
+        checks::check_same(&source, &before, &fresh.snapshot());
+        let from = 8 + head.len();
+        // The line is one token, however it is cut.
+        let tile = before.tile_at_byte(from + 100).expect("a tile");
+        let tokens = before.tile_tokens(tile).expect("tokens");
+        let token = tokens
+            .iter()
+            .find(|token| token.bounds.start <= from + 100 && from + 100 < token.bounds.end)
+            .expect("a token");
+        assert_eq!(
+            (token.bounds.start, token.bounds.end),
+            (from, from + line.len() + 3),
+            "{head:?}"
+        );
+        let edits = [
+            Edit::insert(from + 30_001, "abc"),
+            Edit::delete(from + 10_000, from + 10_007),
+            Edit::insert(from + 2, "x y"),
+            Edit::insert(from + 59_000, "\n"),
+            Edit::insert(from + 45_000, "```"),
+        ];
+        for (step, edit) in edits.into_iter().enumerate() {
+            let (after, diff) = session
+                .submit_edits(before.revision(), &[edit])
+                .expect("edit the line");
+            let now = after.text();
+            assert_eq!(
+                after.materialize_ast(),
+                baseline_parse(&now),
+                "{head:?} step {step}"
+            );
+            let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+            checks::check_same(&now, &after, &fresh.snapshot());
+            diffs::check_diff(&now, &before, &after, &diff);
+            let counters = after.counters();
+            assert_eq!(counters.full_fallbacks, 0);
+            assert!(
+                counters.scanned_bytes <= 6 * 2_048,
+                "{head:?} step {step} scanned {}",
+                counters.scanned_bytes
+            );
+            for piece in 0..after.piece_count() {
+                let bounds = after.piece_bounds_at(piece).expect("piece");
+                assert!(
+                    bounds.end - bounds.start <= 2_048,
+                    "{head:?} step {step} piece {piece}"
+                );
+            }
+            before = after;
+        }
+    }
+}
