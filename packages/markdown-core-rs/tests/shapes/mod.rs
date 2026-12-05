@@ -280,6 +280,18 @@ pub const CASES: &[Case] = &[
     ("long-line-heading", 4_000, |n| {
         one_line(n, "", "word", "\n===\n\nafter\n")
     }),
+    // A line that is a heading from its first mark on.
+    ("long-line-atx", 4_000, |n| {
+        one_line(n, "# ", "word", "\n\nafter\n")
+    }),
+    // A line that is one cell of a row.
+    ("long-line-cell", 4_000, |n| {
+        one_line(n, "| h |\n| - |\n| ", "word", " |\n\nafter\n")
+    }),
+    // A line that is the title of a callout.
+    ("long-line-title", 4_000, |n| {
+        one_line(n, "> [!note] ", "word", "\n> text\n\nafter\n")
+    }),
     // A line that is one node of its text from its start to its end.
     ("long-line-emphasis", 4_000, |n| {
         one_line(n, "*", "word", "*\n\nafter\n")
@@ -317,6 +329,9 @@ pub const OPEN: &[&str] = &[
     "flip:long-line",
     "flip:long-line-pipes",
     "flip:long-line-heading",
+    "flip:long-line-atx",
+    "flip:long-line-cell",
+    "flip:long-line-title",
     "flip:long-line-emphasis",
     "flip:long-line-runs",
 ];
@@ -338,6 +353,9 @@ pub const SPREAD: &[&str] = &[
     "long-line",
     "long-line-pipes",
     "long-line-heading",
+    "long-line-atx",
+    "long-line-cell",
+    "long-line-title",
     "long-line-emphasis",
     "long-line-runs",
 ];
@@ -349,6 +367,9 @@ pub const LINES: &[&str] = &[
     "long-line",
     "long-line-pipes",
     "long-line-heading",
+    "long-line-atx",
+    "long-line-cell",
+    "long-line-title",
     "long-line-emphasis",
     "long-line-runs",
 ];
