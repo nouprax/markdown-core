@@ -677,6 +677,9 @@ pub struct TileStats {
     /// goes on through lines which hold citations of it ends there and
     /// starts again, and has no end in them.
     pub paired: Balance,
+    /// The raw text of paragraphs that it closes and opens, of that which
+    /// is in more than one piece: no raw text is in another.
+    pub shared: Balance,
     /// How much the text of its lines of paragraphs holds.
     pub width: Width,
     /// What the pieces that end in it are cut as and read as.
@@ -734,6 +737,7 @@ impl TileStats {
                     lines:
                         LeafLines::Text {
                             spans,
+                            shared,
                             width,
                             floor,
                             ..
@@ -742,6 +746,7 @@ impl TileStats {
                 } = node
                 {
                     out.spans = *spans;
+                    out.shared = *shared;
                     out.paired = Balance {
                         closes: spans.closes - u32::from(*floor),
                         opens: spans.opens - u32::from(*floor),
@@ -857,6 +862,7 @@ impl TileStats {
             balance: self.balance.combine(right.balance),
             spans: self.spans.combine(right.spans),
             paired: self.paired.combine(right.paired),
+            shared: self.shared.combine(right.shared),
             width: self.width.with(right.width),
             seal: self.seal.combine(right.seal),
             tokens: self.tokens.combine(right.tokens),

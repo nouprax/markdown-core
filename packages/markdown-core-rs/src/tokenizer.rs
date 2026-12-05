@@ -1860,6 +1860,22 @@ impl<'a> Tokenizer<'a> {
         push_impl(self, from, to, state, true)
     }
 
+    /// Tokenize `from..to` as all there is, as [`run`][Tokenizer::run]
+    /// does, up to the first state that `stops`: what is after it is not
+    /// read.
+    pub fn run_to(
+        &mut self,
+        from: (usize, usize),
+        to: (usize, usize),
+        mut state: State,
+        stops: fn(&State) -> bool,
+    ) -> State {
+        aim(self, from, to.0, true);
+        while !stops(&state) && step(self, to, &mut state, true) {}
+        self.consumed = true;
+        state
+    }
+
     /// Execute queued resolvers and consume `EditMap` into `self.events`.
     pub fn run_resolvers(&mut self) -> Subresult {
         let mut value = Subresult {
@@ -1938,6 +1954,88 @@ fn push_impl(
     push_steps(tokenizer, from, to, state, flush)
 }
 
+/// Start a run of the tokenizer from `from` up to `to`, which is all
+/// there is when `flush`.
+fn aim(tokenizer: &mut Tokenizer, from: (usize, usize), to: usize, flush: bool) {
+    debug_assert!(
+        from.0 > tokenizer.point.index
+            || (from.0 == tokenizer.point.index && from.1 >= tokenizer.point.vs),
+        "cannot move backwards"
+    );
+
+    tokenizer.move_to(from);
+    if tokenizer.fed != (to, flush) {
+        tokenizer.fed = (to, flush);
+        tokenizer.run = None;
+    }
+}
+
+/// Take one step of a run up to `to` from `state`, which is then the
+/// state after it. Tells whether the run goes on: it ends where no
+/// attempt is left to settle, or at `to` with more to come.
+#[inline]
+fn step(tokenizer: &mut Tokenizer, to: (usize, usize), state: &mut State, flush: bool) -> bool {
+    match *state {
+        State::Ok | State::Nok => {
+            let Some(attempt) = tokenizer.attempts.pop() else {
+                return false;
+            };
+            if attempt.kind == AttemptKind::Check {
+                tokenizer.checks -= 1;
+            }
+            if attempt.kind == AttemptKind::Check || *state == State::Nok {
+                if let Some(spot) = attempt.spot {
+                    if attempt.kind == AttemptKind::Attempt && *state == State::Nok {
+                        tokenizer.failed_bytes +=
+                            tokenizer.point.index.saturating_sub(spot.point.index);
+                        tokenizer.miss_from(&spot, attempt.opener);
+                    }
+                    tokenizer.free(spot);
+                }
+            }
+
+            tokenizer.consumed = true;
+
+            *state = if *state == State::Ok {
+                attempt.ok
+            } else {
+                attempt.nok
+            };
+        }
+        State::Next(name) => {
+            let action = if tokenizer.point.index < to.0
+                || (tokenizer.point.index == to.0 && tokenizer.point.vs < to.1)
+            {
+                Some(byte_action(tokenizer.parse_state.bytes, &tokenizer.point))
+            } else if flush {
+                None
+            } else {
+                return false;
+            };
+
+            if let Some(ByteAction::Ignore) = action {
+                tokenizer.move_one();
+            } else {
+                let byte = if let Some(ByteAction::Insert(byte) | ByteAction::Normal(byte)) = action
+                {
+                    Some(byte)
+                } else {
+                    None
+                };
+
+                tokenizer.expect(byte);
+                *state = call(tokenizer, name);
+                tokenizer.settle(state);
+            }
+        }
+        State::Redo(name) => {
+            *state = call(tokenizer, name);
+            tokenizer.settle(state);
+        }
+    }
+    true
+}
+
 /// Run the tokenizer.
 fn push_steps(
     tokenizer: &mut Tokenizer,
@@ -1946,81 +2044,9 @@ fn push_steps(
     mut state: State,
     flush: bool,
 ) -> State {
-    debug_assert!(
-        from.0 > tokenizer.point.index
-            || (from.0 == tokenizer.point.index && from.1 >= tokenizer.point.vs),
-        "cannot move backwards"
-    );
+    aim(tokenizer, from, to.0, flush);
 
-    tokenizer.move_to(from);
-    if tokenizer.fed != (to.0, flush) {
-        tokenizer.fed = (to.0, flush);
-        tokenizer.run = None;
-    }
-
-    loop {
-        match state {
-            State::Ok | State::Nok => {
-                if let Some(attempt) = tokenizer.attempts.pop() {
-                    if attempt.kind == AttemptKind::Check {
-                        tokenizer.checks -= 1;
-                    }
-                    if attempt.kind == AttemptKind::Check || state == State::Nok {
-                        if let Some(spot) = attempt.spot {
-                            if attempt.kind == AttemptKind::Attempt && state == State::Nok {
-                                tokenizer.failed_bytes +=
-                                    tokenizer.point.index.saturating_sub(spot.point.index);
-                                tokenizer.miss_from(&spot, attempt.opener);
-                            }
-                            tokenizer.free(spot);
-                        }
-                    }
-
-                    tokenizer.consumed = true;
-
-                    let next = if state == State::Ok {
-                        attempt.ok
-                    } else {
-                        attempt.nok
-                    };
-
-                    state = next;
-                } else {
-                    break;
-                }
-            }
-            State::Next(name) => {
-                let action = if tokenizer.point.index < to.0
-                    || (tokenizer.point.index == to.0 && tokenizer.point.vs < to.1)
-                {
-                    Some(byte_action(tokenizer.parse_state.bytes, &tokenizer.point))
-                } else if flush {
-                    None
-                } else {
-                    break;
-                };
-
-                if let Some(ByteAction::Ignore) = action {
-                    tokenizer.move_one();
-                } else {
-                    let byte =
-                        if let Some(ByteAction::Insert(byte) | ByteAction::Normal(byte)) = action {
-                            Some(byte)
-                        } else {
-                            None
-                        };
-
-                    tokenizer.expect(byte);
-                    state = call(tokenizer, name);
-                    tokenizer.settle(&state);
-                }
-            }
-            State::Redo(name) => {
-                state = call(tokenizer, name);
-                tokenizer.settle(&state);
-            }
-        }
-    }
+    while step(tokenizer, to, &mut state, flush) {}
 
     tokenizer.consumed = true;
 

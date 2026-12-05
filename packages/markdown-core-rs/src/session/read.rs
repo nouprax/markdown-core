@@ -112,6 +112,12 @@ impl<'a> SourceText<'a> {
     ///
     /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
     pub fn bounds_in(&self, bounds: Bounds, unit: Unit) -> Result<Bounds, SessionError> {
+        if bounds.start > bounds.end {
+            return Err(SessionError::OutOfBounds {
+                range: bounds,
+                len: self.store.len_bytes(),
+            });
+        }
         Ok(Bounds::new(
             self.store.to_unit(bounds.start, unit)?,
             self.store.to_unit(bounds.end, unit)?,
@@ -358,6 +364,11 @@ impl Reader<'_> {
 /// no delimiter.
 type Ends = Vec<(u32, Option<usize>)>;
 
+/// The delimiters of raw text of a stretch that goes on past an end of
+/// it: the token that closes what was open where the stretch starts, and
+/// the token that opens what the stretch leaves open.
+type Shared = (Option<usize>, Option<usize>);
+
 /// A node of the forest of a tile: its span, the ordinal after its last
 /// descendant, and the least span that holds it and its descendants (a
 /// footnote in a citation starts before the citation).
@@ -482,7 +493,7 @@ impl Reader<'_> {
 
     /// The plan and the tokens of the stretch `pieces` of a tile.
     pub(crate) fn read(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>)> {
-        self.scan(pieces).map(|(plan, tokens, _)| (plan, tokens))
+        self.scan(pieces).map(|(plan, tokens, ..)| (plan, tokens))
     }
 
     /// The plan and the tokens of the stretch `pieces` of a tile, and the
@@ -491,7 +502,7 @@ impl Reader<'_> {
     /// where the stretch starts, and those that it leaves open, the
     /// outermost first.
     #[allow(clippy::too_many_lines)]
-    fn scan(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>, [Ends; 2])> {
+    fn scan(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>, [Ends; 2], Shared)> {
         let plan = self.plan(pieces.clone())?;
         let (list, units) = self.leaves(pieces)?;
         let mut ends: [Ends; 2] = [
@@ -661,6 +672,7 @@ impl Reader<'_> {
         }
 
         // The first and the last delimiter of a construct pair up.
+        let mut shared: Shared = (None, None);
         members.sort_by_key(|(unit, _)| *unit);
         let mut from = 0;
         while from < members.len() {
@@ -680,7 +692,24 @@ impl Reader<'_> {
                     .filter(|place| (ends.len() - place).is_multiple_of(2))
             };
             let (starts, stops) = (place(&ends[0]), place(&ends[1]));
-            if starts.is_some() || stops.is_some() {
+            let raw = (units.lead == Some(unit), units.span == Some(unit));
+            if raw.0 || raw.1 {
+                // Raw text has its other delimiter in the piece that
+                // opens it, or in the one that closes it.
+                for (_, at) in &members[from..=to] {
+                    tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
+                }
+                if raw == (true, false) {
+                    tokens[close].class =
+                        mark(MarkRole::Close, MarkState::Paired, Some(Partner::Apart));
+                    shared.0 = Some(close);
+                }
+                if raw == (false, true) {
+                    tokens[first].class =
+                        mark(MarkRole::Open, MarkState::Paired, Some(Partner::Apart));
+                    shared.1 = Some(first);
+                }
+            } else if starts.is_some() || stops.is_some() {
                 for (_, at) in &members[from..=to] {
                     tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
                 }
@@ -768,7 +797,7 @@ impl Reader<'_> {
             }
             from = to + 1;
         }
-        Some((plan, tokens, ends))
+        Some((plan, tokens, ends, shared))
     }
 
     /// How much tokens are before the first token of the piece `rec`,
@@ -806,7 +835,7 @@ impl Reader<'_> {
     /// that the container starts or ends in: no other piece is read.
     pub(crate) fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
         let (piece, at) = self.token_piece(tile, token as usize)?;
-        let (plan, tokens, [starts, stops]) = self.scan(piece..piece + 1)?;
+        let (plan, tokens, [starts, stops], shared) = self.scan(piece..piece + 1)?;
         let Class::Delimiter(found) = tokens.get(at)?.class else {
             return None;
         };
@@ -814,6 +843,23 @@ impl Reader<'_> {
             Partner::Local(other) => {
                 let base = token as usize - at;
                 Some((tile, narrow_wide(base + other as usize)))
+            }
+            Partner::Apart if shared.0 == Some(at) || shared.1 == Some(at) => {
+                // Raw text is in no other: the last piece before that
+                // opens raw text opens it, and the first one after that
+                // closes raw text closes it.
+                let (far, found) = if shared.0 == Some(at) {
+                    let far = self.raw_opener(piece)?;
+                    (far, self.scan(far..far + 1)?.3 .1?)
+                } else {
+                    let far = self.raw_closer(piece)?;
+                    (far, self.scan(far..far + 1)?.3 .0?)
+                };
+                let first = self.pieces(tile)?;
+                let base = self.token_base(first.start, far)?;
+                first
+                    .contains(&far)
+                    .then(|| (tile, narrow_wide(base + found)))
             }
             Partner::Apart => {
                 // The node is one of those open at an end of the piece:
@@ -830,13 +876,13 @@ impl Reader<'_> {
                 let (far, found) = match found.role {
                     MarkRole::Close => {
                         let (far, rank) = self.opener(piece, level(&starts)?)?;
-                        let (_, _, [_, ends]) = self.scan(far..far + 1)?;
+                        let (_, _, [_, ends], _) = self.scan(far..far + 1)?;
                         let own = self.tree.tile_at(far)?.1.stats().paired.opens as usize;
                         (far, token(&ends, own, rank)?)
                     }
                     MarkRole::Open => {
                         let (far, rank) = self.closer(piece, level(&stops)?)?;
-                        let (_, _, [ends, _]) = self.scan(far..far + 1)?;
+                        let (_, _, [ends, _], _) = self.scan(far..far + 1)?;
                         let own = self.tree.tile_at(far)?.1.stats().paired.closes as usize;
                         (far, token(&ends, own, rank)?)
                     }

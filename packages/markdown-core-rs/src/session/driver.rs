@@ -12,7 +12,7 @@ use crate::parser::ParseState;
 use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
-use crate::session::scope::{SpanRun, TileStats, Width};
+use crate::session::scope::{Balance, SpanRun, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, BlockPiece, CheckpointState, ContainerFrame, InlineData, InlineHostSlot,
@@ -679,10 +679,31 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
             .map(|(start, cut)| (start.saturating_sub(base), *cut))
             .collect()
     };
+    // A block that is cut in pieces has its fields in none of them: the
+    // attributes that end a heading are of the node that the tile has.
+    // A block that is whole in the tile before and after is the one block
+    // where it starts at the one place of it and is of the one kind:
+    // whether its lines go on in another tile is told with the nodes.
+    let shelled = {
+        let mut others = after.shells.as_slice();
+        before.shells.iter().any(|(one, shell)| {
+            let at = one.saturating_sub(from.start);
+            let place = |(two, _): &&(usize, Node)| two.saturating_sub(to.start);
+            others = &others[others.iter().take_while(|each| place(each) < at).count()..];
+            others
+                .iter()
+                .take_while(|each| place(each) == at)
+                .find(|(_, other)| {
+                    core::mem::discriminant(&other.kind) == core::mem::discriminant(&shell.kind)
+                })
+                .is_some_and(|(_, other)| shell != other)
+        })
+    };
     if !own
         || !shape
         || !extents
         || fences
+        || shelled
         || named(&before, from.start) != named(&after, to.start)
         || (cut && nodes(&before, from.start) != nodes(&after, to.start))
     {
@@ -729,6 +750,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
         || !shape
         || !shares
         || fences
+        || shelled
         || ends(&before, from) != ends(&after, to)
         || (cut && own && nodes(&before, from.start) != nodes(&after, to.start));
     (causes, wide)
@@ -3622,6 +3644,12 @@ fn runs(
     let blank = Bracketed::default();
     let mut lots: Vec<Lot> = Vec::new();
     let mut froms: Vec<usize> = Vec::new();
+    // Which part of a citation the text of each start is in where a host
+    // starts, of those that a group or a tail holds: a key or a `;` of
+    // the start ends one, and a run pairs in the part that it is in.
+    let mut parts: Vec<usize> = vec![0; starts.len()];
+    // Each part that holds a run, in the order the runs come to them.
+    let mut held: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for host in hosts {
         froms.push(lots.len());
         let Some(data) = read_of(teller.state, host.tile, host.slot) else {
@@ -3636,17 +3664,37 @@ fn runs(
             .clone()
             .filter(|at| floor[*at] == Some(*at))
             .collect();
+        let under = found.under.and_then(|at| floor[at]);
+        // A host that is told of the group or the tail around it ends in
+        // a part of that, which is the outermost node its text leaves
+        // open, and another than the one it starts in where a `;` or the
+        // key of the section ends that.
+        let turns = data.brackets.floor.zip(under).map(|(told, at)| {
+            let made = data.brackets.made.len();
+            let own = data.brackets.spans.get(made).copied().unwrap_or_default();
+            let ends = own.has_semi || (own.first_has_key && !told.held(made > 0));
+            (at, parts[at] + usize::from(ends))
+        });
         lots.extend(data.lots.iter().map(|lot| {
-            let node = match lot.within() {
-                Some(place) => formed.get(place).copied(),
-                None => found
+            let part = match (lot.within(), turns) {
+                (Some(0), Some(part)) => Some(part),
+                (Some(place), _) => formed
+                    .get(place - usize::from(turns.is_some()))
+                    .map(|at| (*at, 0)),
+                (None, _) => found
                     .closed
                     .get(lot.stack)
                     .copied()
-                    .or_else(|| found.under.and_then(|at| floor[at])),
+                    .or(under)
+                    .map(|at| (at, parts[at])),
             };
+            let next = held.len();
+            let node = part.map(|part| *held.entry(part).or_insert(next));
             lot.placed(host.before.spaces, node)
         }));
+        if let Some((at, part)) = turns {
+            parts[at] = part;
+        }
     }
     let (pairs, _) = attention::pair(&mut lots);
     let host_of = |run: usize| froms.partition_point(|from| *from <= run) - 1;
@@ -4329,8 +4377,7 @@ fn predecessor_cut_broken(
 
     let probe = probe_line_prefix(
         &next_line,
-        0,
-        next_line.len(),
+        (0, next_line.len(), !part),
         &p_rec.pre_cut_containers,
         (false, false, false),
         profile,
@@ -4360,8 +4407,7 @@ struct LineProbe {
 
 fn probe_line_prefix(
     window: &[u8],
-    line_start: usize,
-    line_end: usize,
+    (line_start, line_end, whole): (usize, usize, bool),
     frames_in: &[ContainerFrame],
     (open, interrupt, concrete): (bool, bool, bool),
     profile: &DialectProfile,
@@ -4389,7 +4435,13 @@ fn probe_line_prefix(
             resume: Resume::Open,
         })
         .collect();
-    let scratch = document::lead(&ps, &start, &stack, (open, interrupt, concrete), line_end);
+    let scratch = document::lead(
+        &ps,
+        &start,
+        &stack,
+        (open, interrupt, concrete),
+        (line_end, whole),
+    );
 
     let is_directive_closer = scratch
         .document
@@ -4720,9 +4772,15 @@ fn scan_tile_once(
             }
             // Where the line is cut when it is one of a paragraph.
             let mut split = None;
+            // The place that the line alone tells, where it was cut at
+            // another before.
+            let mut alone = None;
             if cut.is_none() && !resumed && (!whole || l_end - cur > 2 * span) {
                 match prose_cut(&window, (cur, floor), kept, span, win_at_eof) {
-                    ProseCut::At(found) => split = Some(found),
+                    ProseCut::At(found, first) => {
+                        split = Some(found);
+                        alone = Some(first);
+                    }
                     ProseCut::Wider => {
                         need_wider = true;
                         break;
@@ -4756,10 +4814,13 @@ fn scan_tile_once(
             let split_first = split.is_some_and(|(at, _)| pipe.is_none_or(|pipe| at <= pipe));
             let mut content = split
                 .filter(|_| split_first)
-                .and_then(|(at, _)| content_at(&mut tok, &mut state, &mut fed, at));
-            // The line is a row there, in the text of a cell: a cell
-            // that is cut in its text can be cut at that place.
-            let held = split.filter(|_| split_first && content.is_none() && in_cell(&tok));
+                .and_then(|(at, _)| content_from(&mut tok, &mut state, &mut fed, (alone, at)));
+            // The line is a row where it was read to, in the text of a
+            // cell: a cell that is cut in its text can be cut at that
+            // place.
+            let held = split
+                .filter(|_| split_first && content.is_none() && in_cell(&tok))
+                .map(|(_, seen)| (fed, seen));
             if content.is_none() {
                 if let Some(pipe) = pipe.filter(|_| held.is_none()) {
                     state = tok.push((fed, 0), (pipe + 1, 0), state);
@@ -4830,7 +4891,7 @@ fn scan_tile_once(
             }
             if let Some((at, seen)) = split {
                 if !split_first && content.is_none() {
-                    content = content_at(&mut tok, &mut state, &mut fed, at);
+                    content = content_from(&mut tok, &mut state, &mut fed, (alone, at));
                 }
                 // The line is content as far as it was read: a tile ends
                 // there.
@@ -4849,10 +4910,11 @@ fn scan_tile_once(
                         .iter()
                         .take_while(|frame| frame.resume != Resume::Exited)
                         .count();
-                    // A leaf of one line is no lax line: it is in the
+                    // A leaf of one line and a line of a leaf that is kept
+                    // as written are no lax lines: each is in the
                     // containers that its line goes on with, and in no
                     // other that the line before left open.
-                    if matches!(content, Some(FlowState::Line(_))) {
+                    if matches!(content, Some(FlowState::Line(_) | FlowState::Raw(_))) {
                         keep_stack_len = keep_stack_len.min(tok.document.continued);
                     }
                     cut_line = content;
@@ -4945,8 +5007,7 @@ fn scan_tile_once(
                         .map_or((false, false), |c| (c.interrupt, c.concrete));
                     let probe = probe_line_prefix(
                         &window,
-                        l_end,
-                        next_end,
+                        (l_end, next_end, true),
                         &cur_frames,
                         (tok.document.open, child_interrupt, child_concrete),
                         profile,
@@ -4992,10 +5053,16 @@ fn scan_tile_once(
                     let lax = probe.continued_in < tok.document.stack.len()
                         && !probe.pierced
                         && !probe.is_flow_blank;
-                    let content = tok.document.child.as_ref().is_some_and(|child| {
-                        content_open(child)
-                            || (lax && child.stack.as_slice() == [Name::BlockIdentifierLine])
-                    });
+                    let named =
+                        tok.document.child.as_ref().is_some_and(|child| {
+                            child.stack.as_slice() == [Name::BlockIdentifierLine]
+                        });
+                    let content = (lax && named)
+                        || tok
+                            .document
+                            .child
+                            .as_ref()
+                            .is_some_and(|child| content_open(child));
                     // The header of a callout takes a lax line as the
                     // first content of the callout.
                     let header = lax
@@ -5033,7 +5100,9 @@ fn scan_tile_once(
                         keep_stack_len = keep_len;
                         cut_pierced = probe.pierced && !on;
                         (cut_more, cut_seen) = leaf_runs(&tok, &probe, &window, l_end, next_end);
-                        cut_content = content;
+                        // What interrupts content interrupts an
+                        // identifier line too, whatever line is after it.
+                        cut_content = content || named;
                         cut_lax = on && header && !content;
                         cut_prose = forced && in_prose;
                         probed = next_end;
@@ -5285,10 +5354,27 @@ fn content_at(
     }
 }
 
+/// What [`content_at`] tells of the place `at`, where a line is cut: one
+/// that the line was cut at before (`first` is before it) is a place to
+/// cut at when the place that the line alone tells is one, so that a line
+/// is cut or is whole as its text alone tells, whatever it was before.
+fn content_from(
+    tok: &mut Tokenizer,
+    state: &mut State,
+    fed: &mut usize,
+    (first, at): (Option<usize>, usize),
+) -> Option<FlowState> {
+    if let Some(first) = first.filter(|first| *first < at) {
+        content_at(tok, state, fed, first)?;
+    }
+    content_at(tok, state, fed, at)
+}
+
 /// Where the window shows that a line of a paragraph is cut.
 enum ProseCut {
-    /// At this place, and the bytes up to the last place told so.
-    At((usize, usize)),
+    /// At this place, and the bytes up to the last place told so; and the
+    /// place that the line alone tells, which is this one or before it.
+    At((usize, usize), usize),
     /// Not in its line.
     None,
     /// Where more of the line tells.
@@ -5373,8 +5459,9 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
 /// bytes of the line alone, so a line is cut at the same places however
 /// it came to be, and a change of it moves the cuts near it alone: but
 /// where the line tells no best delimiter and was cut before at one that
-/// is near (`kept`), it is cut there again, so that a line of the same
-/// words over and over is cut where it was when one of them is another.
+/// is near and no better place is after (`kept`), it is cut there again,
+/// so that a line of the same words over and over is cut where it was
+/// when one of them is another.
 /// `whole` tells that the text ends where the window does.
 fn prose_cut(
     window: &[u8],
@@ -5398,13 +5485,14 @@ fn prose_cut(
         }
         if let Some((cut, _)) = found {
             if at > cut + span {
-                return ProseCut::At((cut, seen.max(at + 1)));
+                return ProseCut::At((cut, seen.max(at + 1)), cut);
             }
         }
         // The piece, and the line ending after it when it is the last of
         // its line, would be more than the most a piece is.
         if let Some((cut, _)) = best.filter(|_| at + 2 > from + PIECE_SPANS * span) {
-            return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)));
+            let held = held.filter(|held| *held > cut);
+            return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)), cut);
         }
         let Ok(rank) = delimiter(window, at, whole) else {
             return ProseCut::Wider;
@@ -5576,7 +5664,7 @@ fn row_part(
         return RowCut::Text((read, cells, seen));
     }
     match prose_cut(window, (from, floor), kept, span, ends) {
-        ProseCut::At((at, seen)) if at >= read && at < end => RowCut::Text((at, cells, seen)),
+        ProseCut::At((at, seen), _) if at >= read && at < end => RowCut::Text((at, cells, seen)),
         ProseCut::Wider => RowCut::Wider,
         _ => row_cut(window, place, whole, state, per, usize::MAX),
     }
@@ -5849,7 +5937,7 @@ fn line_indent_after_containers(
         &start,
         &tok.document.stack,
         (false, false, false),
-        line_end,
+        (line_end, true),
     );
     // Where the flow starts: a tab that a container took part of is
     // there, less the columns taken.
@@ -6383,6 +6471,7 @@ fn compile_block_record(
                     lead,
                     tail,
                     spans,
+                    shared,
                     width,
                     rest,
                     floor,
@@ -6454,6 +6543,13 @@ fn compile_block_record(
             };
             spans.closes += nodes(&events[..enters]);
             spans.opens += nodes(&events[events.len() - exits..]);
+            // Raw text that goes on from before the text and on after it
+            // has no end here.
+            let (from, to) = host.data.shares;
+            *shared = shared.combine(Balance {
+                closes: u32::from(from.is_some() && from != to),
+                opens: u32::from(to.is_some() && from != to),
+            });
         }
     }
     items

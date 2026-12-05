@@ -2255,6 +2255,229 @@ fn a_tile_cut_in_other_pieces_that_reads_the_same_is_not_told() {
     diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
+/// Raw text that is cut in other pieces reads the same: its text goes on
+/// from a piece to the next as one token, wherever the pieces are cut.
+#[test]
+fn raw_text_that_is_cut_in_other_pieces_reads_the_same() {
+    let edits = [(5, 5, "`"), (41, 42, "|"), (15, 16, " "), (19, 19, " ")];
+    for mark in ["%%", "`", "$"] {
+        let source = format!("x {mark}{}{mark} z\n", words(8));
+        let mut session = open(&source, DialectProfile::core(), true);
+        for (start, end, text) in edits {
+            let before = session.snapshot();
+            let (after, _) = session
+                .submit_edits(before.revision(), &[Edit::replace(start, end, text)])
+                .expect("replace");
+            let text = after.text();
+            let fresh = open(&text, DialectProfile::core(), true).snapshot();
+            checks::check_same(&text, &after, &fresh);
+        }
+    }
+}
+
+/// A line of a leaf that is kept as written is no lax line: one that is
+/// cut after the header of a callout, which takes a lax line, is in no
+/// container that its line does not go on with.
+#[test]
+fn a_line_kept_as_written_after_a_header_is_no_lax_line() {
+    let cases: &[Trace] = &[
+        (
+            "> [!note] C\n<![CDATA[v a box of words that is wide\n\nafter\n",
+            &[(14, 14, "x"), (2, 2, "x"), (2, 3, "")],
+        ),
+        (
+            "> [!note] C\n```rust v a box of words that is wide\n\nafter\n",
+            &[(12, 12, "> "), (12, 14, "")],
+        ),
+        (
+            "> [!note] C\n$$ v a box of words that is wide\n\nafter\n",
+            &[(20, 21, "")],
+        ),
+        (
+            "> [!note] C\n    code v a box of words that is wide\n\nafter\n",
+            &[(20, 21, "")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A block that is whole in its tile is no other block where the lines
+/// after the tile are other lines: the tile is listed where the block
+/// itself is another.
+#[test]
+fn a_block_that_is_whole_in_its_tile_is_told_alone() {
+    let cases: Vec<Marked<'_>> = [
+        format!("T\n:   Def x\n\n[^fn]: n {}\n", words(60)),
+        format!("T\n:   Def x\n\n[^fn]: n[@a text @b; {}\n", words(60)),
+        format!(
+            "r}}\\\"[@a erm\n:   Def![[embed.png]] xword\n\n[^fn]: n[@a  text @b;  {}\n",
+            words(60)
+        ),
+    ]
+    .into_iter()
+    .map(|source| {
+        let at = source.find("[^fn]").expect("a note");
+        (source, vec![], vec![(at, at + 5, "> ")])
+    })
+    .collect();
+    check_marks(&cases);
+}
+
+/// The call of a footnote whose label is in other lines than its `[^`
+/// is its label and holds no nodes, and the label of the link that it
+/// could be is its text from the `^` on.
+#[test]
+fn a_call_of_a_footnote_is_its_label_across_lines() {
+    let cases: &[Trace] = &[
+        (
+            "[^fn]: n\n\nw[^\nfn] m\n",
+            &[(13, 14, ""), (13, 13, "\n"), (16, 16, "\n"), (16, 17, " ")],
+        ),
+        ("[^fn]: n\n\nw[^\nfn\n] m\n", &[(14, 14, " "), (16, 17, "")]),
+        ("[^fn]: n\n\nw[^fn\n] m\n", &[(15, 15, " "), (15, 17, "")]),
+        ("[^fn]: n\n\nw[^fn \n ] m\n", &[(12, 13, ""), (12, 12, "^")]),
+        (
+            "[^fn]: n\n\n> w[^\n> fn]{.c} m\n",
+            &[(18, 19, "x"), (18, 19, "n")],
+        ),
+        (
+            "[^f n]: n\n\nw[^\nf\nn\n] m\n",
+            &[(14, 15, ""), (14, 14, "\n"), (14, 14, "x")],
+        ),
+        ("[^f n]: n\n\nw[^\tf\n\n] m\n", &[(14, 15, " ")]),
+        ("w[^\nf\nn\n] m\n", &[(0, 0, "[^f n]: n\n\n")]),
+    ];
+    check_traces(cases);
+}
+
+/// A lax line after the header of a callout is the first content of the
+/// callout, whether the title of the header is cut in its text or not.
+#[test]
+fn a_lax_line_after_a_cut_title_is_in_its_callout() {
+    let cases: &[Trace] = &[
+        (
+            "> [!note] a title of words\nlax\n",
+            &[(26, 26, " x"), (29, 29, "> "), (29, 31, "")],
+        ),
+        (
+            "> [!note] | a | b |\nlax\n\nafter\n",
+            &[(2, 2, "x"), (2, 3, "")],
+        ),
+        (
+            "> [!note] a title of words\n](u)",
+            &[(0, 0, "x"), (0, 1, "")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A line is cut, or is whole, as its text alone tells: a place that it
+/// was cut at before, which is no text of what the line is now, is none
+/// to cut at, and what is after the title of a header is in its callout
+/// whether the title is cut or not.
+#[test]
+fn a_line_is_cut_as_its_text_alone_tells() {
+    let cases: &[Trace] = &[
+        (
+            "x\nl > [!note] C| a | b || d \\| e | f |\nt\n\nafter\n",
+            &[(2, 3, ""), (2, 2, "l"), (2, 3, "")],
+        ),
+        (
+            "> [!note] a title of words\nlax line of words\n> more\n\nafter\n",
+            &[(12, 26, ""), (12, 12, "title of words"), (11, 26, "")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A cell that is cut in its text, before a cell that is whole in its
+/// piece, is whole in its row: a row that turns from lines of a paragraph
+/// to a row of a table is told for the table around it.
+#[test]
+fn a_row_with_a_cut_cell_before_a_whole_one_is_told_its_table() {
+    let source = "a| c1 | c2 |\n| - | - |\n| word word word wor| v2 |\nb\n";
+    let mut session = open(source, DialectProfile::core(), true);
+    let before = session.snapshot();
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::replace(3, 8, "> ")])
+        .expect("replace");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
+/// The attributes that end a heading are fields of its node: a heading
+/// that is cut in its line is told where they turn to text, and where
+/// they name it otherwise.
+#[test]
+fn the_fields_of_a_heading_cut_in_its_line_are_of_its_tile() {
+    let cases: &[Trace] = &[
+        (
+            "## He- d {#id?>}\nafter\n",
+            &[(10, 11, "`"), (10, 11, "#"), (11, 12, "x"), (10, 11, ".")],
+        ),
+        (
+            "> [!note] Read this {#n .c}\n> text\n",
+            &[(22, 23, "m"), (21, 22, "."), (21, 22, "`")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// Raw text after a bracket that closes a label of the line before, with
+/// no text in it there, pairs its sequences as its own: the text of the
+/// label is a construct of the line though it holds nothing.
+#[test]
+fn raw_text_after_a_label_that_closes_with_no_text_pairs_its_own() {
+    let cases: &[Trace] = &[
+        ("a ^[b\n]%%c d\ne%% f\n", &[(9, 10, "x"), (13, 13, "%%")]),
+        ("a ^[b\n]$$c d\ne$$ f\n", &[(9, 10, "x")]),
+        ("a [b\n]`c d\ne` f\n", &[(8, 9, "x")]),
+    ];
+    check_traces(cases);
+}
+
+/// Runs of the lines of a group of citations pair in the part of a
+/// citation that each is in: a key or a `;` of another line between two
+/// runs ends the part that the first is in.
+#[test]
+fn runs_of_lines_pair_in_one_part_of_a_citation() {
+    let cases: &[Trace] = &[
+        (
+            "x [a *b\nk c\nd* e]\n",
+            &[(8, 8, "@"), (8, 9, ""), (8, 8, "@")],
+        ),
+        (
+            "x [a\n@k *c\nd* e]\n",
+            &[(0, 1, "z"), (5, 6, ""), (5, 5, "@")],
+        ),
+        (
+            "x [a\n*b @k c\nd* e]\n",
+            &[(0, 1, "z"), (8, 9, ""), (8, 8, "@")],
+        ),
+        ("x [a\n@k *c [u\nd* e] f]\n", &[(0, 1, "z"), (15, 16, "")]),
+        (
+            "x [a @k *b\n; c\nd* @k e]\n",
+            &[(0, 1, "z"), (11, 12, ""), (11, 11, ";")],
+        ),
+        ("x [*a\n@k1 b; c @k2\nd* e]\n", &[(0, 1, "z"), (11, 12, "")]),
+        ("x @a [b\n@k *c\nd* e]\n", &[(0, 1, "z"), (8, 9, "")]),
+    ];
+    check_traces(cases);
+}
+
+/// The last line of a text, with no line ending, ends where the text
+/// does: what could open a container there, and does not, is the flow of
+/// the line, which a tile ends before as before each line.
+#[test]
+fn a_last_line_that_opens_no_container_is_flow() {
+    let cases: &[Trace] = &[
+        ("x\na\n==\n", &[(7, 7, "["), (8, 8, "a"), (8, 9, "")]),
+        ("x\na\n==\n", &[(7, 7, "[^a"), (7, 10, "1"), (7, 8, "::")]),
+        ("> x\n> a\n> ==\n", &[(13, 13, "> ["), (15, 16, "-")]),
+    ];
+    check_traces(cases);
+}
+
 /// What is read for one edit can end where another edit ends: the tile
 /// that the other edit is in is read again too.
 #[test]
@@ -3268,10 +3491,10 @@ fn brackets_that_chain_are_read_in_their_pieces() {
     }
 }
 
-/// An identifier line is content with a lax line after it: where a tile
-/// ends between the two, the containers of the identifier line stay open,
-/// and the lax line is read as what interrupts that content, or goes on
-/// with it.
+/// An identifier line is content with the line after it: where a tile
+/// ends between the two, the line is read as what interrupts that
+/// content, or goes on with it, and before a lax line the containers of
+/// the identifier line stay open.
 #[test]
 fn a_lax_line_is_read_after_an_identifier_line() {
     for source in [
@@ -3281,6 +3504,13 @@ fn a_lax_line_is_read_after_an_identifier_line() {
         ">#d#\n>h|||\n>-|-|-\n",
         ">#d#\n# h\n",
         ">#d#\n- h\n>x\n",
+        // What interrupts content interrupts an identifier line, in a
+        // line that is in each container of it too: an indented line
+        // after one is no code.
+        "#id#\n    | a |\n| - |\n",
+        "> #id#\n>     | a |\n> | - |\n",
+        "- #id#\n      | a |\n  | - |\n",
+        "#id#\n    code\n",
     ] {
         for short in [true, false] {
             let snapshot = open(source, DialectProfile::core(), short).snapshot();

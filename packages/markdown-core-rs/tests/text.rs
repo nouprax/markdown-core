@@ -323,6 +323,14 @@ fn source_text_reports_distinct_errors() {
         text.chunks(Bounds { start: 5, end: 1 }),
         Err(SessionError::OutOfBounds { .. })
     ));
+    assert_eq!(
+        text.bounds_in(Bounds::new(1, 5), Unit::Utf16),
+        Ok(Bounds::new(1, 3))
+    );
+    assert!(matches!(
+        text.bounds_in(Bounds { start: 5, end: 1 }, Unit::Utf16),
+        Err(SessionError::OutOfBounds { .. })
+    ));
     // A span past the text is refused before room is made for it.
     assert!(matches!(
         text.slice(Bounds {

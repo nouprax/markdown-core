@@ -150,9 +150,17 @@ const INLINE: &[(&str, &str, &str)] = &[
 /// The block openers of A3.1.
 const OPENERS: &[&str] = &["```\n", "~~~\n", "$$\n", ":::\n", "> [!note]\n", "---\n"];
 
-/// Shapes whose numbers are in the lines of a code or formula block: what
-/// is written there is the block's text, and marks nothing.
-const VERBATIM: &[&str] = &["fenced-code", "list-fenced-code", "formula-block"];
+/// Shapes whose numbers are in the lines of a leaf that is kept as
+/// written: what is written there is the leaf's text, and marks nothing.
+const VERBATIM: &[&str] = &[
+    "fenced-code",
+    "list-fenced-code",
+    "formula-block",
+    "html-block",
+    "indented-code",
+    "comment-block",
+    "metadata",
+];
 
 /// Shapes whose numbers are in inline text only where a feature is on:
 /// with none on, a footnote definition is a link definition, and its

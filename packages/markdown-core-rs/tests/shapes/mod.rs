@@ -244,6 +244,18 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle formula line");
         (doc, Edit::replace(pos + 3, pos + 8, "XXXXX"))
     }),
+    ("html-block", 1_000, |n| {
+        raw_lines(n, "<div>\n", ("<b>line ", "</b>\n"), "</div>\n")
+    }),
+    ("indented-code", 1_000, |n| {
+        raw_lines(n, "", ("    code line ", "\n"), "")
+    }),
+    ("comment-block", 1_000, |n| {
+        raw_lines(n, "%%\n", ("comment line ", "\n"), "%%\n")
+    }),
+    ("metadata", 1_000, |n| {
+        raw_lines(n, "---\n", ("- item ", "\n"), "---\n")
+    }),
     ("long-paragraph", 1_000, |n| {
         let mut doc = String::with_capacity(n * 40);
         for idx in 0..n {
@@ -302,6 +314,21 @@ pub const CASES: &[Case] = &[
         one_line(n, "*", "x* word", "\n\nafter\n")
     }),
 ];
+
+/// A document of a leaf whose lines are kept as written: `head`, `n`
+/// numbered lines that are `line.0`, the number and `line.1`, and `tail`,
+/// and the edit of its middle line.
+fn raw_lines(n: usize, head: &str, line: (&str, &str), tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 24 + 16);
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{}{idx:05}{}", line.0, line.1));
+    }
+    doc.push_str(tail);
+    let needle = format!("{}{:05}", line.0, n / 2);
+    let pos = doc.find(&needle).expect("expected middle line") + line.0.len();
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
 
 /// A document of one line that starts with `head`, of `n` numbered parts
 /// that start with `part`, with `tail` after it, and the edit of its

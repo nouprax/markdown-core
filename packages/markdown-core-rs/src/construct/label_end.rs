@@ -485,7 +485,13 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
             new_id.push_str(&id);
             new_id
         });
-        tell(tokenizer, &id);
+        // The label of the link that it could be is its text from the
+        // `^` on, which is looked up with none of the whitespace after
+        // the `^`.
+        let shown = id
+            .is_some()
+            .then(|| normalize_label(&format!("^{}", String::from_utf8_lossy(body))));
+        tell(tokenizer, &shown);
     }
 
     // The content turns on the definition only where a step below reads

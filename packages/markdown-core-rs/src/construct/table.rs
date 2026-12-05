@@ -370,7 +370,7 @@ fn flow_start(
             start,
             stack,
             (true, true, false),
-            end,
+            (end, true),
         ));
     }
     let mut size = LEAD_SIZE;
@@ -388,7 +388,13 @@ fn flow_start(
             index: 0,
             ..start.clone()
         };
-        let lead = document::lead(&part, &first, stack, (true, true, false), bytes.len());
+        let lead = document::lead(
+            &part,
+            &first,
+            stack,
+            (true, true, false),
+            (bytes.len(), to == end),
+        );
         // The flow starts in the part, or the part is all of the line.
         if lead.document.data.is_some() || to == end {
             return found(&lead).map(|point| Point {

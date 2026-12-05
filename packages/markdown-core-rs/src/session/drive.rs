@@ -14,7 +14,7 @@
 //!
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
-use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Referent};
+use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::text::TextStore;
 use crate::session::tree::{
@@ -352,6 +352,26 @@ fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (u
     let Some(last) = citations.last_mut() else {
         return;
     };
+    // The call of a footnote is its label and holds no nodes: the piece
+    // that ends it is told the label whole, and has where it ends.
+    if let (
+        Kind::Citation {
+            referent: Referent::Footnote(Note::Label(label)),
+            prefix,
+            suffix,
+        },
+        Kind::Citation {
+            referent: Referent::Footnote(Note::Label(told)),
+            ..
+        },
+    ) = (&mut last.kind, &first.kind)
+    {
+        label.clone_from(told);
+        prefix.clear();
+        suffix.clear();
+        last.span.end = base + first.span.end;
+        return;
+    }
     let had = last.has_key();
     let ended = first.lead_part().is_none_or(Vec::is_empty);
     if ended {
@@ -852,26 +872,80 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 .all(|item| matches!(item, TileItem::Node(_) | TileItem::ItemStep { .. }))),
             "a piece in a line opens and closes no container"
         );
-        self.fold(sum);
-        // The nodes of the text that the pieces close and leave open.
-        // The last of them tells whether the text that the run is of ends
-        // in them: that of a cell does, before the last piece of its row.
-        let ended = tree
-            .tile_at(stop - 1)
-            .and_then(|(start, rec)| match rec.rel_items.last()? {
-                TileItem::Node(TileNode::Leaf { node, open, .. }) => {
-                    Some((node, start + node.span.end, !*open))
-                }
-                _ => None,
+        // The last leaf of the pieces: the text of a line goes on in it,
+        // and that of a cell ends in it or goes on.
+        let (start, rec) = tree.tile_at(stop - 1)?;
+        let last =
+            rec.rel_items
+                .len()
+                .checked_sub(1)
+                .and_then(|index| match &rec.rel_items[index] {
+                    item @ TileItem::Node(TileNode::Leaf { node, open, .. }) => {
+                        Some((index, item, node, *open))
+                    }
+                    _ => None,
+                });
+        let depth = self.levels.len() - 1;
+        let until = Spot {
+            tile: stop,
+            item: 0,
+        };
+        let fuses = self.levels[depth]
+            .run
+            .as_ref()
+            .is_some_and(|run| match &run.whole {
+                Some((_, past)) => until <= *past,
+                None => run.fold.combine(&sum).blocks_from(depth, depth) == Some(1),
             });
-        if let Some(run) = self.levels.last_mut().and_then(|level| level.run.as_mut()) {
-            run.open =
-                run.open.saturating_sub(sum.spans.closes as usize) + sum.spans.opens as usize;
-            if let Some((node, end, ended)) = ended {
-                run.ends.1 = ended;
-                run.tail = Some(node);
-                run.stretch(end, end);
+        if fuses {
+            self.fold(sum);
+            // The nodes of the text that the pieces close and leave open.
+            if let Some(run) = self.levels[depth].run.as_mut() {
+                run.open =
+                    run.open.saturating_sub(sum.spans.closes as usize) + sum.spans.opens as usize;
+                if let Some((_, _, node, open)) = last {
+                    run.ends.1 = !open;
+                    run.tail = Some(node);
+                    run.stretch(start + node.span.end, start + node.span.end);
+                }
             }
+        } else {
+            // A peer ends in the pieces: the run before them is whole,
+            // each peer that is whole in them is passed, and a leaf that
+            // they leave open is a run that starts in them.
+            let reader = self.reader;
+            if let Some(run) = self.levels[depth].run.as_mut() {
+                // A leaf that was open ends in them.
+                let ended = (run.tail.is_some() && !run.ends.1)
+                    .then(|| reader.peers(run.spot, depth))
+                    .flatten();
+                if let Some((whole, _)) = ended {
+                    run.ends.1 = true;
+                    run.tail = whole.tail.or(run.tail);
+                    run.stretch(whole.bounds.end, whole.bounds.end);
+                }
+            }
+            self.flush(depth, true);
+            self.levels[depth].run = None;
+            self.fold(sum);
+            if let Some((index, item, node, true)) = last {
+                let spot = Spot {
+                    tile: stop - 1,
+                    item: index,
+                };
+                let whole = self.reader.peers(spot, depth);
+                let first = whole.as_ref().map(|(whole, _)| whole.first.tile);
+                let mut run = Run::new(spot, start, item, whole);
+                run.open = tree
+                    .sum_of(first.unwrap_or(stop - 1).max(from)..stop)
+                    .spans
+                    .opens as usize;
+                run.ends = (first.is_some_and(|first| first >= from), false);
+                run.tail = Some(node);
+                run.stretch(start + node.span.end, start + node.span.end);
+                self.levels[depth].run = Some(run);
+            }
+            self.levels[depth].lead = false;
         }
         *base += sum.bytes;
         self.cursor = self.cursor.max(*base);
@@ -2027,6 +2101,29 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The piece that opens the raw text which is open where the piece
+    /// `piece` starts: raw text is in no other, so it is the last piece
+    /// before that leaves raw text open (`O(log B)`).
+    pub(crate) fn raw_opener(&self, piece: usize) -> Option<usize> {
+        let from = Spot {
+            tile: piece,
+            item: 0,
+        };
+        let run = self.tree.run_back(from, |stats| stats.shared.opens == 0);
+        Some(run.stop?.0.tile)
+    }
+
+    /// The piece that closes the raw text which the piece `piece` leaves
+    /// open: the first piece after it that closes raw text (`O(log B)`).
+    pub(crate) fn raw_closer(&self, piece: usize) -> Option<usize> {
+        let from = Spot {
+            tile: piece + 1,
+            item: 0,
+        };
+        let run = self.tree.run_ahead(from, |stats| stats.shared.closes == 0);
+        Some(run.stop?.0.tile)
+    }
+
     /// The alignments of the columns `from..to` of the table whose head
     /// row starts at `first`: each piece of its delimiter row tells those
     /// of its cells, and the pieces that hold the columns are found by the
@@ -2321,6 +2418,9 @@ pub(crate) struct Around {
     /// where no block before it takes the identifier, and the lines of a
     /// paragraph are one where no line of it is in another tile.
     pub nodes: Vec<(usize, bool)>,
+    /// The fields of each such block, with where it starts: they are of
+    /// its last piece, and of the node that the tile has.
+    pub shells: Vec<(usize, Node)>,
 }
 
 /// Set where the opener of each of `heads`, which are a path, ends: at
@@ -2359,6 +2459,7 @@ struct PathSink {
     /// Innermost first.
     heads: Vec<Head>,
     names: Vec<(String, Bounds)>,
+    shells: Vec<(usize, Node)>,
 }
 
 impl ScopeSink for PathSink {
@@ -2408,6 +2509,7 @@ impl ScopeSink for PathSink {
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
         if head.whole {
             out.push((head.bounds.start, false, true));
+            self.shells.push((head.bounds.start, head.shown.shell));
         } else {
             self.heads.push(head);
             out.append(&mut items);
@@ -2444,9 +2546,17 @@ impl Reader<'_> {
         let mut sink = PathSink {
             heads: vec![],
             names: vec![],
+            shells: vec![],
         };
         let content = ScopeDriver::run(self, pieces, &mut sink);
-        let PathSink { mut heads, names } = sink;
+        let PathSink {
+            mut heads,
+            names,
+            mut shells,
+        } = sink;
+        // A block is listed after the blocks that it holds: in the order
+        // of the text, each is found by where it starts.
+        shells.sort_by_key(|(start, _)| *start);
         heads.reverse();
         let nodes: Vec<(usize, bool)> = content
             .into_iter()
@@ -2457,6 +2567,7 @@ impl Reader<'_> {
             heads,
             names,
             nodes,
+            shells,
         }
     }
 }

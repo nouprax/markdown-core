@@ -306,12 +306,15 @@ pub enum LeafLines {
     /// after what its last section holds. `floor` tells that the
     /// outermost node that ends here and the outermost that is left open
     /// are one, a bracket of citations that goes on through the lines:
-    /// they hold citations of it, and none of its ends.
+    /// they hold citations of it, and none of its ends. `shared` tells
+    /// whether raw text that the pieces before left open ends here, and
+    /// whether raw text that starts here is left open.
     Text {
         lead: bool,
         tail: bool,
         ends: SpanEnds,
         spans: Balance,
+        shared: Balance,
         width: Width,
         rest: usize,
         floor: bool,
@@ -506,6 +509,7 @@ impl TileRecord {
             base,
             (&self.block_events, None),
             (raw(&self.entry_state), raw(&self.exit_state)),
+            (None, None),
             units,
             list,
         );
@@ -514,6 +518,7 @@ impl TileRecord {
                 base,
                 (&host.data.sub_events, Some(host.data.halves)),
                 (false, false),
+                host.data.shares,
                 units,
                 list,
             );
@@ -611,6 +616,11 @@ pub(crate) struct Units {
     /// The fenced block that the walk is in a body line of, where a piece
     /// was cut in that line: it goes on in the next piece.
     raw: Option<u32>,
+    /// The raw text of a paragraph that the walk is in, where a piece was
+    /// cut in it: it goes on in the text of the next piece.
+    pub span: Option<u32>,
+    /// The raw text that was open where the stretch starts.
+    pub lead: Option<u32>,
 }
 
 impl Units {
@@ -623,6 +633,8 @@ impl Units {
             open: list.clone(),
             before: list,
             raw: None,
+            span: None,
+            lead: None,
         }
     }
 
@@ -642,6 +654,7 @@ fn leaves(
     base: usize,
     (events, halves): (&[Event], Option<(usize, usize)>),
     raw: (bool, bool),
+    shares: (Option<usize>, Option<usize>),
     units: &mut Units,
     list: &mut Vec<Leaf>,
 ) {
@@ -677,6 +690,8 @@ fn leaves(
     // The fenced block that the piece starts in, and the last one of it.
     let mut resumed = None;
     let mut fenced = None;
+    // The raw text that the text starts in, and that it ends in.
+    let mut raws = (None, None);
     let mut index = 0;
     while index < events.len() {
         let event = &events[index];
@@ -696,6 +711,15 @@ fn leaves(
             // A linked leaf of the block events is a share of an inline
             // region, whose own events hold its bytes.
             let linked = block && event.link.is_some();
+            // The text of a node that a run of another piece opens or
+            // closes is one of its two constructs where it holds nothing.
+            if event.name.sort() == Sort::Whole {
+                if index < enters && shut < closes {
+                    shut += 1;
+                } else if index + 1 >= tail {
+                    left.push(units.next());
+                }
+            }
             if !linked && exit.point.index > event.point.index {
                 list.push(Leaf {
                     bounds: Bounds::new(base + event.point.index, base + exit.point.index),
@@ -730,6 +754,21 @@ fn leaves(
                     }
                     fenced = Some(unit);
                 }
+                let start = Some(event.point.index);
+                if !block && start == shares.0 && raws.0.is_none() {
+                    // It goes on from the text of the piece before, or
+                    // from before the stretch.
+                    match units.span {
+                        Some(open) => unit = open,
+                        None => units.lead = Some(unit),
+                    }
+                    raws.0 = Some(unit);
+                }
+                // The innermost construct that starts there: the text of a
+                // node around it starts there too.
+                if !block && start == shares.1 {
+                    raws.1 = Some(unit);
+                }
             }
             Sort::Part => {
                 fence |= matches!(
@@ -760,6 +799,9 @@ fn leaves(
         left.reverse();
         level.extend(&left);
         units.open.append(&mut left);
+        level.extend(raws.0);
+        level.extend(raws.1);
+        units.span = raws.1;
     }
     level.sort_unstable();
     for leaf in &mut list[from..] {

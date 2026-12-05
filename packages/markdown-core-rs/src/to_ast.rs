@@ -1935,7 +1935,11 @@ impl<'a> Compiler<'a> {
                         prefix: vec![],
                         suffix: vec![],
                     },
-                    self.span(self.start(index) + 1, self.end(index) - 1),
+                    // A call that starts before the text has its `]` here.
+                    self.span(
+                        (self.start(index) + 1).min(self.end(index) - 1),
+                        self.end(index) - 1,
+                    ),
                 );
                 Kind::Cite {
                     citations: vec![citation],
@@ -3151,6 +3155,7 @@ pub(crate) fn compile_tile_items(
                                     tail: false,
                                     ends: SpanEnds::default(),
                                     spans: Balance::default(),
+                                    shared: Balance::default(),
                                     width: Width::default(),
                                     rest: 0,
                                     floor: false,
@@ -3201,6 +3206,7 @@ pub(crate) fn compile_tile_items(
                                     tail: false,
                                     ends: SpanEnds::default(),
                                     spans: Balance::default(),
+                                    shared: Balance::default(),
                                     width: Width::default(),
                                     rest: 0,
                                     floor: false,
@@ -3345,6 +3351,7 @@ impl Compiler<'_> {
                         tail: false,
                         ends: SpanEnds::default(),
                         spans: Balance::default(),
+                        shared: Balance::default(),
                         width: Width::default(),
                         rest: 0,
                         floor: false,

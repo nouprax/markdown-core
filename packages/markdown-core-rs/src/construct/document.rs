@@ -206,16 +206,17 @@ pub fn prepare_tile(
 }
 
 /// A tokenizer that read what continues and what opens containers on the
-/// line at `start`, which ends at `end`, and stopped where the flow of the
-/// line starts. The containers of `stack` are open before the line, and
-/// the flow before it is `open` to a lax line, takes an `interrupt`, or is
-/// `concrete`.
+/// line at `start`, up to `end`, and stopped where the flow of the line
+/// starts. The containers of `stack` are open before the line, and the
+/// flow before it is `open` to a lax line, takes an `interrupt`, or is
+/// `concrete`. Where the line ends at `end` (`whole`), what a container
+/// reads to the end of its line ends there, with a line ending or none.
 pub fn lead<'a>(
     parse_state: &'a ParseState<'a>,
     start: &Point,
     stack: &[ContainerState],
     (open, interrupt, concrete): (bool, bool, bool),
-    end: usize,
+    (end, whole): (usize, bool),
 ) -> Tokenizer<'a> {
     let mut scratch = Tokenizer::new(start.clone(), parse_state);
     let mut child = Tokenizer::new(start.clone(), parse_state);
@@ -238,6 +239,18 @@ pub fn lead<'a>(
         let to = (at + LEAD_STEP).min(end);
         state = scratch.push((at, 0), (to, 0), state);
         at = to;
+    }
+    // The last line of a text has no line ending: its containers end
+    // where the text does, and the flow starts there or before.
+    if whole && scratch.document.data.is_none() {
+        let flow = |state: &State| {
+            matches!(
+                state,
+                State::Next(StateName::Document(Step::FlowInside | Step::FlowEnd))
+                    | State::Redo(StateName::Document(Step::FlowInside | Step::FlowEnd))
+            )
+        };
+        scratch.run_to((end, 0), (end, 0), state, flow);
     }
     scratch
 }
