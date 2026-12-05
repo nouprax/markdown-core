@@ -12,10 +12,10 @@ use crate::ast::{
 use crate::construct::attention::{Lot, Pair};
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
-use crate::session::scope::{Balance, BodyRun, Seal, TileStats, TokenRun};
+use crate::session::scope::{Balance, BodyRun, Seal, TileStats, TokenRun, Width};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
+use crate::tokenizer::{Brackets, Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -283,8 +283,12 @@ pub enum TileNode {
     /// `spans` tells how much nodes of the text that the pieces before
     /// left open end here, and how much that start here are left open:
     /// the first nodes of `node`, each in the one before, are what is here
-    /// of the first, and its last nodes of the others. `spaces` is how
-    /// much whitespace the text has.
+    /// of the first, and its last nodes of the others. `width` is how
+    /// much the text holds, and `rest` how much whitespace it ends with
+    /// after what its last section holds. `floor` tells that the
+    /// outermost node that ends here and the outermost that is left open
+    /// are one, a bracket of citations that goes on through the lines:
+    /// they hold citations of it, and none of its ends.
     Prose {
         node: Node,
         resumed: bool,
@@ -294,7 +298,9 @@ pub enum TileNode {
         tail: bool,
         ends: SpanEnds,
         spans: Balance,
-        spaces: usize,
+        width: Width,
+        rest: usize,
+        floor: bool,
     },
 }
 
@@ -370,10 +376,13 @@ pub struct InlineData {
     /// was then read with: where it starts and what closes it.
     pub(crate) opens: Option<(usize, u64)>,
     /// The runs of attention markers in no construct of the text, as they
-    /// are written, and how much whitespace the text has: what the runs of
-    /// the text around pair with.
+    /// are written, and how much the text holds: what the runs of the text
+    /// around pair with.
     pub(crate) lots: Vec<Lot>,
-    pub(crate) spaces: usize,
+    pub(crate) width: Width,
+    /// The brackets of the text and those of the text around it: what the
+    /// host was told and read with, and what it tells.
+    pub(crate) brackets: Brackets,
     /// How those runs pair, where the text around tells so, and the text
     /// alone would pair them otherwise: the host was then read with it.
     pub(crate) ties: Option<Vec<Pair>>,
@@ -2184,10 +2193,17 @@ fn own_mark(rec: &TileRecord) -> u64 {
                 lead,
                 tail,
                 spans,
+                rest,
+                floor,
                 ..
             }) => {
                 mark.word(13);
-                mark.word(u64::from(*lead) | u64::from(*tail) << 1);
+                mark.word(
+                    u64::from(*lead)
+                        | u64::from(*tail) << 1
+                        | u64::from(*floor) << 2
+                        | (*rest as u64) << 3,
+                );
                 mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
                 mark.bounds(node.span);
                 mark.nodes(node.owned());

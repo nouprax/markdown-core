@@ -179,19 +179,24 @@
 //! [html_sup]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-sub-and-sup-elements
 
 use crate::choice::Starts;
+use crate::construct::citation::{self, CiteScan, Cursor, Foot, Head, Part};
+use crate::construct::parts;
 use crate::construct::parts::space_or_tab_eol::space_or_tab_eol;
-use crate::construct::{citation, parts};
-use crate::event::{Event, Kind, Name};
+use crate::event::{Event, Kind, Name, Point};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{Fallback, Label, LabelKind, LabelStart, Miss, Shut, SpanEnds, Tokenizer};
+use crate::tokenizer::{
+    Author, Fallback, Fate, Floor, Label, LabelKind, LabelStart, Miss, Open, Shut, SpanEnds,
+    Tokenizer,
+};
 use crate::util::{
     classes::normalize_label,
     constant::{LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX},
     skip,
     slice::{enter_of, label, label_within},
 };
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// Bytes this construct can start at.
@@ -243,6 +248,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
         // A `]` that no start is open for could close, with no partner.
         let at = tokenizer.point.index;
         tokenizer.mark(at, at + 1, Name::MarkerUnmatched);
+        tokenizer.lone.insert(at);
     }
 
     State::Nok
@@ -296,6 +302,66 @@ fn after(tokenizer: &mut Tokenizer, end: usize) -> State {
     ))
 }
 
+/// What the text holds from `from` to the event at `to`, at the level of
+/// a bracket, and how much whitespace is between what its last section
+/// holds and `to`.
+fn stretch(tokenizer: &Tokenizer, from: Cursor, to: usize) -> (CiteScan, usize) {
+    let events = &tokenizer.events;
+    let bytes = tokenizer.parse_state.bytes;
+    let sections = citation::sections(
+        events,
+        bytes,
+        (&tokenizer.labels.pairs, &tokenizer.labels.shut),
+        from,
+        to,
+    );
+    // The end of the text is where its last event is.
+    let last = to.min(events.len().saturating_sub(1));
+    let inked = from.event < last && {
+        let skip = from
+            .byte
+            .map_or(0, |byte| byte - events[from.event].point.index);
+        let (written, _) = label_within(bytes, events, from.event, last, usize::MAX);
+        written
+            .iter()
+            .skip(skip)
+            .any(|byte| !matches!(byte, b'\t' | b' '))
+    };
+    // A stretch that holds none ends where it starts.
+    let place = |cursor: Cursor| {
+        cursor
+            .byte
+            .or_else(|| events.get(cursor.event).map(|event| event.point.index))
+    };
+    let held = match sections.as_slice() {
+        [section] => Some(section.content.map_or(from, |(_, end)| end)),
+        more => more
+            .last()
+            .and_then(|section| section.content)
+            .map(|(_, end)| end),
+    };
+    let rest = held.zip(events.get(last)).map_or(0, |(end, stop)| {
+        stop.point.index - place(end).unwrap_or(stop.point.index)
+    });
+    (CiteScan::of(&sections, inked), rest)
+}
+
+/// What the bracket of the innermost start that is open holds, up to the
+/// `]` at the event `end`: a start of text before this one is told what
+/// is between it and the text, and each bracket that the text closed
+/// before is a bracket held in that.
+fn holds(tokenizer: &Tokenizer, end: usize) -> CiteScan {
+    let start = &tokenizer.labels.starts[tokenizer.labels.starts.len() - 1];
+    let Some(outer) = start.outer else {
+        return stretch(tokenizer, citation::whole(start.start.1 + 1), end).0;
+    };
+    let (from, before) = match tokenizer.labels.ends.last() {
+        Some((_, after)) => (*after, outer.scan.combine(CiteScan::HELD)),
+        None => (citation::whole(0), outer.scan),
+    };
+    before.combine(stretch(tokenizer, from, end).0)
+}
+
 /// After a label start that attributes did not follow: it is what it was.
 ///
 /// ```markdown
@@ -333,30 +399,42 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
 
     // A label holds at most 999 characters (CommonMark 6.3), which are at
     // most four bytes each.
-    let (written, whole) = label_within(
-        tokenizer.parse_state.bytes,
-        &tokenizer.events,
-        start_pos.1,
-        end,
-        LINK_REFERENCE_SIZE_MAX * 4,
-    );
+    // The label of a start of text before this one is what the text
+    // before holds after the start, which this text is told where that
+    // could be of a label, and what this text holds up to the `]`.
+    let most = LINK_REFERENCE_SIZE_MAX * 4;
+    let outer = tokenizer.labels.starts[start_index].outer;
+    let (written, whole) = match outer {
+        None => label_within(
+            tokenizer.parse_state.bytes,
+            &tokenizer.events,
+            start_pos.1,
+            end,
+            most,
+        ),
+        Some(outer) => {
+            let lead = &tokenizer.brackets.lead;
+            match (
+                most.checked_sub(outer.reach),
+                lead.len().checked_sub(outer.reach),
+            ) {
+                (Some(left), Some(from)) => {
+                    let (own, whole) =
+                        label_within(tokenizer.parse_state.bytes, &tokenizer.events, 0, end, left);
+                    let mut all = lead[from..].to_vec();
+                    all.extend_from_slice(&own);
+                    (Cow::Owned(all), whole)
+                }
+                _ => (Cow::Borrowed(&[][..]), false),
+            }
+        }
+    };
     let body = &*written;
-    let blank = |body: &[u8]| body.iter().all(|byte| matches!(byte, b'\t' | b' '));
 
     // An inline note holds more than spaces and tabs, and takes nothing
     // after it.
     if start_kind == LabelKind::Note {
-        let hollow = blank(body)
-            && (whole
-                || blank(
-                    label(
-                        tokenizer.parse_state.bytes,
-                        &tokenizer.events,
-                        start_pos.1,
-                        end,
-                    )
-                    .as_bytes(),
-                ));
+        let hollow = !holds(tokenizer, end).has_non_blank;
         return State::Redo(if hollow {
             StateName::LabelEnd(Step::Nok)
         } else {
@@ -368,6 +446,17 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
     let over =
         !whole || body.iter().filter(|byte| *byte & 0xC0 != 0x80).count() > LINK_REFERENCE_SIZE_MAX;
     let mut id = (!over).then(|| normalize_label(&String::from_utf8_lossy(body)));
+
+    // The text that holds the `]` tells what the label of a start of
+    // text before it is looked up as.
+    let at = tokenizer.events[end].point.index;
+    let tell = |tokenizer: &mut Tokenizer, id: &Option<String>| {
+        tokenizer.brackets.ids.retain(|(other, _)| *other != at);
+        if let (Some(_), Some(id)) = (outer, id) {
+            tokenizer.brackets.ids.push((at, id.clone()));
+        }
+    };
+    tell(tokenizer, &id);
 
     // See if this matches a footnote definition.
     if start_kind == LabelKind::Footnote {
@@ -396,6 +485,7 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
             new_id.push_str(&id);
             new_id
         });
+        tell(tokenizer, &id);
     }
 
     // The content turns on the definition only where a step below reads
@@ -475,15 +565,9 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
         return State::Redo(link);
     }
     let bytes = tokenizer.parse_state.bytes;
-    let sections = citation::sections(
-        &tokenizer.events,
-        bytes,
-        &tokenizer.labels.pairs,
-        &tokenizer.labels.shut,
-        place.1,
-        end,
-    );
-    let group = citation::group(&sections);
+    let scan = holds(tokenizer, end);
+    let group = scan.is_cite_group();
+    let outer = tokenizer.labels.starts[index].outer;
     if image {
         // An image that is none is its `!` and a bracket, which a group
         // takes (`![@a]`).
@@ -491,18 +575,30 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
             tokenizer.keep_asked();
             return State::Redo(link);
         }
-        shriek(tokenizer, index);
+        // The `!` of a start of text before this one is in that text.
+        if outer.is_none() {
+            shriek(&mut tokenizer.events, &mut tokenizer.labels.starts[index]);
+        }
         tokenizer.labels.starts[index].kind = LabelKind::Group;
         return State::Redo(StateName::LabelEnd(Step::Done { end }));
     }
-    // A tail that begins with `^` is left to its own bracket syntax.
-    let caret = bytes.get(tokenizer.events[place.1].point.index) == Some(&b'^');
-    let author = if tail && !caret && citation::tail(&sections) {
-        citation::author(&tokenizer.events, bytes, place.0)
+    // The key right before the start, where the bracket could be its
+    // tail. A tail that begins with `^` is left to its own bracket
+    // syntax. A start of text before this one is told its key.
+    let author = if tail && scan.is_tail() {
+        match outer {
+            Some(outer) => outer.author.then_some(0),
+            None if bytes.get(tokenizer.events[place.1].point.index) == Some(&b'^') => None,
+            None => citation::author(&tokenizer.events, bytes, place.0),
+        }
     } else {
         None
     };
-    if let Some(author) = author {
+    // A tail whose key is the first of a section around it is what it is
+    // with no key: for a start of text before this one, the text is told
+    // so; for one of this text, the labels tell when they are resolved.
+    let taken = outer.is_some_and(|outer| outer.taken);
+    if let Some(author) = author.filter(|_| !taken) {
         if !inactive {
             tokenizer.keep_asked();
         }
@@ -515,7 +611,11 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
             } else {
                 Fallback::Data
             },
+            suffix: !scan.first_has_key,
         };
+    } else if author.is_some() && defined && !inactive {
+        tokenizer.keep_asked();
+        return State::Redo(link);
     } else if group {
         tokenizer.labels.starts[index].kind = LabelKind::Group;
     } else if inactive {
@@ -543,10 +643,9 @@ fn reference_none(tokenizer: &mut Tokenizer, end: usize) -> State {
     }))
 }
 
-/// Make the image start `index` its `!`, as data, and a link start.
-fn shriek(tokenizer: &mut Tokenizer, index: usize) {
-    let enter = tokenizer.labels.starts[index].start.0;
-    let events = &mut tokenizer.events;
+/// Make the image start `start` its `!`, as data, and a link start.
+fn shriek(events: &mut [Event], start: &mut LabelStart) {
+    let enter = start.start.0;
     debug_assert_eq!(
         events[enter].name,
         Name::LabelImage,
@@ -564,7 +663,7 @@ fn shriek(tokenizer: &mut Tokenizer, index: usize) {
     events[enter + 2].kind = Kind::Enter;
     events[enter + 2].name = Name::LabelLink;
     events[enter + 5].name = Name::LabelLink;
-    tokenizer.labels.starts[index].start.0 = enter + 2;
+    start.start.0 = enter + 2;
 }
 
 /// After a defined footnote call that no resource follows.
@@ -682,22 +781,58 @@ fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
             | LabelKind::Group
             | LabelKind::Tail { .. }
     ) {
+        // The starts of text before this one that the text is not told
+        // of are below those it is: the link leaves none of them one, down
+        // to the innermost inline note, unless a note of this text holds
+        // the link.
         let mut index = tokenizer.labels.starts.len();
+        let mut walled = false;
         while index > 0 {
             index -= 1;
             let label_start = &mut tokenizer.labels.starts[index];
             match label_start.kind {
-                LabelKind::Note => break,
+                LabelKind::Note => {
+                    walled = label_start.outer.is_none();
+                    break;
+                }
                 LabelKind::Image => {}
                 _ => label_start.inactive = true,
             }
         }
+        if !walled {
+            let closed = tokenizer.brackets.made.len() + usize::from(label_start.outer.is_some());
+            tokenizer.brackets.marks = Some(closed);
+            tokenizer.ends.shows |= SpanEnds::LABEL;
+        }
     }
 
+    // What the text holds of a label whose start is in text before it
+    // starts after the `]` before this one that closed such a start, with
+    // the bracket of that one held in the section that is open.
+    // What a group or a tail that starts in text before this one holds
+    // here starts after the last bracket that the text closed in it.
+    let suffix = matches!(label_start.kind, LabelKind::Tail { suffix: true, .. });
+    let outer = label_start.outer.map(|outer| {
+        let floor = Floor {
+            scan: outer.scan,
+            suffix,
+        };
+        match tokenizer.labels.ends.last() {
+            Some((_, after)) => (*after, floor.held(true)),
+            None => (citation::whole(0), floor.held(false)),
+        }
+    });
+    if label_start.outer.is_some() {
+        let after = citation::whole(tokenizer.events.len());
+        tokenizer.labels.ends.push((end, after));
+        tokenizer.brackets.made.push(Fate::Formed(label_start.kind));
+        tokenizer.ends.shows |= SpanEnds::LABEL;
+    }
     tokenizer.labels.pairs.push(Label {
         kind: label_start.kind,
         start: label_start.start,
         end: (end, tokenizer.events.len() - 1),
+        outer,
     });
     tokenizer.register_resolver_before(ResolveName::Label);
     State::Ok
@@ -756,6 +891,24 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
             tokenizer.mark(at, at + 1, Name::MarkerLiteral);
         }
     }
+    let name = if unclosed {
+        Name::MarkerUnclosed
+    } else {
+        Name::MarkerUnresolvedOpen
+    };
+    // A start of text before this one is told what it is, where it is.
+    if start.outer.is_some() {
+        tokenizer.labels.ends.push((
+            end,
+            Cursor {
+                event: end,
+                byte: Some(byte + 1),
+            },
+        ));
+        tokenizer.brackets.made.push(Fate::Shut(name));
+        tokenizer.ends.shows |= SpanEnds::LABEL;
+        return State::Nok;
+    }
     tokenizer.labels.shut.push(Shut {
         start: start.start.0,
         end,
@@ -763,14 +916,7 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
     });
     // The start is behind: what it is goes with it, to where the labels
     // are resolved.
-    tokenizer.labels.loose.push((
-        start,
-        if unclosed {
-            Name::MarkerUnclosed
-        } else {
-            Name::MarkerUnresolvedOpen
-        },
-    ));
+    tokenizer.labels.loose.push((start, name));
     State::Nok
 }
 
@@ -1020,19 +1166,130 @@ fn reference_collapsed_open(tokenizer: &mut Tokenizer) -> State {
 /// This turns matching label starts and label ends into links, images, and
 /// footnotes, and turns unmatched label starts back into data.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
-    // Inject labels.
+    // What each stretch of the text holds, and what each start that is
+    // open could be the tail of, as the text is before its labels are
+    // nodes.
+    if tokenizer.brackets.tells {
+        tell(tokenizer);
+    }
+    let authors = authors(tokenizer);
     let mut labels = tokenizer.labels.pairs.split_off(0);
-    let dropped = settle(tokenizer, &mut labels);
-    insert_labels(tokenizer, &labels);
+    let mut starts = tokenizer.labels.starts.split_off(0);
+    starts.retain(|start| start.outer.is_none());
+    // Handle loose starts: one that no `]` followed is unclosed, and what
+    // one that a `]` followed is was recorded at that `]`. A `]` of text
+    // after this one could close the one: where it does, the text is
+    // told what the start is.
+    let mut fates = Vec::with_capacity(starts.len());
+    for (place, start) in starts.iter_mut().enumerate() {
+        tokenizer.ends.offers |= SpanEnds::LABEL;
+        tokenizer.brackets.open.push(Open {
+            kind: start.kind,
+            inactive: start.inactive,
+            end: tokenizer.events[start.start.1].point.index,
+            rest: 0,
+            author: authors[place],
+        });
+        let fate = tokenizer.brackets.fates.get(place).copied().flatten();
+        // The `!` of an image start that is a group is text.
+        if fate == Some(Fate::Formed(LabelKind::Group)) && start.kind == LabelKind::Image {
+            shriek(&mut tokenizer.events, start);
+        }
+        fates.push(fate);
+    }
+    // What the text holds of each group and each tail that starts or
+    // ends in other text, the innermost last.
+    let mut parts = vec![];
+    if let Some(floor) = tokenizer.brackets.floor {
+        let after = tokenizer.labels.ends.last().map(|(_, after)| *after);
+        parts.push(Part {
+            from: after.unwrap_or(citation::whole(0)),
+            to: tokenizer.events.len(),
+            head: Head::Before {
+                held: floor.held(after.is_some()),
+            },
+            foot: Foot::After,
+        });
+    }
+    // The events that enter the node of each start that text after this
+    // one closes: what is inserted where one is goes around it.
+    let mut enters = vec![];
+    for (start, fate) in starts.iter().zip(&fates) {
+        let bytes = tokenizer.parse_state.bytes;
+        let head = match fate {
+            Some(Fate::Formed(LabelKind::Group)) => Head::Group(start.start.0),
+            Some(Fate::Formed(LabelKind::Tail { suffix, .. })) => {
+                match citation::author(&tokenizer.events, bytes, start.start.0) {
+                    Some(key) => {
+                        if *suffix {
+                            suffix_marker(&mut tokenizer.events, start.start.0);
+                        }
+                        Head::Tail(key, *suffix)
+                    }
+                    None => Head::Group(start.start.0),
+                }
+            }
+            Some(Fate::Formed(_)) => {
+                enters.push(start.start.0);
+                continue;
+            }
+            _ => continue,
+        };
+        enters.push(match head {
+            Head::Tail(key, _) => key,
+            _ => start.start.0,
+        });
+        parts.push(Part {
+            from: citation::whole(start.start.1 + 1),
+            to: tokenizer.events.len(),
+            head,
+            foot: Foot::After,
+        });
+    }
+    tokenizer.labels.ends.clear();
+    // Inject labels.
+    let dropped = settle(tokenizer, &mut labels, &parts);
+    insert_labels(tokenizer, &labels, &enters);
+    // The node of a start ends where the text does, around the nodes of
+    // the starts after it: the innermost first, and what the text is in
+    // last. A start that is text is marked so after those: what a
+    // citation enters or exits where the start is, is before it.
+    let end = tokenizer.events.len();
+    let mut texts = vec![];
+    let mut far = parts.iter().rev();
+    for (start, fate) in starts.iter().zip(&fates).rev() {
+        match fate {
+            Some(Fate::Formed(LabelKind::Group | LabelKind::Tail { .. })) => {
+                if let Some(part) = far.next() {
+                    citation::insert(tokenizer, part, &labels, &enters);
+                }
+            }
+            Some(Fate::Formed(kind)) => {
+                let point = tokenizer.events[end - 1].point.clone();
+                enter_label(tokenizer, *kind, start.start, true);
+                tokenizer.map.add(
+                    end,
+                    0,
+                    vec![
+                        bare(Kind::Exit, Name::LabelText, &point),
+                        bare(Kind::Exit, Name::Label, &point),
+                        bare(Kind::Exit, node_of(*kind), &point),
+                    ],
+                );
+                tokenizer.halves.1 += 3;
+            }
+            Some(Fate::Shut(name)) => texts.push((start, *name)),
+            None => texts.push((start, Name::MarkerUnclosed)),
+        }
+    }
+    if let Some(part) = far.next() {
+        citation::insert(tokenizer, part, &labels, &enters);
+    }
+    for (start, name) in texts {
+        mark_as_text(tokenizer, start, name);
+    }
     for start in &dropped {
         mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen);
-    }
-    // Handle loose starts: one that no `]` followed is unclosed, and what
-    // one that a `]` followed is was recorded at that `]`.
-    for start in tokenizer.labels.starts.split_off(0) {
-        // A `]` in text after this one could close it.
-        tokenizer.ends.offers |= SpanEnds::LABEL;
-        mark_as_text(tokenizer, &start, Name::MarkerUnclosed);
     }
     for (start, name) in tokenizer.labels.loose.split_off(0) {
         mark_as_text(tokenizer, &start, name);
@@ -1043,17 +1300,109 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     None
 }
 
+/// Tell what each stretch of the text holds, between the `]` that closed
+/// starts of text before it and the starts that it leaves open, and how
+/// much whitespace it ends with.
+fn tell(tokenizer: &mut Tokenizer) {
+    let mut list = Vec::new();
+    let mut from = citation::whole(0);
+    for (end, after) in &tokenizer.labels.ends {
+        list.push(stretch(tokenizer, from, *end).0);
+        from = *after;
+    }
+    let own = tokenizer.labels.starts.iter();
+    for start in own.filter(|start| start.outer.is_none()) {
+        list.push(stretch(tokenizer, from, start.start.0).0);
+        from = citation::whole(start.start.1 + 1);
+    }
+    let (scan, rest) = stretch(tokenizer, from, tokenizer.events.len());
+    list.push(scan);
+    tokenizer.brackets.spans = list;
+    tokenizer.brackets.rest = rest;
+}
+
+/// The key right before each start of the text that is open, where it
+/// could be the tail of that key: a link start with no `^` after it.
+fn authors(tokenizer: &Tokenizer) -> Vec<Option<Author>> {
+    let bytes = tokenizer.parse_state.bytes;
+    let events = &tokenizer.events;
+    let mut list = Vec::new();
+    // Where the stretch that each start is in starts, and whether that
+    // is where a bracket of the text does.
+    let mut from = match tokenizer.labels.ends.last() {
+        Some((_, after)) => (*after, false),
+        None => (citation::whole(0), false),
+    };
+    let own = tokenizer.labels.starts.iter();
+    for start in own.filter(|start| start.outer.is_none()) {
+        let key = Some(start)
+            .filter(|start| {
+                start.kind == LabelKind::Link
+                    && bytes.get(events[start.start.1].point.index) != Some(&b'^')
+            })
+            .and_then(|start| citation::author(events, bytes, start.start.0));
+        list.push(key.map(|key| {
+            let sections = citation::sections(
+                events,
+                bytes,
+                (&tokenizer.labels.pairs, &tokenizer.labels.shut),
+                from.0,
+                start.start.0,
+            );
+            let first = sections.last().and_then(|section| section.key) == Some(key);
+            match (first, sections.len() > 1 || from.1) {
+                (false, _) => Author::Rest,
+                (true, true) => Author::First,
+                (true, false) => Author::Open,
+            }
+        }));
+        from = (citation::whole(start.start.1 + 1), true);
+    }
+    list
+}
+
 /// Settle citation tails, from the outside in: a tail whose key is the
-/// referent of a group around it is what it is without the key.
+/// referent of a group around it is what it is without the key. `parts`
+/// are what the text holds of the groups and tails that start or end in
+/// other text, which are around those of the text.
 /// Returns the starts and ends of tails that are then brackets as text,
 /// which are taken out of `labels`.
-fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>) -> Vec<LabelStart> {
+fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>, parts: &[Part]) -> Vec<LabelStart> {
+    let events = &tokenizer.events;
+    let bytes = tokenizer.parse_state.bytes;
+    let shut = &tokenizer.labels.shut;
     let mut referents = BTreeSet::new();
+    // The first key of each section, from `from` to the event at `to`:
+    // a section that goes on from text before this one, where it has
+    // its key (`held`), has none of this text.
+    let cited = |pairs: &[Label], (from, held): (Cursor, bool), to: usize| {
+        citation::sections(events, bytes, (pairs, shut), from, to)
+            .into_iter()
+            .skip(usize::from(held))
+            .filter_map(|section| section.key)
+            .collect::<Vec<usize>>()
+    };
+    for part in parts {
+        let held = matches!(part.head, Head::Before { held: true });
+        referents.extend(cited(labels, (part.from, held), part.to));
+    }
+    for label in labels.iter() {
+        if let (Some(outer), LabelKind::Group | LabelKind::Tail { .. }) = (label.outer, label.kind)
+        {
+            referents.extend(cited(labels, outer, label.end.0));
+        }
+    }
     let mut dropped = vec![];
     let mut index = labels.len();
     while index > 0 {
         index -= 1;
-        if let LabelKind::Tail { author, fallback } = labels[index].kind {
+        if labels[index].outer.is_some() {
+            continue;
+        }
+        if let LabelKind::Tail {
+            author, fallback, ..
+        } = labels[index].kind
+        {
             if referents.contains(&author) {
                 labels[index].kind = match fallback {
                     Fallback::Link => LabelKind::Link,
@@ -1065,6 +1414,7 @@ fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>) -> Vec<LabelStart> {
                                 kind: LabelKind::Link,
                                 start: range,
                                 inactive: false,
+                                outer: None,
                             });
                         }
                         continue;
@@ -1076,154 +1426,193 @@ fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>) -> Vec<LabelStart> {
             labels[index].kind,
             LabelKind::Group | LabelKind::Tail { .. }
         ) {
-            let sections = citation::sections(
-                &tokenizer.events,
-                tokenizer.parse_state.bytes,
+            referents.extend(cited(
                 &labels[..index],
-                &tokenizer.labels.shut,
-                labels[index].start.1,
+                (citation::whole(labels[index].start.1 + 1), false),
                 labels[index].end.0,
-            );
-            referents.extend(sections.iter().filter_map(|section| section.key));
+            ));
         }
     }
     dropped
 }
 
+/// The name of the node of a label of `kind`.
+fn node_of(kind: LabelKind) -> Name {
+    match kind {
+        LabelKind::Footnote => Name::FootnoteCall,
+        LabelKind::Note => Name::Note,
+        LabelKind::Image => Name::Image,
+        LabelKind::Span => Name::Span,
+        _ => Name::Link,
+    }
+}
+
+/// An event with no bytes at `point`.
+fn bare(kind: Kind, name: Name, point: &Point) -> Event {
+    Event {
+        kind,
+        name,
+        point: point.clone(),
+        link: None,
+    }
+}
+
+/// Enter the node of a label of `kind` at its start `start`, and its
+/// label, and then its text, when it holds some (`holds`) or its caret is
+/// text. Tells whether the text is entered.
+fn enter_label(
+    tokenizer: &mut Tokenizer,
+    kind: LabelKind,
+    start: (usize, usize),
+    holds: bool,
+) -> bool {
+    // If this is a fine link or span, which starts with a footnote start
+    // that did not match, we need to inject the caret as text, where it
+    // may be attention.
+    let mut caret = vec![];
+    let start_name = tokenizer.events[start.0].name;
+    let span = kind == LabelKind::Span;
+
+    // A bracketed span from an image start leaves its `!` as text before
+    // it.
+    if span && start_name == Name::LabelImage {
+        let mark = vec![
+            bare(
+                Kind::Enter,
+                Name::MarkerLiteral,
+                &tokenizer.events[start.0].point,
+            ),
+            bare(
+                Kind::Exit,
+                Name::MarkerLiteral,
+                &tokenizer.events[start.0 + 2].point,
+            ),
+        ];
+        tokenizer.events[start.0].name = Name::LabelLink;
+        tokenizer.events[start.1].name = Name::LabelLink;
+        tokenizer.events[start.0].point = tokenizer.events[start.0 + 3].point.clone();
+        // Remove the `!`: Enter:LabelImageMarker, Exit:LabelImageMarker.
+        tokenizer.map.add(start.0 + 1, 2, vec![]);
+        tokenizer.map.add(start.0, 0, mark);
+    }
+
+    if kind == LabelKind::UndefinedFootnote || (span && start_name == Name::FootnoteCallLabel) {
+        // Add caret.
+        // Enter:GfmFootnoteCallMarker.
+        caret.push(bare(
+            Kind::Enter,
+            Name::AttentionSequence,
+            &tokenizer.events[start.1 - 2].point,
+        ));
+        // Exit:GfmFootnoteCallMarker.
+        caret.push(bare(
+            Kind::Exit,
+            Name::AttentionSequence,
+            &tokenizer.events[start.1 - 1].point,
+        ));
+        // Change and move label end.
+        tokenizer.events[start.0].name = Name::LabelLink;
+        tokenizer.events[start.1].name = Name::LabelLink;
+        tokenizer.events[start.1].point = caret[0].point.clone();
+        // Remove the caret.
+        // Enter:GfmFootnoteCallMarker, Exit:GfmFootnoteCallMarker.
+        tokenizer.map.add(start.1 - 2, 2, vec![]);
+    }
+
+    // Insert a group enter and label enter.
+    let point = tokenizer.events[start.0].point.clone();
+    tokenizer.map.add(
+        start.0,
+        0,
+        vec![
+            bare(Kind::Enter, node_of(kind), &point),
+            bare(Kind::Enter, Name::Label, &point),
+        ],
+    );
+
+    // Empty events not allowed.
+    // Though: if this was what looked like a footnote, but didn’t match,
+    // it’s a link instead, and we need to inject the `^`.
+    // The caret is the text's first, before its exit even when nothing
+    // else is in it.
+    let text = holds || !caret.is_empty();
+    if text {
+        let mut enter = vec![bare(
+            Kind::Enter,
+            Name::LabelText,
+            &tokenizer.events[start.1].point,
+        )];
+        enter.append(&mut caret);
+        tokenizer.map.add_before(start.1 + 1, 0, enter);
+    }
+    text
+}
+
 /// Inject links/images/footnotes.
-fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label]) {
+fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label], enters: &[usize]) {
     // Add grouping events.
-    let mut index = 0;
-    while index < labels.len() {
-        let label = &labels[index];
-        match label.kind {
-            LabelKind::Group => {
-                citation::insert(tokenizer, label, None, &labels[..index]);
-                index += 1;
-                continue;
+    for (index, label) in labels.iter().enumerate() {
+        let head = match (label.kind, label.outer) {
+            (LabelKind::Group | LabelKind::Tail { .. }, Some((_, held))) => {
+                Some(Head::Before { held })
             }
-            LabelKind::Tail { author, .. } => {
-                citation::insert(tokenizer, label, Some(author), &labels[..index]);
-                index += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let group_name = if label.kind == LabelKind::Footnote {
-            Name::FootnoteCall
-        } else if label.kind == LabelKind::Note {
-            Name::Note
-        } else if label.kind == LabelKind::Image {
-            Name::Image
-        } else if label.kind == LabelKind::Span {
-            Name::Span
-        } else {
-            Name::Link
+            (LabelKind::Group, None) => Some(Head::Group(label.start.0)),
+            (LabelKind::Tail { author, suffix, .. }, None) => Some(Head::Tail(author, suffix)),
+            _ => None,
         };
-
-        // If this is a fine link or span, which starts with a footnote start
-        // that did not match, we need to inject the caret as text, where it
-        // may be attention.
-        let mut caret = vec![];
-        let start_name = tokenizer.events[label.start.0].name;
-        let span = label.kind == LabelKind::Span;
-
-        // A bracketed span from an image start leaves its `!` as text before
-        // it.
-        if span && start_name == Name::LabelImage {
-            let mark = vec![
-                Event {
-                    kind: Kind::Enter,
-                    name: Name::MarkerLiteral,
-                    point: tokenizer.events[label.start.0].point.clone(),
-                    link: None,
-                },
-                Event {
-                    kind: Kind::Exit,
-                    name: Name::MarkerLiteral,
-                    point: tokenizer.events[label.start.0 + 2].point.clone(),
-                    link: None,
-                },
-            ];
-            tokenizer.events[label.start.0].name = Name::LabelLink;
-            tokenizer.events[label.start.1].name = Name::LabelLink;
-            tokenizer.events[label.start.0].point =
-                tokenizer.events[label.start.0 + 3].point.clone();
-            // Remove the `!`: Enter:LabelImageMarker, Exit:LabelImageMarker.
-            tokenizer.map.add(label.start.0 + 1, 2, vec![]);
-            tokenizer.map.add(label.start.0, 0, mark);
+        if let Some(head) = head {
+            if let LabelKind::Tail { suffix: true, .. } = label.kind {
+                if label.outer.is_none() {
+                    suffix_marker(&mut tokenizer.events, label.start.0);
+                }
+                suffix_marker(&mut tokenizer.events, label.end.0);
+            }
+            let part = Part {
+                from: label
+                    .outer
+                    .map_or(citation::whole(label.start.1 + 1), |(from, _)| from),
+                to: label.end.0,
+                head,
+                foot: Foot::Close(label.end.1),
+            };
+            citation::insert(tokenizer, &part, &labels[..index], enters);
+            continue;
         }
+        let group_name = node_of(label.kind);
 
-        if label.kind == LabelKind::UndefinedFootnote
-            || (span && start_name == Name::FootnoteCallLabel)
-        {
-            // Add caret.
-            caret.push(Event {
-                kind: Kind::Enter,
-                name: Name::AttentionSequence,
-                // Enter:GfmFootnoteCallMarker.
-                point: tokenizer.events[label.start.1 - 2].point.clone().clone(),
-                link: None,
-            });
-            caret.push(Event {
-                kind: Kind::Exit,
-                name: Name::AttentionSequence,
-                // Exit:GfmFootnoteCallMarker.
-                point: tokenizer.events[label.start.1 - 1].point.clone(),
-                link: None,
-            });
-            // Change and move label end.
-            tokenizer.events[label.start.0].name = Name::LabelLink;
-            tokenizer.events[label.start.1].name = Name::LabelLink;
-            tokenizer.events[label.start.1].point = caret[0].point.clone();
-            // Remove the caret.
-            // Enter:GfmFootnoteCallMarker, Exit:GfmFootnoteCallMarker.
-            tokenizer.map.add(label.start.1 - 2, 2, vec![]);
-        }
-
-        // Insert a group enter and label enter.
-        tokenizer.map.add(
-            label.start.0,
-            0,
-            vec![
-                Event {
-                    kind: Kind::Enter,
-                    name: group_name,
-                    point: tokenizer.events[label.start.0].point.clone(),
-                    link: None,
-                },
-                Event {
-                    kind: Kind::Enter,
-                    name: Name::Label,
-                    point: tokenizer.events[label.start.0].point.clone(),
-                    link: None,
-                },
-            ],
-        );
-
-        // Empty events not allowed.
-        // Though: if this was what looked like a footnote, but didn’t match,
-        // it’s a link instead, and we need to inject the `^`.
-        // The caret is the text's first, before its exit even when nothing
-        // else is in it.
-        if label.start.1 != label.end.0 || !caret.is_empty() {
-            let mut enter = vec![Event {
-                kind: Kind::Enter,
-                name: Name::LabelText,
-                point: tokenizer.events[label.start.1].point.clone(),
-                link: None,
-            }];
-            enter.append(&mut caret);
-            tokenizer.map.add_before(label.start.1 + 1, 0, enter);
+        let text = if label.outer.is_some() {
+            // The start is in text before this one: the node starts where
+            // this text does, around the nodes that such starts after it
+            // open, which close before it does.
+            let point = tokenizer.events[0].point.clone();
+            tokenizer.map.add_before(
+                0,
+                0,
+                vec![
+                    bare(Kind::Enter, group_name, &point),
+                    bare(Kind::Enter, Name::Label, &point),
+                    bare(Kind::Enter, Name::LabelText, &point),
+                ],
+            );
+            tokenizer.halves.0 += 3;
+            true
+        } else {
+            enter_label(
+                tokenizer,
+                label.kind,
+                label.start,
+                label.start.1 != label.end.0,
+            )
+        };
+        if text {
             tokenizer.map.add(
                 label.end.0,
                 0,
-                vec![Event {
-                    kind: Kind::Exit,
-                    name: Name::LabelText,
-                    point: tokenizer.events[label.end.0].point.clone(),
-                    link: None,
-                }],
+                vec![bare(
+                    Kind::Exit,
+                    Name::LabelText,
+                    &tokenizer.events[label.end.0].point,
+                )],
             );
         }
 
@@ -1231,27 +1620,31 @@ fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label]) {
         tokenizer.map.add(
             label.end.0 + 4,
             0,
-            vec![Event {
-                kind: Kind::Exit,
-                name: Name::Label,
-                point: tokenizer.events[label.end.0 + 3].point.clone(),
-                link: None,
-            }],
+            vec![bare(
+                Kind::Exit,
+                Name::Label,
+                &tokenizer.events[label.end.0 + 3].point,
+            )],
         );
 
         // Insert a group exit.
         tokenizer.map.add(
             label.end.1 + 1,
             0,
-            vec![Event {
-                kind: Kind::Exit,
-                name: group_name,
-                point: tokenizer.events[label.end.1].point.clone(),
-                link: None,
-            }],
+            vec![bare(
+                Kind::Exit,
+                group_name,
+                &tokenizer.events[label.end.1].point,
+            )],
         );
+    }
+}
 
-        index += 1;
+/// The bracket of the label start or the label end that enters at `enter`
+/// is one of a tail whose first section is the suffix of its key.
+fn suffix_marker(events: &mut [Event], enter: usize) {
+    for event in &mut events[enter + 1..=enter + 2] {
+        event.name = Name::CitationSuffixMarker;
     }
 }
 

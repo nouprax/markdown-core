@@ -170,3 +170,34 @@ fn returns() {
     println!("{} of {total} differ:\n{}", failed.len(), failed.join("\n"));
     assert!(failed.is_empty(), "every ending must parse as a line feed");
 }
+
+/// A bracket is a citation group, or the tail of a key, however much it
+/// holds: more than a label does (999 characters, of at most four bytes
+/// each) too.
+#[test]
+fn a_bracket_wider_than_a_label_is_a_group() {
+    let first = |source: &str| {
+        let document = markdown_core::parse(source);
+        let markdown_core::ast::Kind::Document { content, .. } = &document.kind else {
+            panic!("expected a document");
+        };
+        let markdown_core::ast::Kind::Paragraph { content } = &content[0].kind else {
+            panic!("expected a paragraph");
+        };
+        content[0].clone()
+    };
+    for filler in [3990, 4000, 40_000] {
+        let filler = "w ".repeat(filler / 2);
+        for source in [
+            format!("[@a; {filler}@b]\n"),
+            format!("@a [{filler}; @b]\n"),
+        ] {
+            let node = first(&source);
+            let markdown_core::ast::Kind::Cite { citations } = &node.kind else {
+                panic!("expected citations in a bracket of {} bytes", source.len());
+            };
+            assert_eq!(citations.len(), 2);
+            assert_eq!(node.span.end, source.len() - 1);
+        }
+    }
+}

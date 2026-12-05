@@ -814,6 +814,14 @@ const PIECES: &[&str] = &[
     "~",
     "`",
     "[id]",
+    "[",
+    "]",
+    "](u)",
+    "][id]",
+    "]{.c}",
+    "^[",
+    "![",
+    " www.ex.am ",
     "[t](u \"",
     "\" ",
     "\")",
@@ -825,6 +833,11 @@ const PIECES: &[&str] = &[
     "![[embed.png]]",
     "[^fn]",
     "\n\n[^fn]: note text\n\n",
+    "@k",
+    ";",
+    " @b; ",
+    "[@a ",
+    "@k [",
     "$x+1$",
     "$$\na=b\n$$\n",
     "%%comment%%",
@@ -1064,17 +1077,28 @@ fn seeded_random_edit_sessions_with_shrinker() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100);
+    // The first seed: a stretch of seeds is run again from there.
+    let first_seed: u64 = env::var("FUZZ_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
 
+    // Lines that hold more than a label does, with brackets around it.
+    let far = words(900);
+    let link = format!("[a {far}b](u) c\n");
+    let note = format!("*x ^[n {far}www.ex.am d] e* [f\n");
     let starters = [
         "",
         "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n",
         "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
         "Line 1\r\nLine 2\r\n\r\n猫🦀 text",
         &"word ".repeat(300),
+        &link,
+        &note,
         "| a | b | c | d | e | f | g |\n|-|-|-|-|-|-|-|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |\n> | h | i | j |\n> |:-|-|-:|\n> | 8 | 9 | 0 |\n",
     ];
 
-    for seed in 1..=seed_count {
+    for seed in first_seed..first_seed + seed_count {
         let mut rand_state = XorState::new((seed << 17) ^ 0x517C_C1B7_2722_0A95);
         let init = starters[(seed as usize) % starters.len()];
         let mut shadow = String::from(init);
@@ -2954,4 +2978,568 @@ fn runs_of_markers_pair_across_the_pieces_of_a_paragraph() {
         ),
     ];
     check_traces(cases);
+}
+
+/// Words with no markers, `count` of them: a line of them is cut where
+/// its words tell, and holds more than a label does when `count` is
+/// `900`.
+fn words(count: usize) -> String {
+    (0..count)
+        .map(|at| format!("w{} ", at * 7919 % 1000))
+        .collect()
+}
+
+/// A text, the places of its bytes to take out and put back, and the
+/// edits of it: from where, to where, and the text to put there.
+type Marked<'a> = (String, Vec<usize>, Vec<(usize, usize, &'a str)>);
+
+/// Each text of `cases` reads as the oracle reads it, in lines and in
+/// short pieces: as it is, with each of its bytes at `marks` taken out
+/// and put back in turn, and after each of its edits.
+fn check_marks(cases: &[Marked<'_>]) {
+    for (source, marks, edits) in cases {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(source));
+            checks::check_nodes(source, &snapshot);
+            checks::check_tokens(source, &snapshot);
+            let mut steps: Vec<FuzzStep> = vec![];
+            for at in marks {
+                steps.push(FuzzStep::Lone(Edit::delete(*at, *at + 1)));
+                steps.push(FuzzStep::Lone(Edit::insert(*at, &source[*at..=*at])));
+            }
+            for (start, end, text) in edits {
+                steps.push(FuzzStep::Lone(Edit::replace(*start, *end, *text)));
+            }
+            check_trace(source, &steps, short).unwrap_or_else(|(step, what)| {
+                let what: String = what.chars().take(400).collect();
+                panic!("{:.40} step {step}: {what}", source)
+            });
+        }
+    }
+}
+
+/// Brackets pair across the pieces of a paragraph, each piece read
+/// alone: a label start and a `]` more than a label apart make a link,
+/// an image, a span or an inline note, as the text after the `]` tells,
+/// and nothing that a label names. The runs of attention markers pair in
+/// the node of the label they are in, a link in the label leaves its
+/// start no link, and a link with no brackets is none after a start that
+/// is open.
+#[test]
+fn brackets_pair_across_the_pieces_of_a_paragraph() {
+    let far = words(900);
+    let lines: String = (0..220)
+        .map(|at| format!("some words in line {at}\n"))
+        .collect();
+    let end = |head: &str| head.len() + far.len();
+    let cases = vec![
+        // A link, whose resource the text after the `]` holds.
+        (
+            format!("[a {far}b](http://x.z \"t\") c\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2, end("[a ") + 14],
+            vec![(1, 1, "[x](v) "), (1, 8, ""), (1, 1, "*"), (0, 2, "[")],
+        ),
+        // One over lines.
+        (
+            format!("x [a\n{lines}b](u) *c\n{lines}d* e\n"),
+            vec![2, 5 + lines.len() + 1, 5 + lines.len() + 7],
+            vec![(40, 40, "]"), (40, 41, ""), (40, 40, "[")],
+        ),
+        // Runs pair in the label, and around it.
+        (
+            format!("*a [b {far}c* d](u) e*\n"),
+            vec![0, 3, end("*a [b ") + 1, end("*a [b ") + 4],
+            vec![],
+        ),
+        (
+            format!("[a {far}*b {far}c](u) d* e\n"),
+            vec![0, end("[a "), 2 * end("[a ") + 1],
+            vec![],
+        ),
+        // An image with dimensions, a span, an inline note.
+        (
+            format!("![alt {far}|100x200](src) c\n"),
+            vec![0, 1, end("![alt "), end("![alt ") + 8],
+            vec![],
+        ),
+        (
+            format!("[a {far}b]{{.cls}} c\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2],
+            vec![],
+        ),
+        (
+            format!("^[note {far}end] after\n"),
+            vec![0, 1, end("^[note ") + 3],
+            vec![],
+        ),
+        // A full reference, and what a label alone would name.
+        (
+            format!("[a {far}b][ref] c\n\n[ref]: /url\n"),
+            vec![0, end("[a ") + 1, end("[a ") + 2],
+            vec![],
+        ),
+        (
+            format!("[a {far}b] c [^n {far}d](u) e\n"),
+            vec![0, end("[a ") + 1],
+            vec![],
+        ),
+        // A link in the label, and a label in a label.
+        (
+            format!("[a [b](c) {far}d](e) f\n"),
+            vec![0, 3, 5, end("[a [b](c) ") + 1],
+            vec![],
+        ),
+        (
+            format!("[a {far}[b {far}c](u) {far}d](v) e\n"),
+            vec![0, end("[a "), 2 * end("[a ") + 1, 3 * end("[a ") + 8],
+            vec![],
+        ),
+        (
+            format!("a {far}] b {far}[c {far}d](u) e] f\n"),
+            vec![end("a "), 2 * end("a ") + 2, 3 * end("a ") + 4],
+            vec![],
+        ),
+        // A link with no brackets is none in a label that is open.
+        (
+            format!("[a {far}www.example.com b\n{far}http://x.z c\n"),
+            vec![0],
+            vec![(end("[a ") + 18, end("[a ") + 18, "]"), (0, 1, "^[")],
+        ),
+        // A start and a `]` that come to be a label apart, and less.
+        (
+            format!("[a {}b](u) c\n", words(500)),
+            vec![0],
+            vec![
+                (3, 3, "more words "),
+                (3, 3, &far),
+                (3, 3 + far.len(), ""),
+                (3, 14, ""),
+            ],
+        ),
+    ];
+    check_marks(&cases);
+}
+
+/// A bracket is a group of citations, or the tail of a key, whatever it
+/// holds and however much: what is between its start and its `]` tells
+/// with none of it read again, and each `;` and each key of it that comes
+/// or goes tells anew.
+#[test]
+fn citations_pair_across_the_pieces_of_a_paragraph() {
+    let far = words(900);
+    let end = |head: &str| head.len() + far.len();
+    let cases = vec![
+        // A group, whose keys are far from each other and from its ends.
+        (
+            format!("x [see @a, p. 1 {far}; {far}@b and {far}] y\n"),
+            vec![
+                2,
+                end("x [see @a, p. 1 "),
+                2 * far.len() + 18,
+                3 * far.len() + 25,
+            ],
+            vec![(7, 8, ""), (7, 7, "@"), (2, 3, ""), (2, 2, "![")],
+        ),
+        // A section with no key leaves it brackets, and a tail.
+        (
+            format!("[@a; {far}no key {far}; @c]\n"),
+            vec![0, 3, 2 * far.len() + 12],
+            vec![],
+        ),
+        (
+            format!("x @a [p. 1 {far}; {far}@b] y\n"),
+            vec![2, 5, end("x @a [p. 1 "), 2 * far.len() + 15],
+            vec![(2, 2, "["), (2, 3, "")],
+        ),
+        // Brackets in a group are held in it, as they are closed or not.
+        (
+            format!("[@a [b; {far}c](u) {far}; see [x; {far}y] @b {far}] z\n"),
+            vec![0, 4, end("[@a [b; ") + 1],
+            vec![],
+        ),
+        (
+            format!("[@a; [@b {far}; @c]; {far}@d]\n"),
+            vec![0, 5, end("[@a; [@b ")],
+            vec![],
+        ),
+        // An inline note holds more than spaces and tabs.
+        (
+            format!("a ^[ {far}] b ^[ \t ] c\n"),
+            vec![2, 3],
+            vec![(5, 5 + far.len(), ""), (5, 5, "x")],
+        ),
+    ];
+    check_marks(&cases);
+}
+
+/// A `www.` that the whitespace after it ends in a piece is a link, as
+/// the word that the next piece starts with is the text after it.
+#[test]
+fn a_bare_link_ends_where_a_piece_ends() {
+    for source in ["a www. x.am b\n", "x[i](u) 1  www. x.am **\n"] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A scan that the end of a line stops is asked of the text after it as
+/// the line was read: in the label that is open before it, where a bare
+/// link is none and leaves the opener of raw text one.
+#[test]
+fn a_scan_is_asked_in_the_brackets_around_it() {
+    for source in ["d[\nwww.`\n`", "d[\nwww.x$$\n|$$\n", "d[\nwww.x%%\n|%%\n"] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A title that the text after its tile closes forms in the pass that
+/// reads a tile before it line by line again: raw text opens in that one.
+#[test]
+fn a_scan_settles_while_a_tile_is_read_apart() {
+    let steps = [FuzzStep::Lone(Edit::replace(23, 24, "[t](u \""))];
+    if let Err((_, detail)) = check_trace("word r[%% o]rd word word w\")rd ", &steps, true) {
+        panic!("{detail}");
+    }
+}
+
+/// Brackets that chain, each start a label or less before a `]` in a
+/// piece after it, are each read in their own piece, which is told what
+/// is open before it, however the text was cut when it was read first.
+#[test]
+fn brackets_that_chain_are_read_in_their_pieces() {
+    let steps = [FuzzStep::Lone(Edit::replace(2, 7, "<![CDATA["))];
+    if let Err((_, detail)) = check_trace(": ord wod w][  f\n]\n)", &steps, true) {
+        panic!("{detail}");
+    }
+}
+
+/// An identifier line is content with a lax line after it: where a tile
+/// ends between the two, the containers of the identifier line stay open,
+/// and the lax line is read as what interrupts that content, or goes on
+/// with it.
+#[test]
+fn a_lax_line_is_read_after_an_identifier_line() {
+    for source in [
+        ">#d#\nh|||\n>-|-|-\n>x\n",
+        ">#d#\nh|||\n>-|-|-\n",
+        ">#d#\nh\n>x\n",
+        ">#d#\n>h|||\n>-|-|-\n",
+        ">#d#\n# h\n",
+        ">#d#\n- h\n>x\n",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A start that is text where the suffix of a citation starts, in a
+/// piece before the one of its `]`, is in that suffix: a bracket right
+/// after the first key of a section of a group around it is no tail.
+#[test]
+fn a_start_that_is_text_is_in_the_suffix_it_starts() {
+    let far = words(400);
+    for source in [
+        format!("[a @k [6 {far}w]] c\n"),
+        format!("[a @k [6 {far}w]; @b] c\n"),
+        format!("[a @k [6 {far}w] {far}] c\n"),
+        format!("[@k [6 {far}w]] c\n"),
+        format!("@i [a @k [6 {far}w]] c\n"),
+        format!("[a {far} @k [6 {far}w]]>89 b](u) c\n"),
+        "`Term\n[@a [x] Def\nng]]=|<\r\nDAT](u) c\n".to_string(),
+    ] {
+        for short in [true, false] {
+            let snapshot = open(&source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(&source),
+                "{:.40} {short}",
+                source
+            );
+        }
+    }
+}
+
+/// A piece that was told of a bracket around it, whose text turns to
+/// raw text that holds none of the bracket, is told so: the key of a
+/// group, a start that a `]` far after it closed, in a code span that
+/// an edit opens before them.
+#[test]
+fn a_piece_that_turns_raw_is_told_no_bracket() {
+    let far = words(300);
+    for source in [
+        format!("[a w2 {far} @k [3 {far} w` {far} w3]] c\n"),
+        format!("[a w2 {far} @k {far} w` {far} w3] c\n"),
+        format!("[a w2 {far} @k w` {far} w3] c\n"),
+        format!("[a w2 {far} [3 {far} w` {far} w3](u)](v) c\n"),
+    ] {
+        for short in [true, false] {
+            let steps = [
+                FuzzStep::Lone(Edit::insert(5, "`")),
+                FuzzStep::Lone(Edit::delete(5, 6)),
+            ];
+            check_trace(&source, &steps, short).unwrap_or_else(|(step, what)| {
+                let what: String = what.chars().take(400).collect();
+                panic!("{:.40} step {step}: {what}", source)
+            });
+        }
+    }
+}
+
+/// A section of citations that ends with the piece before its key
+/// holds what is before the whitespace that the piece ends with: a
+/// space after a backslash is of it, and the spaces before a line
+/// ending are not.
+#[test]
+fn a_section_ends_before_the_whitespace_of_its_piece() {
+    let far = words(300);
+    for source in [
+        "[ [W. \n@k]]".to_string(),
+        "[ [W.  \n@k]]".to_string(),
+        "[ [W.\\\n@k]]".to_string(),
+        "[ [W.\\   \n@k]]".to_string(),
+        "[ [W.\\ \n@k]]".to_string(),
+        "[ [W. \\ \n@k]]".to_string(),
+        "[ [W. \\\t\n@k]]".to_string(),
+        format!("[{far}W\\  @k]"),
+        format!("[{far}W  @k]"),
+        format!("[{far}W \n@k]"),
+        format!("[{far}W\t \n@k; {far} \n ; @b {far} \n ]"),
+    ] {
+        for short in [true, false] {
+            let snapshot = open(&source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(&source),
+                "{:.40} {short}",
+                source
+            );
+        }
+    }
+}
+
+/// A link with no brackets is none in a label that is open: after a
+/// `]` of its text that closes a start of the text before, the start
+/// below that one tells.
+#[test]
+fn a_bare_link_is_told_the_start_that_a_close_leaves_open() {
+    for source in [
+        "[@a ^[w\nlia] www.ex.am x",
+        "[^[w\nlia] www.ex.am x",
+        "[@a [w\nlia] www.ex.am x",
+        "^[a [w\nlia] www.ex.am x",
+        "[a [b [w\nlia] c] www.ex.am x",
+        "[@a\nlia www.ex.am x",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A key after the first of its section has its tail: where the first
+/// is in a piece before, the piece of the tail is told so.
+#[test]
+fn a_tail_in_a_section_that_has_its_key_is_a_tail() {
+    for source in [
+        "x [@a\n@k [a]]\n",
+        "x [@a u\n@k [%a]]\n",
+        "[b @a\n@k [a]; @c]\n",
+        "[b @a\nc @k [a]]\n",
+        "[b @a\n@k [a]\nc]\n",
+        "[b\n@k [a]\nc]\n",
+        "[b\n@k [a]]\n",
+        "[b @a;\n@k [a]]\n",
+        "@i [b @a\n@k [a]]\n",
+        "@i [b\n@k [a]]\n",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A tile that united lines, for a `]` whose attributes go on in the
+/// line after, is told that a `]` before it closed the start: its lines
+/// are read alone again, and are tiles of their own with no such scan.
+#[test]
+fn a_tile_told_no_start_unites_its_lines_no_more() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(15, 20, "^[")),
+        FuzzStep::Lone(Edit::replace(16, 16, "]")),
+        FuzzStep::Lone(Edit::replace(85, 85, "![[embed.png]]")),
+        FuzzStep::Lone(Edit::replace(85, 90, "]{.c}")),
+        FuzzStep::Lone(Edit::replace(65, 75, "- ")),
+        FuzzStep::Lone(Edit::replace(11, 14, "$$")),
+        FuzzStep::Dual(
+            Edit::replace(3, 6, "- > ```\n"),
+            Edit::replace(81, 84, "=="),
+        ),
+        FuzzStep::Dual(
+            Edit::replace(15, 18, "~"),
+            Edit::replace(83, 86, "> [!note] Callout\n"),
+        ),
+        FuzzStep::Dual(
+            Edit::replace(54, 54, "]"),
+            Edit::replace(65, 71, "[[Wiki|Alias]]"),
+        ),
+    ];
+    if let Err((_, detail)) = check_trace(&"word ".repeat(300), &steps, true) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
+}
+
+/// A line with a `]` that was told a start before it, which an edit
+/// takes away, is told so before what it scanned for after the `]`
+/// ties it to the lines after it.
+#[test]
+fn a_line_is_told_no_start_before_its_scan_ties_it() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(1734, 1738, "![[embed.png]]")),
+        FuzzStep::Lone(Edit::replace(3704, 3707, "\n\n[^fn]: note text\n\n")),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            50,
+            "e\u{301}ATA[: ~猫inner\n::[t](++u \"\n1. [~~ki|Alias]~~",
+        )),
+        FuzzStep::Dual(
+            Edit::replace(25, 25, "\r\n"),
+            Edit::replace(40, 41, "][id]"),
+        ),
+        FuzzStep::Lone(Edit::replace(28, 31, "^")),
+        FuzzStep::Lone(Edit::replace(17, 22, "::: box\ninner\n:::\n")),
+        FuzzStep::Dual(
+            Edit::replace(4, 7, "#id#\n"),
+            Edit::replace(43, 46, ":::box\ninner\n:::\n"),
+        ),
+    ];
+    let source = format!("[a {}b](u) c\n", words(900));
+    if let Err((_, detail)) = check_trace(&source, &steps, false) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
+}
+
+/// A key has its tail past the spaces of a hard break and its line
+/// ending: the line of the key offers it to the line after.
+#[test]
+fn a_key_before_a_hard_break_has_its_tail() {
+    for source in [
+        "@a  \n[x] ",
+        "'-[@a  \n[x] ",
+        "@a   \n [x; @b] c",
+        "@a\\\n[x]",
+        "@a  \n\n[x]",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// A line that ends with a key offers it to a bracket that starts the
+/// line after, whatever the line was told of the bracket around the
+/// key: the lines are tied as they are when each is read first.
+#[test]
+fn a_key_is_offered_in_a_bracket_that_is_told() {
+    for short in [true, false] {
+        let steps = [FuzzStep::Lone(Edit::replace(22, 23, "[t](u \""))];
+        let source = "[`[@a \n[^ ]]a](u) t\" \nx\n";
+        if let Err((_, detail)) = check_trace(source, &steps, short) {
+            let detail: String = detail.chars().take(400).collect();
+            panic!("{detail}");
+        }
+    }
+}
+
+/// A section that holds nothing in the piece it starts in ends where
+/// it starts: the citation of a key whose tail has its `]` in the line
+/// after ends where the bracket opens.
+#[test]
+fn a_section_that_holds_none_ends_where_it_starts() {
+    for source in [
+        "@k [\n]",
+        "@k [ \n ]",
+        "x @k [\n] x",
+        "@k [;\n]",
+        "[@a; \n]",
+        "[@a; \n; ]",
+        "[ \n @a]",
+        "[x; \n@a]",
+    ] {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?} {short}"
+            );
+        }
+    }
+}
+
+/// The brackets of the lines are paired once what each line scans for
+/// is settled: a `[` in raw text that the lines after close is no start
+/// that a `]` after it is told.
+#[test]
+fn brackets_pair_after_raw_text_is_settled() {
+    let steps = [
+        FuzzStep::Dual(
+            Edit::replace(229, 232, "{.cls # anchor}"),
+            Edit::replace(833, 836, "][id]"),
+        ),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            106,
+            "\n![*\n[!~~~\n| b || d \\| e | f |\n::: box\ninner\n:::\ne#id#\n[Wiki|A==; ias]]a=b\n$$~~t](\" \nd\"[x\r)p[x] g\\\"]]",
+        )),
+        FuzzStep::Lone(Edit::replace(1, 2, "[x] ")),
+        FuzzStep::Dual(
+            Edit::replace(32, 35, "<![CDATA["),
+            Edit::replace(59, 62, "::: box\ninner\n:::\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(66, 71, "]]>")),
+        FuzzStep::Lone(Edit::replace(3, 7, "*")),
+        FuzzStep::Lone(Edit::replace(2, 5, "```\n\n")),
+        FuzzStep::Lone(Edit::replace(11, 13, "> ")),
+    ];
+    if let Err((_, detail)) = check_trace(&"word ".repeat(300), &steps, true) {
+        let detail: String = detail.chars().take(400).collect();
+        panic!("{detail}");
+    }
 }

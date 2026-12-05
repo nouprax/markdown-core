@@ -268,11 +268,18 @@ struct Place {
     start_point: Point,
     /// The (shifted) point where the run ends.
     end_point: Point,
+    /// Where the node of the run starts, when a run of text before this
+    /// one opens it, and where it ends, when a run of text after closes
+    /// it: in the innermost node of a label that goes on from the text
+    /// before, or into the text after, which the run is in.
+    lead: usize,
+    tail: usize,
 }
 
 /// A run of markers as what pairs runs sees it: what it is, and none of
 /// where.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Lot {
     /// The marker of the run.
     pub marker: u8,
@@ -280,7 +287,15 @@ pub(crate) struct Lot {
     /// innermost of those starts (`NONE` in none), so that one attention
     /// doesn’t start in say, one link, and end in another: events nest, so
     /// the innermost decides all of them.
+    ///
+    /// For a run that runs of other text could pair with (`top`), as the
+    /// text tells of it, this is which of the nodes that go on from the
+    /// text before, or into the text after, the run is in
+    /// ([`Lot::entered`], [`Lot::opened`]).
     pub stack: usize,
+    /// Whether the run is in no construct that starts and ends in its
+    /// text: runs of other text could pair with it.
+    pub top: bool,
     /// Whitespace seen in text before this run; a word body cannot pair
     /// across whitespace.
     pub spaces: usize,
@@ -298,6 +313,39 @@ pub(crate) struct Lot {
 }
 
 impl Lot {
+    /// Where a run is that is in the nodes of labels which go on from the
+    /// text before, after `closed` of them ended: in the innermost of
+    /// those left, or in none.
+    pub(crate) fn entered(closed: usize) -> usize {
+        closed
+    }
+
+    /// Where a run is that is in the node of the label that the text
+    /// leaves open, the one at `place` among those.
+    pub(crate) fn opened(place: usize) -> usize {
+        NONE - 1 - place
+    }
+
+    /// Which of the labels that its text leaves open the run is in the
+    /// node of, when it is in one.
+    pub(crate) fn within(&self) -> Option<usize> {
+        (NONE - 1)
+            .checked_sub(self.stack)
+            .filter(|place| *place < NONE / 2)
+    }
+
+    /// The run as one of the runs of the lines of a paragraph: the text
+    /// of the paragraph has `spaces` whitespace before the text of the
+    /// run, which is in the node `node` of a label, of those that start
+    /// in one text and end in another.
+    pub(crate) fn placed(self, spaces: usize, node: Option<usize>) -> Self {
+        Self {
+            spaces: self.spaces + spaces,
+            stack: node.unwrap_or(NONE),
+            ..self
+        }
+    }
+
     /// What the run can pair into.
     fn rule(&self) -> Rule {
         Rule::of(self.marker, self.run)
@@ -428,7 +476,7 @@ pub(crate) fn pair(lots: &mut [Lot]) -> (Vec<Pair>, SpanEnds) {
             let open = openers[depth];
             // A run that opens here and could close would close what text
             // before this one opened, so it is a loose end of the text too.
-            if lots[open].close && lots[open].stack == NONE {
+            if lots[open].close && lots[open].top {
                 ends.shows |= SpanEnds::attention(lots[open].marker);
             }
             // Number of markers to use from each run.
@@ -458,7 +506,7 @@ pub(crate) fn pair(lots: &mut [Lot]) -> (Vec<Pair>, SpanEnds) {
     // text after it could close what it opens, and text before it could
     // have opened what it closes.
     for lot in lots.iter() {
-        if lot.size > 0 && lot.stack == NONE && lot.live {
+        if lot.size > 0 && lot.top && lot.live {
             let sort = SpanEnds::attention(lot.marker);
             if lot.open {
                 ends.offers |= sort;
@@ -474,22 +522,20 @@ pub(crate) fn pair(lots: &mut [Lot]) -> (Vec<Pair>, SpanEnds) {
 /// Resolve sequences.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     // Find all sequences, gather info about them.
-    let (mut places, mut lots, seen) = read_sequences(tokenizer);
+    let (mut places, mut lots, told, seen) = read_sequences(tokenizer);
     // What the text makes of them alone tells its loose ends.
     let (mut pairs, ends) = pair(&mut lots.clone());
     tokenizer.ends = tokenizer.ends.with(ends);
     // The runs in no construct are those that runs of other text could
     // pair with.
-    let tops: Vec<usize> = (0..lots.len())
-        .filter(|at| lots[*at].stack == NONE)
-        .collect();
-    tokenizer.lots = tops.iter().map(|at| lots[*at]).collect();
+    let tops: Vec<usize> = (0..lots.len()).filter(|at| lots[*at].top).collect();
+    tokenizer.lots = told;
     tokenizer.spaces = Some(seen);
     // The text around tells how they pair: the runs in a construct pair
     // as the text alone has them, which is in the construct.
     if let Some(ties) = &tokenizer.ties {
         let place = |at: Option<usize>| at.and_then(|at| tops.get(at).copied());
-        pairs.retain(|each| each.open.is_some_and(|open| lots[open].stack != NONE));
+        pairs.retain(|each| each.open.is_some_and(|open| !lots[open].top));
         pairs.extend(ties.iter().map(|tie| Pair {
             open: place(tie.open),
             close: place(tie.close),
@@ -681,9 +727,10 @@ fn rule_enabled(tokenizer: &Tokenizer, rule: Rule) -> bool {
     }
 }
 
-/// Get sequences: where each is, and what it is, and how much whitespace
+/// Get sequences: where each is, and what it is, those that runs of other
+/// text could pair with as the text tells of them, and how much whitespace
 /// the text has.
-fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, usize) {
+fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, Vec<Lot>, usize) {
     use crate::session::profile::Feature;
     let skip_tilde =
         tokenizer.has_feature(Feature::Strikethrough) || tokenizer.has_feature(Feature::Subscripts);
@@ -700,6 +747,15 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, usize) {
     let mut seen = 0;
     // Inside a resource, a reference, or a literal body, data is not text.
     let mut hidden = 0;
+    // The nodes of brackets that go on from the text before are the
+    // first events, and those of brackets that go on into the text after
+    // end with the last ones: three events each, of which the innermost
+    // is what holds the text, of a label or of a part of a citation.
+    let len = tokenizer.events.len();
+    let (entered, left) = (tokenizer.halves.0 / 3, tokenizer.halves.1 / 3);
+    // Where the text of each label that goes on starts, the innermost
+    // first.
+    let mut opened: Vec<usize> = vec![];
 
     while index < tokenizer.events.len() {
         let enter = &tokenizer.events[index];
@@ -734,6 +790,8 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, usize) {
                     index,
                     start_point: enter.point.clone(),
                     end_point: exit.point.clone(),
+                    lead: 0,
+                    tail: len,
                 });
                 lots.push(Lot {
                     marker,
@@ -744,6 +802,7 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, usize) {
                     open,
                     close,
                     live,
+                    top: false,
                 });
             }
         } else if enter.kind == Kind::Enter {
@@ -764,13 +823,38 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, usize) {
             if hides(enter.name) {
                 hidden -= 1;
             }
-            stack.pop();
+            let start = stack.pop();
+            if index >= len - 3 * left && (index + 3 * left - len).is_multiple_of(3) {
+                opened.extend(start);
+            }
         }
 
         index += 1;
     }
 
-    (places, lots, seen)
+    // A run in the text of a label that goes on is in no construct that
+    // starts and ends here.
+    let mut told = vec![];
+    for (place, lot) in places.iter_mut().zip(&mut lots) {
+        let within = if lot.stack == NONE {
+            Some(Lot::entered(entered))
+        } else if lot.stack < 3 * entered && lot.stack % 3 == 2 {
+            place.lead = lot.stack + 1;
+            Some(Lot::entered(entered - 1 - lot.stack / 3))
+        } else if let Some(depth) = opened.iter().position(|start| *start == lot.stack) {
+            // The node ends before the text of the label does.
+            place.tail = len - 3 * (left - depth);
+            Some(Lot::opened(left - 1 - depth))
+        } else {
+            None
+        };
+        if let Some(stack) = within {
+            lot.top = true;
+            told.push(Lot { stack, ..*lot });
+        }
+    }
+
+    (places, lots, told, seen)
 }
 
 /// Make the node of `pair` in the events: the markers that each of its
@@ -822,7 +906,7 @@ fn form(tokenizer: &mut Tokenizer, places: &mut [Place], lots: &mut [Lot], pair:
     } else if let Some(first) = tokenizer.events.first() {
         let start = first.point.clone();
         tokenizer.map.add_before(
-            0,
+            pair.close.map_or(0, |close| places[close].lead),
             0,
             vec![
                 event(Kind::Enter, group_name, &start),
@@ -862,7 +946,8 @@ fn form(tokenizer: &mut Tokenizer, places: &mut [Place], lots: &mut [Lot], pair:
     } else if let Some(last) = tokenizer.events.last() {
         let end = last.point.clone();
         tokenizer.map.add(
-            tokenizer.events.len(),
+            pair.open
+                .map_or(tokenizer.events.len(), |open| places[open].tail),
             0,
             vec![
                 event(Kind::Exit, text_name, &end),

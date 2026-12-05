@@ -9,13 +9,13 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode, Node, Note,
-    Placement, Record, Referent, Status,
+    note_end, Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode,
+    Node, Note, Placement, Record, Referent, Status,
 };
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
-use crate::session::scope::Balance;
+use crate::session::scope::{Balance, Width};
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
 use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
 use crate::util::{
@@ -78,6 +78,9 @@ struct Compiler<'a> {
     source: &'a str,
     at_doc_end: bool,
     custom_tokens: &'a [(usize, usize, String, bool)],
+    /// What the label that ends at each of these places is looked up as:
+    /// one whose start is in the text of a piece before.
+    labels: &'a [(usize, String)],
     has_comments: bool,
     has_formulas: bool,
     /// The index of the exit of each enter event.
@@ -231,6 +234,7 @@ impl<'a> Compiler<'a> {
             source: str::from_utf8(bytes).expect("expected text"),
             at_doc_end,
             custom_tokens,
+            labels: &[],
             has_comments,
             has_formulas,
             exits,
@@ -343,9 +347,15 @@ impl<'a> Compiler<'a> {
         self.slice(self.start(index), self.end(index))
     }
 
-    /// The label the token at `index` holds, normalized.
+    /// The label the token at `index` holds, normalized: all of a label
+    /// that starts in the text of a piece before, which the text that
+    /// ends it tells.
     fn label(&self, index: usize) -> String {
-        normalize_label(&label(self.bytes, self.events, index, self.exits[index]))
+        let end = self.end(index);
+        match self.labels.iter().find(|(at, _)| *at == end) {
+            Some((_, id)) => id.clone(),
+            None => normalize_label(&label(self.bytes, self.events, index, self.exits[index])),
+        }
     }
 
     /// The text of the token at `index`, the columns of a tab it starts or
@@ -1864,21 +1874,11 @@ impl<'a> Compiler<'a> {
                     .and_then(|label| self.child(label, Name::LabelText));
                 let (content, inner) = match text {
                     Some(text) => {
-                        // A last line of only its prefix, before the `]`, is
-                        // not the note's: it ends with the line ending.
-                        let mut end = self.end(text);
-                        let mut at = end;
-                        while at > self.start(text)
-                            && matches!(self.bytes[at - 1], b' ' | b'\t' | b'>')
-                        {
-                            at -= 1;
-                        }
-                        if at < end
-                            && at > self.start(text)
-                            && matches!(self.bytes[at - 1], b'\n' | b'\r')
-                        {
-                            end = at;
-                        }
+                        let end = note_end(
+                            |at| self.bytes.get(at).copied(),
+                            self.start(text),
+                            self.end(text),
+                        );
                         (self.label_content(text), self.span(self.start(text), end))
                     }
                     None => (vec![], runs),
@@ -2026,13 +2026,29 @@ impl<'a> Compiler<'a> {
                 self.part_content(index, Name::CitationSuffix),
             )
         };
+        // A citation is where what it holds is: one that goes on in the
+        // text after this one ends where the text does, past what it
+        // holds so far.
+        let end = [
+            Name::CitationSuffix,
+            Name::CitationKey,
+            Name::CitationPrefix,
+        ]
+        .into_iter()
+        .find_map(|part| self.child(index, part))
+        .map_or(self.start(index), |part| self.end(part));
+        let end = if key == Some(index) {
+            self.end(index)
+        } else {
+            end
+        };
         Node::new(
             Kind::Citation {
                 referent: Referent::Bib { key: name, mode },
                 prefix,
                 suffix,
             },
-            self.span(self.start(index), self.end(index)),
+            self.span(self.start(index), end),
         )
     }
 
@@ -2248,9 +2264,14 @@ impl<'a> Compiler<'a> {
             Some(text) => self.label_content(text),
             None => vec![],
         };
+        // The label ends where its `]` is: one that goes on in the text
+        // of another piece ends there, and one that goes on from the
+        // text of another piece is more than what is here of it.
+        let ends = |name: Name| label.is_some_and(|label| self.child(label, name).is_some());
         let dimensions = match text {
-            Some(text) if self.name(index) == Name::Image => {
-                self.label_dimensions(text, &mut content)
+            Some(text) if self.name(index) == Name::Image && ends(Name::LabelEnd) => {
+                let whole = ends(Name::LabelImage);
+                self.label_dimensions(text, whole, &mut content)
             }
             _ => None,
         };
@@ -2295,11 +2316,23 @@ impl<'a> Compiler<'a> {
 
     /// The dimensions at the end of the image label text at `index`, which
     /// `content` is compiled from, taken out of its last text: after its
-    /// last separator, or as all of the label.
-    fn label_dimensions(&self, index: usize, content: &mut Vec<Node>) -> Option<Dimensions> {
+    /// last separator, or as all of the label: `whole` tells that the
+    /// text is all of the label, and not what a piece holds of one that
+    /// starts in the text before it.
+    fn label_dimensions(
+        &self,
+        index: usize,
+        whole: bool,
+        content: &mut Vec<Node>,
+    ) -> Option<Dimensions> {
         let (start, end) = (self.start(index), self.end(index));
         let pipes = if self.cell { Pipes::Cell } else { Pipes::Image };
         let (rest, width, dimensions) = label_dimensions(self.text(index), pipes)?;
+        // A text that goes on from the text of a piece before starts at a
+        // word: whitespace is before it, which no dimensions come after.
+        if rest.is_empty() && !whole {
+            return None;
+        }
         let cut = start + rest.len();
         if rest.is_empty() && content.len() > 1 {
             return None;
@@ -2554,6 +2587,9 @@ pub(crate) struct TileCompileInput<'a> {
     pub bytes: &'a [u8],
     pub at_doc_end: bool,
     pub custom_tokens: &'a [(usize, usize, String, bool)],
+    /// What each label that starts in the text of a piece before is
+    /// looked up as, by where it ends.
+    pub labels: &'a [(usize, String)],
     pub profile: Option<&'a crate::session::DialectProfile>,
     pub in_depth: usize,
     pub kept_depth: usize,
@@ -2627,6 +2663,7 @@ pub(crate) fn compile_tile_items(
         input.custom_tokens,
         input.profile,
     );
+    compiler.labels = input.labels;
     compiler.cut_line = input.exit_mid;
     compiler.shares = input.shares;
     compiler.cut_start = input.entry_mid;
@@ -3017,7 +3054,9 @@ pub(crate) fn compile_tile_items(
                                 tail: false,
                                 ends: SpanEnds::default(),
                                 spans: Balance::default(),
-                                spaces: 0,
+                                width: Width::default(),
+                                rest: 0,
+                                floor: false,
                             }));
                         } else {
                             out.push(TileItem::Node(TileNode::Block(node)));

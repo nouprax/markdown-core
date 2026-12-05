@@ -189,6 +189,31 @@ fn address(bytes: &[u8], start: usize) -> bool {
     at > start && bytes.get(at) == Some(&b'@') && domain(bytes, at + 1, false).is_some()
 }
 
+/// Whether a literal that could start here starts in an open label, where
+/// it is none.
+fn labelled(tokenizer: &mut Tokenizer) -> bool {
+    let found = tokenizer.in_label();
+    if found {
+        turns(tokenizer);
+    }
+    found
+}
+
+/// A literal is one, or is none, as the label starts that are open tell:
+/// where the text has none of its own open, those of the text before it
+/// tell, so the literal is a loose end of the text.
+fn turns(tokenizer: &mut Tokenizer) {
+    if tokenizer
+        .labels
+        .starts
+        .iter()
+        .all(|start| start.outer.is_some())
+    {
+        tokenizer.ends.shows |= SpanEnds::LABEL;
+        tokenizer.brackets.turns = true;
+    }
+}
+
 /// Start of protocol autolink literal.
 ///
 /// ```markdown
@@ -200,7 +225,7 @@ fn protocol_start(tokenizer: &mut Tokenizer) -> State {
             // Source: <https://github.com/github/cmark-gfm/blob/ef1cfcb/extensions/autolink.c#L214>.
             && !matches!(tokenizer.previous, Some(b'A'..=b'Z' | b'a'..=b'z'))
             // No literal inside an open label.
-            && !tokenizer.in_label()
+            && !labelled(tokenizer)
     {
         tokenizer.enter(Name::AutolinkLiteralProtocol);
         tokenizer.attempt(
@@ -227,6 +252,7 @@ fn protocol_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn protocol_after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::AutolinkLiteralProtocol);
+    turns(tokenizer);
     State::Ok
 }
 
@@ -300,7 +326,7 @@ fn www_start(tokenizer: &mut Tokenizer) -> State {
                 // The start of an inline note is a start of text.
                 || tokenizer.at_note_start())
             // No literal inside an open label.
-            && !tokenizer.in_label()
+            && !labelled(tokenizer)
     {
         tokenizer.enter(Name::AutolinkLiteralWww);
         tokenizer.attempt(
@@ -329,6 +355,7 @@ fn www_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn www_after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::AutolinkLiteralWww);
+    turns(tokenizer);
     State::Ok
 }
 
@@ -362,8 +389,10 @@ fn www_prefix_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn www_prefix_after(tokenizer: &mut Tokenizer) -> State {
     // If there is *anything*, we can link: the whitespace that ends the text
-    // is none, as cmark-gfm strips it.
+    // is none, as cmark-gfm strips it. Text that goes on after its end here
+    // goes on with a word.
     match tokenizer.current {
+        None if tokenizer.seams.1 => State::Ok,
         None => State::Nok,
         Some(b'\t' | b' ') => {
             tokenizer.consume();
@@ -429,7 +458,7 @@ fn reach(tokenizer: &mut Tokenizer, start: usize, end: usize) -> State {
         Some(byte) => {
             // With a label start in text before this, the `]` would end it.
             if byte == b']' {
-                tokenizer.ends.shows |= SpanEnds::LABEL;
+                turns(tokenizer);
             }
             tokenizer.consume();
             State::Next(StateName::AutolinkLiteral(Step::Reach { start, end }))

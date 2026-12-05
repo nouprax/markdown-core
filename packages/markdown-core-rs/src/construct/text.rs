@@ -158,6 +158,10 @@ fn before(tokenizer: &mut Tokenizer) -> State {
             if raw.is_some() {
                 tokenizer.lex.1 = tokenizer.lex.0;
             }
+            // A text of a paragraph tells what it holds, brackets or none.
+            if tokenizer.brackets.tells {
+                tokenizer.register_resolver_before(ResolveName::Label);
+            }
             tokenizer.register_resolver(ResolveName::Data);
             tokenizer.register_resolver(ResolveName::Text);
             State::Ok

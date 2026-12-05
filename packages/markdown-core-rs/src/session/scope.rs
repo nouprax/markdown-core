@@ -11,6 +11,7 @@
 //! stretches side by side combine into the summary of both.
 
 use crate::ast::{Kind, Node};
+use crate::construct::citation::CiteScan;
 use crate::event::Name;
 use crate::session::tree::{CloseTail, OpenHead, TileItem, TileNode};
 
@@ -619,6 +620,42 @@ impl TokenRun {
     }
 }
 
+/// How much the text of lines of paragraphs holds, from one place of it
+/// to another: what tells how the markers at the two places pair.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Width {
+    /// Its whitespace: a word cannot pair across some.
+    pub spaces: usize,
+    /// Its bytes: a label holds no more than so much bytes.
+    pub bytes: usize,
+    /// What it holds at the level of a bracket around it, where each
+    /// bracket of it is closed in it: a group of citations has a key in
+    /// each section, and an inline note holds more than spaces and tabs.
+    pub cite: CiteScan,
+}
+
+impl Width {
+    /// That of a text and then of `other`, the text after it.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            spaces: self.spaces + other.spaces,
+            bytes: self.bytes + other.bytes,
+            cite: self.cite.combine(other.cite),
+        }
+    }
+
+    /// That of so much `bytes`, with no whitespace and nothing held
+    /// told.
+    #[must_use]
+    pub fn of(bytes: usize) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+}
+
 /// What a stretch of tiles, or of items of one tile, sums up to: its
 /// size, its depths, and the peers of its least deep scope, with offsets
 /// from the start of its first tile.
@@ -646,8 +683,12 @@ pub struct TileStats {
     /// The nodes of the text of paragraphs that it closes and opens, of
     /// those that are in more than one piece.
     pub spans: Balance,
-    /// How much whitespace the text of its lines of paragraphs has.
-    pub spaces: usize,
+    /// Those of them that have an end in it: a bracket of citations that
+    /// goes on through lines which hold citations of it ends there and
+    /// starts again, and has no end in them.
+    pub paired: Balance,
+    /// How much the text of its lines of paragraphs holds.
+    pub width: Width,
     /// What the pieces that end in it are cut as and read as.
     pub seal: Seal,
     /// The tokens of the pieces that end in it.
@@ -699,9 +740,19 @@ impl TileStats {
             TileItem::Node(node) => {
                 out.scope = ScopeStats::of_node(node);
                 out.first_anchor_end = anchor_end(item);
-                if let TileNode::Prose { spans, spaces, .. } = node {
+                if let TileNode::Prose {
+                    spans,
+                    width,
+                    floor,
+                    ..
+                } = node
+                {
                     out.spans = *spans;
-                    out.spaces = *spaces;
+                    out.paired = Balance {
+                        closes: spans.closes - u32::from(*floor),
+                        opens: spans.opens - u32::from(*floor),
+                    };
+                    out.width = *width;
                 }
             }
         }
@@ -810,7 +861,8 @@ impl TileStats {
             live: true,
             balance: self.balance.combine(right.balance),
             spans: self.spans.combine(right.spans),
-            spaces: self.spaces + right.spaces,
+            paired: self.paired.combine(right.paired),
+            width: self.width.with(right.width),
             seal: self.seal.combine(right.seal),
             tokens: self.tokens.combine(right.tokens),
             last_tail_quotes: if right.pieces > 0 {

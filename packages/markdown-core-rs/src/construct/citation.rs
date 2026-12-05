@@ -353,6 +353,138 @@ pub struct Section {
     pub after: Option<Cursor>,
 }
 
+/// What a stretch of the text of a bracket holds at the level of the
+/// bracket, where `;` splits it into sections: what tells whether the
+/// bracket is a group of citations, the tail of a key, or an inline note,
+/// with none of its bytes read again. The stretches of a bracket, in the
+/// order of the text, [`combine`][CiteScan::combine] to what the bracket
+/// holds; a bracket in it is a stretch that holds content and no more
+/// ([`CiteScan::HELD`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CiteScan {
+    /// Whether a `;` is in it.
+    pub has_semi: bool,
+    /// Whether what is before the first `;`, or all of it when there is
+    /// none, holds a key.
+    pub first_has_key: bool,
+    /// Whether each section between two `;` holds a key: so with none.
+    pub mid_has_key: bool,
+    /// Whether what is after the last `;`, or all of it when there is
+    /// none, holds a key.
+    pub last_has_key: bool,
+    /// Whether it holds more than spaces and tabs.
+    pub has_non_blank: bool,
+}
+
+impl Default for CiteScan {
+    fn default() -> Self {
+        Self {
+            has_semi: false,
+            first_has_key: false,
+            mid_has_key: true,
+            last_has_key: false,
+            has_non_blank: false,
+        }
+    }
+}
+
+impl CiteScan {
+    /// A bracket that the text holds: content of one section, with no key
+    /// and no `;` of the text.
+    pub const HELD: Self = Self {
+        has_semi: false,
+        first_has_key: false,
+        mid_has_key: true,
+        last_has_key: false,
+        has_non_blank: true,
+    };
+
+    /// That of a stretch with `sections`, which holds more than spaces
+    /// and tabs when `has_non_blank`.
+    #[must_use]
+    pub fn of(sections: &[Section], has_non_blank: bool) -> Self {
+        let has = |section: Option<&Section>| section.is_some_and(|section| section.key.is_some());
+        let between = sections.len().saturating_sub(1).max(1);
+        Self {
+            has_semi: sections.len() > 1,
+            first_has_key: has(sections.first()),
+            mid_has_key: sections[1.min(sections.len())..between]
+                .iter()
+                .all(|section| section.key.is_some()),
+            last_has_key: has(sections.last()),
+            has_non_blank,
+        }
+    }
+
+    /// That of this stretch and then of `right`, the stretch after it.
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        let has_non_blank = self.has_non_blank || right.has_non_blank;
+        match (self.has_semi, right.has_semi) {
+            (false, false) => {
+                let has_key = self.first_has_key || right.first_has_key;
+                Self {
+                    has_semi: false,
+                    first_has_key: has_key,
+                    mid_has_key: true,
+                    last_has_key: has_key,
+                    has_non_blank,
+                }
+            }
+            (false, true) => Self {
+                has_semi: true,
+                first_has_key: self.first_has_key || right.first_has_key,
+                mid_has_key: right.mid_has_key,
+                last_has_key: right.last_has_key,
+                has_non_blank,
+            },
+            (true, false) => Self {
+                has_semi: true,
+                first_has_key: self.first_has_key,
+                mid_has_key: self.mid_has_key,
+                last_has_key: self.last_has_key || right.first_has_key,
+                has_non_blank,
+            },
+            (true, true) => Self {
+                has_semi: true,
+                first_has_key: self.first_has_key,
+                mid_has_key: self.mid_has_key
+                    && (self.last_has_key || right.first_has_key)
+                    && right.mid_has_key,
+                last_has_key: right.last_has_key,
+                has_non_blank,
+            },
+        }
+    }
+
+    /// Whether the section that is open where this ends holds a key.
+    #[must_use]
+    pub fn open_has_key(self) -> bool {
+        if self.has_semi {
+            self.last_has_key
+        } else {
+            self.first_has_key
+        }
+    }
+
+    /// Whether a bracket that holds this is a group: each section holds a
+    /// key.
+    #[must_use]
+    pub fn is_cite_group(self) -> bool {
+        self.first_has_key && self.mid_has_key && (!self.has_semi || self.last_has_key)
+    }
+
+    /// Whether a bracket that holds this is a tail of the key before it:
+    /// its first section is the suffix of that key when it holds no key,
+    /// an empty one included (`@k []`), and each later section holds a
+    /// key.
+    #[must_use]
+    pub fn is_tail(self) -> bool {
+        !self.has_semi || (self.mid_has_key && self.last_has_key)
+    }
+}
+
 /// The exit index of the token entered at `index`.
 fn exit_of(events: &[Event], index: usize) -> usize {
     let mut depth = 0;
@@ -370,19 +502,19 @@ fn exit_of(events: &[Event], index: usize) -> usize {
     }
 }
 
-/// The sections of the bracket whose start exits at `open` and whose end
-/// enters at `close`, with `pairs` the brackets closed before it and `shut`
-/// the brackets whose `]` matched nothing: those in it are opaque, so their
-/// `;`s and keys are not its own.
+/// The sections of the text from `from` to the event at `close`, at the
+/// level of a bracket: the text between a bracket's start and its end, or
+/// a stretch of that. `pairs` are the brackets closed before `close` and
+/// `shut` the brackets whose `]` matched nothing: those in the stretch are
+/// opaque, so their `;`s and keys are not its own.
 pub fn sections(
     events: &[Event],
     bytes: &[u8],
-    pairs: &[Label],
-    shut: &[Shut],
-    open: usize,
+    (pairs, shut): (&[Label], &[Shut]),
+    from: Cursor,
     close: usize,
 ) -> Vec<Section> {
-    let nested = held(events, bytes, pairs, shut, open, close);
+    let nested = held(events, bytes, pairs, shut, from.event, close);
     let mut list = Vec::new();
     let mut section = Section {
         content: None,
@@ -394,9 +526,9 @@ pub fn sections(
     // The brackets open in the bracket that no label closed, whose `;` are
     // their own.
     let mut depth = 0;
-    let mut index = open + 1;
+    let mut index = from.event;
     // Where the data at `index` resumes, past the `]` of a shut bracket.
-    let mut resume = None;
+    let mut resume = from.byte;
     while index < close {
         while next < nested.len() && nested[next].start < index {
             next += 1;
@@ -504,6 +636,7 @@ pub fn sections(
                 extend(&mut section, whole(index), whole(exit + 1));
             }
         }
+        resume = None;
         index = exit + 1;
     }
     list.push(section);
@@ -521,11 +654,11 @@ struct Opaque {
     byte: Option<usize>,
 }
 
-/// The brackets that the bracket whose start exits at `open` and whose end
-/// enters at `close` holds directly, in the order they start.
+/// The brackets that the text from the event at `from` to the one at
+/// `close` holds directly, in the order they start.
 ///
 /// Pairs and shut brackets nest, and each list is in the order they close,
-/// so those in the bracket are at the back of each, and the ones it holds
+/// so those in the text are at the back of each, and the ones it holds
 /// directly are the last one to close and, before each, the last one to
 /// close before it starts.
 fn held(
@@ -533,12 +666,12 @@ fn held(
     bytes: &[u8],
     pairs: &[Label],
     shut: &[Shut],
-    open: usize,
+    from: usize,
     close: usize,
 ) -> Vec<Opaque> {
-    let pair_low = pairs.partition_point(|pair| pair.end.1 <= open);
+    let pair_low = pairs.partition_point(|pair| pair.end.1 < from);
     let mut pair_top = pairs.partition_point(|pair| pair.end.1 < close);
-    let shut_low = shut.partition_point(|item| item.end <= open);
+    let shut_low = shut.partition_point(|item| item.end < from);
     let mut shut_top = shut.partition_point(|item| item.end < close);
     let mut list: Vec<Opaque> = Vec::new();
     loop {
@@ -592,7 +725,7 @@ fn held(
 }
 
 /// The place before the event at `event`.
-fn whole(event: usize) -> Cursor {
+pub fn whole(event: usize) -> Cursor {
     Cursor { event, byte: None }
 }
 
@@ -616,6 +749,12 @@ pub fn author(events: &[Event], bytes: &[u8], start: usize) -> Option<usize> {
     let mut breaks = 0;
     while index > 0 {
         let event = &events[index - 1];
+        // The suffix of the key, which text after this one goes on with,
+        // is entered where it is open: it holds nothing before that.
+        if event.kind == Kind::Enter && event.name == Name::CitationSuffix {
+            index -= 1;
+            continue;
+        }
         if event.kind != Kind::Exit {
             return None;
         }
@@ -631,7 +770,9 @@ pub fn author(events: &[Event], bytes: &[u8], start: usize) -> Option<usize> {
                     return None;
                 }
             }
-            Name::SpaceOrTab => {}
+            // The spaces of a hard break, in text that is read: the
+            // line ending after them is the one.
+            Name::SpaceOrTab | Name::HardBreakTail => {}
             Name::Data => {
                 if !bytes[events[enter].point.index..event.point.index]
                     .iter()
@@ -647,31 +788,71 @@ pub fn author(events: &[Event], bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Whether a bracket with `sections` is a group: each holds a key.
-pub fn group(sections: &[Section]) -> bool {
-    sections.iter().all(|section| section.key.is_some())
+/// Where the citations of a bracket start, of those that a text holds.
+#[derive(Clone, Copy, Debug)]
+pub enum Head {
+    /// At the start of the bracket, which enters at this event: a group.
+    Group(usize),
+    /// At the key right before the bracket, a tail: the key enters at
+    /// this event, and the first section of the bracket is its suffix
+    /// or, with a key, a citation.
+    Tail(usize, bool),
+    /// In text before this one: the citation of the section that is open
+    /// where the text starts has its key (`held`), or none so far.
+    Before { held: bool },
 }
 
-/// Whether a bracket with `sections` is a tail: its first section is the
-/// suffix of the key before it when it holds no key, an empty one included
-/// (`@k []`), and each later section holds a key.
-pub fn tail(sections: &[Section]) -> bool {
-    group(&sections[1..])
+/// Where the citations of a bracket end, of those that a text holds.
+#[derive(Clone, Copy, Debug)]
+pub enum Foot {
+    /// After the end of the bracket, which exits at this event.
+    Close(usize),
+    /// In text after this one.
+    After,
 }
 
-/// Insert the events of the group or the tail `label`, with `author` the
-/// key a tail follows, and `pairs` the brackets closed before it.
-pub fn insert(tokenizer: &mut Tokenizer, label: &Label, author: Option<usize>, pairs: &[Label]) {
+/// What a text holds of a bracket that is a group or a tail: its
+/// sections from `from` to the event at `to`.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub from: Cursor,
+    pub to: usize,
+    pub head: Head,
+    pub foot: Foot,
+}
+
+/// What is open of a citation where the sections of a text are walked.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    /// The part that is entered and not exited.
+    part: Option<Name>,
+    /// Whether the citation is entered and not exited.
+    open: bool,
+    /// Whether it has its key.
+    key: bool,
+}
+
+/// Insert the events of what the text holds of a group or a tail, `part`:
+/// `pairs` are the brackets closed in the text, and `starts` the events
+/// that enter the nodes of its label starts which text after closes.
+///
+/// A bracket that starts in text before this one enters where the text
+/// does, with the citation of the section that is open there; one that
+/// ends in text after this one exits where the text does, with the
+/// citation of its last section, which has no key when it holds none so
+/// far. Each such end is three events with no bytes: of the cite, of
+/// that citation, and of the part of it that the text around goes on in.
+pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &[usize]) {
     let events = &tokenizer.events;
     let bytes = tokenizer.parse_state.bytes;
     let all = sections(
         events,
         bytes,
-        pairs,
-        &tokenizer.labels.shut,
-        label.start.1,
-        label.end.0,
+        (pairs, &tokenizer.labels.shut),
+        part.from,
+        part.to,
     );
+    let mut lead: Vec<(Kind, Name)> = Vec::new();
     let mut inserts: Vec<(Cursor, Vec<Event>)> = Vec::new();
     let mut add = |cursor: Cursor, names: &[(Kind, Name)]| {
         let point = match cursor.byte {
@@ -705,25 +886,44 @@ pub fn insert(tokenizer: &mut Tokenizer, label: &Label, author: Option<usize>, p
             _ => inserts.push((cursor, made)),
         }
     };
+    let closes = matches!(part.foot, Foot::Close(_));
     let mut rest = &all[..];
-    match author {
-        Some(key) => {
+    let mut shape = Shape::default();
+    match part.head {
+        Head::Group(start) => add(whole(start), &[(Kind::Enter, Name::Cite)]),
+        Head::Tail(key, suffix) => {
             add(
                 whole(key),
                 &[(Kind::Enter, Name::Cite), (Kind::Enter, Name::Citation)],
             );
-            if all[0].key.is_none() {
-                // An empty suffix is where the bracket opens.
-                let open = whole(label.start.1 + 1);
-                let (start, end) = all[0].content.unwrap_or((open, open));
-                add(start, &[(Kind::Enter, Name::CitationSuffix)]);
-                add(
-                    end,
-                    &[
-                        (Kind::Exit, Name::CitationSuffix),
-                        (Kind::Exit, Name::Citation),
-                    ],
-                );
+            if suffix {
+                // The first section goes on with the citation of the
+                // key: an empty suffix is where the bracket opens, and
+                // one that text after this goes on with where it does.
+                shape = Shape {
+                    part: None,
+                    open: true,
+                    key: true,
+                };
+                let shut = closes || all.len() > 1;
+                let bounds = match all[0].content {
+                    None if shut => Some((part.from, part.from)),
+                    other => other,
+                };
+                if let Some((start, end)) = bounds {
+                    add(start, &[(Kind::Enter, Name::CitationSuffix)]);
+                    shape.part = Some(Name::CitationSuffix);
+                    if shut {
+                        add(
+                            end,
+                            &[
+                                (Kind::Exit, Name::CitationSuffix),
+                                (Kind::Exit, Name::Citation),
+                            ],
+                        );
+                        shape = Shape::default();
+                    }
+                }
                 rest = &all[1..];
             } else {
                 add(
@@ -732,39 +932,164 @@ pub fn insert(tokenizer: &mut Tokenizer, label: &Label, author: Option<usize>, p
                 );
             }
         }
-        None => add(whole(label.start.0), &[(Kind::Enter, Name::Cite)]),
+        Head::Before { held } => {
+            let first = &all[0];
+            let ends = first.content.map_or(part.from, |(_, end)| end);
+            let shut = closes || all.len() > 1;
+            // What a bracket that the text closed before the sections
+            // start holds is of the part that is open.
+            let name = if held {
+                Name::CitationSuffix
+            } else {
+                Name::CitationPrefix
+            };
+            lead.extend([
+                (Kind::Enter, Name::Cite),
+                (Kind::Enter, Name::Citation),
+                (Kind::Enter, name),
+            ]);
+            shape = Shape {
+                part: Some(name),
+                open: true,
+                key: held,
+            };
+            if let (false, Some(_)) = (held, first.key) {
+                add(
+                    first.before.unwrap_or(part.from),
+                    &[(Kind::Exit, Name::CitationPrefix)],
+                );
+                shape.part = None;
+                shape.key = true;
+                if let Some(after) = first.after {
+                    add(after, &[(Kind::Enter, Name::CitationSuffix)]);
+                    shape.part = Some(Name::CitationSuffix);
+                }
+            }
+            if shut {
+                if let Some(name) = shape.part.take() {
+                    add(ends, &[(Kind::Exit, name)]);
+                }
+                add(ends, &[(Kind::Exit, Name::Citation)]);
+                shape.open = false;
+            }
+            rest = &all[1..];
+        }
     }
-    for section in rest {
-        debug_assert!(section.key.is_some(), "expected a key");
-        let (start, end) = section.content.expect("expected content");
+    for (at, section) in rest.iter().enumerate() {
+        let shut = closes || at + 1 < rest.len();
+        let Some((start, end)) = section.content else {
+            // A section with nothing in it so far, which text after this
+            // one goes on with, has its citation where the text ends.
+            shape = Shape::default();
+            continue;
+        };
         add(start, &[(Kind::Enter, Name::Citation)]);
-        if let Some(before) = section.before {
+        shape = Shape {
+            part: None,
+            open: true,
+            key: section.key.is_some(),
+        };
+        let before = match section.key {
+            Some(_) => section.before,
+            None => Some(end),
+        };
+        if let Some(before) = before {
             add(start, &[(Kind::Enter, Name::CitationPrefix)]);
-            add(before, &[(Kind::Exit, Name::CitationPrefix)]);
+            if section.key.is_some() || shut {
+                add(before, &[(Kind::Exit, Name::CitationPrefix)]);
+            } else {
+                shape.part = Some(Name::CitationPrefix);
+            }
         }
         if let Some(after) = section.after {
             add(after, &[(Kind::Enter, Name::CitationSuffix)]);
-            add(end, &[(Kind::Exit, Name::CitationSuffix)]);
+            if shut {
+                add(end, &[(Kind::Exit, Name::CitationSuffix)]);
+            } else {
+                shape.part = Some(Name::CitationSuffix);
+            }
         }
-        add(end, &[(Kind::Exit, Name::Citation)]);
+        if shut {
+            add(end, &[(Kind::Exit, Name::Citation)]);
+            shape.open = false;
+        }
     }
-    add(whole(label.end.1 + 1), &[(Kind::Exit, Name::Cite)]);
-    // The pairs the label holds directly, as in `held`: an insert enters
-    // where only those do, as the others are in them.
-    let low = pairs.partition_point(|pair| pair.end.1 <= label.start.1);
-    let mut top = pairs.len();
+    let mut tail: Vec<Event> = Vec::new();
+    match part.foot {
+        Foot::Close(end) => add(whole(end + 1), &[(Kind::Exit, Name::Cite)]),
+        Foot::After => {
+            // The citation of the last section, with a key or none, and
+            // the cite end where the text does.
+            let point = events[events.len() - 1].point.clone();
+            let event = |kind: Kind, name: Name| Event {
+                kind,
+                name,
+                point: point.clone(),
+                link: None,
+            };
+            if !shape.open {
+                tail.push(event(Kind::Enter, Name::Citation));
+                shape.key = false;
+            }
+            // The part that the text after goes on in: the suffix of a
+            // citation that has its key.
+            let name = shape.part.unwrap_or_else(|| {
+                let name = if shape.key {
+                    Name::CitationSuffix
+                } else {
+                    Name::CitationPrefix
+                };
+                tail.push(event(Kind::Enter, name));
+                name
+            });
+            tail.extend(
+                [name, Name::Citation, Name::Cite]
+                    .into_iter()
+                    .map(|name| event(Kind::Exit, name)),
+            );
+        }
+    }
+    // The pairs the part holds directly, as in `held`: an insert enters
+    // where only those do, as the others are in them. So does one where
+    // a start that text after this one closes enters its node.
+    let low = pairs.partition_point(|pair| pair.end.1 < part.from.event);
+    let mut top = pairs.partition_point(|pair| pair.end.1 < part.to);
     let mut nested: Vec<usize> = Vec::new();
     while top > low {
         let pair = &pairs[top - 1];
+        if pair.outer.is_some() {
+            top -= 1;
+            continue;
+        }
         nested.push(match pair.kind {
             LabelKind::Tail { author, .. } => author,
             _ => pair.start.0,
         });
         top = low + pairs[low..top - 1].partition_point(|inner| inner.end.1 <= pair.start.1);
     }
-    // In the order they enter.
-    nested.reverse();
+    nested.extend(starts.iter().filter(|start| **start >= part.from.event));
+    nested.sort_unstable();
+    let point = tokenizer.events[0].point.clone();
+    let lead: Vec<Event> = lead
+        .into_iter()
+        .map(|(kind, name)| Event {
+            kind,
+            name,
+            point: point.clone(),
+            link: None,
+        })
+        .collect();
+    if !lead.is_empty() {
+        tokenizer.halves.0 += lead.len();
+        tokenizer.map.add_before(0, 0, lead);
+    }
     place(tokenizer, &inserts, &nested);
+    if !tail.is_empty() {
+        let exits = tail.iter().filter(|event| event.kind == Kind::Exit);
+        tokenizer.halves.1 += exits.count();
+        let end = tokenizer.events.len();
+        tokenizer.map.add(end, 0, tail);
+    }
 }
 
 /// Place `inserts`: between events, or cutting a data event in two.

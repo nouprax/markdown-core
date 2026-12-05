@@ -265,8 +265,9 @@ impl ScopeSink for TileSink {
         content: &[Node],
         seam: Seam,
         base: usize,
+        text: &TextStore,
     ) {
-        fuse_lines(items, open, content, seam, base);
+        fuse_lines(items, open, content, seam, base, text);
     }
 
     fn resume(&mut self, items: &mut Vec<Node>, heads: Vec<Node>, _: usize) {
@@ -667,18 +668,26 @@ impl Reader<'_> {
             let (first, close) = (members[from].1, members[to].1);
             // A construct of the text that goes on past the stretch has
             // its other delimiter there.
-            let place = |ends: &Ends| ends.iter().position(|(other, _)| *other == unit);
+            // A node is two constructs, and has its delimiters in the
+            // first: its text has none of a pair that the stretch cuts.
+            let place = |ends: &Ends| {
+                ends.iter()
+                    .position(|(other, _)| *other == unit)
+                    .filter(|place| (ends.len() - place).is_multiple_of(2))
+            };
             let (starts, stops) = (place(&ends[0]), place(&ends[1]));
             if starts.is_some() || stops.is_some() {
                 for (_, at) in &members[from..=to] {
                     tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
                 }
-                if let Some(level) = starts {
+                // One that goes on before the stretch and after it has
+                // neither end here.
+                if let (Some(level), None) = (starts, stops) {
                     tokens[close].class =
                         mark(MarkRole::Close, MarkState::Paired, Some(Partner::Apart));
                     ends[0][level].1 = Some(close);
                 }
-                if let Some(level) = stops {
+                if let (None, Some(level)) = (starts, stops) {
                     tokens[first].class =
                         mark(MarkRole::Open, MarkState::Paired, Some(Partner::Apart));
                     ends[1][level].1 = Some(first);
@@ -810,13 +819,13 @@ impl Reader<'_> {
                     MarkRole::Close => {
                         let (far, rank) = self.opener(piece, level(&starts)?)?;
                         let (_, _, [_, ends]) = self.scan(far..far + 1)?;
-                        let own = self.tree.tile_at(far)?.1.stats().spans.opens as usize;
+                        let own = self.tree.tile_at(far)?.1.stats().paired.opens as usize;
                         (far, token(&ends, own, rank)?)
                     }
                     MarkRole::Open => {
                         let (far, rank) = self.closer(piece, level(&stops)?)?;
                         let (_, _, [ends, _]) = self.scan(far..far + 1)?;
-                        let own = self.tree.tile_at(far)?.1.stats().spans.closes as usize;
+                        let own = self.tree.tile_at(far)?.1.stats().paired.closes as usize;
                         (far, token(&ends, own, rank)?)
                     }
                     MarkRole::Inner => return None,

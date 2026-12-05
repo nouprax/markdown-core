@@ -9,6 +9,7 @@
 //! [`attempt`]: Tokenizer::attempt
 
 use crate::construct::attention::{Lot, Pair};
+use crate::construct::citation::{CiteScan, Cursor};
 use crate::construct::formula::Form;
 use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
@@ -19,7 +20,7 @@ use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
 use crate::util::{constant::TAB_SIZE, edit_map::EditMap};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// Containers.
@@ -209,7 +210,8 @@ pub enum LabelKind {
     Group,
     /// Label (link) start right after a citation key, as the key’s tail;
     /// `fallback` is what it is when the key turns out to be the referent of
-    /// a group around it.
+    /// a group around it, and `suffix` whether its first section holds no
+    /// key: it is the suffix of the key then, and else a citation.
     ///
     /// ```markdown
     /// > | a @b [p. 1] c
@@ -222,6 +224,8 @@ pub enum LabelKind {
         author: usize,
         /// What the bracket is without the key.
         fallback: Fallback,
+        /// Whether its first section is the suffix of the key.
+        suffix: bool,
     },
 }
 
@@ -248,6 +252,152 @@ pub struct LabelStart {
     /// That link start is still looking for a balanced closing bracket though,
     /// so we can’t remove it just yet.
     pub inactive: bool,
+    /// What is before the text, when the start is in text before this
+    /// one: it has no events here.
+    pub outer: Option<Outer>,
+}
+
+/// What is between a label start in text before a text and that text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Outer {
+    /// No less bytes than a label would hold of it, and no more than it
+    /// is: the text is told what is between a start and it, where that
+    /// could be of a label ([`Brackets::lead`]).
+    pub reach: usize,
+    /// What it holds at the level of the start: what tells whether the
+    /// two are a group of citations, a tail, or an inline note, with none
+    /// of it read again.
+    pub scan: CiteScan,
+    /// Whether the start is right after a key, and no `^` is after it:
+    /// it could be the tail of that key.
+    pub author: bool,
+    /// Whether that key is the first of its section in a group or a tail
+    /// around the start: the bracket is then what it is with no key
+    /// before it.
+    pub taken: bool,
+}
+
+/// A key right before a label start that no `]` of its text followed,
+/// among the keys of the bracket that the start is in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Author {
+    /// A key of its section is before it.
+    Rest,
+    /// It is the first key of its section, which starts in the text.
+    First,
+    /// It is the first key of what the text holds of its section, which
+    /// starts in text before.
+    Open,
+}
+
+/// The bracket around a text, or around what it has after each `]` that
+/// closed a start of text before it, where that is a group of citations
+/// or a tail: what it holds up to the text, and whether it is a tail
+/// whose first section is the suffix of its key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Floor {
+    pub scan: CiteScan,
+    pub suffix: bool,
+}
+
+impl Floor {
+    /// Whether the section that is open where the text starts, or after
+    /// a bracket that it closed (`after`), is of a citation that has its
+    /// key: the first section of a tail is, where it is the suffix of
+    /// the key before the tail.
+    #[must_use]
+    pub fn held(self, after: bool) -> bool {
+        let scan = if after {
+            self.scan.combine(CiteScan::HELD)
+        } else {
+            self.scan
+        };
+        scan.open_has_key() || (self.suffix && !scan.has_semi)
+    }
+}
+
+/// A label start of text before a text, as that text is told of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Far {
+    pub kind: LabelKind,
+    pub inactive: bool,
+    pub outer: Outer,
+}
+
+/// What a `]` of text after a text makes of a label start of it, or what
+/// a `]` of a text makes of a start of text before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fate {
+    /// The node of a label of this kind.
+    Formed(LabelKind),
+    /// Nothing: the start is text, a marker of this name.
+    Shut(Name),
+}
+
+/// A label start that no `]` of its text followed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Open {
+    pub kind: LabelKind,
+    pub inactive: bool,
+    /// Where it ends in the bytes.
+    pub end: usize,
+    /// How much bytes the text has after it.
+    pub rest: usize,
+    /// The key right before it, when no `^` is after it.
+    pub author: Option<Author>,
+}
+
+/// The brackets of a text and those of the text around it: what the text
+/// is told, and what it tells.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Brackets {
+    /// Told: the label starts that are open before the text, the
+    /// outermost first, as much of them as the text is thought to close.
+    pub far: Vec<Far>,
+    /// Told: the text of the paragraph right before the text, from the
+    /// outermost start of `far` that is a label or less before the text:
+    /// what the label of each such start holds before the text.
+    pub lead: Vec<u8>,
+    /// Told: what a `]` of text after makes of each label start that no
+    /// `]` of the text followed, by its place among those.
+    pub fates: Vec<Option<Fate>>,
+    /// Told: whether the text is one of the texts of a paragraph, and
+    /// tells what its stretches hold.
+    pub tells: bool,
+    /// Told: the group or the tail that the text is in, after each start
+    /// of text before that it closes, when the text has a `;` of it or
+    /// the first key of a section of it.
+    pub floor: Option<Floor>,
+    /// Tells: what each `]` that closed a start of text before made of
+    /// it, the innermost start first.
+    pub made: Vec<Fate>,
+    /// Tells: what the label of each `]` that closed a start of text
+    /// before is looked up as, by where the `]` is: the text holds the
+    /// end of that label, and not its start.
+    pub ids: Vec<(usize, String)>,
+    /// Tells: how much `]` found no start, of the text or before it.
+    pub lone: usize,
+    /// Tells: the label starts that no `]` of the text followed.
+    pub open: Vec<Open>,
+    /// Tells: how much starts of text before the text were closed when
+    /// the last link formed that leaves no start below it one: those
+    /// that are open still are none, down to the innermost inline note.
+    pub marks: Option<usize>,
+    /// Tells: whether what a link of the text is turns on the label
+    /// starts that are open before it, with none of the text open: a
+    /// link with no brackets is none in an open label, and ends at a `]`
+    /// that could close one.
+    pub turns: bool,
+    /// Tells: what each stretch of the text holds at its level, in the
+    /// order of the text: the stretch up to each `]` that closed a start
+    /// of text before, from the `]` before it, then the one from the last
+    /// of those to the first start that is open, and the one after each
+    /// such start, to the start after it.
+    pub spans: Vec<CiteScan>,
+    /// Tells: how much whitespace the text ends with, where it ends in
+    /// no start of its own: what a section that ends where the next text
+    /// starts does not hold.
+    pub rest: usize,
 }
 
 /// Valid label.
@@ -258,6 +408,10 @@ pub struct Label {
     pub start: (usize, usize),
     /// Indices of label end.
     pub end: (usize, usize),
+    /// When the start is in text before this one: where what this text
+    /// holds of the label starts, and whether the section that is open
+    /// there holds a key, of a group or a tail.
+    pub outer: Option<(Cursor, bool)>,
 }
 
 /// Different kinds of attempts.
@@ -356,7 +510,9 @@ impl SpanEnds {
     /// runs of texts pair as each text is, so they tie no texts to be
     /// read as one, and what pairs them is told to each.
     pub const RUNS: u64 = (1 << 6) - 1;
-    /// A label start that no `]` followed, or a `]` with no start.
+    /// A label start that no `]` followed; a `]` with no start, or with
+    /// one in the text before; or a link that a label start of the text
+    /// before leaves none.
     pub const LABEL: u64 = 1 << 6;
     /// A construct that a byte refuses read up to the end of the text:
     /// what it is turns on the text after, whatever that is.
@@ -364,6 +520,10 @@ impl SpanEnds {
     /// A citation key that ends the text, or a bracket that starts it:
     /// the bracket after a key is its suffix.
     pub const KEY: u64 = 1 << 24;
+    /// A `;` or a citation key that a bracket around the text holds as
+    /// its own: where that bracket is a group of citations, each tells
+    /// where a citation starts or ends.
+    pub const SECTION: u64 = 1 << 40;
     /// How many sorts of runs of backticks there are: a run of this
     /// size or more is one sort.
     const TICKS: usize = 16;
@@ -624,6 +784,9 @@ pub struct Labels {
     pub shut: Vec<Shut>,
     /// The event index and byte index of the `]` tried last.
     pub close: (usize, usize),
+    /// Each `]` that closed a start of text before this one: the index
+    /// of its event, and where the text goes on after what it made.
+    pub ends: Vec<(usize, Cursor)>,
     /// Where the title markers of the resource tried last are.
     pub quotes: Vec<usize>,
 }
@@ -767,6 +930,10 @@ pub struct Tokenizer<'a> {
     /// before opened, and how much at its end exit nodes that the text
     /// after closes: they hold no bytes, and the text is between them.
     pub halves: (usize, usize),
+    /// The brackets of the text and those of the text around it.
+    pub brackets: Brackets,
+    /// Where each `]` is that found no start, of the text or before it.
+    pub lone: BTreeSet<usize>,
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -876,6 +1043,8 @@ impl<'a> Tokenizer<'a> {
             spaces: None,
             ties: None,
             halves: (0, 0),
+            brackets: Brackets::default(),
+            lone: BTreeSet::new(),
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,
@@ -1286,6 +1455,7 @@ impl<'a> Tokenizer<'a> {
         matches!(
             self.labels.starts.last(),
             Some(start) if start.kind == LabelKind::Note
+                && start.outer.is_none()
                 && self.events[start.start.1].point.index == self.point.index
         )
     }

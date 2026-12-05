@@ -611,6 +611,27 @@ pub enum Name {
     ///       ^^
     /// ```
     CitationMarker,
+    /// Bracket of the tail of a key whose first section is the suffix of
+    /// the key: the `[` is in the citation of the key and the `]` in the
+    /// cite, so the two are of no one node.
+    ///
+    /// ## Info
+    ///
+    /// * **Context**:
+    ///   [`LabelLink`][Name::LabelLink],
+    ///   [`LabelEnd`][Name::LabelEnd]
+    /// * **Content model**:
+    ///   void
+    /// * **Construct**:
+    ///   [`label_end`][crate::construct::label_end]
+    ///
+    /// ## Example
+    ///
+    /// ```markdown
+    /// > | a @b [p. 1] c
+    ///          ^    ^
+    /// ```
+    CitationSuffixMarker,
     /// Brace around a braced citation key.
     ///
     /// ## Info
@@ -4234,6 +4255,7 @@ impl Name {
             | Name::CitationPrefix
             | Name::CitationSuffix
             | Name::CitationMarker
+            | Name::CitationSuffixMarker
             | Name::CitationBrace
             | Name::CitationKeyText
             | Name::CrossLinkSeparator
@@ -4358,7 +4380,7 @@ impl Name {
 }
 
 /// List of void events, used to make sure everything is working well.
-pub const VOID_EVENTS: [Name; 103] = [
+pub const VOID_EVENTS: [Name; 104] = [
     Name::CustomToken,
     Name::DefinitionBodyMarker,
     Name::AttributesMarker,
@@ -4440,6 +4462,7 @@ pub const VOID_EVENTS: [Name; 103] = [
     Name::DirectiveLabelMarker,
     Name::DirectiveLabelText,
     Name::CitationMarker,
+    Name::CitationSuffixMarker,
     Name::CitationBrace,
     Name::CitationKeyText,
     Name::CrossLinkSeparator,
@@ -4589,6 +4612,7 @@ impl Name {
             | Name::ResourceDestinationLiteralMarker => Sort::Delimiter,
             Name::HardBreakEscape
             | Name::HardBreakTail
+            | Name::CitationSuffixMarker
             | Name::TableCellDivider
             | Name::TableDelimiterMarker
             | Name::TableDelimiterFiller
@@ -4615,7 +4639,6 @@ impl Name {
             | Name::LabelImage
             | Name::LabelNote
             | Name::LabelEnd
-            | Name::LabelText
             | Name::Resource
             | Name::Reference
             | Name::FootnoteCallLabel
@@ -4623,7 +4646,9 @@ impl Name {
             | Name::FormulaFence
             | Name::FrontmatterFence
             | Name::CommentFence
-            | Name::DirectiveContainerFence => Sort::Part,
+            | Name::DirectiveContainerFence
+            | Name::CitationPrefix
+            | Name::CitationSuffix => Sort::Part,
             Name::Autolink
             | Name::BlockQuote
             | Name::BlockQuotePrefix
@@ -4636,8 +4661,6 @@ impl Name {
             | Name::DirectiveLabel
             | Name::Cite
             | Name::Citation
-            | Name::CitationPrefix
-            | Name::CitationSuffix
             | Name::CitationKey
             | Name::CrossLink
             | Name::Attributes
@@ -4699,6 +4722,7 @@ impl Name {
             | Name::HtmlFlow
             | Name::HtmlText
             | Name::Image
+            | Name::LabelText
             | Name::Note
             | Name::Link
             | Name::ListItem

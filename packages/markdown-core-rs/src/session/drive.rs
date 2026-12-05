@@ -14,7 +14,7 @@
 //!
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
-use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
+use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Referent};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::text::TextStore;
 use crate::session::tree::{
@@ -130,6 +130,7 @@ pub(crate) trait ScopeSink {
         content: &[Node],
         seam: Seam,
         base: usize,
+        text: &TextStore,
     );
 
     /// The lines of a paragraph that the walk starts in are in the nodes
@@ -173,8 +174,9 @@ impl ScopeSink for AstSink {
         content: &[Node],
         seam: Seam,
         base: usize,
+        text: &TextStore,
     ) {
-        fuse_lines(items, open, content, seam, base);
+        fuse_lines(items, open, content, seam, base, text);
     }
 
     fn resume(&mut self, items: &mut Vec<Node>, heads: Vec<Node>, _: usize) {
@@ -205,6 +207,9 @@ pub(crate) struct Seam {
     /// node before them, and is of one node with it: whether it ends in
     /// the lines.
     pub raw: Option<bool>,
+    /// Where the whitespace starts that the lines before end with: a
+    /// section of citations that ends where they do holds none of it.
+    pub cut: usize,
 }
 
 /// The nodes that the node of a text which is open at `depth` holds: the
@@ -222,13 +227,14 @@ fn list_at(items: &mut Vec<Node>, depth: usize) -> Option<&mut Vec<Node>> {
 /// starts at `base`, into `items`: the nodes of the lines before them, of
 /// which `open` are open at the end. What the lines hold of a node that
 /// is open goes into that node, which ends where the lines end it, with
-/// the fields that its end tells.
+/// the fields that its end tells: `text` is the text that they are in.
 pub(crate) fn fuse_lines(
     items: &mut Vec<Node>,
     open: usize,
     content: &[Node],
     seam: Seam,
     base: usize,
+    text: &TextStore,
 ) {
     // What the lines hold of each node that ends in them, outermost
     // first, and then what they hold in the innermost.
@@ -237,7 +243,7 @@ pub(crate) fn fuse_lines(
         let Some(inner) = lists
             .last()
             .and_then(|list| list.first())
-            .and_then(Node::inner)
+            .and_then(Node::lead)
         else {
             break;
         };
@@ -255,10 +261,18 @@ pub(crate) fn fuse_lines(
         let mut rest = list;
         if let (Some(last), Some(first)) = (into.last_mut(), list.first()) {
             if level < closes {
-                // The node that is open one level in ends here.
-                last.span.end = base + first.span.end;
-                last.anchor.clone_from(&first.anchor);
-                last.attributes = first.attributes.clone();
+                // The node that is open one level in ends here. The
+                // citations of a bracket go on with those that the lines
+                // hold of it, whose first is more of the last so far.
+                if let (Some(citations), Kind::Cite { citations: more }) =
+                    (last.cites_mut(), &first.kind)
+                {
+                    if let Some((first, others)) = more.split_first() {
+                        fuse_cites(citations, first, base, (seam.cut, text));
+                        citations.extend(others.iter().map(|node| clone_shifted(node, base).0));
+                    }
+                }
+                last.end_as(first, base, |at| text.byte_at(at));
                 rest = &list[1..];
             } else if let Some(whole) = seam.raw {
                 fuse_raw(last, first, base, whole);
@@ -322,10 +336,94 @@ pub(crate) fn fuse_tails(items: &mut Vec<Node>, tails: &[Node], end: usize) {
         let Some(node) = list_at(items, level).and_then(|list| list.last_mut()) else {
             return;
         };
-        node.span.end = end;
-        node.anchor.clone_from(&tail.anchor);
-        node.attributes = tail.attributes.clone();
+        node.end_at(end);
+        node.seal(tail);
     }
+}
+
+/// Take `first`, what a piece that starts at `base` holds of the citation
+/// that is open at the end of `citations`, into that one. What the piece
+/// holds in the part that goes on was taken before: where it holds none,
+/// the part ended with the piece before, at `cut`. A citation with no
+/// key so far has its key and its suffix of `first`.
+fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (usize, &TextStore)) {
+    let Some(last) = citations.last_mut() else {
+        return;
+    };
+    let had = last.has_key();
+    let ended = first.lead_part().is_none_or(Vec::is_empty);
+    if ended {
+        if let Some(list) = last.part_mut(had) {
+            trim_to(list, cut, text);
+        }
+    }
+    let found = match &first.kind {
+        Kind::Citation {
+            referent: Referent::Bib { key, mode },
+            suffix,
+            ..
+        } if !had && !key.is_empty() => Some((key, mode, suffix)),
+        _ => None,
+    };
+    let end = if ended && found.is_none() {
+        cut
+    } else {
+        base + first.span.end
+    };
+    last.span.end = end.max(last.span.start);
+    let (
+        Some((key, mode, rest)),
+        Kind::Citation {
+            referent, suffix, ..
+        },
+    ) = (found, &mut last.kind)
+    else {
+        return;
+    };
+    // A key in a bracket that goes on is no author in the text.
+    let mode = match mode {
+        Mode::AuthorInText => Mode::Normal,
+        other => *other,
+    };
+    *referent = Referent::Bib {
+        key: key.clone(),
+        mode,
+    };
+    suffix.extend(rest.iter().map(|node| clone_shifted(node, base).0));
+}
+
+/// End the nodes `nodes` at `cut`, where the whitespace starts that the
+/// lines end with: those after it are none of them, and a text that it
+/// is in ends there. A text before a line ending was read with none of
+/// the spaces before that: those before `cut`, which `text` has, are its
+/// own.
+fn trim_to(nodes: &mut Vec<Node>, cut: usize, text: &TextStore) {
+    let mut broken = false;
+    while nodes.last().is_some_and(|node| node.span.start >= cut) {
+        broken |= nodes
+            .pop()
+            .is_some_and(|node| matches!(node.kind, Kind::SoftBreak | Kind::LineBreak));
+    }
+    let Some(last) = nodes.last_mut() else {
+        return;
+    };
+    let Kind::Text { literal } = &mut last.kind else {
+        return;
+    };
+    if broken {
+        let space = |at: usize| matches!(text.byte_at(at), Some(b' ' | b'\t'));
+        let mut from = cut.min(last.span.end);
+        while from > last.span.start && space(from - 1) {
+            from -= 1;
+        }
+        literal.extend(
+            (from..cut.min(last.span.end)).filter_map(|at| text.byte_at(at).map(char::from)),
+        );
+    } else {
+        let over = last.span.end.saturating_sub(cut);
+        literal.truncate(literal.len().saturating_sub(over));
+    }
+    last.span.end = last.span.end.min(cut);
 }
 
 /// Take the raw text `rel` of a piece that starts at `base` into `last`,
@@ -519,6 +617,9 @@ struct Run<'a, I> {
     /// How much nodes of its text are open at the end of `items`, each in
     /// the one before, when it is a paragraph.
     open: usize,
+    /// Where the whitespace starts that its last lines in the stretch end
+    /// with.
+    cut: usize,
     /// Whether the stretch has its first line and its last, when it is a
     /// paragraph: none is before its first lines here, and none after its
     /// last.
@@ -549,6 +650,7 @@ impl<'a, I> Run<'a, I> {
             literal: None,
             tail: None,
             open: 0,
+            cut: 0,
             ends: (false, false),
             def: None,
             held: vec![],
@@ -991,6 +1093,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 lead,
                 tail,
                 spans,
+                rest,
                 ..
             } => {
                 // Each line ends with the node of its line ending.
@@ -1015,9 +1118,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     closes,
                     text: *seam,
                     raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
+                    cut: run.cut,
                 };
-                sink.lines(&mut run.items, run.open, content, seam, base);
+                sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
                 run.open = run.open - closes + spans.opens as usize;
+                run.cut = (base + node.span.end).saturating_sub(*rest);
                 *cursor = (*cursor).max(base + node.span.end);
                 run.stretch(base + node.span.start, base + node.span.end);
                 if run.tail.is_none() {
@@ -1753,7 +1858,7 @@ impl<'a> Reader<'a> {
                     break;
                 };
                 chain.push(first);
-                list = first.inner();
+                list = first.lead();
             }
             let Some(end) = chain.len().checked_sub(inner) else {
                 break;
@@ -1784,9 +1889,9 @@ impl<'a> Reader<'a> {
         loop {
             let run = self
                 .tree
-                .run_back(from, |stats| (stats.spans.opens as usize) <= found);
+                .run_back(from, |stats| (stats.paired.opens as usize) <= found);
             let (spot, own) = run.stop?;
-            let left = (own.spans.combine(run.stats.spans).opens as usize).checked_sub(found)?;
+            let left = (own.paired.combine(run.stats.paired).opens as usize).checked_sub(found)?;
             if level < found + left {
                 return Some((spot.tile, left - 1 - (level - found)));
             }
@@ -1807,13 +1912,13 @@ impl<'a> Reader<'a> {
         loop {
             let run = self
                 .tree
-                .run_ahead(from, |stats| (stats.spans.closes as usize) <= found);
+                .run_ahead(from, |stats| (stats.paired.closes as usize) <= found);
             let (spot, own) = run.stop?;
             // The piece ends first what the pieces before it opened.
-            let inner = own.spans.closes.min(run.stats.spans.opens) as usize;
-            let left = (run.stats.spans.combine(own.spans).closes as usize).checked_sub(found)?;
+            let inner = own.paired.closes.min(run.stats.paired.opens) as usize;
+            let left = (run.stats.paired.combine(own.paired).closes as usize).checked_sub(found)?;
             if level < found + left {
-                let last = (own.spans.closes as usize).checked_sub(inner)?;
+                let last = (own.paired.closes as usize).checked_sub(inner)?;
                 return last
                     .checked_sub(1 + level - found)
                     .map(|rank| (spot.tile, rank));
@@ -2091,6 +2196,7 @@ impl ScopeSink for PathSink {
         content: &[Node],
         seam: Seam,
         base: usize,
+        _: &TextStore,
     ) {
         // The nodes right in the paragraph: what is in a node that is
         // open is none, nor is what goes on with the node before it.
