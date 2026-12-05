@@ -157,7 +157,7 @@ pub fn prepare_tile(
         }
     }
     if let FlowState::Raw(leaf) = flow {
-        child.concrete = true;
+        child.concrete = leaf.concrete();
         // The tile starts in a line of the leaf, or with one.
         let mid = pos == LinePos::MidLine;
         tokenizer.document.state =
@@ -552,6 +552,7 @@ pub fn finish_cut_tile(
     }
     {
         let child = tokenizer.document.child.as_mut().unwrap();
+        child.more = keep_flow_open;
         if !keep_flow_open {
             child.lazy = true;
             child.pierce = true;

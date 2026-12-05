@@ -30,6 +30,7 @@ use crate::tokenizer::{
 };
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
+use crate::util::constant::TAB_SIZE;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
 use crate::util::slice::label;
@@ -4639,6 +4640,7 @@ fn scan_tile_once(
         // The tile was cut in a line of this flow: one of a paragraph, or
         // of the body of a fenced block.
         let mut cut_line: Option<FlowState> = None;
+        let mut cut_more = true;
         // Where the line ends that the tile was cut before: what the cut
         // is turns on it.
         let mut probed = 0usize;
@@ -4939,13 +4941,14 @@ fn scan_tile_once(
                     } else if forced {
                         Some(probe.continued_in)
                     } else {
-                        decide_cut_at(&tok, &probe, &window, l_end, next_end, switches)
+                        decide_cut_at(&tok, &probe, switches)
                     };
                     if let Some(keep_len) = keep {
                         cut_rel = l_end;
                         cut_at_eof = false;
                         keep_stack_len = keep_len;
                         cut_pierced = probe.pierced && !on;
+                        (cut_more, cut_seen) = leaf_runs(&tok, &probe, &window, l_end, next_end);
                         cut_content = content;
                         cut_prose = forced && in_prose;
                         probed = next_end;
@@ -5020,7 +5023,7 @@ fn scan_tile_once(
             } else if !cut_at_eof && keep_stack_len == pre_cut_vec.len() && !cut_pierced {
                 if let Some(child) = tok.document.child.as_ref() {
                     if carried(child.flow) {
-                        if switches.weak_fence_check {
+                        if switches.weak_fence_check || !cut_more {
                             (FlowState::Idle, false)
                         } else {
                             (child.flow, true)
@@ -5581,17 +5584,38 @@ fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
 /// Whether `flow` is a leaf that keeps its lines as written, and whose
 /// lines are in pieces: a piece ends at a line of it, or in one.
 fn carried(flow: FlowState) -> bool {
-    matches!(flow, FlowState::Raw(RawLeaf::Code(_) | RawLeaf::Formula(_)))
+    matches!(
+        flow,
+        FlowState::Raw(RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Indented)
+    )
 }
 
-fn decide_cut_at(
+/// Whether the leaf that is open where a tile ends is open after it, and
+/// how far the line after the tile was looked at to tell: a leaf that a
+/// line closes is open, and one that no line closes is when the line
+/// after the tile is one of it.
+fn leaf_runs(
     tok: &Tokenizer,
     probe: &LineProbe,
     window: &[u8],
     next_start: usize,
     next_end: usize,
-    switches: FaultSwitch,
-) -> Option<usize> {
+) -> (bool, usize) {
+    let flow = tok.document.child.as_ref().map(|child| child.flow);
+    match flow {
+        Some(FlowState::Raw(leaf)) if !leaf.concrete() => {
+            let (indent, seen) = line_indent_after_containers(tok, window, next_start, next_end);
+            let runs = probe.continued_in == tok.document.stack.len()
+                && !probe.pierced
+                && !probe.is_flow_blank
+                && indent >= TAB_SIZE;
+            (runs, seen)
+        }
+        _ => (true, 0),
+    }
+}
+
+fn decide_cut_at(tok: &Tokenizer, probe: &LineProbe, switches: FaultSwitch) -> Option<usize> {
     if tok.document.closer.is_some() || probe.is_directive_closer {
         return None;
     }
@@ -5604,7 +5628,14 @@ fn decide_cut_at(
         if probe.has_no_flow_bytes {
             return None;
         }
-        if !tok.document.stack.is_empty() && (probe.is_flow_blank || switches.weak_fence_check) {
+        // A blank line is one of a leaf that a line closes, where no
+        // container tells otherwise; of another, when a line of it is
+        // after.
+        let nested = !tok.document.stack.is_empty();
+        if probe.is_flow_blank && (nested || !child.concrete) {
+            return None;
+        }
+        if nested && switches.weak_fence_check {
             return None;
         }
         return Some(probe.continued_in);
@@ -5616,18 +5647,6 @@ fn decide_cut_at(
     // Subcase A: Flow leaf is completely closed (`!open && child.stack.is_empty() && !interrupt`)!
     if !tok.document.open && child.stack.is_empty() && !child.interrupt {
         return Some(probe.continued_in);
-    }
-
-    // Subcase B: Indented code open, and next line either exits container, pierces, or fails 4-col indent!
-    if !tok.document.open && child.stack.as_slice() == [Name::CodeIndented] {
-        if probe.continued_in < tok.document.stack.len() || probe.pierced {
-            return Some(probe.continued_in);
-        }
-        let (indent_cols, _) = line_indent_after_containers(tok, window, next_start, next_end);
-        if indent_cols < 4 {
-            return Some(probe.continued_in);
-        }
-        return None;
     }
 
     // Subcase C: Open non-concrete flow (`Paragraph` / candidate `TableHead` / `BlockIdentifierLine` / `Callout` header)
@@ -5644,7 +5663,7 @@ fn line_indent_after_containers(
     window: &[u8],
     line_start: usize,
     line_end: usize,
-) -> (usize, Option<u8>) {
+) -> (usize, usize) {
     // Re-run prefix consume to find exact column after continued containers.
     let ps = ParseState {
         bytes: window,
@@ -5666,11 +5685,26 @@ fn line_indent_after_containers(
         (false, false, false),
         line_end,
     );
-    let flow_idx = scratch
-        .document
-        .data
-        .map_or(line_end, |ev_i| scratch.events[ev_i].point.index);
-    line_indent_and_first(&window[..line_end], flow_idx)
+    // Where the flow starts: a tab that a container took part of is
+    // there, less the columns taken.
+    let (from, taken) = scratch.document.data.map_or((line_end, 0), |index| {
+        let point = &scratch.events[index].point;
+        (point.index, point.vs)
+    });
+    let width = |column: usize, byte: &u8| match byte {
+        b'\t' => column + TAB_SIZE - column % TAB_SIZE,
+        _ => column + 1,
+    };
+    let before = window[line_start..from].iter().fold(0, width);
+    let blank = window[from..line_end]
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'));
+    let stop = blank.map_or(line_end, |at| from + at);
+    let column = window[from..stop].iter().fold(before, width);
+    (
+        column.saturating_sub(before + taken),
+        (stop + 1).min(line_end),
+    )
 }
 
 fn build_exit_frames(
@@ -6507,24 +6541,4 @@ fn lines_available(bytes: &[u8], from: usize) -> usize {
         cur = next;
     }
     count
-}
-
-fn line_indent_and_first(bytes: &[u8], from: usize) -> (usize, Option<u8>) {
-    let mut cols = 0usize;
-    let mut idx = from;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b' ' => {
-                cols += 1;
-                idx += 1;
-            }
-            b'\t' => {
-                cols += 4 - (cols % 4);
-                idx += 1;
-            }
-            b'\r' | b'\n' => return (cols, None),
-            other => return (cols, Some(other)),
-        }
-    }
-    (cols, None)
 }

@@ -232,7 +232,7 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                         Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
                     )
                 })
-                .expect("expected a fenced block for a piece");
+                .expect("expected a leaf of lines for a piece");
             let bounds = snapshot.container_bounds(tile, narrow(code.0)).unwrap();
             assert!(piece.bounds.start >= nodes.bounds.start);
             assert!(piece.bounds.end <= nodes.bounds.end);
@@ -257,10 +257,10 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 node.span == bounds
                     && matches!(
                         node.kind,
-                        Kind::CodeBlock { fenced: true, .. } | Kind::FormulaBlock { .. }
+                        Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
                     )
             })
-            .expect("expected a fenced block");
+            .expect("expected a leaf of lines");
         match &node.kind {
             Kind::CodeBlock { literal: whole, .. } => {
                 assert_eq!(&literal, whole, "pieces in {source:?}");

@@ -973,6 +973,10 @@ pub struct Tokenizer<'a> {
     /// Whether the content at the end of the tile goes on after it: its
     /// last line ending is in it, as the line endings before are.
     pub runs_on: bool,
+    /// Whether the text is a tile that ends in a leaf with no closing
+    /// line, before one more line of it: the line endings at its end are
+    /// of the leaf.
+    pub more: bool,
     /// Whether the text goes on before where it starts here, and after
     /// where it ends here: a tile was cut in its line there, so that end
     /// of it is no end of its line.
@@ -1056,6 +1060,7 @@ impl<'a> Tokenizer<'a> {
             cell: false,
             flow: FlowState::Idle,
             runs_on: false,
+            more: false,
             seams: (false, false),
             resolvers: vec![],
         }

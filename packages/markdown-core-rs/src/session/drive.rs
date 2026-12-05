@@ -1553,13 +1553,24 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 lines: LeafLines::Raw { .. },
                 ..
             }) => {
-                let mut kind = node.kind.clone();
-                if let Some(text) = kind.leaf_text_mut() {
-                    text.clear();
-                }
-                if let Kind::CodeBlock { closed, .. } = &mut kind {
-                    *closed = scope.sealed;
-                }
+                let kind = match &node.kind {
+                    Kind::CodeBlock {
+                        info,
+                        language,
+                        fenced,
+                        ..
+                    } => Kind::CodeBlock {
+                        info: info.clone(),
+                        language: language.clone(),
+                        literal: String::new(),
+                        fenced: *fenced,
+                        closed: scope.sealed,
+                    },
+                    Kind::FormulaBlock { .. } => Kind::FormulaBlock {
+                        literal: String::new(),
+                    },
+                    _ => return,
+                };
                 (kind, node.anchor.clone(), node.attributes.clone(), false, 0)
             }
             TileItem::Node(TileNode::Leaf {

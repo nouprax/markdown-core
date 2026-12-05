@@ -3854,3 +3854,144 @@ fn a_line_of_a_fenced_block_is_cut_in_its_line() {
         }
     }
 }
+
+/// Code (indented) is a leaf of lines that are kept as written, in pieces:
+/// a piece ends at a line of it or in one, a blank line is with the line
+/// before it, and an edit in a line reads the piece of that line.
+#[test]
+fn lines_of_indented_code_are_pieces() {
+    let shapes = [
+        "    a\n    b\n    c\n",
+        "    a\n\n\n    b\n\n",
+        "    a\n      \n    b\n      \n",
+        "    a\n  \n\tb\n \tc\nd\n",
+        "> \ta\n>     b\n>\n>     c\nd\n",
+        "-     a\n\n      b\n      c\n- d\n",
+        "1.      a\n        b\n\n   c\n",
+        "    a\n    b\n\nc\n\n    d\n    e",
+        "    a\n    b\n> c\n",
+        "    a\n    - b\n    > c\n    # d\n",
+        "a\n\n    b\n    c\n***\n",
+    ];
+    for source in shapes {
+        let session = Session::open(source, DialectProfile::core()).expect("open");
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.materialize_ast(),
+            baseline_parse(source),
+            "{source:?}"
+        );
+        assert!(snapshot.piece_count() >= 2, "pieces of {source:?}");
+        for at in 0..=source.len() {
+            for text in ["x", " ", "\n", "    "] {
+                let mut session = Session::open(source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::insert(at, text)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} with {text:?} at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+            if at < source.len() {
+                let mut session = Session::open(source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::delete(at, at + 1)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} less the byte at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+        }
+    }
+
+    // A line of it that is wide is cut in the line.
+    let mut wide = String::new();
+    while wide.len() < 40_000 {
+        wide.push_str("let value = other + 1; ");
+    }
+    for (head, tail) in [
+        ("    ", "\n    last\n\nafter\n"),
+        ("> -     first\n>       ", "\n"),
+    ] {
+        let source = format!("before\n\n{head}{wide}{tail}");
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let mut before = session.snapshot();
+        assert!(
+            before.piece_count() >= wide.len() / 2_048,
+            "{head:?} has {} pieces",
+            before.piece_count()
+        );
+        assert_eq!(
+            before.materialize_ast(),
+            baseline_parse(&source),
+            "{head:?}"
+        );
+        let from = 8 + head.len();
+        for (step, edit) in [
+            Edit::insert(from + 20_001, "abc"),
+            Edit::delete(from + 10_000, from + 10_007),
+            Edit::insert(from + 30_000, "\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (after, diff) = session
+                .submit_edits(before.revision(), &[edit])
+                .expect("edit the line");
+            let now = after.text();
+            assert_eq!(
+                after.materialize_ast(),
+                baseline_parse(&now),
+                "{head:?} step {step}"
+            );
+            let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+            checks::check_same(&now, &after, &fresh.snapshot());
+            diffs::check_diff(&now, &before, &after, &diff);
+            let counters = after.counters();
+            assert_eq!(counters.full_fallbacks, 0);
+            assert!(
+                counters.scanned_bytes < 16_384,
+                "{head:?} step {step} scanned {} bytes",
+                counters.scanned_bytes
+            );
+            before = after;
+        }
+    }
+
+    // An edit in a line of much code reads that line.
+    let mut source = String::new();
+    for index in 0..3_000 {
+        source.push_str(&format!("    line {index} of it\n"));
+        if index % 7 == 0 {
+            source.push('\n');
+        }
+    }
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let at = source[..source.len() / 2].rfind("line").expect("a line");
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::insert(at, "z")])
+        .expect("edit");
+    let now = after.text();
+    assert_eq!(after.materialize_ast(), baseline_parse(&now));
+    diffs::check_diff(&now, &before, &after, &diff);
+    assert!(
+        after.counters().scanned_bytes < 400,
+        "scanned {} bytes",
+        after.counters().scanned_bytes
+    );
+}

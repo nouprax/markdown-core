@@ -908,24 +908,54 @@ impl<'a> Compiler<'a> {
     }
 
     fn code_block_indented(&self, index: usize) -> Node {
-        let mut literal = self.literal_lines(index, &[Name::CodeFlowChunk]);
-        // Blank lines at the end are not the code's.
-        while literal.ends_with('\n') {
-            let body = &literal[..literal.len() - 1];
-            let line = body.rfind('\n').map_or(0, |at| at + 1);
-            if body[line..]
-                .bytes()
-                .all(|byte| matches!(byte, b' ' | b'\t'))
-                && !body.is_empty()
-            {
-                literal.truncate(line);
-            } else {
-                break;
+        self.indented_lines(index, false, false)
+    }
+
+    /// The code (indented) at `index`, of the lines that the text holds
+    /// of it: it is `resumed` from lines before the text, and `open` to
+    /// lines after it.
+    fn indented_lines(&self, index: usize, resumed: bool, open: bool) -> Node {
+        let mut literal = String::new();
+        let mut ended = false;
+        for child in self.inside(index) {
+            let name = self.name(child);
+            if name == Name::CodeFlowChunk {
+                literal.push_str(&self.value(child));
+                ended = false;
+            } else if name == Name::LineEnding {
+                literal.push('\n');
+                ended = true;
             }
         }
-        let end = self
-            .blank_tail(self.exits[index])
-            .unwrap_or_else(|| self.end(index));
+        // Where more lines are after, the text ends in a line of the code
+        // or with its line ending.
+        if !open {
+            if !ended {
+                literal.push('\n');
+            }
+            // Blank lines at the end are not the code's: the first line
+            // here is one of it, or the rest of one.
+            while literal.ends_with('\n') {
+                let body = &literal[..literal.len() - 1];
+                let line = body.rfind('\n').map_or(0, |at| at + 1);
+                let first = if resumed { line == 0 } else { body.is_empty() };
+                if body[line..]
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t'))
+                    && !first
+                {
+                    literal.truncate(line);
+                } else {
+                    break;
+                }
+            }
+        }
+        let end = if open {
+            self.end(index)
+        } else {
+            self.blank_tail(self.exits[index])
+                .unwrap_or_else(|| self.end(index))
+        };
         Node::new(
             Kind::CodeBlock {
                 info: None,
@@ -2641,7 +2671,10 @@ enum SpineTask {
 /// Whether `name` is a block of lines between fences, which is one tile a
 /// line.
 fn fenced(name: Name) -> bool {
-    matches!(name, Name::CodeFenced | Name::FormulaFlow)
+    matches!(
+        name,
+        Name::CodeFenced | Name::FormulaFlow | Name::CodeIndented
+    )
 }
 
 fn item_between_token(name: Name) -> bool {
@@ -3221,6 +3254,10 @@ impl Compiler<'_> {
     /// that the tile holds of it, and whether its closing line is here:
     /// it is `resumed` from a piece before, and `open` to the one after.
     fn raw_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, bool) {
+        if self.name(index) == Name::CodeIndented {
+            // No line closes it: no piece of it waits for one.
+            return (self.indented_lines(index, resumed, open), true);
+        }
         let (fence, chunk) = self.fence_names(index);
         let fences = self
             .inside(index)
