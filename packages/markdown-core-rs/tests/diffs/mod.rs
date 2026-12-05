@@ -15,7 +15,7 @@ type Head = (
     markdown_core::ast::Attributes,
     u32,
     Option<u32>,
-    Option<bool>,
+    bool,
 );
 
 /// What a tile reads as, with offsets from its start.

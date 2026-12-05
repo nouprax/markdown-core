@@ -32,7 +32,9 @@ const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeHead {
     /// The node, with its fields and none of the nodes it holds. Its span
-    /// is its share of what was read: the whole of it is asked for
+    /// is empty, at zero: no head tells where its node is, so none
+    /// changes when its node moves or is more, and the whole of it is
+    /// asked for
     /// ([`Snapshot::container_bounds`][crate::session::Snapshot::container_bounds]).
     pub shell: Node,
     /// Which of the lists of nodes that `shell` holds takes what the read
@@ -47,8 +49,9 @@ pub struct NodeHead {
     /// counts them: the column of the first cell, in a row of a table.
     pub offset: Option<u32>,
     /// Whether the fence that closes the node is there, where a fence
-    /// does: a fenced code block, a formula block, a directive.
-    pub closed: Option<bool>,
+    /// does: a fenced code block, a formula block, a directive. A node
+    /// that no fence closes is closed.
+    pub closed: bool,
     /// Present in the read that the node starts in.
     pub opener: Option<ContainerOpener>,
 }
@@ -77,7 +80,7 @@ fn shown(
         shell,
         slot: 0,
         offset: None,
-        closed: None,
+        closed: true,
         opener,
     }
 }
@@ -1609,7 +1612,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let head = Head {
             shown: NodeHead {
                 slot,
-                closed: fenced.then_some(scope.sealed),
+                closed: !fenced || scope.sealed,
                 ..shown(
                     kind,
                     anchor,

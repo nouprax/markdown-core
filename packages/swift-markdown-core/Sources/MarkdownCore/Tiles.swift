@@ -95,7 +95,8 @@ public struct ContainerOpener: Sendable, Hashable {
 /// read is a part of.
 public struct NodeHead: Sendable, Hashable {
     /// The node, with its fields and none of the nodes it holds. Its span
-    /// is its share of what was read: the whole of it is asked for
+    /// is empty, at zero, so no head changes when its node moves or is
+    /// more: the whole of it is asked for
     /// (``Snapshot/containerBounds(inTile:depth:)``).
     public let shell: any Markup
     /// Which of the lists of nodes that ``shell`` holds takes what the read
@@ -109,8 +110,9 @@ public struct NodeHead: Sendable, Hashable {
     /// counts them: the column of the first cell, in a row of a table.
     public let offset: Int?
     /// Whether the fence that closes the node is there, where a fence
-    /// does: a fenced code block, a formula block, a directive.
-    public let closed: Bool?
+    /// does: a fenced code block, a formula block, a directive. A node
+    /// that no fence closes is closed.
+    public let closed: Bool
     /// The node's start; present in the read that the node starts in.
     public let opener: ContainerOpener?
 

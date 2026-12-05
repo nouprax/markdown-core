@@ -301,15 +301,7 @@ impl Plan {
     pub(crate) fn into_nodes(self) -> TileNodes {
         TileNodes {
             bounds: self.bounds,
-            path: self
-                .heads
-                .into_iter()
-                .map(|head| {
-                    let mut shown = head.shown;
-                    shown.shell.span = head.extent;
-                    shown
-                })
-                .collect(),
+            path: self.heads.into_iter().map(|head| head.shown).collect(),
             nodes: self.nodes,
             piece: self.piece,
         }
@@ -737,7 +729,7 @@ impl Reader<'_> {
                 } else {
                     MarkRole::Close
                 };
-                tokens[first].class = if found.shown.closed == Some(true) {
+                tokens[first].class = if found.shown.closed {
                     mark(role, MarkState::Paired, Some(Partner::Container(head)))
                 } else {
                     mark(role, MarkState::Unclosed, None)

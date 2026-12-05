@@ -33,7 +33,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
         shell.kind,
         Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
     );
-    if head.closed.is_some() != fenced {
+    if !fenced && !head.closed {
         return false;
     }
     match (&shell.kind, &node.kind) {
@@ -97,7 +97,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
                 && language == two
                 && fenced == three
                 && closed == four
-                && head.closed == Some(*closed)
+                && head.closed == *closed
                 && literal.is_empty()
                 && lone
         }
@@ -170,9 +170,10 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 .iter()
                 .copied()
                 .find(|node| node.span == bounds && same(head, node));
-            // The span of a head is its share of what was read.
-            assert!(
-                holds(bounds, head.shell.span) && holds(nodes.bounds, head.shell.span),
+            // No head tells where its node is.
+            assert_eq!(
+                head.shell.span,
+                Bounds::new(0, 0),
                 "span of head {index} {head:?} of tile {tile} in {source:?}"
             );
             assert!(

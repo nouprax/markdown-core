@@ -323,13 +323,10 @@ class SnapshotTest {
                 (0 until held.tileCount).map { tile ->
                     val nodes = held.tileNodes(tile)
                     nodes.path.map { head ->
-                        // The node of a head spans its share of the tile, the lines without
-                        // the blank line after them, and tells no more.
-                        assertEquals(nodes.bounds.start, head.shell.span.start)
-                        assertTrue(head.shell.span.start < head.shell.span.end)
-                        assertTrue(head.shell.span.end <= nodes.bounds.end)
+                        // The node of a head tells no place, and no more than its fields.
+                        assertEquals(Bounds(0, 0), head.shell.span)
                         assertEquals(
-                            Triple<Int, Int?, Boolean?>(0, null, null),
+                            Triple<Int, Int?, Boolean>(0, null, true),
                             Triple(head.slot, head.offset, head.closed),
                         )
                         val level =

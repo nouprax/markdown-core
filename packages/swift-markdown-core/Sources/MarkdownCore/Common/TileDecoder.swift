@@ -117,15 +117,15 @@ extension WireDecoder {
     private struct Head {
         let slot: Int
         let offset: Int?
-        let closed: Bool?
+        let closed: Bool
         let opener: ContainerOpener?
     }
 
     private mutating func head() -> Head {
         let slot = count()
         let offset = optional { $0.count() }
-        let fence = u8()
+        let closed = u8() != 0
         let opener = optional { ContainerOpener(bounds: $0.bounds(), headNodes: $0.count()) }
-        return Head(slot: slot, offset: offset, closed: fence == 0 ? nil : fence == 2, opener: opener)
+        return Head(slot: slot, offset: offset, closed: closed, opener: opener)
     }
 }

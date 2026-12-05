@@ -173,11 +173,7 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
         if let Some(offset) = head.offset {
             out.u32(offset);
         }
-        out.u8(match head.closed {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        });
+        out.bool(head.closed);
         out.bool(head.opener.is_some());
         if let Some(opener) = head.opener {
             out.bounds(opener.bounds, text, unit);

@@ -13,12 +13,12 @@ import Testing
         var opens: [[Bool]] = []
         for tile in 0..<held.tileCount {
             let read = try held.nodes(inTile: tile)
-            // The node of a head holds no node, spans its share of the tile,
-            // the lines without the blank line after them, and tells no more.
+            // The node of a head holds no node, tells no place, and no more
+            // than its fields.
             for head in read.path {
                 let span = head.shell.span
-                #expect(span.start == read.bounds.start && span.start < span.end && span.end <= read.bounds.end)
-                #expect(head.slot == 0 && head.offset == nil && head.closed == nil)
+                #expect(span.start == 0 && span.end == 0)
+                #expect(head.slot == 0 && head.offset == nil && head.closed)
             }
             levels.append(
                 read.path.map { head in

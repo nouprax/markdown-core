@@ -2051,16 +2051,14 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
     const held = session.snapshot();
     const paths = [];
     for (let tile = 0; tile < held.tileCount; tile += 1) {
-        const { bounds, path } = held.tileNodes(tile);
+        const { path } = held.tileNodes(tile);
         paths.push(path.map(({ shell, opener }) => [shell.kind, shell.level ?? null, opener !== null]));
-        // The node of a head holds no node, and spans its share of the tile:
-        // the lines, without the blank line after them.
+        // The node of a head holds no node and tells no place.
         for (const { shell, slot, offset, closed } of path) {
             assert.deepEqual(
-                [shell.content, shell.span.start, slot, offset, closed],
-                [[], bounds.start, 0, null, null]
+                [shell.content, shell.span.start, shell.span.end, slot, offset, closed],
+                [[], 0, 0, 0, null, true]
             );
-            assert.ok(shell.span.start < shell.span.end && shell.span.end <= bounds.end);
         }
     }
     assert.deepEqual(paths, [

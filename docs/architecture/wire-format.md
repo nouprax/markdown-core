@@ -152,8 +152,8 @@ a reader that received only a pointer knows where the message ends.
 - Status 5 is what one tile, or a part of one, adds to the document: the
   `Bounds` that were read; its path, a `u32` count of heads, outermost first,
   each written as what it tells beside its node: `u32` slot, `Bool` then the
-  `u32` offset where the node counts one, `u8` closed (`0` no fence closes
-  such a node, `1` the fence is not there, `2` it is), and `Bool` then the
+  `u32` offset where the node counts one, `Bool` closed (the fence that
+  closes the node is there, or no fence closes such a node), and `Bool` then the
   opener's `Bounds` and `u32` head node count when the node starts in what
   was read; `Bool` then the `Bounds` and `String` literal of the lines the
   tile holds of a fenced block; then the body of a status `0` message: the

@@ -133,11 +133,10 @@ export class Decoder {
     decodeTile(): TileNodes {
         this.header();
         const bounds = this.bounds();
-        const closes: readonly (boolean | null)[] = [null, false, true];
         const heads = this.list(() => ({
             slot: this.u32(),
             offset: this.optional(() => this.u32()),
-            closed: closes[this.u8()] ?? null,
+            closed: this.bool(),
             opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
         }));
         const piece = this.optional(() => ({ bounds: this.bounds(), literal: this.string() }));

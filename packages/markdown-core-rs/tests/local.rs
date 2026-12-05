@@ -737,10 +737,7 @@ fn token_and_node_offsets_in_wide_units() {
                 if let Some(offset) = head.offset {
                     assert_eq!(fields.number(4), offset as usize);
                 }
-                assert_eq!(
-                    fields.number(1),
-                    head.closed.map_or(0, |closed| 1 + usize::from(closed))
-                );
+                assert_eq!(fields.flag(), head.closed);
                 assert_eq!(fields.flag(), head.opener.is_some());
                 if let Some(opener) = head.opener {
                     assert_eq!(fields.bounds(), want(opener.bounds));

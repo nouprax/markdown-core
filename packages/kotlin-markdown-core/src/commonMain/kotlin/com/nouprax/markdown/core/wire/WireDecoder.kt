@@ -204,7 +204,7 @@ internal object WireDecoder {
                     Head(
                         slot = count(),
                         offset = optional { count() },
-                        closed = u8().let { if (it == 0) null else it == 2 },
+                        closed = u8() != 0,
                         opener = optional { ContainerOpener(bounds(), count()) },
                     )
                 }
@@ -227,7 +227,7 @@ internal object WireDecoder {
         private class Head(
             val slot: Int,
             val offset: Int?,
-            val closed: Boolean?,
+            val closed: Boolean,
             val opener: ContainerOpener?,
         )
 

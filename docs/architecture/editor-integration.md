@@ -344,10 +344,10 @@ pub struct LeafPiece {
 }
 
 pub struct NodeHead {
-    pub shell: Node,                       // the node with none of the nodes it holds
+    pub shell: Node,                       // the node with none of the nodes it holds, span `0..0`
     pub slot: u32,                         // which list of `shell` takes what the read has of it
     pub offset: Option<u32>,               // nodes of that list before the read, where counted
-    pub closed: Option<bool>,              // the fence that closes it is there, where a fence does
+    pub closed: bool,                      // the fence that closes it is there, where a fence does
     pub opener: Option<ContainerOpener>,   // present when this read opens it
 }
 
@@ -370,16 +370,19 @@ node whose span is inside the bounds that were read is a complete node of
 (§2.3) are read by that law, so a row of a table is a node of its tile and a
 head of a part of it, and the same holds for any node of a line.
 
-`shell.span` is the node's share of what was read, not the node's span: the
-whole is `container_bounds`, and no head of an inner tile changes when its
-container grows or moves. `slot` is `0` for the title of a callout, the head
+`shell.span` is `0..0` in each head: a head tells neither where its node
+starts nor where it ends, so no head of an inner tile changes when its
+container grows or moves, and the whole is `container_bounds`. `slot` is `0` for the title of a callout, the head
 of a table, the label of a directive and the term of a definition, `1` for the
 content after them, `1 + k` for the `k`-th `: ` of a definition, and `0` in a
 node that holds one list. `offset` is told where the node counts it in bounded
 time: the column of the first cell that a part of a row holds, with the
 `columns` of the `Table` head around it cut to the columns of those cells, so
-cell `i` of `nodes` is in column `i` of `columns`. `closed` is `Some` for a
-fenced code block, a formula block and a directive.
+cell `i` of `nodes` is in column `i` of `columns`. No other node counts it:
+the place of an item in its list would change in each tile after an item
+that is typed, which is the cost that a head with no span is there to avoid.
+`closed` tells whether the fence of a fenced code block, a formula block or a
+directive is there, and is `true` for a node that no fence closes.
 
 Fenced code blocks (`CodeFenced`) and fenced formula blocks (`$$` / `\[`
 `FormulaFlow` as well as ```` ```formula ````) are leaves in the canonical AST,

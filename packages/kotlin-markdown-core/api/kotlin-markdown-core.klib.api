@@ -1263,10 +1263,10 @@ final class com.nouprax.markdown.core/Metadata : com.nouprax.markdown.core/Marku
 }
 
 final class com.nouprax.markdown.core/NodeHead { // com.nouprax.markdown.core/NodeHead|null[0]
-    constructor <init>(com.nouprax.markdown.core/Markup, kotlin/Int, kotlin/Int?, kotlin/Boolean?, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/NodeHead.<init>|<init>(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean?;com.nouprax.markdown.core.ContainerOpener?){}[0]
+    constructor <init>(com.nouprax.markdown.core/Markup, kotlin/Int, kotlin/Int?, kotlin/Boolean, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/NodeHead.<init>|<init>(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
 
     final val closed // com.nouprax.markdown.core/NodeHead.closed|{}closed[0]
-        final fun <get-closed>(): kotlin/Boolean? // com.nouprax.markdown.core/NodeHead.closed.<get-closed>|<get-closed>(){}[0]
+        final fun <get-closed>(): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.closed.<get-closed>|<get-closed>(){}[0]
     final val offset // com.nouprax.markdown.core/NodeHead.offset|{}offset[0]
         final fun <get-offset>(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.offset.<get-offset>|<get-offset>(){}[0]
     final val opener // com.nouprax.markdown.core/NodeHead.opener|{}opener[0]
@@ -1279,9 +1279,9 @@ final class com.nouprax.markdown.core/NodeHead { // com.nouprax.markdown.core/No
     final fun component1(): com.nouprax.markdown.core/Markup // com.nouprax.markdown.core/NodeHead.component1|component1(){}[0]
     final fun component2(): kotlin/Int // com.nouprax.markdown.core/NodeHead.component2|component2(){}[0]
     final fun component3(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.component3|component3(){}[0]
-    final fun component4(): kotlin/Boolean? // com.nouprax.markdown.core/NodeHead.component4|component4(){}[0]
+    final fun component4(): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.component4|component4(){}[0]
     final fun component5(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.component5|component5(){}[0]
-    final fun copy(com.nouprax.markdown.core/Markup = ..., kotlin/Int = ..., kotlin/Int? = ..., kotlin/Boolean? = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/NodeHead // com.nouprax.markdown.core/NodeHead.copy|copy(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean?;com.nouprax.markdown.core.ContainerOpener?){}[0]
+    final fun copy(com.nouprax.markdown.core/Markup = ..., kotlin/Int = ..., kotlin/Int? = ..., kotlin/Boolean = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/NodeHead // com.nouprax.markdown.core/NodeHead.copy|copy(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/NodeHead.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/NodeHead.toString|toString(){}[0]

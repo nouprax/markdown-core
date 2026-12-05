@@ -116,8 +116,8 @@ public data class ContainerOpener(
  * is a part of.
  *
  * [shell] is the node, with its fields and none of the nodes it holds; its
- * span is its share of what was read, and the whole of it is asked for
- * ([Snapshot.containerBounds]). [slot] tells which of the lists of nodes that
+ * span is empty, at zero, so no head changes when its node moves or is more,
+ * and the whole of it is asked for ([Snapshot.containerBounds]). [slot] tells which of the lists of nodes that
  * [shell] holds takes what the read has of it after the nodes of its head
  * ([ContainerOpener.headNodes]): the title of a callout, the head of a table,
  * the label of a directive and the term of a definition are `0` and the
@@ -126,13 +126,13 @@ public data class ContainerOpener(
  * before the read, where the node counts them: the column of the first cell,
  * in a row of a table. [closed] tells whether the fence that closes the node
  * is there, where a fence does: a fenced code block, a formula block, a
- * directive. [opener] is present in the read that the node starts in.
+ * directive; a node that no fence closes is closed. [opener] is present in the read that the node starts in.
  */
 public data class NodeHead(
     public val shell: Markup,
     public val slot: Int,
     public val offset: Int?,
-    public val closed: Boolean?,
+    public val closed: Boolean,
     public val opener: ContainerOpener?,
 )
 
