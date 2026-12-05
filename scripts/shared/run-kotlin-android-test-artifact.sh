@@ -137,7 +137,11 @@ fi
     >"$diagnostic_dir/emulator.txt" 2>&1 &
 emulator_pid=$!
 
-for _ in $(seq 1 180); do
+# The phases that wait for the device end at a time, not after a count of
+# calls: a call that runs out its own time each round would make a count
+# outlast the job.
+deadline=$((SECONDS + 180))
+while [ "$SECONDS" -lt "$deadline" ]; do
     if ! kill -0 "$emulator_pid" 2>/dev/null; then
         echo "Android emulator exited before adb connected" >&2
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
@@ -152,7 +156,8 @@ if [ "$(device 10s get-state 2>/dev/null || true)" != device ]; then
     echo "Android emulator did not connect to adb within three minutes" >&2
     exit 1
 fi
-for _ in $(seq 1 180); do
+deadline=$((SECONDS + 360))
+while [ "$SECONDS" -lt "$deadline" ]; do
     if ! kill -0 "$emulator_pid" 2>/dev/null; then
         echo "Android emulator exited before boot completed" >&2
         sed -n '1,320p' "$diagnostic_dir/emulator.txt" >&2
