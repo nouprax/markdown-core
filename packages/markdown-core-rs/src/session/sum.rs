@@ -22,7 +22,7 @@ const FANOUT_MAX: usize = 8;
 pub trait TreeStats: Copy + Default + core::fmt::Debug {
     /// The summary of the run of `self` followed by the run of `right`.
     #[must_use]
-    fn combine(self, right: Self) -> Self;
+    fn combine(&self, right: &Self) -> Self;
 }
 
 /// An item of a tree.
@@ -124,7 +124,7 @@ fn node_of_items<T: TreeItem>(items: Vec<Arc<T>>) -> Arc<TreeNode<T>> {
     let mut stats = T::Stats::default();
     let mut sums = Vec::with_capacity(items.len());
     for item in &items {
-        stats = stats.combine(item.stats());
+        stats = stats.combine(&item.stats());
         sums.push(stats);
     }
     Arc::new(TreeNode {
@@ -143,7 +143,7 @@ fn node_of_nodes<T: TreeItem>(mut list: Vec<Arc<TreeNode<T>>>) -> Arc<TreeNode<T
     let mut sums = Vec::with_capacity(list.len());
     let mut counts = Vec::with_capacity(list.len());
     for node in &list {
-        stats = stats.combine(node.stats());
+        stats = stats.combine(&node.stats());
         total += node.count();
         sums.push(stats);
         counts.push(total);
@@ -498,63 +498,113 @@ impl<T: TreeItem> SumTree<T> {
             .map_or(0, |root| usize::from(root.tier()))
     }
 
-    /// Item `index`, with the summary of the items before it (`O(log n)`).
-    #[must_use]
-    pub fn place(&self, index: usize) -> Option<Place<'_, T>> {
+    /// Item `index`, with what `step` makes of `sum` and the summary of
+    /// each stretch of items before it, in order (`O(log n)`).
+    fn descend<A>(
+        &self,
+        index: usize,
+        mut sum: A,
+        step: impl Fn(&A, &T::Stats) -> A,
+    ) -> Option<(&Arc<T>, A)> {
         let mut node = self.root.as_ref()?.as_ref();
         if index >= node.count() {
             return None;
         }
-        let mut before = T::Stats::default();
         let mut at = index;
         loop {
             let (child, skipped) = node.child_at(at);
-            before = before.combine(node.before(child));
+            if let Some(before) = child.checked_sub(1) {
+                sum = step(&sum, &node.sums[before]);
+            }
             at -= skipped;
             match &node.kids {
-                Kids::Items(items) => {
-                    return Some(Place {
-                        item: &items[child],
-                        index,
-                        before,
-                    });
-                }
+                Kids::Items(items) => return Some((&items[child], sum)),
                 Kids::Nodes { list, .. } => node = list[child].as_ref(),
             }
         }
     }
 
+    /// Item `index`, with the summary of the items before it (`O(log n)`).
+    #[must_use]
+    pub fn place(&self, index: usize) -> Option<Place<'_, T>> {
+        self.descend(index, T::Stats::default(), TreeStats::combine)
+            .map(|(item, before)| Place {
+                item,
+                index,
+                before,
+            })
+    }
+
+    /// Item `index`, with the sum of `measure` over the items before it:
+    /// `measure` of a stretch and then another is the sum of that of each
+    /// (`O(log n)`).
+    pub fn place_sum<M: Copy + Default + core::ops::Add<Output = M>>(
+        &self,
+        index: usize,
+        measure: impl Fn(&T::Stats) -> M,
+    ) -> Option<(&Arc<T>, M)> {
+        self.descend(index, M::default(), |sum, next| *sum + measure(next))
+    }
+
     /// Item `index` (`O(log n)`).
     #[must_use]
     pub fn item(&self, index: usize) -> Option<&Arc<T>> {
-        self.place(index).map(|place| place.item)
+        self.descend(index, (), |&(), _| ()).map(|(item, ())| item)
+    }
+
+    /// The first item with which what `step` makes of the stretches up to
+    /// and including it meets `met`, which stays met once it is; the last
+    /// item when none does. With it, its index and what `step` makes of
+    /// the stretches before it (`O(log n)`).
+    fn find<A>(
+        &self,
+        mut sum: A,
+        step: impl Fn(&A, &T::Stats) -> A,
+        met: impl Fn(&A) -> bool,
+    ) -> Option<(&Arc<T>, usize, A)> {
+        let mut node = self.root.as_ref()?.as_ref();
+        let mut index = 0usize;
+        loop {
+            let child = node
+                .sums
+                .partition_point(|next| !met(&step(&sum, next)))
+                .min(node.width() - 1);
+            index += node.count_before(child);
+            if let Some(before) = child.checked_sub(1) {
+                sum = step(&sum, &node.sums[before]);
+            }
+            match &node.kids {
+                Kids::Items(items) => return Some((&items[child], index, sum)),
+                Kids::Nodes { list, .. } => node = list[child].as_ref(),
+            }
+        }
     }
 
     /// The first item with which the summary of the items up to and
     /// including it meets `met`, which stays met once it is; the last item
     /// when none does (`O(log n)`).
     pub fn seek(&self, met: impl Fn(&T::Stats) -> bool) -> Option<Place<'_, T>> {
-        let mut node = self.root.as_ref()?.as_ref();
-        let mut before = T::Stats::default();
-        let mut index = 0usize;
-        loop {
-            let child = node
-                .sums
-                .partition_point(|sum| !met(&before.combine(*sum)))
-                .min(node.width() - 1);
-            index += node.count_before(child);
-            before = before.combine(node.before(child));
-            match &node.kids {
-                Kids::Items(items) => {
-                    return Some(Place {
-                        item: &items[child],
-                        index,
-                        before,
-                    });
-                }
-                Kids::Nodes { list, .. } => node = list[child].as_ref(),
-            }
-        }
+        self.find(T::Stats::default(), TreeStats::combine, met)
+            .map(|(item, index, before)| Place {
+                item,
+                index,
+                before,
+            })
+    }
+
+    /// [`SumTree::seek`] by the sum of `measure` over the items, which is
+    /// that of a stretch and then another summed: the item, its index and
+    /// the sum over the items before it (`O(log n)`).
+    pub fn seek_sum<M: Copy + Default + core::ops::Add<Output = M>>(
+        &self,
+        measure: impl Fn(&T::Stats) -> M,
+        met: impl Fn(M) -> bool,
+    ) -> Option<(&Arc<T>, usize, M)> {
+        self.find(
+            M::default(),
+            |sum, next| *sum + measure(next),
+            |sum| met(*sum),
+        )
     }
 
     /// The item that `order` finds equal, among items in rising order:
@@ -575,7 +625,7 @@ impl<T: TreeItem> SumTree<T> {
                     return Some(Place {
                         item: &items[child],
                         index: index + child,
-                        before: before.combine(node.before(child)),
+                        before: before.combine(&node.before(child)),
                     });
                 }
                 Kids::Nodes { list, .. } => {
@@ -585,7 +635,7 @@ impl<T: TreeItem> SumTree<T> {
                         return None;
                     }
                     index += node.count_before(child);
-                    before = before.combine(node.before(child));
+                    before = before.combine(&node.before(child));
                     node = list[child].as_ref();
                 }
             }

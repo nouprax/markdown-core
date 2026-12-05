@@ -181,8 +181,8 @@ impl TextStats {
 }
 
 impl TreeStats for TextStats {
-    fn combine(self, right: Self) -> Self {
-        TextStats::combine(self, right)
+    fn combine(&self, right: &Self) -> Self {
+        TextStats::combine(*self, *right)
     }
 }
 

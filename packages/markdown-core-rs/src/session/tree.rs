@@ -872,7 +872,7 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
                 depth = depth.saturating_sub(1);
                 if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
                     let (_, body) = waits.swap_remove(at);
-                    piece = piece.combine(TileStats::of_body(body));
+                    piece = piece.combine(&TileStats::of_body(body));
                 }
             }
             TileItem::Node(_) => {}
@@ -894,7 +894,7 @@ impl TileStats {
         let entry = rec.entry_state.depth();
         let mut stats = TileStats::level();
         for piece in pieces(entry, &rec.rel_items) {
-            stats = stats.combine(piece);
+            stats = stats.combine(&piece);
         }
         debug_assert_eq!(
             stats.balance.exit_from(entry),
@@ -908,7 +908,7 @@ impl TileStats {
             Some(rec.kept_depth + usize::from(rec.entry_state.in_row() && rec.exit_state.in_row())),
             "the items of a tile close what the tile closes"
         );
-        stats.combine(TileStats::end(
+        stats.combine(&TileStats::end(
             (rec.tile_bytes, rec.ends_tile()),
             reach,
             rec.tail_blank_quotes,
@@ -918,7 +918,7 @@ impl TileStats {
 }
 
 impl TreeStats for TileStats {
-    fn combine(self, right: Self) -> Self {
+    fn combine(&self, right: &Self) -> Self {
         TileStats::combine(self, right)
     }
 }
@@ -980,12 +980,12 @@ impl TileTree {
         let mut sum = TileStats::default();
         self.tree.walk(pieces.start, &mut |visit| match visit {
             Visit::Tree { stats, first } if first + stats.pieces <= pieces.end => {
-                sum = sum.combine(stats);
+                sum = sum.combine(&stats);
                 Walk::Pass
             }
             Visit::Tree { first, .. } if first < pieces.end => Walk::Open,
             Visit::Item { item, index } if index < pieces.end => {
-                sum = sum.combine(item.cached_stats);
+                sum = sum.combine(&item.cached_stats);
                 Walk::Pass
             }
             _ => Walk::Stop,
@@ -1063,8 +1063,8 @@ impl TileTree {
     /// Look up tile `tile_idx` and its absolute start byte in `O(log B)`.
     #[must_use]
     pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<TileRecord>)> {
-        let place = self.tree.place(tile_idx)?;
-        Some((place.before.bytes, place.item))
+        let (rec, start) = self.tree.place_sum(tile_idx, |stats| stats.bytes)?;
+        Some((start, rec))
     }
 
     /// Find `(tile_idx, tile_start_byte, rec)` matching `aim`, by the order of the `OrderKey`s.
@@ -1078,8 +1078,10 @@ impl TileTree {
     #[must_use]
     pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<TileRecord>)> {
         let clamped = byte_offset.min(self.stats().bytes);
-        let place = self.tree.seek(|stats| stats.bytes > clamped)?;
-        Some((place.index, place.before.bytes, place.item))
+        let (rec, index, start) = self
+            .tree
+            .seek_sum(|stats| stats.bytes, |bytes| bytes > clamped)?;
+        Some((index, start, rec))
     }
 
     /// Each tile in `0..limit_tile` that read as far as `mark_offset`
@@ -1137,7 +1139,7 @@ impl TileTree {
         let place = self.tree.seek(past)?;
         let mut scope = place.before;
         for (item, piece) in place.item.pieces().iter().enumerate() {
-            scope = scope.combine(*piece);
+            scope = scope.combine(piece);
             if past(&scope) {
                 let spot = Spot {
                     tile: place.index,
@@ -1178,7 +1180,7 @@ impl TileTree {
         rec.pieces()
             .iter()
             .take(spot.item)
-            .fold(TileStats::level(), |all, piece| all.combine(*piece))
+            .fold(TileStats::level(), |all, piece| all.combine(piece))
             .balance
             .exit_from(entry)
     }
@@ -1195,7 +1197,7 @@ impl TileTree {
             base = start;
             if from.item > 0 {
                 for (item, piece) in rec.pieces().iter().enumerate().skip(from.item) {
-                    let next = stats.combine(*piece);
+                    let next = stats.combine(piece);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: from.tile,
@@ -1211,7 +1213,7 @@ impl TileTree {
                     stats = next;
                 }
                 if stats.live {
-                    stats = stats.combine(rec.tail());
+                    stats = stats.combine(&rec.tail());
                 } else {
                     base += rec.tile_bytes;
                 }
@@ -1221,7 +1223,7 @@ impl TileTree {
         let mut stop = None;
         self.tree.walk(first, &mut |visit| match visit {
             Visit::Tree { stats: all, .. } => {
-                let next = stats.combine(all);
+                let next = stats.combine(&all);
                 if !fits(&next) {
                     return Walk::Open;
                 }
@@ -1229,20 +1231,20 @@ impl TileTree {
                 Walk::Pass
             }
             Visit::Item { item: rec, index } => {
-                let next = stats.combine(rec.cached_stats);
+                let next = stats.combine(&rec.cached_stats);
                 if fits(&next) {
                     stats = next;
                     return Walk::Pass;
                 }
                 for (item, piece) in rec.pieces().iter().enumerate() {
-                    let next = stats.combine(*piece);
+                    let next = stats.combine(piece);
                     if !fits(&next) {
                         stop = Some((Spot { tile: index, item }, *piece));
                         return Walk::Stop;
                     }
                     stats = next;
                 }
-                stats = stats.combine(rec.tail());
+                stats = stats.combine(&rec.tail());
                 Walk::Pass
             }
         });
@@ -1279,7 +1281,7 @@ impl TileTree {
                     stats = rec.tail();
                 }
                 for item in (0..to).rev() {
-                    let next = list[item].combine(stats);
+                    let next = list[item].combine(&stats);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: before.tile,
@@ -1302,7 +1304,7 @@ impl TileTree {
         let mut stop = None;
         self.tree.walk_back(limit, &mut |visit| match visit {
             Visit::Tree { stats: all, .. } => {
-                let next = all.combine(stats);
+                let next = all.combine(&stats);
                 if !fits(&next) {
                     return Walk::Open;
                 }
@@ -1311,7 +1313,7 @@ impl TileTree {
                 Walk::Pass
             }
             Visit::Item { item: rec, index } => {
-                let next = rec.cached_stats.combine(stats);
+                let next = rec.cached_stats.combine(&stats);
                 if fits(&next) {
                     stats = next;
                     base -= rec.tile_bytes;
@@ -1320,14 +1322,14 @@ impl TileTree {
                 let list = rec.pieces();
                 let mut part = rec.tail();
                 for item in (0..list.len()).rev() {
-                    let next = list[item].combine(part);
-                    if !fits(&next.combine(stats)) {
+                    let next = list[item].combine(&part);
+                    if !fits(&next.combine(&stats)) {
                         stop = Some((Spot { tile: index, item }, list[item]));
                         break;
                     }
                     part = next;
                 }
-                stats = part.combine(stats);
+                stats = part.combine(&stats);
                 base -= rec.tile_bytes;
                 if stop.is_some() {
                     Walk::Stop

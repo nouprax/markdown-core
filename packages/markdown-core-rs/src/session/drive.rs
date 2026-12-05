@@ -850,9 +850,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let Some(level) = self.levels.last_mut() else {
             return;
         };
-        level.total = level.total.combine(piece);
+        level.total = level.total.combine(&piece);
         if let Some(run) = level.run.as_mut().filter(|run| run.whole.is_none()) {
-            run.fold = run.fold.combine(piece);
+            run.fold = run.fold.combine(&piece);
         }
     }
 
@@ -895,7 +895,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             .as_ref()
             .is_some_and(|run| match &run.whole {
                 Some((_, until)) => spot < *until,
-                None => run.fold.combine(piece).blocks_from(depth, depth) == Some(1),
+                None => run.fold.combine(&piece).blocks_from(depth, depth) == Some(1),
             });
         let mut starts = false;
         if fuses {
@@ -1172,7 +1172,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 | CloseTail::TableRow { rel_end } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
             };
-        let total = level.total.combine(piece);
+        let total = level.total.combine(&piece);
         self.cursor = self.cursor.max(end);
         self.leave(level, Some(end));
         self.fold(total);

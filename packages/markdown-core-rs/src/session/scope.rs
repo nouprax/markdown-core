@@ -524,10 +524,24 @@ const SEAL_PRIME: u64 = (1 << 61) - 1;
 /// The base of a seal.
 const SEAL_BASE: u64 = 0x1F3D_5B79_9A1C_E4D3 % SEAL_PRIME;
 
+/// The sum of two numbers under the prime of a seal, each no more than it.
+fn seal_sum(one: u64, other: u64) -> u64 {
+    let sum = one + other;
+    if sum >= SEAL_PRIME {
+        sum - SEAL_PRIME
+    } else {
+        sum
+    }
+}
+
 /// The product of two numbers under the prime of a seal.
 fn seal_times(one: u64, other: u64) -> u64 {
-    let wide = u128::from(one) * u128::from(other) % u128::from(SEAL_PRIME);
-    u64::try_from(wide).unwrap_or(0)
+    // The prime is one less than a power of two: what is over that power
+    // counts once more.
+    let wide = u128::from(one) * u128::from(other);
+    let low = u64::try_from(wide & u128::from(SEAL_PRIME)).unwrap_or(0);
+    let top = u64::try_from(wide >> 61).unwrap_or(0);
+    seal_sum(low, top)
 }
 
 impl Default for Seal {
@@ -555,7 +569,7 @@ impl Seal {
     /// The seal of a stretch and then the stretch `right`.
     #[must_use]
     pub fn combine(self, right: Self) -> Self {
-        let sum = |left: u64, next: u64| (seal_times(left, right.power) + next) % SEAL_PRIME;
+        let sum = |left: u64, next: u64| seal_sum(seal_times(left, right.power), next);
         Self {
             cuts: sum(self.cuts, right.cuts),
             marks: sum(self.marks, right.marks),
@@ -834,15 +848,16 @@ impl TileStats {
     /// The summary of the stretch of `self` and then that of `right`,
     /// which starts where the tiles that end in `self` end.
     #[must_use]
-    pub fn combine(self, right: Self) -> Self {
+    pub fn combine(&self, right: &Self) -> Self {
         if !self.live {
-            return right;
+            return *right;
         }
         if !right.live {
-            return self;
+            return *self;
         }
         let shift = self.bytes;
-        let mut out = Self {
+        let (scope, first_anchor_end) = self.scope_with(right);
+        Self {
             bytes: self.bytes + right.bytes,
             pieces: self.pieces + right.pieces,
             // The ends of tiles where the least nodes of the text are open.
@@ -868,9 +883,15 @@ impl TileStats {
             } else {
                 self.last_tail_quotes
             },
-            scope: self.scope,
-            first_anchor_end: self.first_anchor_end,
-        };
+            scope,
+            first_anchor_end,
+        }
+    }
+
+    /// The peers of the least deep scope of the stretch of `self` and then
+    /// that of `right`, and where the identifier of the first ends.
+    fn scope_with(&self, right: &Self) -> (ScopeStats, Option<usize>) {
+        let shift = self.bytes;
         let (left, mut next) = (self.scope, right.scope.shifted(shift));
         if self.pieces > 0 {
             // The tile before the identifier line's tile ends in `self`.
@@ -889,19 +910,18 @@ impl TileStats {
         let (opens, closes) = (self.balance.opens, right.balance.closes);
         if opens > closes {
             // `right` is in the container that is open where `self` ends.
+            let mut scope = left;
             if opens == closes + 1 {
-                out.scope.tail_body = left.tail_body.then(next.outer_body);
+                scope.tail_body = left.tail_body.then(next.outer_body);
             }
-            return out;
+            return (scope, self.first_anchor_end);
         }
         if opens < closes {
             // `self` is in the container that `right` closes first.
-            out.scope = next;
-            out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
             if closes == opens + 1 {
-                out.scope.lead_body = left.outer_body.then(next.lead_body);
+                next.lead_body = left.outer_body.then(next.lead_body);
             }
-            return out;
+            return (next, right.first_anchor_end.map(|end| end + shift));
         }
         let across = opens > 0;
         let fused = left.has_peers() && next.has_peers() && peer_fuses(left.last, next.first);
@@ -944,9 +964,11 @@ impl TileStats {
                 _ => left.span.then(next.span),
             },
         };
-        if !left.has_peers() {
-            out.first_anchor_end = right.first_anchor_end.map(|end| end + shift);
-        }
+        let first_anchor_end = if left.has_peers() {
+            self.first_anchor_end
+        } else {
+            right.first_anchor_end.map(|end| end + shift)
+        };
         // The end of an identifier line that fuses is the end of its
         // identifier.
         let next_end = if anchors && next.blocks == 1 {
@@ -986,7 +1008,6 @@ impl TileStats {
                 scope.tail_blank = next.tail_blank;
             }
         }
-        out.scope = scope;
-        out
+        (scope, first_anchor_end)
     }
 }
