@@ -25,7 +25,8 @@ import Testing
                     if let lines = head.shell as? Paragraph { return lines.content.isEmpty ? 0 : -1 }
                     if let lines = head.shell as? Heading { return lines.content.isEmpty ? Int(lines.level) : -1 }
                     return -1
-                })
+                }
+            )
             opens.append(read.path.map { $0.opener != nil })
         }
         #expect(levels == [[0], [0], [1], [1]])
@@ -74,7 +75,8 @@ import Testing
             parts == [
                 [0, 0], [0, 64], nil, nil,
                 [1, 0], [1, 64],
-            ])
+            ]
+        )
         #expect(counts == [64, 6, 0, 0, 64, 6])
     }
 }
