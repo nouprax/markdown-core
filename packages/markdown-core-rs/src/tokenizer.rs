@@ -667,6 +667,44 @@ impl SpanEnds {
         shows
     }
 
+    /// What a construct that the end of the text stopped waits for, of
+    /// each sort but `%%`: text that shows one is read as one with it.
+    pub const WAITS: u64 = Self::CHEVRON | Self::PAREN | Self::SQUARE | Self::BRACE | Self::DOLLAR;
+
+    /// Each sort that [`SpanEnds::tail`] tells.
+    pub const TAILS: u64 = ((1 << 11) - 1) << 41;
+
+    /// What ties the sorts `scans` of what scans to attributes that end
+    /// the line of a heading, and that show its end: a sort of its own
+    /// for each, but one for code, whatever the size of its run. Text
+    /// that scans is not read as one with the text that shows its end,
+    /// but where that end is in such attributes, they are text, which
+    /// the text and the attributes tell when read as one.
+    #[must_use]
+    pub fn tail(scans: u64) -> u64 {
+        let ticks = ((1 << Self::TICKS) - 1) << 8;
+        let sorts = [
+            ticks,
+            Self::PERCENT,
+            Self::TITLE_QUOTE,
+            Self::TITLE_APOSTROPHE,
+            Self::TITLE_PAREN,
+            Self::DOLLARS,
+            Self::ROUND,
+            Self::BRACKET,
+            Self::CLOSE_COMMENT,
+            Self::CLOSE_CDATA,
+            Self::CLOSE_INSTRUCTION,
+        ];
+        let mut ties = 0;
+        for (place, sort) in sorts.into_iter().enumerate() {
+            if scans & sort != 0 {
+                ties |= 1 << (41 + place);
+            }
+        }
+        ties
+    }
+
     /// The ends of this text and of `other`, a text of its own.
     #[must_use]
     pub fn with(self, other: Self) -> Self {

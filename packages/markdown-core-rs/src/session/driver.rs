@@ -2646,6 +2646,35 @@ fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize, ties: u64)
     }
 }
 
+/// Each tile of the paragraph whose scope is at `depth` and that the tiles
+/// from `first` to `last` hold lines of.
+fn whole(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize, usize) {
+    let lines = Lines { tree, depth };
+    let item = tree
+        .tile_at(first)
+        .and_then(|(_, rec)| prose_of(rec))
+        .map_or(0, |prose| prose.item);
+    let before = lines.back(Spot { tile: first, item }, |span| span.tail_whole);
+    let after = lines.ahead(
+        Spot {
+            tile: last + 1,
+            item: 0,
+        },
+        |span| span.lead_whole,
+    );
+    // The first lines of it after where the lines before these stop, and
+    // the last before where those after them do.
+    let start = lines
+        .ahead(before.cut, |_| false)
+        .stop
+        .map_or(first, |(spot, _)| spot.tile);
+    let end = lines
+        .back(after.cut, |_| false)
+        .stop
+        .map_or(last, |(spot, _)| spot.tile);
+    (start.min(first), end.max(last))
+}
+
 /// The loose ends that tie lines to be read as one. What scans is asked of
 /// the text after it, and what pairs across lines does so as each line is
 /// read.
@@ -2743,6 +2772,14 @@ fn hulls(
         }
         if last == tile && leans(last + 1) {
             (first, last) = tied(tree, (first, last + 1), prose.depth, UNITES);
+        }
+        // Attributes that end a line could be text of a token that starts
+        // before them: where what scans before them meets what they
+        // show, what they are turns on each line of the paragraph, which
+        // is read as one.
+        let ends = lines(tree, first, last);
+        if ends.offers & ends.shows & SpanEnds::TAILS != 0 {
+            (first, last) = whole(tree, (first, last), prose.depth);
         }
         if first == last {
             continue;
@@ -6232,6 +6269,25 @@ fn compile_block_record(
             .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
         *ends = united.map_or(own, |lines| lines.with(own));
         ends.offers &= !SpanEnds::MORE;
+        // Attributes that end the line of a heading are text where a
+        // token of its text ends in them: what scans, or waits, at the
+        // end of lines before them, and that they show the end of, ties
+        // those lines to theirs, to be read as one. Each line that ends
+        // as attributes do could hold them, whatever it was read as here.
+        ends.offers |= SpanEnds::tail(own.offers);
+        let end = node.span.end.min(tile_bytes.len());
+        let shown = tile_bytes[node.span.start.min(end)..end]
+            .split(|byte| matches!(byte, b'\n' | b'\r'))
+            .fold(0, |shown, line| {
+                let line = line.trim_ascii_end();
+                match line.iter().position(|byte| *byte == b'{') {
+                    Some(brace) if line.ends_with(b"}") => {
+                        shown | SpanEnds::lexical(&line[brace..])
+                    }
+                    _ => shown,
+                }
+            });
+        ends.shows |= (shown & SpanEnds::WAITS) | SpanEnds::tail(shown);
         // The nodes that markers of other pieces open or close, and
         // what such a pair is told by: the line ending before a line that
         // goes on is whitespace of it, where the line starts in no raw

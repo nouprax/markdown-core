@@ -4296,3 +4296,98 @@ fn lines_of_comments_and_frontmatter_are_pieces() {
         );
     }
 }
+
+/// Attributes that end the line of a heading are text where a token of
+/// its text ends in them, also where that token starts in a line, or in
+/// a piece of the line, before theirs: what scans or waits there ties
+/// its lines to theirs, which are read as one.
+#[test]
+fn attributes_that_code_of_a_line_before_ends_in_are_text() {
+    let mut wide = String::new();
+    while wide.len() < 6_000 {
+        wide.push_str("let value = other - 1; ");
+    }
+    let ends = [
+        ("`", "`"),
+        ("``", "``"),
+        ("<a ", ">"),
+        ("%%", "%%"),
+        ("$", "$"),
+        ("$$", "$$"),
+        ("[", "]"),
+        ("[@k ", "]"),
+        ("^[", "]"),
+        ("<!--", "-->"),
+        ("<?", "?>"),
+        ("<![CDATA[", "]]>"),
+        ("\\\\(", "\\\\)"),
+        ("[a](u \"", "\")"),
+        ("[a](u '", "')"),
+        ("[a](", ")"),
+        ("*", "*"),
+    ];
+    for (open, close) in ends {
+        let mut shapes = vec![];
+        for tail in [
+            format!("{{#y k={close}}}"),
+            format!("{{#y {close}}}"),
+            format!("{{{close}}}"),
+            format!("{{#y k=\"{close}\"}}"),
+            String::from("{#y k=z}"),
+        ] {
+            shapes.push(format!("a {open}x\nb {tail}\n===\n"));
+            shapes.push(format!("a {open}x\nb\nc {tail}\n---\n\nd\n"));
+            shapes.push(format!("a {open}x {wide} {tail}\n===\n"));
+            shapes.push(format!("a {open}x {wide}\nb {tail}\n===\n"));
+        }
+        for source in shapes {
+            let session = Session::open(&source, DialectProfile::core()).expect("open");
+            let snapshot = session.snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(&source),
+                "{:?} to {:?}",
+                &source[..source.len().min(24)],
+                &source[source.len().saturating_sub(24)..]
+            );
+            checks::check_nodes(&source, &snapshot);
+            checks::check_tokens(&source, &snapshot);
+        }
+        // The token comes to be, and is no more, as its ends are written.
+        let source = format!("a {open}x\nb {{#y k={close}}}\n===\n");
+        for at in 0..=source.len() {
+            for text in ["x", "\n", "`", "}"] {
+                let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::insert(at, text)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} with {text:?} at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+            if at < source.len() {
+                let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+                let before = session.snapshot();
+                let (after, diff) = session
+                    .submit_edits(before.revision(), &[Edit::delete(at, at + 1)])
+                    .expect("edit");
+                let now = after.text();
+                assert_eq!(
+                    after.materialize_ast(),
+                    baseline_parse(&now),
+                    "{source:?} less the byte at {at}"
+                );
+                let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+                checks::check_same(&now, &after, &fresh.snapshot());
+                diffs::check_diff(&now, &before, &after, &diff);
+            }
+        }
+    }
+}
