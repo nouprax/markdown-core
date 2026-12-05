@@ -20,7 +20,7 @@ use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
-use crate::to_ast::{code_whole, formula_whole, script_text};
+use crate::to_ast::{code_whole, comment_whole, formula_whole, script_text};
 use core::ops::Range;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
@@ -540,6 +540,15 @@ pub(crate) fn push_node(head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
                 .trim_matches(BLOCK_WHITESPACE)
                 .to_string(),
         },
+        Kind::HtmlBlock { .. } => Kind::HtmlBlock {
+            literal: head.literal.unwrap_or_default(),
+        },
+        Kind::Comment { .. } => {
+            // What is between its sequences, which its lines hold.
+            Kind::Comment {
+                literal: comment_whole(head.literal.unwrap_or_default()),
+            }
+        }
         Kind::Paragraph { .. } => Kind::Paragraph { content: rest },
         Kind::Heading { level, .. } => Kind::Heading {
             level,
@@ -1567,6 +1576,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         closed: scope.sealed,
                     },
                     Kind::FormulaBlock { .. } => Kind::FormulaBlock {
+                        literal: String::new(),
+                    },
+                    // HTML is a comment when what closes one closes it.
+                    Kind::HtmlBlock { .. } if scope.sealed => Kind::Comment {
+                        literal: String::new(),
+                    },
+                    Kind::HtmlBlock { .. } => Kind::HtmlBlock {
                         literal: String::new(),
                     },
                     _ => return,

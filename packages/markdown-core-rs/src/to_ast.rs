@@ -2624,6 +2624,15 @@ pub(crate) fn formula_whole(literal: &mut String) {
     }
 }
 
+/// The literal of HTML that is a comment, of all its lines: what is
+/// between its sequences.
+pub(crate) fn comment_whole(lines: String) -> String {
+    match html_flow::comment(&lines) {
+        Some((open, close)) => lines[open.end..close.start].to_string(),
+        None => lines,
+    }
+}
+
 /// Whitespace that a block literal is trimmed of.
 const WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
@@ -2673,7 +2682,7 @@ enum SpineTask {
 fn fenced(name: Name) -> bool {
     matches!(
         name,
-        Name::CodeFenced | Name::FormulaFlow | Name::CodeIndented
+        Name::CodeFenced | Name::FormulaFlow | Name::CodeIndented | Name::HtmlFlow
     )
 }
 
@@ -3241,6 +3250,42 @@ impl Compiler<'_> {
         }
     }
 
+    /// The HTML at `index`, of the lines that the text holds of it, and
+    /// whether what closes a comment closes it here: it is `resumed` from
+    /// lines before the text, and `open` to lines after it.
+    fn html_lines(&self, index: usize, resumed: bool, open: bool) -> (Node, bool) {
+        let mut literal = String::new();
+        // Where the line starts that a line ending of it is before.
+        let mut ended = None;
+        let mut sequences = 0;
+        for child in self.inside(index) {
+            let name = self.name(child);
+            if matches!(name, Name::HtmlFlowData | Name::HtmlCommentSequence) {
+                literal.push_str(&self.value(child));
+                ended = None;
+                sequences += usize::from(name == Name::HtmlCommentSequence);
+            } else if name == Name::LineEnding {
+                literal.push('\n');
+                ended = Some(self.end(child));
+            }
+        }
+        // Its last line is a line of it, also when that line is empty.
+        if !open && ended.is_none_or(|start| self.holds_line(index, start)) {
+            literal.push('\n');
+        }
+        let end = if open {
+            self.end(index)
+        } else {
+            self.stop(index)
+        };
+        let node = Node::new(
+            Kind::HtmlBlock { literal },
+            self.span(self.lead(index), end),
+        );
+        // The first lines hold the sequence that opens a comment.
+        (node, sequences > usize::from(!resumed))
+    }
+
     /// The fence and line tokens of the fenced block at `index`.
     fn fence_names(&self, index: usize) -> (Name, Name) {
         if self.name(index) == Name::FormulaFlow {
@@ -3257,6 +3302,9 @@ impl Compiler<'_> {
         if self.name(index) == Name::CodeIndented {
             // No line closes it: no piece of it waits for one.
             return (self.indented_lines(index, resumed, open), true);
+        }
+        if self.name(index) == Name::HtmlFlow {
+            return self.html_lines(index, resumed, open);
         }
         let (fence, chunk) = self.fence_names(index);
         let fences = self

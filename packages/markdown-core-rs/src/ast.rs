@@ -205,7 +205,9 @@ impl Node {
     /// The lines of this leaf, when it keeps them as written.
     pub(crate) fn leaf_text(&self) -> Option<&str> {
         match &self.kind {
-            Kind::CodeBlock { literal, .. } | Kind::FormulaBlock { literal } => Some(literal),
+            Kind::CodeBlock { literal, .. }
+            | Kind::FormulaBlock { literal }
+            | Kind::HtmlBlock { literal } => Some(literal),
             _ => None,
         }
     }
@@ -490,7 +492,9 @@ impl Kind {
     /// The lines of a leaf of this kind, when it keeps them as written.
     pub(crate) fn leaf_text_mut(&mut self) -> Option<&mut String> {
         match self {
-            Kind::CodeBlock { literal, .. } | Kind::FormulaBlock { literal } => Some(literal),
+            Kind::CodeBlock { literal, .. }
+            | Kind::FormulaBlock { literal }
+            | Kind::HtmlBlock { literal } => Some(literal),
             _ => None,
         }
     }

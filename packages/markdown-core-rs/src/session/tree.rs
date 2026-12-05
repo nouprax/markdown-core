@@ -765,7 +765,11 @@ fn leaves(
     }
     if block {
         let chunk = |leaf: &Leaf, unit: Option<u32>| {
-            Some(leaf.unit) == unit && matches!(leaf.name, Name::CodeFlowChunk | Name::FormulaChunk)
+            Some(leaf.unit) == unit
+                && matches!(
+                    leaf.name,
+                    Name::CodeFlowChunk | Name::FormulaChunk | Name::HtmlFlowData
+                )
         };
         if let Some(leaf) = list[from..].first_mut().filter(|leaf| chunk(leaf, resumed)) {
             leaf.loose = true;

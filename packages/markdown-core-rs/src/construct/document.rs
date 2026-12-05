@@ -551,12 +551,19 @@ pub fn finish_cut_tile(
         tokenizer.document.exits.push(None);
     }
     {
+        let after = tokenizer.point.line;
         let child = tokenizer.document.child.as_mut().unwrap();
         child.more = keep_flow_open;
         if !keep_flow_open {
             child.lazy = true;
             child.pierce = true;
             child.mark_line();
+        } else if pos == LinePos::LineStart {
+            // The line after the tile goes on with the flow, in each
+            // container of it.
+            child.lazy = false;
+            child.pierce = false;
+            child.mark_at(after);
         }
         let state = tokenizer
             .document

@@ -644,9 +644,11 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     };
     let extents = pairs().all(|(one, two)| held(one, from.start) == held(two, to.start));
     // The tile that opens a fenced container has its one fence: closed or
-    // not by a fence in another tile.
-    let fences = pairs()
-        .any(|(one, two)| one.shown.opener.is_some() && one.shown.closed != two.shown.closed);
+    // not by a fence in another tile. That of HTML has the sequence of a
+    // comment where what closes one, in another tile, makes it one.
+    let paired =
+        |head: &Head| head.shown.closed && !matches!(head.shown.shell.kind, Kind::HtmlBlock { .. });
+    let fences = pairs().any(|(one, two)| one.shown.opener.is_some() && paired(one) != paired(two));
     let named = |around: &Around, base: usize| -> Vec<(String, usize, usize)> {
         around
             .names
@@ -5177,9 +5179,12 @@ fn content_at(
         Some(State::Next(StateName::Content(content::Step::ChunkInside))) => {
             Some(FlowState::Paragraph)
         }
-        Some(State::Next(StateName::RawLines(raw_lines::Step::Chunk { leaf }))) => {
-            Some(FlowState::Raw(leaf)).filter(|flow| carried(*flow))
-        }
+        Some(State::Next(name)) if raw_lines::cuts(name) => tok
+            .document
+            .child
+            .as_ref()
+            .map(|child| child.flow)
+            .filter(|flow| carried(*flow)),
         _ => None,
     }
 }
@@ -5586,14 +5591,16 @@ fn is_line_pure_blank(tok: &Tokenizer, line_start_byte: usize) -> bool {
 fn carried(flow: FlowState) -> bool {
     matches!(
         flow,
-        FlowState::Raw(RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Indented)
+        FlowState::Raw(
+            RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Indented | RawLeaf::Html { .. }
+        )
     )
 }
 
 /// Whether the leaf that is open where a tile ends is open after it, and
-/// how far the line after the tile was looked at to tell: a leaf that a
-/// line closes is open, and one that no line closes is when the line
-/// after the tile is one of it.
+/// how far the line after the tile was looked at to tell: a leaf that
+/// ends with what closes it is open, and one that a line which is not of
+/// it ends is when the line after the tile is one of it.
 fn leaf_runs(
     tok: &Tokenizer,
     probe: &LineProbe,
@@ -5603,13 +5610,15 @@ fn leaf_runs(
 ) -> (bool, usize) {
     let flow = tok.document.child.as_ref().map(|child| child.flow);
     match flow {
-        Some(FlowState::Raw(leaf)) if !leaf.concrete() => {
+        Some(FlowState::Raw(leaf)) if !leaf.concrete() || leaf.interleaves() => {
             let (indent, seen) = line_indent_after_containers(tok, window, next_start, next_end);
-            let runs = probe.continued_in == tok.document.stack.len()
-                && !probe.pierced
-                && !probe.is_flow_blank
-                && indent >= TAB_SIZE;
-            (runs, seen)
+            // A line of a leaf that no container forms in is one of it;
+            // of another, when it is indented as one.
+            let line = leaf.concrete()
+                || (probe.continued_in == tok.document.stack.len()
+                    && !probe.pierced
+                    && indent >= TAB_SIZE);
+            (line && !probe.is_flow_blank, seen)
         }
         _ => (true, 0),
     }

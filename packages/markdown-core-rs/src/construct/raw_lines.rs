@@ -2,10 +2,10 @@
 //!
 //! A raw leaf is a block whose lines are kept as written: [code
 //! (fenced)][raw_flow], a [formula][] block, a [comment][] block,
-//! [frontmatter][] and [code (indented)][code_indented].
-//! Each construct reads what opens its leaf, and what tells at a line
-//! ending whether the leaf ends there: its closing line, or a line that
-//! is not one of it. The lines are read here, the same for each leaf.
+//! [frontmatter][], [code (indented)][code_indented] and [HTML][html_flow].
+//! Each construct reads what opens its leaf, and what tells whether the
+//! leaf ends: its closing line, a line that is not one of it, or what
+//! closes it in a line. The lines are read here, the same for each leaf.
 //!
 //! ## Grammar
 //!
@@ -18,6 +18,9 @@
 //! tried first; when the line is not one, the whitespace that the leaf
 //! takes off its lines is skipped and the rest of the line is a chunk.
 //! A leaf that no line closes goes on while a line of it is after.
+//! Where what closes a leaf is in a line, the construct of the leaf reads
+//! what the line holds, and the leaf ends with that line; a blank line
+//! ends some such leaves.
 //!
 //! ## Tokens
 //!
@@ -25,6 +28,7 @@
 //! * [`CommentChunk`][Name::CommentChunk]
 //! * [`FormulaChunk`][Name::FormulaChunk]
 //! * [`FrontmatterChunk`][Name::FrontmatterChunk]
+//! * [`HtmlFlowData`][Name::HtmlFlowData]
 //! * [`LineEnding`][Name::LineEnding]
 //! * [`SpaceOrTab`][Name::SpaceOrTab]
 //!
@@ -34,10 +38,13 @@
 //! [comment]: crate::construct::comment
 //! [frontmatter]: crate::construct::frontmatter
 //! [code_indented]: crate::construct::code_indented
+//! [html_flow]: crate::construct::html_flow
 
 use crate::construct::parts::non_lazy_continuation;
 use crate::construct::parts::space_or_tab::space_or_tab_min_max;
-use crate::construct::{code_indented, comment, flow, formula, frontmatter, raw_flow};
+use crate::construct::{
+    blank_line, code_indented, comment, flow, formula, frontmatter, html_flow, raw_flow,
+};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{FlowState, Tokenizer};
@@ -56,6 +63,9 @@ pub enum RawLeaf {
     Front(u8),
     /// Code (indented).
     Indented,
+    /// HTML, of a kind: what closes it is `shut` when it was read, and
+    /// the rest of that line is of it.
+    Html { kind: u8, shut: bool },
 }
 
 /// What tells, at a line ending in a leaf, whether the leaf ends there.
@@ -66,6 +76,9 @@ enum Turn {
     /// One more line of the leaf, read from the line ending up to what
     /// the line holds: the leaf ends when none is there.
     More(StateName),
+    /// What a line of the leaf holds, read by the construct of the leaf:
+    /// what closes the leaf is in a line, and the leaf ends with it.
+    Within(StateName),
 }
 
 impl RawLeaf {
@@ -77,6 +90,7 @@ impl RawLeaf {
             RawLeaf::Formula(_) => Name::FormulaFlow,
             RawLeaf::Comment => Name::CommentFlow,
             RawLeaf::Front(_) => Name::Frontmatter,
+            RawLeaf::Html { .. } => Name::HtmlFlow,
         }
     }
 
@@ -87,6 +101,7 @@ impl RawLeaf {
             RawLeaf::Formula(_) => Name::FormulaChunk,
             RawLeaf::Comment => Name::CommentChunk,
             RawLeaf::Front(_) => Name::FrontmatterChunk,
+            RawLeaf::Html { .. } => Name::HtmlFlowData,
         }
     }
 
@@ -109,6 +124,7 @@ impl RawLeaf {
             RawLeaf::Indented => {
                 Turn::More(StateName::CodeIndented(code_indented::Step::FurtherStart))
             }
+            RawLeaf::Html { kind, shut } => Turn::Within(html_flow::data(kind, shut)),
         }
     }
 
@@ -116,7 +132,11 @@ impl RawLeaf {
     fn prefix(self) -> usize {
         match self {
             RawLeaf::Code(fence) => fence.prefix,
-            RawLeaf::Formula(_) | RawLeaf::Comment | RawLeaf::Front(_) | RawLeaf::Indented => 0,
+            RawLeaf::Formula(_)
+            | RawLeaf::Comment
+            | RawLeaf::Front(_)
+            | RawLeaf::Indented
+            | RawLeaf::Html { .. } => 0,
         }
     }
 
@@ -124,7 +144,10 @@ impl RawLeaf {
     /// containers. The opening line of the others is one of a leaf when a
     /// closing line is found, which that line is then before.
     fn lax(self) -> bool {
-        matches!(self, RawLeaf::Code(_) | RawLeaf::Formula(_))
+        matches!(
+            self,
+            RawLeaf::Code(_) | RawLeaf::Formula(_) | RawLeaf::Html { .. }
+        )
     }
 
     /// Whether the leaf is one at the end of the text, with no closing
@@ -139,6 +162,17 @@ impl RawLeaf {
     pub fn concrete(self) -> bool {
         !matches!(self, RawLeaf::Indented)
     }
+
+    /// Whether a blank line ends the leaf.
+    pub fn interleaves(self) -> bool {
+        matches!(self, RawLeaf::Html { kind, .. } if html_flow::interleaves(kind))
+    }
+
+    /// Whether what closes the leaf was read: the rest of the line is the
+    /// last of it.
+    fn shut(self) -> bool {
+        matches!(self, RawLeaf::Html { shut: true, .. })
+    }
 }
 
 /// Whether `name` is the token of a raw leaf.
@@ -150,6 +184,7 @@ pub fn is_leaf(name: Name) -> bool {
             | Name::CommentFlow
             | Name::Frontmatter
             | Name::CodeIndented
+            | Name::HtmlFlow
     )
 }
 
@@ -178,25 +213,79 @@ pub fn open(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
 /// ```
 fn line(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
     match tokenizer.current {
+        None | Some(b'\n') if leaf.shut() => State::Redo(StateName::RawLines(Step::After { leaf })),
         None if leaf.open_ended() => State::Redo(StateName::RawLines(Step::After { leaf })),
         None => {
             shut(tokenizer);
             State::Nok
         }
-        Some(b'\n') if leaf.lax() => {
+        Some(b'\n') if leaf.interleaves() => {
             tokenizer.check(
-                State::Next(StateName::RawLines(Step::Break { leaf })),
                 State::Next(StateName::RawLines(Step::After { leaf })),
+                State::Next(StateName::RawLines(Step::Lax { leaf })),
             );
-            State::Redo(StateName::NonLazyContinuation(
-                non_lazy_continuation::Step::Start,
-            ))
+            State::Redo(StateName::RawLines(Step::Blank))
         }
-        Some(b'\n') => State::Redo(StateName::RawLines(Step::Break { leaf })),
+        Some(b'\n') => State::Redo(StateName::RawLines(Step::Lax { leaf })),
         Some(_) => {
             tokenizer.enter(leaf.chunk());
-            State::Redo(StateName::RawLines(Step::Chunk { leaf }))
+            State::Redo(match leaf.turn() {
+                Turn::Within(data) => data,
+                Turn::Closer(_) | Turn::More(_) => StateName::RawLines(Step::Chunk { leaf }),
+            })
         }
+    }
+}
+
+/// At a line ending, before a line that is blank or not.
+///
+/// ```markdown
+/// > | <div>
+///          ^
+///   |
+/// ```
+fn blank(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.enter(Name::LineEnding);
+    tokenizer.consume();
+    tokenizer.exit(Name::LineEnding);
+    State::Next(StateName::RawLines(Step::BlankAfter))
+}
+
+/// At the start of a line that is blank or not.
+///
+/// ```markdown
+///   | <div>
+/// > |
+///     ^
+/// ```
+fn blank_after(tokenizer: &mut Tokenizer) -> State {
+    if tokenizer.current.is_none() && tokenizer.more {
+        // The text is a tile that ends before one more line of the leaf.
+        State::Nok
+    } else {
+        State::Redo(StateName::BlankLine(blank_line::Step::Start))
+    }
+}
+
+/// At a line ending, before a line that goes on with the containers of
+/// the leaf or not.
+///
+/// ```markdown
+/// > | > ~~~js
+///            ^
+///   | b
+/// ```
+fn lax(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
+    if leaf.lax() {
+        tokenizer.check(
+            State::Next(StateName::RawLines(Step::Break { leaf })),
+            State::Next(StateName::RawLines(Step::After { leaf })),
+        );
+        State::Redo(StateName::NonLazyContinuation(
+            non_lazy_continuation::Step::Start,
+        ))
+    } else {
+        State::Redo(StateName::RawLines(Step::Break { leaf }))
     }
 }
 
@@ -227,6 +316,7 @@ fn line_break(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
             );
             State::Redo(more)
         }
+        Turn::Within(_) => State::Redo(StateName::RawLines(Step::Eol { leaf })),
     }
 }
 
@@ -292,6 +382,9 @@ fn chunk(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
 ///        ^
 /// ```
 fn after(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
+    if let RawLeaf::Html { kind, shut } = leaf {
+        html_flow::sequences(tokenizer, kind, shut);
+    }
     tokenizer.exit(leaf.name());
     shut(tokenizer);
     State::Ok
@@ -313,11 +406,21 @@ fn resume(tokenizer: &mut Tokenizer, leaf: RawLeaf, mid: bool) -> State {
     if mid {
         return State::Redo(StateName::RawLines(Step::Enter { leaf, mid }));
     }
-    if tokenizer.lazy || tokenizer.pierce || tokenizer.current.is_none() {
+    if tokenizer.lazy || tokenizer.pierce || tokenizer.current.is_none() || leaf.shut() {
         return State::Redo(StateName::RawLines(Step::Leave));
     }
     match leaf.turn() {
-        Turn::Closer(_) => State::Redo(StateName::RawLines(Step::Enter { leaf, mid })),
+        Turn::Within(_) if leaf.interleaves() => {
+            // The line is one of the leaf when it is not blank.
+            tokenizer.check(
+                State::Next(StateName::RawLines(Step::Leave)),
+                State::Next(StateName::RawLines(Step::Enter { leaf, mid })),
+            );
+            State::Redo(StateName::BlankLine(blank_line::Step::Start))
+        }
+        Turn::Closer(_) | Turn::Within(_) => {
+            State::Redo(StateName::RawLines(Step::Enter { leaf, mid }))
+        }
         Turn::More(_) => {
             // The line is one of the leaf when it is indented as one.
             tokenizer.check(
@@ -334,11 +437,13 @@ fn enter(tokenizer: &mut Tokenizer, leaf: RawLeaf, mid: bool) -> State {
     tokenizer.enter(leaf.name());
     tokenizer.flow = FlowState::Raw(leaf);
     tokenizer.concrete = leaf.concrete();
+    tokenizer.entered = Some(leaf);
     tokenizer.attempt(State::Next(StateName::Flow(flow::Step::After)), State::Nok);
     if mid {
         return State::Redo(StateName::RawLines(Step::Line { leaf }));
     }
     match leaf.turn() {
+        Turn::Within(_) => State::Redo(StateName::RawLines(Step::Line { leaf })),
         Turn::Closer(closer) => {
             tokenizer.attempt(
                 State::Next(StateName::RawLines(Step::After { leaf })),
@@ -353,6 +458,17 @@ fn enter(tokenizer: &mut Tokenizer, leaf: RawLeaf, mid: bool) -> State {
             );
             State::Redo(space_or_tab_min_max(TAB_SIZE, TAB_SIZE))
         }
+    }
+}
+
+/// Whether the flow is in what a line of a raw leaf holds when `name` is
+/// the state that it is in: the line can be cut there, and the leaf goes
+/// on from there as it would from a line of it.
+pub fn cuts(name: StateName) -> bool {
+    match name {
+        StateName::RawLines(Step::Chunk { .. }) => true,
+        StateName::HtmlFlow(step) => html_flow::cuts(step),
+        _ => false,
     }
 }
 
@@ -374,6 +490,9 @@ pub enum Step {
     Enter { leaf: RawLeaf, mid: bool },
     Leave,
     Line { leaf: RawLeaf },
+    Blank,
+    BlankAfter,
+    Lax { leaf: RawLeaf },
     Break { leaf: RawLeaf },
     Eol { leaf: RawLeaf },
     Prefix { leaf: RawLeaf },
@@ -395,6 +514,9 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Enter { leaf, mid } => enter(tokenizer, leaf, mid),
         Step::Leave => leave(tokenizer),
         Step::Line { leaf } => line(tokenizer, leaf),
+        Step::Blank => blank(tokenizer),
+        Step::BlankAfter => blank_after(tokenizer),
+        Step::Lax { leaf } => lax(tokenizer, leaf),
         Step::Break { leaf } => line_break(tokenizer, leaf),
         Step::Eol { leaf } => eol(tokenizer, leaf),
         Step::Prefix { leaf } => prefix(tokenizer, leaf),

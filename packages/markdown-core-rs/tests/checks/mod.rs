@@ -101,7 +101,9 @@ fn same(head: &NodeHead, node: &Node) -> bool {
                 && literal.is_empty()
                 && lone
         }
-        (Kind::FormulaBlock { literal }, Kind::FormulaBlock { .. }) => literal.is_empty() && lone,
+        (Kind::FormulaBlock { literal }, Kind::FormulaBlock { .. })
+        | (Kind::HtmlBlock { literal }, Kind::HtmlBlock { .. })
+        | (Kind::Comment { literal }, Kind::Comment { .. }) => literal.is_empty() && lone,
         (Kind::DefinitionList { .. }, Kind::DefinitionList { .. })
         | (Kind::Paragraph { .. }, Kind::Paragraph { .. }) => lone,
         (Kind::Heading { level, .. }, Kind::Heading { level: other, .. }) => level == other && lone,
@@ -229,7 +231,10 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 .find(|(_, head)| {
                     matches!(
                         head.shell.kind,
-                        Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
+                        Kind::CodeBlock { .. }
+                            | Kind::FormulaBlock { .. }
+                            | Kind::HtmlBlock { .. }
+                            | Kind::Comment { .. }
                     )
                 })
                 .expect("expected a leaf of lines for a piece");
@@ -257,13 +262,22 @@ pub fn check_nodes(source: &str, snapshot: &Snapshot) {
                 node.span == bounds
                     && matches!(
                         node.kind,
-                        Kind::CodeBlock { .. } | Kind::FormulaBlock { .. }
+                        Kind::CodeBlock { .. }
+                            | Kind::FormulaBlock { .. }
+                            | Kind::HtmlBlock { .. }
+                            | Kind::Comment { .. }
                     )
             })
             .expect("expected a leaf of lines");
         match &node.kind {
-            Kind::CodeBlock { literal: whole, .. } => {
+            Kind::CodeBlock { literal: whole, .. } | Kind::HtmlBlock { literal: whole } => {
                 assert_eq!(&literal, whole, "pieces in {source:?}");
+            }
+            // The lines of a comment hold its sequences.
+            Kind::Comment { literal: whole } => {
+                let lines = literal.trim_matches(trim);
+                assert!(lines.starts_with("<!--") && lines.ends_with("-->"));
+                assert_eq!(&lines[4..(lines.len() - 3).max(4)], whole, "{source:?}");
             }
             Kind::FormulaBlock { literal: whole } => {
                 assert_eq!(literal.trim_matches(trim), whole, "pieces in {source:?}");
@@ -420,7 +434,9 @@ fn check_pairs(source: &str, list: &[Token], part: Bounds, tokens: &[Token]) {
                 list[near as usize].bounds, tokens[far as usize].bounds,
                 "the partner of {token:?} in {part:?} in {source:?}"
             ),
-            (Partner::Apart, Partner::Local(far)) => {
+            // A leaf that the tile holds whole is a container of a part of
+            // it: its other sequence is at the other end of it.
+            (Partner::Apart | Partner::Container(_), Partner::Local(far)) => {
                 let mate = tokens[far as usize].bounds;
                 let past = match role {
                     MarkRole::Open => part.end <= mate.start,

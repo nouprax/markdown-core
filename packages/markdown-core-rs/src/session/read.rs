@@ -632,6 +632,12 @@ impl Reader<'_> {
                         Name::DirectiveContainerSequence if leaf.fence => inner(|head| {
                             matches!(head.shown.shell.kind, Kind::DirectiveBlock { .. })
                         }),
+                        Name::HtmlCommentSequence if leaf.block => inner(|head| {
+                            matches!(
+                                head.shown.shell.kind,
+                                Kind::HtmlBlock { .. } | Kind::Comment { .. }
+                            )
+                        }),
                         _ => None,
                     };
                     match head {
@@ -685,10 +691,15 @@ impl Reader<'_> {
                     ends[1][level].1 = Some(first);
                 }
             } else if from == to || unit == 0 {
-                // A lone fence opened a block that nothing closes.
+                // A lone fence opened a block that nothing closes, and
+                // HTML that nothing closes as a comment has no sequence
+                // of one.
                 for (_, at) in &members[from..=to] {
-                    if list[*at].fence {
+                    let leaf = &list[*at];
+                    if leaf.fence {
                         tokens[*at].class = mark(MarkRole::Open, MarkState::Unclosed, None);
+                    } else if leaf.block && leaf.name == Name::HtmlCommentSequence {
+                        tokens[*at].class = Class::Content;
                     }
                 }
             } else {
@@ -729,7 +740,10 @@ impl Reader<'_> {
                 } else {
                     MarkRole::Close
                 };
-                tokens[first].class = if found.shown.closed {
+                tokens[first].class = if matches!(found.shown.shell.kind, Kind::HtmlBlock { .. }) {
+                    // HTML that is no comment has no sequence of one.
+                    Class::Content
+                } else if found.shown.closed {
                     mark(role, MarkState::Paired, Some(Partner::Container(head)))
                 } else {
                     mark(role, MarkState::Unclosed, None)

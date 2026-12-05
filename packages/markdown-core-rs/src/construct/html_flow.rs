@@ -102,11 +102,11 @@ use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{
     space_or_tab_with_options, Options as SpaceOrTabOptions,
 };
-use crate::construct::{blank_line, parts};
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::{Event, Kind, Name};
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, Tokenizer};
 use crate::util::{
     constant::{HTML_BLOCK_NAMES, HTML_CDATA_PREFIX, HTML_RAW_NAMES, HTML_RAW_SIZE_MAX, TAB_SIZE},
     slice::Slice,
@@ -195,8 +195,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
         Some(b'?') => {
             tokenizer.consume();
             let kind = INSTRUCTION;
-            // Do not form containers.
-            tokenizer.concrete = true;
+            inside(tokenizer, kind);
             // While we’re in an instruction instead of a declaration, we’re on a `?`
             // right now, so we do need to search for `>`, similar to declarations.
             State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
@@ -232,8 +231,7 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
         Some(b'A'..=b'Z' | b'a'..=b'z') => {
             tokenizer.consume();
             let kind = DECLARATION;
-            // Do not form containers.
-            tokenizer.concrete = true;
+            inside(tokenizer, kind);
             State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
                 kind,
             }))
@@ -255,8 +253,7 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
 fn comment_open_inside(tokenizer: &mut Tokenizer, kind: u8) -> State {
     if let Some(b'-') = tokenizer.current {
         tokenizer.consume();
-        // Do not form containers.
-        tokenizer.concrete = true;
+        inside(tokenizer, kind);
         State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
             kind,
         }))
@@ -276,8 +273,7 @@ fn cdata_open_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
         tokenizer.consume();
 
         if size + 1 == HTML_CDATA_PREFIX.len() {
-            // Do not form containers.
-            tokenizer.concrete = true;
+            inside(tokenizer, CDATA);
             State::Next(StateName::HtmlFlow(Step::Continuation { kind: CDATA }))
         } else {
             State::Next(StateName::HtmlFlow(Step::CdataOpenInside {
@@ -328,8 +324,7 @@ fn tag_name(tokenizer: &mut Tokenizer, start: usize, shut: bool) -> State {
 
             if !slash && !closing_tag && HTML_RAW_NAMES.contains(&name.as_str()) {
                 let kind = RAW;
-                // Do not form containers.
-                tokenizer.concrete = true;
+                inside(tokenizer, kind);
                 State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
             } else if HTML_BLOCK_NAMES.contains(&name.as_str()) {
                 let kind = BASIC;
@@ -338,8 +333,7 @@ fn tag_name(tokenizer: &mut Tokenizer, start: usize, shut: bool) -> State {
                     tokenizer.consume();
                     State::Next(StateName::HtmlFlow(Step::BasicSelfShut { kind }))
                 } else {
-                    // Do not form containers.
-                    tokenizer.concrete = true;
+                    inside(tokenizer, kind);
                     State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
                 }
             } else {
@@ -371,8 +365,7 @@ fn tag_name(tokenizer: &mut Tokenizer, start: usize, shut: bool) -> State {
 fn basic_self_shut(tokenizer: &mut Tokenizer, kind: u8) -> State {
     if let Some(b'>') = tokenizer.current {
         tokenizer.consume();
-        // Do not form containers.
-        tokenizer.concrete = true;
+        inside(tokenizer, kind);
         State::Next(StateName::HtmlFlow(Step::Continuation { kind }))
     } else {
         State::Nok
@@ -585,8 +578,7 @@ fn complete_end(tokenizer: &mut Tokenizer) -> State {
 fn complete_after(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None | Some(b'\n') => {
-            // Do not form containers.
-            tokenizer.concrete = true;
+            inside(tokenizer, COMPLETE);
             State::Redo(StateName::HtmlFlow(Step::Continuation { kind: COMPLETE }))
         }
         Some(b'\t' | b' ') => {
@@ -614,7 +606,7 @@ fn continuation(tokenizer: &mut Tokenizer, kind: u8) -> State {
         State::Next(StateName::HtmlFlow(Step::ContinuationRawTagOpen { kind }))
     } else if kind == DECLARATION && tokenizer.current == Some(b'>') {
         tokenizer.consume();
-        State::Next(StateName::HtmlFlow(Step::ContinuationClose))
+        State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
     } else if kind == INSTRUCTION && tokenizer.current == Some(b'?') {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
@@ -623,72 +615,13 @@ fn continuation(tokenizer: &mut Tokenizer, kind: u8) -> State {
     } else if kind == CDATA && tokenizer.current == Some(b']') {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::ContinuationCdataInside { kind }))
-    } else if matches!(kind, BASIC | COMPLETE) && tokenizer.current == Some(b'\n') {
-        tokenizer.exit(Name::HtmlFlowData);
-        tokenizer.check(
-            State::Next(StateName::HtmlFlow(Step::ContinuationAfter)),
-            State::Next(StateName::HtmlFlow(Step::ContinuationStart { kind })),
-        );
-        State::Redo(StateName::HtmlFlow(Step::BlankLineBefore))
     } else if matches!(tokenizer.current, None | Some(b'\n')) {
         tokenizer.exit(Name::HtmlFlowData);
-        State::Redo(StateName::HtmlFlow(Step::ContinuationStart { kind }))
+        let leaf = RawLeaf::Html { kind, shut: false };
+        State::Redo(StateName::RawLines(raw_lines::Step::Line { leaf }))
     } else {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::Continuation { kind }))
-    }
-}
-
-/// In continuation, at eol.
-///
-/// ```markdown
-/// > | <x>
-///        ^
-///   | asd
-/// ```
-fn continuation_start(tokenizer: &mut Tokenizer, kind: u8) -> State {
-    tokenizer.check(
-        State::Next(StateName::HtmlFlow(Step::ContinuationStartNonLazy { kind })),
-        State::Next(StateName::HtmlFlow(Step::ContinuationAfter)),
-    );
-    State::Redo(StateName::NonLazyContinuation(
-        parts::non_lazy_continuation::Step::Start,
-    ))
-}
-
-/// In continuation, at eol, before non-lazy content.
-///
-/// ```markdown
-/// > | <x>
-///        ^
-///   | asd
-/// ```
-fn continuation_start_non_lazy(tokenizer: &mut Tokenizer, kind: u8) -> State {
-    match tokenizer.current {
-        Some(b'\n') => {
-            tokenizer.enter(Name::LineEnding);
-            tokenizer.consume();
-            tokenizer.exit(Name::LineEnding);
-            State::Next(StateName::HtmlFlow(Step::ContinuationBefore { kind }))
-        }
-        _ => unreachable!("expected eol"),
-    }
-}
-
-/// In continuation, before non-lazy content.
-///
-/// ```markdown
-///   | <x>
-/// > | asd
-///     ^
-/// ```
-fn continuation_before(tokenizer: &mut Tokenizer, kind: u8) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => State::Redo(StateName::HtmlFlow(Step::ContinuationStart { kind })),
-        _ => {
-            tokenizer.enter(Name::HtmlFlowData);
-            State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
-        }
     }
 }
 
@@ -745,7 +678,7 @@ fn continuation_raw_end_tag(tokenizer: &mut Tokenizer, kind: u8, start: usize) -
 
             if HTML_RAW_NAMES.contains(&name.as_str()) {
                 tokenizer.consume();
-                State::Next(StateName::HtmlFlow(Step::ContinuationClose))
+                State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
             } else {
                 State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
             }
@@ -805,7 +738,7 @@ fn continuation_declaration_inside(tokenizer: &mut Tokenizer, kind: u8) -> State
         }))
     } else if tokenizer.current == Some(b'>') {
         tokenizer.consume();
-        State::Next(StateName::HtmlFlow(Step::ContinuationClose))
+        State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
     } else {
         State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
     }
@@ -817,33 +750,51 @@ fn continuation_declaration_inside(tokenizer: &mut Tokenizer, kind: u8) -> State
 /// > | <!doctype>
 ///               ^
 /// ```
-fn continuation_close(tokenizer: &mut Tokenizer) -> State {
+fn continuation_close(tokenizer: &mut Tokenizer, kind: u8) -> State {
+    let leaf = RawLeaf::Html { kind, shut: true };
+    tokenizer.flow = FlowState::Raw(leaf);
     match tokenizer.current {
         None | Some(b'\n') => {
             tokenizer.exit(Name::HtmlFlowData);
-            State::Redo(StateName::HtmlFlow(Step::ContinuationAfter))
+            State::Redo(StateName::RawLines(raw_lines::Step::After { leaf }))
         }
         _ => {
             tokenizer.consume();
-            State::Next(StateName::HtmlFlow(Step::ContinuationClose))
+            State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
         }
     }
 }
 
-/// Done.
-///
-/// ```markdown
-/// > | <!doctype>
-///               ^
-/// ```
-fn continuation_after(tokenizer: &mut Tokenizer) -> State {
-    sequences(tokenizer);
-    tokenizer.exit(Name::HtmlFlow);
-    // Feel free to interrupt.
-    tokenizer.interrupt = false;
-    // No longer concrete.
-    tokenizer.concrete = false;
-    State::Ok
+/// The kind of the HTML is known: its lines are those of a raw leaf.
+fn inside(tokenizer: &mut Tokenizer, kind: u8) {
+    let leaf = RawLeaf::Html { kind, shut: false };
+    // Do not form containers.
+    tokenizer.concrete = leaf.concrete();
+    tokenizer.flow = FlowState::Raw(leaf);
+}
+
+/// Whether `step` is in a line of HTML whose kind is known, with nothing
+/// read of what could close it.
+pub fn cuts(step: Step) -> bool {
+    matches!(
+        step,
+        Step::Continuation { .. } | Step::ContinuationClose { .. }
+    )
+}
+
+/// Whether a blank line ends HTML of `kind`.
+pub fn interleaves(kind: u8) -> bool {
+    matches!(kind, BASIC | COMPLETE)
+}
+
+/// The state that reads a line of HTML of `kind`, where what closes it
+/// is `shut` or not.
+pub fn data(kind: u8, shut: bool) -> StateName {
+    if shut {
+        StateName::HtmlFlow(Step::ContinuationClose { kind })
+    } else {
+        StateName::HtmlFlow(Step::Continuation { kind })
+    }
 }
 
 /// The sequences of the HTML block whose text is `html`, when it holds
@@ -868,9 +819,23 @@ pub fn comment(html: &str) -> Option<(Range<usize>, Range<usize>)> {
 }
 
 /// Where comments are a feature, the `<!--` and the `-->` of the HTML
-/// block that ends here, when it is a comment, are its sequences.
-fn sequences(tokenizer: &mut Tokenizer) {
-    if !tokenizer.has_feature(Feature::Comments) {
+/// of `kind` that ends here, when it is a comment, are its sequences:
+/// `shut` tells that what closes it was read.
+///
+/// Of HTML whose lines are in pieces, the `<!--` is a sequence in the
+/// first piece, and the `-->` in the piece that the HTML ends in, when
+/// that piece shows it to close a comment: with both, it is one.
+pub fn sequences(tokenizer: &mut Tokenizer, kind: u8, shut: bool) {
+    if kind != COMMENT || !tokenizer.has_feature(Feature::Comments) {
+        return;
+    }
+    // Whether the lines here are all of it, or its first or its last.
+    let ends = match tokenizer.entered {
+        None => (true, shut && !tokenizer.more),
+        Some(RawLeaf::Html { shut: false, .. }) => (false, shut && !tokenizer.more),
+        Some(_) => return,
+    };
+    if ends == (true, false) && !tokenizer.more {
         return;
     }
     let bytes = tokenizer.parse_state.bytes;
@@ -896,13 +861,29 @@ fn sequences(tokenizer: &mut Tokenizer) {
             _ => {}
         }
     }
-    let Some((open, close)) = comment(&text) else {
-        return;
+    let space: &[char] = &[' ', '\t', '\n'];
+    let (open, close) = match ends {
+        (true, true) => match comment(&text) {
+            Some((open, close)) => (Some(open), Some(close)),
+            None => return,
+        },
+        (true, false) => {
+            let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+            (Some(lead..lead + 4), None)
+        }
+        (false, true) => {
+            let close = text
+                .find("-->")
+                .filter(|at| text[at + 3..].trim_end_matches(space).is_empty())
+                .map(|at| at..at + 3);
+            (None, close)
+        }
+        (false, false) => return,
     };
     // The token each sequence is in, and the cuts in it.
     let part = |at: usize| parts.partition_point(|(start, _)| *start <= at) - 1;
     let mut cuts: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-    for range in [open, close] {
+    for range in open.into_iter().chain(close) {
         let (start, index) = parts[part(range.start)];
         let cut = (range.start - start, range.end - start);
         match cuts.last_mut() {
@@ -943,20 +924,6 @@ fn sequences(tokenizer: &mut Tokenizer) {
     }
 }
 
-/// Before eol, expecting blank line.
-///
-/// ```markdown
-/// > | <div>
-///          ^
-///   |
-/// ```
-fn blank_line_before(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::BlankLine(blank_line::Step::Start))
-}
-
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -979,18 +946,13 @@ pub enum Step {
     CompleteAttributeValueQuotedAfter,
     CompleteAttributeValueUnquoted,
     CompleteAfter,
-    BlankLineBefore,
     Continuation { kind: u8 },
     ContinuationDeclarationInside { kind: u8 },
-    ContinuationAfter,
-    ContinuationStart { kind: u8 },
-    ContinuationBefore { kind: u8 },
     ContinuationCommentInside { kind: u8 },
     ContinuationRawTagOpen { kind: u8 },
     ContinuationRawEndTag { kind: u8, start: usize },
-    ContinuationClose,
+    ContinuationClose { kind: u8 },
     ContinuationCdataInside { kind: u8 },
-    ContinuationStartNonLazy { kind: u8 },
 }
 
 impl From<Step> for StateName {
@@ -1023,21 +985,16 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::CompleteAttributeValueQuotedAfter => complete_attribute_value_quoted_after(tokenizer),
         Step::CompleteAttributeValueUnquoted => complete_attribute_value_unquoted(tokenizer),
         Step::CompleteAfter => complete_after(tokenizer),
-        Step::BlankLineBefore => blank_line_before(tokenizer),
         Step::Continuation { kind } => continuation(tokenizer, kind),
         Step::ContinuationDeclarationInside { kind } => {
             continuation_declaration_inside(tokenizer, kind)
         }
-        Step::ContinuationAfter => continuation_after(tokenizer),
-        Step::ContinuationStart { kind } => continuation_start(tokenizer, kind),
-        Step::ContinuationBefore { kind } => continuation_before(tokenizer, kind),
         Step::ContinuationCommentInside { kind } => continuation_comment_inside(tokenizer, kind),
         Step::ContinuationRawTagOpen { kind } => continuation_raw_tag_open(tokenizer, kind),
         Step::ContinuationRawEndTag { kind, start } => {
             continuation_raw_end_tag(tokenizer, kind, start)
         }
-        Step::ContinuationClose => continuation_close(tokenizer),
+        Step::ContinuationClose { kind } => continuation_close(tokenizer, kind),
         Step::ContinuationCdataInside { kind } => continuation_cdata_inside(tokenizer, kind),
-        Step::ContinuationStartNonLazy { kind } => continuation_start_non_lazy(tokenizer, kind),
     }
 }

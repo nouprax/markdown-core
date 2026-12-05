@@ -977,6 +977,9 @@ pub struct Tokenizer<'a> {
     /// line, before one more line of it: the line endings at its end are
     /// of the leaf.
     pub more: bool,
+    /// The raw leaf that was open where the text starts, when the text is
+    /// a tile that starts in one: the first lines of it are before.
+    pub entered: Option<crate::construct::raw_lines::RawLeaf>,
     /// Whether the text goes on before where it starts here, and after
     /// where it ends here: a tile was cut in its line there, so that end
     /// of it is no end of its line.
@@ -1061,6 +1064,7 @@ impl<'a> Tokenizer<'a> {
             flow: FlowState::Idle,
             runs_on: false,
             more: false,
+            entered: None,
             seams: (false, false),
             resolvers: vec![],
         }
@@ -1541,6 +1545,12 @@ impl<'a> Tokenizer<'a> {
     /// after a change to it.
     pub fn mark_line(&mut self) {
         self.marks_set(self.point.line - self.first_line);
+    }
+
+    /// Keep what `line` is to its containers: what the tokenizer holds
+    /// now, of a line that it is not at.
+    pub fn mark_at(&mut self, line: usize) {
+        self.marks_set(line.saturating_sub(self.first_line));
     }
 
     /// Whether `line` opens a container, as the document told.
