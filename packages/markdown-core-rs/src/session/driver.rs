@@ -1333,10 +1333,24 @@ fn replace_tiles(
                     usize::MAX
                 }
             });
+            // Where the line here was cut before, as far on as a piece
+            // of it can end.
+            let span = switches.prose_span.unwrap_or(PROSE_SPAN);
+            let kept: Vec<usize> = (old_idx..old_tile_count)
+                .filter_map(|at| {
+                    let (start, rec) = prior.tree.tile_at(at)?;
+                    let cut = rec.entry_state.pos == LinePos::MidLine
+                        && rec.entry_state.flow == FlowState::Paragraph;
+                    Some((pos_map.old_to_new(start, Side::Right), cut))
+                })
+                .skip_while(|(moved, _)| *moved <= cur_new_pos)
+                .take_while(|(moved, cut)| *cut && *moved <= cur_new_pos + PIECE_SPANS * span)
+                .map(|(moved, _)| moved - cur_new_pos)
+                .collect();
             let raw = scan_tile_at(
                 &new_text,
                 new_profile,
-                (cur_new_pos, hold),
+                (cur_new_pos, hold, &kept),
                 &cur_cp,
                 switches,
                 counters,
@@ -3892,7 +3906,14 @@ fn rebuild_all_on_text(
     let mut pos = 0usize;
     let mut cur_cp = CheckpointState::doc_start(profile.id());
     while pos < doc_len {
-        let raw = scan_tile_at(&text, profile, (pos, 0), &cur_cp, switches, &mut counters);
+        let raw = scan_tile_at(
+            &text,
+            profile,
+            (pos, 0, &[]),
+            &cur_cp,
+            switches,
+            &mut counters,
+        );
         cur_cp = raw.exit_state.clone();
         cur_cp.at_doc_start = false;
         pos += raw.tile_bytes;
@@ -4391,7 +4412,7 @@ fn tok_stack_to_frames(
 fn scan_tile_at(
     store: &TextStore,
     profile: &DialectProfile,
-    (tile_start, hold): (usize, usize),
+    (tile_start, hold, kept): (usize, usize, &[usize]),
     entry_state: &CheckpointState,
     switches: FaultSwitch,
     counters: &mut Counters,
@@ -4408,7 +4429,7 @@ fn scan_tile_at(
             profile,
             tile_start,
             entry_state.clone(),
-            (limit, floor),
+            (limit, floor, kept),
             switches,
             counters,
         );
@@ -4501,7 +4522,7 @@ fn scan_tile_once(
     profile: &DialectProfile,
     tile_start: usize,
     entry_state: CheckpointState,
-    (limit, floor): (Option<Limit>, usize),
+    (limit, floor, kept): (Option<Limit>, usize, &[usize]),
     switches: FaultSwitch,
     counters: &mut Counters,
 ) -> Scan {
@@ -4640,7 +4661,7 @@ fn scan_tile_once(
             // Where the line is cut when it is one of a paragraph.
             let mut split = None;
             if cut.is_none() && !resumed && (!whole || l_end - cur > 2 * span) {
-                match prose_cut(&window, cur, floor, span, win_at_eof) {
+                match prose_cut(&window, (cur, floor), kept, span, win_at_eof) {
                     ProseCut::At(found) => split = Some(found),
                     ProseCut::Wider => {
                         need_wider = true;
@@ -5215,15 +5236,26 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
 /// good, and where none is there at all, at the first one after: a word
 /// is in one piece, however long it is. Each part of the rule is of the
 /// bytes of the line alone, so a line is cut at the same places however
-/// it came to be, and a change of it moves the cuts near it alone.
+/// it came to be, and a change of it moves the cuts near it alone: but
+/// where the line tells no best delimiter and was cut before at one that
+/// is near (`kept`), it is cut there again, so that a line of the same
+/// words over and over is cut where it was when one of them is another.
 /// `whole` tells that the text ends where the window does.
-fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool) -> ProseCut {
+fn prose_cut(
+    window: &[u8],
+    (from, floor): (usize, usize),
+    kept: &[usize],
+    span: usize,
+    whole: bool,
+) -> ProseCut {
     // The delimiters of the last `span` bytes that are the best of those
     // after them so far, in order: the first is the best of all.
     let mut recent: VecDeque<(usize, u64)> = VecDeque::new();
     let mut found: Option<(usize, u64)> = None;
-    // The best delimiter that the line can be cut at so far.
+    // The best delimiter that the line can be cut at so far, and the
+    // first one that it was cut at before.
     let mut best: Option<(usize, u64)> = None;
+    let mut held: Option<usize> = None;
     let mut seen = from;
     for at in from + 1..window.len() {
         if matches!(window[at], b'\n' | b'\r') {
@@ -5237,7 +5269,7 @@ fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool)
         // The piece, and the line ending after it when it is the last of
         // its line, would be more than the most a piece is.
         if let Some((cut, _)) = best.filter(|_| at + 2 > from + PIECE_SPANS * span) {
-            return ProseCut::At((cut, seen.max(at + 1)));
+            return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)));
         }
         let Ok(rank) = delimiter(window, at, whole) else {
             return ProseCut::Wider;
@@ -5258,6 +5290,9 @@ fn prose_cut(window: &[u8], from: usize, floor: usize, span: usize, whole: bool)
             }
             if best.is_none_or(|(_, least)| rank < least) {
                 best = Some((at, rank));
+            }
+            if held.is_none() && kept.contains(&at) {
+                held = Some(at);
             }
         }
         while recent.back().is_some_and(|(_, other)| *other >= rank) {

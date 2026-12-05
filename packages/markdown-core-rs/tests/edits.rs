@@ -3677,3 +3677,47 @@ fn a_piece_of_a_line_is_of_a_bound_size() {
         before = after;
     }
 }
+
+/// A line of the same words over and over tells no best place to cut it
+/// at, and is cut where it was before: bytes typed in it move no cut
+/// after them, so the pieces after the one they are in are kept.
+#[test]
+fn a_line_of_the_same_words_is_cut_where_it_was() {
+    let source = format!("{}end\n", "word ".repeat(20_000));
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert!(before.piece_count() >= source.len() / 2_048);
+    let edits = [
+        Edit::insert(50_002, "abc"),
+        Edit::insert(50_002, "abc"),
+        Edit::insert(20_000, " new word"),
+        Edit::delete(70_001, 70_009),
+        Edit::insert(3, "xyz"),
+        Edit::insert(99_990, "abc"),
+    ];
+    for (step, edit) in edits.into_iter().enumerate() {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[edit])
+            .expect("edit the line");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        assert!(
+            counters.scanned_bytes <= 4 * 2_048,
+            "step {step} scanned {}",
+            counters.scanned_bytes
+        );
+        for piece in 0..after.piece_count() {
+            let bounds = after.piece_bounds_at(piece).expect("piece");
+            assert!(
+                bounds.end - bounds.start <= 2_048,
+                "step {step} piece {piece}"
+            );
+        }
+        before = after;
+    }
+}
