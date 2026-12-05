@@ -8,11 +8,12 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
-    fuse_raw, fuse_text, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver, ScopeSink,
+    fuse_lines, fuse_tails, nest, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver,
+    ScopeSink, Seam,
 };
 use crate::session::scope::TileStats;
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::{clone_shifted, Leaf, TileRecord};
+use crate::session::tree::{clone_shifted, Leaf, TileRecord, Units};
 use crate::session::{SessionError, Unit};
 use core::ops::Range;
 
@@ -179,8 +180,13 @@ pub enum MarkState {
 /// The delimiter on the other side of a construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Partner {
-    /// The index of the other delimiter among the tokens of this tile.
+    /// The index of the other delimiter among the tokens that were read.
     Local(u32),
+    /// The other delimiter is in this tile, outside the part of it that
+    /// was read:
+    /// [`Snapshot::partner_of`][crate::session::Snapshot::partner_of] finds
+    /// it.
+    Apart,
     /// The other fence of the container at this index of
     /// [`TileNodes::path`], in another tile:
     /// [`Snapshot::partner_of`][crate::session::Snapshot::partner_of] finds
@@ -252,12 +258,23 @@ impl ScopeSink for TileSink {
         }
     }
 
-    fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
-        fuse_text(last, rel, base)
+    fn lines(
+        &mut self,
+        items: &mut Vec<Node>,
+        open: usize,
+        content: &[Node],
+        seam: Seam,
+        base: usize,
+    ) {
+        fuse_lines(items, open, content, seam, base);
     }
 
-    fn fuse_raw(&mut self, last: &mut Node, rel: &Node, base: usize, whole: bool) {
-        fuse_raw(last, rel, base, whole);
+    fn resume(&mut self, items: &mut Vec<Node>, heads: Vec<Node>, _: usize) {
+        items.extend(nest(heads));
+    }
+
+    fn suspend(&mut self, items: &mut Vec<Node>, tails: &[Node], end: usize) {
+        fuse_tails(items, tails, end);
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Node>, out: &mut Vec<Node>) {
@@ -344,6 +361,12 @@ impl Reader<'_> {
     }
 }
 
+/// Constructs of the text of a stretch that go on past one end of it, the
+/// outermost first: each with the token that is its delimiter there. A
+/// node of the text is two of them, the node and then its text, which has
+/// no delimiter.
+type Ends = Vec<(u32, Option<usize>)>;
+
 /// A node of the forest of a tile: its span, the ordinal after its last
 /// descendant, and the least span that holds it and its descendants (a
 /// footnote in a citation starts before the citation).
@@ -370,10 +393,15 @@ impl Reader<'_> {
     /// The leaf events of the stretch `pieces` of a tile, in source order:
     /// those of each piece, with text that a piece ends in and the next
     /// goes on with as one leaf.
-    fn leaves(&self, pieces: Range<usize>) -> Option<Vec<Leaf>> {
+    ///
+    /// A node of the text of a paragraph that a run of one piece opens and
+    /// a run of another closes is one construct. Those that are open where
+    /// the stretch starts are told too, and those that it leaves open.
+    fn leaves(&self, pieces: Range<usize>) -> Option<(Vec<Leaf>, Units)> {
         let (mut base, _) = self.tree.tile_at(pieces.start)?;
         let mut list: Vec<Leaf> = vec![];
-        let mut units = 0;
+        let (before, _) = self.tree.before(pieces.start)?;
+        let mut units = Units::within(before.spans.opens);
         for rec in self.tree.records(pieces.start).take(pieces.len()) {
             let seam = list.len();
             rec.leaves(base, &mut units, &mut list);
@@ -386,7 +414,7 @@ impl Reader<'_> {
                 list.remove(seam);
             }
         }
-        Some(list)
+        Some((list, units))
     }
 
     /// Whether the pieces `here` of a tile read by their own as the pieces
@@ -405,7 +433,7 @@ impl Reader<'_> {
         let (Some(one), Some(two)) = (self.plan(here.clone()), other.plan(there.clone())) else {
             return false;
         };
-        let (Some(left), Some(right)) = (self.leaves(here), other.leaves(there)) else {
+        let (Some((left, _)), Some((right, _))) = (self.leaves(here), other.leaves(there)) else {
             return false;
         };
         let (from, to) = (one.bounds.start, two.bounds.start);
@@ -462,10 +490,23 @@ impl Reader<'_> {
     }
 
     /// The plan and the tokens of the stretch `pieces` of a tile.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn read(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>)> {
+        self.scan(pieces).map(|(plan, tokens, _)| (plan, tokens))
+    }
+
+    /// The plan and the tokens of the stretch `pieces` of a tile, and the
+    /// constructs of its text that go on past it, with the token of each
+    /// that is its one delimiter in the stretch: those that were open
+    /// where the stretch starts, and those that it leaves open, the
+    /// outermost first.
+    #[allow(clippy::too_many_lines)]
+    fn scan(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>, [Ends; 2])> {
         let plan = self.plan(pieces.clone())?;
-        let list = self.leaves(pieces)?;
+        let (list, units) = self.leaves(pieces)?;
+        let mut ends: [Ends; 2] = [
+            units.before.iter().map(|unit| (*unit, None)).collect(),
+            units.open.iter().map(|unit| (*unit, None)).collect(),
+        ];
 
         // The forest in pre-order.
         let mut flat: Vec<Flat> = vec![];
@@ -624,7 +665,25 @@ impl Reader<'_> {
                 to += 1;
             }
             let (first, close) = (members[from].1, members[to].1);
-            if from == to || unit == 0 {
+            // A construct of the text that goes on past the stretch has
+            // its other delimiter there.
+            let place = |ends: &Ends| ends.iter().position(|(other, _)| *other == unit);
+            let (starts, stops) = (place(&ends[0]), place(&ends[1]));
+            if starts.is_some() || stops.is_some() {
+                for (_, at) in &members[from..=to] {
+                    tokens[*at].class = mark(MarkRole::Inner, MarkState::Paired, None);
+                }
+                if let Some(level) = starts {
+                    tokens[close].class =
+                        mark(MarkRole::Close, MarkState::Paired, Some(Partner::Apart));
+                    ends[0][level].1 = Some(close);
+                }
+                if let Some(level) = stops {
+                    tokens[first].class =
+                        mark(MarkRole::Open, MarkState::Paired, Some(Partner::Apart));
+                    ends[1][level].1 = Some(first);
+                }
+            } else if from == to || unit == 0 {
                 // A lone fence opened a block that nothing closes.
                 for (_, at) in &members[from..=to] {
                     if list[*at].fence {
@@ -688,7 +747,7 @@ impl Reader<'_> {
             }
             from = to + 1;
         }
-        Some((plan, tokens))
+        Some((plan, tokens, ends))
     }
 
     /// How much tokens are before the first token of the piece `rec`,
@@ -721,12 +780,12 @@ impl Reader<'_> {
 
     /// The tile and the token of the delimiter that token `token` of
     /// `tile` pairs with. A delimiter and its partner in the tile are in
-    /// one piece, and the one at the other end of a container is in the
-    /// piece that the container starts or ends in: no other piece is
-    /// read.
+    /// one piece, or each in the piece that the summaries of the tree
+    /// tell, and the one at the other end of a container is in the piece
+    /// that the container starts or ends in: no other piece is read.
     pub(crate) fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
         let (piece, at) = self.token_piece(tile, token as usize)?;
-        let (plan, tokens) = self.read(piece..piece + 1)?;
+        let (plan, tokens, [starts, stops]) = self.scan(piece..piece + 1)?;
         let Class::Delimiter(found) = tokens.get(at)?.class else {
             return None;
         };
@@ -734,6 +793,39 @@ impl Reader<'_> {
             Partner::Local(other) => {
                 let base = token as usize - at;
                 Some((tile, narrow_wide(base + other as usize)))
+            }
+            Partner::Apart => {
+                // The node is one of those open at an end of the piece:
+                // the piece that holds its other end holds it as one of
+                // those open at its other end.
+                let level = |ends: &Ends| {
+                    let place = ends.iter().position(|(_, token)| *token == Some(at))?;
+                    Some((ends.len() - 1 - place) / 2)
+                };
+                // The delimiter of one of the last `own` nodes of `ends`.
+                let token = |ends: &Ends, own: usize, rank: usize| {
+                    ends.get(2 * (ends.len() / 2 + rank).checked_sub(own)?)?.1
+                };
+                let (far, found) = match found.role {
+                    MarkRole::Close => {
+                        let (far, rank) = self.opener(piece, level(&starts)?)?;
+                        let (_, _, [_, ends]) = self.scan(far..far + 1)?;
+                        let own = self.tree.tile_at(far)?.1.stats().spans.opens as usize;
+                        (far, token(&ends, own, rank)?)
+                    }
+                    MarkRole::Open => {
+                        let (far, rank) = self.closer(piece, level(&stops)?)?;
+                        let (_, _, [ends, _]) = self.scan(far..far + 1)?;
+                        let own = self.tree.tile_at(far)?.1.stats().spans.closes as usize;
+                        (far, token(&ends, own, rank)?)
+                    }
+                    MarkRole::Inner => return None,
+                };
+                let first = self.pieces(tile)?;
+                let base = self.token_base(first.start, far)?;
+                first
+                    .contains(&far)
+                    .then(|| (tile, narrow_wide(base + found)))
             }
             Partner::Container(head) => {
                 let head = plan.heads.get(usize::from(head))?;

@@ -563,10 +563,9 @@ fn e05_blockquote_multiline_emphasis_pieces_and_spans() {
     let (s1, _) = session
         .submit_edits(s0.revision(), &[Edit::replace(7, 8, "c")])
         .expect("E05 replace b->c");
-    assert_eq!(
-        s1.host_pieces_at(0),
-        vec![Bounds::new(2, 5), Bounds::new(7, 9)]
-    );
+    // Each line is read alone, past the prefix of the quote: the runs of
+    // the two pair across them.
+    assert_eq!(s1.host_pieces_at(0), vec![Bounds::new(2, 5)]);
     let (_, blocks1) = map_doc(&s1.materialize_ast());
     assert_eq!(
         blocks1,

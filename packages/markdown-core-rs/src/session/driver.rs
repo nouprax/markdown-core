@@ -2,6 +2,7 @@
 //! `InlineLevel` segmented host runner, and `TileTree` / `RelationIndex` coordinator.
 
 use crate::ast::{Bounds, Destination, Flow, Kind, Node};
+use crate::construct::attention::{self, Lot, Pair};
 use crate::construct::parts::attributes;
 use crate::construct::{content, document, heading, string, text};
 use crate::event::{Content, Event, Kind as EventKind, Name, Point, Role};
@@ -570,6 +571,19 @@ fn mapped(edits: &[CommittedEdit], at: usize) -> usize {
     out
 }
 
+/// Where the new offset `at`, which is at the start of a tile, was.
+fn unmapped(edits: &[CommittedEdit], at: usize) -> usize {
+    let mut out = at;
+    for edit in edits {
+        if edit.new_range.end <= at {
+            out = edit.old_range.end + (at - edit.new_range.end);
+        } else if edit.new_range.start < at {
+            out = edit.old_range.end;
+        }
+    }
+    out
+}
+
 /// The causes that tell the tile at `was` of `old` from the tile at `now`
 /// of `new`, but for the text and for references, and whether the whole
 /// tile reads otherwise by them: not its pieces that are not as they were
@@ -851,6 +865,42 @@ impl Finder<'_> {
         });
     }
 
+    /// The tiles of the other side that hold bytes from the first to the
+    /// last piece that the transaction tells of in each of `tiles`, tiles
+    /// of a side.
+    fn across(&self, fresh: bool, tiles: &BTreeSet<usize>) -> Vec<usize> {
+        let (here, there) = (self.half(fresh), self.half(!fresh));
+        let hit = if fresh { &self.hit_now } else { &self.hit_was };
+        let mut out = Vec::new();
+        for tile in tiles {
+            let Some((_, part)) = here.record(*tile) else {
+                continue;
+            };
+            let mut told = hit.range(part.pieces.clone());
+            let (Some(first), Some(last)) = (told.next(), told.next_back()) else {
+                continue;
+            };
+            let Some(bounds) = part.span(*first..*last + 1) else {
+                continue;
+            };
+            let (start, end) = if fresh {
+                (
+                    unmapped(self.edits, bounds.start),
+                    unmapped(self.edits, bounds.end),
+                )
+            } else {
+                (
+                    mapped(self.edits, bounds.start),
+                    mapped(self.edits, bounds.end),
+                )
+            };
+            if let (Some(from), Some(to)) = (there.tile_at(start), there.tile_at(end.max(1) - 1)) {
+                out.extend(from..=to);
+            }
+        }
+        out
+    }
+
     fn half(&self, fresh: bool) -> &Half<'_> {
         if fresh {
             &self.new
@@ -991,6 +1041,13 @@ fn altered_tiles(
             after.extend(finder.new.state.tree.tile_of(piece));
         }
     }
+    // The pieces between two of a tile that the transaction tells of can
+    // be of other tiles on the other side, where the two were no pieces of
+    // one tile: lines that a node of the text spans are one tile. Each
+    // tile there that holds bytes between the two is looked at.
+    let (was, now) = (finder.across(false, &before), finder.across(true, &after));
+    before.extend(now);
+    after.extend(was);
     // A tile is on both sides when its first piece is whose it was.
     for (fresh, tiles) in [(false, before), (true, after)] {
         for tile in tiles {
@@ -2346,6 +2403,8 @@ fn settle(
                     enter,
                     bars: &data.bars[..held],
                     opens: None,
+                    ties: None,
+                    kept: &[],
                 };
                 rehost(
                     state,
@@ -2368,6 +2427,8 @@ fn settle(
                         enter,
                         bars: &data.bars,
                         opens: None,
+                        ties: None,
+                        kept: &[],
                     };
                     rehost(
                         state,
@@ -2401,6 +2462,8 @@ fn settle(
                     enter,
                     bars: &data.bars,
                     opens: Some(stop),
+                    ties: None,
+                    kept: &[],
                 };
                 rehost(
                     state,
@@ -2427,6 +2490,8 @@ fn settle(
                     enter,
                     bars: &bars,
                     opens: None,
+                    ties: None,
+                    kept: &[],
                 };
                 rehost(
                     state,
@@ -2508,17 +2573,15 @@ fn dependents(tree: &TileTree, read: &[usize], fronts: &[usize]) -> BTreeSet<usi
 
 /// The tiles from `first` to `last` hold lines of one paragraph, whose
 /// scope is at `depth`: those and each tile of the paragraph that a loose
-/// end of them ties them to, and the ends of all of them. Lines are tied
-/// when what the one before offers meets what the one after shows.
-fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize, usize) {
+/// end of the sorts `ties` ties them to. Lines are tied when what the one
+/// before offers meets what the one after shows.
+fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize, ties: u64) -> (usize, usize) {
     let lines = Lines { tree, depth };
     let ends_of = |tile: usize| {
         tree.tile_at(tile)
             .and_then(|(_, rec)| prose_of(rec))
             .map_or(SpanEnds::default(), |prose| prose.ends)
     };
-    // What scans is asked of the text after it, and ties no lines.
-    let ties = !SpanEnds::SCANS;
     let (mut first, mut last) = (first, last);
     let mut ends = (first..=last).fold(SpanEnds::default(), |ends, tile| ends.with(ends_of(tile)));
     loop {
@@ -2572,6 +2635,11 @@ fn tied(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize,
     }
 }
 
+/// The loose ends that tie lines to be read as one. What scans is asked of
+/// the text after it, and runs of attention markers pair as each line is
+/// read ([`couple`]).
+const UNITES: u64 = !SpanEnds::SCANS & !SpanEnds::RUNS;
+
 /// The loose ends of the lines of the tiles from `first` to `last`, each
 /// read alone.
 fn lines(tree: &TileTree, first: usize, last: usize) -> SpanEnds {
@@ -2622,7 +2690,7 @@ fn hulls(
         let Some(prose) = prose else {
             continue;
         };
-        let (mut first, mut last) = tied(tree, (tile, tile), prose.depth);
+        let (mut first, mut last) = tied(tree, (tile, tile), prose.depth, UNITES);
         // A construct that the text after the tile forms goes on to its
         // last tile. A tile that is tied to others is asked as one with
         // them, when they are read so: what ties them could hold what the
@@ -2631,7 +2699,7 @@ fn hulls(
             .iter()
             .find(|(from, _)| *from == tile && first == last)
         {
-            (first, last) = tied(tree, (tile, *wide), prose.depth);
+            (first, last) = tied(tree, (tile, *wide), prose.depth, UNITES);
         }
         // A tile that reads on is read with the lines after it: as much
         // of them as it holds, so that each such step reads twice as much.
@@ -2650,15 +2718,15 @@ fn hulls(
                     break;
                 }
             }
-            (first, last) = tied(tree, (first, last), prose.depth);
+            (first, last) = tied(tree, (first, last), prose.depth, UNITES);
         }
         // Lines with no text are read with the line before them.
         let leans = |tile: usize| tree.tile_at(tile).is_some_and(|(_, rec)| leans(rec));
         while first > 0 && leans(first) {
-            (first, last) = tied(tree, (first - 1, last), prose.depth);
+            (first, last) = tied(tree, (first - 1, last), prose.depth, UNITES);
         }
         if last == tile && leans(last + 1) {
-            (first, last) = tied(tree, (first, last + 1), prose.depth);
+            (first, last) = tied(tree, (first, last + 1), prose.depth, UNITES);
         }
         if first == last {
             continue;
@@ -2666,7 +2734,7 @@ fn hulls(
         // Tiles that a hull before these holds are of one hull with them.
         while out.last().is_some_and(|hull| hull.last >= first) {
             let hull = out.pop().expect("a hull");
-            (first, last) = tied(tree, (first.min(hull.first), last), prose.depth);
+            (first, last) = tied(tree, (first.min(hull.first), last), prose.depth, UNITES);
         }
         let (Some((from, _)), Some((to, end))) = (tree.tile_at(first), tree.tile_at(last)) else {
             continue;
@@ -2705,6 +2773,8 @@ fn unite(
     // they are now: a tile is read as what it was, and could hold what was
     // settled then.
     let mut passed = read.clone();
+    // Each tile that was read at all: where it starts.
+    let mut all: BTreeSet<usize> = read.iter().copied().collect();
     // The tiles that this united: each is of lines that were read alone
     // in the text as it is, and is read with what ties to it as it is.
     let mut made: BTreeSet<usize> = BTreeSet::new();
@@ -2776,6 +2846,9 @@ fn unite(
             if reread || last.is_some() {
                 read.push(at);
             }
+            if reread {
+                all.insert(at);
+            }
             if let (true, Some(prior)) = (reread, prior) {
                 let bounds = Bounds::new(at, at + rec.tile_bytes);
                 let next = Effects {
@@ -2819,6 +2892,18 @@ fn unite(
             apart(&stale)
         };
         if list.is_empty() {
+            let seeds = coupled(&state, prior, &effects, &all);
+            for tile in couple(&mut state, &seeds, profile, switches, counters) {
+                let (Some(prior), Some((at, rec))) = (prior, state.tree.tile_at(tile)) else {
+                    continue;
+                };
+                let bounds = Bounds::new(at, at + rec.tile_bytes);
+                let next = Effects {
+                    replaced: vec![(rec.owner_id, bounds, bounds)],
+                    ..Effects::default()
+                };
+                effects.then(next, prior);
+            }
             return (state, effects);
         }
         for hull in &list {
@@ -2858,10 +2943,283 @@ fn unite(
             read.clear();
         }
         passed.clone_from(&next.read);
+        all.extend(next.read.iter().copied());
         read.extend(next.read);
         stale = next.stale;
         fronts = next.fronts;
     }
+}
+
+/// The tiles from `first` to `last`, which hold lines of the paragraph
+/// whose scope is at `depth`, whose lines have loose runs of attention
+/// markers: the item of each that is its lines, and how much whitespace
+/// the paragraph has from `first` to before them. The lines between that
+/// have none are not walked.
+fn loose(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> Vec<(Spot, usize)> {
+    let lines = Lines { tree, depth };
+    let item_of = |tile: usize| {
+        tree.tile_at(tile)
+            .and_then(|(_, rec)| prose_of(rec))
+            .map(|prose| (prose.item, prose.ends))
+    };
+    let mut out = Vec::new();
+    let mut seen = 0;
+    let mut from = Spot {
+        tile: first,
+        item: item_of(first).map_or(0, |(item, _)| item),
+    };
+    loop {
+        let run = lines.ahead(from, |span| {
+            span.lead_whole && span.tail_whole && (span.lead | span.tail) & SpanEnds::RUNS == 0
+        });
+        seen += run.stats.spaces;
+        let Some((spot, stats)) = run.stop.filter(|(spot, _)| spot.tile <= last) else {
+            return out;
+        };
+        // The first lines of the paragraph and its last are no stretch of
+        // whole lines of it, whatever they have.
+        let runs = item_of(spot.tile)
+            .filter(|(item, _)| *item == spot.item)
+            .is_some_and(|(_, ends)| (ends.offers | ends.shows) & SpanEnds::RUNS != 0);
+        if runs {
+            out.push((spot, seen));
+        }
+        seen += stats.spaces;
+        from = Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        };
+    }
+}
+
+/// A host of lines whose runs of attention markers pair with those of
+/// other lines: the tile it is of and which host of it, where its runs
+/// are among those of all such hosts, and the pairs its runs are of.
+struct Coupled {
+    tile: usize,
+    slot: usize,
+    from: usize,
+    ties: Vec<Pair>,
+}
+
+/// Pair the runs of attention markers of the lines of a paragraph, across
+/// the tiles they are in. Each tile is read alone, and pairs the runs of
+/// its text as that text has them; a run that text of another tile could
+/// pair with is a loose end of the lines. The runs of the tiles that such
+/// ends tie are paired as the runs of one text, and each tile whose runs
+/// pair otherwise so is told how, and read again with it: a pair with one
+/// run elsewhere leaves a node open at that end of the tile. A tile with
+/// no such end is neither read nor walked, so what is between two runs
+/// that pair is as it was.
+///
+/// `seeds` are the tiles whose lines the transaction read, and those tied
+/// to lines that it read or took away: the lines of no other tile pair
+/// otherwise than before.
+fn couple(
+    state: &mut DriverState,
+    seeds: &BTreeSet<usize>,
+    profile: &DialectProfile,
+    switches: FaultSwitch,
+    counters: &mut Counters,
+) -> Vec<usize> {
+    let mut told = Vec::new();
+    let mut done: Option<usize> = None;
+    for seed in seeds {
+        if done.is_some_and(|last| *seed <= last) {
+            continue;
+        }
+        let Some(prose) = state.tree.tile_at(*seed).and_then(|(_, rec)| prose_of(rec)) else {
+            // What is no line of a paragraph with lines elsewhere pairs
+            // as it is read alone, whatever its host was told before.
+            let slots = state
+                .tree
+                .tile_at(*seed)
+                .map_or(0, |(_, rec)| rec.hosts.len());
+            for slot in 0..slots {
+                let Some(data) = state
+                    .tree
+                    .tile_at(*seed)
+                    .and_then(|(_, rec)| rec.hosts.get(slot))
+                    .filter(|host| host.data.ties.is_some())
+                    .map(|host| Arc::clone(&host.data))
+                else {
+                    continue;
+                };
+                let tell = Told {
+                    enter: data.lex.0,
+                    bars: &data.bars,
+                    opens: data.opens,
+                    ties: None,
+                    kept: &data.kept,
+                };
+                rehost(
+                    state,
+                    (*seed, slot),
+                    (tell, data.follows),
+                    profile,
+                    switches,
+                    counters,
+                );
+                told.push(*seed);
+            }
+            continue;
+        };
+        let (first, last) = tied(&state.tree, (*seed, *seed), prose.depth, SpanEnds::RUNS);
+        done = Some(last);
+        // The runs of the lines, in the order of the text, each where it
+        // is in the whitespace of the paragraph.
+        let mut hosts: Vec<Coupled> = Vec::new();
+        let mut lots: Vec<Lot> = Vec::new();
+        for (spot, seen) in loose(&state.tree, (first, last), prose.depth) {
+            let Some((_, rec)) = state.tree.tile_at(spot.tile) else {
+                continue;
+            };
+            let Some(TileItem::Node(TileNode::Prose {
+                node,
+                resumed,
+                seam,
+                ..
+            })) = rec.rel_items.get(spot.item)
+            else {
+                continue;
+            };
+            let mut before = seen;
+            for (slot, host) in rec.hosts.iter().enumerate() {
+                if !hosted(node, host) {
+                    continue;
+                }
+                // The line ending before a line that goes on.
+                if hosts.last().is_none_or(|last| last.tile != spot.tile) {
+                    before += usize::from(*resumed && !*seam && host.data.lex.0 == LexMode::Text);
+                }
+                hosts.push(Coupled {
+                    tile: spot.tile,
+                    slot,
+                    from: lots.len(),
+                    ties: Vec::new(),
+                });
+                lots.extend(host.data.lots.iter().map(|lot| Lot {
+                    spaces: before + lot.spaces,
+                    ..*lot
+                }));
+                before += host.data.spaces;
+            }
+        }
+        let (pairs, _) = attention::pair(&mut lots);
+        let starts: Vec<usize> = hosts.iter().map(|host| host.from).collect();
+        let host_of = |run: usize| starts.partition_point(|from| *from <= run) - 1;
+        for each in pairs {
+            let (Some(open), Some(close)) = (each.open, each.close) else {
+                continue;
+            };
+            let (opener, closer) = (host_of(open), host_of(close));
+            let (open, close) = (open - hosts[opener].from, close - hosts[closer].from);
+            if opener == closer {
+                hosts[opener].ties.push(Pair {
+                    open: Some(open),
+                    close: Some(close),
+                    take: each.take,
+                });
+            } else {
+                hosts[opener].ties.push(Pair {
+                    open: Some(open),
+                    close: None,
+                    take: each.take,
+                });
+                hosts[closer].ties.push(Pair {
+                    open: None,
+                    close: Some(close),
+                    take: each.take,
+                });
+            }
+        }
+        for host in hosts {
+            let Some(data) = state
+                .tree
+                .tile_at(host.tile)
+                .and_then(|(_, rec)| rec.hosts.get(host.slot))
+                .map(|slot| Arc::clone(&slot.data))
+            else {
+                continue;
+            };
+            // A host whose runs pair as its text alone pairs them is told
+            // nothing.
+            let (alone, _) = attention::pair(&mut data.lots.clone());
+            let ties = (host.ties != alone).then_some(host.ties);
+            if ties == data.ties {
+                continue;
+            }
+            let tell = Told {
+                enter: data.lex.0,
+                bars: &data.bars,
+                opens: data.opens,
+                ties: ties.as_deref(),
+                kept: &data.kept,
+            };
+            rehost(
+                state,
+                (host.tile, host.slot),
+                (tell, data.follows),
+                profile,
+                switches,
+                counters,
+            );
+            told.push(host.tile);
+        }
+    }
+    told
+}
+
+/// The tiles whose runs of attention markers could pair otherwise after a
+/// transaction from `prior` that read the tiles which start at `read`, and
+/// did `effects`: each tile that was read, and each that had lines tied to
+/// lines that are no more as they were.
+fn coupled(
+    state: &DriverState,
+    prior: Option<&DriverState>,
+    effects: &Effects,
+    read: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut seeds: BTreeSet<usize> = read
+        .iter()
+        .filter_map(|start| state.tree.tile_at_byte(*start))
+        .map(|(tile, _, _)| tile)
+        .collect();
+    let Some(prior) = prior else {
+        return seeds;
+    };
+    let was = effects
+        .removed
+        .iter()
+        .map(|(_, old)| old.start)
+        .chain(effects.replaced.iter().map(|(_, old, _)| old.start));
+    let old: BTreeSet<usize> = was
+        .filter_map(|start| prior.tree.tile_at_byte(start))
+        .map(|(tile, _, _)| tile)
+        .collect();
+    let now = Half::new(state);
+    let mut done: Option<usize> = None;
+    for tile in old {
+        if done.is_some_and(|last| tile <= last) {
+            continue;
+        }
+        // Lines with no run were between the runs of the lines around
+        // them, which could pair across them.
+        let Some(prose) = prior.tree.tile_at(tile).and_then(|(_, rec)| prose_of(rec)) else {
+            continue;
+        };
+        let (first, last) = tied(&prior.tree, (tile, tile), prose.depth, SpanEnds::RUNS);
+        done = Some(last);
+        for (spot, _) in loose(&prior.tree, (first, last), prose.depth) {
+            let owner = prior.tree.tile_at(spot.tile).map(|(_, rec)| rec.owner_id);
+            seeds.extend(
+                owner
+                    .and_then(|owner| now.piece(owner))
+                    .map(|(tile, _)| tile),
+            );
+        }
+    }
+    seeds
 }
 
 impl Effects {
@@ -4922,13 +5280,17 @@ fn host_seams(
 }
 
 /// What the text around a host tells of how its text is read: what the
-/// text starts in, the scans that the text after refuses, and the opener
-/// of raw text that the text after closes.
+/// text starts in, the scans that the text after refuses, the opener of
+/// raw text that the text after closes, and how its runs of attention
+/// markers pair with those of the text around.
 #[derive(Clone, Copy, Default)]
 struct Told<'a> {
     enter: LexMode,
     bars: &'a [(usize, u64)],
     opens: Option<(usize, u64)>,
+    ties: Option<&'a [Pair]>,
+    /// The scans that the text after leaves as they were read.
+    kept: &'a [usize],
 }
 
 /// Run `InlineLevel` (`Content::Text` / `Content::Cell` + nested sublinks) on a single host.
@@ -4955,6 +5317,7 @@ fn run_inline_host(
     tok.bars = bars.iter().map(|(start, _)| *start).collect();
     tok.lex.0 = told.enter;
     tok.opens = told.opens.map(|(start, _)| start);
+    tok.ties = told.ties.map(<[Pair]>::to_vec);
     let open = tok.seams.1;
     let init_state = State::Next(StateName::Text(text::Step::Before));
     let end_state = feed(&mut tok, env.block_events, head_event_idx, init_state);
@@ -4971,12 +5334,24 @@ fn run_inline_host(
     }
     let stops = core::mem::take(&mut tok.stops);
     let (lex, shares) = (tok.lex, tok.shares);
+    let lots = core::mem::take(&mut tok.lots);
+    let spaces = if let Some(spaces) = tok.spaces {
+        spaces
+    } else {
+        let mut lookups = 0;
+        let spaces = attention::text_spaces(&ps, &tok.events, &mut lookups);
+        tok.lookups += lookups;
+        spaces
+    };
     // What ends where the tile was cut in the line, and is no plain text,
     // could go on in the text after it: raw text does, and is told so.
+    // A node that a run of the text after closes ends where the text
+    // does, with no bytes: the text is what is before that.
+    let halves = tok.halves;
+    let written = tok.events.len() - halves.1;
     if open
         && lex.1 == LexMode::Text
-        && tok
-            .events
+        && tok.events[..written]
             .last()
             .is_some_and(|event| event.name != Name::Data)
     {
@@ -4993,7 +5368,7 @@ fn run_inline_host(
     }) {
         ends.shows |= SpanEnds::KEY;
     }
-    if crate::construct::citation::author(&tok.events, env.tile_bytes, tok.events.len()).is_some() {
+    if crate::construct::citation::author(&tok.events, env.tile_bytes, written).is_some() {
         ends.offers |= SpanEnds::KEY;
     }
     let mut sub_events = tok.events;
@@ -5024,11 +5399,15 @@ fn run_inline_host(
         ends,
         stops,
         bars: bars.to_vec(),
-        kept: Vec::new(),
+        kept: told.kept.to_vec(),
         follows: 0,
         lex,
         shares,
         opens: told.opens,
+        lots,
+        spaces,
+        ties: told.ties.map(<[Pair]>::to_vec),
+        halves,
     })
 }
 
@@ -5106,9 +5485,13 @@ fn compile_block_record(
     for item in &mut items {
         let TileItem::Node(TileNode::Prose {
             node,
+            resumed,
+            seam,
             ends,
             lead,
             tail,
+            spans,
+            spaces,
             ..
         }) = item
         else {
@@ -5132,6 +5515,22 @@ fn compile_block_record(
             .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
         *ends = united.map_or(own, |lines| lines.with(own));
         ends.offers &= !SpanEnds::MORE;
+        // The nodes that runs of other pieces open or close, and the
+        // whitespace that such a pair is told by: the line ending before
+        // a line that goes on is of it, where the line starts in no raw
+        // text.
+        let plain = hosts
+            .iter()
+            .find(|host| hosted(node, host))
+            .is_none_or(|host| host.data.lex.0 == LexMode::Text);
+        *spaces += usize::from(*resumed && !*seam && plain);
+        for host in hosts.iter().filter(|host| hosted(node, host)) {
+            *spaces += host.data.spaces;
+            for tie in host.data.ties.iter().flatten() {
+                spans.closes += u32::from(tie.open.is_none());
+                spans.opens += u32::from(tie.close.is_none());
+            }
+        }
     }
     (metadata, items)
 }

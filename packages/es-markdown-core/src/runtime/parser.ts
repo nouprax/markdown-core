@@ -221,7 +221,8 @@ export function heldTileTokens(held: number, tile: number, part?: Bounds): Token
                 const partners: readonly (() => Partner | null)[] = [
                     () => null,
                     () => ({ kind: "local", token: u32() }),
-                    () => ({ kind: "container", depth: u32() })
+                    () => ({ kind: "container", depth: u32() }),
+                    () => ({ kind: "apart" })
                 ];
                 mark = { role, state, partner: partners[u8()]!() };
             }

@@ -144,7 +144,8 @@ a reader that received only a pointer knows where the message ends.
   close, `2` inner), `u8` state (`0` paired, `1` unclosed, `2` unmatched, `3`
   unresolved) and partner (`u8` `0` none, `1` the token at the `u32` index
   that follows, `2` the other fence of the container at the `u32` index of
-  the tile's path that follows), and its owner: `u8` `0` the node at the
+  the tile's path that follows, `3` a delimiter of the tile outside the part
+  that was read), and its owner: `u8` `0` the node at the
   `u32` pre-order ordinal that follows, `1` the container at the `u32` index
   of the tile's path that follows, `2` the tile. The tokens are in source
   order and partition the tile.

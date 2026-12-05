@@ -2897,3 +2897,61 @@ after
     ];
     check_traces(cases);
 }
+
+/// Runs of attention markers pair across the pieces of a paragraph, and
+/// across its lines, as they do in one text: each piece is read alone,
+/// and those whose runs pair with runs elsewhere are told so, wherever
+/// the edit is that makes a pair, takes one away, or turns it to another.
+#[test]
+fn runs_of_markers_pair_across_the_pieces_of_a_paragraph() {
+    let cases: &[Trace] = &[
+        // A pair in one line: its closer goes and comes.
+        (
+            "*aaaa bbbb cccc dddd* eeee\n",
+            &[(20, 21, ""), (20, 20, "*"), (0, 1, ""), (0, 0, "*")],
+        ),
+        // A pair across lines, and a letter between its runs.
+        (
+            "*aaaa bbbb\ncccc dddd* eeee\nffff\n",
+            &[(13, 13, "x"), (20, 21, ""), (20, 20, "*"), (0, 1, "_")],
+        ),
+        // The run that closes one pair opens no other: each run of a piece
+        // tells, and none of them alone.
+        (
+            "*xxxx yyyy**zzzz* wwww**\n",
+            &[(0, 1, ""), (0, 0, "*"), (22, 24, ""), (22, 22, "**")],
+        ),
+        // A pair in a pair.
+        (
+            "**aaaa *bbbb\ncccc* dddd** eeee\n",
+            &[(17, 18, ""), (17, 17, "*"), (23, 25, ""), (0, 2, "")],
+        ),
+        // A pair takes the opener between its runs away.
+        (
+            "*aaaa _bbbb cccc* dddd_\n",
+            &[(16, 17, ""), (16, 16, "*"), (0, 1, ""), (0, 0, "*")],
+        ),
+        // A word body holds no whitespace, and no line ending.
+        (
+            "x^aaaa\nbbbb^ cccc ~dddd eeee~\n",
+            &[(6, 7, ""), (6, 6, " "), (6, 7, "\n")],
+        ),
+        // Three lines, and runs that the rule of three tells apart.
+        (
+            "***aaaa bbbb\ncccc** dddd\neeee* ffff\n",
+            &[(17, 19, ""), (17, 17, "**"), (29, 30, ""), (0, 3, "*")],
+        ),
+        // The whitespace that starts a line and that ends one is the
+        // paragraph's, in a node that the line before left open too.
+        (
+            "==aaaa  \n  bbbb== cccc\n",
+            &[(11, 11, "x"), (0, 2, ""), (0, 0, "=="), (8, 9, " ")],
+        ),
+        // In a quote and in an item of a list.
+        (
+            "> *aaaa bbbb\n> cccc dddd* eeee\n\n- ~~aaaa bbbb\n  cccc~~ dddd\n",
+            &[(24, 25, ""), (24, 24, "*"), (53, 55, ""), (53, 53, "~~")],
+        ),
+    ];
+    check_traces(cases);
+}

@@ -519,6 +519,12 @@ sealed interface com.nouprax.markdown.core/Partner { // com.nouprax.markdown.cor
         final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/Partner.Local.hashCode|hashCode(){}[0]
         final fun toString(): kotlin/String // com.nouprax.markdown.core/Partner.Local.toString|toString(){}[0]
     }
+
+    final object Apart : com.nouprax.markdown.core/Partner { // com.nouprax.markdown.core/Partner.Apart|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/Partner.Apart.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/Partner.Apart.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // com.nouprax.markdown.core/Partner.Apart.toString|toString(){}[0]
+    }
 }
 
 sealed interface com.nouprax.markdown.core/ProfileRefusal { // com.nouprax.markdown.core/ProfileRefusal|null[0]

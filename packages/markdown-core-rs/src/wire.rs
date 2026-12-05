@@ -136,6 +136,7 @@ pub fn encode_tile_tokens(
                     out.u8(2);
                     out.u32(u32::from(depth));
                 }
+                Some(Partner::Apart) => out.u8(3),
             }
         }
         match token.owner {

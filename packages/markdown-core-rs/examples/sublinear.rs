@@ -140,8 +140,10 @@ fn main() {
                 };
                 println!("{name} {size}{}", sort(name));
                 if SPREAD.contains(name) {
-                    let each = format!("write:{name}");
-                    println!("{each} {size}{}", sort(&each));
+                    for kind in ["write", "flip"] {
+                        let each = format!("{kind}:{name}");
+                        println!("{each} {size}{}", sort(&each));
+                    }
                     println!("read:{name} {size}");
                 } else if !FIXED.contains(name) {
                     for place in ["start", "end"] {
@@ -184,9 +186,13 @@ fn main() {
             drop(black_box(out));
         }
         [name, size] => {
-            let (write, name) = match name.strip_prefix("write:") {
+            let (flip, name) = match name.strip_prefix("flip:") {
                 Some(name) => (true, name),
                 None => (false, name.as_str()),
+            };
+            let (write, name) = match name.strip_prefix("write:") {
+                Some(name) => (true, name),
+                None => (flip, name),
             };
             let (read, name) = match name.strip_prefix("read:") {
                 Some(name) => (true, name),
@@ -202,13 +208,23 @@ fn main() {
                 Session::open(&source, DialectProfile::core()).expect("expected open session");
             if write {
                 // A3.4: a script, a character a transaction.
-                // In one long line the script is written at four places,
-                // the last first, so that each place is where it was.
+                // In one long line the script is written at four places.
+                // The first place first: each mark that opens has what
+                // closes it written after it, and nothing of the line
+                // turns into another construct. The last place first
+                // (`flip:`): the mark that opens raw text finds the one
+                // that the place after it holds, and what is between the
+                // two places turns into raw text and back.
                 let places: Vec<usize> = if SPREAD.contains(&name) {
                     let all = spread(&source);
-                    (0..4)
-                        .map(|step| all[(all.len() - 1) * (3 - step) / 3].range.start)
-                        .collect()
+                    let place = |step: usize| all[(all.len() - 1) * step / 3].range.start;
+                    if flip {
+                        (0..4).rev().map(place).collect()
+                    } else {
+                        (0..4)
+                            .map(|step| place(step) + step * SCRIPT.len())
+                            .collect()
+                    }
                 } else {
                     vec![edit_at(&source, edit, "middle").range.start]
                 };

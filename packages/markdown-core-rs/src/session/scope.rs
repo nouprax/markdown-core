@@ -628,8 +628,12 @@ pub struct TileStats {
     pub bytes: usize,
     /// How many pieces end in the stretch.
     pub pieces: usize,
-    /// How many of them end a tile: one is cut in a line, and the tile of
-    /// the line ends with the last piece of it.
+    /// How many of them end a tile, where no node of the text that the
+    /// stretch closes or leaves open is open: one is cut in a line, and
+    /// the tile of the line ends with the last piece of it, and a line
+    /// that ends in such a node is of one tile with the lines the node is
+    /// in. A stretch from the first piece of the document closes none, so
+    /// this counts its tiles.
     pub tiles: usize,
     /// How far a tile of the stretch read, from the start of the stretch:
     /// `0` when none read past its end.
@@ -639,6 +643,11 @@ pub struct TileStats {
     /// The containers that it closes and opens: its depths, from where
     /// it starts or from where it ends.
     pub balance: Balance,
+    /// The nodes of the text of paragraphs that it closes and opens, of
+    /// those that are in more than one piece.
+    pub spans: Balance,
+    /// How much whitespace the text of its lines of paragraphs has.
+    pub spaces: usize,
     /// What the pieces that end in it are cut as and read as.
     pub seal: Seal,
     /// The tokens of the pieces that end in it.
@@ -690,6 +699,10 @@ impl TileStats {
             TileItem::Node(node) => {
                 out.scope = ScopeStats::of_node(node);
                 out.first_anchor_end = anchor_end(item);
+                if let TileNode::Prose { spans, spaces, .. } = node {
+                    out.spans = *spans;
+                    out.spaces = *spaces;
+                }
             }
         }
         out
@@ -783,7 +796,12 @@ impl TileStats {
         let mut out = Self {
             bytes: self.bytes + right.bytes,
             pieces: self.pieces + right.pieces,
-            tiles: self.tiles + right.tiles,
+            // The ends of tiles where the least nodes of the text are open.
+            tiles: match self.spans.opens.cmp(&right.spans.closes) {
+                core::cmp::Ordering::Greater => self.tiles,
+                core::cmp::Ordering::Less => right.tiles,
+                core::cmp::Ordering::Equal => self.tiles + right.tiles,
+            },
             max_reach: self.max_reach.max(if right.max_reach > 0 {
                 shift + right.max_reach
             } else {
@@ -791,6 +809,8 @@ impl TileStats {
             }),
             live: true,
             balance: self.balance.combine(right.balance),
+            spans: self.spans.combine(right.spans),
+            spaces: self.spaces + right.spaces,
             seal: self.seal.combine(right.seal),
             tokens: self.tokens.combine(right.tokens),
             last_tail_quotes: if right.pieces > 0 {

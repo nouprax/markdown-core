@@ -870,22 +870,23 @@ fn loose_ends_take_lines_in_and_free_them() {
     let (tiles, _) = check(&mut session, &mut source, 7, "\n", "");
     assert_eq!(tiles, 2);
     // A definition that goes changes what a line of a tile of two lines
-    // leaves open, whatever the two read as together.
+    // leaves open, whatever the two read as together: a run of markers
+    // that no line after it closes takes none of them in.
     let mut source = String::from("$a\n[^n] $ b\nc ^\n^d\n\n[^n]: e\n");
     let mut session = open(&source);
-    assert_eq!(session.snapshot().tile_count(), 3);
+    assert_eq!(session.snapshot().tile_count(), 4);
     let at = source.find("[^n]:").expect("expected a definition");
     let (tiles, _) = check(&mut session, &mut source, at, "[^n]: ", "");
-    assert_eq!(tiles, 2);
-    // Lines that are one tile with the block that their paragraph is a
-    // part of, past its last line, are lines again when a note that comes
-    // frees them.
+    assert_eq!(tiles, 4);
+    // A run of markers that nothing closes ties no line to the block that
+    // their paragraph is a part of, past its last line: a note that comes
+    // and takes a marker of the paragraph leaves the lines as they are.
     let mut source = String::from("a [^n]\nb\nc^d\n::---\n\nf\n");
     let mut session = open(&source);
     let lone = session.snapshot().tile_count();
     let at = source.find("f\n").expect("expected a line");
     let (tiles, _) = check(&mut session, &mut source, at, "", "[^n]: ");
-    assert!(tiles > lone, "{tiles} tiles of {source:?}, {lone} before");
+    assert_eq!(tiles, lone, "in {source:?}");
     // A line is a line of the paragraph by the line after it, which could
     // have made it the head of a table: the line two before that one is
     // read again when it does.

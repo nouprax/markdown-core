@@ -15,6 +15,7 @@ use crate::ast::{
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
+use crate::session::scope::Balance;
 use crate::session::tree::{CloseTail, ContainerFrame, OpenHead, TileItem, TileNode};
 use crate::tokenizer::{Container, FlowState, LexMode, RowSort, SpanEnds};
 use crate::util::{
@@ -109,9 +110,6 @@ struct Compiler<'a> {
     item_paragraph: Option<usize>,
     /// The anchor that paragraph gives the list item.
     item_anchor: Option<String>,
-    /// How many superscripts and subscripts are around the content being
-    /// compiled, where `\ ` is a non-breaking space.
-    script: usize,
     /// Exit event indices of containers that remain open past a tile cut.
     cut_exits: Vec<bool>,
     /// Whether the line goes on after the end of the bytes: a tile was cut
@@ -245,7 +243,6 @@ impl<'a> Compiler<'a> {
             cell: false,
             item_paragraph: None,
             item_anchor: None,
-            script: 0,
             cut_exits: Vec::new(),
             cut_line: false,
             shares: (None, None),
@@ -255,29 +252,25 @@ impl<'a> Compiler<'a> {
 
     /// Build every block and inline node in the order its token exits,
     /// children before parents, each with the context the tokens around it
-    /// give: whether it is in a table cell's content, and in how many
-    /// superscripts and subscripts, in none past a note.
+    /// give: whether it is in a table cell's content.
     fn build(&mut self) {
         self.build_filtered(&[]);
     }
 
     fn build_filtered(&mut self, skip_enters: &[bool]) {
-        let mut stack: Vec<(usize, bool, usize)> = vec![];
-        let (mut cell, mut script) = (false, 0);
+        let mut stack: Vec<(usize, bool)> = vec![];
+        let mut cell = false;
         for index in 0..self.events.len() {
             if self.events[index].kind == EventKind::Enter {
-                stack.push((index, cell, script));
-                match self.name(index) {
-                    Name::TableCellText => cell = true,
-                    Name::SuperscriptText | Name::SubscriptText => script += 1,
-                    Name::Note => script = 0,
-                    _ => {}
+                stack.push((index, cell));
+                if self.name(index) == Name::TableCellText {
+                    cell = true;
                 }
                 continue;
             }
-            let (enter, outer, scripts) = stack.pop().expect("expected an enter for each exit");
-            (cell, script) = (outer, scripts);
-            (self.cell, self.script) = (cell, script);
+            let (enter, outer) = stack.pop().expect("expected an enter for each exit");
+            cell = outer;
+            self.cell = cell;
             if enter < skip_enters.len() && skip_enters[enter] {
                 continue;
             }
@@ -290,7 +283,7 @@ impl<'a> Compiler<'a> {
                 self.built.insert(enter, node);
             }
         }
-        (self.cell, self.script) = (false, 0);
+        self.cell = false;
     }
 
     fn name(&self, index: usize) -> Name {
@@ -1554,8 +1547,6 @@ impl<'a> Compiler<'a> {
         let mut hard = false;
         let mut line_start = true;
         let mut skip_ending = false;
-        // Where the data event just before ends, if one does.
-        let mut data_end = None;
         for index in self.children(from, to) {
             let name = self.name(index);
             let at_line_start = line_start;
@@ -1564,17 +1555,10 @@ impl<'a> Compiler<'a> {
             line_start = at_line_start
                 && (matches!(name, Name::ContainerIndent | Name::BlockQuotePrefix)
                     || name.role() == Role::Space(Space::Whitespace));
-            let after_data = data_end.take();
             match name.role() {
                 Role::Space(Space::Whitespace) if at_line_start => {}
                 Role::Inline(Inline::Data) | Role::Space(Space::Whitespace) => {
-                    let mut literal = self.value(index);
-                    if self.script > 0 {
-                        self.script_spaces(index, after_data, &mut literal, &mut draft);
-                    }
-                    if name.role() == Role::Inline(Inline::Data) {
-                        data_end = Some(self.end(index));
-                    }
+                    let literal = self.value(index);
                     push_text(
                         &mut draft,
                         self.start(index),
@@ -1875,8 +1859,6 @@ impl<'a> Compiler<'a> {
                 }
             }
             Inline::Note => {
-                // A note is content of its own, in no script.
-                let script = core::mem::replace(&mut self.script, 0);
                 let text = self
                     .child(index, Name::Label)
                     .and_then(|label| self.child(label, Name::LabelText));
@@ -1901,7 +1883,6 @@ impl<'a> Compiler<'a> {
                     }
                     None => (vec![], runs),
                 };
-                self.script = script;
                 let note = Node::new(
                     Kind::Footnote {
                         label: None,
@@ -2055,35 +2036,11 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    /// In a superscript or subscript, the escaped spaces of the data or
-    /// whitespace event at `index`, whose `literal` is to follow `draft`, as
-    /// non-breaking spaces: a space after a backslash of data, which may end
-    /// the data event before, ending at `after_data`.
-    fn script_spaces(
-        &self,
-        index: usize,
-        after_data: Option<usize>,
-        literal: &mut String,
-        draft: &mut Option<Draft>,
-    ) {
-        let start = self.start(index);
-        if literal.starts_with(' ') && after_data == Some(start) {
-            if let Some(text) = draft.as_mut().filter(|text| text.literal.ends_with('\\')) {
-                text.literal.pop();
-                literal.replace_range(..1, "\u{a0}");
-            }
-        }
-        if self.name(index).role() == Role::Inline(Inline::Data) {
-            *literal = literal.replace("\\ ", "\u{a0}");
-        }
-    }
-
     /// The content of a superscript or subscript, where an escaped space is a
     /// non-breaking space.
     fn script_content(&mut self, index: usize, name: Name) -> Vec<Node> {
-        self.script += 1;
-        let content = self.part_content(index, name);
-        self.script -= 1;
+        let mut content = self.part_content(index, name);
+        script_text(&mut content);
         content
     }
 
@@ -2534,6 +2491,26 @@ fn line_end(bytes: &[u8], index: usize) -> usize {
         Some(b'\r') if bytes.get(index + 1) == Some(&b'\n') => index + 2,
         Some(b'\r' | b'\n') => index + 1,
         _ => index,
+    }
+}
+
+/// Read the text of `nodes`, which a superscript or a subscript holds: a
+/// space after a backslash is a non-breaking space there, in each text it
+/// holds but that of a note, which is content of its own. A superscript
+/// or subscript holds no other space, so each such pair in a text of it
+/// is one.
+pub(crate) fn script_text(nodes: &mut [Node]) {
+    let mut left: Vec<&mut Node> = nodes.iter_mut().collect();
+    while let Some(node) = left.pop() {
+        match &mut node.kind {
+            Kind::Text { literal } => {
+                if literal.contains("\\ ") {
+                    *literal = literal.replace("\\ ", "\u{a0}");
+                }
+            }
+            Kind::Footnote { .. } => {}
+            _ => left.extend(node.owned_mut()),
+        }
     }
 }
 
@@ -3039,6 +3016,8 @@ pub(crate) fn compile_tile_items(
                                 lead: false,
                                 tail: false,
                                 ends: SpanEnds::default(),
+                                spans: Balance::default(),
+                                spaces: 0,
                             }));
                         } else {
                             out.push(TileItem::Node(TileNode::Block(node)));

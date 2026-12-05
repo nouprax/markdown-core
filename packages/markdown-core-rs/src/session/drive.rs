@@ -20,7 +20,7 @@ use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, OpenHead, Spot, TileItem, TileNode, TileTree,
 };
-use crate::to_ast::{code_whole, formula_whole};
+use crate::to_ast::{code_whole, formula_whole, script_text};
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -119,17 +119,29 @@ pub(crate) trait ScopeSink {
     /// identifier `id`: the node then has `bounds`.
     fn name_node(&mut self, item: &mut Self::Item, id: &str, bounds: Bounds);
 
-    /// The node `rel` of a tile that starts at `base` is text that goes on
-    /// with `last`, the node before it, which a tile cut in a line: tells
-    /// whether `last` took it in, and else it is a node of its own.
-    fn fuse_text(&mut self, _last: &mut Self::Item, _rel: &Node, _base: usize) -> bool {
-        false
-    }
+    /// The nodes `content` of lines of a paragraph, in a piece that starts
+    /// at `base`, go on from `items`, the nodes of the lines before them:
+    /// `open` of those are open at the end, each in the one before, and
+    /// `seam` tells how the lines go on from them.
+    fn lines(
+        &mut self,
+        items: &mut Vec<Self::Item>,
+        open: usize,
+        content: &[Node],
+        seam: Seam,
+        base: usize,
+    );
 
-    /// The node `rel` of a piece that starts at `base` is raw text that
-    /// goes on from `last`, the node before it, and is of one node with
-    /// it. `whole` tells that it ends here: `last` is then all of it.
-    fn fuse_raw(&mut self, _last: &mut Self::Item, _rel: &Node, _base: usize, _whole: bool) {}
+    /// The lines of a paragraph that the walk starts in are in the nodes
+    /// `heads` of its text, each in the one before: they open at `start`
+    /// as far as the walk goes, and are the first of `items`.
+    fn resume(&mut self, _items: &mut Vec<Self::Item>, _heads: Vec<Node>, _start: usize) {}
+
+    /// The walk ends at `end` in `tails.len()` nodes of the text of a
+    /// paragraph, which are open at the end of `items`, each in the one
+    /// before: `tails` are what the pieces that close them hold of each,
+    /// the innermost first.
+    fn suspend(&mut self, _items: &mut Vec<Self::Item>, _tails: &[Node], _end: usize) {}
 
     /// The container `head` holds `items`: the nodes of its head first
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
@@ -154,12 +166,23 @@ impl ScopeSink for AstSink {
         }
     }
 
-    fn fuse_text(&mut self, last: &mut Node, rel: &Node, base: usize) -> bool {
-        fuse_text(last, rel, base)
+    fn lines(
+        &mut self,
+        items: &mut Vec<Node>,
+        open: usize,
+        content: &[Node],
+        seam: Seam,
+        base: usize,
+    ) {
+        fuse_lines(items, open, content, seam, base);
     }
 
-    fn fuse_raw(&mut self, last: &mut Node, rel: &Node, base: usize, whole: bool) {
-        fuse_raw(last, rel, base, whole);
+    fn resume(&mut self, items: &mut Vec<Node>, heads: Vec<Node>, _: usize) {
+        items.extend(nest(heads));
+    }
+
+    fn suspend(&mut self, items: &mut Vec<Node>, tails: &[Node], end: usize) {
+        fuse_tails(items, tails, end);
     }
 
     fn push_peer(&mut self, head: Head, items: Vec<Node>, out: &mut Vec<Node>) {
@@ -167,10 +190,148 @@ impl ScopeSink for AstSink {
     }
 }
 
+/// How the lines of a paragraph in a piece go on from the lines before
+/// them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Seam {
+    /// How much of the nodes that are open before the lines end in them:
+    /// the first nodes of the lines, each in the one before, are what the
+    /// lines hold of those.
+    pub closes: usize,
+    /// The first text of the lines goes on with the last text before
+    /// them: a piece was cut in the line there.
+    pub text: bool,
+    /// The first node of the lines is raw text that goes on from the last
+    /// node before them, and is of one node with it: whether it ends in
+    /// the lines.
+    pub raw: Option<bool>,
+}
+
+/// The nodes that the node of a text which is open at `depth` holds: the
+/// last node of `items` is open at `1`, the last it holds at `2`, and
+/// `items` are at `0`.
+fn list_at(items: &mut Vec<Node>, depth: usize) -> Option<&mut Vec<Node>> {
+    let mut list = items;
+    for _ in 0..depth {
+        list = list.last_mut()?.inner_mut()?;
+    }
+    Some(list)
+}
+
+/// Take the nodes `content` of lines of a paragraph, in a piece that
+/// starts at `base`, into `items`: the nodes of the lines before them, of
+/// which `open` are open at the end. What the lines hold of a node that
+/// is open goes into that node, which ends where the lines end it, with
+/// the fields that its end tells.
+pub(crate) fn fuse_lines(
+    items: &mut Vec<Node>,
+    open: usize,
+    content: &[Node],
+    seam: Seam,
+    base: usize,
+) {
+    // What the lines hold of each node that ends in them, outermost
+    // first, and then what they hold in the innermost.
+    let mut lists: Vec<&[Node]> = vec![content];
+    while lists.len() <= seam.closes.min(open) {
+        let Some(inner) = lists
+            .last()
+            .and_then(|list| list.first())
+            .and_then(Node::inner)
+        else {
+            break;
+        };
+        lists.push(inner);
+    }
+    let closes = lists.len() - 1;
+    for (level, list) in lists.into_iter().enumerate().rev() {
+        let depth = open - closes + level;
+        // What a superscript or a subscript holds is read as its text,
+        // in whichever piece it is.
+        let script = script_at(items, depth);
+        let Some(into) = list_at(items, depth) else {
+            return;
+        };
+        let mut rest = list;
+        if let (Some(last), Some(first)) = (into.last_mut(), list.first()) {
+            if level < closes {
+                // The node that is open one level in ends here.
+                last.span.end = base + first.span.end;
+                last.anchor.clone_from(&first.anchor);
+                last.attributes = first.attributes.clone();
+                rest = &list[1..];
+            } else if let Some(whole) = seam.raw {
+                fuse_raw(last, first, base, whole);
+                rest = &list[1..];
+            } else if seam.text && matches!(last.kind, Kind::Text { .. }) {
+                if let Kind::Text { .. } = first.kind {
+                    let mut more = [clone_shifted(first, base).0];
+                    if script {
+                        script_text(&mut more);
+                    }
+                    fuse_text(last, &more[0]);
+                    rest = &list[1..];
+                }
+            }
+        }
+        let from = into.len();
+        into.extend(rest.iter().map(|node| clone_shifted(node, base).0));
+        if script {
+            script_text(&mut into[from..]);
+        }
+    }
+}
+
+/// Whether a node of the text that is open at `depth` or less, at the end
+/// of `items`, is a superscript or a subscript.
+fn script_at(items: &[Node], depth: usize) -> bool {
+    let mut list = items;
+    for _ in 0..depth {
+        let Some(node) = list.last() else {
+            return false;
+        };
+        if matches!(node.kind, Kind::Superscript { .. } | Kind::Subscript { .. }) {
+            return true;
+        }
+        let Some(inner) = node.inner() else {
+            return false;
+        };
+        list = inner;
+    }
+    false
+}
+
+/// The nodes `heads` of a text, each in the one before, with nothing in
+/// them.
+pub(crate) fn nest(heads: Vec<Node>) -> Option<Node> {
+    let mut inner: Option<Node> = None;
+    for mut head in heads.into_iter().rev() {
+        if let (Some(list), Some(node)) = (head.inner_mut(), inner.take()) {
+            list.push(node);
+        }
+        inner = Some(head);
+    }
+    inner
+}
+
+/// The nodes of a text that are open at the end of `items`, each in the
+/// one before, end at `end` as far as was read: `tails` tell the fields
+/// that the end of each tells, the innermost first.
+pub(crate) fn fuse_tails(items: &mut Vec<Node>, tails: &[Node], end: usize) {
+    for (level, tail) in tails.iter().rev().enumerate() {
+        let Some(node) = list_at(items, level).and_then(|list| list.last_mut()) else {
+            return;
+        };
+        node.span.end = end;
+        node.anchor.clone_from(&tail.anchor);
+        node.attributes = tail.attributes.clone();
+    }
+}
+
 /// Take the raw text `rel` of a piece that starts at `base` into `last`,
 /// what the pieces before hold of it. `whole` tells that it ends here:
 /// what comes after its closer is then of the node.
-pub(crate) fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
+fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
     match (&mut last.kind, &rel.kind) {
         (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
             value.push_str(more);
@@ -197,16 +358,14 @@ pub(crate) fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
     }
 }
 
-/// Take the text `rel` of a piece that starts at `base` into `last`, the
-/// text before it: tells whether both are text.
-pub(crate) fn fuse_text(last: &mut Node, rel: &Node, base: usize) -> bool {
-    let (Kind::Text { literal: value }, Kind::Text { literal: more }) = (&mut last.kind, &rel.kind)
-    else {
-        return false;
-    };
-    value.push_str(more);
-    last.span.end = base + rel.span.end;
-    true
+/// Take the text `next` into `last`, the text before it.
+fn fuse_text(last: &mut Node, next: &Node) {
+    if let (Kind::Text { literal: value }, Kind::Text { literal: more }) =
+        (&mut last.kind, &next.kind)
+    {
+        value.push_str(more);
+        last.span.end = next.span.end;
+    }
 }
 
 /// The node that the container `head` is with `items` in it: the nodes of
@@ -357,6 +516,9 @@ struct Run<'a, I> {
     literal: Option<String>,
     /// The last lines of it in the stretch, when it is a paragraph.
     tail: Option<&'a Node>,
+    /// How much nodes of its text are open at the end of `items`, each in
+    /// the one before, when it is a paragraph.
+    open: usize,
     /// Whether the stretch has its first line and its last, when it is a
     /// paragraph: none is before its first lines here, and none after its
     /// last.
@@ -386,6 +548,7 @@ impl<'a, I> Run<'a, I> {
             anchor: None,
             literal: None,
             tail: None,
+            open: 0,
             ends: (false, false),
             def: None,
             held: vec![],
@@ -459,8 +622,9 @@ fn opener(start: usize, heads: u32) -> ContainerOpener {
 pub(crate) struct ScopeDriver<'a, 'b, S: ScopeSink> {
     reader: &'b Reader<'a>,
     sink: &'b mut S,
-    /// The first tile of the stretch.
+    /// The first tile of the stretch, and the tile past its last.
     first: usize,
+    past: usize,
     /// Where the stretch ends.
     stop: usize,
     levels: Vec<Level<'a, S::Item>>,
@@ -490,6 +654,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             reader,
             sink,
             first: tiles.start,
+            past: tiles.end,
             stop,
             levels: vec![Level::new(None, tiles.start > 0)],
             cursor: start,
@@ -566,6 +731,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             "a piece in a line opens and closes no container"
         );
         self.fold(sum);
+        // The nodes of the text that the pieces close and leave open.
+        if let Some(run) = self.levels.last_mut().and_then(|level| level.run.as_mut()) {
+            run.open =
+                run.open.saturating_sub(sum.spans.closes as usize) + sum.spans.opens as usize;
+        }
         *base += sum.bytes;
         self.cursor = self.cursor.max(*base);
         Some(stop)
@@ -712,6 +882,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             levels,
             cursor,
             sink,
+            reader,
             ..
         } = self;
         let Some(run) = levels.last_mut().and_then(|level| level.run.as_mut()) else {
@@ -819,33 +990,34 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 open,
                 lead,
                 tail,
+                spans,
                 ..
             } => {
-                // Each line ends with the node of its line ending: no
-                // node of the paragraph has lines in two tiles.
+                // Each line ends with the node of its line ending.
                 let (Kind::Paragraph { content } | Kind::Heading { content, .. }) = &node.kind
                 else {
                     return;
                 };
-                let mut content = content.iter();
+                // The nodes of the text that the lines before the stretch
+                // left open.
+                if run.tail.is_none() && *resumed {
+                    let heads = reader.heads(spot.tile, base + node.span.start);
+                    run.open = heads.len();
+                    sink.resume(&mut run.items, heads, base + node.span.start);
+                }
                 // The first text of a tile that starts in a line is of
                 // one node with the last text before it.
                 // Raw text that goes on from the piece before is of one
                 // node with what is there of it, and ends here where it is
                 // not all that the piece holds.
-                if let (Some(last), Some(first)) =
-                    (run.items.last_mut(), content.as_slice().first())
-                {
-                    if *lead {
-                        sink.fuse_raw(last, first, base, !(*tail && content.len() == 1));
-                        content.next();
-                    } else if *seam && sink.fuse_text(last, first, base) {
-                        content.next();
-                    }
-                }
-                for inner in content {
-                    run.items.push(place(*sink, cursor, inner, base));
-                }
+                let closes = (spans.closes as usize).min(run.open);
+                let seam = Seam {
+                    closes,
+                    text: *seam,
+                    raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
+                };
+                sink.lines(&mut run.items, run.open, content, seam, base);
+                run.open = run.open - closes + spans.opens as usize;
                 *cursor = (*cursor).max(base + node.span.end);
                 run.stretch(base + node.span.start, base + node.span.end);
                 if run.tail.is_none() {
@@ -1065,6 +1237,12 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let Some(mut run) = self.levels[depth].run.take() else {
             return;
         };
+        // The stretch ends in nodes of the text of the paragraph.
+        if run.open > 0 {
+            let tails = self.reader.tails(self.past, run.open);
+            let end = run.extent.map_or(self.cursor, |extent| extent.end);
+            self.sink.suspend(&mut run.items, &tails, end);
+        }
         let whole = match run.whole.take() {
             Some((whole, _)) => Some(whole),
             None if ended => run.fold.scope_from(depth, depth).and_then(|scope| {
@@ -1485,6 +1663,165 @@ impl<'a> Reader<'a> {
         (!whole.open && self.named(after, whole.bounds.end).is_some()).then_some(id)
     }
 
+    /// The nodes of the text of a paragraph that are open where the piece
+    /// `piece` starts, the outermost first, each with its fields and
+    /// nothing in it, at `start`: the piece that each starts in tells
+    /// them (`O(log B)` for each).
+    pub(crate) fn heads(&self, piece: usize, start: usize) -> Vec<Node> {
+        let Some((before, _)) = self.tree.before(piece) else {
+            return vec![];
+        };
+        let all = before.spans.opens as usize;
+        let from = Spot {
+            tile: piece,
+            item: 0,
+        };
+        // The innermost first: the nearest piece that leaves a node open
+        // holds it, and each such piece holds the outermost of those it
+        // opened.
+        let mut out = vec![];
+        while out.len() < all {
+            let found = out.len();
+            let run = self
+                .tree
+                .run_back(from, |stats| (stats.spans.opens as usize) <= found);
+            let Some((spot, own)) = run.stop else {
+                break;
+            };
+            let Some(left) = (own.spans.combine(run.stats.spans).opens as usize).checked_sub(found)
+            else {
+                break;
+            };
+            let Some((_, TileItem::Node(TileNode::Prose { node, .. }))) = self.item(spot) else {
+                break;
+            };
+            // The last nodes of the lines, each in the one before.
+            let mut chain = vec![];
+            let mut list = node.inner_lines();
+            while chain.len() < left {
+                let Some(node) = list.and_then(|list| list.last()) else {
+                    break;
+                };
+                let Some(shell) = node.shell(Bounds::new(start, start)) else {
+                    break;
+                };
+                chain.push(shell);
+                list = node.inner();
+            }
+            if chain.len() < left {
+                break;
+            }
+            out.extend(chain.into_iter().rev());
+        }
+        out.reverse();
+        out
+    }
+
+    /// What the pieces from `piece` on hold of the `count` nodes of the
+    /// text of a paragraph that are open where it starts, the innermost
+    /// first: the piece that each ends in tells its fields (`O(log B)`
+    /// for each).
+    pub(crate) fn tails(&self, piece: usize, count: usize) -> Vec<Node> {
+        let from = Spot {
+            tile: piece,
+            item: 0,
+        };
+        let mut out = vec![];
+        while out.len() < count {
+            let found = out.len();
+            let run = self
+                .tree
+                .run_ahead(from, |stats| (stats.spans.closes as usize) <= found);
+            let Some((spot, own)) = run.stop else {
+                break;
+            };
+            // The piece ends first what the pieces before it opened.
+            let inner = own.spans.closes.min(run.stats.spans.opens) as usize;
+            let Some(left) =
+                (run.stats.spans.combine(own.spans).closes as usize).checked_sub(found)
+            else {
+                break;
+            };
+            let Some((_, TileItem::Node(TileNode::Prose { node, .. }))) = self.item(spot) else {
+                break;
+            };
+            // The first nodes of the lines, each in the one before.
+            let mut chain = vec![];
+            let mut list = node.inner_lines();
+            while chain.len() < own.spans.closes as usize {
+                let Some(first) = list.and_then(|list| list.first()) else {
+                    break;
+                };
+                chain.push(first);
+                list = first.inner();
+            }
+            let Some(end) = chain.len().checked_sub(inner) else {
+                break;
+            };
+            let Some(start) = end.checked_sub(left) else {
+                break;
+            };
+            out.extend(
+                chain[start..end]
+                    .iter()
+                    .rev()
+                    .filter_map(|node| node.shell(Bounds::new(0, 0))),
+            );
+        }
+        out
+    }
+
+    /// The piece that opens the node of the text of a paragraph which is
+    /// open where the piece `piece` starts, at `level` of those, the
+    /// innermost first: and which of the nodes that the piece leaves open
+    /// it is, the outermost first (`O(log B)` for each level).
+    pub(crate) fn opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let from = Spot {
+            tile: piece,
+            item: 0,
+        };
+        let mut found = 0;
+        loop {
+            let run = self
+                .tree
+                .run_back(from, |stats| (stats.spans.opens as usize) <= found);
+            let (spot, own) = run.stop?;
+            let left = (own.spans.combine(run.stats.spans).opens as usize).checked_sub(found)?;
+            if level < found + left {
+                return Some((spot.tile, left - 1 - (level - found)));
+            }
+            found += left.max(1);
+        }
+    }
+
+    /// The piece that closes the node of the text of a paragraph which
+    /// the piece `piece` leaves open, at `level` of those, the innermost
+    /// first: and which of the nodes that end in the piece it is, the
+    /// outermost first (`O(log B)` for each level).
+    pub(crate) fn closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let from = Spot {
+            tile: piece + 1,
+            item: 0,
+        };
+        let mut found = 0;
+        loop {
+            let run = self
+                .tree
+                .run_ahead(from, |stats| (stats.spans.closes as usize) <= found);
+            let (spot, own) = run.stop?;
+            // The piece ends first what the pieces before it opened.
+            let inner = own.spans.closes.min(run.stats.spans.opens) as usize;
+            let left = (run.stats.spans.combine(own.spans).closes as usize).checked_sub(found)?;
+            if level < found + left {
+                let last = (own.spans.closes as usize).checked_sub(inner)?;
+                return last
+                    .checked_sub(1 + level - found)
+                    .map(|rank| (spot.tile, rank));
+            }
+            found += left.max(1);
+        }
+    }
+
     pub(crate) fn item(&self, spot: Spot) -> Option<(usize, &'a TileItem)> {
         let (base, rec) = self.tree.tile_at(spot.tile)?;
         rec.rel_items.get(spot.item).map(|item| (base, item))
@@ -1747,8 +2084,30 @@ impl ScopeSink for PathSink {
         self.names.push((id.to_string(), bounds));
     }
 
-    fn fuse_text(&mut self, last: &mut Self::Item, rel: &Node, _: usize) -> bool {
-        last.1 && matches!(rel.kind, Kind::Text { .. })
+    fn lines(
+        &mut self,
+        items: &mut Vec<Self::Item>,
+        open: usize,
+        content: &[Node],
+        seam: Seam,
+        base: usize,
+    ) {
+        // The nodes right in the paragraph: what is in a node that is
+        // open is none, nor is what goes on with the node before it.
+        let text = |node: &Node| matches!(node.kind, Kind::Text { .. });
+        let first = content.first();
+        let skip = if open > seam.closes {
+            content.len()
+        } else if open > 0 {
+            1
+        } else {
+            usize::from(items.last().zip(first).is_some_and(|(last, first)| {
+                seam.raw.is_some() || (seam.text && last.1 && text(first))
+            }))
+        };
+        for node in content.iter().skip(skip) {
+            items.push((base + node.span.start, text(node), false));
+        }
     }
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {

@@ -94,7 +94,8 @@ pub enum MarkRole {
 }
 
 pub enum Partner {
-    Local(u32),                  // index of the matching delimiter in this tile's tokens
+    Local(u32),                  // index of the matching delimiter among the tokens that were read
+    Apart,                       // the matching delimiter is in this tile, outside the part that was read
     Container(u16),              // opposite fence of the container at this depth, in another tile
 }
 
@@ -127,7 +128,12 @@ locality.
 `partner` gives linked deletion: deleting one `**` lets the editor find and
 delete the other without reparsing. Inline pairs and single-tile leaves (such
 as block comments `%%...%%` or `<!--...-->`) open and close in one tile, so
-they use `Local`. Split block fences (fenced code, `$$` / `\[` formula blocks,
+they use `Local`. A read of a part of a tile (`tile_tokens_in`) can hold one
+delimiter of an inline pair and not the other: that one is `Apart`, its
+`MarkRole` tells on which side of the part the other is, and
+`Snapshot::partner_of(tile, token)` resolves it in `O(d log B + piece)` for a
+pair under `d` open inline nodes, from the inline `Balance` of the pieces
+(§4.6): no piece between the two is read. Split block fences (fenced code, `$$` / `\[` formula blocks,
 `:::` directives) open and close in different tiles, so the opener and closer
 each name `Container(depth)`, and `Snapshot::partner_of(tile, token)` resolves
 it in `O(log B + fence_tile)`: the container's bounds come from

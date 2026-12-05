@@ -44,10 +44,16 @@ public enum class MarkState {
 
 /** The delimiter on the other side of a construct. */
 public sealed interface Partner {
-    /** The token at [token] among the tokens of this tile. */
+    /** The token at [token] among the tokens that were read. */
     public data class Local(
         public val token: Int,
     ) : Partner
+
+    /**
+     * A delimiter of this tile, outside the part of it that was read:
+     * [Snapshot.partnerOf] finds it.
+     */
+    public data object Apart : Partner
 
     /**
      * The other fence of the container at [depth] of the tile's path, in

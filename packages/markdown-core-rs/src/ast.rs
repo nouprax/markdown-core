@@ -140,6 +140,85 @@ impl Node {
         list
     }
 
+    /// The nodes that this node of a text holds: none for a node that
+    /// holds no text.
+    pub(crate) fn inner(&self) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content }
+            | Kind::Link { content, .. }
+            | Kind::Embed { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// The nodes that these lines of a paragraph or a heading hold.
+    pub(crate) fn inner_lines(&self) -> Option<&Vec<Node>> {
+        match &self.kind {
+            Kind::Paragraph { content } | Kind::Heading { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Those nodes, to change.
+    pub(crate) fn inner_mut(&mut self) -> Option<&mut Vec<Node>> {
+        match &mut self.kind {
+            Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content }
+            | Kind::Link { content, .. }
+            | Kind::Embed { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// This node of a text with its fields and none of the nodes it
+    /// holds, at `span`: none of a node that holds no nodes.
+    pub(crate) fn shell(&self, span: Bounds) -> Option<Node> {
+        let kind = match &self.kind {
+            Kind::Emphasis { .. } => Kind::Emphasis { content: vec![] },
+            Kind::Strong { .. } => Kind::Strong { content: vec![] },
+            Kind::Strikethrough { .. } => Kind::Strikethrough { content: vec![] },
+            Kind::Mark { .. } => Kind::Mark { content: vec![] },
+            Kind::Insertion { .. } => Kind::Insertion { content: vec![] },
+            Kind::Span { .. } => Kind::Span { content: vec![] },
+            Kind::Superscript { .. } => Kind::Superscript { content: vec![] },
+            Kind::Subscript { .. } => Kind::Subscript { content: vec![] },
+            Kind::Link { dest, title, .. } => Kind::Link {
+                dest: dest.clone(),
+                title: title.clone(),
+                content: vec![],
+            },
+            Kind::Embed {
+                dest,
+                title,
+                dimensions,
+                ..
+            } => Kind::Embed {
+                dest: dest.clone(),
+                title: title.clone(),
+                dimensions: *dimensions,
+                content: vec![],
+            },
+            _ => return None,
+        };
+        let mut node = Node::new(kind, span);
+        node.anchor.clone_from(&self.anchor);
+        node.attributes = self.attributes.clone();
+        Some(node)
+    }
+
     /// The nodes this node owns, mutably, in canonical walk order.
     pub fn owned_mut(&mut self) -> Vec<&mut Node> {
         let mut list: Vec<&mut Node> = vec![];

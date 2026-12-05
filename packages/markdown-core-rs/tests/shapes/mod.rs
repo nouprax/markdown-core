@@ -269,22 +269,35 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle cell");
         (doc, Edit::replace(pos, pos + 6, "cXXXXX"))
     }),
-    ("long-line", 4_000, |n| one_line(n, "word", "\n\nafter\n")),
+    ("long-line", 4_000, |n| {
+        one_line(n, "", "word", "\n\nafter\n")
+    }),
     // A line of pipes that the line after makes no head row of.
     ("long-line-pipes", 4_000, |n| {
-        one_line(n, "| cell", "\n| - | - |\n\nafter\n")
+        one_line(n, "", "| cell", "\n| - | - |\n\nafter\n")
     }),
     // A line that the line after makes a heading.
     ("long-line-heading", 4_000, |n| {
-        one_line(n, "word", "\n===\n\nafter\n")
+        one_line(n, "", "word", "\n===\n\nafter\n")
+    }),
+    // A line that is one node of its text from its start to its end.
+    ("long-line-emphasis", 4_000, |n| {
+        one_line(n, "*", "word", "*\n\nafter\n")
+    }),
+    // A line of runs of markers of which the first two are a pair, and
+    // each of the others could end a node and ends none.
+    ("long-line-runs", 4_000, |n| {
+        one_line(n, "*", "x* word", "\n\nafter\n")
     }),
 ];
 
-/// A document of one line of `n` numbered parts that start with `part`,
-/// with `tail` after it, and the edit of its middle part.
-fn one_line(n: usize, part: &str, tail: &str) -> (String, Edit) {
+/// A document of one line that starts with `head`, of `n` numbered parts
+/// that start with `part`, with `tail` after it, and the edit of its
+/// middle part.
+fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
     let mut doc = String::with_capacity(n * 16 + 64);
     doc.push_str("lead\n\n");
+    doc.push_str(head);
     for idx in 0..n {
         doc.push_str(&format!("{part} {idx:05} "));
     }
@@ -295,15 +308,17 @@ fn one_line(n: usize, part: &str, tail: &str) -> (String, Edit) {
     (doc, Edit::replace(pos, pos + 5, "XXXXX"))
 }
 
-/// Edits that cost the size of a line still: a mark that opens a
-/// construct and has nothing to close it, written in one long line, ties
-/// the rest of the line to it, which is then read as one
-/// (`docs/architecture/editor-integration.md` §9, risk 1). The gate
-/// reports them and does not fail on them.
+/// Edits that cost the size of what they turn into another construct: a
+/// mark that opens raw text, written in one long line before a mark that
+/// closes it, turns what is between the two into raw text, and each tile
+/// of that is read as such (`docs/architecture/editor-integration.md` §9,
+/// risk 1). The gate reports them and does not fail on them.
 pub const OPEN: &[&str] = &[
-    "write:long-line",
-    "write:long-line-pipes",
-    "write:long-line-heading",
+    "flip:long-line",
+    "flip:long-line-pipes",
+    "flip:long-line-heading",
+    "flip:long-line-emphasis",
+    "flip:long-line-runs",
 ];
 
 /// Shapes whose one edit is not in the text of a block: they are edited
@@ -319,7 +334,13 @@ pub const FIXED: &[&str] = &[
 /// so what one edit costs turns on where it is. Such a shape is edited at
 /// `SPREAD_EDITS` places from its start to its end, a transaction each,
 /// and what is held to the limit is what all of them cost.
-pub const SPREAD: &[&str] = &["long-line", "long-line-pipes", "long-line-heading"];
+pub const SPREAD: &[&str] = &[
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+    "long-line-emphasis",
+    "long-line-runs",
+];
 
 /// Shapes of one line as long as the shape is big: a tile of it is the
 /// line, so it is read a part at a time, and not whole.
@@ -328,6 +349,8 @@ pub const LINES: &[&str] = &[
     "long-line",
     "long-line-pipes",
     "long-line-heading",
+    "long-line-emphasis",
+    "long-line-runs",
 ];
 
 /// How much places a shape of one long line is edited at.

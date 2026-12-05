@@ -8,6 +8,7 @@
 //!
 //! [`attempt`]: Tokenizer::attempt
 
+use crate::construct::attention::{Lot, Pair};
 use crate::construct::formula::Form;
 use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
@@ -351,6 +352,10 @@ pub struct SpanEnds {
 }
 
 impl SpanEnds {
+    /// Each sort of run of attention markers ([`SpanEnds::attention`]):
+    /// runs of texts pair as each text is, so they tie no texts to be
+    /// read as one, and what pairs them is told to each.
+    pub const RUNS: u64 = (1 << 6) - 1;
     /// A label start that no `]` followed, or a `]` with no start.
     pub const LABEL: u64 = 1 << 6;
     /// A construct that a byte refuses read up to the end of the text:
@@ -750,6 +755,18 @@ pub struct Tokenizer<'a> {
     /// Where the raw text starts that goes on from the text before, and
     /// where the raw text starts that goes on in the text after.
     pub shares: (Option<usize>, Option<usize>),
+    /// The runs of attention markers in no construct of the text, as they
+    /// are written, and how much whitespace the text has: set where the
+    /// text has such a run.
+    pub lots: Vec<Lot>,
+    pub spaces: Option<usize>,
+    /// How those runs pair, where the text around tells: runs of it pair
+    /// with runs of this text.
+    pub ties: Option<Vec<Pair>>,
+    /// How much events at the start of the text enter nodes that the text
+    /// before opened, and how much at its end exit nodes that the text
+    /// after closes: they hold no bytes, and the text is between them.
+    pub halves: (usize, usize),
     /// Whether we would be interrupting something.
     ///
     /// Used when tokenizing [flow content][crate::construct::flow].
@@ -855,6 +872,10 @@ impl<'a> Tokenizer<'a> {
             lex: (LexMode::Text, LexMode::Text),
             opens: None,
             shares: (None, None),
+            lots: Vec::new(),
+            spaces: None,
+            ties: None,
+            halves: (0, 0),
             map: EditMap::new(),
             barren: BTreeMap::new(),
             scan: 0,

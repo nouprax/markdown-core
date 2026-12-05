@@ -9,9 +9,10 @@ use crate::ast::{
     Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Item, Kind, Node, Note,
     Referent, Scalar, Status, Value,
 };
+use crate::construct::attention::{Lot, Pair};
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
-use crate::session::scope::{BodyRun, Seal, TileStats, TokenRun};
+use crate::session::scope::{Balance, BodyRun, Seal, TileStats, TokenRun};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::tokenizer::{Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
@@ -279,6 +280,11 @@ pub enum TileNode {
     /// ends of the lines: what ties them to the lines in other tiles. They
     /// are those of the lines read as one and, in a tile that unites lines
     /// ([`TileRecord::united`]), those of each line read alone.
+    /// `spans` tells how much nodes of the text that the pieces before
+    /// left open end here, and how much that start here are left open:
+    /// the first nodes of `node`, each in the one before, are what is here
+    /// of the first, and its last nodes of the others. `spaces` is how
+    /// much whitespace the text has.
     Prose {
         node: Node,
         resumed: bool,
@@ -287,6 +293,8 @@ pub enum TileNode {
         lead: bool,
         tail: bool,
         ends: SpanEnds,
+        spans: Balance,
+        spaces: usize,
     },
 }
 
@@ -361,6 +369,18 @@ pub struct InlineData {
     /// The opener of raw text that the text after closes, which the host
     /// was then read with: where it starts and what closes it.
     pub(crate) opens: Option<(usize, u64)>,
+    /// The runs of attention markers in no construct of the text, as they
+    /// are written, and how much whitespace the text has: what the runs of
+    /// the text around pair with.
+    pub(crate) lots: Vec<Lot>,
+    pub(crate) spaces: usize,
+    /// How those runs pair, where the text around tells so, and the text
+    /// alone would pair them otherwise: the host was then read with it.
+    pub(crate) ties: Option<Vec<Pair>>,
+    /// How much events at the start of the text enter nodes that a run of
+    /// another piece opened, and how much at its end exit nodes that a
+    /// run of another piece closes.
+    pub(crate) halves: (usize, usize),
 }
 
 /// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
@@ -445,12 +465,17 @@ impl TileRecord {
     /// The leaf events of the tile, which starts at `base`: those of its
     /// block and of each region of text in it, in source order.
     /// They go to `list`, after the leaves of the pieces before this one
-    /// in its tile, which hold `units` constructs.
-    pub(crate) fn leaves(&self, base: usize, units: &mut u32, list: &mut Vec<Leaf>) {
+    /// in its tile, which hold the constructs that `units` tells of.
+    pub(crate) fn leaves(&self, base: usize, units: &mut Units, list: &mut Vec<Leaf>) {
         let from = list.len();
-        leaves(base, &self.block_events, true, units, list);
+        leaves(base, (&self.block_events, None), units, list);
         for host in &self.hosts {
-            leaves(base, &host.data.sub_events, false, units, list);
+            leaves(
+                base,
+                (&host.data.sub_events, Some(host.data.halves)),
+                units,
+                list,
+            );
         }
         list[from..].sort_by_key(|leaf| leaf.bounds.start);
     }
@@ -458,9 +483,8 @@ impl TileRecord {
     /// How much tokens the tile has: one for each of its leaves.
     fn tokens(&self) -> TokenRun {
         let mut list = vec![];
-        self.leaves(0, &mut 0, &mut list);
-        let side =
-            |leaf: &Leaf| (leaf.unit == 0 && leaf.plain()).then_some((leaf.name, leaf.block));
+        self.leaves(0, &mut Units::default(), &mut list);
+        let side = |leaf: &Leaf| (leaf.loose && leaf.plain()).then_some((leaf.name, leaf.block));
         TokenRun::of(
             list.len(),
             list.first().and_then(side),
@@ -500,6 +524,9 @@ pub(crate) struct Leaf {
     pub name: Name,
     /// The construct it is in; `0` for none.
     pub unit: u32,
+    /// Whether it is in no construct of the text of its piece alone: in
+    /// none, or in one that the text of another piece opens or closes.
+    pub loose: bool,
     /// Whether it is of the block, and not of a region of text in it.
     pub block: bool,
     /// Whether it is in a fence of a block.
@@ -522,19 +549,92 @@ impl Leaf {
             && self.name == next.name
             && self.block == next.block
             && self.bounds.end == next.bounds.start
-            && self.unit == 0
-            && next.unit == 0
+            && self.loose
+            && next.loose
+            && self.unit == next.unit
     }
 }
 
-/// The leaves of `events`, which are relative to `base`.
-fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mut Vec<Leaf>) {
+/// The constructs that the leaves of a stretch of pieces are in, each a
+/// number from `1` on.
+#[derive(Default)]
+pub(crate) struct Units {
+    /// How much of them there are.
+    pub count: u32,
+    /// Those of the text of a paragraph that are open where the walk is,
+    /// the outermost first: each goes on in the text of the next piece.
+    /// A node of the text is two of them, the node and then its text.
+    pub open: Vec<u32>,
+    /// Those that were open where the stretch starts.
+    pub before: Vec<u32>,
+}
+
+impl Units {
+    /// The constructs of a stretch that starts in `open` nodes of the text
+    /// of a paragraph.
+    pub(crate) fn within(open: u32) -> Self {
+        let list: Vec<u32> = (1..=2 * open).collect();
+        Self {
+            count: 2 * open,
+            open: list.clone(),
+            before: list,
+        }
+    }
+
+    fn next(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+}
+
+/// The leaves of `events`, which are relative to `base`: those of a
+/// region of text, whose first constructs a run of another piece opened
+/// and whose last ones a run of another piece closes, as much as `halves`
+/// tells, or those of the block.
+fn leaves(
+    base: usize,
+    (events, halves): (&[Event], Option<(usize, usize)>),
+    units: &mut Units,
+    list: &mut Vec<Leaf>,
+) {
+    let from = list.len();
+    let block = halves.is_none();
+    // Each node that a run of another piece opens or closes is as much
+    // constructs as events here enter or exit a whole one for it.
+    let (enters, exits) = halves.unwrap_or_default();
+    let tail = events.len() - exits;
+    let closes = events[..enters]
+        .iter()
+        .filter(|event| event.name.sort() == Sort::Whole)
+        .count();
+    // A node that ends here was open before a stretch that shows no
+    // start of it.
+    while units.open.len() < closes {
+        let unit = units.next();
+        units.open.insert(0, unit);
+        units.before.push(unit);
+    }
+    // The text is in what stays open of the nodes around it.
+    let floor = units.open.len() - closes;
+    let around = floor
+        .checked_sub(1)
+        .filter(|_| !block)
+        .map_or(0, |at| units.open[at]);
+    let mut level = vec![around];
+    level.extend(&units.open[floor..]);
+    let mut shut = 0;
+    let mut left: Vec<u32> = vec![];
     let mut stack: Vec<(u32, bool, u16)> = vec![];
-    let (mut unit, mut fence, mut frames) = (0, false, 0);
+    let (mut unit, mut fence, mut frames) = (around, false, 0);
     let mut index = 0;
     while index < events.len() {
         let event = &events[index];
         if event.kind == Step::Exit {
+            // A node that a run of a later piece closes ends with the
+            // text, the innermost first.
+            if index >= tail && event.name.sort() == Sort::Whole {
+                left.push(unit);
+            }
             if let Some(last) = stack.pop() {
                 (unit, fence, frames) = last;
             }
@@ -550,6 +650,7 @@ fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mu
                     bounds: Bounds::new(base + event.point.index, base + exit.point.index),
                     name: event.name,
                     unit,
+                    loose: false,
                     block,
                     fence,
                     frames,
@@ -560,9 +661,15 @@ fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mu
         }
         stack.push((unit, fence, frames));
         match event.name.sort() {
+            // The first nodes of a text are those that the text before
+            // left open, where a run here closes them.
+            Sort::Whole if shut < closes => {
+                unit = units.open[floor + shut];
+                shut += 1;
+                fence = false;
+            }
             Sort::Whole => {
-                *units += 1;
-                unit = *units;
+                unit = units.next();
                 fence = false;
             }
             Sort::Part => {
@@ -587,6 +694,16 @@ fn leaves(base: usize, events: &[Event], block: bool, units: &mut u32, list: &mu
             frames += 1;
         }
         index += 1;
+    }
+    if !block {
+        units.open.truncate(floor);
+        left.reverse();
+        level.extend(&left);
+        units.open.append(&mut left);
+    }
+    level.sort_unstable();
+    for leaf in &mut list[from..] {
+        leaf.loose = level.binary_search(&leaf.unit).is_ok();
     }
 }
 
@@ -2063,10 +2180,15 @@ fn own_mark(rec: &TileRecord) -> u64 {
             // the piece, or a node of its tile: what the piece holds is
             // its content, from where to where.
             TileItem::Node(TileNode::Prose {
-                node, lead, tail, ..
+                node,
+                lead,
+                tail,
+                spans,
+                ..
             }) => {
                 mark.word(13);
                 mark.word(u64::from(*lead) | u64::from(*tail) << 1);
+                mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
                 mark.bounds(node.span);
                 mark.nodes(node.owned());
             }
@@ -2163,7 +2285,7 @@ fn own_mark(rec: &TileRecord) -> u64 {
         }
     }
     let mut list = vec![];
-    rec.leaves(0, &mut 0, &mut list);
+    rec.leaves(0, &mut Units::default(), &mut list);
     mark.leaves(&list);
     mark.0
 }

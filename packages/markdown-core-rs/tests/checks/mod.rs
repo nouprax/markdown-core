@@ -343,12 +343,17 @@ pub fn check_tokens(source: &str, snapshot: &Snapshot) {
                     Some((tile, narrow_wide(index))),
                     "partner of the partner of {token:?} in {source:?}"
                 );
-                if let Partner::Local(other) = partner {
-                    let mate = &tokens[other as usize];
-                    assert_eq!(mate.owner, token.owner, "owners of a pair in {source:?}");
-                    assert_ne!(role, MarkRole::Inner);
-                } else {
-                    assert_ne!(far, tile, "the fences of a split block in {source:?}");
+                match partner {
+                    Partner::Local(mate) => {
+                        assert_eq!((far, other), (tile, mate), "a pair in {source:?}");
+                        let mate = &tokens[mate as usize];
+                        assert_eq!(mate.owner, token.owner, "owners of a pair in {source:?}");
+                        assert_ne!(role, MarkRole::Inner);
+                    }
+                    Partner::Container(_) => {
+                        assert_ne!(far, tile, "the fences of a split block in {source:?}");
+                    }
+                    Partner::Apart => panic!("a whole tile holds each pair in {source:?}"),
                 }
             }
         }
@@ -383,6 +388,53 @@ fn clip(list: &[Token], part: Bounds) -> Vec<(Bounds, Sort)> {
             (start < end).then(|| (Bounds::new(start, end), sort(token.class)))
         })
         .collect()
+}
+
+/// The delimiters of `list`, the tokens of the part `part` of a tile, pair
+/// as those of the tile, `tokens`, do: each with the same one, which the
+/// part holds, or is told to be past the end of it that it is.
+fn check_pairs(source: &str, list: &[Token], part: Bounds, tokens: &[Token]) {
+    for token in list {
+        let Class::Delimiter(Mark {
+            partner: Some(partner),
+            role,
+            ..
+        }) = token.class
+        else {
+            continue;
+        };
+        let whole = tokens
+            .iter()
+            .find(|other| other.bounds.start == token.bounds.start)
+            .unwrap_or_else(|| panic!("{token:?} of {part:?} is no token in {source:?}"));
+        let Class::Delimiter(Mark {
+            partner: Some(other),
+            ..
+        }) = whole.class
+        else {
+            panic!("{token:?} of {part:?} pairs in the part alone in {source:?}");
+        };
+        match (partner, other) {
+            (Partner::Local(near), Partner::Local(far)) => assert_eq!(
+                list[near as usize].bounds, tokens[far as usize].bounds,
+                "the partner of {token:?} in {part:?} in {source:?}"
+            ),
+            (Partner::Apart, Partner::Local(far)) => {
+                let mate = tokens[far as usize].bounds;
+                let past = match role {
+                    MarkRole::Open => part.end <= mate.start,
+                    MarkRole::Close => mate.end <= part.start,
+                    MarkRole::Inner => false,
+                };
+                assert!(
+                    past,
+                    "{token:?} of {part:?} pairs with {mate:?} in {source:?}"
+                );
+            }
+            (Partner::Container(_), Partner::Container(_)) => {}
+            _ => panic!("{token:?} of {part:?} is {whole:?} in {source:?}"),
+        }
+    }
 }
 
 /// The parts of `tile` that are read alone are read as the tile is: each
@@ -430,6 +482,7 @@ fn check_parts(
             clip(tokens, part),
             "tokens of {part:?} of tile {tile} in {source:?}"
         );
+        check_pairs(source, &list, part, tokens);
         assert_eq!(
             list.first().map(|token| token.bounds.start),
             Some(part.start)

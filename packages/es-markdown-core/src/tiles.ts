@@ -28,10 +28,13 @@ export type MarkRole = "open" | "close" | "inner";
 export type MarkState = "paired" | "unclosed" | "unmatched" | "unresolved";
 
 /** The delimiter on the other side of a construct: the token at `token` of
- * this tile, or the other fence of the container at `depth` of the tile's
- * path, which is in another tile (`Snapshot.partnerOf` finds it). */
+ * those that were read, a delimiter of this tile outside the part of it that
+ * was read, or the other fence of the container at `depth` of the tile's
+ * path, which is in another tile (`Snapshot.partnerOf` finds the last two). */
 export type Partner =
-    { readonly kind: "local"; readonly token: number } | { readonly kind: "container"; readonly depth: number };
+    | { readonly kind: "local"; readonly token: number }
+    | { readonly kind: "apart" }
+    | { readonly kind: "container"; readonly depth: number };
 
 /** A delimiter: its side, whether it formed its construct, and its partner. */
 export interface DelimiterMark {

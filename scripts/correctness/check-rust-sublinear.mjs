@@ -6,11 +6,11 @@
 // A linear `O(N)` scan would cost ~4x at `4 * N`; more than `LIMIT` (1.5x)
 // fails.
 //
-// A shape the example lists as `open` is an edit that costs the size of a
-// line still (`write:long-line`): a mark that opens a construct and has
-// nothing to close it ties the rest of its line to it (`editor-integration.md`
-// §9, risk 1). Such a shape is measured and reported as `open`, and does not
-// fail.
+// A shape the example lists as `open` is an edit that costs the size of
+// what it turns into another construct (`flip:long-line`): a mark that opens
+// raw text, written before a mark that closes it, turns what is between the
+// two into raw text (`editor-integration.md` §9, risk 1). Such a shape is
+// measured and reported as `open`, and does not fail.
 //
 // A shape of one long line (`long-line`) is edited at 16 places from its
 // start to its end, a transaction each, and read a part at a time: where a

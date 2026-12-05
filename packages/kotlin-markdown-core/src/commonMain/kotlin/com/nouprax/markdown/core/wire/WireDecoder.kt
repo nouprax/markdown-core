@@ -178,6 +178,7 @@ internal object WireDecoder {
                             when (u8()) {
                                 1 -> Partner.Local(count())
                                 2 -> Partner.Container(count())
+                                3 -> Partner.Apart
                                 else -> null
                             }
                         DelimiterMark(role, state, partner)

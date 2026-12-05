@@ -99,6 +99,7 @@ extension WireDecoder {
             switch u8() {
             case 1: partner = .local(token: count())
             case 2: partner = .container(depth: count())
+            case 3: partner = .apart
             default: break
             }
             mark = DelimiterMark(role: role, state: state, partner: partner)

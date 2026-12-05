@@ -700,6 +700,7 @@ fn token_and_node_offsets_in_wide_units() {
                         None => (0, None),
                         Some(Partner::Local(index)) => (1, Some(index as usize)),
                         Some(Partner::Container(depth)) => (2, Some(usize::from(depth))),
+                        Some(Partner::Apart) => (3, None),
                     };
                     assert_eq!(fields.number(1), partner.0);
                     if let Some(index) = partner.1 {

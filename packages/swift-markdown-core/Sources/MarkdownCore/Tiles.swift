@@ -38,8 +38,11 @@ public enum MarkState: String, Sendable {
 
 /// The delimiter on the other side of a construct.
 public enum Partner: Sendable, Hashable {
-    /// The token at `token` among the tokens of this tile.
+    /// The token at `token` among the tokens that were read.
     case local(token: Int)
+    /// A delimiter of this tile, outside the part of it that was read:
+    /// ``Snapshot/partner(ofToken:inTile:)`` finds it.
+    case apart
     /// The other fence of the container at `depth` of the tile's path, in
     /// another tile: ``Snapshot/partner(ofToken:inTile:)`` finds it.
     case container(depth: Int)
