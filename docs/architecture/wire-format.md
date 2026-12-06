@@ -47,6 +47,7 @@ uint8_t *markdown_core_snapshot_tile_nodes_in(const markdown_core_snapshot *snap
                                               uint32_t start, uint32_t end);
 uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t token);
 uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
+uint32_t markdown_core_snapshot_unit_at(const markdown_core_snapshot *snapshot, uint32_t offset);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
@@ -89,12 +90,15 @@ that names no feature or no base each fail with status `1`, failure `7`.
 session is closed, is read from any thread without a lock on the session, and
 is released on any thread with `markdown_core_snapshot_close`. Its readers
 return the document (status `0`), the text (status `3`), the tokens of one
-tile (status `4`) and the nodes of one tile (status `5`), and answer three
+tile (status `4`) and the nodes of one tile (status `5`), and answer four
 questions without a message: the tile at an offset or of a diff's owner
 (`UINT32_MAX` for none), the partner of a token (tile in the upper 32 bits,
-token index in the lower; `UINT64_MAX` for none), and the whole of a container
+token index in the lower; `UINT64_MAX` for none), the whole of a container
 of a tile's path (start in the upper 32 bits, end in the lower; `UINT64_MAX`
-for none). Offsets in and out are in the session's unit.
+for none), and the offset in the session's unit of a byte of the UTF-8 text
+(`UINT32_MAX` past the text or inside a character). Offsets in and out are
+in the session's unit, but the byte that `markdown_core_snapshot_unit_at`
+takes.
 
 ## Primitives
 
@@ -163,8 +167,12 @@ a reader that received only a pointer knows where the message ends.
   of that node with no node in it. A node's pre-order ordinal among the
   nodes that were read, which a token's owner names, is its id less 2.
 
-Every offset of a status `2`, `4` or `5` message, a node's span in status `5`
-included, is in the session's unit. A status `0` message is in UTF-8 bytes.
+The span of a node is a range of the UTF-8 text wherever a node is: in a
+status `0` message and in a status `5` message alike, so that a node of a
+tile is the node the document has there. Every other offset of a status
+`2`, `4` or `5` message, the bounds of a tile, of an opener and of a share
+among them, is in the session's unit, and
+`markdown_core_snapshot_unit_at` gives the end of a span in that unit.
 
 ## Values
 

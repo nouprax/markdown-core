@@ -110,8 +110,11 @@ export interface LeafPiece {
  * nodes in source order, and the share the tile holds of a fenced block. The
  * nodes are, for each container of the path that starts here, the nodes of
  * its head (`ContainerOpener.headNodes`), and then the nodes in the last
- * container of the path, or in the document when the path is empty. Every
- * offset, each node's `span` included, is in the session's `TextUnit`.
+ * container of the path, or in the document when the path is empty. Each
+ * `bounds` is in the session's `TextUnit`. The `span` of a node is a range of
+ * the UTF-8 source, as it is in a `Document`, so a node of a tile is the node
+ * that the document has there, and `Document.scope` and `Document.dump` take
+ * it (`Snapshot.unitAt` gives a span in the unit).
  */
 export interface TileNodes {
     readonly bounds: Bounds;

@@ -41,6 +41,7 @@ expected=$(printf '%s\n' \
     markdown_core_snapshot_tile_of \
     markdown_core_snapshot_tile_tokens \
     markdown_core_snapshot_tile_tokens_in \
+    markdown_core_snapshot_unit_at \
     markdown_core_wire_free \
     markdown_core_wire_parse)
 test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"

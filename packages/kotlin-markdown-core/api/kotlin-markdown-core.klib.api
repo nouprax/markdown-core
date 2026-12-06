@@ -1398,8 +1398,8 @@ final class com.nouprax.markdown.core/Session : kotlin/AutoCloseable { // com.no
     final fun applyEdits(kotlin.collections/List<com.nouprax.markdown.core/Edit>, kotlin/Long = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/Session.applyEdits|applyEdits(kotlin.collections.List<com.nouprax.markdown.core.Edit>;kotlin.Long){}[0]
     final fun close() // com.nouprax.markdown.core/Session.close|close(){}[0]
     final fun document(): com.nouprax.markdown.core/Document // com.nouprax.markdown.core/Session.document|document(){}[0]
+    final fun setProfile(com.nouprax.markdown.core/Profile, kotlin/Long = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/Session.setProfile|setProfile(com.nouprax.markdown.core.Profile;kotlin.Long){}[0]
     final fun snapshot(): com.nouprax.markdown.core/Snapshot // com.nouprax.markdown.core/Session.snapshot|snapshot(){}[0]
-    final fun switchProfile(com.nouprax.markdown.core/Profile, kotlin/Long = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/Session.switchProfile|switchProfile(com.nouprax.markdown.core.Profile;kotlin.Long){}[0]
     final fun text(): kotlin/String // com.nouprax.markdown.core/Session.text|text(){}[0]
 
     final object Companion { // com.nouprax.markdown.core/Session.Companion|null[0]
@@ -1426,6 +1426,7 @@ final class com.nouprax.markdown.core/Snapshot : kotlin/AutoCloseable { // com.n
     final fun tileOf(kotlin/Long): kotlin/Int? // com.nouprax.markdown.core/Snapshot.tileOf|tileOf(kotlin.Long){}[0]
     final fun tileTokens(kotlin/Int): kotlin.collections/List<com.nouprax.markdown.core/Token> // com.nouprax.markdown.core/Snapshot.tileTokens|tileTokens(kotlin.Int){}[0]
     final fun tileTokensIn(kotlin/Int, com.nouprax.markdown.core/Bounds): kotlin.collections/List<com.nouprax.markdown.core/Token> // com.nouprax.markdown.core/Snapshot.tileTokensIn|tileTokensIn(kotlin.Int;com.nouprax.markdown.core.Bounds){}[0]
+    final fun unitAt(kotlin/Long): kotlin/Long? // com.nouprax.markdown.core/Snapshot.unitAt|unitAt(kotlin.Long){}[0]
 }
 
 final class com.nouprax.markdown.core/SoftBreak : com.nouprax.markdown.core/Markup { // com.nouprax.markdown.core/SoftBreak|null[0]

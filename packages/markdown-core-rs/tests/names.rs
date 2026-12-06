@@ -17,6 +17,7 @@ const OUTSIDE: &[&str] = &[
     "copy_from_slice",
     "sort_by",
     "dedup_by_key",
+    "is_char_boundary",
     "Copy",
     "Greater",
     "Ordering",

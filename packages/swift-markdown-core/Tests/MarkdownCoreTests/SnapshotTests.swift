@@ -147,6 +147,7 @@ import Testing
         #expect(held.tileCount == exact.tileCount)
         #expect(held.tileCount > 6)
 
+        let document = try held.document()
         var offset: UInt32 = 0
         var marks = 0
         var heads = 0
@@ -154,6 +155,11 @@ import Testing
         for tile in 0..<held.tileCount {
             marks += try units.tokensAgree(held, exact, tile: tile, offset: &offset)
             let nodes = try units.nodesAgree(held, exact, tile: tile)
+            // A node of a tile is one that the document tells the scope of.
+            for node in nodes.nodes {
+                let scope = try document.scope(of: node, in: units.source)
+                #expect(scope.start.line == units.line(at: node.span.start))
+            }
             #expect(nodes.bounds.end == offset)
             heads += nodes.path.count
             pieces += nodes.piece == nil ? 0 : 1
@@ -166,6 +172,12 @@ import Testing
         #expect(exact.tile(at: units.bytes.count) == held.tileCount - 1)
         // Inside a surrogate pair is at no character.
         #expect(held.tile(at: 3) == nil)
+        #expect(held.unit(at: units.bytes.count) == size)
+        #expect(held.unit(at: units.bytes.count + 1) == nil)
+        #expect(held.unit(at: -1) == nil)
+        #expect(exact.unit(at: units.bytes.count) == units.bytes.count)
+        // Inside the bytes of a character is at none.
+        #expect(held.unit(at: 3) == nil)
         #expect(throwsCode(.outOfBounds) { try held.tokens(inTile: held.tileCount) })
         #expect(throwsCode(.outOfBounds) { try held.nodes(inTile: -1) })
     }
@@ -314,8 +326,13 @@ private struct Units {
         return marks
     }
 
+    /// The line of the byte at `offset`, counted from 1.
+    func line(at offset: UInt32) -> Int32 {
+        bytes.prefix(Int(offset)).reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
+    }
+
     /// The nodes of `tile` are those the UTF-8 session gives, with each
-    /// offset counted in UTF-16.
+    /// offset of the tile counted in UTF-16.
     func nodesAgree(_ held: Snapshot, _ exact: Snapshot, tile: Int) throws -> TileNodes {
         let nodes = try held.nodes(inTile: tile)
         let byteNodes = try exact.nodes(inTile: tile)
@@ -326,7 +343,7 @@ private struct Units {
         for (depth, head) in nodes.path.enumerated() {
             let other = byteNodes.path[depth]
             #expect(type(of: head.shell) == type(of: other.shell))
-            #expect(head.shell.span == convert(other.shell.span))
+            #expect(head.shell.span == other.shell.span)
             #expect(head.slot == other.slot && head.offset == other.offset && head.closed == other.closed)
             #expect(head.opener?.bounds == other.opener.map { convert($0.bounds) })
             #expect(head.opener?.headNodes == other.opener?.headNodes)
@@ -337,8 +354,14 @@ private struct Units {
         #expect(held.containerBounds(inTile: tile, depth: nodes.path.count) == nil)
         #expect(nodes.piece?.bounds == byteNodes.piece.map { convert($0.bounds) })
         #expect(nodes.piece?.literal == byteNodes.piece?.literal)
-        // Each node's span is counted in the unit too.
-        #expect(spans(nodes) == spans(byteNodes).map(convert))
+        // The span of a node is a range of the UTF-8 source in each unit, as
+        // it is in a document, and `unit(at:)` gives it in the unit.
+        #expect(spans(nodes) == spans(byteNodes))
+        for span in spans(nodes) {
+            let start = try #require(held.unit(at: Int(span.start)))
+            let end = try #require(held.unit(at: Int(span.end)))
+            #expect(Bounds(start: UInt32(start), end: UInt32(end)) == convert(span))
+        }
         return nodes
     }
 }

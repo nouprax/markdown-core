@@ -717,3 +717,26 @@ pub unsafe extern "C" fn markdown_core_snapshot_container_bounds(
         })
         .unwrap_or(u64::MAX)
 }
+
+/// The offset in the session's unit of byte `offset` of the snapshot's
+/// UTF-8 text, which is where the span of a node starts or ends, or
+/// `u32::MAX` when `offset` is past the text or inside a character, or
+/// `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_unit_at(held: *const Held, offset: u32) -> u32 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }
+        .and_then(|held| {
+            let at = held
+                .snapshot
+                .source_text()
+                .to_unit(offset as usize, held.unit)
+                .ok()?;
+            u32::try_from(at).ok()
+        })
+        .unwrap_or(u32::MAX)
+}

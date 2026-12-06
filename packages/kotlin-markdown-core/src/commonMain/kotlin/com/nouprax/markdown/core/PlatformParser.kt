@@ -56,9 +56,10 @@ internal expect fun releasePlatformHeld(held: Long)
 /**
  * One number of the revision at [held]. [what] is one of the `HELD_*`
  * numbers: the revision, the tile count, the tile at offset [first], the tile
- * of owner [first], the partner of token [second] of tile [first], or the
- * bounds of the container at depth [second] of tile [first]. An index is a
- * `u32` and a pair a `u64`, each as the C ABI returns it.
+ * of owner [first], the partner of token [second] of tile [first], the
+ * bounds of the container at depth [second] of tile [first], or the offset
+ * in the unit of byte [first]. An index and an offset are a `u32` and a pair
+ * a `u64`, each as the C ABI returns it.
  */
 internal expect fun platformHeldNumber(
     held: Long,
@@ -87,6 +88,7 @@ internal const val HELD_TILE_AT: Int = 2
 internal const val HELD_TILE_OF: Int = 3
 internal const val HELD_PARTNER_OF: Int = 4
 internal const val HELD_CONTAINER_BOUNDS: Int = 5
+internal const val HELD_UNIT_AT: Int = 6
 
 internal const val HELD_DOCUMENT: Int = 0
 internal const val HELD_TEXT: Int = 1

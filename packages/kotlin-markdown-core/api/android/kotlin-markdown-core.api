@@ -1040,10 +1040,10 @@ public final class com/nouprax/markdown/core/Session : java/lang/AutoCloseable {
 	public static final fun open (Ljava/lang/String;)Lcom/nouprax/markdown/core/Session;
 	public static final fun open (Ljava/lang/String;Lcom/nouprax/markdown/core/TextUnit;)Lcom/nouprax/markdown/core/Session;
 	public static final fun open (Ljava/lang/String;Lcom/nouprax/markdown/core/TextUnit;Lcom/nouprax/markdown/core/Profile;)Lcom/nouprax/markdown/core/Session;
+	public final fun setProfile (Lcom/nouprax/markdown/core/Profile;)Lcom/nouprax/markdown/core/EditDiff;
+	public final fun setProfile (Lcom/nouprax/markdown/core/Profile;J)Lcom/nouprax/markdown/core/EditDiff;
+	public static synthetic fun setProfile$default (Lcom/nouprax/markdown/core/Session;Lcom/nouprax/markdown/core/Profile;JILjava/lang/Object;)Lcom/nouprax/markdown/core/EditDiff;
 	public final fun snapshot ()Lcom/nouprax/markdown/core/Snapshot;
-	public final fun switchProfile (Lcom/nouprax/markdown/core/Profile;)Lcom/nouprax/markdown/core/EditDiff;
-	public final fun switchProfile (Lcom/nouprax/markdown/core/Profile;J)Lcom/nouprax/markdown/core/EditDiff;
-	public static synthetic fun switchProfile$default (Lcom/nouprax/markdown/core/Session;Lcom/nouprax/markdown/core/Profile;JILjava/lang/Object;)Lcom/nouprax/markdown/core/EditDiff;
 	public final fun text ()Ljava/lang/String;
 }
 
@@ -1070,6 +1070,7 @@ public final class com/nouprax/markdown/core/Snapshot : java/lang/AutoCloseable 
 	public final fun tileOf (J)Ljava/lang/Integer;
 	public final fun tileTokens (I)Ljava/util/List;
 	public final fun tileTokensIn (ILcom/nouprax/markdown/core/Bounds;)Ljava/util/List;
+	public final fun unitAt (J)Ljava/lang/Long;
 }
 
 public final class com/nouprax/markdown/core/SoftBreak : com/nouprax/markdown/core/Markup {

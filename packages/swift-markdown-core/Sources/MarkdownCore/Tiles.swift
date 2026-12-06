@@ -141,8 +141,11 @@ public struct LeafPiece: Sendable, Hashable {
     public let literal: String
 }
 
-/// What one tile, or a part of one, adds to the document. Every offset,
-/// each node's span included, is in the session's ``TextUnit``.
+/// What one tile, or a part of one, adds to the document. Each `bounds` is
+/// in the session's ``TextUnit``. The span of a node is a range of the UTF-8
+/// source, as it is in a ``Document``, so a node of a tile is the node that
+/// the document has there, and the document tells its scope
+/// (``Snapshot/unit(at:)`` gives a span in the unit).
 public struct TileNodes: Sendable, Hashable {
     /// What was read: the tile, or the part of it.
     public let bounds: Bounds

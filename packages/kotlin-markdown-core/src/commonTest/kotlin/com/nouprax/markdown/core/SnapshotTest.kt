@@ -104,21 +104,21 @@ class SnapshotTest {
         Session.open("==m==\n").use { session ->
             val failure =
                 assertFailsWith<MarkdownCoreException> {
-                    session.switchProfile(Profile.core.disabling(Feature.ATTRIBUTES))
+                    session.setProfile(Profile.core.disabling(Feature.ATTRIBUTES))
                 }
             assertEquals(ErrorCode.INVALID_PROFILE, failure.code)
             assertEquals(ProfileRefusal.AbsentFeature(Feature.SPANS, Feature.ATTRIBUTES), failure.refusal)
             assertEquals(1L, session.revision)
 
-            val diff = session.switchProfile(Profile.commonMark)
+            val diff = session.setProfile(Profile.commonMark)
             assertEquals(2L, diff.newRevision)
             assertTrue(diff.tiles.isNotEmpty())
             assertIs<Text>(assertIs<Paragraph>(session.document().content[0]).content[0])
-            assertEquals(emptyList(), session.switchProfile(Profile.commonMark).tiles)
+            assertEquals(emptyList(), session.setProfile(Profile.commonMark).tiles)
             assertEquals(
                 ErrorCode.STALE_REVISION,
                 assertFailsWith<MarkdownCoreException> {
-                    session.switchProfile(Profile.core, baseRevision = 1L)
+                    session.setProfile(Profile.core, baseRevision = 1L)
                 }.code,
             )
         }
@@ -161,7 +161,8 @@ class SnapshotTest {
             assertEquals(TextUnit.UTF16, held.unit)
             assertEquals(1L, held.revision)
             assertEquals(source, held.text())
-            assertEquals(session.document(), held.document())
+            val document = held.document()
+            assertEquals(session.document(), document)
             assertEquals(exact.tileCount, held.tileCount)
             assertTrue(held.tileCount > 6)
 
@@ -200,7 +201,7 @@ class SnapshotTest {
                     heads += 1
                     val other = byteNodes.path[depth]
                     assertEquals(other.shell::class, head.shell::class)
-                    assertEquals(convert(other.shell.span), head.shell.span)
+                    assertEquals(other.shell.span, head.shell.span)
                     assertEquals(
                         Triple(other.slot, other.offset, other.closed),
                         Triple(head.slot, head.offset, head.closed),
@@ -213,8 +214,22 @@ class SnapshotTest {
                 assertNull(held.containerBounds(tile, nodes.path.size))
                 assertEquals(byteNodes.piece?.let { it.copy(bounds = convert(it.bounds)) }, nodes.piece)
                 if (nodes.piece != null) pieces += 1
-                // Each node's span is counted in the unit too.
-                assertEquals(spans(byteNodes.nodes).map(::convert), spans(nodes.nodes))
+                // The span of a node is a range of the UTF-8 source in each
+                // unit, as it is in a document: the nodes are the same, the
+                // document tells the scope of each, and `unitAt` gives a
+                // span in the unit.
+                assertEquals(byteNodes.nodes, nodes.nodes)
+                spans(nodes.nodes).forEach { span ->
+                    assertEquals(
+                        convert(span),
+                        Bounds(assertNotNull(held.unitAt(span.start)), assertNotNull(held.unitAt(span.end))),
+                    )
+                }
+                nodes.nodes.forEach { node ->
+                    val line =
+                        source.encodeToByteArray().take(node.span.start.toInt()).count { it == '\n'.code.toByte() } + 1
+                    assertEquals(line, document.scope(node, source).start.line)
+                }
             }
             assertEquals(source.length.toLong(), at)
             assertTrue(marks > 0 && heads > 0 && pieces > 0)
@@ -224,6 +239,12 @@ class SnapshotTest {
             assertEquals(held.tileCount - 1, exact.tileAt(size))
             // Inside a surrogate pair is at no character.
             assertNull(held.tileAt(source.indexOf("🦀") + 1L))
+            assertEquals(source.length.toLong(), held.unitAt(size))
+            assertNull(held.unitAt(size + 1L))
+            assertNull(held.unitAt(-1L))
+            assertEquals(size, exact.unitAt(size))
+            // Inside the bytes of a character is at none.
+            assertNull(held.unitAt(3L))
             assertEquals(
                 ErrorCode.OUT_OF_BOUNDS,
                 assertFailsWith<MarkdownCoreException> { held.tileTokens(held.tileCount) }.code,

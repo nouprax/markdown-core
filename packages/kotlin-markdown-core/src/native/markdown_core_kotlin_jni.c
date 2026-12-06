@@ -195,7 +195,7 @@ static jbyteArray JNICALL native_open_session_with_profile(
     return message_array(environment, message);
 }
 
-static jbyteArray JNICALL native_switch_profile(
+static jbyteArray JNICALL native_set_profile(
     JNIEnv *environment,
     jobject receiver,
     jlong handle,
@@ -265,8 +265,10 @@ static jlong JNICALL native_held_number(
         return (jlong)markdown_core_snapshot_tile_of(snapshot, (uint64_t)first);
     case 4:
         return (jlong)markdown_core_snapshot_partner_of(snapshot, (uint32_t)first, (uint32_t)second);
-    default:
+    case 5:
         return (jlong)markdown_core_snapshot_container_bounds(snapshot, (uint32_t)first, (uint16_t)second);
+    default:
+        return (jlong)markdown_core_snapshot_unit_at(snapshot, (uint32_t)first);
     }
 }
 
@@ -318,7 +320,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *virtual_machine, void *reserved) {
         {"sessionDocumentPayload", "(J)[B", (void *)native_session_document},
         {"sessionTextPayload", "(J)[B", (void *)native_session_text},
         {"openSessionWithProfile", "([BII[S[S[J)[B", (void *)native_open_session_with_profile},
-        {"switchProfilePayload", "(JJI[S[S)[B", (void *)native_switch_profile},
+        {"setProfilePayload", "(JJI[S[S)[B", (void *)native_set_profile},
         {"holdSession", "(J)J", (void *)native_hold_session},
         {"releaseHeld", "(J)V", (void *)native_release_held},
         {"heldNumber", "(JIJJ)J", (void *)native_held_number},

@@ -154,7 +154,9 @@ public data class LeafPiece(
  * ([piece]). The nodes are, for each container of the path that starts here,
  * the nodes of its head ([ContainerOpener.headNodes]), and then the nodes in
  * the last container of the path, or in the document when the path is empty.
- * Every offset, each node's span included, is in the session's [TextUnit].
+ * The span of a node is a range of the UTF-8 source, as it is in a document,
+ * which [Snapshot.unitAt] gives in the session's [TextUnit]; every other
+ * offset is in that unit.
  */
 public data class TileNodes(
     public val bounds: Bounds,

@@ -806,19 +806,13 @@ fn token_and_node_offsets_in_wide_units() {
                 fields.text();
             }
             // The nodes of the tile and then the nodes of the heads are the
-            // records of a document whose content they are, with each span
-            // counted here.
+            // records of a document whose content they are. The span of a
+            // node is a range of the UTF-8 text in each unit, as it is in
+            // a document.
             let mut content = nodes.nodes;
             content.extend(nodes.path.into_iter().map(|head| head.shell));
-            let mut left: Vec<&mut Node> = content.iter_mut().collect();
-            while let Some(node) = left.pop() {
-                let (start, end) = want(node.span);
-                node.span = Bounds::new(start, end);
-                left.extend(node.owned_mut());
-            }
-            let (start, end) = want(nodes.bounds);
             let document = Node {
-                span: Bounds::new(start, end),
+                span: nodes.bounds,
                 anchor: None,
                 attributes: Attributes::default(),
                 kind: Kind::Document {
@@ -1000,6 +994,23 @@ fn held_snapshots_across_the_abi() {
         let count = ffi::markdown_core_snapshot_tile_count(held);
         assert_eq!(
             ffi::markdown_core_snapshot_tile_at(held, u32::MAX),
+            u32::MAX
+        );
+        // A byte of the text, which is where the span of a node starts or
+        // ends, in the unit: none inside a character or past the text.
+        for at in 0..=source.len() + 1 {
+            let expected = if source.is_char_boundary(at) && at <= source.len() {
+                narrow(wide(source, at))
+            } else {
+                u32::MAX
+            };
+            assert_eq!(
+                ffi::markdown_core_snapshot_unit_at(held, narrow(at)),
+                expected
+            );
+        }
+        assert_eq!(
+            ffi::markdown_core_snapshot_unit_at(core::ptr::null(), 0),
             u32::MAX
         );
         assert_eq!(

@@ -79,7 +79,7 @@ internal actual fun switchPlatformSessionProfile(
 ): EditDiff {
     AndroidNativeLoader.ensureLoaded()
     val message =
-        JniParser.switchProfilePayload(handle, baseRevision, base, enable, disable)
+        JniParser.setProfilePayload(handle, baseRevision, base, enable, disable)
             ?: throw MarkdownCoreException(ErrorCode.ALLOCATION_FAILED)
     return WireDecoder.decodeDiff(message)
 }
@@ -172,7 +172,7 @@ private object JniParser {
     ): ByteArray?
 
     @JvmSynthetic
-    external fun switchProfilePayload(
+    external fun setProfilePayload(
         handle: Long,
         baseRevision: Long,
         base: Int,

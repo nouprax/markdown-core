@@ -24,6 +24,7 @@ import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_nodes
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_of
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_tokens_in
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_unit_at
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_free
 import com.nouprax.markdown.core.internal.capi.markdown_core_wire_parse
 import kotlinx.cinterop.COpaquePointerVar
@@ -196,12 +197,16 @@ internal actual fun platformHeldNumber(
             ).toLong()
         }
 
-        else -> {
+        HELD_CONTAINER_BOUNDS -> {
             markdown_core_snapshot_container_bounds(
                 held.toCPointer<UByteVar>()?.reinterpret(),
                 first.toUInt(),
                 second.toUShort(),
             ).toLong()
+        }
+
+        else -> {
+            markdown_core_snapshot_unit_at(held.toCPointer<UByteVar>()?.reinterpret(), first.toUInt()).toLong()
         }
     }
 

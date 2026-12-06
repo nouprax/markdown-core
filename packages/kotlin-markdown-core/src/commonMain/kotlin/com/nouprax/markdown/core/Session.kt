@@ -145,7 +145,7 @@ public class Session
          * profile that reads as the current one commits nothing.
          */
         @JvmOverloads
-        public fun switchProfile(
+        public fun setProfile(
             profile: Profile,
             baseRevision: Long = revision,
         ): EditDiff {
@@ -194,8 +194,10 @@ public class Session
  * One revision of a [Session], held. It stays as it is while the session is
  * edited and after the session is closed, and is read from any thread without
  * a lock on the session. Every offset it takes and returns is in the
- * session's [TextUnit]. A tile is a run of whole lines that the session reads
- * as one: the tiles of a revision partition its text.
+ * session's [TextUnit], but for the span of a node, which is a range of the
+ * UTF-8 source wherever the node is from ([unitAt] gives it in the unit). A
+ * tile is a run of whole lines that the session reads as one: the tiles of a
+ * revision partition its text.
  */
 public class Snapshot internal constructor(
     held: Long,
@@ -224,6 +226,18 @@ public class Snapshot internal constructor(
     public fun tileAt(offset: Long): Int? {
         if (offset < 0L || offset >= NO_INDEX) return null.also { number(HELD_REVISION, 0L, 0L) }
         return index(number(HELD_TILE_AT, offset, 0L))
+    }
+
+    /**
+     * The offset in the session's [TextUnit] of the byte at [offset] of the
+     * UTF-8 source, which is what the span of a node counts: the end of the
+     * text for its length in bytes, and `null` past it or inside a character.
+     * The span of a node of [document] or of [tileNodes] is where the node is
+     * in the unit from `unitAt(span.start)` to `unitAt(span.end)`.
+     */
+    public fun unitAt(offset: Long): Long? {
+        if (offset < 0L || offset >= NO_INDEX) return null.also { number(HELD_REVISION, 0L, 0L) }
+        return number(HELD_UNIT_AT, offset, 0L).takeIf { it != NO_INDEX }
     }
 
     /** The index of the tile of [owner], as a [TileDelta] names it, or `null` when the revision has none. */

@@ -4,9 +4,11 @@ import MarkdownCoreWire
 ///
 /// It stays as it is while the session is edited and after the session is
 /// closed, and is read from any thread without a lock on the session. Every
-/// offset it takes and returns is in the session's ``TextUnit``. A tile is a
-/// run of whole lines that the session reads as one: the tiles of a revision
-/// partition its text. The revision is released with the last reference.
+/// offset it takes and returns is in the session's ``TextUnit``, but for the
+/// span of a node, which is a range of the UTF-8 source wherever the node is
+/// from (``unit(at:)`` gives it in the unit). A tile is a run of whole lines
+/// that the session reads as one: the tiles of a revision partition its
+/// text. The revision is released with the last reference.
 public final class Snapshot: @unchecked Sendable {
     /// Coordinate unit of every offset the snapshot takes and returns.
     public let unit: TextUnit
@@ -49,6 +51,17 @@ public final class Snapshot: @unchecked Sendable {
     public func tile(at offset: Int) -> Int? {
         guard let offset = UInt32(exactly: offset) else { return nil }
         return index(markdown_core_snapshot_tile_at(held, offset))
+    }
+
+    /// The offset in the session's ``TextUnit`` of the byte at `offset` of
+    /// the UTF-8 source, which is what the span of a node counts: the end of
+    /// the text for its length in bytes, and `nil` past it or inside a
+    /// character. The span of a node of ``document()`` or of
+    /// ``nodes(inTile:)`` is where the node is in the unit from
+    /// `unit(at: span.start)` to `unit(at: span.end)`.
+    public func unit(at offset: Int) -> Int? {
+        guard let offset = UInt32(exactly: offset) else { return nil }
+        return index(markdown_core_snapshot_unit_at(held, offset))
     }
 
     /// The index of the tile of `owner`, as a ``TileDelta`` names it, or

@@ -155,10 +155,13 @@ pub fn encode_tile_tokens(
 }
 
 /// Encode what a tile adds to the document into an `MCB4` message
-/// (`status = 5`), each offset in `unit`: the tile, what each head of its
-/// path tells beside its node, its share of a fenced block, then the nodes
-/// of the tile and the nodes of the heads as the records and tables of a
-/// document whose content they are, in that order.
+/// (`status = 5`): the tile, what each head of its path tells beside its
+/// node, its share of a fenced block, then the nodes of the tile and the
+/// nodes of the heads as the records and tables of a document whose content
+/// they are, in that order. The bounds of the tile, of an opener and of the
+/// share are in `unit`. The span of a node is a range of the UTF-8 text, as
+/// it is in a status `0` message: a node of a tile is the node the document
+/// has there.
 pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) -> Vec<u8> {
     let mut out = Out::new(NODES);
     out.bounds(tile.bounds, text, unit);
@@ -186,19 +189,8 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
         out.bounds(piece.bounds, text, unit);
         out.text(&piece.literal);
     }
-    // The spans of the nodes, in `unit`.
-    let mut over = false;
-    let mut left: Vec<&mut Node> = content.iter_mut().collect();
-    while let Some(node) = left.pop() {
-        match text.bounds_in(node.span, unit) {
-            Ok(span) => node.span = span,
-            Err(_) => over = true,
-        }
-        left.extend(node.owned_mut());
-    }
-    let span = text.bounds_in(tile.bounds, unit).unwrap_or(tile.bounds);
     let document = Node {
-        span,
+        span: tile.bounds,
         anchor: None,
         attributes: crate::ast::Attributes::default(),
         kind: Kind::Document {
@@ -206,7 +198,6 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
             content,
         },
     };
-    out.over |= over;
     out.document(&document);
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }

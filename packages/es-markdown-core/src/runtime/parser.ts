@@ -163,6 +163,12 @@ export function heldTileAt(held: number, offset: number): number | null {
     return index32(native.markdown_core_snapshot_tile_at(held, offset));
 }
 
+/** The offset in the session's unit of byte `offset` of the UTF-8 source. */
+export function heldUnitAt(held: number, offset: number): number | null {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= none32) return null;
+    return index32(native.markdown_core_snapshot_unit_at(held, offset));
+}
+
 export function heldTileOf(held: number, owner: number): number | null {
     if (!Number.isSafeInteger(owner) || owner < 0) return null;
     return index32(native.markdown_core_snapshot_tile_of(held, BigInt(owner)));

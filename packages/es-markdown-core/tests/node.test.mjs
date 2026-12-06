@@ -2140,6 +2140,24 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
     assert.equal(held.tileCount, exact.tileCount);
     assert.ok(held.tileCount > 6);
     const convert = (bounds) => ({ start: wideOffset(source, bounds.start), end: wideOffset(source, bounds.end) });
+    const collect = (list) => {
+        const found = [];
+        for (const node of list) {
+            walk(
+                node,
+                walkingVisitor((each, phase) => {
+                    if (phase === "enter") found.push(each);
+                })
+            );
+        }
+        return found;
+    };
+    // The nodes of the document, by what each is and where.
+    const document = held.document();
+    const whole = new Map(
+        collect(document.content).map((node) => [`${node.kind} ${node.span.start} ${node.span.end}`, node])
+    );
+    let scoped = 0;
     let at = 0;
     let marks = 0;
     let heads = 0;
@@ -2178,7 +2196,7 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
                 [head.shell.kind, head.slot, head.offset, head.closed],
                 [other.shell.kind, other.slot, other.offset, other.closed]
             );
-            assert.deepEqual(head.shell.span, convert(other.shell.span));
+            assert.deepEqual(head.shell.span, other.shell.span);
             if (head.opener) assert.deepEqual(head.opener.bounds, convert(byteNodes.path[depth].opener.bounds));
             const whole = held.containerBounds(tile, depth);
             assert.deepEqual(whole, convert(exact.containerBounds(tile, depth)));
@@ -2190,26 +2208,29 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
             assert.deepEqual(nodes.piece.bounds, convert(byteNodes.piece.bounds));
             assert.equal(nodes.piece.literal, byteNodes.piece.literal);
         }
-        // Each node's span is counted in the unit too, and the nodes are
-        // otherwise the same.
-        const spans = (list) => {
-            const found = [];
-            for (const node of list) {
-                walk(
-                    node,
-                    walkingVisitor((each, phase) => {
-                        if (phase === "enter") found.push([each.kind, each.span]);
-                    })
-                );
+        // The span of a node is a range of the UTF-8 source in each unit,
+        // as it is in a document: the nodes are the same, the document
+        // tells the scope of each, and `unitAt` gives a span in the unit.
+        assert.deepEqual(nodes.nodes, byteNodes.nodes);
+        for (const node of collect(nodes.nodes)) {
+            assert.deepEqual(
+                { start: held.unitAt(node.span.start), end: held.unitAt(node.span.end) },
+                convert(node.span),
+                node.kind
+            );
+            const same = whole.get(`${node.kind} ${node.span.start} ${node.span.end}`);
+            if (same) {
+                scoped += 1;
+                assert.deepEqual(document.scope(node, source), document.scope(same, source));
             }
-            return found;
-        };
-        assert.deepEqual(
-            spans(nodes.nodes),
-            spans(byteNodes.nodes).map(([kind, span]) => [kind, convert(span)])
-        );
+        }
     }
     assert.equal(at, source.length);
+    assert.ok(scoped > 10, `${scoped}`);
+    assert.equal(held.unitAt(bytes.length), source.length);
+    assert.equal(held.unitAt(bytes.length + 1), null);
+    assert.equal(held.unitAt(bytes.indexOf(0xf0) + 1), null);
+    assert.equal(exact.unitAt(bytes.length), bytes.length);
     assert.ok(marks > 0 && heads > 0 && pieces > 0);
     assert.equal(held.tileAt(source.length), held.tileCount - 1);
     assert.equal(held.tileAt(source.length + 1), null);

@@ -751,10 +751,20 @@ impl SourceText<'_> {
 - MCB4 carries document (`status = 0`), failure (`status = 1`), unified tile
   diff (`status = 2`), source text (`status = 3`), tile tokens (`status = 4`),
   and tile nodes (`status = 5`). The wire and FFI encoders convert every
-  outbound offset (`EditDiff`, tokens, tile bounds, container bounds) to the
-  session unit through `SourceText`. Old-coordinate offsets use the base
-  snapshot's `SourceText` and new ones the new snapshot's `SourceText`; the transaction keeps
+  outbound offset of the tile layer (`EditDiff`, tokens, tile bounds, opener
+  and share bounds, container bounds) to the session unit through
+  `SourceText`. Old-coordinate offsets use the base snapshot's `SourceText`
+  and new ones the new snapshot's `SourceText`; the transaction keeps
   both, so the encoder needs no extra state.
+- The span of a node is the one offset that is in no unit but bytes, on
+  every platform and in every message: `Markup.span` is a range of the UTF-8
+  source in a document (`status = 0`) and in the nodes of a tile
+  (`status = 5`) alike. A node of a tile is therefore the node the document
+  has there, and what takes a node of a document (`scope`, `dump`, a
+  comparison) takes a node of a tile with nothing converted. The conversion
+  is one call at the edge for the editor that slices its own text:
+  `markdown_core_snapshot_unit_at` (`Snapshot.unitAt`, `unit(at:)`) gives a
+  byte of the snapshot's text in the session unit by `SourceText::to_unit`.
 - Rust callers that want UTF-16 call `SourceText::to_unit` themselves; the Rust
   API never mixes units in one value.
 
@@ -984,9 +994,12 @@ middle and end, and inside the deepest container.
 - A7.1 Property tests: `to_byte(to_unit(b)) == b` at every char boundary, and
   `to_unit` rejects offsets inside a scalar or surrogate pair, on text with
   astral characters, combining marks, CRLF, lone CR and empty lines.
-- A7.2 For a UTF-16 session, every offset in the encoded diff, token and
-  tile-node messages equals the UTF-16 offset an independent `encode_utf16`
-  count gives, in old and new coordinates.
+- A7.2 For a UTF-16 session, every offset in the encoded diff and token
+  messages, and every bounds of the tile-node message, equals the UTF-16
+  offset an independent `encode_utf16` count gives, in old and new
+  coordinates. The span of each node of a tile-node message equals the span
+  of that node in the document, in bytes, in each binding, and
+  `markdown_core_snapshot_unit_at` of each end equals the independent count.
 - A7.3 A0.4 holds.
 
 ### 7.9 Dialect configuration

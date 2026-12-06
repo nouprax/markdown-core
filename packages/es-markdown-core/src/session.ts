@@ -13,6 +13,7 @@ import {
     heldTileAt,
     heldTileCount,
     heldTileNodes,
+    heldUnitAt,
     heldTileOf,
     heldTileTokens,
     holdSession,
@@ -150,8 +151,10 @@ const heldRegistry = new FinalizationRegistry<number>((held) => {
  * One revision of a `Session`, held. It stays as it is while the session is
  * edited and after the session is closed, so a reader of it never sees a
  * later edit. Every offset it takes and returns is in the session's
- * `TextUnit`. A tile is a run of whole lines that the session reads as one:
- * the tiles of a revision partition its text.
+ * `TextUnit`, but for the `span` of a node, which is a range of the UTF-8
+ * source wherever the node is from (`Snapshot.unitAt` gives it in the
+ * unit). A tile is a run of whole lines that the session reads as one: the
+ * tiles of a revision partition its text.
  */
 export class Snapshot {
     private held: number;
@@ -190,6 +193,15 @@ export class Snapshot {
      * text. */
     tileAt(offset: number): number | null {
         return heldTileAt(this.requireOpen(), offset);
+    }
+
+    /** The offset in the session's `TextUnit` of the byte at `offset` of the
+     * UTF-8 source, which is what a `Markup.span` counts: the end of the text
+     * for its length in bytes, and `null` past it or inside a character. The
+     * span of a node of `document()` or of `tileNodes()` is where the node is
+     * in the unit from `unitAt(span.start)` to `unitAt(span.end)`. */
+    unitAt(offset: number): number | null {
+        return heldUnitAt(this.requireOpen(), offset);
     }
 
     /** The index of the tile of `owner`, as a `TileDelta` names it, or `null`
