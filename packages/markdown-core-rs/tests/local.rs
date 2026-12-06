@@ -118,9 +118,10 @@ fn one_character_lists_two_tiles_at_most() {
 
 /// The inline scripts of A3.1, each with its marker bytes (`m`) in the core
 /// dialect, and with those that are left with no feature on, where the
-/// rest is content (`.`) and a `?` is not asked of. The dashes that close
-/// an HTML comment are its text until its `>` is written: no construct
-/// starts at them.
+/// rest is content (`.`) and a `?` is not asked of: the dashes that close
+/// an HTML comment are its text until its `>` is written, and no construct
+/// starts at them. What opens and closes an HTML comment marks in each
+/// dialect: with no feature on the node is HTML that holds them.
 const INLINE: &[(&str, &str, &str)] = &[
     ("*x*", "m.m", "m.m"),
     ("**x**", "mm.mm", "mm.mm"),
@@ -143,7 +144,7 @@ const INLINE: &[(&str, &str, &str)] = &[
     ("$$x$$", "mm.mm", "....."),
     ("<https://x>", "m.........m", "m.........m"),
     ("%%x%%", "mm.mm", "....."),
-    ("<!--x-->", "mmmm...m", "????...?"),
+    ("<!--x-->", "mmmm...m", "mmmm.??m"),
     ("[x]{.c}", "m.mm..m", "m.m...."),
 ];
 

@@ -104,7 +104,6 @@ use crate::construct::parts::space_or_tab::{
 };
 use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::{Event, Kind, Name};
-use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{FlowState, Tokenizer};
 use crate::util::{
@@ -818,15 +817,16 @@ pub fn comment(html: &str) -> Option<(Range<usize>, Range<usize>)> {
     Some((open.clone(), (lead + close).max(open.end)..lead + close + 3))
 }
 
-/// Where comments are a feature, the `<!--` and the `-->` of the HTML
-/// of `kind` that ends here, when it is a comment, are its sequences:
-/// `shut` tells that what closes it was read.
+/// The `<!--` and the `-->` of the HTML of `kind` that ends here, when it
+/// is a comment, are its sequences, in each dialect: where comments are no
+/// feature the node is HTML that holds them. `shut` tells that what closes
+/// it was read.
 ///
 /// Of HTML whose lines are in pieces, the `<!--` is a sequence in the
 /// first piece, and the `-->` in the piece that the HTML ends in, when
 /// that piece shows it to close a comment: with both, it is one.
 pub fn sequences(tokenizer: &mut Tokenizer, kind: u8, shut: bool) {
-    if kind != COMMENT || !tokenizer.has_feature(Feature::Comments) {
+    if kind != COMMENT {
         return;
     }
     // Whether the lines here are all of it, or its first or its last.

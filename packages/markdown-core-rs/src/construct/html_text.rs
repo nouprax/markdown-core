@@ -54,7 +54,6 @@
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::event::{Event, Kind, Name, Point};
-use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 use crate::util::constant::HTML_CDATA_PREFIX;
@@ -133,6 +132,9 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'-') => {
             tokenizer.consume();
+            // What is written of the opener of a comment is of it: when
+            // no comment forms, it is a marker that is text.
+            tokenizer.opened();
             State::Next(StateName::HtmlText(Step::CommentOpenInside))
         }
         // ASCII alphabetical.
@@ -676,15 +678,14 @@ fn resume(tokenizer: &mut Tokenizer, mode: LexMode) -> State {
     State::Redo(StateName::HtmlText(Step::LineEndingAfter))
 }
 
-/// Where comments are a feature, the `<!--` and the `-->` (the `>` or
-/// `->` of an empty one) of the HTML that is open, when it is a comment,
-/// are its sequences, and what is between them its data. `ended` tells
-/// that its closer is right before here: else it goes on in the text
-/// after. One that goes on from the text before has no opener here.
+/// The `<!--` and the `-->` (the `>` or `->` of an empty one) of the HTML
+/// that is open, when it is a comment, are its sequences, and what is
+/// between them its data, in each dialect: where comments are no feature
+/// the node is HTML that holds them, and they are what was typed to open
+/// and close it all the same. `ended` tells that its closer is right
+/// before here: else it goes on in the text after. One that goes on from
+/// the text before has no opener here.
 fn sequences(tokenizer: &mut Tokenizer, ended: bool) {
-    if !tokenizer.has_feature(Feature::Comments) {
-        return;
-    }
     let bytes = tokenizer.parse_state.bytes;
     let mut first = tokenizer.events.len();
     while tokenizer.events[first - 1].name != Name::HtmlText {

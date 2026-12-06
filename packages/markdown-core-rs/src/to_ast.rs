@@ -1815,20 +1815,26 @@ impl<'a> Compiler<'a> {
             },
             Inline::Formula => self.formula(index),
             Inline::HtmlText => {
-                let literal = self.merged_literal(index, Name::HtmlTextData);
-                // Its sequences are apart where it is a comment.
-                // One that goes on from the piece before has none here.
+                // Its sequences are apart where it is a comment, and none
+                // of what a comment holds: HTML holds them. One that goes
+                // on from the piece before has none here.
                 let lead = self.share(index).0 == Some(LexMode::HtmlComment);
-                if self.child(index, Name::HtmlCommentSequence).is_some()
-                    || (lead && self.has_comments)
-                {
-                    Kind::Comment { literal }
+                let sequenced = lead || self.child(index, Name::HtmlCommentSequence).is_some();
+                if sequenced && self.has_comments {
+                    Kind::Comment {
+                        literal: self.merged_literal(index, &[Name::HtmlTextData]),
+                    }
                 } else {
-                    Kind::Html { literal }
+                    Kind::Html {
+                        literal: self.merged_literal(
+                            index,
+                            &[Name::HtmlTextData, Name::HtmlCommentSequence],
+                        ),
+                    }
                 }
             }
             Inline::Comment => {
-                let literal = self.merged_literal(index, Name::CommentText);
+                let literal = self.merged_literal(index, &[Name::CommentText]);
                 Kind::Comment {
                     // In a table cell, an escaped pipe is the cell's.
                     literal: self.unpiped(&literal),
@@ -2059,11 +2065,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// The `data` and line endings inside the token at `index`, in order.
-    fn merged_literal(&self, index: usize, data: Name) -> String {
+    fn merged_literal(&self, index: usize, data: &[Name]) -> String {
         let mut literal = String::new();
         for child in self.inside(index) {
             let name = self.name(child);
-            if name == data {
+            if data.contains(&name) {
                 literal.push_str(&self.value(child));
             } else if name == Name::LineEnding {
                 // A literal's line ends are line feeds, as in a block's.
@@ -3404,7 +3410,11 @@ impl Compiler<'_> {
             self.span(self.lead(index), end),
         );
         // The first lines hold the sequence that opens a comment.
-        (node, literal, sequences > usize::from(!resumed))
+        (
+            node,
+            literal,
+            self.has_comments && sequences > usize::from(!resumed),
+        )
     }
 
     /// The fence and line tokens of the leaf at `index`, which fences are

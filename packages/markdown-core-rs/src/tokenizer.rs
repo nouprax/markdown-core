@@ -1469,13 +1469,19 @@ impl<'a> Tokenizer<'a> {
             (Some(end), Miss::Refused { .. }) => (1, end),
             (None, _) => (0, 0),
         };
-        if self
-            .missed
-            .is_some_and(|known| known.start == start && rank(&known) >= rank(&new))
-        {
-            return;
+        let known = self.missed.filter(|known| known.start == start);
+        let stands = known.is_some_and(|known| rank(&known) >= rank(&new));
+        // What an opener that does not stand has past the one that does
+        // was written as an opener too: it is a marker that is text.
+        if let Some(known) = known {
+            let (first, other) = if stands { (known, new) } else { (new, known) };
+            if let (Some(end), Some(wide)) = (first.opener, other.opener) {
+                self.mark(end, wide, Name::MarkerLiteral);
+            }
         }
-        self.missed = Some(new);
+        if !stands {
+            self.missed = Some(new);
+        }
     }
 
     /// Whether the rest of the line is blank: spaces and tabs, then a line
