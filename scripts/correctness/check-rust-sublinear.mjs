@@ -18,9 +18,11 @@
 //
 // A shape the example lists as `listed` is one whose edit changes a field of
 // a container (a list turns loose, a table's columns change): the diff lists
-// each tile of the container, so the edit costs those tiles, and what must
-// stay within the limit is the cost of one listed tile. `write:<shape>` runs
-// a script one character a transaction (A3.4).
+// each tile of the container, so it is as long as the container. Such an edit
+// is held to the limit as each other is, but for `PER_TILE` instructions of
+// each tile that it lists more at the larger size: the tiles are walked once,
+// and a tile that is read to be listed costs a hundred times as much.
+// `write:<shape>` runs a script one character a transaction (A3.4).
 //
 // `node scripts/correctness/check-rust-sublinear.mjs [shape...]`
 import { execFile, execFileSync } from "node:child_process";
@@ -35,6 +37,7 @@ const repo = fileURLToPath(new URL("../..", import.meta.url));
 const crate = join(repo, "packages/markdown-core-rs");
 const target = process.env.CARGO_TARGET_DIR ?? join(crate, "target");
 const LIMIT = 1.5;
+const PER_TILE = 1200;
 
 execFileSync("cargo", ["build", "--release", "--quiet", "--example", "sublinear", "--target-dir", target], {
     cwd: crate,
@@ -92,12 +95,13 @@ let failed = 0;
 for (const { name, size, open, listed } of shapes) {
     const small = counts.get(`${name} ${size}`);
     const wide = counts.get(`${name} ${4 * size}`);
-    // A listed shape is held to the cost of one tile it lists.
-    const per = (run) => (listed ? run.cost / run.tiles : run.cost);
-    const ratio = per(wide) / per(small);
+    // A listed shape is given a fixed cost of each tile it lists more.
+    const more = listed ? wide.tiles - small.tiles : 0;
+    const ratio = (wide.cost - PER_TILE * more) / small.cost;
     const over = ratio > LIMIT;
     if (over && !open) failed += 1;
-    const unit = listed ? ` (${small.tiles} and ${wide.tiles} tiles, a tile)` : "";
+    const each = more > 0 ? Math.round((wide.cost - small.cost) / more) : 0;
+    const unit = listed ? ` (${small.tiles} and ${wide.tiles} tiles, ${each} Ir a tile more, ${PER_TILE} given)` : "";
     console.log(
         `${over ? (open ? "open" : "FAIL") : "ok  "} ${name.padEnd(28)} ${String(small.cost).padStart(10)} Ir at ${size}, ` +
             `${String(wide.cost).padStart(10)} at ${4 * size}: ${ratio.toFixed(2)}x${unit}`

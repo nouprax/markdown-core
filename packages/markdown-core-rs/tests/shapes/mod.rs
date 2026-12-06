@@ -475,8 +475,10 @@ pub fn spread(source: &str) -> Vec<Edit> {
 }
 
 /// Shapes whose one edit changes a field of a container: each tile of the
-/// container is listed, so the edit costs those tiles. What is held to
-/// the limit is the cost of one listed tile.
+/// container is listed, so the diff is as long as the container is. The
+/// edit is held to the limit as each other is, but for a fixed cost of
+/// each tile that it lists more at the larger size: the tiles are walked
+/// once, and none of them is read.
 pub const LISTED: &[&str] = &["nested-list-tight-flip", "table-align-flip"];
 
 /// What is written, a character a transaction, in a shape (A3.4).

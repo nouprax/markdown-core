@@ -437,13 +437,15 @@ impl<'a> Half<'a> {
         })
     }
 
-    /// Whether the piece at `piece` has a host that probed a definition
-    /// that `moved` tells is another.
-    fn probes(&self, piece: usize, moved: impl Fn(&DefKey) -> bool) -> bool {
+    /// Whether the piece at `piece` has a host with a link or an image
+    /// of a definition that `moved` tells is another: a node that holds
+    /// the label of it. What a host asked for and made no such node of
+    /// has the host read again, and tells nothing of it.
+    fn refers(&self, piece: usize, moved: impl Fn(&DefKey) -> bool) -> bool {
         self.state.tree.tile_at(piece).is_some_and(|(_, rec)| {
             rec.hosts
                 .iter()
-                .flat_map(|host| &host.data.probed_defs)
+                .flat_map(|host| &host.data.named)
                 .any(moved)
         })
     }
@@ -756,6 +758,15 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     (causes, wide)
 }
 
+/// A tile that a sweep walked: where it is, whose it is, and the tile of
+/// the other side that has its pieces, with where that is.
+#[derive(Clone, Copy)]
+struct Swept {
+    bounds: Bounds,
+    owner: OwnerId,
+    same: Option<(usize, Bounds)>,
+}
+
 /// The search for the tiles that a transaction changed.
 ///
 /// The transaction tells which tiles it read again, removed or made, and
@@ -783,6 +794,10 @@ struct Finder<'a> {
     /// definition that is another.
     hit_was: BTreeSet<usize>,
     hit_now: BTreeSet<usize>,
+    /// The tiles that are as they were in a container whose fields are
+    /// another: where each is among the tiles, whose it is, where it was
+    /// and where it is.
+    swept: Vec<(usize, OwnerId, Bounds, Bounds)>,
     out: BTreeMap<(usize, bool, usize), TileDelta>,
 }
 
@@ -792,26 +807,27 @@ impl Finder<'_> {
         self.old.state.relations.winner(each) != self.new.state.relations.winner(each)
     }
 
-    /// Whether a definition that the tile probed, before or now, is
-    /// another: a piece that probed one is one the transaction told of.
+    /// Whether a definition that a link or an image of the tile names,
+    /// before or now, is another: a piece with such a node asked for the
+    /// definition, so it is one the transaction told of.
     fn referred(&self, was: &Part<'_>, now: &Part<'_>) -> bool {
         let moved = |each: &DefKey| self.moved(each);
         self.hit_was
             .range(was.pieces.clone())
-            .any(|piece| self.old.probes(*piece, moved))
+            .any(|piece| self.old.refers(*piece, moved))
             || self
                 .hit_now
                 .range(now.pieces.clone())
-                .any(|piece| self.new.probes(*piece, moved))
+                .any(|piece| self.new.refers(*piece, moved))
     }
 
-    /// The pieces of the tile `now` that probe a definition that is
-    /// another: from the first to the last. A piece that probed one
-    /// before and does no more reads otherwise.
+    /// The pieces of the tile `now` with a link or an image of a
+    /// definition that is another: from the first to the last. A piece
+    /// that had one before and has no more reads otherwise.
     fn probed(&self, now: &Part<'_>) -> Option<Bounds> {
         self.hit_now
             .range(now.pieces.clone())
-            .filter(|piece| self.new.probes(**piece, |each| self.moved(each)))
+            .filter(|piece| self.new.refers(**piece, |each| self.moved(each)))
             .fold(None, |part, piece| hull(part, now.span(*piece..*piece + 1)))
     }
 
@@ -971,6 +987,142 @@ impl Finder<'_> {
         self.other_now.contains(&now)
     }
 
+    /// Where the container at `bounds` of a side, which the tile at
+    /// `tile` of that side is in, is on the other side, when it has other
+    /// fields of its own there: the fields that each tile of the
+    /// container shows. A container that an edit parts is two on the
+    /// other side, and each tile is in one of them.
+    fn recast(&self, fresh: bool, tile: usize, bounds: Bounds) -> Option<Bounds> {
+        let (was, now) = self.other(fresh, tile)?;
+        let around = |half: &Half<'_>, tile: usize| {
+            half.reader
+                .pieces(tile)
+                .map(|pieces| half.reader.around(pieces))
+        };
+        let (before, after) = (around(&self.old, was)?, around(&self.new, now)?);
+        let (here, there) = if fresh {
+            (&after, &before)
+        } else {
+            (&before, &after)
+        };
+        let at = here.heads.iter().position(|head| head.bounds == bounds)?;
+        let (one, two) = (&here.heads[at].shown, &there.heads.get(at)?.shown);
+        (here.heads.len() == there.heads.len()
+            && (one.shell != two.shell || one.closed != two.closed))
+            .then(|| there.heads[at].bounds)
+    }
+
+    /// Look at the tiles `first..=last` of a side, which are in a
+    /// container that has other fields where it is on the other side
+    /// (`cast`). A tile that is as it was and in the container there,
+    /// with the tile before it and the tile after it as they were, reads
+    /// otherwise by those fields alone: it is listed so when nothing else
+    /// lists it, with no look at what is around it. The tiles are walked
+    /// once, with those of the other side beside them.
+    fn sweep(&mut self, fresh: bool, (first, last): (usize, usize), cast: &[Bounds]) {
+        let mut seen: Vec<Swept> = Vec::with_capacity(last + 1 - first);
+        {
+            let (here, there) = (self.half(fresh), self.half(!fresh));
+            let told = if fresh {
+                &self.told_now
+            } else {
+                &self.told_was
+            };
+            let Some((from, part)) = here.record(first) else {
+                return;
+            };
+            let mut pieces = here.state.tree.records(part.pieces.start);
+            let mut at = from.start;
+            // The walk of the other side: its pieces from a tile on,
+            // that tile, and where it starts.
+            let mut far = None;
+            let mut own: Vec<&Arc<TileRecord>> = Vec::new();
+            for tile in first..=last {
+                own.clear();
+                let mut size = 0;
+                for piece in pieces.by_ref() {
+                    size += piece.tile_bytes;
+                    own.push(piece);
+                    if piece.ends_tile() {
+                        break;
+                    }
+                }
+                let Some(head) = own.first() else {
+                    break;
+                };
+                let bounds = Bounds::new(at, at + size);
+                at += size;
+                if told.contains(&tile) {
+                    far = None;
+                    seen.push(Swept {
+                        bounds,
+                        owner: head.owner_id,
+                        same: None,
+                    });
+                    continue;
+                }
+                if far.is_none() {
+                    far = there.index_of(head.owner_id).and_then(|index| {
+                        let (bounds, part) = there.record(index)?;
+                        let others = there.state.tree.records(part.pieces.start);
+                        Some((others, index, bounds.start))
+                    });
+                }
+                let same = far.as_mut().and_then(|(others, index, start)| {
+                    let same = own
+                        .iter()
+                        .all(|piece| others.next().is_some_and(|other| Arc::ptr_eq(other, piece)));
+                    same.then(|| {
+                        let found = (*index, Bounds::new(*start, *start + size));
+                        *index += 1;
+                        *start += size;
+                        found
+                    })
+                });
+                if same.is_none() {
+                    far = None;
+                }
+                seen.push(Swept {
+                    bounds,
+                    owner: head.owner_id,
+                    same,
+                });
+            }
+        }
+        let next = |one: usize, two: usize| {
+            matches!(
+                (seen[one].same, seen[two].same),
+                (Some((was, _)), Some((now, _))) if was + 1 == now
+            )
+        };
+        for (index, each) in seen.iter().enumerate() {
+            let tile = first + index;
+            let between = index > 0
+                && index + 1 < seen.len()
+                && next(index - 1, index)
+                && next(index, index + 1);
+            let held = |(_, other): &(usize, Bounds)| {
+                cast.iter()
+                    .any(|bounds| bounds.start <= other.start && other.end <= bounds.end)
+            };
+            match each.same.filter(|same| between && held(same)) {
+                Some((far, other)) => {
+                    let (now, before, after) = if fresh {
+                        (tile, other, each.bounds)
+                    } else {
+                        (far, each.bounds, other)
+                    };
+                    self.swept.push((now, each.owner, before, after));
+                }
+                None => {
+                    if let Some((was, now)) = self.other(fresh, tile) {
+                        self.pair(was, now);
+                    }
+                }
+            }
+        }
+    }
+
     /// The tiles that read otherwise through the tile at `tile`, which
     /// changed: those of each container it is in, when a tile next to it
     /// tells that the container is another, and an identifier line after
@@ -1016,10 +1168,18 @@ impl Finder<'_> {
                 continue;
             }
             self.held.insert((fresh, bounds.start, bounds.end));
-            for each in first..=last {
-                if let Some((was, now)) = self.other(fresh, each) {
-                    self.pair(was, now);
+            let cast: Vec<Bounds> = [tile, first, close]
+                .into_iter()
+                .filter_map(|each| self.recast(fresh, each, bounds))
+                .collect();
+            if cast.is_empty() {
+                for each in first..=last {
+                    if let Some((was, now)) = self.other(fresh, each) {
+                        self.pair(was, now);
+                    }
                 }
+            } else {
+                self.sweep(fresh, (first, last), &cast);
             }
         }
         if self.half(fresh).names(tile + 1) {
@@ -1051,6 +1211,7 @@ fn altered_tiles(
         held: BTreeSet::new(),
         hit_was: BTreeSet::new(),
         hit_now: BTreeSet::new(),
+        swept: Vec::new(),
         out: BTreeMap::new(),
     };
     // The tiles that the pieces the transaction tells of are of.
@@ -1108,7 +1269,36 @@ fn altered_tiles(
             finder.reach(true, tile);
         }
     }
-    finder.out.into_values().collect()
+    // A tile that was swept and not looked at reads otherwise by the
+    // fields of a container alone. The tiles are listed in their order,
+    // as those that were looked at are.
+    let Finder {
+        now,
+        mut swept,
+        out,
+        ..
+    } = finder;
+    swept.retain(|(tile, ..)| !now.contains(tile));
+    // Each side swept its tiles in order: the two runs are merged.
+    swept.sort_by_key(|(tile, ..)| *tile);
+    swept.dedup_by_key(|(tile, ..)| *tile);
+    let mut rest = swept.into_iter().peekable();
+    let mut tiles = Vec::with_capacity(out.len() + rest.len());
+    let whole = |(_, owner, before, after): (usize, OwnerId, Bounds, Bounds)| TileDelta {
+        owner,
+        before: Some(before),
+        after: Some(after),
+        touched: Some(after),
+        causes: Causes::default().with(Cause::Container),
+    };
+    for ((at, here, _), delta) in out {
+        while let Some(each) = rest.next_if(|(_, _, _, after)| (after.start, true) < (at, here)) {
+            tiles.push(whole(each));
+        }
+        tiles.push(delta);
+    }
+    tiles.extend(rest.map(whole));
+    tiles
 }
 
 /// The transaction itself: the new state, and what was read again.
@@ -6542,10 +6732,13 @@ fn run_inline_host(
     counters.failed_probe_bytes += failed_bytes;
     counters.ref_lookups += lookups;
 
+    let named = named(&sub_events, env.tile_bytes, &brackets.ids, halves.1);
+
     Arc::new(InlineData {
         sub_events,
         custom_tokens,
         probed_defs,
+        named,
         ends,
         stops,
         bars: bars.to_vec(),
@@ -6561,6 +6754,63 @@ fn run_inline_host(
         halves,
         brackets,
     })
+}
+
+/// The definitions that the links and the images of `events` are of: each
+/// whose node holds the label of one, and no resource. A node that ends in
+/// the text of another piece (the last `left` events exit such) is told by
+/// that piece, and the label of one that starts in the text of another is
+/// in `ids`, by where it ends.
+fn named(events: &[Event], bytes: &[u8], ids: &[(usize, String)], left: usize) -> Vec<DefKey> {
+    let mut out: Vec<DefKey> = Vec::new();
+    // Each node that is open: whether it has a resource, and the events
+    // that the text of its label and that of its reference are between.
+    let mut open: Vec<(bool, [Option<Bounds>; 2])> = Vec::new();
+    let mut texts: Vec<usize> = Vec::new();
+    let whole = events.len() - left;
+    for (index, event) in events.iter().enumerate() {
+        let node = matches!(event.name, Name::Link | Name::Image);
+        let text = match event.name {
+            Name::LabelText => Some(0),
+            Name::ReferenceText => Some(1),
+            _ => None,
+        };
+        match (&event.kind, text) {
+            (EventKind::Enter, _) if node => open.push((false, [None, None])),
+            (EventKind::Enter, _) if event.name == Name::Resource => {
+                if let Some(top) = open.last_mut() {
+                    top.0 = true;
+                }
+            }
+            (EventKind::Enter, Some(_)) => texts.push(index),
+            (EventKind::Exit, Some(sort)) => {
+                if let (Some(from), Some(top)) = (texts.pop(), open.last_mut()) {
+                    top.1[sort] = Some(Bounds::new(from, index));
+                }
+            }
+            (EventKind::Exit, _) if node => {
+                let Some((false, [text, reference])) = open.pop() else {
+                    continue;
+                };
+                let Some(held) = reference.or(text).filter(|_| index < whole) else {
+                    continue;
+                };
+                let (from, to) = (held.start, held.end);
+                let end = events[to].point.index;
+                let told = ids.iter().find(|(at, _)| *at == end);
+                let id = told.map_or_else(
+                    || normalize_label(&label(bytes, events, from, to)),
+                    |(_, id)| id.clone(),
+                );
+                let name = DefKey::LinkRef(id);
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn resolve_nested_links(

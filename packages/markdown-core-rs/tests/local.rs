@@ -446,6 +446,52 @@ fn referred(diff: &EditDiff) -> usize {
         .count()
 }
 
+/// A label that a host asks for and makes no link of is in no node of the
+/// host: a definition of it that comes, is another, or goes lists the tile
+/// of the definition and no tile of a host (`commit` holds each diff
+/// against a fresh parse, and the tiles that it names for the reference).
+#[test]
+fn a_label_that_makes_no_link_lists_no_host() {
+    let profile = DialectProfile::core();
+    for (host, define, other) in [
+        (
+            "See [^n](https://example.com) here.\n\n",
+            "[^n]: note\n",
+            "[^n]: other\n",
+        ),
+        ("See [a][b] here.\n\n", "[a]: /one\n", "[a]: /two\n"),
+    ] {
+        let source = format!("{host}Tail.\n\n");
+        let mut session = Session::open(&source, profile.clone()).expect("expected a session");
+        let at = source.len();
+        let came = commit(&mut session, &profile, &[Edit::insert(at, define)]);
+        assert_eq!(referred(&came), 0, "{host:?}: {:?}", came.tiles);
+        let turned = commit(
+            &mut session,
+            &profile,
+            &[Edit::replace(at, at + define.len(), other)],
+        );
+        assert_eq!(referred(&turned), 0, "{host:?}: {:?}", turned.tiles);
+        let went = commit(
+            &mut session,
+            &profile,
+            &[Edit::delete(at, at + other.len())],
+        );
+        assert_eq!(referred(&went), 0, "{host:?}: {:?}", went.tiles);
+        assert_eq!(session.snapshot().text(), source, "{host:?}");
+    }
+    // A citation with a label after it is a link of that label where it
+    // is defined: the host is listed for what it reads then.
+    let source = "See @a [foo] here.\n\nTail.\n\n";
+    let mut session = Session::open(source, profile.clone()).expect("expected a session");
+    for edit in [
+        Edit::insert(source.len(), "[foo]: /one\n"),
+        Edit::delete(source.len(), source.len() + 12),
+    ] {
+        commit(&mut session, &profile, &[edit]);
+    }
+}
+
 /// A4.1: a definition added, shadowed, relabelled (case, inner space) and
 /// removed inside each container, with its two hosts outside: each
 /// transaction that makes the label lead elsewhere lists both hosts with

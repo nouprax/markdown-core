@@ -304,16 +304,29 @@ pub enum Cause { Text, Structure, Reference, Container }
 - `Structure`: the tile's own contribution (`nodes`, `piece`, `opener` or
   `tile_tokens`) changed after shifting untouched coordinates by `text_edits`
   (implies a relayout; includes literal edits inside a `Text` or `LeafPiece`).
-- `Reference`: a probed definition's presence (`None <-> Some`, which also
-  sets `Structure`) or winning target value (`Some(a) -> Some(b)`, where
-  `nodes` and `tile_tokens` stay identical because `Kind::Link` stores
-  `Destination::Reference`, so `Reference` appears without `Structure`)
-  changed for one of its hosts.
+- `Reference`: the definition that a link or an image of the tile names,
+  before or now, is another: a node that holds `Destination::Reference` of
+  its label. Its presence changed (`None <-> Some`, which also sets
+  `Structure`) or its winning target value did (`Some(a) -> Some(b)`, where
+  `nodes` and `tile_tokens` stay identical, so `Reference` appears without
+  `Structure`). A label that a host asked for and made no such node of
+  (`[^n](url)`, the `a` of `[a][b]`) has the host read again and lists
+  nothing: the test oracle names the tiles by their nodes, with no
+  exemption.
 - `Container`: an inherited `NodeHead` field in `tile_nodes(...).path`
   changed (a field of `shell` but its `span`, `slot`, `offset` or `closed`—including list `tight`,
   table `columns`, fence `closed`, opener attributes, or a standalone `#id#`
   block identifier attaching to or detaching from an enclosing `List`,
   `Callout` or `Table`), without the tile's own bytes changing.
+
+A change of a field of a container lists each tile of the container, so
+that diff is as long as the container. The tiles that are as they were,
+between two that are, are walked once beside those of the other side and
+listed with no read of what is around them (`Finder::sweep`): the gate holds
+such an edit to the limit of each other, but for a fixed cost of each tile
+that it lists more at the larger size (`PER_TILE`). Where an edit parts a
+container in two, the tiles of the part whose fields are as they were are
+each looked at with what is around them still.
 
 `touched` is inside `after` and is read alone (`tile_nodes_in(tile, touched)`
 returns exactly it). What the tile holds before it and after it has the bytes

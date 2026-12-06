@@ -62,9 +62,19 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
         .tile_tokens_in(tile, part)
         .expect("expected a part");
     let mut sum = nodes.nodes.len() + nodes.path.len() + tokens.len();
+    // The containers of the tile: a part has the nodes of its tile that
+    // it is cut in after them.
+    for depth in 0.. {
+        let Some(bounds) = snapshot.container_bounds(tile, depth) else {
+            break;
+        };
+        sum += bounds.end - bounds.start;
+    }
     if let Some((far, _)) = snapshot.partner_of(tile, black_box(token)) {
         sum += far;
     }
+    let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
+    sum += snapshot.tile_index_of(owner).expect("expected a tile");
     black_box(sum)
 }
 
@@ -283,7 +293,8 @@ fn main() {
                     black_box(&mut session),
                     black_box(std::slice::from_ref(&edit)),
                 );
-                // What a listed shape is held to: the cost of one tile.
+                // How much tiles the edit lists: what a listed shape is
+                // given for.
                 println!("{}", out.1.tiles.len());
                 drop(black_box(out));
             }

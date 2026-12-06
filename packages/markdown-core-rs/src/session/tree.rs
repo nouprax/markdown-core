@@ -379,6 +379,9 @@ pub struct InlineData {
     pub(crate) custom_tokens: Vec<(usize, usize, String, bool)>,
     /// All normalized `DefKey`s probed (both hits and misses) while resolving this host.
     pub probed_defs: Vec<DefKey>,
+    /// The definitions that a link or an image of this host is of: each
+    /// whose node holds the label of one.
+    pub(crate) named: Vec<DefKey>,
     /// The loose ends of the text of this host.
     pub(crate) ends: SpanEnds,
     /// Where each outermost construct starts that a scan stopped in at

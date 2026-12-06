@@ -271,20 +271,10 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
         }
         let found = listed.get(&owner);
         if causes.is_empty() && !refers {
-            // A host asks for each label it reads in brackets, and what it
-            // asked for is not in its nodes where the answer made no link
-            // (`[a][b]` asks for `a` and makes nothing of it; a footnote
-            // label is asked for as one). Which labels a tile asked for is
-            // not read from outside, so a tile that holds a label may be
-            // listed for the reference, and for that alone.
-            let asked = found.is_some_and(|tile| tile.causes.bits() == 4)
-                && now.is_some_and(|bounds| {
-                    let text = &source[bounds.start..bounds.end];
-                    text.find('[')
-                        .is_some_and(|from| text[from..].contains(']'))
-                });
+            // What a host asked for and made no link of (`[a][b]` asks for
+            // `a`, a footnote label is asked for as one) lists no tile.
             assert!(
-                found.is_none() || asked,
+                found.is_none(),
                 "tile {index} is as it was, and listed as {found:?}, in {source:?}"
             );
             continue;
@@ -303,14 +293,13 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
                 "{cause:?} of tile {index} ({found:?}) in {source:?}"
             );
         }
-        // A definition that came or went shows here in a link that names
-        // it, before or now. What a host probed and did not find is not
-        // in its nodes: where the tile reads as another, it is not asked
-        // of here.
-        let hidden = found.causes.has(Cause::Text) || found.causes.has(Cause::Structure);
-        assert!(
-            found.causes.has(Cause::Reference) == refers || (hidden && !refers),
-            "Reference of tile {index} ({found:?}, expected {refers}) in {source:?}"
+        // A definition that came or went, or is another, shows here in a
+        // link or an image that names it, before or now, and in no other
+        // tile.
+        assert_eq!(
+            found.causes.has(Cause::Reference),
+            refers,
+            "Reference of tile {index} ({found:?}) in {source:?}"
         );
     }
     // A tile that is read again as it was keeps its owner. Another profile
