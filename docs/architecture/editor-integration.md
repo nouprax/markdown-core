@@ -941,9 +941,10 @@ middle and end, and inside the deepest container.
   (`long-line` and `long-line-{pipes,heading,atx,cell,title,emphasis,runs}`),
   which is edited at 16 places from its start to its end. One edit is exempt:
   `wide-table@start`, in the first tile of a head row, which counts the pipes
-  of the head row and of the delimiter row; and the `flip:` form of a long
-  line, a mark that turns what is after it into raw text, is measured and
-  reported (see §9, risk 1).
+  of the head row and of the delimiter row (see §9, risk 1). The `flip:`
+  form of a long line, a mark that turns what is after it into raw text, is
+  gated as each other shape is: the pieces between the two marks are kept
+  as they were read, and are told by the summaries that raw text holds them.
 
 ### 7.5 R4 non-local
 
@@ -1041,7 +1042,7 @@ Each phase ends with its criteria green, plus A0.*, and is one PR.
 Phase 2 also adds the `long-paragraph` and `wide-table` shapes to
 `examples/sublinear.rs`, and the shapes of one long line (`long-line` and
 `long-line-{pipes,heading,atx,cell,title,emphasis,runs}`); each is gated by
-A3.4, but for `wide-table@start` and the `flip:` forms (risk 1).
+A3.4, but for `wide-table@start` (risk 1).
 
 ## 9. Risks and open items
 
@@ -1049,18 +1050,19 @@ A3.4, but for `wide-table@start` and the `flip:` forms (risk 1).
    piece at a time (§4.3), so a keystroke in a line of 100 KB costs the
    pieces around it: `long-line` and each shape like it pass A3.4. What
    remains are costs of what the text is, and not of its length alone:
-   - Lines that an inline construct could span are read as one
-     (`incremental-engine.md` §3.3). Ties are over all pairs of lines, so a
-     stray opener and a far closer of its sort unite everything between
-     them, and a construct that the end of its line stops (a half-typed link
-     destination or title, an HTML tag) is tied to the last line that shows a
-     byte that could close it, whether or not that byte does. Brackets,
-     labels and groups of citations tie no lines: what they are is asked of
-     the text (`CiteScan`).
+   - A construct that the end of its piece stops (a half-typed link
+     destination or title, an HTML tag, attributes, a formula) is asked of
+     the text after it: the piece is read with the pieces after it on a
+     view of the text, as much of them as the construct goes on, and no
+     piece is changed where it does not form. Where it forms, and is no raw
+     text, the pieces that it is in are read as one, from its first to its
+     last: that extent is told by the text alone. Brackets, labels and
+     groups of citations unite no pieces: what they are is asked of the
+     text (`CiteScan`).
    - A mark that opens raw text, written before a mark that closes it, turns
-     what is between the two into raw text, and each piece of that is read as
-     such (`flip:long-line` and each shape like it, which the gate measures
-     and reports as `open`).
+     what is between the two into raw text. The pieces between are kept as
+     they were read, and the summaries tell that raw text holds them
+     (`flip:long-line` and each shape like it pass A3.4).
    - A word is in one piece however long it is, and so is each of these,
      which is cut in no line: the term of a definition, the label of a
      directive, a link reference definition, a block identifier line, the

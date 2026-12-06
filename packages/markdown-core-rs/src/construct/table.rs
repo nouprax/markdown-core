@@ -234,7 +234,7 @@ use crate::parser::ParseState;
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::{ContainerState, Definitions, FlowState, RowSort, Tokenizer};
+use crate::tokenizer::{Ask, ContainerState, Definitions, FlowState, RowSort, Tokenizer};
 use crate::util::{constant::TAB_SIZE, skip::opt_back as skip_opt_back};
 
 /// Bytes this construct can start at.
@@ -301,29 +301,6 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 /// line that is no head row is told so from where it starts, however long
 /// it is.
 fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
-    let text = tokenizer.parse_state;
-    let index = tokenizer.point.index;
-    let len = text.end();
-    let eol = text.line_end(index);
-    // The line ending tells that the row ended.
-    tokenizer.note_far((eol + 1).min(len));
-    // A line that the text ends in has no delimiter row after it.
-    if eol >= len {
-        return None;
-    }
-    // A row that goes on with content takes any indentation.
-    let (_, columns) = indent(text, &tokenizer.point, eol);
-    if !tokenizer.interrupt && columns >= TAB_SIZE {
-        return None;
-    }
-    let cells = text.row(index, eol).cells()?;
-    let next =
-        eol + 1 + usize::from(text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n'));
-    if next >= len {
-        return None;
-    }
-    let end = text.line_end(next);
-    tokenizer.note_far((end + 1).min(len));
     // A lax line that goes on with content is in each container that is
     // open, as that content is; one that does not closes those it does not
     // continue.
@@ -332,18 +309,64 @@ fn head(tokenizer: &mut Tokenizer) -> Option<usize> {
     } else {
         &tokenizer.ahead.stack[..tokenizer.ahead.count]
     };
+    let (point, interrupt) = (&tokenizer.point, tokenizer.interrupt);
+    let (cells, far) = head_at(tokenizer.parse_state, point, interrupt, stack);
+    let ask = Ask::Head {
+        point: point.clone(),
+        interrupt,
+        stack: stack.to_vec(),
+        cells,
+        far,
+    };
+    tokenizer.ask(ask);
+    cells
+}
+
+/// The cells of the head row that the line at `point` of `text` is, in
+/// the containers `stack`, when it is one ([`head`]), and how far the
+/// text was asked: `interrupt` tells that the line could go on with
+/// content.
+pub fn head_at(
+    text: &ParseState,
+    point: &Point,
+    interrupt: bool,
+    stack: &[ContainerState],
+) -> (Option<usize>, usize) {
+    let index = point.index;
+    let len = text.end();
+    let eol = text.line_end(index);
+    // The line ending tells that the row ended.
+    let far = (eol + 1).min(len);
+    // A line that the text ends in has no delimiter row after it.
+    if eol >= len {
+        return (None, far);
+    }
+    // A row that goes on with content takes any indentation.
+    let (_, columns) = indent(text, point, eol);
+    if !interrupt && columns >= TAB_SIZE {
+        return (None, far);
+    }
+    let Some(cells) = text.row(index, eol).cells() else {
+        return (None, far);
+    };
+    let next =
+        eol + 1 + usize::from(text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n'));
+    if next >= len {
+        return (None, far);
+    }
+    let end = text.line_end(next);
+    let far = (end + 1).min(len);
     let start = Point {
-        line: tokenizer.point.line + 1,
+        line: point.line + 1,
         column: 1,
         index: next,
         vs: 0,
     };
-    let from = flow_start(text, &start, stack, end)?;
-    let (_, columns) = indent(text, &from, end);
-    if columns >= TAB_SIZE || text.row(from.index, end).rule_cells() != Some(cells) {
-        return None;
-    }
-    Some(cells)
+    let rule = flow_start(text, &start, stack, end).is_some_and(|from| {
+        let (_, columns) = indent(text, &from, end);
+        columns < TAB_SIZE && text.row(from.index, end).rule_cells() == Some(cells)
+    });
+    (rule.then_some(cells), far)
 }
 
 /// Where the flow of the line at `start` starts, which ends at `end`, when
@@ -477,11 +500,17 @@ fn body_start(tokenizer: &mut Tokenizer) -> State {
 /// Whether the line from here is a pipe alone between spaces and tabs: a
 /// row of no cells, which is no row (as cmark-gfm reads it).
 fn celless(tokenizer: &mut Tokenizer) -> bool {
-    let text = tokenizer.parse_state;
     let index = tokenizer.point.index;
+    let (bare, far) = bare_at(tokenizer.parse_state, index);
+    tokenizer.ask(Ask::Bare { index, bare, far });
+    bare
+}
+
+/// Whether the line of `text` from `index` on is a row of no cells
+/// ([`celless`]), and how far the text was asked.
+pub fn bare_at(text: &ParseState, index: usize) -> (bool, usize) {
     let eol = text.line_end(index);
-    tokenizer.note_far((eol + 1).min(text.end()));
-    text.row(index, eol).celless()
+    (text.row(index, eol).celless(), (eol + 1).min(text.end()))
 }
 
 /// Where a tile starts in a row of a table that is open, after a pipe of

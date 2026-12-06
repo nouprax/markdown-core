@@ -1001,7 +1001,16 @@ fn resource_open(tokenizer: &mut Tokenizer) -> State {
 ///          ^
 /// ```
 fn resource_destination_after(tokenizer: &mut Tokenizer) -> State {
-    if matches!(tokenizer.current, Some(b'\t' | b'\n' | b' ')) {
+    // A destination that the end of the input stopped scans for what
+    // ends it: it reads each other byte as it is.
+    let raw = tokenizer
+        .events
+        .len()
+        .checked_sub(2)
+        .is_some_and(|at| tokenizer.events[at].name == Name::ResourceDestinationRaw);
+    if tokenizer.current.is_none() && raw {
+        tokenizer.exhaust_in(SpanEnds::DEST)
+    } else if matches!(tokenizer.current, Some(b'\t' | b'\n' | b' ')) {
         tokenizer.attempt(
             State::Next(StateName::LabelEnd(Step::ResourceBetween)),
             State::Next(StateName::LabelEnd(Step::ResourceEnd)),

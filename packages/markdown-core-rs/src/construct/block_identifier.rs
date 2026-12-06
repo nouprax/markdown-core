@@ -39,7 +39,7 @@ use crate::construct::{definition_term, table};
 use crate::event::{Content, Event, Kind, Link, Name, Point};
 use crate::session::profile::Feature;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Ask, Tokenizer};
 use crate::util::{constant::TAB_SIZE, slice::advance};
 
 /// Bytes an identifier line can start at.
@@ -317,8 +317,13 @@ pub fn restore(tokenizer: &mut Tokenizer, enter: usize, exit: usize) {
 fn start(tokenizer: &mut Tokenizer) -> State {
     // A line in a paragraph is the paragraph’s, one after a table row the
     // table’s, and one a body marker is near may be a term.
-    let (near, _, reach) = definition_term::near(tokenizer.parse_state, tokenizer.point.index);
-    tokenizer.note_far(reach);
+    let index = tokenizer.point.index;
+    let (near, _, reach) = definition_term::near(tokenizer.parse_state, index);
+    tokenizer.ask(Ask::Near {
+        index,
+        near,
+        far: reach,
+    });
     if tokenizer.interrupt || table::open(tokenizer) || near {
         return State::Nok;
     }

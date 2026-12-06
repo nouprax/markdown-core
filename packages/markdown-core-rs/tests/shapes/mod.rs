@@ -381,27 +381,6 @@ fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
     (doc, Edit::replace(pos, pos + 5, "XXXXX"))
 }
 
-/// Edits that cost the size of what they turn into another construct: a
-/// mark that opens raw text, written in one long line before a mark that
-/// closes it, turns what is between the two into raw text, and each tile
-/// of that is read as such (`docs/architecture/editor-integration.md` §9,
-/// risk 1). The gate reports them and does not fail on them.
-pub const OPEN: &[&str] = &[
-    "flip:long-line",
-    "flip:long-line-pipes",
-    "flip:long-line-heading",
-    "flip:long-line-atx",
-    "flip:long-line-cell",
-    "flip:long-line-title",
-    "flip:long-line-emphasis",
-    "flip:long-line-runs",
-    "flip:long-solid",
-    "flip:long-solid-word",
-    "flip:long-solid-wide",
-    "flip:long-solid-code",
-    "flip:long-solid-cell",
-];
-
 /// Shapes whose one edit is not in the text of a block: they are edited
 /// where they say alone, not at the start and the end too.
 pub const FIXED: &[&str] = &[

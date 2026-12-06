@@ -404,9 +404,31 @@ impl Reader<'_> {
         let mut list: Vec<Leaf> = vec![];
         let (before, _) = self.tree.before(pieces.start)?;
         let mut units = Units::within(before.spans.opens);
-        for rec in self.tree.records(pieces.start).take(pieces.len()) {
+        // Raw text that is open where a piece starts holds lines of it as
+        // they are written: the piece that opened it tells what it is.
+        let mut raw = before.open;
+        let mut opener: Option<&TileRecord> = None;
+        for (index, rec) in self
+            .tree
+            .records(pieces.start)
+            .take(pieces.len())
+            .enumerate()
+        {
             let seam = list.len();
-            rec.leaves(base, &mut units, &mut list);
+            if raw && opener.is_none() && rec.veiled().is_some() {
+                opener = self
+                    .raw_opener(pieces.start + index)
+                    .and_then(|at| self.tree.tile_at(at))
+                    .map(|(_, rec)| &**rec);
+            }
+            rec.leaves(base, opener.filter(|_| raw), &mut units, &mut list);
+            let seen = rec.stats().seen(raw);
+            raw = seen.open;
+            if seen.shared.opens > 0 {
+                opener = Some(&**rec);
+            } else if !raw {
+                opener = None;
+            }
             base += rec.tile_bytes;
             if seam == 0 || seam == list.len() {
                 continue;
@@ -804,7 +826,7 @@ impl Reader<'_> {
     /// with the pieces of the document read as one: `before` sums up the
     /// pieces before it.
     fn tokens_to(before: &TileStats, rec: &TileRecord) -> usize {
-        let own = rec.stats().tokens;
+        let own = rec.stats().seen(before.open).tokens;
         before.tokens.count - usize::from(before.tokens.fuses(own))
     }
 

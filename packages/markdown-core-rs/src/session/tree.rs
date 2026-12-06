@@ -13,10 +13,12 @@ use crate::construct::attention::{Lot, Pair};
 use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
-use crate::session::scope::{Balance, BodyRun, Seal, TileStats, TokenRun, Width};
+use crate::session::scope::{Balance, BodyRun, Seal, Side, TileStats, TokenRun, Width};
 use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
+use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Brackets, Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
+use crate::to_ast::raw_held;
+use crate::tokenizer::{Ask, Brackets, Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -308,11 +310,14 @@ pub enum LeafLines {
     /// are one, a bracket of citations that goes on through the lines:
     /// they hold citations of it, and none of its ends. `shared` tells
     /// whether raw text that the pieces before left open ends here, and
-    /// whether raw text that starts here is left open.
+    /// whether raw text that starts here is left open. `bare` is what the
+    /// lines show where raw text that is open before them holds them as
+    /// they are written.
     Text {
         lead: bool,
         tail: bool,
         ends: SpanEnds,
+        bare: u64,
         spans: Balance,
         shared: Balance,
         width: Width,
@@ -392,9 +397,8 @@ pub struct InlineData {
     /// read without, and those that it leaves as they were read.
     pub(crate) bars: Vec<(usize, u64)>,
     pub(crate) kept: Vec<usize>,
-    /// How much tiles after the first that shows what a scan is for were
-    /// read to tell so.
-    pub(crate) follows: usize,
+    /// How much of the text after the tile was read to tell so.
+    pub(crate) follows: Asked,
     /// What the text starts in and what it ends in, and where the raw
     /// text starts that goes on from the text before, and that goes on in
     /// the text after.
@@ -421,6 +425,16 @@ pub struct InlineData {
     /// another piece opened, and how much at its end exit nodes that a
     /// run of another piece closes.
     pub(crate) halves: (usize, usize),
+    /// What the bytes of the text show, whatever they are read as.
+    pub(crate) bare: u64,
+    /// What raw text that is open before the text, and that it closes
+    /// none of, holds of it ([`LexMode::held`]): each part, and what it
+    /// is.
+    pub(crate) veil: Vec<(Bounds, Name)>,
+    /// A number for what raw text holds of the bytes of the text as they
+    /// are written, between the line endings: raw text that holds them so
+    /// reads other bytes as other text.
+    pub(crate) written: u64,
 }
 
 /// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
@@ -443,6 +457,12 @@ pub struct TileRecord {
     pub tile_bytes: usize,
     /// Furthest lookahead byte offset past `tile_bytes` inspected when parsing this tile.
     pub read_ahead_bytes: usize,
+    /// As much of that as the tile read each byte of: what it read
+    /// further is what it asked of the text (`asks`).
+    pub firm_ahead_bytes: usize,
+    /// What the tile asked of the text past what it read, and what the
+    /// text told: the tile is read again where it tells otherwise.
+    pub asks: Vec<Ask>,
     pub entry_state: CheckpointState,
     pub exit_state: CheckpointState,
     /// Open containers at the end of this tile's lines right before cut-exit trimming.
@@ -477,18 +497,31 @@ impl TileRecord {
 
     /// Whether a tile ends where the piece does: at the end of a line,
     /// and in no raw text that goes on, which is one node with what the
-    /// piece after holds of it.
+    /// piece after holds of it. `raw` tells that raw text is open where
+    /// the piece starts.
     #[must_use]
-    pub fn ends_tile(&self) -> bool {
-        self.exit_state.ends_tile()
-            && !self.rel_items.iter().any(|item| {
-                matches!(
-                    item,
-                    TileItem::Node(TileNode::Leaf {
-                        lines: LeafLines::Text { tail: true, .. },
-                        ..
-                    })
-                )
+    pub fn ends_tile(&self, raw: bool) -> bool {
+        self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
+    }
+
+    /// The lines of a paragraph that the piece starts with, when raw text
+    /// that is open where it starts holds them as they are written: they
+    /// go on from the lines before, and were read as text. Which item they
+    /// are, and the paragraph of them.
+    #[must_use]
+    pub(crate) fn veiled(&self) -> Option<(usize, &Node)> {
+        self.rel_items
+            .iter()
+            .enumerate()
+            .find(|(_, item)| !matches!(item, TileItem::ItemStep { .. }))
+            .and_then(|(index, item)| match item {
+                TileItem::Node(TileNode::Leaf {
+                    node,
+                    resumed: true,
+                    lines: LeafLines::Text { lead: false, .. },
+                    ..
+                }) => Some((index, node)),
+                _ => None,
             })
     }
 
@@ -499,15 +532,113 @@ impl TileRecord {
     /// containers.
     #[must_use]
     pub(crate) fn mark(&self) -> u64 {
-        own_mark(self)
+        own_mark(self, None)
+    }
+
+    /// That number where raw text that is open where the piece starts
+    /// holds its first lines as they are written ([`TileRecord::veiled`]):
+    /// what those lines read as in text is not of it.
+    #[must_use]
+    pub(crate) fn veil_mark(&self) -> Option<u64> {
+        let (item, _) = self.veiled()?;
+        Some(own_mark(self, Some(item)))
     }
 
     /// The leaf events of the tile, which starts at `base`: those of its
     /// block and of each region of text in it, in source order.
     /// They go to `list`, after the leaves of the pieces before this one
     /// in its tile, which hold the constructs that `units` tells of.
-    pub(crate) fn leaves(&self, base: usize, units: &mut Units, list: &mut Vec<Leaf>) {
+    /// `opener` is the piece that opened the raw text which is open where
+    /// this one starts, when some is: lines that it holds as written have
+    /// what it holds of them ([`TileRecord::veiled`]).
+    pub(crate) fn leaves(
+        &self,
+        base: usize,
+        opener: Option<&TileRecord>,
+        units: &mut Units,
+        list: &mut Vec<Leaf>,
+    ) {
+        self.leaves_in(base, opener.and_then(TileRecord::raw_tail), units, list);
+    }
+
+    /// What raw text that `opener` opened, and that is open where the
+    /// piece starts, holds of the lines the piece starts with, as they
+    /// are written in `text`: the piece starts at `base`. What the piece
+    /// holds of the node of that raw text, from the start of the piece.
+    pub(crate) fn veil(&self, opener: &TileRecord, base: usize, text: &TextStore) -> Option<Node> {
+        let (_, lines) = self.veiled()?;
+        let mode = opener.raw_tail()?;
+        // The node of the raw text: the last of the text of `opener`, in
+        // each node that the text leaves open.
+        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = opener.rel_items.last() else {
+            return None;
+        };
+        let mut shell = match &node.kind {
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content }
+            | Kind::Callout {
+                title: Some(content),
+                ..
+            } => content.last()?,
+            _ => return None,
+        };
+        while !matches!(
+            shell.kind,
+            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
+        ) {
+            shell = shell.inner()?.last()?;
+        }
+        let parts: Vec<(Bounds, Option<String>)> = self
+            .hosts
+            .iter()
+            .filter(|host| hosted(lines, host))
+            .flat_map(|host| &host.data.veil)
+            .filter(|(_, name)| *name != Name::SpaceOrTab)
+            .map(|(bounds, name)| {
+                let held = (*name == Name::Data)
+                    .then(|| text.slice_str(Bounds::new(base + bounds.start, base + bounds.end)));
+                (*bounds, held)
+            })
+            .collect();
+        let cell = matches!(lines.kind, Kind::TableCell { .. });
+        let kind = raw_held(
+            &shell.kind,
+            (mode, cell),
+            parts.iter().map(|(_, held)| held.as_deref()),
+        )?;
+        let span = Bounds::new(
+            self.hosts
+                .iter()
+                .find(|host| hosted(lines, host))
+                .and_then(|host| host.data.veil.first())
+                .map_or(lines.span.start, |(bounds, _)| bounds.start),
+            parts
+                .last()
+                .map_or(lines.span.end, |(bounds, _)| bounds.end),
+        );
+        Some(Node::new(kind, span))
+    }
+
+    /// What the text of the piece ends in, where that is raw text.
+    fn raw_tail(&self) -> Option<LexMode> {
+        self.hosts
+            .last()
+            .map(|host| host.data.lex.1)
+            .filter(|mode| *mode != LexMode::Text)
+    }
+
+    /// [`TileRecord::leaves`], in raw text of the sort `veil` where some
+    /// is open.
+    fn leaves_in(
+        &self,
+        base: usize,
+        veil: Option<LexMode>,
+        units: &mut Units,
+        list: &mut Vec<Leaf>,
+    ) {
         let from = list.len();
+        let veiled = veil.and_then(|mode| Some((mode, self.veiled()?.1)));
         let raw = |state: &CheckpointState| {
             state.pos == LinePos::MidLine && matches!(state.flow, FlowState::Raw(_))
         };
@@ -520,6 +651,32 @@ impl TileRecord {
             list,
         );
         for host in &self.hosts {
+            if let Some((mode, _)) = veiled.filter(|(_, node)| hosted(node, host)) {
+                // One raw text holds them, which goes on from the piece
+                // before, or from before the stretch.
+                let unit = if let Some(open) = units.span {
+                    open
+                } else {
+                    let unit = units.next();
+                    units.lead = Some(unit);
+                    units.span = Some(unit);
+                    unit
+                };
+                list.extend(host.data.veil.iter().map(|(bounds, name)| Leaf {
+                    bounds: Bounds::new(base + bounds.start, base + bounds.end),
+                    name: if *name == Name::Data {
+                        mode.data()
+                    } else {
+                        *name
+                    },
+                    unit,
+                    loose: true,
+                    block: false,
+                    fence: false,
+                    frames: 0,
+                }));
+                continue;
+            }
             leaves(
                 base,
                 (&host.data.sub_events, Some(host.data.halves)),
@@ -530,13 +687,27 @@ impl TileRecord {
             );
         }
         list[from..].sort_by_key(|leaf| leaf.bounds.start);
+        // Text of a region that goes on with text of its sort is one
+        // leaf, as it is where a piece is cut between the two.
+        let mut kept = from;
+        for next in from + 1..list.len() {
+            if !list[kept].block && list[kept].meets(&list[next]) {
+                list[kept].bounds.end = list[next].bounds.end;
+            } else {
+                kept += 1;
+                list.swap(kept, next);
+            }
+        }
+        list.truncate((kept + 1).max(from).min(list.len()));
     }
 
-    /// How much tokens the tile has: one for each of its leaves.
-    fn tokens(&self) -> TokenRun {
+    /// How much tokens the tile has: one for each of its leaves. `veil`
+    /// tells that raw text is open where it starts.
+    fn tokens(&self, veil: bool) -> TokenRun {
         let mut list = vec![];
-        self.leaves(0, &mut Units::default(), &mut list);
-        let side = |leaf: &Leaf| (leaf.loose && leaf.plain()).then_some((leaf.name, leaf.block));
+        let veil = veil.then_some(LexMode::Comment);
+        self.leaves_in(0, veil, &mut Units::default(), &mut list);
+        let side = |leaf: &Leaf| (leaf.loose && leaf.plain()).then(|| leaf.side());
         TokenRun::of(
             list.len(),
             list.first().and_then(side),
@@ -550,14 +721,17 @@ impl TileRecord {
         pieces(self.entry_state.depth(), &self.rel_items)
     }
 
-    /// The summary of the end of the tile, with no item.
+    /// The summary of the end of the tile, with no item: `raw` tells
+    /// that raw text is open where the tile starts.
     #[must_use]
-    pub(crate) fn tail(&self) -> TileStats {
+    pub(crate) fn tail(&self, raw: bool) -> TileStats {
+        let seen = self.cached_stats.seen(raw);
         TileStats::end(
-            (self.tile_bytes, self.ends_tile()),
+            (self.tile_bytes, self.exit_state.ends_tile() && !seen.open),
             self.cached_stats.max_reach,
             self.tail_blank_quotes,
-            (self.cached_stats.seal, self.cached_stats.tokens),
+            (seen.seal, seen.tokens),
+            seen.open,
         )
     }
 
@@ -567,6 +741,27 @@ impl TileRecord {
     pub(crate) fn summed(mut self) -> Self {
         self.cached_stats = TileStats::of_tile(&self);
         self
+    }
+}
+
+/// How much of the text after a tile what its lines were asked of that
+/// text read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Asked {
+    /// The tiles after the first one that was read with the tile.
+    pub tiles: usize,
+    /// The bytes right after the tile, where each of them was read.
+    pub bytes: usize,
+}
+
+impl Asked {
+    /// This and `other`: as much as the one that read more.
+    #[must_use]
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self {
+            tiles: self.tiles.max(other.tiles),
+            bytes: self.bytes.max(other.bytes),
+        }
     }
 }
 
@@ -594,17 +789,43 @@ impl Leaf {
         matches!(self.name.sort(), Sort::Content | Sort::Space)
     }
 
-    /// Whether it and the leaf `next`, which starts where it ends in the
-    /// piece after its own, are one.
-    pub(crate) fn fuses(&self, next: &Self) -> bool {
+    /// Whether it and the leaf `next`, which starts where it ends, are
+    /// text of one sort in one construct.
+    fn meets(&self, next: &Self) -> bool {
         self.plain()
             && self.name == next.name
             && self.block == next.block
             && self.bounds.end == next.bounds.start
-            && self.loose
-            && next.loose
             && self.unit == next.unit
     }
+
+    /// Whether it and the leaf `next`, which starts where it ends in the
+    /// piece after its own, are one.
+    pub(crate) fn fuses(&self, next: &Self) -> bool {
+        self.meets(next) && self.loose && next.loose
+    }
+
+    /// What it is to the piece on a side of its own, where it is text
+    /// that goes on there.
+    fn side(&self) -> Side {
+        if matches!(
+            self.name,
+            Name::CodeTextData | Name::CommentText | Name::FormulaText | Name::HtmlTextData
+        ) {
+            Side::Raw
+        } else {
+            Side::Text(self.name, self.block)
+        }
+    }
+}
+
+/// Whether `host` reads text of `node`, lines of a paragraph: the first
+/// of its text is in them, after what indents the line.
+pub(crate) fn hosted(node: &Node, host: &InlineHostSlot) -> bool {
+    host.rel_pieces
+        .first()
+        .zip(host.rel_pieces.last())
+        .is_some_and(|(first, last)| first.start < node.span.end && node.span.start < last.end)
 }
 
 /// The constructs that the leaves of a stretch of pieces are in, each a
@@ -1004,11 +1225,14 @@ impl TileStats {
     /// The summary of the one tile `rec`.
     #[must_use]
     fn of_tile(rec: &TileRecord) -> Self {
-        let reach = if rec.read_ahead_bytes > 0 {
-            rec.tile_bytes + rec.read_ahead_bytes
-        } else {
-            0
-        };
+        // What the tile read past its end, and what its lines were asked
+        // of the text right after it.
+        let ahead = rec
+            .hosts
+            .iter()
+            .map(|host| host.data.follows.bytes)
+            .fold(rec.read_ahead_bytes, usize::max);
+        let reach = if ahead > 0 { rec.tile_bytes + ahead } else { 0 };
         let entry = rec.entry_state.depth();
         let mut stats = TileStats::level();
         for piece in pieces(entry, &rec.rel_items) {
@@ -1026,18 +1250,40 @@ impl TileStats {
             Some(rec.kept_depth + usize::from(rec.entry_state.in_row() && rec.exit_state.in_row())),
             "the items of a tile close what the tile closes"
         );
-        stats.combine(&TileStats::end(
-            (rec.tile_bytes, rec.ends_tile()),
-            reach,
-            rec.tail_blank_quotes,
-            (Seal::of(rec.tile_bytes, rec.mark()), rec.tokens()),
-        ))
+        // What the tile comes to where it starts in text, and where it
+        // starts in raw text: lines that the raw text holds as written
+        // have the tokens of it, and read as no text.
+        let mark = rec.mark();
+        let tokens = rec.tokens(false);
+        let end = |raw: bool| {
+            let seen = stats.seen(raw);
+            let read = match rec.veil_mark().filter(|_| raw) {
+                Some(mark) => (Seal::of(rec.tile_bytes, mark), rec.tokens(true)),
+                None => (Seal::of(rec.tile_bytes, mark), tokens),
+            };
+            seen.combine(&TileStats::end(
+                (rec.tile_bytes, rec.exit_state.ends_tile() && !seen.open),
+                reach,
+                rec.tail_blank_quotes,
+                read,
+                seen.open,
+            ))
+        };
+        let mut all = end(false);
+        all.veil = end(true).text;
+        all.told()
     }
 }
 
 impl TreeStats for TileStats {
+    type Flow = bool;
+
     fn combine(&self, right: &Self) -> Self {
         TileStats::combine(self, right)
+    }
+
+    fn flow(&self, flow: bool) -> bool {
+        self.flows(flow)
     }
 }
 
@@ -1095,20 +1341,41 @@ impl TileTree {
     /// The summary of the pieces `pieces` (`O(log B)`).
     #[must_use]
     pub(crate) fn sum_of(&self, pieces: Range<usize>) -> TileStats {
-        let mut sum = TileStats::default();
+        let mut sum = None;
+        // What the first of them starts in tells what each reads as.
+        let seed = |flow: bool| {
+            if flow {
+                TileStats::raw()
+            } else {
+                TileStats::default()
+            }
+        };
         self.tree.walk(pieces.start, &mut |visit| match visit {
-            Visit::Tree { stats, first } if first + stats.pieces <= pieces.end => {
-                sum = sum.combine(&stats);
+            Visit::Tree { stats, first, flow } if first + stats.pieces <= pieces.end => {
+                sum = Some(sum.unwrap_or_else(|| seed(flow)).combine(&stats));
                 Walk::Pass
             }
             Visit::Tree { first, .. } if first < pieces.end => Walk::Open,
-            Visit::Item { item, index } if index < pieces.end => {
-                sum = sum.combine(&item.cached_stats);
+            Visit::Item { item, index, flow } if index < pieces.end => {
+                sum = Some(
+                    sum.unwrap_or_else(|| seed(flow))
+                        .combine(&item.cached_stats),
+                );
                 Walk::Pass
             }
             _ => Walk::Stop,
         });
-        sum
+        sum.unwrap_or_default()
+    }
+
+    /// Whether raw text of a paragraph is open where piece `piece`
+    /// starts (`O(log B)`).
+    #[must_use]
+    pub(crate) fn raw_at(&self, piece: usize) -> bool {
+        self.tree
+            .place(piece)
+            .map_or_else(|| self.stats(), |place| place.before)
+            .open
     }
 
     /// How much of the pieces `here`, from the first on or from the last
@@ -1230,7 +1497,7 @@ impl TileTree {
         self.tree.walk(0, &mut |visit| {
             steps += 1;
             match visit {
-                Visit::Tree { stats, first } => {
+                Visit::Tree { stats, first, .. } => {
                     if first >= cap {
                         return Walk::Stop;
                     }
@@ -1240,7 +1507,7 @@ impl TileTree {
                     }
                     Walk::Open
                 }
-                Visit::Item { item, index } => {
+                Visit::Item { item, index, .. } => {
                     if index >= cap {
                         return Walk::Stop;
                     }
@@ -1320,14 +1587,22 @@ impl TileTree {
     /// items too. A stretch of tiles that fits whole is passed whole:
     /// `O(log B)`.
     pub(crate) fn run_ahead(&self, from: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
+        // What the stretch starts in tells what each item of it reads as.
+        let mut raw = self.raw_at(from.tile);
         let mut stats = TileStats::default();
         let mut base = self.total_bytes();
         let mut first = from.tile;
         if let Some((start, rec)) = self.tile_at(from.tile) {
             base = start;
             if from.item > 0 {
-                for (item, piece) in rec.pieces().iter().enumerate().skip(from.item) {
-                    let next = stats.combine(piece);
+                let enter = raw;
+                let list = rec.pieces();
+                for piece in list.iter().take(from.item) {
+                    raw = piece.flows(raw);
+                }
+                for (item, piece) in list.iter().enumerate().skip(from.item) {
+                    let piece = piece.seen(raw);
+                    let next = stats.combine(&piece);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: from.tile,
@@ -1336,14 +1611,15 @@ impl TileTree {
                         return Run {
                             stats,
                             base,
-                            stop: Some((spot, *piece)),
+                            stop: Some((spot, piece)),
                             cut: spot,
                         };
                     }
+                    raw = piece.open;
                     stats = next;
                 }
                 if stats.live {
-                    stats = stats.combine(&rec.tail());
+                    stats = stats.combine(&rec.tail(enter));
                 } else {
                     base += rec.tile_bytes;
                 }
@@ -1353,28 +1629,38 @@ impl TileTree {
         let mut stop = None;
         self.tree.walk(first, &mut |visit| match visit {
             Visit::Tree { stats: all, .. } => {
+                let all = all.seen(raw);
                 let next = stats.combine(&all);
                 if !fits(&next) {
                     return Walk::Open;
                 }
+                raw = all.open;
                 stats = next;
                 Walk::Pass
             }
-            Visit::Item { item: rec, index } => {
-                let next = stats.combine(&rec.cached_stats);
+            Visit::Item {
+                item: rec,
+                index,
+                flow,
+            } => {
+                let all = rec.cached_stats.seen(raw);
+                let next = stats.combine(&all);
                 if fits(&next) {
+                    raw = all.open;
                     stats = next;
                     return Walk::Pass;
                 }
                 for (item, piece) in rec.pieces().iter().enumerate() {
-                    let next = stats.combine(piece);
+                    let piece = piece.seen(raw);
+                    let next = stats.combine(&piece);
                     if !fits(&next) {
-                        stop = Some((Spot { tile: index, item }, *piece));
+                        stop = Some((Spot { tile: index, item }, piece));
                         return Walk::Stop;
                     }
+                    raw = piece.open;
                     stats = next;
                 }
-                stats = stats.combine(&rec.tail());
+                stats = stats.combine(&rec.tail(flow));
                 Walk::Pass
             }
         });
@@ -1398,6 +1684,17 @@ impl TileTree {
     /// items too. A stretch of tiles that fits whole is passed whole:
     /// `O(log B)`.
     pub(crate) fn run_back(&self, before: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
+        // Each item of `rec`, as it reads from what it starts in, where
+        // `rec` starts in raw text (`enter`) or in text.
+        let seen = |rec: &TileRecord, enter: bool| {
+            let mut raw = enter;
+            let mut list = rec.pieces();
+            for piece in &mut list {
+                *piece = piece.seen(raw);
+                raw = piece.open;
+            }
+            list
+        };
         let mut stats = TileStats::default();
         let mut base = self.total_bytes();
         let mut limit = self.piece_count();
@@ -1405,10 +1702,11 @@ impl TileTree {
             base = start;
             limit = before.tile;
             if before.item > 0 {
-                let list = rec.pieces();
+                let enter = self.raw_at(before.tile);
+                let list = seen(rec, enter);
                 let to = before.item.min(list.len());
                 if to == list.len() {
-                    stats = rec.tail();
+                    stats = rec.tail(enter);
                 }
                 for item in (0..to).rev() {
                     let next = list[item].combine(&stats);
@@ -1433,8 +1731,10 @@ impl TileTree {
         }
         let mut stop = None;
         self.tree.walk_back(limit, &mut |visit| match visit {
-            Visit::Tree { stats: all, .. } => {
-                let next = all.combine(&stats);
+            Visit::Tree {
+                stats: all, flow, ..
+            } => {
+                let next = all.seen(flow).combine(&stats);
                 if !fits(&next) {
                     return Walk::Open;
                 }
@@ -1442,15 +1742,19 @@ impl TileTree {
                 base -= all.bytes;
                 Walk::Pass
             }
-            Visit::Item { item: rec, index } => {
-                let next = rec.cached_stats.combine(&stats);
+            Visit::Item {
+                item: rec,
+                index,
+                flow,
+            } => {
+                let next = rec.cached_stats.seen(flow).combine(&stats);
                 if fits(&next) {
                     stats = next;
                     base -= rec.tile_bytes;
                     return Walk::Pass;
                 }
-                let list = rec.pieces();
-                let mut part = rec.tail();
+                let list = seen(rec, flow);
+                let mut part = rec.tail(flow);
                 for item in (0..list.len()).rev() {
                     let next = list[item].combine(&part);
                     if !fits(&next.combine(&stats)) {
@@ -2312,12 +2616,45 @@ impl Mark {
     }
 }
 
-/// What [`TileRecord::mark`] tells of `rec`.
-fn own_mark(rec: &TileRecord) -> u64 {
+/// What [`TileRecord::mark`] tells of `rec`. The lines of the item
+/// `veiled`, when one is told, are held as they are written: what they
+/// hold so tells, and not what they read as in text.
+fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     let mut mark = Mark(0xCBF2_9CE4_8422_2325);
     mark.size(rec.tile_bytes);
-    for item in rec.rel_items.iter() {
+    for (index, item) in rec.rel_items.iter().enumerate() {
         match item {
+            TileItem::Node(TileNode::Leaf { node, .. }) if veiled == Some(index) => {
+                mark.word(21);
+                mark.bounds(node.span);
+                // What the lines hold, each stretch of one sort: where
+                // the text that they were read as cuts it is not of it.
+                let sort = |name: Name| {
+                    u64::from(name == Name::Data) | u64::from(name == Name::SpaceOrTab) << 1
+                };
+                let mut held: Option<(Bounds, u64)> = None;
+                let hosts = || rec.hosts.iter().filter(|host| hosted(node, host));
+                for host in hosts() {
+                    mark.word(host.data.written);
+                }
+                for (bounds, name) in hosts().flat_map(|host| &host.data.veil) {
+                    match &mut held {
+                        Some((last, was)) if last.end == bounds.start && *was == sort(*name) => {
+                            last.end = bounds.end;
+                        }
+                        _ => {
+                            if let Some((last, was)) = held.replace((*bounds, sort(*name))) {
+                                mark.bounds(last);
+                                mark.word(was);
+                            }
+                        }
+                    }
+                }
+                if let Some((last, was)) = held {
+                    mark.bounds(last);
+                    mark.word(was);
+                }
+            }
             // A step of an item tells how its list is spaced, which is a
             // field of the list, and where a container ends in the tile
             // is of the containers around it, which the walk tells: the
@@ -2455,8 +2792,11 @@ fn own_mark(rec: &TileRecord) -> u64 {
             }
         }
     }
+    // The events of lines that are held as they are written are those of
+    // raw text, of whatever sort it is.
     let mut list = vec![];
-    rec.leaves(0, &mut Units::default(), &mut list);
+    let veil = veiled.map(|_| LexMode::Comment);
+    rec.leaves_in(0, veil, &mut Units::default(), &mut list);
     mark.leaves(&list);
     mark.0
 }

@@ -2073,7 +2073,7 @@ impl<'a> Compiler<'a> {
                 literal.push_str(&self.value(child));
             } else if name == Name::LineEnding {
                 // A literal's line ends are line feeds, as in a block's.
-                literal.push('\n');
+                literal.push(RAW_BREAK);
             }
         }
         literal
@@ -2184,7 +2184,7 @@ impl<'a> Compiler<'a> {
                     opener = self.text(child);
                 }
                 Name::FormulaText => body.push_str(&self.unpiped(self.text(child))),
-                Name::LineEnding => body.push('\n'),
+                Name::LineEnding => body.push(RAW_BREAK),
                 _ => {}
             }
         }
@@ -2195,16 +2195,7 @@ impl<'a> Compiler<'a> {
             (_, "\\\\[") => Form::Square,
             _ => Form::Dollar,
         };
-        // `$`...`$` loses its backticks; the backslash forms unescape their
-        // closing bracket.
-        match form {
-            Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
-                body = body[1..body.len() - 1].to_string();
-            }
-            Form::Round => body = body.replace("\\)", ")"),
-            Form::Square => body = body.replace("\\]", "]"),
-            _ => {}
-        }
+        body = formula_body(form, body);
         if lead.is_none() && !tail {
             formula_whole(&mut body);
         }
@@ -2226,21 +2217,14 @@ impl<'a> Compiler<'a> {
         let mut literal = String::new();
         // The spaces and tabs that start a line, after its container
         // prefixes, are the paragraph's, which strips them (CommonMark 4.8),
-        // not the code's.
-        let mut start = lead.is_some() && !self.cut_start;
+        // not the code's: they are no data of it.
         for child in self.inside(index) {
             let name = self.name(child);
             if name == data {
-                let mut text = self.text(child);
-                if start {
-                    text = text.trim_start_matches([' ', '\t']);
-                }
-                literal.push_str(&self.unpiped(text));
+                literal.push_str(&self.unpiped(self.text(child)));
             } else if name == Name::LineEnding {
-                literal.push(' ');
+                literal.push(CODE_BREAK);
             }
-            start =
-                name == Name::LineEnding || (start && (prefix(name) || name == Name::SpaceOrTab));
         }
         if lead.is_none() && !tail {
             code_whole(&mut literal);
@@ -2251,11 +2235,7 @@ impl<'a> Compiler<'a> {
     /// The value of literal `text`: in a table cell, an escaped pipe is the
     /// cell's, so it is a pipe.
     fn unpiped(&self, text: &str) -> String {
-        if self.cell {
-            text.replace("\\|", "|")
-        } else {
-            text.into()
-        }
+        unpiped(text, self.cell)
     }
 
     /// A directive in text: its name, and its label from bracket to bracket.
@@ -2640,6 +2620,69 @@ pub(crate) fn script_text(nodes: &mut [Node]) {
             Kind::Footnote { .. } => {}
             _ => left.extend(node.owned_mut()),
         }
+    }
+}
+
+/// What a line ending is in the literal of code in text, and in that of
+/// other raw text.
+const CODE_BREAK: char = ' ';
+const RAW_BREAK: char = '\n';
+
+/// What is here of the body of a formula of `form`: `$`...`$` loses its
+/// backticks, and the backslash forms unescape their closing bracket.
+fn formula_body(form: Form, body: String) -> String {
+    match form {
+        Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
+            body[1..body.len() - 1].to_string()
+        }
+        Form::Round => body.replace("\\)", ")"),
+        Form::Square => body.replace("\\]", "]"),
+        _ => body,
+    }
+}
+
+/// The value of literal `text`: in a table cell (`cell`), an escaped pipe
+/// is the cell's, so it is a pipe.
+fn unpiped(text: &str, cell: bool) -> String {
+    if cell {
+        text.replace("\\|", "|")
+    } else {
+        text.into()
+    }
+}
+
+/// The node `shell` of raw text, of what the raw text holds of lines that
+/// close none of it and are read as nothing else: `mode` is what the raw
+/// text is, and `parts` what it holds as written, with none for each line
+/// ending. `cell` tells that the lines are of a table cell.
+pub(crate) fn raw_held<'a>(
+    shell: &Kind,
+    (mode, cell): (LexMode, bool),
+    parts: impl Iterator<Item = Option<&'a str>>,
+) -> Option<Kind> {
+    let code = matches!(shell, Kind::Code { .. });
+    // HTML holds an escaped pipe as it is written.
+    let cell = cell
+        && !matches!(
+            mode,
+            LexMode::HtmlComment | LexMode::Cdata | LexMode::Instruction
+        );
+    let mut literal = String::new();
+    for part in parts {
+        match part {
+            Some(text) => literal.push_str(&unpiped(text, cell)),
+            None => literal.push(if code { CODE_BREAK } else { RAW_BREAK }),
+        }
+    }
+    match (shell, mode) {
+        (Kind::Code { .. }, _) => Some(Kind::Code { literal }),
+        (Kind::Comment { .. }, _) => Some(Kind::Comment { literal }),
+        (Kind::Html { .. }, _) => Some(Kind::Html { literal }),
+        (Kind::Formula { mode, .. }, LexMode::Formula { form }) => Some(Kind::Formula {
+            mode: *mode,
+            literal: formula_body(form, literal),
+        }),
+        _ => None,
     }
 }
 
@@ -3157,6 +3200,7 @@ pub(crate) fn compile_tile_items(
                                 seam: resumed && input.entry_mid,
                                 open,
                                 lines: LeafLines::Text {
+                                    bare: 0,
                                     lead: false,
                                     tail: false,
                                     ends: SpanEnds::default(),
@@ -3208,6 +3252,7 @@ pub(crate) fn compile_tile_items(
                                 seam: resumed && input.entry_mid,
                                 open,
                                 lines: LeafLines::Text {
+                                    bare: 0,
                                     lead: false,
                                     tail: false,
                                     ends: SpanEnds::default(),
@@ -3353,6 +3398,7 @@ impl Compiler<'_> {
                     seam: resumed,
                     open,
                     lines: LeafLines::Text {
+                        bare: 0,
                         lead: false,
                         tail: false,
                         ends: SpanEnds::default(),

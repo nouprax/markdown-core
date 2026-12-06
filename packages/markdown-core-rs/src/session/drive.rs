@@ -18,7 +18,8 @@ use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::text::TextStore;
 use crate::session::tree::{
-    anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode, TileTree,
+    anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode,
+    TileRecord, TileTree,
 };
 use crate::to_ast::{code_whole, comment_whole, formula_whole, metadata_whole, script_text};
 use core::ops::Range;
@@ -815,33 +816,59 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let mut base = start;
         let mut tile = tiles.start;
         let mut records = tree.records(tile);
+        // Raw text that is open where a piece starts holds lines of the
+        // piece as they are written: the piece that opened it tells what
+        // it is.
+        let mut raw = tree.raw_at(tile);
+        let mut opener: Option<&'a TileRecord> = None;
         while tile < tiles.end {
             let Some(rec) = records.next() else {
                 break;
             };
+            let enter = raw;
+            let veiled = rec.veiled().filter(|_| enter).map(|(item, _)| item);
+            if veiled.is_some() && opener.is_none() {
+                opener = reader
+                    .raw_opener(tile)
+                    .and_then(|at| tree.tile_at(at))
+                    .map(|(_, rec)| &**rec);
+            }
             let pieces = rec.pieces();
             for (index, (item, piece)) in rec.rel_items.iter().zip(pieces).enumerate() {
                 let spot = Spot { tile, item: index };
+                let piece = piece.seen(raw);
+                raw = piece.open;
                 match item {
-                    TileItem::ItemStep { .. } => driver.fold(piece),
+                    TileItem::ItemStep { .. } => driver.fold(&piece),
                     TileItem::Open(head) => {
-                        driver.peer(spot, base, item, piece);
+                        driver.peer(spot, base, item, &piece);
                         driver.enter(spot, base, head);
                     }
                     TileItem::Node(node) => {
-                        let starts = driver.peer(spot, base, item, piece);
-                        driver.node(spot, base, node, starts);
+                        let starts = driver.peer(spot, base, item, &piece);
+                        let held = opener
+                            .filter(|_| veiled == Some(index))
+                            .and_then(|opener| rec.veil(opener, base, reader.text));
+                        driver.node(spot, base, node, (starts, held));
                     }
-                    TileItem::Close(tail) => driver.close(base, tail, piece),
+                    TileItem::Close(tail) => driver.close(base, tail, &piece),
                 }
             }
-            driver.fold(rec.tail());
+            let seen = rec.stats().seen(enter);
+            if seen.shared.opens > 0 {
+                opener = Some(&**rec);
+            } else if !seen.open {
+                opener = None;
+            }
+            driver.fold(&rec.tail(enter));
             base += rec.tile_bytes;
             tile += 1;
-            if S::PASSES && !rec.ends_tile() {
+            if S::PASSES && !rec.ends_tile(enter) {
                 if let Some(stop) = driver.pass(tile, tiles.end, &mut base) {
                     tile = stop;
                     records = tree.records(tile);
+                    raw = tree.raw_at(tile);
+                    opener = None;
                 }
             }
         }
@@ -898,7 +925,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 None => run.fold.combine(&sum).blocks_from(depth, depth) == Some(1),
             });
         if fuses {
-            self.fold(sum);
+            self.fold(&sum);
+            let reader = self.reader;
             // The nodes of the text that the pieces close and leave open.
             if let Some(run) = self.levels[depth].run.as_mut() {
                 run.open =
@@ -907,6 +935,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     run.ends.1 = !open;
                     run.tail = Some(node);
                     run.stretch(start + node.span.end, start + node.span.end);
+                } else if run.tail.is_some() && !run.ends.1 {
+                    // The last of the pieces holds none of the leaf that
+                    // was open (cells that a row has too much of are no
+                    // nodes): where it ends in them, the tiles tell.
+                    let ended = reader
+                        .peers(run.spot, depth)
+                        .filter(|(_, past)| *past <= until);
+                    if let Some((whole, _)) = ended {
+                        run.ends.1 = true;
+                        run.tail = whole.tail.or(run.tail);
+                        run.stretch(whole.bounds.end, whole.bounds.end);
+                    }
                 }
             }
         } else {
@@ -927,7 +967,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             }
             self.flush(depth, true);
             self.levels[depth].run = None;
-            self.fold(sum);
+            self.fold(&sum);
             if let Some((index, item, node, true)) = last {
                 let spot = Spot {
                     tile: stop - 1,
@@ -953,13 +993,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     }
 
     /// Sum `piece` up in the innermost scope.
-    fn fold(&mut self, piece: TileStats) {
+    fn fold(&mut self, piece: &TileStats) {
         let Some(level) = self.levels.last_mut() else {
             return;
         };
-        level.total = level.total.combine(&piece);
+        level.total = level.total.combine(piece);
         if let Some(run) = level.run.as_mut().filter(|run| run.whole.is_none()) {
-            run.fold = run.fold.combine(&piece);
+            run.fold = run.fold.combine(piece);
         }
     }
 
@@ -995,14 +1035,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     /// The item at `spot`, which sums up to `piece`, is a peer of the
     /// innermost scope: it is of the run at the end of that scope when it
     /// fuses, and else starts one. Tells whether it is the first of its run.
-    fn peer(&mut self, spot: Spot, base: usize, item: &'a TileItem, piece: TileStats) -> bool {
+    fn peer(&mut self, spot: Spot, base: usize, item: &'a TileItem, piece: &TileStats) -> bool {
         let depth = self.levels.len() - 1;
         let fuses = self.levels[depth]
             .run
             .as_ref()
             .is_some_and(|run| match &run.whole {
                 Some((_, until)) => spot < *until,
-                None => run.fold.combine(&piece).blocks_from(depth, depth) == Some(1),
+                None => run.fold.combine(piece).blocks_from(depth, depth) == Some(1),
             });
         let mut starts = false;
         if fuses {
@@ -1086,9 +1126,17 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     }
 
     /// A complete item of the innermost scope: `starts` tells whether it
-    /// is the first of its run.
+    /// is the first of its run, and `held` is what raw text that is open
+    /// before it holds of it, where it is lines that the raw text holds as
+    /// they are written.
     #[allow(clippy::too_many_lines)]
-    fn node(&mut self, spot: Spot, base: usize, node: &'a TileNode, starts: bool) {
+    fn node(
+        &mut self,
+        spot: Spot,
+        base: usize,
+        node: &'a TileNode,
+        (starts, held): (bool, Option<Node>),
+    ) {
         let Self {
             levels,
             cursor,
@@ -1224,21 +1272,35 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     run.open = heads.len();
                     sink.resume(&mut run.items, heads, base + node.span.start);
                 }
-                // The first text of a tile that starts in a line is of
-                // one node with the last text before it.
-                // Raw text that goes on from the piece before is of one
-                // node with what is there of it, and ends here where it is
-                // not all that the piece holds.
-                let closes = (spans.closes as usize).min(run.open);
-                let seam = Seam {
-                    closes,
-                    text: *seam,
-                    raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
-                    cut: run.cut,
-                };
-                sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
-                run.open = run.open - closes + spans.opens as usize;
-                run.cut = (base + node.span.end).saturating_sub(*rest);
+                if let Some(held) = held {
+                    // The lines are of the node of the raw text, and of
+                    // nothing else.
+                    let seam = Seam {
+                        closes: 0,
+                        text: *seam,
+                        raw: Some(false),
+                        cut: run.cut,
+                    };
+                    let content = core::slice::from_ref(&held);
+                    sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
+                    run.cut = base + node.span.end;
+                } else {
+                    // The first text of a tile that starts in a line is of
+                    // one node with the last text before it.
+                    // Raw text that goes on from the piece before is of one
+                    // node with what is there of it, and ends here where it
+                    // is not all that the piece holds.
+                    let closes = (spans.closes as usize).min(run.open);
+                    let seam = Seam {
+                        closes,
+                        text: *seam,
+                        raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
+                        cut: run.cut,
+                    };
+                    sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
+                    run.open = run.open - closes + spans.opens as usize;
+                    run.cut = (base + node.span.end).saturating_sub(*rest);
+                }
                 *cursor = (*cursor).max(base + node.span.end);
                 run.stretch(base + node.span.start, base + node.span.end);
                 if run.tail.is_none() {
@@ -1269,7 +1331,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
 
     /// The innermost container closes with `tail`, in a tile that starts
     /// at `base`: `piece` sums `tail` up.
-    fn close(&mut self, base: usize, tail: &CloseTail, piece: TileStats) {
+    fn close(&mut self, base: usize, tail: &CloseTail, piece: &TileStats) {
         if self.levels.len() < 2 {
             return;
         }
@@ -1299,10 +1361,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 | CloseTail::TableRow { rel_end, .. } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
             };
-        let total = level.total.combine(&piece);
+        let total = level.total.combine(piece);
         self.cursor = self.cursor.max(end);
         self.leave(level, Some(end));
-        self.fold(total);
+        self.fold(&total);
     }
 
     /// The container of `level` is whole as far as the stretch goes: it

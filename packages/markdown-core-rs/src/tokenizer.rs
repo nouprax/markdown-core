@@ -524,6 +524,128 @@ pub enum LexMode {
     Instruction,
 }
 
+impl LexMode {
+    /// The name of what raw text of this sort holds, as it is written.
+    #[must_use]
+    pub fn data(self) -> Name {
+        match self {
+            LexMode::Text => Name::Data,
+            LexMode::Code { .. } => Name::CodeTextData,
+            LexMode::Comment => Name::CommentText,
+            LexMode::Formula { .. } => Name::FormulaText,
+            LexMode::HtmlComment | LexMode::Cdata | LexMode::Instruction => Name::HtmlTextData,
+        }
+    }
+
+    /// What raw text holds of `bytes`, which none of its closers is in,
+    /// whatever opened it: the spaces and tabs that start a line are the
+    /// paragraph's, each line ending is one, and the rest of each line is
+    /// what the raw text holds as it is written ([`Name::Data`] here,
+    /// [`LexMode::data`] in the raw text). `start` tells that the bytes
+    /// start a line. Each part is told by where it ends.
+    #[must_use]
+    pub fn held(bytes: &[u8], start: bool) -> Vec<(usize, Name)> {
+        let mut out = vec![];
+        let mut start = start;
+        let mut at = 0;
+        while at < bytes.len() {
+            let mut end = at;
+            if start {
+                while matches!(bytes.get(end), Some(b'\t' | b' ')) {
+                    end += 1;
+                }
+                if end > at {
+                    out.push((end, Name::SpaceOrTab));
+                }
+            }
+            let from = end;
+            while bytes
+                .get(end)
+                .is_some_and(|byte| !matches!(byte, b'\n' | b'\r'))
+            {
+                end += 1;
+            }
+            if end > from {
+                out.push((end, Name::Data));
+            }
+            if end < bytes.len() {
+                // A carriage return and the line feed after it are one.
+                end += if bytes[end..].starts_with(b"\r\n") {
+                    2
+                } else {
+                    1
+                };
+                out.push((end, Name::LineEnding));
+            }
+            start = true;
+            at = end;
+        }
+        out
+    }
+}
+
+/// What a line was asked of the text far after where it starts, and what
+/// the text told: a tile that read so is read again where the text tells
+/// otherwise, and not where bytes that it asked of are others.
+#[derive(Clone, Debug)]
+pub enum Ask {
+    /// Whether the line at `point` is the head row of a table, in the
+    /// containers `stack`: the cells of it, when it is. `far` is where
+    /// what told so ends.
+    Head {
+        point: Point,
+        interrupt: bool,
+        stack: Vec<ContainerState>,
+        cells: Option<usize>,
+        far: usize,
+    },
+    /// Whether the marker of the body of a definition is near the line
+    /// at `index`, so that the line may be a term. `far` is where what
+    /// told so ends.
+    Near {
+        index: usize,
+        near: bool,
+        far: usize,
+    },
+    /// Whether the line from `index` on is a row of no cells, which is
+    /// no row. `far` is where the line ends.
+    Bare {
+        index: usize,
+        bare: bool,
+        far: usize,
+    },
+}
+
+impl Ask {
+    /// Where the line starts that was asked of.
+    #[must_use]
+    pub fn start(&self) -> usize {
+        match self {
+            Ask::Head { point, .. } => point.index,
+            Ask::Near { index, .. } | Ask::Bare { index, .. } => *index,
+        }
+    }
+
+    /// How far the text was asked.
+    #[must_use]
+    pub fn far(&self) -> usize {
+        match self {
+            Ask::Head { far, .. } | Ask::Near { far, .. } | Ask::Bare { far, .. } => *far,
+        }
+    }
+
+    /// Whether the text told this what it told `other`.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Ask::Head { cells, .. }, Ask::Head { cells: others, .. }) => cells == others,
+            (Ask::Near { near, .. }, Ask::Near { near: others, .. }) => near == others,
+            (Ask::Bare { bare, .. }, Ask::Bare { bare: others, .. }) => bare == others,
+            (Ask::Head { .. } | Ask::Near { .. } | Ask::Bare { .. }, _) => false,
+        }
+    }
+}
+
 /// The loose ends of a text: what in it text after it could close, and
 /// what in it text before it could have opened.
 ///
@@ -576,10 +698,22 @@ impl SpanEnds {
     const TITLE_QUOTE: u64 = 1 << 31;
     const TITLE_APOSTROPHE: u64 = 1 << 32;
     const TITLE_PAREN: u64 = 1 << 33;
-    /// Each loose end that scans: text after it is not read as one with
-    /// it, and is asked where it shows the end.
-    pub const SCANS: u64 =
-        Self::TITLE_QUOTE | Self::TITLE_APOSTROPHE | Self::TITLE_PAREN | Self::RAWS;
+    /// What a destination that is not in `<` and `>`, and that the end of
+    /// the text stopped, scans for: whitespace, a control, or a
+    /// parenthesis. It reads each other byte as it is, so of the text
+    /// after it what tells is the first that holds one.
+    pub const DEST: u64 = 1 << 58;
+    /// Each loose end that is asked of the text after it: that text is
+    /// not read as one with it, but where what it is asked forms. What
+    /// scans is asked where the text shows its end, and what waits is
+    /// asked of the text right after it, where text after shows what
+    /// could end it.
+    pub const SCANS: u64 = Self::TITLE_QUOTE
+        | Self::TITLE_APOSTROPHE
+        | Self::TITLE_PAREN
+        | Self::DEST
+        | Self::RAWS
+        | Self::WAITS;
     /// What raw text that the end of the text stopped scans for: text that
     /// each other construct is no part of, so that the text after it, once
     /// it shows the end, is read from in the raw text ([`LexMode`]).
@@ -684,9 +818,10 @@ impl SpanEnds {
                 b'>' if two == *b"]]" => Self::CHEVRON | Self::CLOSE_CDATA,
                 b'>' if two[1] == b'?' => Self::CHEVRON | Self::CLOSE_INSTRUCTION,
                 b'>' => Self::CHEVRON,
-                b'(' => Self::TITLE_PAREN,
-                b')' if escaped => Self::PAREN | Self::TITLE_PAREN | Self::ROUND,
-                b')' => Self::PAREN | Self::TITLE_PAREN,
+                b'(' => Self::TITLE_PAREN | Self::DEST,
+                b')' if escaped => Self::PAREN | Self::TITLE_PAREN | Self::ROUND | Self::DEST,
+                b')' => Self::PAREN | Self::TITLE_PAREN | Self::DEST,
+                0x01..=0x20 | 0x7F => Self::DEST,
                 b']' if escaped => Self::SQUARE | Self::BRACKET,
                 b']' => Self::SQUARE,
                 b'}' => Self::BRACE,
@@ -702,11 +837,12 @@ impl SpanEnds {
     }
 
     /// What a construct that the end of the text stopped waits for, of
-    /// each sort but `%%`: text that shows one is read as one with it.
+    /// each sort but `%%`, where each byte after could turn it: it is
+    /// asked of the text right after it.
     pub const WAITS: u64 = Self::CHEVRON | Self::PAREN | Self::SQUARE | Self::BRACE | Self::DOLLAR;
 
     /// Each sort that [`SpanEnds::tail`] tells.
-    pub const TAILS: u64 = ((1 << 11) - 1) << 41;
+    pub const TAILS: u64 = ((1 << 17) - 1) << 41;
 
     /// What ties the sorts `scans` of what scans to attributes that end
     /// the line of a heading, and that show its end: a sort of its own
@@ -729,6 +865,12 @@ impl SpanEnds {
             Self::CLOSE_COMMENT,
             Self::CLOSE_CDATA,
             Self::CLOSE_INSTRUCTION,
+            Self::DEST,
+            Self::CHEVRON,
+            Self::PAREN,
+            Self::SQUARE,
+            Self::BRACE,
+            Self::DOLLAR,
         ];
         let mut ties = 0;
         for (place, sort) in sorts.into_iter().enumerate() {
@@ -957,6 +1099,10 @@ pub struct Tokenizer<'a> {
     /// [`ParseState::row`]): what was read turns on the bytes up to there,
     /// and none of them was needed in the window.
     pub far: usize,
+    /// What was asked of the text past the window, and what it told:
+    /// what was read turns on what the text tells so, and on no other
+    /// byte up to where it was asked.
+    pub asks: Vec<Ask>,
     /// Count of definition lookups this tokenizer made.
     pub lookups: usize,
     /// Markers that are text in bytes the text has not come to, by where
@@ -974,14 +1120,19 @@ pub struct Tokenizer<'a> {
     /// when it reads each other byte as it is: none when what stopped
     /// could turn on each byte after.
     awaits: u64,
-    /// Where each outermost construct starts that a scan stopped in, and
-    /// what the scan is for.
+    /// Where each outermost construct starts that the end of the input
+    /// stopped in and that is asked of the text after, and what it waits
+    /// for.
     pub stops: Vec<(usize, u64)>,
     /// Where each outermost construct starts whose scan the text after
     /// refuses: it does not go on from `seam`, nor at the end of the input.
     pub bars: Vec<usize>,
     /// Where the text after starts, when it is fed too.
     pub seam: usize,
+    /// How far a check that started before `seam` read past it and held:
+    /// what it tells of the text before is told by the text after, and
+    /// leaves no event.
+    pub past: usize,
     /// What the text starts in, and what it ends in.
     pub lex: (LexMode, LexMode),
     /// Where the opener of raw text starts that the text after is known
@@ -1109,6 +1260,7 @@ impl<'a> Tokenizer<'a> {
             failed_bytes: 0,
             seen: 0,
             far: 0,
+            asks: Vec::new(),
             lookups: 0,
             marks: BTreeMap::new(),
             missed: None,
@@ -1118,6 +1270,7 @@ impl<'a> Tokenizer<'a> {
             stops: Vec::new(),
             bars: Vec::new(),
             seam: usize::MAX,
+            past: 0,
             lex: (LexMode::Text, LexMode::Text),
             opens: None,
             shares: (None, None),
@@ -1217,11 +1370,37 @@ impl<'a> Tokenizer<'a> {
     /// How far what this tokenizer or the flow tokenizer it owns read
     /// turns on the text: what it inspected, and what it asked.
     pub fn reach_end(&self) -> usize {
+        self.asks().map(Ask::far).fold(self.firm_end(), usize::max)
+    }
+
+    /// How far what this tokenizer or the flow tokenizer it owns read
+    /// turns on each byte of the text: what it inspected, and what it
+    /// asked and kept no answer of.
+    pub fn firm_end(&self) -> usize {
         let own = self.seen.max(self.far);
         self.document
             .child
             .as_ref()
             .map_or(own, |child| own.max(child.seen).max(child.far))
+    }
+
+    /// What this tokenizer and the flow tokenizer it owns asked of the
+    /// text past the window.
+    pub fn asks(&self) -> impl Iterator<Item = &Ask> {
+        let child = self.document.child.as_ref();
+        self.asks
+            .iter()
+            .chain(child.into_iter().flat_map(|child| &child.asks))
+    }
+
+    /// Record what the text told of a line. An answer that the window
+    /// holds each byte of turns on those bytes, as what is read does.
+    pub fn ask(&mut self, ask: Ask) {
+        if ask.far() > self.parse_state.bytes.len() {
+            self.asks.push(ask);
+        } else {
+            self.note_far(ask.far());
+        }
     }
 
     /// Furthest offset this tokenizer or the flow tokenizer it owns inspected.
@@ -1437,22 +1616,30 @@ impl<'a> Tokenizer<'a> {
         // What the end of the text stopped is a loose end, whatever it is
         // read as here: it waits for what ends the construct that it is a
         // part of, the outermost one that is tried.
-        // What scans waits for what it scans for alone, and is asked of
-        // the text after; what else stopped is read with that text.
+        // What scans waits for what it scans for alone, and what else
+        // stopped for what could end such a construct.
         if miss == Miss::Exhausted {
             let outer = self.outer().unwrap_or(start);
-            if self.awaits == 0 {
-                self.ends.offers |= SpanEnds::waits(self.parse_state.bytes[outer]);
+            let sort = if self.awaits == 0 {
+                // What ends it, or the construct that it is a part of.
+                let bytes = self.parse_state.bytes;
+                SpanEnds::waits(bytes[outer]) | (SpanEnds::waits(bytes[start]) & SpanEnds::WAITS)
             } else {
-                self.ends.offers |= self.awaits;
+                self.awaits
+            };
+            self.ends.offers |= sort;
+            // What reads on is read with the text after; what else
+            // stopped is asked of it.
+            if sort & SpanEnds::SCANS != 0 {
                 // The text is read forward: a start that is known is the
                 // last one.
                 debug_assert!(
                     self.stops.last().is_none_or(|(start, _)| *start <= outer),
                     "expected stops in the order of the text"
                 );
-                if self.stops.last().is_none_or(|(start, _)| *start != outer) {
-                    self.stops.push((outer, self.awaits));
+                match self.stops.last_mut().filter(|(start, _)| *start == outer) {
+                    Some((_, sorts)) => *sorts |= sort,
+                    None => self.stops.push((outer, sort)),
                 }
             }
         }
@@ -1997,6 +2184,14 @@ fn step(tokenizer: &mut Tokenizer, to: (usize, usize), state: &mut State, flush:
             };
             if attempt.kind == AttemptKind::Check {
                 tokenizer.checks -= 1;
+                let seam = tokenizer.seam;
+                let from = attempt.spot.as_ref().map(|spot| spot.point.index);
+                if *state == State::Ok
+                    && tokenizer.point.index > seam
+                    && from.is_some_and(|from| from < seam)
+                {
+                    tokenizer.past = tokenizer.past.max(tokenizer.point.index);
+                }
             }
             if attempt.kind == AttemptKind::Check || *state == State::Nok {
                 if let Some(spot) = attempt.spot {

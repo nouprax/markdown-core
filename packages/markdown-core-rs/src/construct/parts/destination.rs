@@ -82,7 +82,7 @@
 
 use crate::event::{Content, Link, Name};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 
 /// Event names a caller gives a destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,11 +235,12 @@ fn raw(tokenizer: &mut Tokenizer, options: Options, open: usize) -> State {
         tokenizer.consume();
         State::Next(StateName::Destination(Step::Raw(options, open - 1)))
     }
+    // The end of the input: what comes after could go on.
+    else if tokenizer.current.is_none() {
+        tokenizer.exhaust_in(SpanEnds::DEST)
+    }
     // ASCII control (but *not* `\0`) and space and `(`.
-    else if matches!(
-        tokenizer.current,
-        None | Some(0x01..=0x1F | b' ' | b'(' | 0x7F)
-    ) {
+    else if matches!(tokenizer.current, Some(0x01..=0x1F | b' ' | b'(' | 0x7F)) {
         tokenizer.stop()
     } else if tokenizer.current == Some(b'\\') {
         tokenizer.consume();

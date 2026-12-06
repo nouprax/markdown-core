@@ -835,9 +835,6 @@ pub fn sequences(tokenizer: &mut Tokenizer, kind: u8, shut: bool) {
         Some(RawLeaf::Html { shut: false, .. }) => (false, shut && !tokenizer.more),
         Some(_) => return,
     };
-    if ends == (true, false) && !tokenizer.more {
-        return;
-    }
     let bytes = tokenizer.parse_state.bytes;
     let mut first = tokenizer.events.len();
     while tokenizer.events[first - 1].name != Name::HtmlFlow {
@@ -863,13 +860,15 @@ pub fn sequences(tokenizer: &mut Tokenizer, kind: u8, shut: bool) {
     }
     let space: &[char] = &[' ', '\t', '\n'];
     let (open, close) = match ends {
-        (true, true) => match comment(&text) {
-            Some((open, close)) => (Some(open), Some(close)),
-            None => return,
-        },
-        (true, false) => {
-            let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
-            (Some(lead..lead + 4), None)
+        // The `<!--` is a sequence where the HTML starts, whatever ends it:
+        // what its lines are cut in tells nothing of it.
+        (true, shut) => {
+            if let Some((open, close)) = comment(&text).filter(|_| shut) {
+                (Some(open), Some(close))
+            } else {
+                let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
+                (Some(lead..lead + 4), None)
+            }
         }
         (false, true) => {
             let close = text

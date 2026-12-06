@@ -606,7 +606,13 @@ fn check_parts(
 
 /// The tiles, tile nodes and tokens of `left` are those of `right`.
 pub fn check_same(source: &str, left: &Snapshot, right: &Snapshot) {
-    assert_eq!(left.tile_count(), right.tile_count(), "tiles of {source:?}");
+    let bounds = |snap: &Snapshot| -> Vec<(usize, usize)> {
+        (0..snap.tile_count())
+            .filter_map(|tile| snap.tile_bounds_at(tile))
+            .map(|bounds| (bounds.start, bounds.end))
+            .collect()
+    };
+    assert_eq!(bounds(left), bounds(right), "tiles of {source:?}");
     for tile in 0..left.tile_count() {
         assert_eq!(
             left.tile_nodes(tile),

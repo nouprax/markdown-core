@@ -867,15 +867,16 @@ fn loose_ends_take_lines_in_and_free_them() {
     assert_eq!(session.snapshot().tile_count(), 5);
     let (tiles, _) = check(&mut session, &mut source, 7, "\n", "");
     assert_eq!(tiles, 2);
-    // A definition that goes changes what a line of a tile of two lines
-    // leaves open, whatever the two read as together: a run of markers
-    // that no line after it closes takes none of them in.
+    // Lines that no construct spans are each a tile, whatever the two
+    // would leave open read as one. A definition that goes changes what
+    // a line leaves open: a run of markers that no line after it closes
+    // takes none of them in.
     let mut source = String::from("$a\n[^n] $ b\nc ^\n^d\n\n[^n]: e\n");
     let mut session = open(&source);
-    assert_eq!(session.snapshot().tile_count(), 4);
+    assert_eq!(session.snapshot().tile_count(), 5);
     let at = source.find("[^n]:").expect("expected a definition");
     let (tiles, _) = check(&mut session, &mut source, at, "[^n]: ", "");
-    assert_eq!(tiles, 4);
+    assert_eq!(tiles, 5);
     // A run of markers that nothing closes ties no line to the block that
     // their paragraph is a part of, past its last line: a note that comes
     // and takes a marker of the paragraph leaves the lines as they are.

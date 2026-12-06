@@ -83,7 +83,12 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 fn resume(tokenizer: &mut Tokenizer) -> State {
     tokenizer.shares.0 = Some(tokenizer.point.index);
     tokenizer.enter(Name::Comment);
-    State::Redo(StateName::Comment(Step::Line))
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::Comment(Step::Between))
+    } else {
+        State::Redo(StateName::Comment(Step::Line))
+    }
 }
 
 /// After the first sign of the opener.

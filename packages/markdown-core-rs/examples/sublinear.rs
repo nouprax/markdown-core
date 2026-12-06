@@ -19,7 +19,7 @@ use std::hint::black_box;
 
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
-use shapes::{edit_at, spread, BATCH, CASES, FIXED, LINES, LISTED, OPEN, SCRIPT, SPREAD};
+use shapes::{edit_at, spread, BATCH, CASES, FIXED, LINES, LISTED, SCRIPT, SPREAD};
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -140,9 +140,7 @@ fn main() {
         [] => {
             for (name, size, _) in CASES {
                 let sort = |name: &str| {
-                    if OPEN.contains(&name) {
-                        " open"
-                    } else if LISTED.contains(&name) {
+                    if LISTED.contains(&name) {
                         " listed"
                     } else {
                         ""

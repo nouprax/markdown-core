@@ -6,12 +6,6 @@
 // A linear `O(N)` scan would cost ~4x at `4 * N`; more than `LIMIT` (1.5x)
 // fails.
 //
-// A shape the example lists as `open` is an edit that costs the size of
-// what it turns into another construct (`flip:long-line`): a mark that opens
-// raw text, written before a mark that closes it, turns what is between the
-// two into raw text (`editor-integration.md` §9, risk 1). Such a shape is
-// measured and reported as `open`, and does not fail.
-//
 // A shape of one long line (`long-line`) is edited at 16 places from its
 // start to its end, a transaction each, and read a part at a time: where a
 // line is cut turns on what is in it, so one place tells too little.
@@ -49,7 +43,7 @@ const shapes = execFileSync(binary, { encoding: "utf8" })
     .trim()
     .split("\n")
     .map((line) => line.split(" "))
-    .map(([name, size, sort]) => ({ name, size: Number(size), open: sort === "open", listed: sort === "listed" }))
+    .map(([name, size, sort]) => ({ name, size: Number(size), listed: sort === "listed" }))
     .filter(({ name }) => only.size === 0 || only.has(name));
 const scratch = mkdtempSync(join(tmpdir(), "sublinear-"));
 
@@ -92,18 +86,18 @@ await Promise.all(
 rmSync(scratch, { recursive: true, force: true });
 
 let failed = 0;
-for (const { name, size, open, listed } of shapes) {
+for (const { name, size, listed } of shapes) {
     const small = counts.get(`${name} ${size}`);
     const wide = counts.get(`${name} ${4 * size}`);
     // A listed shape is given a fixed cost of each tile it lists more.
     const more = listed ? wide.tiles - small.tiles : 0;
     const ratio = (wide.cost - PER_TILE * more) / small.cost;
     const over = ratio > LIMIT;
-    if (over && !open) failed += 1;
+    if (over) failed += 1;
     const each = more > 0 ? Math.round((wide.cost - small.cost) / more) : 0;
     const unit = listed ? ` (${small.tiles} and ${wide.tiles} tiles, ${each} Ir a tile more, ${PER_TILE} given)` : "";
     console.log(
-        `${over ? (open ? "open" : "FAIL") : "ok  "} ${name.padEnd(28)} ${String(small.cost).padStart(10)} Ir at ${size}, ` +
+        `${over ? "FAIL" : "ok  "} ${name.padEnd(28)} ${String(small.cost).padStart(10)} Ir at ${size}, ` +
             `${String(wide.cost).padStart(10)} at ${4 * size}: ${ratio.toFixed(2)}x${unit}`
     );
 }

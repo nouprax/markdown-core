@@ -364,7 +364,16 @@ fn resume(tokenizer: &mut Tokenizer, form: Form) -> State {
         tick: false,
         size: 2,
     };
-    State::Redo(StateName::Formula(Step::Line { form, seen }))
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::Formula(Step::Body {
+            form,
+            seen,
+            open: false,
+        }))
+    } else {
+        State::Redo(StateName::Formula(Step::Line { form, seen }))
+    }
 }
 
 /// At the start of a body line, after a line ending.

@@ -42,7 +42,7 @@ use crate::construct::{blank_line, definition, definition_body, table};
 use crate::event::{Content, Link, Name};
 use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Ask, Tokenizer};
 
 /// Bytes a term may start with: any.
 pub const STARTS: Starts = Starts::Any;
@@ -60,7 +60,11 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     let index = tokenizer.point.index;
     // A quick refusal of almost every line: no marker is near.
     let (near, eol, reach) = near(text, index);
-    tokenizer.note_far(reach);
+    tokenizer.ask(Ask::Near {
+        index,
+        near,
+        far: reach,
+    });
     // A term interrupts nothing, and a line that goes on with a table holds
     // none.
     if !near || tokenizer.interrupt || table::open(tokenizer) {

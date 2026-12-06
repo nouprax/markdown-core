@@ -29,6 +29,7 @@ const OUTSIDE: &[&str] = &[
     "cfg_attr",
     "Debug",
     "String",
+    "Target",
     "ToString",
     "any",
     "args",

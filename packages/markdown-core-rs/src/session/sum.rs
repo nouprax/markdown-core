@@ -20,9 +20,19 @@ const FANOUT_MAX: usize = 8;
 /// A summary of a run of items: `combine` is associative, and the default
 /// is the summary of no items.
 pub trait TreeStats: Copy + Default + core::fmt::Debug {
+    /// What a run of items starts in, where what its summary reads as
+    /// turns on the items before it: the default is what the first item
+    /// of a tree starts in.
+    type Flow: Copy + Default;
+
     /// The summary of the run of `self` followed by the run of `right`.
     #[must_use]
     fn combine(&self, right: &Self) -> Self;
+
+    /// What the run after this one starts in, where this one starts in
+    /// `flow`.
+    #[must_use]
+    fn flow(&self, flow: Self::Flow) -> Self::Flow;
 }
 
 /// An item of a tree.
@@ -90,6 +100,20 @@ impl<T: TreeItem> TreeNode<T> {
             T::Stats::default()
         } else {
             self.sums[index - 1]
+        }
+    }
+
+    /// What child `index` starts in, where the node starts in `enter`:
+    /// what the children before it leave.
+    fn flow_at(
+        &self,
+        index: usize,
+        enter: <T::Stats as TreeStats>::Flow,
+    ) -> <T::Stats as TreeStats>::Flow {
+        if index == 0 {
+            enter
+        } else {
+            self.sums[index - 1].flow(enter)
         }
     }
 
@@ -309,22 +333,32 @@ pub enum Walk {
 
 /// What a walk is at.
 pub enum Visit<'a, T: TreeItem> {
-    /// A whole subtree, with its summary and the index of its first item.
-    Tree { stats: T::Stats, first: usize },
-    /// An item, with its index.
-    Item { item: &'a Arc<T>, index: usize },
+    /// A whole subtree, with its summary, the index of its first item,
+    /// and what it starts in.
+    Tree {
+        stats: T::Stats,
+        first: usize,
+        flow: <T::Stats as TreeStats>::Flow,
+    },
+    /// An item, with its index and what it starts in.
+    Item {
+        item: &'a Arc<T>,
+        index: usize,
+        flow: <T::Stats as TreeStats>::Flow,
+    },
 }
 
 /// Walk `node`, whose first item is item `base`, from item `from` on.
 fn walk_in<'a, T: TreeItem>(
     node: &'a TreeNode<T>,
-    base: usize,
+    (base, enter): (usize, <T::Stats as TreeStats>::Flow),
     from: usize,
     visit: &mut impl FnMut(Visit<'a, T>) -> Walk,
 ) -> bool {
     let (first, _) = node.child_at(from.saturating_sub(base).min(node.count() - 1));
     for index in first..node.width() {
         let start = base + node.count_before(index);
+        let flow = node.flow_at(index, enter);
         match &node.kids {
             Kids::Items(items) => {
                 if start < from {
@@ -333,6 +367,7 @@ fn walk_in<'a, T: TreeItem>(
                 if visit(Visit::Item {
                     item: &items[index],
                     index: start,
+                    flow,
                 }) == Walk::Stop
                 {
                     return false;
@@ -347,6 +382,7 @@ fn walk_in<'a, T: TreeItem>(
                     visit(Visit::Tree {
                         stats: child.stats(),
                         first: start,
+                        flow,
                     })
                 } else {
                     Walk::Open
@@ -355,7 +391,7 @@ fn walk_in<'a, T: TreeItem>(
                     Walk::Pass => {}
                     Walk::Stop => return false,
                     Walk::Open => {
-                        if !walk_in(child, start, from, visit) {
+                        if !walk_in(child, (start, flow), from, visit) {
                             return false;
                         }
                     }
@@ -370,7 +406,7 @@ fn walk_in<'a, T: TreeItem>(
 /// (which is not walked).
 fn walk_back_in<'a, T: TreeItem>(
     node: &'a TreeNode<T>,
-    base: usize,
+    (base, enter): (usize, <T::Stats as TreeStats>::Flow),
     before: usize,
     visit: &mut impl FnMut(Visit<'a, T>) -> Walk,
 ) -> bool {
@@ -379,11 +415,13 @@ fn walk_back_in<'a, T: TreeItem>(
         if start >= before {
             continue;
         }
+        let flow = node.flow_at(index, enter);
         match &node.kids {
             Kids::Items(items) => {
                 if visit(Visit::Item {
                     item: &items[index],
                     index: start,
+                    flow,
                 }) == Walk::Stop
                 {
                     return false;
@@ -395,6 +433,7 @@ fn walk_back_in<'a, T: TreeItem>(
                     visit(Visit::Tree {
                         stats: child.stats(),
                         first: start,
+                        flow,
                     })
                 } else {
                     Walk::Open
@@ -403,7 +442,7 @@ fn walk_back_in<'a, T: TreeItem>(
                     Walk::Pass => {}
                     Walk::Stop => return false,
                     Walk::Open => {
-                        if !walk_back_in(child, start, before, visit) {
+                        if !walk_back_in(child, (start, flow), before, visit) {
                             return false;
                         }
                     }
@@ -648,7 +687,7 @@ impl<T: TreeItem> SumTree<T> {
     pub fn walk<'a>(&'a self, from: usize, visit: &mut impl FnMut(Visit<'a, T>) -> Walk) {
         if let Some(root) = self.root.as_ref() {
             if from < root.count() {
-                walk_in(root, 0, from, visit);
+                walk_in(root, (0, Default::default()), from, visit);
             }
         }
     }
@@ -657,7 +696,12 @@ impl<T: TreeItem> SumTree<T> {
     pub fn walk_back<'a>(&'a self, before: usize, visit: &mut impl FnMut(Visit<'a, T>) -> Walk) {
         if let Some(root) = self.root.as_ref() {
             if before > 0 {
-                walk_back_in(root, 0, before.min(root.count()), visit);
+                walk_back_in(
+                    root,
+                    (0, Default::default()),
+                    before.min(root.count()),
+                    visit,
+                );
             }
         }
     }

@@ -4974,3 +4974,134 @@ fn a_cell_is_cut_in_its_text() {
         before = after;
     }
 }
+
+/// What a line asks of the text far after where it starts, the text is
+/// asked again after an edit there, and the piece that asked is read
+/// again where the text tells otherwise: a head row of a table asks the
+/// row of delimiters after it, a row asks its line for a cell, and each
+/// line asks the lines after it for the marker of a definition. An edit
+/// that leaves what was told as it is reads the pieces it is in, and no
+/// piece before them.
+#[test]
+fn what_a_line_asked_is_asked_anew() {
+    let cells = 3_000;
+    let row = |mark: &str| -> String {
+        let mut line: String = (0..cells)
+            .map(|at| match mark {
+                "-" => "| - ".to_string(),
+                _ => format!("| {mark}{at:05} "),
+            })
+            .collect();
+        line.push_str("|\n");
+        line
+    };
+    let (head, rule, rest) = (row("h"), row("-"), row("c"));
+    let source = format!("{head}{rule}{rest}\nafter\n");
+    let far = |text: &str, cell: usize| {
+        let at = text.find(&format!("{cell:05}")).expect("the cell");
+        at + 5
+    };
+    // Each edit, and whether what was told stays as it was.
+    let edits = [
+        (Edit::insert(far(&head, 2_500), "x"), true),
+        (Edit::insert(head.len() + rule.len() / 2 + 3, "-"), true),
+        (
+            Edit::insert(head.len() + rule.len() + far(&rest, 2_000), "x"),
+            true,
+        ),
+        (Edit::insert(far(&head, 2_900), " | new"), false),
+        (Edit::insert(far(&head, 2_800), " | more"), false),
+        (Edit::insert(head.len() + 20, " | - | -"), false),
+        (Edit::insert(source.len() + 20, "\n: body\n"), false),
+    ];
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let mut before = session.snapshot();
+    assert_eq!(before.materialize_ast(), baseline_parse(&source));
+    for (step, (edit, kept)) in edits.into_iter().enumerate() {
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[edit])
+            .expect("edit the table");
+        let now = after.text();
+        assert_eq!(after.materialize_ast(), baseline_parse(&now), "step {step}");
+        let fresh = Session::open(&now, DialectProfile::core()).expect("open");
+        checks::check_same(&now, &after, &fresh.snapshot());
+        diffs::check_diff(&now, &before, &after, &diff);
+        let counters = after.counters();
+        assert_eq!(counters.full_fallbacks, 0);
+        if kept {
+            assert!(
+                counters.scanned_bytes <= 2_048,
+                "step {step} scanned {}",
+                counters.scanned_bytes
+            );
+        }
+        before = after;
+    }
+}
+
+/// HTML that starts as a comment and that no end closes has the tokens
+/// that it has however its line is cut: an edit in the line keeps cuts
+/// that a first read of it does not make.
+#[test]
+fn html_that_no_end_closes_has_the_same_tokens_however_cut() {
+    let init = "<!--abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl";
+    for at in [5, 45, 70] {
+        let steps = [FuzzStep::Lone(Edit::replace(at, at, "]"))];
+        if let Err((at, detail)) = check_trace(init, &steps, true) {
+            panic!("step {at}: {detail}");
+        }
+    }
+}
+
+/// A bracket that the lines of a paragraph in a container leave open
+/// holds the lines between: a key in them is of the bracket.
+#[test]
+fn a_bracket_in_a_container_holds_the_lines_between() {
+    for init in [
+        ">1 [T\nbo\n@k\nx]\n",
+        ">1 [T\n>D\n>bo\n>@k\n>x]\n",
+        "- 1 [T\n  bo\n  @k\n  x]\n",
+        "> - 1 [T\nD\nbo\n@k\nx] *a\nb* [c\nd\n@e]\n",
+    ] {
+        for short in [false, true] {
+            let steps = [FuzzStep::Lone(Edit::replace(0, 0, ""))];
+            if let Err((at, detail)) = check_trace(init, &steps, short) {
+                panic!("step {at} of {init:?}: {detail}");
+            }
+        }
+    }
+}
+
+/// Raw text that a line opens holds the lines up to its end as they were
+/// read: the tiles that they were are listed as no more, with no piece
+/// of them read again.
+#[test]
+fn lines_that_raw_text_takes_in_are_listed_as_no_more() {
+    let word = "abcdefhiklmnopqrstuvwxzABCDEFHIKLMNOPQRSTUVWXZ0123456789";
+    let wide = format!("a |{word}| b || d> ```\n\\|<!--| f |- id#\n|| d \\| e | f |-->");
+    for (init, at) in [("a\n\nb c d\ne <!-- f\nh -->\n", 5), (wide.as_str(), 21)] {
+        let steps = [
+            FuzzStep::Lone(Edit::replace(at, at, "<!--")),
+            FuzzStep::Lone(Edit::replace(at, at + 4, "")),
+        ];
+        for short in [false, true] {
+            if let Err((at, detail)) = check_trace(init, &steps, short) {
+                panic!("step {at} of {init:?}: {detail}");
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_text_holds_a_line_end_as_one_however_it_is_written() {
+    // The formula holds the line between its ends as it is written, and
+    // reads each line end as one: another line end is other text, and no
+    // other node.
+    for short in [false, true] {
+        let init = "a$$\na=b\n$$x|:-|-:|:-:|----\n";
+        let steps = vec![FuzzStep::Lone(Edit::replace(7, 8, "\r"))];
+        if let Err((at, detail)) = check_trace(init, &steps, short) {
+            panic!("step {at}: {detail}");
+        }
+    }
+}

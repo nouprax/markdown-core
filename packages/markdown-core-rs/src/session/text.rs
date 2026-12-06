@@ -182,9 +182,13 @@ impl TextStats {
 }
 
 impl TreeStats for TextStats {
+    type Flow = ();
+
     fn combine(&self, right: &Self) -> Self {
         TextStats::combine(*self, *right)
     }
+
+    fn flow(&self, (): ()) {}
 }
 
 /// One chunk of the text: a whole number of scalars.

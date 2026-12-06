@@ -675,7 +675,12 @@ fn resume(tokenizer: &mut Tokenizer, mode: LexMode) -> State {
     tokenizer.shares.0 = Some(tokenizer.point.index);
     tokenizer.enter(Name::HtmlText);
     tokenizer.attempt(State::Next(StateName::HtmlText(step)), State::Nok);
-    State::Redo(StateName::HtmlText(Step::LineEndingAfter))
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::HtmlText(Step::LineEndingAfterPrefix))
+    } else {
+        State::Redo(StateName::HtmlText(Step::LineEndingAfter))
+    }
 }
 
 /// The `<!--` and the `-->` (the `>` or `->` of an empty one) of the HTML
