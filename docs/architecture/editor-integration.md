@@ -559,7 +559,8 @@ line can be:
   piece of a leaf of one line is where it is after the leaf whole: a tile
   ends with that piece as it does with a complete block (`chain_break`),
   and a lax line after the title of a header is the first content of its
-  callout, whether the title is cut or not (`FlowState::Lax`).
+  callout, whether the title is cut or not: the frame of its container tells
+  at a border that the header ended there (`ContainerFrame::headed`).
 - **Tokens.** Text that a piece ends in and the next goes on with is one
   token, in a paragraph and in raw text alike, so the tokens of a tile are
   the same however it is cut (A2.1 compares them against a fresh parse, whose

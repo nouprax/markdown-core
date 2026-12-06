@@ -2473,6 +2473,38 @@ fn a_lax_line_after_a_cut_title_is_in_its_callout() {
     check_traces(cases);
 }
 
+/// The header of a callout that ended at a border of tiles is told there
+/// by the container that it is in, however deep: the line after it turns
+/// lax and back, and is the first content of the callout each time.
+#[test]
+fn a_line_after_a_header_turns_lax_and_back() {
+    let cases: &[Trace] = &[
+        (
+            "> [!note] title\n> line\n\nafter\n",
+            &[(16, 18, ""), (16, 16, "> "), (16, 18, "")],
+        ),
+        (
+            "> > [!note] title\n> > line\n\nafter\n",
+            &[(20, 22, ""), (18, 20, ""), (18, 18, "> > ")],
+        ),
+        (
+            "- > [!note] title\n  > line\n\nafter\n",
+            &[(20, 22, ""), (18, 20, ""), (18, 18, "  > ")],
+        ),
+        (
+            "> [!note] title\n> line\n> more\n",
+            &[
+                (16, 18, ""),
+                (0, 0, "x"),
+                (0, 1, ""),
+                (9, 9, "\n"),
+                (9, 10, ""),
+            ],
+        ),
+    ];
+    check_traces(cases);
+}
+
 /// A line is cut, or is whole, as its text alone tells: a place that it
 /// was cut at before, which is no text of what the line is now, is none
 /// to cut at, and what is after the title of a header is in its callout

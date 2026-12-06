@@ -31,6 +31,10 @@ pub struct ContainerFrame {
     pub blank_initial: bool,
     pub closed: bool,
     pub marker: u8,
+    /// Whether the header of a callout ended at the border, right in
+    /// this container: a lax line after the border is the first content
+    /// of the callout.
+    pub headed: bool,
 }
 
 fn vacant_frames() -> Arc<[ContainerFrame]> {
@@ -52,6 +56,7 @@ fn hash_frames(frames: &[ContainerFrame]) -> u64 {
         h = h.rotate_left(13) ^ u64::from(f.blank_initial);
         h = h.rotate_left(13) ^ u64::from(f.closed);
         h = h.rotate_left(13) ^ u64::from(f.marker);
+        h = h.rotate_left(13) ^ u64::from(f.headed);
     }
     h
 }
@@ -312,8 +317,9 @@ pub enum LeafLines {
     /// whether raw text that the pieces before left open ends here, and
     /// whether raw text that starts here is left open. `bare` is what the
     /// lines show where raw text that is open before them holds them as
-    /// they are written.
+    /// they are written. `host` tells what the lines are text of.
     Text {
+        host: TextHost,
         lead: bool,
         tail: bool,
         ends: SpanEnds,
@@ -329,6 +335,16 @@ pub enum LeafLines {
     /// opening line tells where that is here. `sealed` tells that its
     /// closing line is here.
     Raw { text: String, sealed: bool },
+}
+
+/// What the lines of text of a leaf are text of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextHost {
+    /// A leaf of their own: a paragraph, a heading, or a cell.
+    Leaf,
+    /// The title of the callout that is open around them: they are of
+    /// its head, and its header ends with their line.
+    Title,
 }
 
 /// Closing span metadata of an open container that exits in this tile.
@@ -577,11 +593,7 @@ impl TileRecord {
         let mut shell = match &node.kind {
             Kind::Paragraph { content }
             | Kind::Heading { content, .. }
-            | Kind::TableCell { content }
-            | Kind::Callout {
-                title: Some(content),
-                ..
-            } => content.last()?,
+            | Kind::TableCell { content } => content.last()?,
             _ => return None,
         };
         while !matches!(
@@ -1126,10 +1138,10 @@ pub(crate) fn chain_break(items: &[TileItem]) -> Option<usize> {
                     TileNode::Leaf {
                         node,
                         open: false,
-                        lines: LeafLines::Text { .. },
+                        lines: LeafLines::Text { host, .. },
                         ..
                     },
-                ) if matches!(node.kind, Kind::Heading { .. } | Kind::Callout { .. }) => {
+                ) if *host == TextHost::Title || matches!(node.kind, Kind::Heading { .. }) => {
                     Some(Chain::Plain)
                 }
                 (Chain::Vacant, _) => Some(Chain::Sole),
@@ -2690,6 +2702,7 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                 node,
                 lines:
                     LeafLines::Text {
+                        host,
                         lead,
                         tail,
                         spans,
@@ -2704,7 +2717,8 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                     u64::from(*lead)
                         | u64::from(*tail) << 1
                         | u64::from(*floor) << 2
-                        | (*rest as u64) << 3,
+                        | u64::from(*host == TextHost::Title) << 3
+                        | (*rest as u64) << 4,
                 );
                 mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
                 mark.bounds(node.span);

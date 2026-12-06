@@ -162,8 +162,9 @@ pub fn prepare_tile(
             )));
         }
     }
-    // The header of a callout is open to a lax line.
-    if flow == FlowState::Lax {
+    // The header of a callout that ended where the tile starts is open to
+    // a lax line.
+    if tokenizer.document.stack.iter().any(|frame| frame.headed) {
         tokenizer.document.open = true;
     }
     if let FlowState::Raw(leaf) = flow {
@@ -354,6 +355,7 @@ fn container_new_before(tokenizer: &mut Tokenizer) -> State {
         size: 0,
         closed: false,
         resume: Resume::Local,
+        headed: false,
     });
     tokenizer
         .document
@@ -403,6 +405,7 @@ fn container_new(tokenizer: &mut Tokenizer, mut index: usize) -> State {
             size: 0,
             closed: false,
             resume: Resume::Local,
+            headed: false,
         };
         tokenizer.attempt(
             State::Next(StateName::Document(Step::ContainerNewAfter)),
@@ -711,6 +714,7 @@ fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
     tokenizer.document.state = Some(state);
 
     let mut document_lazy_continuation_current = false;
+    let mut headed = false;
     let mut stack_index = child.stack.len();
     // A last line with prefixes and no flow after them is blank: it
     // continues nothing. The end after a last line ending is no line.
@@ -747,8 +751,9 @@ fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
         // A callout header takes a lax line as the start of its body. An
         // underline is a paragraph’s line, which a lax line continues, unless
         // it underlines the paragraph before it: that is a heading, closed.
+        headed = name == &Name::Callout;
         if name == &Name::Content
-            || name == &Name::Callout
+            || headed
             || (name == &Name::HeadingSetextUnderline && !underlines(&child.events, before))
         {
             document_lazy_continuation_current = true;
@@ -777,6 +782,12 @@ fn flow_end_inner(tokenizer: &mut Tokenizer, at_eof: bool) -> State {
         tokenizer.document.continued = 0;
         tokenizer.document.closer = None;
         tokenizer.document.open = document_lazy_continuation_current;
+        // The innermost container tells of a header that ended with the
+        // line: the tile after a border here starts open to a lax line.
+        let innermost = tokenizer.document.stack.len().saturating_sub(1);
+        for (index, frame) in tokenizer.document.stack.iter_mut().enumerate() {
+            frame.headed = headed && index == innermost;
+        }
         // Containers would only be interrupting if we’ve continued.
         tokenizer.interrupt = false;
         State::Redo(StateName::Document(Step::ContainerOldBefore))

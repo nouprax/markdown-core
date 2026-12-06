@@ -18,7 +18,9 @@ use crate::construct::raw_lines;
 use crate::construct::table::rule_flows;
 use crate::event::{Block, Event, Inline, Kind as EventKind, Name, Role, Space};
 use crate::session::scope::{Balance, Width};
-use crate::session::tree::{CloseTail, ContainerFrame, LeafLines, OpenHead, TileItem, TileNode};
+use crate::session::tree::{
+    CloseTail, ContainerFrame, LeafLines, OpenHead, TextHost, TileItem, TileNode,
+};
 use crate::tokenizer::{Container, FlowState, LexMode, LineLeaf, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
@@ -873,20 +875,15 @@ impl<'a> Compiler<'a> {
     }
 
     /// The lines that the tile holds of the title of the callout header
-    /// at `index`, which the tile starts or ends in: a callout that holds
-    /// them alone, with the attributes that end the line where the tile
-    /// has them.
+    /// at `index`, which the tile starts or ends in: the node of their
+    /// text, with the attributes that end the line where the tile has
+    /// them.
     fn title_lines(&mut self, index: usize) -> Node {
         let title = self.child(index, Name::CalloutTitle);
         let content = title.map_or_else(Vec::new, |part| self.line_content(part));
         let start = title.map_or(self.start(index), |part| self.start(part));
         let mut node = Node::new(
-            Kind::Callout {
-                variant: None,
-                collapsed: None,
-                title: Some(content),
-                content: vec![],
-            },
+            Kind::Paragraph { content },
             self.span(start, self.end(index)),
         );
         if let Some(attributes) = self.child(index, Name::Attributes) {
@@ -3200,6 +3197,7 @@ pub(crate) fn compile_tile_items(
                                 seam: resumed && input.entry_mid,
                                 open,
                                 lines: LeafLines::Text {
+                                    host: TextHost::Title,
                                     bare: 0,
                                     lead: false,
                                     tail: false,
@@ -3252,6 +3250,7 @@ pub(crate) fn compile_tile_items(
                                 seam: resumed && input.entry_mid,
                                 open,
                                 lines: LeafLines::Text {
+                                    host: TextHost::Leaf,
                                     bare: 0,
                                     lead: false,
                                     tail: false,
@@ -3398,6 +3397,7 @@ impl Compiler<'_> {
                     seam: resumed,
                     open,
                     lines: LeafLines::Text {
+                        host: TextHost::Leaf,
                         bare: 0,
                         lead: false,
                         tail: false,

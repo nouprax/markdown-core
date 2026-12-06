@@ -18,7 +18,7 @@ use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
 use crate::session::text::TextStore;
 use crate::session::tree::{
-    anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TileItem, TileNode,
+    anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
     TileRecord, TileTree,
 };
 use crate::to_ast::{code_whole, comment_whole, formula_whole, metadata_whole, script_text};
@@ -1257,11 +1257,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 // Each line ends with the node of its line ending.
                 let (Kind::Paragraph { content }
                 | Kind::Heading { content, .. }
-                | Kind::TableCell { content }
-                | Kind::Callout {
-                    title: Some(content),
-                    ..
-                }) = &node.kind
+                | Kind::TableCell { content }) = &node.kind
                 else {
                     return;
                 };
@@ -1775,6 +1771,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 };
                 (kind, node.anchor.clone(), node.attributes.clone(), false, 0)
             }
+            // The lines of a title are of the head of their callout.
+            TileItem::Node(TileNode::Leaf {
+                lines:
+                    LeafLines::Text {
+                        host: TextHost::Title,
+                        ..
+                    },
+                ..
+            }) => {
+                let count = run.items.len();
+                out.append(&mut run.items);
+                self.levels[depth].heads += count;
+                return;
+            }
             TileItem::Node(TileNode::Leaf {
                 lines: LeafLines::Text { .. },
                 ..
@@ -1789,14 +1799,6 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         content: vec![],
                     },
                     Kind::TableCell { .. } => Kind::TableCell { content: vec![] },
-                    // The lines of a title are of the head of their
-                    // callout.
-                    Kind::Callout { .. } => {
-                        let count = run.items.len();
-                        out.append(&mut run.items);
-                        self.levels[depth].heads += count;
-                        return;
-                    }
                     _ => Kind::Paragraph { content: vec![] },
                 };
                 // An identifier on the first line of a list item, in its
@@ -1973,7 +1975,11 @@ impl<'a> Reader<'a> {
             }),
             TileItem::Node(TileNode::Leaf {
                 resumed: false,
-                lines: LeafLines::Text { .. },
+                lines:
+                    LeafLines::Text {
+                        host: TextHost::Leaf,
+                        ..
+                    },
                 ..
             }),
         ) = (&rec.rel_items[open], &rec.rel_items[lines])
@@ -2264,13 +2270,15 @@ impl<'a> Reader<'a> {
             tile: open.tile,
             item: open.item + 1,
         };
-        let titled = |node: &Node| matches!(node.kind, Kind::Callout { .. });
         match self.item(first)?.1 {
-            TileItem::Node(TileNode::Leaf { node, .. }) if titled(node) => self
-                .peers(first, depth + 1)?
-                .0
-                .tail
-                .filter(|tail| titled(tail)),
+            TileItem::Node(TileNode::Leaf {
+                lines:
+                    LeafLines::Text {
+                        host: TextHost::Title,
+                        ..
+                    },
+                ..
+            }) => self.peers(first, depth + 1)?.0.tail,
             _ => None,
         }
     }

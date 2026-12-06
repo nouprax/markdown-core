@@ -73,6 +73,10 @@ pub struct ContainerState {
     pub closed: bool,
     /// Cross-tile lifecycle of this frame.
     pub resume: Resume,
+    /// Whether the header of a callout ended with the line before, right
+    /// in this container: a lax line after it is the first content of the
+    /// callout, as one after a line of a paragraph goes on with it.
+    pub headed: bool,
 }
 
 /// Multi-line flow construct open across line or tile borders.
@@ -109,10 +113,6 @@ pub enum FlowState {
     /// A leaf of one line is open at a border in that line: the line goes
     /// on after the border with the text of the leaf.
     Line(LineLeaf),
-    /// The header of a callout ended at the border, and the line after
-    /// the border is a lax one: the content that it starts is the first
-    /// of the callout.
-    Lax,
 }
 
 impl FlowState {

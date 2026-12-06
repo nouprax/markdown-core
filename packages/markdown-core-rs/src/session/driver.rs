@@ -5847,6 +5847,7 @@ fn probe_line_prefix(
             size: frame.size,
             closed: frame.closed,
             resume: Resume::Open,
+            headed: frame.headed,
         })
         .collect();
     let scratch = document::lead(
@@ -5908,6 +5909,7 @@ fn tok_stack_to_frames(
             blank_initial: cs.blank_initial,
             closed: cs.closed,
             marker,
+            headed: cs.headed,
         });
     }
     out
@@ -6126,6 +6128,7 @@ fn scan_tile_once(
                 size: f.size,
                 closed: f.closed,
                 resume: Resume::Open,
+                headed: f.headed,
             });
         }
         if let Some(exited_kind) = entry_state.exited {
@@ -6135,6 +6138,7 @@ fn scan_tile_once(
                 size: 0,
                 closed: false,
                 resume: Resume::Exited,
+                headed: false,
             });
         }
         let mut state = document::prepare_tile(
@@ -6156,7 +6160,6 @@ fn scan_tile_once(
         let mut keep_stack_len = 0usize;
         let mut cut_pierced = false;
         let mut cut_content = false;
-        let mut cut_lax = false;
         let mut cut_prose = false;
         // How much cells of the row that the tile was cut in ended before
         // the cut, and whether the cut is in the text of a cell.
@@ -6531,20 +6534,8 @@ fn scan_tile_once(
                             .is_some_and(|child| content_open(child));
                     // The header of a callout takes a lax line as the
                     // first content of the callout.
-                    let header = lax
-                        && was_lax
-                        && tok.document.child.as_ref().is_some_and(|child| {
-                            child.stack.is_empty()
-                                && child.events.last().is_some_and(|last| {
-                                    let end = skip::opt_back(
-                                        &child.events,
-                                        child.events.len() - 1,
-                                        &[Name::LineEnding],
-                                    );
-                                    last.name == Name::LineEnding
-                                        && child.events[end].name == Name::Callout
-                                })
-                        });
+                    let header =
+                        lax && was_lax && tok.document.stack.iter().any(|frame| frame.headed);
                     let on = forced && (in_prose || (starts && (content || header)));
                     let keep = if on {
                         // What closed where the tile started is not open.
@@ -6569,7 +6560,6 @@ fn scan_tile_once(
                         // What interrupts content interrupts an
                         // identifier line too, whatever line is after it.
                         cut_content = content || named;
-                        cut_lax = on && header && !content;
                         cut_prose = forced && in_prose;
                         probed = next_end;
                         done_scan = true;
@@ -6675,8 +6665,6 @@ fn scan_tile_once(
         let exit_flow =
             if cut_prose || (exit_flow == FlowState::Idle && cut_content && !cut_pierced) {
                 FlowState::Paragraph
-            } else if exit_flow == FlowState::Idle && cut_lax {
-                FlowState::Lax
             } else {
                 exit_flow
             };
@@ -7538,6 +7526,7 @@ fn build_exit_frames(
             blank_initial: cs.blank_initial,
             closed: cs.closed,
             marker: in_frames[idx].marker,
+            headed: cs.headed,
         });
     }
 
@@ -7588,6 +7577,7 @@ fn build_exit_frames(
             blank_initial: cs.blank_initial,
             closed: cs.closed,
             marker,
+            headed: cs.headed,
         });
         cur_from = chosen + 1;
         cur_to = exits[chosen];
@@ -8126,6 +8116,7 @@ fn compile_block_record(
                     width,
                     rest,
                     floor,
+                    ..
                 },
             ..
         }) = item
