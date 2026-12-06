@@ -5092,6 +5092,121 @@ fn lines_that_raw_text_takes_in_are_listed_as_no_more() {
     }
 }
 
+/// A line that a leaf keeps as written shows the same whatever leaf
+/// that is: where another leaf holds it, and it is cut otherwise, its
+/// containers are others and it reads as it did.
+#[test]
+fn a_line_kept_as_written_reads_the_same_in_another_leaf() {
+    for short in [false, true] {
+        let init = "a\n\n:: %| c1 |- #id#\n ```\n ```rust\n\\\\[x\\\\]\\[x\\\\] - | - |\n| v1 | v2 |[id]\n[ma\n";
+        let steps = vec![
+            FuzzStep::Lone(Edit::replace(3, 7, "<![CDATA[")),
+            FuzzStep::Lone(Edit::replace(3, 12, ":: %")),
+        ];
+        if let Err((at, detail)) = check_trace(init, &steps, short) {
+            panic!("step {at}: {detail}");
+        }
+    }
+}
+
+/// Lines that are read as one are one tile, which ends where it is cut
+/// when read so: past the lines where their block goes on, as a row of a
+/// table does to the blank line after it. The tiles after it are read
+/// from there, and from where the lines end when they are tiles again.
+#[test]
+fn a_tile_of_lines_read_as_one_ends_where_it_is_cut() {
+    let cases: &[Trace] = &[
+        (
+            "| a | b |\n| - | - |\nxxxxxxxxxxxxxxxx[[Wi1. Alias]]e\n\nab\n",
+            &[
+                (36, 38, ""),
+                (36, 36, "[["),
+                (53, 53, "c\n"),
+                (48, 50, ""),
+                (48, 48, "]]"),
+                (52, 53, ""),
+            ],
+        ),
+        (
+            "| a | b |\n| - | - |\nxxxxxxxxxxxxxxxx[[Wi1. Alias]]e\n\n- ab\n  c\n",
+            &[(36, 38, ""), (36, 36, "[["), (52, 53, ""), (52, 52, "\n")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A line opens a leaf that a later line closes where the text has such
+/// a line in the containers of the first: the text is asked, and the
+/// line reads again where a line that is written tells otherwise, in no
+/// container and in one, near the line and far from it.
+#[test]
+fn a_line_that_a_later_line_closes_reads_as_the_text_tells() {
+    let cases: &[Trace] = &[
+        // A tab before the fence is as wide as code is: no closing line.
+        (
+            "%%\na\n\t%%\nb\n",
+            &[(5, 6, ""), (5, 5, "  \t"), (5, 8, " ")],
+        ),
+        ("%%\na\n  \t%%\nb\n", &[(7, 8, "")]),
+        // The closing line is none, and is one again; a line between is
+        // in no container, is in one again, and closes.
+        (
+            "> %%\n> a\n> b\n> %%\n\nc\n",
+            &[
+                (17, 17, "x"),
+                (17, 18, ""),
+                (9, 11, ""),
+                (9, 9, "> "),
+                (11, 12, "%%"),
+                (11, 13, "\t%%"),
+            ],
+        ),
+        // The text ends with no closing line, and then with one.
+        ("> %%\n> a\n> b", &[(12, 12, "\n> %%"), (13, 15, "")]),
+        ("%%\na\nb\n", &[(7, 7, "%%\n"), (7, 8, "")]),
+        ("---\na: b\nc\n", &[(11, 11, "---\n"), (11, 12, "")]),
+        // In an item, and in a block quote of one.
+        (
+            "- %%\n  a\n  %%\n- b\n",
+            &[(9, 11, ""), (9, 9, "  "), (5, 7, ""), (5, 5, "   ")],
+        ),
+        (
+            "- > %%\n  > a\n  > %%\n  b\n",
+            &[(13, 15, ""), (13, 13, "> "), (9, 10, ""), (9, 9, ">")],
+        ),
+    ];
+    check_traces(cases);
+    // Far from the line: more lines than a tile reads.
+    for (head, line, tail) in [
+        ("%%\n", "word\n", "%%\n\nafter\n"),
+        ("> %%\n", "> word\n", "> %%\n\nafter\n"),
+        ("- %%\n", "  word\n", "  %%\n\nafter\n"),
+    ] {
+        let source = format!("{head}{}{tail}", line.repeat(600));
+        let mid = head.len() + 300 * line.len();
+        let end = head.len() + 600 * line.len();
+        let fence = end + tail.find("%%").expect("expected a fence");
+        let edits = [
+            // A line between is another, and one more.
+            (mid + line.len() - 2, mid + line.len() - 1, "x"),
+            (mid, mid, line),
+            // The closing line is none, and is one again.
+            (fence + 2, fence + 2, "x"),
+            (fence + 2, fence + 3, ""),
+            // A line between closes, and does not.
+            (
+                mid,
+                mid,
+                &tail[..tail.find('\n').expect("expected a line") + 1],
+            ),
+            (mid, mid + 1, "x"),
+            // A line between is in no container.
+            (mid, mid + line.len(), "x\n"),
+        ];
+        check_traces(&[(&source, &edits)]);
+    }
+}
+
 #[test]
 fn raw_text_holds_a_line_end_as_one_however_it_is_written() {
     // The formula holds the line between its ends as it is written, and

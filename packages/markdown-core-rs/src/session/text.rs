@@ -546,47 +546,6 @@ impl TextStore {
         found.or(run.is(line).then_some(start))
     }
 
-    /// The start of the last line that is `line`, in `O(log n)`.
-    pub fn last_line(&self, line: Line) -> Option<usize> {
-        // The scan of what is read of the line that the search is in,
-        // from the end of the text back, and where what is not read ends.
-        let mut run = LineScan::default();
-        let mut end = self.len_bytes();
-        let mut found = None;
-        self.tree.walk_back(usize::MAX, &mut |visit| match visit {
-            Visit::Tree { stats, .. } => {
-                if !stats.fed {
-                    run = stats.head.then(run);
-                } else if stats.tail.then(run).is(line) {
-                    found = Some(end - stats.tail_len);
-                    return Walk::Stop;
-                } else if stats.lines(line) == 0 {
-                    run = stats.head;
-                } else {
-                    return Walk::Open;
-                }
-                end -= stats.bytes;
-                Walk::Pass
-            }
-            Visit::Item { item, .. } => {
-                let base = end - item.data.len();
-                let mut to = item.data.len();
-                while let Some(before) = item.data[..to].iter().rposition(|byte| ends_line(*byte)) {
-                    if LineScan::of(&item.data[before + 1..to]).then(run).is(line) {
-                        found = Some(base + before + 1);
-                        return Walk::Stop;
-                    }
-                    run = LineScan::default();
-                    to = before;
-                }
-                run = LineScan::of(&item.data[..to]).then(run);
-                end = base;
-                Walk::Pass
-            }
-        });
-        found.or(run.is(line).then_some(0))
-    }
-
     /// What the bytes of `bounds`, which no line ends in, are to a table,
     /// in `O(log n)`: a chunk that the bounds end in is read, and what is
     /// between two such chunks is summed up.
@@ -617,6 +576,38 @@ impl TextStore {
                 } else {
                     RowScan::of(&item.data[from.min(to)..to])
                 });
+                base += item.data.len();
+                Walk::Pass
+            }
+        });
+        out
+    }
+
+    /// What the bytes of `bounds`, which no line ends in, are to the lines
+    /// that the text tells of, in `O(log n)`, as [`row`][Self::row] is.
+    pub fn scan(&self, bounds: Bounds) -> LineScan {
+        let end = bounds.end.min(self.len_bytes());
+        let mut out = LineScan::default();
+        let Some(place) = self.tree.seek(|sum| sum.bytes > bounds.start) else {
+            return out;
+        };
+        let mut base = place.before.bytes;
+        self.tree.walk(place.index, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if base < bounds.start || base + stats.bytes > end {
+                    return Walk::Open;
+                }
+                out = out.then(stats.head);
+                base += stats.bytes;
+                Walk::Pass
+            }
+            Visit::Item { item, .. } => {
+                if base >= end {
+                    return Walk::Stop;
+                }
+                let from = bounds.start.saturating_sub(base);
+                let to = (end - base).min(item.data.len());
+                out = out.then(LineScan::of(&item.data[from.min(to)..to]));
                 base += item.data.len();
                 Walk::Pass
             }
@@ -685,6 +676,11 @@ impl TextStore {
     /// Export full document text (explicit `O(n)` operation).
     pub fn full_text(&self) -> String {
         self.slice_str(Bounds::new(0, self.len_bytes()))
+    }
+
+    /// Where the line starts that holds `from`, in `O(log n)`.
+    pub fn line_start_from(&self, from: usize) -> usize {
+        self.start_of_line(self.line_of(from.min(self.len_bytes())))
     }
 
     /// The offset after the line ending of the line that holds `from`,

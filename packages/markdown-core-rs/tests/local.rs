@@ -160,6 +160,9 @@ const VERBATIM: &[&str] = &[
     "html-block",
     "indented-code",
     "comment-block",
+    "quoted-comment",
+    "quoted-comment-open",
+    "quoted-comment-line",
     "metadata",
     "long-solid-code",
 ];

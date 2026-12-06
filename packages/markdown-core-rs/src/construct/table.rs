@@ -342,15 +342,14 @@ pub fn head_at(
         return (None, far);
     }
     // A row that goes on with content takes any indentation.
-    let (_, columns) = indent(text, point, eol);
+    let (_, columns) = text.indent(point, eol);
     if !interrupt && columns >= TAB_SIZE {
         return (None, far);
     }
     let Some(cells) = text.row(index, eol).cells() else {
         return (None, far);
     };
-    let next =
-        eol + 1 + usize::from(text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n'));
+    let next = text.line_after(eol);
     if next >= len {
         return (None, far);
     }
@@ -363,7 +362,7 @@ pub fn head_at(
         vs: 0,
     };
     let rule = flow_start(text, &start, stack, end).is_some_and(|from| {
-        let (_, columns) = indent(text, &from, end);
+        let (_, columns) = text.indent(&from, end);
         columns < TAB_SIZE && text.row(from.index, end).rule_cells() == Some(cells)
     });
     (rule.then_some(cells), far)
@@ -432,22 +431,6 @@ fn flow_start(
 /// How much bytes of a line past the window are read first for its
 /// containers.
 const LEAD_SIZE: usize = 64;
-
-/// Where the spaces and tabs from `point` end, before `end`, and how much
-/// columns they take.
-fn indent(text: &ParseState, point: &Point, end: usize) -> (usize, usize) {
-    let mut index = point.index;
-    let mut column = point.column;
-    while index < end {
-        match text.at(index) {
-            Some(b' ') => column += 1,
-            Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
-            _ => break,
-        }
-        index += 1;
-    }
-    (index, column - point.column)
-}
 
 fn blank(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ')

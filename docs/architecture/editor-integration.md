@@ -419,7 +419,14 @@ whitespace for a `FormulaBlock`). A leaf of one tile is a complete `Node` in
 line that opens them: whether such a line is there is asked of the text,
 which keeps of each stretch of a line what it is to those lines
 (`util::line::LineScan` in `TextStats`), so the opening line is read with no
-scan to the closer.
+scan to the closer. In no container the text tells where the first such
+line is, with no line between read; in containers each line after the
+opening one is read as far as its containers go, and what is after them is
+summed up (`raw_lines::closes_at`), so no line is read for its length. The
+answer is kept with the tile (`Ask::Closes`): an edit after the tile asks
+again of the lines that it wrote alone (`LineSort`), and the tile is read
+again where one of them closes the leaf, is in no such container, or is
+the line that told.
 
 A paragraph, and a setext heading, of more than one line is split the same
 way: one tile per line, or per group of lines that an inline construct could
@@ -1056,9 +1063,17 @@ A3.4, but for `wide-table@start` (risk 1).
      view of the text, as much of them as the construct goes on, and no
      piece is changed where it does not form. Where it forms, and is no raw
      text, the pieces that it is in are read as one, from its first to its
-     last: that extent is told by the text alone. Brackets, labels and
-     groups of citations unite no pieces: what they are is asked of the
-     text (`CiteScan`).
+     last: that extent is told by the text alone. The tile that reads
+     them so holds each piece as it reads alone (`TileRecord::alone`):
+     what ties the pieces is told by those, and by nothing that an earlier
+     read left, and where they are read as one no more each is a tile
+     again, with no line scanned anew. The tile ends where it is cut when
+     read so, which can be past the pieces (a row of a table takes the
+     blank line after it): the tiles after it are read from there, and
+     from where the pieces end when they are tiles again, up to a tile
+     that starts as it was read to (`tail`). Brackets, labels and groups of
+     citations unite no pieces: what they are is asked of the text
+     (`CiteScan`).
    - A mark that opens raw text, written before a mark that closes it, turns
      what is between the two into raw text. The pieces between are kept as
      they were read, and the summaries tell that raw text holds them

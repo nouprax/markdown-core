@@ -298,8 +298,8 @@ pub enum LeafLines {
     /// with the last there, and `tail` that the text ends in raw text that
     /// goes on in the piece after. `ends` are the loose ends of the lines:
     /// what ties them to the lines in other tiles. They are those of the
-    /// lines read as one and, in a tile that unites lines
-    /// ([`TileRecord::united`]), those of each line read alone.
+    /// lines read as one and, in a tile that reads lines as one
+    /// ([`TileRecord::alone`]), those of each line read alone.
     /// `spans` tells how much nodes of the text that the pieces before
     /// left open end here, and how much that start here are left open:
     /// the first nodes of the node, each in the one before, are what is
@@ -481,10 +481,11 @@ pub struct TileRecord {
     pub hosts: Vec<InlineHostSlot>,
     /// Bracketed tile-relative AST operations (`Node`, `Open`, `ItemStep`, `Close`).
     pub rel_items: Arc<Vec<TileItem>>,
-    /// The loose ends of the lines of a paragraph that the tile unites,
-    /// each read alone: lines that such ends tie, which would each be a
-    /// tile otherwise. A tile that holds the whole paragraph has them too.
-    pub united: Option<SpanEnds>,
+    /// The lines of a paragraph that the tile reads as one: each as it
+    /// reads alone, a tile of its own, which it is again where the lines
+    /// are read as one no more. What ties the lines is told by these, and
+    /// by nothing that the tile kept of when it was read.
+    pub alone: Option<Arc<[Arc<TileRecord>]>>,
     /// Cached single-tile summary.
     pub cached_stats: TileStats,
 }
@@ -1791,6 +1792,15 @@ impl TileTree {
             tree: self
                 .tree
                 .splice(tile_idx, tile_idx + 1, core::slice::from_ref(replacement)),
+        }
+    }
+
+    /// The tree with `records` where its tiles `tiles` are (`O(log B)`
+    /// and the records).
+    #[must_use]
+    pub(crate) fn splice(&self, tiles: Range<usize>, records: &[Arc<TileRecord>]) -> Self {
+        Self {
+            tree: self.tree.splice(tiles.start, tiles.end, records),
         }
     }
 

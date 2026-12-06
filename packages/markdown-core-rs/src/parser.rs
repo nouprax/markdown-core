@@ -8,6 +8,8 @@ use crate::session::text::TextStore;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Definitions, Tokenizer};
+use crate::util::constant::TAB_SIZE;
+use crate::util::line::{Line, LineScan};
 use crate::util::row::RowScan;
 use std::borrow::Cow;
 
@@ -87,6 +89,69 @@ impl ParseState<'_> {
             }
             _ => RowScan::of(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
         }
+    }
+
+    /// What the bytes from `from` to `to`, which no line ends in, are to
+    /// the lines that the text tells of, summed up as [`row`][Self::row]
+    /// is.
+    pub fn scan(&self, from: usize, to: usize) -> LineScan {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                store.scan(crate::ast::Bounds::new(base + from, base + to))
+            }
+            _ => LineScan::of(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
+    /// Where the first line at or after `from`, where a line starts, is
+    /// `line`: the text tells so past each line that is none, and where
+    /// the bytes are all of the text each line is read.
+    pub fn line_from(&self, from: usize, line: Line) -> Option<usize> {
+        if let Some((store, base)) = self.store {
+            return store.line_from(base + from, line).map(|at| at - base);
+        }
+        let mut at = from;
+        while at < self.bytes.len() {
+            let end = self.line_end(at);
+            if LineScan::of(&self.bytes[at..end]).is(line) {
+                return Some(at);
+            }
+            at = self.line_after(end);
+        }
+        None
+    }
+
+    /// Where the line starts that holds the byte at `index`.
+    pub fn line_back(&self, index: usize) -> usize {
+        match self.store {
+            Some((store, base)) => store.line_start_from(base + index).saturating_sub(base),
+            None => self.bytes[..index.min(self.bytes.len())]
+                .iter()
+                .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                .map_or(0, |at| at + 1),
+        }
+    }
+
+    /// Where the line starts after the one that ends at `end`, before its
+    /// line ending.
+    pub fn line_after(&self, end: usize) -> usize {
+        end + 1 + usize::from(self.at(end) == Some(b'\r') && self.at(end + 1) == Some(b'\n'))
+    }
+
+    /// Where the spaces and tabs from `point` end, before `end`, and how
+    /// much columns they take.
+    pub fn indent(&self, point: &Point, end: usize) -> (usize, usize) {
+        let mut index = point.index;
+        let mut column = point.column;
+        while index < end {
+            match self.at(index) {
+                Some(b' ') => column += 1,
+                Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
+                _ => break,
+            }
+            index += 1;
+        }
+        (index, column - point.column)
     }
 
     pub fn has_rule(&self, id: RuleId) -> bool {

@@ -19,6 +19,7 @@ use crate::session::profile::{Feature, RuleId};
 use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
+use crate::util::line::Line;
 use crate::util::{constant::TAB_SIZE, edit_map::EditMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -614,6 +615,19 @@ pub enum Ask {
         bare: bool,
         far: usize,
     },
+    /// Whether a line from `point` on closes a leaf that the line before
+    /// it opens, in the containers `stack` of that line: a line that is
+    /// `line`. `last` is where the line starts that told so, which closes
+    /// the leaf or is in no such containers, or where the text ends; `far`
+    /// is where that line ends.
+    Closes {
+        point: Point,
+        stack: Vec<ContainerState>,
+        line: Line,
+        found: bool,
+        last: usize,
+        far: usize,
+    },
 }
 
 impl Ask {
@@ -621,7 +635,7 @@ impl Ask {
     #[must_use]
     pub fn start(&self) -> usize {
         match self {
-            Ask::Head { point, .. } => point.index,
+            Ask::Head { point, .. } | Ask::Closes { point, .. } => point.index,
             Ask::Near { index, .. } | Ask::Bare { index, .. } => *index,
         }
     }
@@ -630,7 +644,10 @@ impl Ask {
     #[must_use]
     pub fn far(&self) -> usize {
         match self {
-            Ask::Head { far, .. } | Ask::Near { far, .. } | Ask::Bare { far, .. } => *far,
+            Ask::Head { far, .. }
+            | Ask::Near { far, .. }
+            | Ask::Bare { far, .. }
+            | Ask::Closes { far, .. } => *far,
         }
     }
 
@@ -641,7 +658,10 @@ impl Ask {
             (Ask::Head { cells, .. }, Ask::Head { cells: others, .. }) => cells == others,
             (Ask::Near { near, .. }, Ask::Near { near: others, .. }) => near == others,
             (Ask::Bare { bare, .. }, Ask::Bare { bare: others, .. }) => bare == others,
-            (Ask::Head { .. } | Ask::Near { .. } | Ask::Bare { .. }, _) => false,
+            (Ask::Closes { found, .. }, Ask::Closes { found: others, .. }) => found == others,
+            (Ask::Head { .. } | Ask::Near { .. } | Ask::Bare { .. } | Ask::Closes { .. }, _) => {
+                false
+            }
         }
     }
 }
@@ -983,6 +1003,9 @@ pub struct Ahead {
     pub found: bool,
     /// How many more lines a lookahead tokenizer may try.
     pub lines: usize,
+    /// Where the rest of a line starts after its containers, in a
+    /// lookahead tokenizer with no test.
+    pub rest: Option<Point>,
 }
 
 /// Label starts and matched labels of text.

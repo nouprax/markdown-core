@@ -256,6 +256,19 @@ pub const CASES: &[Case] = &[
     ("metadata", 1_000, |n| {
         raw_lines(n, "---\n", ("- item ", "\n"), "---\n")
     }),
+    // A comment block in a container: what closes it is a line in the
+    // containers of the line that opens it.
+    ("quoted-comment", 1_000, |n| {
+        raw_lines(n, "> %%\n", ("> comment line ", "\n"), "> %%\n")
+    }),
+    // A line in a container that no line closes as a comment block.
+    ("quoted-comment-open", 1_000, |n| {
+        raw_lines(n, "> %%\n", ("> line ", "\n"), "")
+    }),
+    // A comment block in a container, of one long line.
+    ("quoted-comment-line", 4_000, |n| {
+        one_line(n, "> %%\n> ", "word", "\n> %%\n\nafter\n")
+    }),
     ("long-paragraph", 1_000, |n| {
         let mut doc = String::with_capacity(n * 40);
         for idx in 0..n {

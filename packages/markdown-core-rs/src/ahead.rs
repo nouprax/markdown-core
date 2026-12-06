@@ -15,8 +15,9 @@
 //! The lookahead runs in its own tokenizer, so its events are dropped.
 
 use crate::event::Point;
+use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{ContainerState, Definitions, Tokenizer};
 
 /// Whether one of the next `lines` lines after the one `tokenizer` is at the
 /// end of passes `test` under the containers of the current line.
@@ -58,6 +59,62 @@ pub fn ahead(tokenizer: &mut Tokenizer, test: StateName, lines: usize) -> bool {
     scratch.ahead.found
 }
 
+/// Where the rest of the line of `text` at `start` starts, which ends at
+/// `end`, after the containers `stack` of a line before it: when each
+/// goes on in the line, and none ends with it. As much of the line is
+/// read as its containers take, however long it is.
+pub fn rest(
+    text: &ParseState,
+    start: &Point,
+    stack: &[ContainerState],
+    end: usize,
+) -> Option<Point> {
+    if stack.is_empty() {
+        return Some(start.clone());
+    }
+    // The line ending is read with the line, as a container may ask of it.
+    let whole = text.line_after(end).min(text.end());
+    let mut size = REST_SIZE;
+    loop {
+        let to = (start.index + size).min(whole);
+        let bytes = text.far(start.index, to);
+        let part = ParseState {
+            bytes: &bytes,
+            definitions: Definitions::default(),
+            profile: text.profile,
+            lookup: None,
+            store: None,
+        };
+        let first = Point {
+            index: 0,
+            ..start.clone()
+        };
+        let mut scratch = Tokenizer::new(first, &part);
+        scratch.document.stack.extend_from_slice(stack);
+        scratch.ahead.lines = 1;
+        // Once the containers have told, what is left of the part is passed.
+        let told = State::Next(StateName::Ahead(Step::Told));
+        scratch.attempt(told.clone(), told.clone());
+        let line = State::Next(StateName::Ahead(Step::Line));
+        let state = if to == whole {
+            scratch.run((0, 0), (bytes.len(), 0), line)
+        } else {
+            scratch.push((0, 0), (bytes.len(), 0), line)
+        };
+        // What is read tells, or the part is all of the line.
+        if state == told || to == whole {
+            return scratch.ahead.rest.map(|point| Point {
+                index: start.index + point.index,
+                ..point
+            });
+        }
+        size *= 2;
+    }
+}
+
+/// How much bytes of a line are read first for its containers.
+const REST_SIZE: usize = 64;
+
 /// At the start of a line.
 fn line(tokenizer: &mut Tokenizer) -> State {
     let len = tokenizer.parse_state.bytes.len();
@@ -84,7 +141,11 @@ fn cont(tokenizer: &mut Tokenizer) -> State {
         // The closing fence of the innermost directive ends the containers.
         State::Nok
     } else {
-        let test = tokenizer.ahead.test.expect("expected a test");
+        // With no test, the line is asked where its rest starts alone.
+        let Some(test) = tokenizer.ahead.test else {
+            tokenizer.ahead.rest = Some(tokenizer.point.clone());
+            return State::Ok;
+        };
         tokenizer.attempt(
             State::Next(StateName::Ahead(Step::Found)),
             State::Next(StateName::Ahead(Step::Skip)),
@@ -130,6 +191,15 @@ fn skip(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// After the containers of a line have told, to the end of what is read.
+fn told(tokenizer: &mut Tokenizer) -> State {
+    if tokenizer.current.is_none() {
+        return State::Ok;
+    }
+    tokenizer.consume();
+    State::Next(StateName::Ahead(Step::Told))
+}
+
 /// Steps of a lookahead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -138,6 +208,7 @@ pub enum Step {
     Kept,
     Found,
     Skip,
+    Told,
 }
 
 impl From<Step> for StateName {
@@ -154,5 +225,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Kept => kept(tokenizer),
         Step::Found => found(tokenizer),
         Step::Skip => skip(tokenizer),
+        Step::Told => told(tokenizer),
     }
 }

@@ -12,12 +12,23 @@
 pub enum Line {
     /// A line that is exactly `---`.
     Rule,
-    /// A line that is `%%` after at most three spaces or tabs, with
-    /// spaces and tabs alone after it.
+    /// A line that is `%%` after at most three spaces, with spaces and
+    /// tabs alone after it: a tab before it is as wide as four spaces
+    /// are, where a line starts.
     Fence,
 }
 
-/// The places of a line: at its start, after one to three spaces or tabs (`1..=3`),
+impl Line {
+    /// How much columns of spaces may be before the line at most.
+    pub fn lead(self) -> usize {
+        match self {
+            Line::Rule => 0,
+            Line::Fence => 3,
+        }
+    }
+}
+
+/// The places of a line: at its start, after one to three spaces (`1..=3`),
 /// after one `%`, in a `%%` fence, after one or two `-` (`6..=7`), in a
 /// `---` line, and where the line is none that is told of.
 const START: u64 = 0;
@@ -33,7 +44,7 @@ const PLACES: u64 = 10;
 /// The place after `byte` at `place`.
 fn turn(place: u64, byte: u8) -> u64 {
     match (place, byte) {
-        (START..SPACES, b'\t' | b' ') | (DASH..RULE, b'-') => place + 1,
+        (START..SPACES, b' ') | (DASH..RULE, b'-') => place + 1,
         (START..=SPACES, b'%') => MARK,
         (MARK, b'%') | (FENCE, b'\t' | b' ') => FENCE,
         (START, b'-') => DASH,

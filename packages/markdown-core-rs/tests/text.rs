@@ -377,10 +377,8 @@ fn plain_line(bytes: &[u8], line: Line) -> bool {
     match line {
         Line::Rule => bytes == b"---",
         Line::Fence => {
-            let lead = bytes
-                .iter()
-                .take_while(|byte| matches!(byte, b' ' | b'\t'))
-                .count();
+            // A tab is as wide as four spaces are, where a line starts.
+            let lead = bytes.iter().take_while(|byte| **byte == b' ').count();
             lead < 4
                 && bytes[lead..].starts_with(b"%%")
                 && bytes[lead + 2..]
@@ -408,8 +406,8 @@ fn plain_lines(text: &str, from: usize, line: Line) -> Vec<usize> {
 }
 
 /// The `---` lines and the `%%` lines of a text are found from each line
-/// start, and the last of each, in a new text and in an edited one,
-/// whatever the leaves cut.
+/// start, and what a part of a line is to them is summed up, in a new
+/// text and in an edited one, whatever the leaves cut.
 #[test]
 fn lines_of_the_text_are_found() {
     let parts = [
@@ -446,11 +444,22 @@ fn lines_of_the_text_are_found() {
                     );
                 }
                 assert_eq!(store.line_from(text.len() + 1, line), None);
-                assert_eq!(
-                    store.last_line(line),
-                    plain_lines(&text, 0, line).last().copied(),
-                    "the last {line:?} at step {step} of round {round}"
-                );
+                // What a part of a line is to those lines is summed up
+                // as it is read: from where it starts in the line to
+                // where the line ends.
+                for _ in 0..20 {
+                    let from = starts[mix.below(starts.len())];
+                    let line_end = text.as_bytes()[from..]
+                        .iter()
+                        .position(|byte| matches!(byte, b'\n' | b'\r'))
+                        .map_or(text.len(), |more| from + more);
+                    let start = from + mix.below(line_end - from + 1);
+                    assert_eq!(
+                        store.scan(Bounds::new(start, line_end)).is(line),
+                        plain_line(&text.as_bytes()[start..line_end], line),
+                        "{line:?} of {start}..{line_end} at step {step} of round {round}"
+                    );
+                }
             }
             let borders: Vec<usize> = text
                 .char_indices()

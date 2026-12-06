@@ -40,15 +40,16 @@
 //! [code_indented]: crate::construct::code_indented
 //! [html_flow]: crate::construct::html_flow
 
-use crate::ahead::ahead;
+use crate::ahead::rest;
 use crate::construct::parts::non_lazy_continuation;
 use crate::construct::parts::space_or_tab::space_or_tab_min_max;
 use crate::construct::{
     blank_line, code_indented, comment, flow, formula, frontmatter, html_flow, raw_flow,
 };
-use crate::event::Name;
+use crate::event::{Name, Point};
+use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::{FlowState, Tokenizer};
+use crate::tokenizer::{Ask, ContainerState, FlowState, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 use crate::util::line::Line;
 
@@ -206,10 +207,7 @@ pub fn is_leaf(name: Name) -> bool {
 ///   | ~~~
 /// ```
 pub fn open(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
-    if leaf
-        .needs()
-        .is_some_and(|line| !closes(tokenizer, leaf, line))
-    {
+    if leaf.needs().is_some_and(|line| !closes(tokenizer, line)) {
         return State::Nok;
     }
     tokenizer.concrete = leaf.concrete();
@@ -217,19 +215,100 @@ pub fn open(tokenizer: &mut Tokenizer, leaf: RawLeaf) -> State {
     State::Redo(StateName::RawLines(Step::Line { leaf }))
 }
 
-/// Whether a line that closes `leaf` is after the line that opens it,
-/// at the line ending of which the tokenizer is: `line`, under no
-/// container, which the text tells of where it is far, and else a line
-/// under the containers of the opening line, which is looked for.
-fn closes(tokenizer: &mut Tokenizer, leaf: RawLeaf, line: Line) -> bool {
-    match tokenizer.parse_state.store {
-        Some((store, base)) if tokenizer.ahead.count == 0 => store
-            .line_from(base + tokenizer.point.index + 1, line)
-            .is_some(),
-        _ => match leaf.turn() {
-            Turn::Closer(closer) => ahead(tokenizer, closer, usize::MAX),
-            Turn::More(_) | Turn::Within(_) => false,
-        },
+/// Whether a line that closes a leaf is after the line that opens it,
+/// at the line ending of which the tokenizer is: a line that is `line`,
+/// in the containers of the opening line. The text is asked
+/// ([`closes_at`]), so that the line that opens turns on what the text
+/// tells, and not on each line between.
+fn closes(tokenizer: &mut Tokenizer, line: Line) -> bool {
+    if tokenizer.current != Some(b'\n') {
+        return false;
+    }
+    let point = Point {
+        line: tokenizer.point.line + 1,
+        column: 1,
+        index: tokenizer.point.index + 1,
+        vs: 0,
+    };
+    let stack = tokenizer.ahead.stack[..tokenizer.ahead.count].to_vec();
+    let (found, last, far) = closes_at(tokenizer.parse_state, &point, &stack, line);
+    tokenizer.ask(Ask::Closes {
+        point,
+        stack,
+        line,
+        found,
+        last,
+        far,
+    });
+    found
+}
+
+/// Whether a line of `text` from `point` on, where a line starts, closes
+/// a leaf in the containers `stack`, as `line`; where the line starts
+/// that tells so, and where it ends. Each line before that one goes on
+/// in the containers and closes nothing; that one closes the leaf, or is
+/// in no such containers, or the text ends with none.
+///
+/// In no container each line goes on, so the text tells where the first
+/// such line is, far from here, with no line between read.
+pub fn closes_at(
+    text: &ParseState,
+    point: &Point,
+    stack: &[ContainerState],
+    line: Line,
+) -> (bool, usize, usize) {
+    let len = text.end();
+    if stack.is_empty() {
+        return match text.line_from(point.index, line) {
+            Some(at) => (true, at, text.line_after(text.line_end(at)).min(len)),
+            None => (false, len, len),
+        };
+    }
+    let mut point = point.clone();
+    while point.index < len {
+        let next = text.line_after(text.line_end(point.index)).min(len);
+        match LineSort::of(text, &point, stack, line) {
+            LineSort::Closes => return (true, point.index, next),
+            LineSort::Ends => return (false, point.index, next),
+            LineSort::Holds => {}
+        }
+        point = Point {
+            line: point.line + 1,
+            column: 1,
+            index: next,
+            vs: 0,
+        };
+    }
+    (false, len, len)
+}
+
+/// What a line is to a leaf that a line before it opens and a later line
+/// closes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LineSort {
+    /// A line in the containers of the leaf that does not close it.
+    Holds,
+    /// The line that closes the leaf.
+    Closes,
+    /// A line in no such containers: the leaf is not open in it.
+    Ends,
+}
+
+impl LineSort {
+    /// What the line of `text` at `point` is, in the containers `stack`,
+    /// to a leaf that a line which is `line` closes. The line is read as
+    /// far as its containers go, and what is after them is summed up.
+    pub fn of(text: &ParseState, point: &Point, stack: &[ContainerState], line: Line) -> Self {
+        let end = text.line_end(point.index);
+        let Some(from) = rest(text, point, stack, end) else {
+            return LineSort::Ends;
+        };
+        let (index, columns) = text.indent(&from, end);
+        if columns <= line.lead() && text.scan(index, end).is(line) {
+            LineSort::Closes
+        } else {
+            LineSort::Holds
+        }
     }
 }
 

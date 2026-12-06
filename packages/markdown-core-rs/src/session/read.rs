@@ -482,11 +482,15 @@ impl Reader<'_> {
                 .collect()
         };
         let (ones, twos) = (firsts(&left), firsts(&right));
+        // What a leaf shows is told by its sort, and by its name where it
+        // is a delimiter: a line that a leaf keeps as written shows the
+        // same whatever leaf that is, which is of the containers.
         let leaf = |leaf: &Leaf, base: usize| {
+            let sort = leaf.name.sort();
             (
                 leaf.bounds.start - base,
                 leaf.bounds.end - base,
-                leaf.name,
+                (sort, (sort == Sort::Delimiter).then_some(leaf.name)),
                 leaf.block,
                 leaf.fence,
                 leaf.frames,
