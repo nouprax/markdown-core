@@ -5408,3 +5408,57 @@ FuzzStep::Lone(Edit::replace(115,115,"$x+1$"))];
             .unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
     }
 }
+
+/// Lines that raw text holds no more are text again, as they were read when
+/// they were text last. A line of them with a `]` that a start before it
+/// turned then is told anew: the start may be in what the raw text holds
+/// still.
+#[test]
+fn lines_that_raw_text_holds_no_more_are_told_of_no_start_in_it() {
+    let init = "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ";
+    let steps = vec![
+        FuzzStep::Lone(Edit::replace(258, 258, "```\n")),
+        FuzzStep::Lone(Edit::replace(97, 100, "[")),
+        FuzzStep::Lone(Edit::replace(469, 472, "$$\na=b\n$$\n")),
+        FuzzStep::Lone(Edit::replace(172, 172, "](u)")),
+        FuzzStep::Lone(Edit::replace(62, 62, "```rust\n")),
+        FuzzStep::Dual(
+            Edit::replace(165, 168, "```\n\n"),
+            Edit::replace(1395, 1398, "<![CDATA["),
+        ),
+    ];
+    check_trace(init, &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// How much lines a tile that reads on comes to hold is told by the
+/// lines, wherever each of them is cut: a piece reads on in its line, and
+/// a tile of whole lines with as much lines as it holds.
+#[test]
+fn a_tile_that_reads_on_holds_the_lines_that_its_lines_tell() {
+    let init = "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n";
+    let steps = vec![FuzzStep::Lone(Edit::replace(15,18,"#id#\n")),
+FuzzStep::Dual(Edit::replace(17,17,"@k ["),Edit::replace(28,31,"**")),
+FuzzStep::Lone(Edit::replace(2,5,"![[embed.png]]")),
+FuzzStep::Lone(Edit::replace(1,2,"## Head {#id}\n")),
+FuzzStep::Lone(Edit::replace(54,57,"1,2,3,\"k\":4,")),
+FuzzStep::Lone(Edit::replace(54,58,"## Head {#id}\n")),
+FuzzStep::Lone(Edit::replace(86,89,"#id#\n")),
+FuzzStep::Lone(Edit::replace(40,45,"![[embed.png]]")),
+FuzzStep::Lone(Edit::replace(0,107,">## Head {#id}\n!%%[embed.png]] 1. Deep c#i@k [d\n\nainer\n## Head[id}\n3,\"k\":4,*s\nc---\n x #id#\n;\n``$$\n")),
+FuzzStep::Lone(Edit::replace(41,42,"](u)")),
+FuzzStep::Lone(Edit::replace(46,49,"$$\na=b\n$$\n")),
+FuzzStep::Lone(Edit::replace(1,6,"|:-|-:|:-:|-|-|\n")),
+FuzzStep::Lone(Edit::replace(65,70,"| a | b || d \\| e | f |\n")),
+FuzzStep::Lone(Edit::replace(102,103,"@ex.am")),
+FuzzStep::Dual(Edit::replace(64,65,"|:-|-:|:-:|-|-|\n"),Edit::replace(97,100,"- ")),
+FuzzStep::Lone(Edit::replace(129,134,"-->")),
+FuzzStep::Dual(Edit::replace(46,49,"🦀"),Edit::replace(85,88,"|20x30]")),
+FuzzStep::Lone(Edit::replace(24,27,"\n")),
+FuzzStep::Dual(Edit::replace(35,38,"## Head {#id}\n"),Edit::replace(122,125,"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567")),
+FuzzStep::Lone(Edit::replace(2,6,"> ")),
+FuzzStep::Dual(Edit::replace(36,39,"[t](u \""),Edit::replace(203,206,"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567")),
+FuzzStep::Lone(Edit::replace(53,61,"---\n")),
+FuzzStep::Lone(Edit::replace(255,258,"|:-|-:|:-:|-|-|\n")),
+FuzzStep::Lone(Edit::replace(316,317,"]]>"))];
+    check_trace(init, &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}

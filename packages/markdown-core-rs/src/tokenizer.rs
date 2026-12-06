@@ -723,6 +723,12 @@ impl SpanEnds {
     /// parenthesis. It reads each other byte as it is, so of the text
     /// after it what tells is the first that holds one.
     pub const DEST: u64 = 1 << 58;
+
+    /// Shown by text that was told of the brackets around it: a start
+    /// before it that a `]` of it closes, or a link or a group that it is
+    /// in. It pairs with nothing: lines that are text again after raw
+    /// text held them are found by it, and told anew.
+    pub const TOLD: u64 = 1 << 59;
     /// Each loose end that is asked of the text after it: that text is
     /// not read as one with it, but where what it is asked forms. What
     /// scans is asked where the text shows its end, and what waits is

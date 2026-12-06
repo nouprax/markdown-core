@@ -2657,9 +2657,11 @@ fn flip(
             return out;
         }
         let mut done: Option<usize> = None;
-        // A piece of it that offers an end ties others to it, and one
-        // that shows an end alone is tied to no piece of it.
-        for (spot, _, _) in loose_of(tree, (from, end), depth, (0, PAIRS)) {
+        // A piece of it that offers an end ties others to it. One that
+        // shows an end alone is tied to no piece of it: where it was
+        // told of the brackets around it when the stretch was text last,
+        // those may be no text of its lines now, and it is told anew.
+        for (spot, _, _) in loose_of(tree, (from, end), depth, (SpanEnds::TOLD, PAIRS)) {
             if done.is_some_and(|last| spot.tile <= last) {
                 continue;
             }
@@ -3091,7 +3093,7 @@ fn whole(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize
 /// The loose ends that tie lines to be read as one. What scans is asked of
 /// the text after it, and what pairs across lines does so as each line is
 /// read.
-const UNITES: u64 = !SpanEnds::SCANS & !COUPLES;
+const UNITES: u64 = !SpanEnds::SCANS & !COUPLES & !SpanEnds::TOLD;
 
 /// The loose ends that pair across lines, each line read alone: runs of
 /// attention markers, brackets, and what a bracket around a line holds
@@ -3171,14 +3173,35 @@ fn hulls(
         {
             (first, last) = tied(tree, (tile, *wide), prose.depth, UNITES);
         }
-        // A tile that reads on is read with the tiles after it: as much
-        // of them as the lines that were united in it since each was read
-        // alone, so that each such step reads twice as much. How much it
-        // holds otherwise tells nothing: a tile that united lines before
-        // is read line by line first.
+        // A tile that reads on is read with what is after it. A piece of
+        // a line is read with the pieces of that line after it: as much
+        // of them as the pieces that were united in it since each was
+        // read alone, so that each such step reads twice as much, and
+        // no more than the line has. A tile of whole lines is read with
+        // as much lines after it as it holds. So how much lines a tile
+        // comes to hold is told by the lines, wherever each is cut. How
+        // much it holds otherwise tells nothing: a tile that united
+        // lines before is read line by line first.
         if first == last && prose.open && reads_on(rec) {
-            let count = made.get(&start).copied().unwrap_or(1);
-            for _ in 0..count {
+            let mid = |tile: usize| {
+                tree.tile_at(tile)
+                    .is_some_and(|(_, next)| next.entry_state.pos == LinePos::MidLine)
+            };
+            let whole = !mid(last + 1);
+            let held = |rec: &TileRecord| {
+                rec.alone.as_ref().map_or(1, |lines| {
+                    let more = lines.iter().skip(1);
+                    1 + more
+                        .filter(|line| line.entry_state.pos != LinePos::MidLine)
+                        .count()
+                })
+            };
+            let mut count = if whole {
+                held(rec)
+            } else {
+                made.get(&start).copied().unwrap_or(1)
+            };
+            while count > 0 {
                 let Some((_, next)) = tree.tile_at(last + 1) else {
                     break;
                 };
@@ -3187,6 +3210,14 @@ fn hulls(
                 };
                 last += 1;
                 if !more.open {
+                    break;
+                }
+                // Pieces are counted in a line, and lines after it.
+                let ends = !mid(last + 1);
+                if ends || !whole {
+                    count -= 1;
+                }
+                if ends && !whole {
                     break;
                 }
             }
@@ -8263,6 +8294,18 @@ fn compile_block_record(
                 }
             });
         ends.shows |= (shown & SpanEnds::WAITS) | SpanEnds::tail(shown);
+        // What the lines were told of the brackets around them.
+        let told = |host: &&InlineHostSlot| {
+            let told = &host.data.brackets;
+            !told.far.is_empty() || told.linked || told.floor.is_some()
+        };
+        if hosts
+            .iter()
+            .filter(|host| hosted(node, host))
+            .any(|host| told(&host))
+        {
+            ends.shows |= SpanEnds::TOLD;
+        }
         // What the lines show in raw text that holds them as written.
         *bare = hosts.iter().filter(|host| hosted(node, host)).fold(
             (shown & SpanEnds::WAITS) | SpanEnds::tail(shown),
