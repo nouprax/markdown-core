@@ -440,6 +440,7 @@ pub const LINES: &[&str] = &[
     "long-solid-wide",
     "long-solid-code",
     "long-solid-cell",
+    "quoted-comment-line",
 ];
 
 /// How much places a shape of one long line is edited at.

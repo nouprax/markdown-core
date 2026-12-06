@@ -1000,6 +1000,9 @@ impl Finder<'_> {
             };
             let mut pieces = here.state.tree.records(part.pieces.start);
             let mut raw = here.state.tree.raw_at(part.pieces.start);
+            // How much nodes of the text are open: none where a tile
+            // starts.
+            let mut open = 0;
             let mut at = from.start;
             // The walk of the other side: its pieces from a tile on,
             // that tile, and where it starts.
@@ -1011,8 +1014,9 @@ impl Finder<'_> {
                 for piece in pieces.by_ref() {
                     size += piece.tile_bytes;
                     own.push(piece);
-                    let ends = piece.ends_tile(raw);
+                    let (ends, left) = piece.ends_of(raw, open);
                     raw = piece.stats().flows(raw);
+                    open = left;
                     if ends {
                         break;
                     }
@@ -1380,13 +1384,13 @@ fn transact(
     }
 
     // Step 2: Map edits to initial rescan windows over `prior.tree`.
-    let (windows, told) =
+    let (windows, told, known) =
         build_rescan_windows(prior, &new_text, &pos_map, new_profile, &mut counters);
     let mut pass = replace_tiles(
         prior,
         (new_text, &pos_map, doc_span_end),
         new_profile,
-        &windows,
+        (&windows, &known),
         ids,
         switches,
         &mut counters,
@@ -1427,7 +1431,7 @@ fn replace_tiles(
     prior: &DriverState,
     (new_text, pos_map, doc_span_end): (TextStore, &PositionMap, usize),
     new_profile: &DialectProfile,
-    windows: &[RescanWindow],
+    (windows, known): (&[RescanWindow], &Answers),
     ids: &mut IdSource,
     switches: FaultSwitch,
     counters: &mut Counters,
@@ -1555,7 +1559,12 @@ fn replace_tiles(
             let raw = scan_tile_at(
                 &new_text,
                 new_profile,
-                (cur_new_pos, 0, &kept),
+                (
+                    cur_new_pos,
+                    0,
+                    &kept,
+                    known.get(&cur_new_pos).map_or(&[], Vec::as_slice),
+                ),
                 &cur_cp,
                 switches,
                 counters,
@@ -2383,6 +2392,7 @@ fn ask(
             profile: Some(profile),
             lookup: Some(&state.relations),
             store: None,
+            known: &[],
         };
         let mut tok = Tokenizer::new(rec.block_events[host.head_event_idx].point.clone(), &ps);
         let before = host_seams(
@@ -3521,7 +3531,7 @@ fn tail(
         let raw = scan_tile_at(
             &state.text,
             profile,
-            (at, 0, &[]),
+            (at, 0, &[], &[]),
             &entry,
             switches,
             counters,
@@ -3791,7 +3801,7 @@ fn bond(
     let raw = scan_tile_at(
         &state.text,
         profile,
-        (start, hold, &[]),
+        (start, hold, &[], &[]),
         &head.entry_state,
         switches,
         counters,
@@ -5292,7 +5302,7 @@ fn rebuild_all_on_text(
         let raw = scan_tile_at(
             &text,
             profile,
-            (pos, 0, &[]),
+            (pos, 0, &[], &[]),
             &cur_cp,
             switches,
             &mut counters,
@@ -5460,13 +5470,16 @@ fn old_bounds_touched(pos_map: &PositionMap, old_bounds: Bounds) -> bool {
     false
 }
 
+/// What the text told tiles, by where each tile starts.
+type Answers = BTreeMap<usize, Vec<Ask>>;
+
 fn build_rescan_windows(
     prior: &DriverState,
     new_text: &TextStore,
     pos_map: &PositionMap,
     profile: &DialectProfile,
     counters: &mut Counters,
-) -> (Vec<RescanWindow>, BTreeMap<usize, Vec<Ask>>) {
+) -> (Vec<RescanWindow>, Answers, Answers) {
     let tile_count = prior.tree.piece_count();
     // The tiles that asked the text past an edit, and that it tells what
     // it told them: where each starts, and what it tells now.
@@ -5489,6 +5502,7 @@ fn build_rescan_windows(
             profile: Some(profile),
             lookup: None,
             store: Some((new_text, base)),
+            known: &[],
         };
         let mut asks = Vec::with_capacity(rec.asks.len());
         for ask in &rec.asks {
@@ -5616,15 +5630,71 @@ fn build_rescan_windows(
         }
         fused.push(win);
     }
-    // A tile that is read again is told nothing.
+    // A tile that is read again is told nothing. What it asked of the
+    // lines up to a far one, and the text tells still, is known where
+    // the tile starts now: the scan that asks it again is told so.
+    let mut known: BTreeMap<usize, Vec<Ask>> = BTreeMap::new();
     for win in &fused {
         for tile in win.start_tile..win.stop_tile {
-            if let Some((start, _)) = prior.tree.tile_at(tile) {
-                told.remove(&start);
+            let Some((start, rec)) = prior.tree.tile_at(tile) else {
+                continue;
+            };
+            told.remove(&start);
+            let base = pos_map.old_to_new(start, Side::Right);
+            let text = ParseState {
+                bytes: &[],
+                definitions: Definitions::default(),
+                profile: Some(profile),
+                lookup: None,
+                store: Some((new_text, base)),
+                known: &[],
+            };
+            let still: Vec<Ask> = rec
+                .asks
+                .iter()
+                .filter_map(|ask| {
+                    let Ask::Closes { point, .. } = ask else {
+                        return None;
+                    };
+                    let at = pos_map
+                        .old_to_new(start + point.index, Side::Left)
+                        .checked_sub(base)?;
+                    let now = anew(ask, &text, (start, pos_map));
+                    let Ask::Closes {
+                        stack,
+                        line,
+                        found,
+                        last,
+                        far,
+                        ..
+                    } = now
+                    else {
+                        return None;
+                    };
+                    now_same(ask, found).then(|| Ask::Closes {
+                        point: Point {
+                            index: at,
+                            ..point.clone()
+                        },
+                        stack,
+                        line,
+                        found,
+                        last,
+                        far,
+                    })
+                })
+                .collect();
+            if !still.is_empty() {
+                known.insert(base, still);
             }
         }
     }
-    (fused, told)
+    (fused, told, known)
+}
+
+/// Whether the text tells `found` of what `ask` asked, as it told it.
+fn now_same(ask: &Ask, found: bool) -> bool {
+    matches!(ask, Ask::Closes { found: was, .. } if *was == found)
 }
 
 /// Ask the text `text` what `ask` asked: the line is where it was, from
@@ -5832,6 +5902,7 @@ fn probe_line_prefix(
         profile: Some(profile),
         lookup: None,
         store: None,
+        known: &[],
     };
     let start = Point {
         line: 1,
@@ -5925,7 +5996,7 @@ fn tok_stack_to_frames(
 fn scan_tile_at(
     store: &TextStore,
     profile: &DialectProfile,
-    (tile_start, hold, kept): (usize, usize, &[usize]),
+    (tile_start, hold, kept, known): (usize, usize, &[usize], &[Ask]),
     entry_state: &CheckpointState,
     switches: FaultSwitch,
     counters: &mut Counters,
@@ -5940,25 +6011,28 @@ fn scan_tile_at(
     // of the text past it: the last answer to each.
     let mut firm = 0;
     let mut asks: Vec<Ask> = Vec::new();
-    let mut heard = |firm: &mut usize, (read, more): (usize, Vec<Ask>)| {
+    let heard = |asks: &mut Vec<Ask>, firm: &mut usize, (read, more): (usize, Vec<Ask>)| {
         *firm = (*firm).max(read);
         asks.retain(|ask| more.iter().all(|other| other.start() != ask.start()));
         asks.extend(more);
     };
     loop {
+        // A scan that asks what the text told before and tells still
+        // (`known`), or what it told a scan before, is told the same.
+        let told: Vec<Ask> = known.iter().chain(&asks).cloned().collect();
         let scan = scan_tile_once(
             store,
             profile,
             tile_start,
             entry_state.clone(),
-            (limit, floor, kept),
+            (limit, floor, kept, &told),
             switches,
             counters,
         );
         let (mut raw, window) = match scan {
             Scan::Prose { at, seen, asked } => {
                 reach = reach.max(seen);
-                heard(&mut firm, asked);
+                heard(&mut asks, &mut firm, asked);
                 limit = Some(Limit {
                     at,
                     prose: true,
@@ -5971,7 +6045,7 @@ fn scan_tile_at(
         };
         reach = reach.max(raw.tile_bytes + raw.read_ahead_bytes);
         let own = raw.tile_bytes + raw.firm_ahead_bytes;
-        heard(&mut firm, (own, core::mem::take(&mut raw.asks)));
+        heard(&mut asks, &mut firm, (own, core::mem::take(&mut raw.asks)));
         if raw.unsettled && raw.exit_state.pos == LinePos::MidLine && raw.exit_state.flow.text() {
             // The content was not settled where its line was cut.
             floor = raw.tile_bytes + skip;
@@ -6064,7 +6138,7 @@ fn scan_tile_once(
     profile: &DialectProfile,
     tile_start: usize,
     entry_state: CheckpointState,
-    (limit, floor, kept): (Option<Limit>, usize, &[usize]),
+    (limit, floor, kept, known): (Option<Limit>, usize, &[usize], &[Ask]),
     switches: FaultSwitch,
     counters: &mut Counters,
 ) -> Scan {
@@ -6109,6 +6183,7 @@ fn scan_tile_once(
             profile: Some(profile),
             lookup: None,
             store: Some((store, tile_start)),
+            known,
         };
         let mut tok = Tokenizer::new(
             Point {
@@ -6729,6 +6804,7 @@ fn scan_tile_once(
             profile: Some(profile),
             lookup: None,
             store: None,
+            known: &[],
         };
         heading::settle(&mut events, &tile_ps);
         loop {
@@ -7462,6 +7538,7 @@ fn line_indent_after_containers(
         profile: tok.parse_state.profile,
         lookup: None,
         store: None,
+        known: &[],
     };
     let start = Point {
         line: 1,
@@ -7793,6 +7870,7 @@ fn run_inline_host(
         profile: Some(env.profile),
         lookup: Some(env.relations),
         store: None,
+        known: &[],
     };
 
     let head = &env.block_events[head_event_idx];

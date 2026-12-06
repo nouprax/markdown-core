@@ -84,6 +84,7 @@ pub fn rest(
             profile: text.profile,
             lookup: None,
             store: None,
+            known: &[],
         };
         let first = Point {
             index: 0,

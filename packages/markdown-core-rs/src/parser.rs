@@ -7,7 +7,7 @@ use crate::session::profile::{DialectProfile, Feature, RuleId};
 use crate::session::text::TextStore;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
-use crate::tokenizer::{Definitions, Tokenizer};
+use crate::tokenizer::{Ask, Definitions, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 use crate::util::line::{Line, LineScan};
 use crate::util::row::RowScan;
@@ -32,6 +32,10 @@ pub struct ParseState<'a> {
     /// past the window is asked of it, so that a long line is told what
     /// it is from its first bytes.
     pub store: Option<(&'a TextStore, usize)>,
+    /// What the text told before of lines past the window, and tells
+    /// still: an answer that took the lines up to a far one to tell is
+    /// not asked again.
+    pub known: &'a [Ask],
 }
 
 impl ParseState<'_> {
@@ -187,6 +191,7 @@ pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
         profile: None,
         lookup: None,
         store: None,
+        known: &[],
     };
 
     let start = Point {

@@ -521,6 +521,28 @@ impl TileRecord {
         self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
     }
 
+    /// Whether a tile ends where the piece does, as the tree counts its
+    /// tiles, and how much nodes of the text are open there: a line that
+    /// ends in a node of the text is of one tile with the lines that the
+    /// node is in. `raw` tells that raw text is open where the piece
+    /// starts, and `open` how much nodes of the text are.
+    #[must_use]
+    pub(crate) fn ends_of(&self, raw: bool, open: u32) -> (bool, u32) {
+        let lex = if raw {
+            self.cached_stats.veil
+        } else {
+            self.cached_stats.text
+        };
+        if lex.tiles > 0 && lex.spans.closes >= open {
+            (true, 0)
+        } else {
+            (
+                false,
+                open.saturating_sub(lex.spans.closes) + lex.spans.opens,
+            )
+        }
+    }
+
     /// The lines of a paragraph that the piece starts with, when raw text
     /// that is open where it starts holds them as they are written: they
     /// go on from the lines before, and were read as text. Which item they

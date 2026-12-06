@@ -5252,3 +5252,50 @@ fn raw_text_holds_a_line_end_as_one_however_it_is_written() {
         }
     }
 }
+
+/// HTML that a line closes ends with that line, wherever the line is cut
+/// after what closes it: right after it too.
+#[test]
+fn html_is_shut_where_its_line_is_cut_after_what_closes_it() {
+    let rest = "f0123456789abcdef0123456789abcdef0123456789a";
+    for (open_line, close) in [
+        ("<![CDATA[", "]]>"),
+        ("<!-- x", "-->"),
+        ("<?x", "?>"),
+        ("<!x", ">"),
+        ("<script>", "</script>"),
+    ] {
+        for lead in 0..8 {
+            let text = format!(
+                "{open_line}\nr\n{}{close}{rest}\nDef\n\nafter\n",
+                "a".repeat(lead)
+            );
+            for short in [true, false] {
+                let snap = open(&text, DialectProfile::core(), short).snapshot();
+                assert_eq!(
+                    dump(&snap.materialize_ast(), &text),
+                    dump(&baseline_parse(&text), &text),
+                    "{text:?} (short rows: {short})"
+                );
+            }
+        }
+    }
+}
+
+/// The tiles of a container whose fields change are listed tile by tile
+/// as the tree counts them: lines that a node of the text ties are one
+/// tile there, of the owner of the first.
+#[test]
+fn lines_that_a_node_ties_are_listed_as_one_tile_of_a_container() {
+    let init = "[a w0 w919 w838 w757 w676 w595 w514 w433 w352 w271 w190 w109 w28 w947 w866 w785 w704 w623 w542 w461 w380 w299 w218 w137 w56 w975 w894 w813 w732 w651 w570 w489 w408 w327 w246 w165 w84 w3 w922 w841 w760 w679 w598 w517 w436 w355 w274 w193 w112 w31 w950 w869 w788";
+    let steps = vec![FuzzStep::Lone(Edit::replace(0,105,"@-->==^```\n][id]b; :::```\n box](u)$::: box\ninner\n:::\n+1```rust\n:\n[]```rust\n[^---\nid] note text\n\nd]")),
+FuzzStep::Lone(Edit::replace(14,19,"\\\\(")),
+FuzzStep::Dual(Edit::replace(3,6,"!["),Edit::replace(96,96,"[id]")),
+FuzzStep::Dual(Edit::replace(32,35,"> "),Edit::replace(51,54,"|:-|-:|:-:|-|-|\n")),
+FuzzStep::Dual(Edit::replace(45,48,"😀😀😀"),Edit::replace(99,102,"| c1 | c2 |\n| - | - |\n| v1 | v2 |\n")),
+FuzzStep::Dual(Edit::replace(53,59,"![[embed.png]]"),Edit::replace(89,92,"{.cls # anchor}")),
+FuzzStep::Lone(Edit::replace(114,116,"---\n"))];
+    if let Err((at, detail)) = check_trace(init, &steps, false) {
+        panic!("step {at}: {detail}");
+    }
+}

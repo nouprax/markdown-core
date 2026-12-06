@@ -604,8 +604,7 @@ fn continuation(tokenizer: &mut Tokenizer, kind: u8) -> State {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::ContinuationRawTagOpen { kind }))
     } else if kind == DECLARATION && tokenizer.current == Some(b'>') {
-        tokenizer.consume();
-        State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
+        shut(tokenizer, kind)
     } else if kind == INSTRUCTION && tokenizer.current == Some(b'?') {
         tokenizer.consume();
         State::Next(StateName::HtmlFlow(Step::ContinuationDeclarationInside {
@@ -676,8 +675,7 @@ fn continuation_raw_end_tag(tokenizer: &mut Tokenizer, kind: u8, start: usize) -
             let name = slice.as_str().to_ascii_lowercase();
 
             if HTML_RAW_NAMES.contains(&name.as_str()) {
-                tokenizer.consume();
-                State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
+                shut(tokenizer, kind)
             } else {
                 State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
             }
@@ -736,11 +734,18 @@ fn continuation_declaration_inside(tokenizer: &mut Tokenizer, kind: u8) -> State
             kind,
         }))
     } else if tokenizer.current == Some(b'>') {
-        tokenizer.consume();
-        State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
+        shut(tokenizer, kind)
     } else {
         State::Redo(StateName::HtmlFlow(Step::Continuation { kind }))
     }
+}
+
+/// At the last character of what closes HTML of `kind`: the HTML is shut
+/// from it on, wherever its line is cut after it.
+fn shut(tokenizer: &mut Tokenizer, kind: u8) -> State {
+    tokenizer.consume();
+    tokenizer.flow = FlowState::Raw(RawLeaf::Html { kind, shut: true });
+    State::Next(StateName::HtmlFlow(Step::ContinuationClose { kind }))
 }
 
 /// In closed continuation: everything we get until the eol/eof is part of it.
@@ -751,7 +756,6 @@ fn continuation_declaration_inside(tokenizer: &mut Tokenizer, kind: u8) -> State
 /// ```
 fn continuation_close(tokenizer: &mut Tokenizer, kind: u8) -> State {
     let leaf = RawLeaf::Html { kind, shut: true };
-    tokenizer.flow = FlowState::Raw(leaf);
     match tokenizer.current {
         None | Some(b'\n') => {
             tokenizer.exit(Name::HtmlFlowData);

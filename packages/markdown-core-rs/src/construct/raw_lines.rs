@@ -258,6 +258,23 @@ pub fn closes_at(
     line: Line,
 ) -> (bool, usize, usize) {
     let len = text.end();
+    // What the text told of the line before, it tells still.
+    let known = text.known.iter().rev().find_map(|ask| match ask {
+        Ask::Closes {
+            point: at,
+            stack: around,
+            line: sort,
+            found,
+            last,
+            far,
+        } if at.index == point.index && *sort == line && around.as_slice() == stack => {
+            Some((*found, *last, *far))
+        }
+        _ => None,
+    });
+    if let Some(known) = known {
+        return known;
+    }
     if stack.is_empty() {
         return match text.line_from(point.index, line) {
             Some(at) => (true, at, text.line_after(text.line_end(at)).min(len)),
