@@ -130,6 +130,12 @@ uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapsho
  * in the lower, or UINT64_MAX when there is none or `snapshot` is NULL. */
 uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
 
+/* Returns the offset in the session's unit of byte `offset` of the snapshot's
+ * UTF-8 text, which is where the span of a node starts or ends, or UINT32_MAX
+ * when `offset` is past the text or inside a character, or `snapshot` is
+ * NULL. */
+uint32_t markdown_core_snapshot_unit_at(const markdown_core_snapshot *snapshot, uint32_t offset);
+
 #ifdef __cplusplus
 }
 #endif
