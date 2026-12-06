@@ -396,6 +396,9 @@ pub struct InlineData {
     /// text starts that goes on from the text before, and that goes on in
     /// the text after.
     pub(crate) lex: (LexMode, LexMode),
+    /// What the text is to an address of the text around it
+    /// ([`Tokenizer::local`](crate::tokenizer::Tokenizer::local)).
+    pub(crate) local: (bool, bool),
     pub(crate) shares: (Option<usize>, Option<usize>),
     /// The opener of raw text that the text after closes, which the host
     /// was then read with: where it starts and what closes it.

@@ -313,6 +313,24 @@ pub const CASES: &[Case] = &[
     ("long-line-runs", 4_000, |n| {
         one_line(n, "*", "x* word", "\n\nafter\n")
     }),
+    // A line with no space in it: fields that commas part.
+    ("long-solid", 4_000, |n| solid(n, "", ";k,", "\n\nafter\n")),
+    // A line that is one word of letters and digits.
+    ("long-solid-word", 4_000, |n| {
+        solid(n, "", "word", "\n\nafter\n")
+    }),
+    // A line with no space in it, of characters that are no letters.
+    ("long-solid-wide", 4_000, |n| {
+        solid(n, "", "\u{1F600}\u{4E2D}", "\n\nafter\n")
+    }),
+    // A line with no space in it that is kept as written.
+    ("long-solid-code", 4_000, |n| {
+        solid(n, "```\n", ";k,", "\n```\n\nafter\n")
+    }),
+    // A line with no space in it that is one cell of a row.
+    ("long-solid-cell", 4_000, |n| {
+        solid(n, "| h |\n| - |\n| ", ";k,", " |\n\nafter\n")
+    }),
 ];
 
 /// A document of a leaf whose lines are kept as written: `head`, `n`
@@ -347,6 +365,22 @@ fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
     (doc, Edit::replace(pos, pos + 5, "XXXXX"))
 }
 
+/// A document of one line with no space in it that starts with `head`, of
+/// `n` numbered parts that start with `part`, with `tail` after it, and
+/// the edit of its middle part.
+fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 16 + 64);
+    doc.push_str("lead\n\n");
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{part}{idx:05}"));
+    }
+    doc.push_str(tail);
+    let needle = format!("{part}{:05}", n / 2);
+    let pos = doc.find(&needle).expect("expected middle part") + part.len();
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
+
 /// Edits that cost the size of what they turn into another construct: a
 /// mark that opens raw text, written in one long line before a mark that
 /// closes it, turns what is between the two into raw text, and each tile
@@ -361,6 +395,11 @@ pub const OPEN: &[&str] = &[
     "flip:long-line-title",
     "flip:long-line-emphasis",
     "flip:long-line-runs",
+    "flip:long-solid",
+    "flip:long-solid-word",
+    "flip:long-solid-wide",
+    "flip:long-solid-code",
+    "flip:long-solid-cell",
 ];
 
 /// Shapes whose one edit is not in the text of a block: they are edited
@@ -385,6 +424,11 @@ pub const SPREAD: &[&str] = &[
     "long-line-title",
     "long-line-emphasis",
     "long-line-runs",
+    "long-solid",
+    "long-solid-word",
+    "long-solid-wide",
+    "long-solid-code",
+    "long-solid-cell",
 ];
 
 /// Shapes of one line as long as the shape is big: a tile of it is the
@@ -399,6 +443,11 @@ pub const LINES: &[&str] = &[
     "long-line-title",
     "long-line-emphasis",
     "long-line-runs",
+    "long-solid",
+    "long-solid-word",
+    "long-solid-wide",
+    "long-solid-code",
+    "long-solid-cell",
 ];
 
 /// How much places a shape of one long line is edited at.

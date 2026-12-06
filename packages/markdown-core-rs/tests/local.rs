@@ -160,6 +160,7 @@ const VERBATIM: &[&str] = &[
     "indented-code",
     "comment-block",
     "metadata",
+    "long-solid-code",
 ];
 
 /// Shapes whose numbers are in inline text only where a feature is on:

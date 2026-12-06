@@ -1453,6 +1453,13 @@ fn node_of(kind: LabelKind) -> Name {
     }
 }
 
+impl LabelKind {
+    /// Whether the node of a label of the kind is a link.
+    pub fn links(self) -> bool {
+        !matches!(self, LabelKind::Group | LabelKind::Tail { .. }) && node_of(self) == Name::Link
+    }
+}
+
 /// An event with no bytes at `point`.
 fn bare(kind: Kind, name: Name, point: &Point) -> Event {
     Event {

@@ -399,6 +399,9 @@ pub struct Brackets {
     /// of text before that it closes, when the text has a `;` of it or
     /// the first key of a section of it.
     pub floor: Option<Floor>,
+    /// Told: whether a link is around the text, from a start of text
+    /// before it to a `]` of text after it.
+    pub linked: bool,
     /// Tells: what each `]` that closed a start of text before made of
     /// it, the innermost start first.
     pub made: Vec<Fate>,
@@ -1056,6 +1059,11 @@ pub struct Tokenizer<'a> {
     /// where it ends here: a tile was cut in its line there, so that end
     /// of it is no end of its line.
     pub seams: (bool, bool),
+    /// What the text is to an address of the text around it, where it is
+    /// cut in a word: whether it starts with a name that an `@` follows,
+    /// so that the address may start in the text before; and whether it
+    /// is all of a name, which such an address after it would hold.
+    pub local: (bool, bool),
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
@@ -1139,6 +1147,7 @@ impl<'a> Tokenizer<'a> {
             front: false,
             entered: None,
             seams: (false, false),
+            local: (false, false),
             resolvers: vec![],
         }
     }

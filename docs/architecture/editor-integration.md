@@ -489,14 +489,37 @@ line can be:
 | A line of a leaf kept as written | At any character | `FlowState::Raw(RawLeaf)` |
 
 - **Size.** A piece of text has more than `PROSE_SPAN` (512) bytes and no
-  more than four times as much, but for a word that is longer: a word is in
-  one piece. Where a line is cut is told by its bytes alone, so a line is cut
-  at the same places however it came to be, and a change moves the cuts near
-  it alone. No cut is at a fixed length. A line whose words tell no best
-  place is cut where it was cut before, when that place is after the one
-  that its bytes tell and that one is text of the line: whether a line is
-  cut or whole is told by its text alone, so the nodes of a tile are the
-  same whatever the line was before.
+  more than four times as much. No cut is at a fixed length: a cut is at a
+  delimiter, and where no delimiter of a sort is near, the next sort is
+  used (`Fine`):
+  1. the end of a sentence, and then the start of a word (after a space);
+  2. where no word starts for `PROSE_SPAN` bytes: a place between
+     characters that are no markers. That is after a comma that a letter,
+     a digit, a quote or a character that is not ASCII follows, between
+     two characters that are not ASCII, and in a run of ASCII letters and
+     digits with `WORD_SPAN` (32) of them on each side, so that no short
+     token (a number, a size, a name before `@`) is cut;
+  3. in a line of a leaf kept as written: each place between two
+     characters.
+
+  So a line with no space in it (minified JSON, CSV, Base64, a URL, text of
+  a script that writes no spaces) is cut as any other, in a paragraph, in a
+  cell and in a fence. Among the delimiters of a sort the best is told by a
+  hash of the bytes around it, so the cuts are told by the bytes near them.
+- **Hysteresis.** Where a line tells no best place (the same words over and
+  over) it is cut where it was cut before, when that place is after the one
+  that its bytes tell (`kept`). So where a line is cut is a function of its
+  bytes and of its cuts before, within a bound: a cut is never more than
+  `4 * PROSE_SPAN` after the cut before it, and never less than
+  `PROSE_SPAN`. What is read is not history-dependent: whether a line is cut
+  or whole, and at which place, changes no node and no token (A2.1 compares
+  each against a fresh parse, whose cuts can be others); only which pieces
+  an edit reads again can differ, within that bound.
+- **What a cut in a word needs.** A literal link or an address that a cut is
+  in is one of the text of both pieces: the piece before tells that its text
+  reads on (`MORE`), and the piece after that a name or a protocol leads it
+  (`local`), so the two are read as one text. An address in a link whose
+  brackets are in other pieces is told so (`Brackets::linked`).
 - **Atoms.** A line is cut in no attributes that could end it
   (`attributes::line_open`), and in no construct that the piece alone would
   read otherwise than the line does.

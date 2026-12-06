@@ -1996,6 +1996,22 @@ fn leans(rec: &TileRecord) -> bool {
     })
 }
 
+/// What the host of the lines of a paragraph in `rec` is to an address of
+/// the text around it ([`Tokenizer::local`]).
+fn local(rec: &TileRecord) -> (bool, bool) {
+    rec.rel_items
+        .iter()
+        .find_map(|item| match item {
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines: LeafLines::Text { .. },
+                ..
+            }) => rec.hosts.iter().find(|host| hosted(node, host)),
+            _ => None,
+        })
+        .map_or((false, false), |host| host.data.local)
+}
+
 /// Whether the host of the lines of a paragraph in `rec` reads on: what
 /// its text is turns on the lines after it.
 fn reads_on(rec: &TileRecord) -> bool {
@@ -2235,7 +2251,7 @@ fn ask(
         tok.seam = seam;
         // What the text scans for is in the brackets that it was read in.
         let around = (&host.data.brackets.far[..], &host.data.brackets.lead[..]);
-        bracket(&mut tok, around, &[], None);
+        bracket(&mut tok, around, &[], (None, false));
         let mut step = feed(
             &mut tok,
             &rec.block_events,
@@ -2793,8 +2809,16 @@ fn hulls(
         }
         // Lines with no text are read with the line before them.
         let leans = |tile: usize| tree.tile_at(tile).is_some_and(|(_, rec)| leans(rec));
-        while first > 0 && leans(first) {
+        // So is text that starts in a word with the name of an address,
+        // and each text before it that is all of that name.
+        let named = |tile: usize| {
+            tree.tile_at(tile)
+                .map_or((false, false), |(_, rec)| local(rec))
+        };
+        let mut name = named(first).0;
+        while first > 0 && (leans(first) || name) {
             (first, last) = tied(tree, (first - 1, last), prose.depth, UNITES);
+            name = name && named(first).1;
         }
         if last == tile && leans(last + 1) {
             (first, last) = tied(tree, (first, last + 1), prose.depth, UNITES);
@@ -3449,10 +3473,18 @@ fn brackets(teller: &mut Teller<'_>, hosts: &[Coupled]) -> (Vec<Start>, Vec<Brac
         }
         taken = Some(next);
     };
+    // Whether each start is in a link that a `]` after its host closes,
+    // or is the start of one.
+    let mut within: Vec<bool> = Vec::with_capacity(open.starts.len());
+    for start in &open.starts {
+        let link = matches!(start.fate, Some(Fate::Formed(kind)) if kind.links());
+        within.push(link || start.below.is_some_and(|below| within[below]));
+    }
     for (host, found) in hosts.iter().zip(&found) {
         let Some(data) = read_of(teller.state, host.tile, host.slot) else {
             continue;
         };
+        let linked = found.under.is_some_and(|under| within[under]);
         let mut fates: Vec<Option<Fate>> = open.starts[found.own.clone()]
             .iter()
             .map(|start| start.fate)
@@ -3483,10 +3515,14 @@ fn brackets(teller: &mut Teller<'_>, hosts: &[Coupled]) -> (Vec<Start>, Vec<Brac
                     ),
                 })
             });
-        if fates != data.brackets.fates || floor != data.brackets.floor {
+        if fates != data.brackets.fates
+            || floor != data.brackets.floor
+            || linked != data.brackets.linked
+        {
             let tell = Told {
                 fates: &fates,
                 floor,
+                linked,
                 ..Told::of(&data)
             };
             teller.tell((host.tile, host.slot), tell, data.follows);
@@ -3790,6 +3826,7 @@ fn couple(
                         || !data.brackets.far.is_empty()
                         || !data.brackets.fates.is_empty()
                         || data.brackets.floor.is_some()
+                        || data.brackets.linked
                 }) else {
                     continue;
                 };
@@ -3799,6 +3836,7 @@ fn couple(
                     lead: &[],
                     fates: &[],
                     floor: None,
+                    linked: false,
                     ..Told::of(&data)
                 };
                 teller.tell((*seed, slot), tell, data.follows);
@@ -4656,10 +4694,13 @@ fn scan_tile_once(
     let step = switches.window.unwrap_or(INIT_WIN_BYTES);
     let first = switches
         .window
-        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(4 * span));
+        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(PIECE_SPANS * span + 16));
     let mut win_aim = first;
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
+    // Whether the line after the tile is read to its end to tell what it
+    // is.
+    let mut probe_whole = false;
 
     loop {
         // The window ends where it does: a line that is cut needs no end
@@ -4750,7 +4791,6 @@ fn scan_tile_once(
             let resumed = mid && in_row && cur == 0;
             // The line of a paragraph that goes on here needs no end in
             // the window when it is cut before that.
-            let part = mid && !in_row && cur == 0;
             // Where the row is cut, and whether in the text of a cell.
             let mut cut = None;
             let words =
@@ -4779,8 +4819,16 @@ fn scan_tile_once(
             // The place that the line alone tells, where it was cut at
             // another before.
             let mut alone = None;
+            // The line starts in a leaf that keeps its lines as written:
+            // when it is a line of that leaf, it is cut as one.
+            let raw = if cur == 0 {
+                matches!(entry_state.flow, FlowState::Raw(_))
+            } else {
+                let child = tok.document.child.as_ref();
+                child.is_some_and(|child| matches!(child.flow, FlowState::Raw(_)))
+            };
             if cut.is_none() && !resumed && (!whole || l_end - cur > 2 * span) {
-                match prose_cut(&window, (cur, floor), kept, span, win_at_eof) {
+                match prose_cut(&window, (cur, floor), kept, (span, raw), win_at_eof) {
                     ProseCut::At(found, first) => {
                         split = Some(found);
                         alone = Some(first);
@@ -4792,19 +4840,9 @@ fn scan_tile_once(
                     ProseCut::None => {}
                 }
             }
-            if cut.is_none() && split.is_none() {
-                if !whole {
-                    need_wider = true;
-                    break;
-                }
-                if profile.has(Feature::DefinitionLists)
-                    && !part
-                    && !win_at_eof
-                    && lines_available(&window, cur) < 3
-                {
-                    need_wider = true;
-                    break;
-                }
+            if cut.is_none() && split.is_none() && !whole {
+                need_wider = true;
+                break;
             }
 
             lines.push((cur, tok.events.len()));
@@ -4819,6 +4857,29 @@ fn scan_tile_once(
             let mut content = split
                 .filter(|_| split_first)
                 .and_then(|(at, _)| content_from(&mut tok, &mut state, &mut fed, (alone, at)));
+            // The line is no line of the leaf that it starts in: it is
+            // cut where its words tell, after where it was read to.
+            if raw && content.is_some_and(|flow| !matches!(flow, FlowState::Raw(_))) {
+                content = None;
+                split = None;
+                match prose_cut(
+                    &window,
+                    (cur, floor.max(fed)),
+                    kept,
+                    (span, false),
+                    win_at_eof,
+                ) {
+                    ProseCut::At(found, _) => {
+                        content = content_at(&mut tok, &mut state, &mut fed, found.0);
+                        split = content.map(|_| found);
+                    }
+                    ProseCut::Wider => {
+                        need_wider = true;
+                        break;
+                    }
+                    ProseCut::None => {}
+                }
+            }
             // The line is a row where it was read to, in the text of a
             // cell: a cell that is cut in its text can be cut at that
             // place.
@@ -4993,14 +5054,18 @@ fn scan_tile_once(
                         }
                         break;
                     }
-                    let next_end = raw_line_end(&window, l_end);
+                    // The line after is read as far as its containers
+                    // and its first bytes go: a longer line needs no end
+                    // in the window.
+                    let mut next_end = raw_line_end(&window, l_end);
+                    let mut short = false;
                     if !ends_with_break(&window[l_end..next_end]) && !win_at_eof {
-                        need_wider = true;
-                        break;
-                    }
-                    if !win_at_eof && lines_available(&window, l_end) < 3 {
-                        need_wider = true;
-                        break;
+                        if probe_whole || next_end - l_end < PROBE_BYTES {
+                            need_wider = true;
+                            break;
+                        }
+                        next_end = l_end + PROBE_BYTES;
+                        short = true;
                     }
 
                     let cur_frames = tok_stack_to_frames(&tok.document.stack, in_frames);
@@ -5011,11 +5076,18 @@ fn scan_tile_once(
                         .map_or((false, false), |c| (c.interrupt, c.concrete));
                     let probe = probe_line_prefix(
                         &window,
-                        (l_end, next_end, true),
+                        (l_end, next_end, !short),
                         &cur_frames,
                         (tok.document.open, child_interrupt, child_concrete),
                         profile,
                     );
+                    // What the line is past its prefixes, the part read
+                    // does not tell.
+                    if short && (probe.has_no_flow_bytes || probe.is_flow_blank) {
+                        probe_whole = true;
+                        need_wider = true;
+                        break;
+                    }
 
                     let forced = limit == Some(l_end);
                     if !forced
@@ -5385,25 +5457,27 @@ enum ProseCut {
     Wider,
 }
 
-/// What the delimiter before the byte at `at` of `window` is to those
-/// around it, when one is there: the less, the better a line is cut at it.
-/// A delimiter is where a word starts after a space or a tab, or where two
-/// words meet that no space parts; one after the end of a sentence is
-/// better than each that is not. What else it is to the others is told by
-/// the bytes right at it, so that it is the same wherever the line is read
-/// from. `Err` tells that the window ends before those bytes do.
-fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
+/// Which places of a line are delimiters, where it can be cut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fine {
+    /// Where words start and meet.
+    Words,
+    /// Those, and each place where no construct is told by the
+    /// characters around it ([`inert`]). A line with no word near is cut
+    /// at one of these.
+    Inert,
+    /// Each place between two characters: a line that is kept as written
+    /// holds no construct.
+    Each,
+}
+
+/// Whether a word starts before the byte at `at` of `window`, after a
+/// space or a tab, or two words meet there that no space parts, and then
+/// whether that is after the end of a sentence.
+fn word(window: &[u8], at: usize) -> Option<bool> {
     let byte = window[at];
-    if byte.is_ascii() && !byte.is_ascii_alphanumeric() || (0x80..0xC0).contains(&byte) {
-        return Ok(None);
-    }
-    let end = (at + 7).min(window.len());
-    let end = window[at..end]
-        .iter()
-        .position(|byte| matches!(byte, b'\n' | b'\r'))
-        .map_or(end, |more| at + more);
-    if end < at + 7 && end == window.len() && !whole {
-        return Err(());
+    if byte.is_ascii() && !byte.is_ascii_alphanumeric() {
+        return None;
     }
     let letter = |bytes: &[u8]| {
         core::str::from_utf8(bytes)
@@ -5421,24 +5495,85 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
             .and_then(letter)
             .is_some_and(char::is_alphanumeric);
         if !word {
-            return Ok(None);
+            return None;
         }
     }
     let before = window[at - 1];
-    let sentence = if matches!(before, b' ' | b'\t') {
-        at >= 2 && matches!(window[at - 2], b'.' | b'!' | b'?')
-    } else if before.is_ascii() || byte.is_ascii() {
+    if matches!(before, b' ' | b'\t') {
+        return Some(at >= 2 && matches!(window[at - 2], b'.' | b'!' | b'?'));
+    }
+    if before.is_ascii() || byte.is_ascii() {
+        return None;
+    }
+    let start = (at.saturating_sub(4)..at)
+        .rev()
+        .find(|start| !(0x80..0xC0).contains(&window[*start]));
+    match start.and_then(|start| letter(&window[start..at])) {
+        Some('\u{3002}' | '\u{FF01}' | '\u{FF1F}') => Some(true),
+        Some(other) if other.is_alphanumeric() => Some(false),
+        _ => None,
+    }
+}
+
+/// How much letters and digits are on each side of a place in a word
+/// where a line is cut: more than each construct reads of a word to tell
+/// what it is, but an address, which tells when it is cut.
+const WORD_SPAN: usize = 32;
+
+/// Whether the place before the byte at `at` of `window` is one where no
+/// construct is told by the characters around it: after a comma, before
+/// a letter, a digit or a quote; between two characters that are not
+/// ASCII; and in a run of ASCII letters and digits, `WORD_SPAN` of them
+/// from each of its ends. `Err` tells that the window ends before the
+/// bytes that tell do.
+fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
+    let (before, byte) = (window[at - 1], window[at]);
+    if before == b',' {
+        return Ok(byte.is_ascii_alphanumeric() || byte == b'"' || !byte.is_ascii());
+    }
+    if !before.is_ascii() || !byte.is_ascii() {
+        return Ok(!before.is_ascii() && !byte.is_ascii());
+    }
+    if at < WORD_SPAN
+        || !window[at - WORD_SPAN..at]
+            .iter()
+            .all(u8::is_ascii_alphanumeric)
+    {
+        return Ok(false);
+    }
+    let end = (at + WORD_SPAN).min(window.len());
+    let word = window[at..end].iter().all(u8::is_ascii_alphanumeric);
+    if word && end < at + WORD_SPAN {
+        return if whole { Ok(false) } else { Err(()) };
+    }
+    Ok(word)
+}
+
+/// What the delimiter before the byte at `at` of `window` is to those
+/// around it, when one is there by `fine`: the less, the better a line is
+/// cut at it. One where a word starts is better than each where none
+/// does, and one after the end of a sentence is better than each that is
+/// not. What else it is to the others is told by the bytes right at it,
+/// so that it is the same wherever the line is read from. `Err` tells
+/// that the window ends before those bytes do.
+fn delimiter(window: &[u8], at: usize, whole: bool, fine: Fine) -> Result<Option<u64>, ()> {
+    if (0x80..0xC0).contains(&window[at]) {
         return Ok(None);
-    } else {
-        let start = (at.saturating_sub(4)..at)
-            .rev()
-            .find(|start| !(0x80..0xC0).contains(&window[*start]));
-        match start.and_then(|start| letter(&window[start..at])) {
-            Some('\u{3002}' | '\u{FF01}' | '\u{FF1F}') => true,
-            Some(other) if other.is_alphanumeric() => false,
-            _ => return Ok(None),
-        }
+    }
+    let sort = match (word(window, at), fine) {
+        (Some(sentence), _) => u64::from(!sentence),
+        (None, Fine::Each) => 2,
+        (None, Fine::Inert) if inert(window, at, whole)? => 2,
+        _ => return Ok(None),
     };
+    let end = (at + 7).min(window.len());
+    let end = window[at..end]
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(end, |more| at + more);
+    if end < at + 7 && end == window.len() && !whole {
+        return Err(());
+    }
     // FNV-1a over the bytes at the delimiter, mixed once more.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in &window[at - 1..end] {
@@ -5447,7 +5582,7 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
     hash ^= hash >> 29;
     hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 32;
-    Ok(Some((u64::from(!sentence) << 63) | (hash >> 1)))
+    Ok(Some((sort << 62) | (hash >> 2)))
 }
 
 /// Where the line of a paragraph that is read from `from` of `window` is
@@ -5465,15 +5600,20 @@ fn delimiter(window: &[u8], at: usize, whole: bool) -> Result<Option<u64>, ()> {
 /// where the line tells no best delimiter and was cut before at one that
 /// is near and no better place is after (`kept`), it is cut there again,
 /// so that a line of the same words over and over is cut where it was
-/// when one of them is another.
+/// when one of them is another. Where no word starts for `span` bytes,
+/// the places between characters that are no markers are delimiters too
+/// ([`Fine::Inert`]), and in a line that is kept as written (`raw`) each
+/// place between two characters is one.
 /// `whole` tells that the text ends where the window does.
 fn prose_cut(
     window: &[u8],
     (from, floor): (usize, usize),
     kept: &[usize],
-    span: usize,
+    (span, raw): (usize, bool),
     whole: bool,
 ) -> ProseCut {
+    // Where a word started last.
+    let mut worded = from;
     // The delimiters of the last `span` bytes that are the best of those
     // after them so far, in order: the first is the best of all.
     let mut recent: VecDeque<(usize, u64)> = VecDeque::new();
@@ -5498,12 +5638,22 @@ fn prose_cut(
             let held = held.filter(|held| *held > cut);
             return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)), cut);
         }
-        let Ok(rank) = delimiter(window, at, whole) else {
+        let fine = if raw {
+            Fine::Each
+        } else if at > worded + span {
+            Fine::Inert
+        } else {
+            Fine::Words
+        };
+        let Ok(rank) = delimiter(window, at, whole, fine) else {
             return ProseCut::Wider;
         };
         let Some(rank) = rank else {
             continue;
         };
+        if rank >> 62 < 2 {
+            worded = at;
+        }
         seen = (at + 7).min(window.len());
         while recent.front().is_some_and(|(place, _)| place + span < at) {
             recent.pop_front();
@@ -5667,7 +5817,7 @@ fn row_part(
     if seen > 0 && (from..end).contains(&read) {
         return RowCut::Text((read, cells, seen));
     }
-    match prose_cut(window, (from, floor), kept, span, ends) {
+    match prose_cut(window, (from, floor), kept, (span, false), ends) {
         ProseCut::At((at, seen), _) if at >= read && at < end => RowCut::Text((at, cells, seen)),
         ProseCut::Wider => RowCut::Wider,
         _ => row_cut(window, place, whole, state, per, usize::MAX),
@@ -6178,6 +6328,9 @@ struct Told<'a> {
     lead: &'a [u8],
     fates: &'a [Option<Fate>],
     floor: Option<Floor>,
+    /// Whether a link is around the text, from a start before it to a
+    /// `]` after it.
+    linked: bool,
 }
 
 impl<'a> Told<'a> {
@@ -6193,6 +6346,7 @@ impl<'a> Told<'a> {
             lead: &data.brackets.lead,
             fates: &data.brackets.fates,
             floor: data.brackets.floor,
+            linked: data.brackets.linked,
         }
     }
 
@@ -6205,6 +6359,7 @@ impl<'a> Told<'a> {
             lead: &data.brackets.lead,
             fates: &data.brackets.fates,
             floor: data.brackets.floor,
+            linked: data.brackets.linked,
             ..Told::default()
         }
     }
@@ -6219,7 +6374,7 @@ fn bracket(
     tok: &mut Tokenizer,
     (far, lead): (&[Far], &[u8]),
     fates: &[Option<Fate>],
-    floor: Option<Floor>,
+    (floor, linked): (Option<Floor>, bool),
 ) {
     tok.labels.starts = far
         .iter()
@@ -6234,6 +6389,7 @@ fn bracket(
     tok.brackets.lead = lead.to_vec();
     tok.brackets.fates = fates.to_vec();
     tok.brackets.floor = floor;
+    tok.brackets.linked = linked;
     tok.brackets.tells = true;
 }
 
@@ -6262,7 +6418,12 @@ fn run_inline_host(
     tok.lex.0 = told.enter;
     tok.opens = told.opens.map(|(start, _)| start);
     tok.ties = told.ties.map(<[Pair]>::to_vec);
-    bracket(&mut tok, (told.far, told.lead), told.fates, told.floor);
+    bracket(
+        &mut tok,
+        (told.far, told.lead),
+        told.fates,
+        (told.floor, told.linked),
+    );
     let open = tok.seams.1;
     let init_state = State::Next(StateName::Text(text::Step::Before));
     let end_state = feed(&mut tok, env.block_events, head_event_idx, init_state);
@@ -6270,6 +6431,7 @@ fn run_inline_host(
 
     // What the bytes here could close, of what text before left open.
     let mut ends = tok.ends;
+    let local = tok.local;
     // A scan that the text after refused waits for what it scans for
     // still: text that shows it could let it go on.
     // So does the opener of raw text that the text after closes: text
@@ -6390,6 +6552,7 @@ fn run_inline_host(
         kept: told.kept.to_vec(),
         follows: 0,
         lex,
+        local,
         shares,
         opens: told.opens,
         lots,
@@ -6806,18 +6969,4 @@ fn ends_with_break(line: &[u8]) -> bool {
 fn is_blank_slice(line: &[u8]) -> bool {
     line.iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-}
-
-fn lines_available(bytes: &[u8], from: usize) -> usize {
-    let mut count = 0usize;
-    let mut cur = from;
-    while cur < bytes.len() && count < 3 {
-        let next = raw_line_end(bytes, cur);
-        if !ends_with_break(&bytes[cur..next]) {
-            break;
-        }
-        count += 1;
-        cur = next;
-    }
-    count
 }

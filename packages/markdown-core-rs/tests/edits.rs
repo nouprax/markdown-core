@@ -822,6 +822,17 @@ const PIECES: &[&str] = &[
     "^[",
     "![",
     " www.ex.am ",
+    // Text with no word in it, which is cut in a word, after a comma or
+    // between characters that are not ASCII, and what is told by the
+    // text around such a place.
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+    "1,2,3,\"k\":4,",
+    "\u{1F600}\u{1F600}\u{1F600}",
+    "@ex.am",
+    "http://",
+    "mailto:",
+    "|20x30]",
     "[t](u \"",
     "\" ",
     "\")",
@@ -2363,6 +2374,80 @@ fn a_scan_that_waits_in_a_link_is_not_formed() {
         ("[\\\\[a\n\\\\\\]]()\n", &[(7, 8, ""), (7, 7, "\\")]),
         ("[x `a\nb]()\n", &[(7, 7, "`"), (7, 8, "")]),
         ("w [$$a\n\\$ $](u) $\n", &[(9, 10, ""), (9, 9, " ")]),
+    ];
+    check_traces(cases);
+}
+
+/// An address in a link is text, in whichever piece of the label it is:
+/// the link around a piece has no events in it, and the piece is told.
+#[test]
+fn an_address_in_a_link_across_pieces_is_text() {
+    let cases: &[Trace] = &[
+        (
+            "k [d d d@x.d wo](u)\n",
+            &[(16, 19, ""), (16, 16, "(u)"), (2, 3, ""), (2, 2, "[")],
+        ),
+        (
+            "[k d d d d d [d d d d d@x.d wo d d] d d d d d d](u)\n",
+            &[(48, 51, ""), (48, 48, "(u)"), (34, 35, ""), (34, 34, "]")],
+        ),
+        (
+            "[k d d d d d ![d d d d d@x.d wo d d](v) d d d d d d](u)\n",
+            &[(52, 55, ""), (52, 52, "(u)")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// A line with no space in it is cut in its text: in a word of letters
+/// and digits, after a comma, between characters that are no letters,
+/// and at each character where it is kept as written. A literal link or
+/// an address that a cut is in reads as it does in the line whole, and
+/// the line before a long one is read with no more of that than tells
+/// what it starts with.
+#[test]
+fn a_line_with_no_space_is_cut_in_its_text() {
+    let cases: &[Trace] = &[
+        (
+            "k a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5 w\n",
+            &[(40, 40, "*"), (50, 50, "*"), (40, 41, ""), (49, 50, "")],
+        ),
+        (
+            "k a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5\n",
+            &[(42, 42, "@ex.am"), (2, 2, "http://"), (2, 9, ""), (42, 48, "")],
+        ),
+        (
+            "1,2,3,\"k\":4,5,6,\"k\":7,8,9,10,11,12\n",
+            &[(12, 12, "`"), (20, 20, "`"), (12, 13, ""), (19, 20, "")],
+        ),
+        (
+            "😀😀😀😀😀😀😀😀😀😀😀😀\n",
+            &[(16, 16, "*"), (33, 33, "*"), (16, 17, ""), (32, 33, "")],
+        ),
+        (
+            "```\na1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5\n```\n",
+            &[(40, 40, "`"), (40, 41, ""), (4, 4, "```\n"), (4, 8, "")],
+        ),
+        (
+            "| h |\n| - |\n| a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5 |\n",
+            &[(40, 40, "|"), (40, 41, ""), (50, 50, "*")],
+        ),
+        (
+            "d d d dd@ex.am wo d d\n",
+            &[(8, 9, ""), (8, 8, "@"), (0, 0, "["), (0, 1, "")],
+        ),
+        (
+            "d d see www.ex.am/a,b,c,d,e,f wo\n",
+            &[(8, 9, ""), (8, 8, "w"), (20, 20, " ")],
+        ),
+        (
+            "l[\nn@.a\n[]@o]\n",
+            &[(12, 13, ""), (12, 12, "]"), (1, 2, ""), (1, 1, "[")],
+        ),
+        (
+            "x\na1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5\n",
+            &[(0, 1, "y"), (1, 1, "\n"), (1, 2, "")],
+        ),
     ];
     check_traces(cases);
 }
