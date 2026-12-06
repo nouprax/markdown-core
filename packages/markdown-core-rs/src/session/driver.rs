@@ -2444,19 +2444,23 @@ fn ask(
                 end - (at + rec.tile_bytes)
             },
         };
-        // Raw text that waits at the end of the text did not form, whatever
-        // around its opener goes on past the seam. What waits after it
-        // closed (the attributes of it) is no raw text that waits.
-        let waits = tok
-            .stops
-            .iter()
-            .any(|(from, what)| *from == start && what & SpanEnds::RAWS != 0);
+        // What was asked waits still where a scan from its start stops at
+        // the end of the text. Raw text that waits there did not form,
+        // whatever around its opener goes on past the seam; what waits
+        // after it closed (the attributes of it) is no raw text that
+        // waits, and the raw text formed.
+        let stops = |raws: bool| {
+            tok.stops
+                .iter()
+                .any(|(from, what)| *from == start && (!raws || what & SpanEnds::RAWS != 0))
+        };
+        let (waits, open) = (stops(false), stops(true));
         let raw = sort & SpanEnds::RAWS != 0;
         // So did a check that the text after settles: it tells what the
         // text before it is, and the two are read as one.
         let held = Some(tok.past).filter(|past| *past > seam);
         let crossed = crosses(&tok.events, start, seam).max(held);
-        return match crossed.filter(|_| !(raw && waits)) {
+        return match crossed.filter(|_| !(raw && open)) {
             // The tile that it ends in is the last of it.
             Some(end) => {
                 let last = read

@@ -5376,3 +5376,35 @@ fn raw_text_forms_with_attributes_that_wait_after_it() {
         }
     }
 }
+
+/// What waits after raw text closed, at the end of the text, keeps what
+/// was asked of the raw text as it is: the text is read once more and
+/// no more, where it is told again and again that the raw text is none.
+#[test]
+fn raw_text_that_is_asked_of_is_settled_once() {
+    let init = "";
+    let steps = vec![FuzzStep::Lone(Edit::replace(0,0,"===")),
+FuzzStep::Lone(Edit::replace(2,3,"- ")),
+FuzzStep::Lone(Edit::replace(1,3," @b; ")),
+FuzzStep::Lone(Edit::replace(6,6,"^[")),
+FuzzStep::Lone(Edit::replace(4,4,"🦀")),
+FuzzStep::Lone(Edit::replace(2,2,"👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+FuzzStep::Lone(Edit::replace(1,16,"|:-|-:|:-:|-|-|\n")),
+FuzzStep::Dual(Edit::replace(1,4,"\\\""),Edit::replace(30,30,"@ex.am")),
+FuzzStep::Lone(Edit::replace(16,27,"@ex.am")),
+FuzzStep::Lone(Edit::replace(36,36,":::box\ninner\n:::\n")),
+FuzzStep::Dual(Edit::replace(13,16,"1,2,3,\"k\":4,"),Edit::replace(43,43,":::box\ninner\n:::\n")),
+FuzzStep::Dual(Edit::replace(11,14,"\n"),Edit::replace(59,62,"| a | b || d \\| e | f |\n")),
+FuzzStep::Lone(Edit::replace(70,73,"\n\n[^fn]: note text\n\n")),
+FuzzStep::Dual(Edit::replace(53,56,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl"),Edit::replace(100,103,"<![CDATA[")),
+FuzzStep::Lone(Edit::replace(19,19,"http://")),
+FuzzStep::Lone(Edit::replace(0,147,"\\- \\a?>0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567|A-->liah$$tp:| c1 \"  c2 |\n1.  - |\n| v1 $$\na=b\n$$\n| v2 |\n [s~~]][x] ")),
+FuzzStep::Lone(Edit::replace(51,56,"👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+FuzzStep::Lone(Edit::replace(123,126,"$$\na=b\n$$\n")),
+FuzzStep::Lone(Edit::replace(14,17,"\n\n[^fn]: note text\n\n")),
+FuzzStep::Lone(Edit::replace(115,115,"$x+1$"))];
+    for short in [false, true] {
+        check_trace(init, &steps, short)
+            .unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+    }
+}
