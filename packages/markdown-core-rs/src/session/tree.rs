@@ -521,6 +521,40 @@ impl TileRecord {
         self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
     }
 
+    /// Whether the text that `host` reads is in a node of the piece: the
+    /// text of a cell that its table has no column for is in none.
+    #[must_use]
+    pub(crate) fn lands(&self, host: &InlineHostSlot) -> bool {
+        if !host.in_table_cell {
+            return true;
+        }
+        let mut left: Vec<&Node> = Vec::new();
+        for item in self.rel_items.iter() {
+            match item {
+                TileItem::Node(
+                    TileNode::Block(node)
+                    | TileNode::Definition(node)
+                    | TileNode::ListItem { node, .. }
+                    | TileNode::TableRow { node }
+                    | TileNode::TableStart { head: node, .. }
+                    | TileNode::Leaf { node, .. },
+                ) => left.push(node),
+                TileItem::Node(TileNode::PeerDefBody { content, .. }) => left.extend(content),
+                _ => {}
+            }
+        }
+        while let Some(node) = left.pop() {
+            if matches!(node.kind, Kind::TableCell { .. }) {
+                if hosted(node, host) {
+                    return true;
+                }
+            } else {
+                left.extend(node.owned());
+            }
+        }
+        false
+    }
+
     /// Whether a tile ends where the piece does, as the tree counts its
     /// tiles, and how much nodes of the text are open there: a line that
     /// ends in a node of the text is of one tile with the lines that the

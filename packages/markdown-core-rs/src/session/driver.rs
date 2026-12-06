@@ -410,7 +410,8 @@ impl<'a> Half<'a> {
     /// of a definition that `moved` tells is another: a node that holds
     /// the label of it. What a host asked for and made no such node of
     /// has the host read again, and tells nothing of it. Lines that raw
-    /// text holds as they are written have no such node.
+    /// text holds as they are written have no such node, and no more has
+    /// a cell that its table has no column for.
     fn refers(&self, piece: usize, moved: impl Fn(&DefKey) -> bool) -> bool {
         if veiled(&self.state.tree, piece) {
             return false;
@@ -418,8 +419,8 @@ impl<'a> Half<'a> {
         self.state.tree.tile_at(piece).is_some_and(|(_, rec)| {
             rec.hosts
                 .iter()
-                .flat_map(|host| &host.data.named)
-                .any(moved)
+                .filter(|host| host.data.named.iter().any(&moved))
+                .any(|host| rec.lands(host))
         })
     }
 }
@@ -2444,8 +2445,12 @@ fn ask(
             },
         };
         // Raw text that waits at the end of the text did not form, whatever
-        // around its opener goes on past the seam.
-        let waits = tok.stops.iter().any(|(from, _)| *from == start);
+        // around its opener goes on past the seam. What waits after it
+        // closed (the attributes of it) is no raw text that waits.
+        let waits = tok
+            .stops
+            .iter()
+            .any(|(from, what)| *from == start && what & SpanEnds::RAWS != 0);
         let raw = sort & SpanEnds::RAWS != 0;
         // So did a check that the text after settles: it tells what the
         // text before it is, and the two are read as one.
@@ -5728,7 +5733,9 @@ fn anew(ask: &Ask, text: &ParseState, (start, map): (usize, &PositionMap)) -> As
                     break;
                 }
                 // Each line that holds what the edit wrote goes on as
-                // the line it was written in did.
+                // the line it was written in did: the line that starts
+                // where the edit ends too, which is what is left of that
+                // line after a line ending that the edit wrote.
                 let mut at = text.line_back(new.start - base);
                 loop {
                     let start = Point {
@@ -5737,7 +5744,7 @@ fn anew(ask: &Ask, text: &ParseState, (start, map): (usize, &PositionMap)) -> As
                     };
                     same = LineSort::of(text, &start, stack, *line) == LineSort::Holds;
                     at = text.line_after(text.line_end(at));
-                    if !same || at >= new.end - base {
+                    if !same || at > new.end - base || at >= text.end() {
                         break;
                     }
                 }
@@ -7104,6 +7111,12 @@ fn prose_cut(
         } else {
             Fine::Words
         };
+        // Whether a place in a word is a delimiter is told by the word as
+        // far as `WORD_SPAN` after it, where it is one and where it is
+        // none.
+        if fine == Fine::Inert {
+            seen = seen.max((at + WORD_SPAN).min(window.len()));
+        }
         let Ok(rank) = delimiter(window, at, whole, fine) else {
             return ProseCut::Wider;
         };
@@ -7113,7 +7126,7 @@ fn prose_cut(
         if rank >> 62 < 2 {
             worded = at;
         }
-        seen = (at + 7).min(window.len());
+        seen = seen.max((at + 7).min(window.len()));
         while recent.front().is_some_and(|(place, _)| place + span < at) {
             recent.pop_front();
         }

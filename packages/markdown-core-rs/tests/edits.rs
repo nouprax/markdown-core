@@ -5253,6 +5253,42 @@ fn raw_text_holds_a_line_end_as_one_however_it_is_written() {
     }
 }
 
+/// What a line ending that an edit writes leaves of its line is a line
+/// of its own, which closes what the line before it opens when it is
+/// such a line: at the top and in a container.
+#[test]
+fn a_line_that_an_edit_leaves_closes_what_is_open() {
+    let cases: &[Trace] = &[
+        ("---\nword **---\nafter\n", &[(11, 11, "```\n\n")]),
+        ("%%\nword %%\nafter\n", &[(8, 8, "\n")]),
+        ("> %%\n> word %%\nafter\n", &[(12, 12, "\n> ")]),
+        ("---\nword\n---\nafter\n", &[(9, 9, "x\n"), (9, 10, "")]),
+    ];
+    check_traces(cases);
+}
+
+/// Where a line is cut in a word is told by the word as far as it is
+/// read: a change there that leaves the line whole, or cuts it, is read
+/// with the tile before it, which ends by where the line is cut.
+#[test]
+fn a_word_that_a_line_is_cut_in_is_read_as_far_as_it_tells() {
+    let word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijkl";
+    for (source, at, (start, end, text)) in [
+        ("> `[\r<!--)<!-- `~", 16, (69, 71, "[t](u \"")),
+        ("> a\n<!-- ~", 9, (62, 63, "\"")),
+    ] {
+        for short in [false, true] {
+            let steps = [
+                FuzzStep::SwitchProfile(2),
+                FuzzStep::Lone(Edit::replace(at, at, word)),
+                FuzzStep::Lone(Edit::replace(start, end, text)),
+            ];
+            check_trace(source, &steps, short)
+                .unwrap_or_else(|(step, what)| panic!("{source:?} step {step}: {what}"));
+        }
+    }
+}
+
 /// HTML that a line closes ends with that line, wherever the line is cut
 /// after what closes it: right after it too.
 #[test]
@@ -5297,5 +5333,46 @@ FuzzStep::Dual(Edit::replace(53,59,"![[embed.png]]"),Edit::replace(89,92,"{.cls 
 FuzzStep::Lone(Edit::replace(114,116,"---\n"))];
     if let Err((at, detail)) = check_trace(init, &steps, false) {
         panic!("step {at}: {detail}");
+    }
+}
+
+/// A link in a cell that its table has no column for is in no node: a
+/// definition of it that comes or goes lists the row for what its tokens
+/// are, and for no reference.
+#[test]
+fn a_link_in_a_cell_of_no_column_tells_of_no_reference() {
+    let cases: &[Trace] = &[
+        (
+            "| a |\n|-|\n| 1 | [id] |\n\nafter\n",
+            &[(24, 24, "\n[id]: /url\n"), (25, 37, "")],
+        ),
+        (
+            "| a |\n|-|\n| [id] | [id] |\n\nafter\n",
+            &[(27, 27, "\n[id]: /url\n"), (28, 40, "")],
+        ),
+    ];
+    check_traces(cases);
+}
+
+/// Raw text that a later line closes forms, whatever waits after what
+/// closes it: attributes that the end of the text stops are none of it.
+#[test]
+fn raw_text_forms_with_attributes_that_wait_after_it() {
+    for text in [
+        "x `r\ne`{\n",
+        "x `r\ne`{.c\nmore\n",
+        "x `r\ne`{.c\nmore}\n",
+        "x ```rust\nex.```{.cls Term\n\nafter\n",
+        "x $r\ne${\n",
+        "x %%r\ne%%{\n",
+    ] {
+        for short in [true, false] {
+            let snap = open(text, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                dump(&snap.materialize_ast(), text),
+                dump(&baseline_parse(text), text),
+                "{text:?} (short rows: {short})"
+            );
+        }
     }
 }

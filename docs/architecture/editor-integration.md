@@ -426,7 +426,9 @@ summed up (`raw_lines::closes_at`), so no line is read for its length. The
 answer is kept with the tile (`Ask::Closes`): an edit after the tile asks
 again of the lines that it wrote alone (`LineSort`), and the tile is read
 again where one of them closes the leaf, is in no such container, or is
-the line that told.
+the line that told. A tile that is read again for another reason is told
+the answers it had that the text tells still (`ParseState::known`), so the
+lines between are read once, when the opening line is first read.
 
 A paragraph, and a setext heading, of more than one line is split the same
 way: one tile per line, or per group of lines that an inline construct could
