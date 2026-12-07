@@ -2411,6 +2411,26 @@ fn spans(events: &[Event], start: usize, seam: usize) -> Option<usize> {
     end
 }
 
+/// Where the outermost token of `events` that is no plain text, holds
+/// bytes, and ends at `seam` starts, when one ends there.
+fn ended(events: &[Event], seam: usize) -> Option<usize> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut start = None;
+    for event in events {
+        if event.kind == EventKind::Enter {
+            open.push(event.point.index);
+            continue;
+        }
+        let Some(from) = open.pop() else {
+            continue;
+        };
+        if event.name != Name::Data && from < seam && event.point.index == seam {
+            start = Some(from);
+        }
+    }
+    start
+}
+
 /// Ask the text after the tile `tile` for the construct that starts at
 /// `start` of its lines and that the end of the tile stopped, where it
 /// waits for `sort` and the host of the lines was read without what
@@ -2563,6 +2583,14 @@ fn ask(
             .any(|event| event.point.index == seam && event.name != Name::Data);
         if crossed.is_none() && sort == SpanEnds::NAME && led && !splits {
             return Verdict::Formed(first, follows);
+        }
+        // What the tile ends in where it was cut, and reads on, is none
+        // with the text after it where no token ends there as it does:
+        // that text refused it, and the two are read as one.
+        let written = host.data.sub_events.len() - host.data.halves.1;
+        let ends = ended(&host.data.sub_events[..written], seam);
+        if on && crossed.is_none() && ends.is_some() && ends != ended(&tok.events, seam) {
+            return Verdict::Formed(first + read.len() - 1, follows);
         }
         // So did a check that the text after settles: it tells what the
         // text before it is, and the two are read as one (`held`).
