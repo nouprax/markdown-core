@@ -620,7 +620,7 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
 /// `base`: its brackets paired, which may be in several parts.
 fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Reference> {
     let snapshot = document.snapshot();
-    let mut found = paired(
+    paired(
         document
             .ledger
             .parts(owner, &With(Index::Brackets))
@@ -632,9 +632,8 @@ fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Refere
                     open: bracket.open,
                 })
             }),
-    );
-    found.retain(|reference| label_like(&snapshot.slice(reference.label)));
-    found
+        |label| label_like(&snapshot.slice(label)),
+    )
 }
 
 /// Whether `text` can be the label of a definition (`CommonMark` §4.7): not

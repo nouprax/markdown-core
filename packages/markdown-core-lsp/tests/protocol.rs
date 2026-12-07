@@ -380,8 +380,10 @@ fn a_heading_is_named_by_the_text_it_shows() {
 #[test]
 fn bracketed_text_whose_label_cannot_be_defined_is_not_reported() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
-    client.open("[a][b[c]] and [d][ ] and [e][f\\[g]\n");
-    assert_eq!(unresolved(&client), [(25, 34)]);
+    client.open("[a][b[c]] and [d][ ] and [e][f\\[g] and [h][i[j]][k]\n");
+    // `[i[j]][k]` is a reference: the pair that could not be a label is
+    // the text of the next one.
+    assert_eq!(unresolved(&client), [(25, 34), (42, 51)]);
 }
 
 #[test]
@@ -488,4 +490,33 @@ fn the_innermost_reference_at_a_position_is_the_one_meant() {
     };
     assert_eq!(defined(&mut client, text.find("img").expect("img")), 2);
     assert_eq!(defined(&mut client, text.find("outer").expect("outer")), 3);
+}
+
+#[test]
+fn nested_links_longer_than_a_part_keep_their_nesting() {
+    let text = format!("[![{}][same]][same]\n\n[same]: /a\n", "word ".repeat(500));
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    let mut ranges: Vec<(u64, u64)> = links
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| {
+            (
+                each["range"]["start"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+                each["range"]["end"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+            )
+        })
+        .collect();
+    ranges.sort_unstable();
+    let line = u64::try_from(text.find('\n').expect("a line")).expect("short");
+    assert_eq!(ranges, [(0, line), (1, line - 7)]);
 }

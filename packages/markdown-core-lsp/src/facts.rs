@@ -6,6 +6,7 @@
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
+use std::collections::HashMap;
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -251,19 +252,25 @@ impl Share for LabelFact {
 /// target. A link longer than a part is read as a share in each part.
 pub fn whole<T: Share>(shares: Vec<(usize, &T)>) -> Vec<(Bounds, &T)> {
     let mut out: Vec<(Bounds, &T)> = Vec::with_capacity(shares.len());
+    // The links that end at a byte, outermost first: the shares a part
+    // holds come outer before inner, and so do the shares that go on in the
+    // next part, so the first continuation joins the outermost link.
+    let mut ending: HashMap<usize, Vec<usize>> = HashMap::new();
     for (base, share) in shares {
         let (start, end) = share.bounds();
         let bounds = Bounds::new(base + start, base + end);
         if share.continued() {
-            if let Some(earlier) = out
-                .iter_mut()
-                .rev()
-                .find(|(was, fact)| was.end == bounds.start && fact.same(share))
-            {
-                earlier.0.end = bounds.end;
+            let earlier = ending.get_mut(&bounds.start).and_then(|open| {
+                let at = open.iter().position(|&at| out[at].1.same(share))?;
+                Some(open.remove(at))
+            });
+            if let Some(at) = earlier {
+                out[at].0.end = bounds.end;
+                ending.entry(bounds.end).or_default().push(at);
                 continue;
             }
         }
+        ending.entry(bounds.end).or_default().push(out.len());
         out.push((bounds, share));
     }
     out
@@ -319,8 +326,13 @@ pub struct Reference {
 /// one tile, in source order, in absolute bytes) form. Brackets of a
 /// tile nest, so a stack pairs them; a pair followed at once by another is a
 /// reference, labelled by the second pair or, when that is empty, by the
-/// first.
-pub fn references(brackets: impl IntoIterator<Item = Bracket>) -> Vec<Reference> {
+/// first, when `definable` says that label could be defined. A pair whose
+/// label could not is left free to open a reference of its own
+/// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
+pub fn references(
+    brackets: impl IntoIterator<Item = Bracket>,
+    definable: impl Fn(Bounds) -> bool,
+) -> Vec<Reference> {
     let mut open = Vec::new();
     let mut pairs: Vec<(Bounds, Bounds)> = Vec::new();
     for bracket in brackets {
@@ -344,7 +356,6 @@ pub fn references(brackets: impl IntoIterator<Item = Bracket>) -> Vec<Reference>
         let Ok(next) = pairs.binary_search_by_key(&close.end, |(second, _)| second.start) else {
             continue;
         };
-        used[next] = true;
         let (second, last) = pairs[next];
         let inner = Bounds::new(second.end, last.start);
         let label = if inner.start == inner.end {
@@ -352,6 +363,10 @@ pub fn references(brackets: impl IntoIterator<Item = Bracket>) -> Vec<Reference>
         } else {
             inner
         };
+        if !definable(label) {
+            continue;
+        }
+        used[next] = true;
         out.push(Reference {
             whole: Bounds::new(first.start, last.end),
             label,
