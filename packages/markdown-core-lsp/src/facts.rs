@@ -495,6 +495,14 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                     facts.headings[index].text.push_str(literal);
                 }
             }
+            // A cross link is a leaf: it shows its label, or else its
+            // target.
+            Kind::CrossLink { dest, label } | Kind::CrossEmbed { dest, label, .. } => {
+                if let Some(index) = own.heading {
+                    let shown = label.clone().unwrap_or_else(|| destination_text(dest));
+                    facts.headings[index].text.push_str(&shown);
+                }
+            }
             Kind::SoftBreak | Kind::LineBreak => {
                 if let Some(index) = own.heading {
                     facts.headings[index].text.push(' ');

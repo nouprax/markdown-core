@@ -574,20 +574,24 @@ pub fn hover(document: &Document, byte: usize, unit: Unit) -> Option<Value> {
     }))
 }
 
-/// The item of `items` (bounds, item) around `at`: one that holds it, or
-/// else one that ends at it. Two links can touch, and the byte where one
-/// ends is the first byte of the other.
+/// The item of `items` (bounds, item) around `at`: the innermost one that
+/// holds it (a reference image can be inside a reference link), or else one
+/// that ends at it. Two links can touch, and the byte where one ends is the
+/// first byte of the other.
 fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<T> {
+    let mut inner: Option<(usize, T)> = None;
     let mut ending = None;
     for (bounds, item) in items {
+        let width = bounds.end - bounds.start;
         if bounds.start <= at && at < bounds.end {
-            return Some(item);
-        }
-        if bounds.end == at && ending.is_none() {
+            if inner.as_ref().is_none_or(|(was, _)| width < *was) {
+                inner = Some((width, item));
+            }
+        } else if bounds.end == at && ending.is_none() {
             ending = Some(item);
         }
     }
-    ending
+    inner.map(|(_, item)| item).or(ending)
 }
 
 /// The label of the reference link around `byte`, from the ledger.

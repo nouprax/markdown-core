@@ -462,3 +462,30 @@ fn touching_links_and_definitions_in_one_tile_are_told_apart() {
     let a = text.find("[a]:").expect("a definition");
     assert_eq!(usages(&mut client, a + 1), [(2, 0), (0, 0)]);
 }
+
+#[test]
+fn a_cross_link_names_a_heading_by_what_it_shows() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("# [[page|alias]] and [[other]]\n");
+    let symbols = client.result(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(symbols[0]["name"], "alias and other");
+}
+
+#[test]
+fn the_innermost_reference_at_a_position_is_the_one_meant() {
+    let text = "[![alt][img]][outer]\n\n[img]: /i\n[outer]: /o\n";
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(text);
+    let defined = |client: &mut Client, byte: usize| {
+        let found = client.result(
+            "textDocument/definition",
+            json!({ "textDocument": client.doc(), "position": client.position(byte) }),
+        );
+        found["range"]["start"]["line"].as_u64().expect("a line")
+    };
+    assert_eq!(defined(&mut client, text.find("img").expect("img")), 2);
+    assert_eq!(defined(&mut client, text.find("outer").expect("outer")), 3);
+}
