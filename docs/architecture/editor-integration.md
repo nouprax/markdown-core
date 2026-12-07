@@ -514,11 +514,17 @@ line can be:
   more than four times as much. No cut is at a fixed length: a cut is at a
   delimiter, and where no delimiter of a sort is near, the next sort is
   used (`Fine`):
-  1. the end of a sentence, and then the start of a word (after a space);
+  1. the end of a sentence, and then the start of a word (after a space),
+     but of a word of 64 ASCII letters and digits or more, which is cut
+     in itself: the piece that such a word starts in asks what the word
+     is of;
   2. where no word starts for `PROSE_SPAN` bytes: a place between
-     characters that are no markers. That is after a comma that a letter,
-     a digit, a quote or a character that is not ASCII follows, between
-     two characters that are not ASCII, and in a run of ASCII letters and
+     characters that are no markers. That is after a comma, a semicolon
+     or one equals sign (two are a marker) that a letter, a digit, a
+     quote or a character that is not ASCII follows, but a `w`, where a
+     `www.` address is told by the character before it; after a space or
+     a tab that a character that is not ASCII follows; between two
+     characters that are not ASCII; and in a run of ASCII letters and
      digits with `WORD_SPAN` (32) of them on each side, so that no short
      token (a number, a size, a name before `@`) is cut;
   3. in a line of a leaf kept as written: each place between two
