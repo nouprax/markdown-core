@@ -5,9 +5,7 @@
 //! that moves keeps its facts as they are.
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
-use markdown_core::session::{
-    Class, MarkRole, MarkState, NodeHead, Snapshot, TileNodes, Token, TokenOwner,
-};
+use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -184,7 +182,7 @@ pub struct HeadingFact {
     pub level: u8,
     pub start: usize,
     pub end: usize,
-    /// The text it shows (its content tokens), in this part.
+    /// The text it shows (the literals of its inline nodes), in this part.
     pub text: String,
     /// This part goes on with a heading that an earlier part of the tile
     /// opened.
@@ -413,7 +411,7 @@ fn folds(kind: &Kind) -> bool {
 
 /// The bytes of a part of `snapshot` that a read gave: the part's
 /// `(TileNodes, tokens)`.
-pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts {
+pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
     let base = nodes.bounds.start;
     let rel = |bounds: Bounds| (bounds.start - base, bounds.end - base);
     let mut facts = Facts::default();
@@ -438,9 +436,6 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
 
     // Frames of the nodes, by pre-order ordinal.
     let mut frames: Vec<Frame> = Vec::new();
-    // Nodes whose own content is a field, not text: the destination, title
-    // or label of a link or an embed (its text is in its children).
-    let mut fields: Vec<bool> = Vec::new();
     let mut stack: Vec<(&Node, Frame)> = nodes.nodes.iter().rev().map(|n| (n, frame)).collect();
     while let Some((node, outer)) = stack.pop() {
         let ordinal = u32::try_from(frames.len()).expect("more nodes than u32");
@@ -492,13 +487,25 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
                 destination: destination_text(dest),
                 title: title.clone(),
             }),
+            // The text a heading shows is the text of its inline nodes, as
+            // the parser read it: escapes and entities resolved, and no
+            // destination, title or label of a link.
+            Kind::Text { literal } | Kind::Code { literal } | Kind::Formula { literal, .. } => {
+                if let Some(index) = own.heading {
+                    facts.headings[index].text.push_str(literal);
+                }
+            }
+            Kind::SoftBreak | Kind::LineBreak => {
+                if let Some(index) = own.heading {
+                    facts.headings[index].text.push(' ');
+                }
+            }
             Kind::CodeBlock { closed: false, .. } if fenced(&node.kind) => {
                 open_fences.push(TokenOwner::Node(ordinal));
             }
             _ => {}
         }
         frames.push(own);
-        fields.push(matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. }));
         for child in node.owned().into_iter().rev() {
             stack.push((child, own));
         }
@@ -515,13 +522,6 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
         match token.class {
             Class::Space => continue,
             Class::Content => {
-                let field =
-                    matches!(token.owner, TokenOwner::Node(ordinal) if fields[ordinal as usize]);
-                if let Some(index) = at.heading.filter(|_| !field) {
-                    facts.headings[index]
-                        .text
-                        .push_str(&snapshot.slice(token.bounds));
-                }
                 if at.category.is_none() {
                     continue;
                 }

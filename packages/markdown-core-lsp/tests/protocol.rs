@@ -376,3 +376,21 @@ fn a_heading_is_named_by_the_text_it_shows() {
     );
     assert_eq!(symbols[0]["name"], "Home and alt r");
 }
+
+#[test]
+fn bracketed_text_whose_label_cannot_be_defined_is_not_reported() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[a][b[c]] and [d][ ] and [e][f\\[g]\n");
+    assert_eq!(unresolved(&client), [(25, 34)]);
+}
+
+#[test]
+fn a_heading_name_reads_escapes_entities_and_code() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("# hello \\* &amp; `x` world\n");
+    let symbols = client.result(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(symbols[0]["name"], "hello * & x world");
+}

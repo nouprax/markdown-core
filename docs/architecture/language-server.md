@@ -142,7 +142,7 @@ A part is read once, as `(TileNodes, Vec<Token>)`, and turned into one
 | `tokens: Vec<SemanticToken>` (bytes, type, modifiers) | each `Token`, typed by the kinds of the nodes and heads that own it | semantic tokens |
 | `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters, the fence of a `NodeHead` with `closed == false` | diagnostics |
 | `brackets: Vec<Bracket>` | `MarkState::Unresolved` brackets (`Open`, `Close`) | diagnostics, definition, references |
-| `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the `Content` tokens it owns | document symbols, folding |
+| `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the literals of the `Text`, `Code` and `Formula` nodes in it (escapes and entities resolved; a link's destination, title and label are not text) | document symbols, folding |
 | `links: Vec<LinkFact>` | `Link` / `Embed` nodes with a URL or a label (`Destination::Url`, `Destination::Reference`); a label is resolved through `resolve_reference` when the request comes | document links, hover |
 | `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label | definition, references |
 | `definitions: Vec<Bounds>` | `Reference` nodes | references, hover |
@@ -161,7 +161,8 @@ An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
 may span parts: its text can be longer than a part. So a part keeps its
 `Unresolved` brackets alone, and a request pairs the brackets of a tile when
 it comes (`facts::references`): the brackets of a tile nest, so a stack pairs
-them, and a pair followed at once by another is a reference. The pairs are
+them, and a pair followed at once by another is a reference when its label could be
+defined (not blank, at most 999 characters, no unescaped bracket). The pairs are
 sorted by opener, so the pair right after a closer is found by binary search:
 pairing is `O(b log b)` for `b` brackets. A link longer than a part is read as
 a share in each part; a share that does not start with the link's opening

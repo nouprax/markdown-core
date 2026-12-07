@@ -576,7 +576,8 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
 /// The unresolved references of the tile of `owner`, which starts at
 /// `base`: its brackets paired, which may be in several parts.
 fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Reference> {
-    paired(
+    let snapshot = document.snapshot();
+    let mut found = paired(
         document
             .ledger
             .parts(owner, &With(Index::Brackets))
@@ -588,7 +589,23 @@ fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Refere
                     open: bracket.open,
                 })
             }),
-    )
+    );
+    found.retain(|reference| label_like(&snapshot.slice(reference.label)));
+    found
+}
+
+/// Whether `text` can be the label of a definition (`CommonMark` §4.7): not
+/// blank, at most 999 characters, and no bracket that no backslash escapes.
+/// Two pairs of brackets side by side whose second is no label are text.
+fn label_like(text: &str) -> bool {
+    let mut escaped = false;
+    for c in text.chars() {
+        if !escaped && matches!(c, '[' | ']') {
+            return false;
+        }
+        escaped = !escaped && c == '\\';
+    }
+    !text.trim().is_empty() && text.chars().count() <= 999
 }
 
 /// Every unresolved reference of the document, in source order.

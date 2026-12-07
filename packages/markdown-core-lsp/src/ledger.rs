@@ -392,7 +392,7 @@ impl Ledger {
             read.start - base,
             Part {
                 len: read.end - read.start,
-                facts: derive(snapshot, &nodes, &tokens),
+                facts: derive(&nodes, &tokens),
             },
         )
     }
