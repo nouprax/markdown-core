@@ -109,9 +109,8 @@ fn a_full_text_change_is_one_narrowed_edit() {
 
 #[test]
 fn a_profile_switch_equals_a_fresh_open_with_that_profile() {
-    let commonmark = || {
-        DialectProfile::from_choice(&ProfileChoice::of(Base::CommonMark)).expect("a profile")
-    };
+    let commonmark =
+        || DialectProfile::from_choice(&ProfileChoice::of(Base::CommonMark)).expect("a profile");
     for (name, text) in shapes(12) {
         let mut client = Client::new(Encoding::Utf16, json!({}));
         client.open(&text);
@@ -123,10 +122,20 @@ fn a_profile_switch_equals_a_fresh_open_with_that_profile() {
             "workspace/didChangeConfiguration",
             json!({ "settings": { "markdownCore": { "profile": { "base": "commonmark" } } } }),
         );
-        check_in(&client, Unit::Utf16, commonmark(), &format!("{name} switched"));
+        check_in(
+            &client,
+            Unit::Utf16,
+            commonmark(),
+            &format!("{name} switched"),
+        );
         for step in 0..10 {
             random_edit(&mut client, &mut seeded);
-            check_in(&client, Unit::Utf16, commonmark(), &format!("{name} switched, step {step}"));
+            check_in(
+                &client,
+                Unit::Utf16,
+                commonmark(),
+                &format!("{name} switched, step {step}"),
+            );
         }
     }
 }
