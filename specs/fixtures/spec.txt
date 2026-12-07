@@ -7156,9 +7156,11 @@ Document scope=1:1..1:12 anchor=null attributes={} children=1
 ````````````````````````````````
 
 
-This is not emphasis, because the opening `*` is preceded
-by an alphanumeric and followed by punctuation, and hence
-not part of a [left-flanking delimiter run]:
+In CommonMark this is not emphasis, because the opening `*` is
+preceded by an alphanumeric and followed by punctuation, and hence
+not part of a [left-flanking delimiter run]. Markdown Core does not
+apply the punctuation clause (`LooseFlanks`): the `*` is followed by
+no whitespace, so it opens, and this is emphasis:
 
 ```````````````````````````````` example
 a*"foo"*
@@ -7339,9 +7341,12 @@ Document scope=1:1..2:1 anchor=null attributes={} children=1
 ````````````````````````````````
 
 
-This is not emphasis, because the second `*` is
+In CommonMark this is not emphasis, because the second `*` is
 preceded by punctuation and followed by an alphanumeric
-(hence it is not part of a [right-flanking delimiter run]:
+(hence it is not part of a [right-flanking delimiter run]).
+Markdown Core does not apply the punctuation clause (`LooseFlanks`):
+the second `*` is preceded by no whitespace, so it closes, and the
+`(` is emphasized:
 
 ```````````````````````````````` example
 *(*foo)
@@ -7354,8 +7359,11 @@ Document scope=1:1..1:7 anchor=null attributes={} children=1
 ````````````````````````````````
 
 
-The point of this restriction is more easily appreciated
-with this example:
+The point of this restriction in CommonMark is more easily
+appreciated with this example, where it nests one emphasis in
+another. Markdown Core pairs the first two runs and the last two:
+`(` and `)` are each emphasized, and `foo` is not. To nest, the
+inner level is written with the other sign: `*(_foo_)*`.
 
 ```````````````````````````````` example
 *(*foo*)*
@@ -7494,9 +7502,11 @@ Document scope=1:1..1:12 anchor=null attributes={} children=1
 ````````````````````````````````
 
 
-This is not strong emphasis, because the opening `**` is preceded
-by an alphanumeric and followed by punctuation, and hence
-not part of a [left-flanking delimiter run]:
+In CommonMark this is not strong emphasis, because the opening `**`
+is preceded by an alphanumeric and followed by punctuation, and hence
+not part of a [left-flanking delimiter run]. Markdown Core does not
+apply the punctuation clause (`LooseFlanks`), and this is strong
+emphasis:
 
 ```````````````````````````````` example
 a**"foo"**
@@ -7646,8 +7656,10 @@ Document scope=1:1..1:12 anchor=null attributes={} children=1
 (Nor can it be interpreted as an emphasized `*foo bar *`, because of
 Rule 11.)
 
-This is not strong emphasis, because the second `**` is
-preceded by punctuation and followed by an alphanumeric:
+In CommonMark this is not strong emphasis, because the second `**`
+is preceded by punctuation and followed by an alphanumeric. Markdown
+Core does not apply the punctuation clause (`LooseFlanks`): the second
+`**` closes, and the `(` is strong:
 
 ```````````````````````````````` example
 **(**foo)
