@@ -356,6 +356,26 @@ fn shortcuts_are_not_references_and_adjacent_pairs_are() {
 }
 
 #[test]
+fn an_image_after_a_pair_is_no_label_of_a_reference() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[a]![missing] [b][c]\n");
+    let starts: Vec<u64> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|each| each["code"] == "unresolved-reference")
+        .map(|each| {
+            each["range"]["start"]["character"]
+                .as_u64()
+                .expect("a character")
+        })
+        .collect();
+    // `[a]` and `![missing]` are shortcuts; only `[b][c]` is a reference.
+    assert_eq!(starts, [14]);
+}
+
+#[test]
 fn a_query_only_link_targets_the_document() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](?view=raw)\n");

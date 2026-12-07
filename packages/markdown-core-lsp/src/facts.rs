@@ -331,7 +331,8 @@ pub struct Reference {
 /// reference, labelled by the second pair or, when that is empty, by the
 /// first, when `definable` says that label could be defined and the text
 /// of the first pair holds no link (`links_from`, absolute) unless `image`
-/// says its bracket opens an image. A pair whose
+/// says its bracket opens an image; a second pair that opens an image is
+/// no label. A pair whose
 /// label could not is left free to open a reference of its own
 /// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
 pub fn references(
@@ -374,6 +375,10 @@ pub fn references(
             continue;
         };
         let (second, last) = pairs[next];
+        // `![` opens an image, never the label of a reference.
+        if image(second.start) {
+            continue;
+        }
         let inner = Bounds::new(second.end, last.start);
         let label = if inner.start == inner.end {
             Bounds::new(first.end, close.start)
