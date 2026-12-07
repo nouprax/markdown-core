@@ -199,6 +199,8 @@ jobs:
               run: scripts/tools/lint-rust.sh
             - name: Check Rust call cycles
               run: node scripts/tools/check-rust-recursion.mjs
+            - name: Test the language server
+              run: cargo test --locked --manifest-path packages/markdown-core-lsp/Cargo.toml
             - name: Install callgrind
               run: |
                   sudo apt-get update

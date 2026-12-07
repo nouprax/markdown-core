@@ -1,0 +1,218 @@
+//! S4: the protocol over framed streams, the lifecycle, and each request
+//! (`docs/architecture/language-server.md` §4, §7).
+
+mod common;
+
+use common::{Client, Encoding, URI};
+use markdown_core_lsp::{serve, transport};
+use serde_json::{json, Value};
+use std::io::Cursor;
+
+fn framed(messages: &[Value]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for message in messages {
+        transport::write(&mut out, message).expect("writes");
+    }
+    out
+}
+
+fn unframed(bytes: Vec<u8>) -> Vec<Value> {
+    let mut input = Cursor::new(bytes);
+    let mut out = Vec::new();
+    while let Some(message) = transport::read(&mut input).expect("reads") {
+        out.push(message);
+    }
+    out
+}
+
+#[test]
+fn the_lifecycle_runs_over_framed_streams() {
+    let input = framed(&[
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "textDocument/hover", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": { "capabilities": {} } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "no/such", "params": { "textDocument": { "uri": URI } } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": { "textDocument": { "uri": URI } } }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown" }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "textDocument/hover", "params": {} }),
+        json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let mut output = Vec::new();
+    let code = serve(&mut Cursor::new(input), &mut output).expect("serves");
+    assert_eq!(code, 0);
+    let out = unframed(output);
+    let error = |index: usize| out[index]["error"]["code"].as_i64();
+    assert_eq!(error(0), Some(-32002));
+    assert_eq!(
+        out[1]["result"]["capabilities"]["positionEncoding"],
+        "utf-16"
+    );
+    assert_eq!(error(2), Some(-32601));
+    assert_eq!(error(3), Some(-32602));
+    assert_eq!(out[4]["result"], Value::Null);
+    assert_eq!(error(5), Some(-32600));
+    assert_eq!(out.len(), 6);
+}
+
+#[test]
+fn exit_without_shutdown_is_an_error() {
+    let input = framed(&[json!({ "jsonrpc": "2.0", "method": "exit" })]);
+    let mut output = Vec::new();
+    assert_eq!(
+        serve(&mut Cursor::new(input), &mut output).expect("serves"),
+        1
+    );
+}
+
+const DOC: &str = "# Title\n\nSee [the site][site] and [nothing][none], **bold\n\n## Part *one*\n\n```rust\nfn main() {}\n```\n\n> quote [inline](https://example.com \"Example\")\n> and more\n\n[site]: ./site.md \"The site\"\n";
+
+fn at(client: &Client, needle: &str, offset: usize) -> Value {
+    let byte = client.text.find(needle).expect("the needle") + offset;
+    json!({ "textDocument": client.doc(), "position": client.position(byte) })
+}
+
+#[test]
+fn every_request_answers_from_the_document() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(DOC);
+
+    let codes: Vec<String> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["code"].as_str().expect("a code").to_owned())
+        .collect();
+    assert_eq!(codes, ["unresolved-reference", "unclosed-delimiter"]);
+
+    let symbols = client.result(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(symbols[0]["name"], "Title");
+    assert_eq!(symbols[0]["children"][0]["name"], "Part one");
+    assert_eq!(symbols[0]["range"]["end"]["line"], 14);
+
+    let folds = client.result(
+        "textDocument/foldingRange",
+        json!({ "textDocument": client.doc() }),
+    );
+    let folds: Vec<(u64, u64)> = folds
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| {
+            (
+                each["startLine"].as_u64().expect("a line"),
+                each["endLine"].as_u64().expect("a line"),
+            )
+        })
+        .collect();
+    assert!(folds.contains(&(0, 13)), "{folds:?}");
+    assert!(folds.contains(&(6, 8)), "{folds:?}");
+    assert!(folds.contains(&(10, 11)), "{folds:?}");
+
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["target"].as_str().expect("a target"))
+        .collect();
+    assert_eq!(targets, ["file:///notes/site.md", "https://example.com"]);
+
+    let hover = client.result("textDocument/hover", at(&client, "inline", 1));
+    assert_eq!(
+        hover["contents"]["value"],
+        "`https://example.com`\n\nExample"
+    );
+
+    let definition = client.result("textDocument/definition", at(&client, "[site]", 2));
+    assert_eq!(definition["range"]["start"]["line"], 13);
+
+    let mut params = at(&client, "[site]:", 1);
+    params["context"] = json!({ "includeDeclaration": true });
+    let references = client.result("textDocument/references", params);
+    let lines: Vec<u64> = references
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["range"]["start"]["line"].as_u64().expect("a line"))
+        .collect();
+    assert_eq!(lines, [13, 2]);
+
+    let highlights = client.result("textDocument/documentHighlight", at(&client, "*one*", 0));
+    assert_eq!(highlights.as_array().expect("a list").len(), 2);
+    let fence = client.result("textDocument/linkedEditingRange", at(&client, "```rust", 1));
+    let ranges = fence["ranges"].as_array().expect("ranges");
+    assert_eq!(ranges[0]["start"]["line"], 6);
+    assert_eq!(ranges[1]["start"]["line"], 8);
+
+    let full = client.result(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": client.doc() }),
+    );
+    let data = full["data"].as_array().expect("data").len();
+    assert!(data > 0 && data.is_multiple_of(5));
+    let range = client.result(
+        "textDocument/semanticTokens/range",
+        json!({ "textDocument": client.doc(), "range": { "start": { "line": 4, "character": 0 }, "end": { "line": 5, "character": 0 } } }),
+    );
+    assert_eq!(range["data"].as_array().expect("data").len(), 5 * 5);
+
+    // A change, then the tokens as a delta of the last answer.
+    let byte = client.text.find("bold").expect("bold");
+    client.change(byte + 4, byte + 4, "**");
+    let delta = client.result(
+        "textDocument/semanticTokens/full/delta",
+        json!({ "textDocument": client.doc(), "previousResultId": full["resultId"] }),
+    );
+    let edits = delta["edits"].as_array().expect("edits");
+    assert_eq!(edits.len(), 1);
+    let codes: Vec<String> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["code"].as_str().expect("a code").to_owned())
+        .collect();
+    assert_eq!(codes, ["unresolved-reference"]);
+}
+
+#[test]
+fn the_profile_is_configured_and_switched() {
+    let mut client = Client::new(
+        Encoding::Utf16,
+        json!({ "profile": { "base": "commonmark" } }),
+    );
+    client.open("| a |\n|---|\n| b |\n");
+    let tokens = |client: &mut Client| {
+        client.result(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": client.doc() }),
+        )["data"]
+            .as_array()
+            .expect("data")
+            .len()
+    };
+    assert_eq!(tokens(&mut client), 0, "no tables in CommonMark");
+    client.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "markdownCore": { "profile": { "base": "commonmark", "enable": ["Tables"] } } } }),
+    );
+    assert!(tokens(&mut client) > 0, "tables once enabled");
+    let refused = client.request("initialize", json!({ "capabilities": {} }));
+    assert_eq!(refused["error"]["code"], -32600);
+    let mut bad = Client::new(Encoding::Utf16, json!({}));
+    bad.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "markdownCore": { "profile": { "enable": ["NoSuch"] } } } }),
+    );
+    assert_eq!(
+        bad.sent.last().expect("a message")["method"],
+        "window/showMessage"
+    );
+}
