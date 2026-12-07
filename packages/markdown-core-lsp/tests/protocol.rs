@@ -380,7 +380,7 @@ fn a_heading_is_named_by_the_text_it_shows() {
 #[test]
 fn bracketed_text_whose_label_cannot_be_defined_is_not_reported() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
-    client.open("[a][b[c]] and [d][ ] and [e][f\\[g] and [h][i[j]][k]\n");
+    client.open("[a][b[c]] and [d][ ] and [e][f\\[g] and [h][i[j]][k] [l [m](/n)][o]\n");
     // `[i[j]][k]` is a reference: the pair that could not be a label is
     // the text of the next one.
     assert_eq!(unresolved(&client), [(25, 34), (42, 51)]);

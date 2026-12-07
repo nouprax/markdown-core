@@ -302,6 +302,9 @@ pub struct Facts {
     /// may span parts, so the brackets of a tile are paired when a request
     /// comes ([`references`]), not per part.
     pub brackets: Vec<Bracket>,
+    /// Where each link (not an embed) that starts in the part starts. Link
+    /// text holds no link, so brackets around one open no reference.
+    pub links_from: Vec<usize>,
 }
 
 /// An `Unresolved` bracket delimiter: its bytes in its part, and its side.
@@ -326,11 +329,13 @@ pub struct Reference {
 /// one tile, in source order, in absolute bytes) form. Brackets of a
 /// tile nest, so a stack pairs them; a pair followed at once by another is a
 /// reference, labelled by the second pair or, when that is empty, by the
-/// first, when `definable` says that label could be defined. A pair whose
+/// first, when `definable` says that label could be defined and the text
+/// of the first pair holds no link (`links_from`, absolute). A pair whose
 /// label could not is left free to open a reference of its own
 /// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
 pub fn references(
     brackets: impl IntoIterator<Item = Bracket>,
+    links_from: &[usize],
     definable: impl Fn(Bounds) -> bool,
 ) -> Vec<Reference> {
     let mut open = Vec::new();
@@ -351,6 +356,14 @@ pub fn references(
             continue;
         }
         let (first, close) = pairs[at];
+        // Text that holds a link is no link text (`links_from` is sorted).
+        let after = links_from.partition_point(|&from| from < first.end);
+        if links_from
+            .get(after)
+            .is_some_and(|&from| from < close.start)
+        {
+            continue;
+        }
         // Openers are sorted and start apart: the one right after `close`
         // is found by its start.
         let Ok(next) = pairs.binary_search_by_key(&close.end, |(second, _)| second.start) else {
@@ -456,6 +469,17 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         let ordinal = u32::try_from(frames.len()).expect("more nodes than u32");
         let mut own = outer.inner(&node.kind);
         let (start, end) = rel(node.span);
+        // A link starts with its opening bracket; a share of one that starts
+        // with anything else goes on from a part before.
+        let opens = tokens
+            .iter()
+            .find(|token| token.bounds.start == node.span.start)
+            .is_some_and(|token| {
+                matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
+            });
+        if opens && matches!(node.kind, Kind::Link { .. } | Kind::CrossLink { .. }) {
+            facts.links_from.push(start);
+        }
         match &node.kind {
             Kind::Heading { level, .. } => {
                 own.heading = Some(facts.headings.len());
@@ -470,15 +494,7 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. }
                 if !matches!(dest, Destination::Cross { .. }) =>
             {
-                // A link starts with its opening bracket; a share of one
-                // that starts with anything else goes on from a part before.
-                let continued = node.span.start == base
-                    && !tokens
-                        .iter()
-                        .find(|token| token.bounds.start == node.span.start)
-                        .is_some_and(|token| {
-                            matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
-                        });
+                let continued = node.span.start == base && !opens;
                 if let Destination::Reference(label) = dest {
                     facts.labels.push(LabelFact {
                         start,

@@ -463,13 +463,18 @@ fn joined(uri: &str, destination: &str) -> Option<String> {
         };
         return Some(format!("{scheme}//{authority}{path}{tail}"));
     }
-    let path_start = uri[scheme_end..]
+    // The parts of `uri` (RFC 3986 §3): its scheme and authority, then its
+    // path; its query and fragment are not part of the base, and a slash in
+    // them is no path.
+    let base = &uri[..uri[scheme_end..]
+        .find(['?', '#'])
+        .map_or(uri.len(), |at| scheme_end + at)];
+    let path_start = base[scheme_end..]
         .find('/')
-        .map_or(uri.len(), |at| scheme_end + at);
-    let (origin, path) = uri.split_at(path_start);
-    // Only a path has dot segments: the query and the fragment of either
-    // are kept as written.
-    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+        .map_or(base.len(), |at| scheme_end + at);
+    let (origin, path) = base.split_at(path_start);
+    // Only a path has dot segments: the query and the fragment of the
+    // destination are kept as written.
     let (relative, rest) =
         destination.split_at(destination.find(['?', '#']).unwrap_or(destination.len()));
     let joined = if relative.starts_with('/') {
@@ -478,7 +483,14 @@ fn joined(uri: &str, destination: &str) -> Option<String> {
         // Only a query: the document itself (RFC 3986 §5.2.2).
         path.to_owned()
     } else {
-        format!("{}{relative}", &path[..=path.rfind('/')?])
+        // A base with an authority and an empty path merges as `/`
+        // (RFC 3986 §5.2.3).
+        let directory = match path.rfind('/') {
+            Some(at) => &path[..=at],
+            None if scheme_end > 0 => "/",
+            None => "",
+        };
+        format!("{directory}{relative}")
     };
     Some(format!("{origin}{}{rest}", without_dots(&joined)))
 }
@@ -620,18 +632,25 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
 /// `base`: its brackets paired, which may be in several parts.
 fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Reference> {
     let snapshot = document.snapshot();
+    let parts = document.ledger.parts(owner, &With(Index::Brackets));
+    let links_from: Vec<usize> = parts
+        .iter()
+        .flat_map(|(at, part)| {
+            part.facts
+                .links_from
+                .iter()
+                .map(move |from| base + at + from)
+        })
+        .collect();
     paired(
-        document
-            .ledger
-            .parts(owner, &With(Index::Brackets))
-            .into_iter()
-            .flat_map(|(at, part)| {
-                part.facts.brackets.iter().map(move |bracket| Bracket {
-                    start: base + at + bracket.start,
-                    end: base + at + bracket.end,
-                    open: bracket.open,
-                })
-            }),
+        parts.iter().flat_map(|(at, part)| {
+            part.facts.brackets.iter().map(move |bracket| Bracket {
+                start: base + at + bracket.start,
+                end: base + at + bracket.end,
+                open: bracket.open,
+            })
+        }),
+        &links_from,
         |label| label_like(&snapshot.slice(label)),
     )
 }
@@ -825,4 +844,25 @@ pub fn linked_editing(document: &Document, byte: usize, unit: Unit) -> Option<Va
     Some(
         json!({ "ranges": pair.iter().map(|bounds| range(text, *bounds, unit)).collect::<Vec<_>>() }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target;
+
+    #[test]
+    fn a_base_with_an_empty_path_or_a_query_merges_as_rfc_3986_says() {
+        assert_eq!(
+            target("https://example.com", "next.md").as_deref(),
+            Some("https://example.com/next.md")
+        );
+        assert_eq!(
+            target("https://example.com?view=/raw", "next.md").as_deref(),
+            Some("https://example.com/next.md")
+        );
+        assert_eq!(
+            target("https://example.com/a/doc.md#x/y", "../b.md").as_deref(),
+            Some("https://example.com/b.md")
+        );
+    }
 }
