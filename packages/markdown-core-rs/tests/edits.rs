@@ -2437,6 +2437,14 @@ fn a_line_with_no_space_is_cut_in_its_text() {
             &[(8, 9, ""), (8, 8, "@"), (0, 0, "["), (0, 1, "")],
         ),
         (
+            "d d a.b-c_d+e1.f2@ex.am wo d d\n",
+            &[(17, 18, ""), (17, 17, "@"), (5, 6, ""), (5, 5, "."), (4, 4, "*")],
+        ),
+        (
+            "d d a1b2c3d4e5a1b2c3d4e5.a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5@ex.am\n",
+            &[(75, 76, ""), (75, 75, "@"), (24, 25, " "), (24, 25, ".")],
+        ),
+        (
             "d d see www.ex.am/a,b,c,d,e,f wo\n",
             &[(8, 9, ""), (8, 8, "w"), (20, 20, " ")],
         ),
@@ -3889,6 +3897,63 @@ fn a_key_is_offered_in_a_bracket_that_is_told() {
             let detail: String = detail.chars().take(400).collect();
             panic!("{detail}");
         }
+    }
+}
+
+/// A bracket that starts a line is the tail of the key that ends the
+/// line before it, as it is in one text: the bracket is told of the key
+/// and tells what it is, and the lines are read each alone, tied in no
+/// tile of the two.
+#[test]
+fn a_tail_that_starts_a_line_is_of_the_key_before_it() {
+    let cases: &[Trace] = &[
+        (
+            "a @k\n[p. 3] b\n",
+            &[
+                (5, 6, ""),
+                (5, 5, "["),
+                (3, 4, ""),
+                (3, 3, "@"),
+                (4, 4, " "),
+            ],
+        ),
+        (
+            "a @k  \n[p. 3]\n",
+            &[(12, 13, ""), (12, 12, "]"), (7, 7, "x")],
+        ),
+        ("a @k\n[@b; c] d\n", &[(6, 7, ""), (6, 6, "@"), (8, 9, "")]),
+        ("a @k\n[p](u) d\n", &[(8, 11, ""), (8, 8, "(u)")]),
+        (
+            "[x @a\n[p]; @b] z\n",
+            &[(0, 1, ""), (0, 0, "["), (9, 10, "")],
+        ),
+        ("[x @a and @c\n[p]; @b] z\n", &[(13, 14, ""), (13, 13, "[")]),
+        (
+            "a @k\n[p\nq] d\n",
+            &[(9, 10, ""), (9, 9, "]"), (5, 6, ""), (5, 5, "[")],
+        ),
+        ("a @k\n[p. *3*] b *c\nd* e\n", &[(5, 6, ""), (5, 5, "[")]),
+        ("a @k\nb [p. 3]\n", &[(5, 7, ""), (5, 5, "b ")]),
+        ("a @k\n[^p. 3]\n", &[(6, 7, ""), (6, 6, "^")]),
+        ("a @k\n[p. 3\n", &[(10, 10, "]"), (10, 11, "")]),
+        ("@k\n[p] @m\n[q]\n", &[(7, 8, ""), (7, 7, "@"), (3, 4, "")]),
+        ("> a @k\n> [p. 3] b\n", &[(9, 10, ""), (9, 9, "[")]),
+        ("a @k\n[@b c] d\n", &[(6, 7, ""), (6, 6, "@"), (10, 11, "")]),
+        ("a @k\n[@b c\nd] e\n", &[(12, 13, ""), (12, 12, "]")]),
+        ("a @k\n[p\nq\nr] d\n", &[(7, 8, "*"), (9, 10, "*")]),
+        (
+            "[x; \ny @a\n[p]; @b] z\n",
+            &[(10, 11, ""), (10, 10, "["), (2, 3, ""), (2, 2, ";")],
+        ),
+        ("a @k\n[p [l](u) q] d\n", &[(7, 8, ""), (7, 7, "[")]),
+        ("a @k [@b c] d @m [p] e\n", &[(5, 6, ""), (5, 5, "[")]),
+        ("a @k\n\t [p] d\n", &[(5, 7, ""), (5, 5, "  ")]),
+    ];
+    check_traces(cases);
+    for source in ["a @k\n[p. 3] b\n", "a @k\n[p\nq] d\n"] {
+        let snapshot = open(source, DialectProfile::core(), false).snapshot();
+        let lines = source.lines().count();
+        assert_eq!(snapshot.piece_count(), lines, "pieces of {source:?}");
     }
 }
 

@@ -530,11 +530,23 @@ impl Reader<'_> {
     #[allow(clippy::too_many_lines)]
     fn scan(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>, [Ends; 2], Shared)> {
         let plan = self.plan(pieces.clone())?;
-        let (list, units) = self.leaves(pieces)?;
+        let (list, units) = self.leaves(pieces.clone())?;
         let mut ends: [Ends; 2] = [
             units.before.iter().map(|unit| (*unit, None)).collect(),
             units.open.iter().map(|unit| (*unit, None)).collect(),
         ];
+        // The cite of a key that ends a piece has its delimiters in the
+        // pieces after, where its bracket is: none of its pair is before
+        // a stretch that starts with the bracket, and none after one that
+        // ends with the key. It is the innermost node that is open there,
+        // and two constructs.
+        let mute = |piece: usize| self.tree.tile_at(piece).map(|(_, rec)| rec.mute());
+        if mute(pieces.start).is_some_and(|mute| mute.0) {
+            ends[0].truncate(ends[0].len().saturating_sub(2));
+        }
+        if mute(pieces.end - 1).is_some_and(|mute| mute.1) {
+            ends[1].truncate(ends[1].len().saturating_sub(2));
+        }
 
         // The forest in pre-order.
         let mut flat: Vec<Flat> = vec![];

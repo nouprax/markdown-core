@@ -353,6 +353,19 @@ pub const CASES: &[Case] = &[
     }),
     // A line with no space in it: fields that commas part.
     ("long-solid", 4_000, |n| solid(n, "", ";k,", "\n\nafter\n")),
+    // A line with no space in it: fields that semicolons part.
+    ("long-solid-fields", 4_000, |n| {
+        solid(n, "", ";k", "\n\nafter\n")
+    }),
+    // A line with no space in it: pairs that an equals sign ties.
+    ("long-solid-pairs", 4_000, |n| {
+        solid(n, "", "&k=", "\n\nafter\n")
+    }),
+    // A line of characters that are no letters, with a space before each
+    // and no word that starts after one.
+    ("long-line-marks", 4_000, |n| {
+        solid(n, "", " \u{1F600}x", "\n\nafter\n")
+    }),
     // A line that is one word of letters and digits.
     ("long-solid-word", 4_000, |n| {
         solid(n, "", "word", "\n\nafter\n")
@@ -446,6 +459,9 @@ pub const SPREAD: &[&str] = &[
     "long-line-emphasis",
     "long-line-runs",
     "long-solid",
+    "long-solid-fields",
+    "long-solid-pairs",
+    "long-line-marks",
     "long-solid-word",
     "long-solid-wide",
     "long-solid-code",
@@ -465,6 +481,9 @@ pub const LINES: &[&str] = &[
     "long-line-emphasis",
     "long-line-runs",
     "long-solid",
+    "long-solid-fields",
+    "long-solid-pairs",
+    "long-line-marks",
     "long-solid-word",
     "long-solid-wide",
     "long-solid-code",

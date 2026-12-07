@@ -28,8 +28,8 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
 use crate::tokenizer::{
-    Ask, Author, Container, ContainerState, Definitions, Far, Fate, Floor, FlowState, LabelKind,
-    LabelStart, LexMode, LineLeaf, LinePos, Outer, Resume, RowSort, SpanEnds, Tokenizer,
+    Ask, Author, Container, ContainerState, Definitions, Fallback, Far, Fate, Floor, FlowState,
+    LabelKind, LabelStart, LexMode, LineLeaf, LinePos, Outer, Resume, RowSort, SpanEnds, Tokenizer,
 };
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
@@ -2148,38 +2148,6 @@ fn leans(rec: &TileRecord) -> bool {
     })
 }
 
-/// What the host of the lines of a paragraph in `rec` is to an address of
-/// the text around it ([`Tokenizer::local`]).
-fn local(rec: &TileRecord) -> (bool, bool) {
-    rec.rel_items
-        .iter()
-        .find_map(|item| match item {
-            TileItem::Node(TileNode::Leaf {
-                node,
-                lines: LeafLines::Text { .. },
-                ..
-            }) => rec.hosts.iter().find(|host| hosted(node, host)),
-            _ => None,
-        })
-        .map_or((false, false), |host| host.data.local)
-}
-
-/// Whether the host of the lines of a paragraph in `rec` reads on: what
-/// its text is turns on the lines after it.
-fn reads_on(rec: &TileRecord) -> bool {
-    rec.rel_items.iter().any(|item| match item {
-        TileItem::Node(TileNode::Leaf {
-            node,
-            lines: LeafLines::Text { .. },
-            ..
-        }) => rec
-            .hosts
-            .iter()
-            .any(|host| host.data.ends.offers & SpanEnds::MORE != 0 && hosted(node, host)),
-        _ => false,
-    })
-}
-
 /// A walk over the lines of one paragraph, whose scope is at `depth`.
 #[derive(Clone, Copy)]
 struct Lines<'a> {
@@ -2296,6 +2264,10 @@ enum Verdict {
     /// The construct forms: the last tile that it is in, and how much
     /// tiles after the first that was read with the tile told so.
     Formed(usize, Asked),
+    /// It forms, and the line of the tile that it ends in ends in
+    /// attributes: what those are turns on what the text before them
+    /// starts in, and is told by the lines read as one, whatever formed.
+    Tailed(usize, Asked),
     /// The text refuses it: this much tiles after the first that was
     /// read with the tile told so.
     Refused(Asked),
@@ -2305,29 +2277,93 @@ enum Verdict {
 
 /// Add the text of the lines of a paragraph in the tile `tile`, lines
 /// that go on from tiles before, to `scratch`, and where each piece of it
-/// is there to `parts`: whether the paragraph has lines after them.
+/// is there to `parts`: whether the paragraph has lines after them, and
+/// how much bytes that end the last line are attributes of a heading or
+/// of a title, or could be. Such attributes are no text of the tile
+/// alone, and are text where a token of the text before ends in them
+/// ([`heading::settle`](crate::construct::heading::settle)): they are
+/// added after the text. Where the tile alone read them as text, a token
+/// of its own text ends in them, which text before could turn.
 fn append(
     state: &DriverState,
     tile: usize,
     scratch: &mut Vec<u8>,
     parts: &mut Vec<Bounds>,
-) -> bool {
+) -> (bool, usize) {
     let Some((at, rec)) = state.tree.tile_at(tile) else {
-        return false;
+        return (false, 0);
     };
     let Some(prose) = prose_of(rec).filter(|prose| prose.resumed) else {
-        return false;
+        return (false, 0);
     };
-    if let Some((_, host)) = line_host(rec, prose.item) {
-        for piece in &host.rel_pieces {
-            let from = scratch.len();
+    let mut tail = 0;
+    let titled = rec.block_events.iter().any(|event| {
+        matches!(
+            event.name,
+            Name::HeadingAtxText | Name::HeadingSetextText | Name::CalloutTitle
+        )
+    });
+    // Where the attributes after the byte at `from` of the tile end.
+    let attributes = |from: usize| {
+        rec.block_events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::Exit
+                    && event.name == Name::Attributes
+                    && event.point.index > from
+            })
+            .map(|event| at + event.point.index)
+    };
+    let Some((_, host)) = line_host(rec, prose.item) else {
+        // A line with no text, which is attributes: they are after the
+        // text of the tile before, past its line ending.
+        let from = tile
+            .checked_sub(1)
+            .and_then(|before| state.tree.tile_at(before))
+            .and_then(|(base, rec)| {
+                let (_, host) = line_host(rec, prose_of(rec)?.item)?;
+                Some(base + host.rel_pieces.last()?.end)
+            });
+        if let Some(end) = attributes(0) {
+            let start = scratch.len();
             state
                 .text
-                .read_into(Bounds::new(at + piece.start, at + piece.end), scratch);
-            parts.push(Bounds::new(from, scratch.len()));
+                .read_into(Bounds::new(from.unwrap_or(at), end), scratch);
+            tail = scratch.len() - start;
+            parts.push(Bounds::new(start, scratch.len()));
+        }
+        return (prose.open, tail);
+    };
+    for piece in &host.rel_pieces {
+        let from = scratch.len();
+        state
+            .text
+            .read_into(Bounds::new(at + piece.start, at + piece.end), scratch);
+        parts.push(Bounds::new(from, scratch.len()));
+    }
+    let Some((last, part)) = host.rel_pieces.last().zip(parts.last_mut()) else {
+        return (prose.open, tail);
+    };
+    if let Some(end) = attributes(last.end).filter(|_| titled) {
+        let from = scratch.len();
+        state
+            .text
+            .read_into(Bounds::new(at + last.end, end), scratch);
+        tail = scratch.len() - from;
+        part.end = scratch.len();
+    } else if titled {
+        let line = scratch[part.start..part.end].trim_ascii_end();
+        let from = line
+            .iter()
+            .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+            .map_or(0, |end| end + 1);
+        if let Some(brace) = line[from..].iter().position(|byte| *byte == b'{') {
+            if line.ends_with(b"}") {
+                tail = part.end - part.start - from - brace;
+            }
         }
     }
-    prose.open
+    (prose.open, tail)
 }
 
 /// Where the construct of `events` that holds the byte at `start` and
@@ -2342,6 +2378,34 @@ fn crosses(events: &[Event], start: usize, seam: usize) -> Option<usize> {
             if event.name != Name::Data && from <= start && event.point.index > seam {
                 end = end.max(Some(event.point.index));
             }
+        }
+    }
+    end
+}
+
+/// Where the token of `events` that holds the byte at `start` and goes on
+/// the most past `seam` ends, when one does: a construct that holds no
+/// text of its own. One that does is what its markers pair to, each in
+/// its own text.
+fn spans(events: &[Event], start: usize, seam: usize) -> Option<usize> {
+    // Each construct that is open: where it starts, and whether it holds
+    // an inline.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut end = None;
+    for event in events {
+        if event.kind == EventKind::Enter {
+            open.push((event.point.index, false));
+            continue;
+        }
+        let Some((from, holds)) = open.pop() else {
+            continue;
+        };
+        let inline = matches!(event.name.role(), Role::Inline(_));
+        if let Some((_, outer)) = open.last_mut() {
+            *outer |= holds || inline;
+        }
+        if event.name != Name::Data && !holds && from <= start && event.point.index > seam {
+            end = end.max(Some(event.point.index));
         }
     }
     end
@@ -2378,13 +2442,16 @@ fn ask(
         tree,
         depth: prose.depth,
     };
-    let Some(shower) = lines.shower(tile, sort) else {
-        return Verdict::Kept(Asked::default());
-    };
-    let first = if sort & SpanEnds::WAITS == 0 {
-        shower
-    } else {
-        tile + 1
+    // What reads on is asked of the text right after it, whatever that
+    // shows: each byte of it could turn what the tile ends in.
+    let on = sort == SpanEnds::MORE;
+    // What is asked at the cut is what holds the last byte of the tile.
+    let cut = start == rec.tile_bytes;
+    let near = sort & (SpanEnds::WAITS | SpanEnds::MORE) != 0;
+    let first = match lines.shower(tile, sort) {
+        Some(shower) if !near => shower,
+        None if !on => return Verdict::Kept(Asked::default()),
+        _ => tile + 1,
     };
     let mut scratch = Vec::new();
     state
@@ -2394,8 +2461,11 @@ fn ask(
     let mut parts: Vec<Bounds> = Vec::new();
     // Where the text of each tile that is read with this one ends.
     let mut read: Vec<usize> = Vec::new();
-    let mut open = append(state, first, &mut scratch, &mut parts);
+    // How much of that is attributes that end its last line.
+    let mut tails: Vec<usize> = Vec::new();
+    let (mut open, tail) = append(state, first, &mut scratch, &mut parts);
     read.push(scratch.len());
+    tails.push(tail);
     loop {
         counters.inline_hosts += 1;
         counters.inline_bytes += scratch.len();
@@ -2420,7 +2490,8 @@ fn ask(
         tok.lex.0 = host.data.lex.0;
         tok.seam = seam;
         // What the text waits for is in the brackets that it was read in.
-        let around = (&host.data.brackets.far[..], &host.data.brackets.lead[..]);
+        let told = &host.data.brackets;
+        let around = (&told.far[..], &told.lead[..], told.tailed);
         bracket(&mut tok, around, &[], (None, false));
         let mut step = feed(
             &mut tok,
@@ -2433,17 +2504,31 @@ fn ask(
         }
         // What is tried from in the tile goes on: the tiles after tell,
         // as much of them again as were read.
-        if open && tok.outer().is_some_and(|from| from < seam) {
+        let tried = tok.outer().is_some_and(|from| from < seam);
+        let _ = tok.flush(step, true);
+        let held = Some(tok.past).filter(|past| *past > seam);
+        let crossed = if on || cut {
+            spans(&tok.events, start.min(seam - 1), seam)
+        } else {
+            crosses(&tok.events, start, seam)
+        }
+        .max(held);
+        // So does what reads on from the tile to the end of what was
+        // read: it could go on in the text after that. What is asked at
+        // the cut is that alone, whatever else the tile tries.
+        let reads = (on || cut) && crossed == Some(scratch.len());
+        if open && ((tried && !cut) || reads) {
             for _ in 0..read.len() {
                 if !open {
                     break;
                 }
-                open = append(state, first + read.len(), &mut scratch, &mut parts);
+                let tail;
+                (open, tail) = append(state, first + read.len(), &mut scratch, &mut parts);
                 read.push(scratch.len());
+                tails.push(tail);
             }
             continue;
         }
-        let _ = tok.flush(step, true);
         // What waits was read with each byte of the tiles after it.
         let past = first + read.len();
         let end = tree
@@ -2451,11 +2536,7 @@ fn ask(
             .map_or(state.text.len_bytes(), |(start, _)| start);
         let follows = Asked {
             tiles: read.len() - 1,
-            bytes: if sort & SpanEnds::WAITS == 0 {
-                0
-            } else {
-                end - (at + rec.tile_bytes)
-            },
+            bytes: if near { end - (at + rec.tile_bytes) } else { 0 },
         };
         // What was asked waits still where a scan from its start stops at
         // the end of the text. Raw text that waits there did not form,
@@ -2469,10 +2550,22 @@ fn ask(
         };
         let (waits, open) = (stops(false), stops(true));
         let raw = sort & SpanEnds::RAWS != 0;
+        // A word that the cut ends turns what the text after it reads
+        // where it starts on the ground that nothing is before it, and
+        // that the two read as one do not: the two are read as one.
+        let led = tree
+            .tile_at(first)
+            .and_then(|(_, rec)| line_host(rec, prose_of(rec)?.item))
+            .is_some_and(|(_, host)| host.data.led);
+        let splits = tok
+            .events
+            .iter()
+            .any(|event| event.point.index == seam && event.name != Name::Data);
+        if crossed.is_none() && sort == SpanEnds::NAME && led && !splits {
+            return Verdict::Formed(first, follows);
+        }
         // So did a check that the text after settles: it tells what the
-        // text before it is, and the two are read as one.
-        let held = Some(tok.past).filter(|past| *past > seam);
-        let crossed = crosses(&tok.events, start, seam).max(held);
+        // text before it is, and the two are read as one (`held`).
         return match crossed.filter(|_| !(raw && open)) {
             // The tile that it ends in is the last of it.
             Some(end) => {
@@ -2480,9 +2573,14 @@ fn ask(
                     .iter()
                     .position(|each| end <= *each)
                     .unwrap_or(read.len() - 1);
-                Verdict::Formed(first + last, follows)
+                if tails[last] > 0 {
+                    Verdict::Tailed(first + last, follows)
+                } else {
+                    Verdict::Formed(first + last, follows)
+                }
             }
-            None if waits => Verdict::Kept(follows),
+            // What reads on and ends in the tile is as the tile reads it.
+            None if waits || on || cut => Verdict::Kept(follows),
             None => Verdict::Refused(follows),
         };
     }
@@ -2748,16 +2846,16 @@ fn misled(tree: &TileTree, tile: usize) -> bool {
 /// settled in: the tile is read again from the first that the text
 /// settles otherwise now, and is left as it is when there is none. Raw
 /// text that the text after closes goes on there, and the tile is read
-/// as ending in it. Tells the last tile of another construct that forms,
-/// which the tile is then read as one with, and whether the tile was read
-/// again.
+/// as ending in it. Tells the tiles of another construct that forms, the
+/// first and the last, which are then read as one, and whether the tile
+/// was read again.
 fn settle(
     state: &mut DriverState,
     tile: usize,
     profile: &DialectProfile,
     switches: FaultSwitch,
     counters: &mut Counters,
-) -> (Option<usize>, bool) {
+) -> (Option<(usize, usize)>, bool) {
     let mut reread = false;
     let mut afresh = true;
     loop {
@@ -2904,7 +3002,14 @@ fn settle(
             }
             Verdict::Formed(last, more) => {
                 keep(state, &kept, follows.with(more));
-                return (Some(last), reread);
+                return (Some((tile, last)), reread);
+            }
+            // What attributes that end a heading are is told by the
+            // text of the heading, all of it: its lines are read as one.
+            Verdict::Tailed(last, more) => {
+                let first = heads(&state.tree, tile, prose.depth);
+                keep(state, &kept, follows.with(more));
+                return (Some((first, last)), reread);
             }
             Verdict::Kept(more) => {
                 kept.push(stop.0);
@@ -3074,39 +3179,20 @@ fn tied_to(
     }
 }
 
-/// Each tile of the paragraph whose scope is at `depth` and that the tiles
-/// from `first` to `last` hold lines of.
-fn whole(tree: &TileTree, (first, last): (usize, usize), depth: usize) -> (usize, usize) {
+/// The first tile with lines of the paragraph whose scope is at `depth`
+/// and that the tile `tile` holds lines of.
+fn heads(tree: &TileTree, tile: usize, depth: usize) -> usize {
     let lines = Lines { tree, depth };
     let item = tree
-        .tile_at(first)
+        .tile_at(tile)
         .and_then(|(_, rec)| prose_of(rec))
         .map_or(0, |prose| prose.item);
-    let before = lines.back(Spot { tile: first, item }, |span| span.tail_whole);
-    let after = lines.ahead(
-        Spot {
-            tile: last + 1,
-            item: 0,
-        },
-        |span| span.lead_whole,
-    );
-    // The first lines of it after where the lines before these stop, and
-    // the last before where those after them do.
-    let start = lines
+    let before = lines.back(Spot { tile, item }, |span| span.tail_whole);
+    lines
         .ahead(before.cut, |_| false)
         .stop
-        .map_or(first, |(spot, _)| spot.tile);
-    let end = lines
-        .back(after.cut, |_| false)
-        .stop
-        .map_or(last, |(spot, _)| spot.tile);
-    (start.min(first), end.max(last))
+        .map_or(tile, |(spot, _)| spot.tile.min(tile))
 }
-
-/// The loose ends that tie lines to be read as one. What scans is asked of
-/// the text after it, and what pairs across lines does so as each line is
-/// read.
-const UNITES: u64 = !SpanEnds::SCANS & !COUPLES & !SpanEnds::TOLD;
 
 /// The loose ends that pair across lines, each line read alone: runs of
 /// attention markers, brackets, and what a bracket around a line holds
@@ -3115,45 +3201,10 @@ const COUPLES: u64 = PAIRS | SpanEnds::SECTION;
 
 /// Those of them that pair with one another: what a bracket holds as its
 /// own pairs with a bracket.
-const PAIRS: u64 = SpanEnds::RUNS | SpanEnds::LABEL;
-
-/// The loose ends of the lines of the tiles from `first` to `last`, each
-/// read alone.
-fn lines(tree: &TileTree, first: usize, last: usize) -> SpanEnds {
-    (first..=last)
-        .filter_map(|tile| Some((tile, tree.tile_at(tile)?.1)))
-        .fold(SpanEnds::default(), |ends, (tile, rec)| {
-            let prose = prose_at(tree, tile);
-            let mut own = prose.map_or(SpanEnds::default(), |prose| prose.ends);
-            // Of what is asked of the text after, an opener of raw text
-            // stays: text after that closes it, or does so no more, tells
-            // what each line after the opener is read as, and so what ties
-            // the lines. So does what that text refused, or left as it
-            // is: text that shows its end could form it.
-            own.offers &= !SpanEnds::SCANS | SpanEnds::RAWS;
-            if let Some((_, host)) = prose.and_then(|prose| line_host(rec, prose.item)) {
-                let data = &host.data;
-                let left = data
-                    .stops
-                    .iter()
-                    .filter(|stop| data.kept.contains(&stop.0))
-                    .chain(&data.bars);
-                own.offers = left.fold(own.offers, |offers, (_, sort)| offers | sort);
-            }
-            // Lines that a tile reads as one are tied by what each reads
-            // as alone, and lines that raw text holds as written by what
-            // their bytes show.
-            let lines = alone_ends(rec).filter(|_| !veiled(tree, tile));
-            ends.with(lines.unwrap_or(own))
-        })
-}
+const PAIRS: u64 = SpanEnds::RUNS | SpanEnds::LABEL | SpanEnds::KEY;
 
 /// The tiles to read as one, of the tiles that start at `read`.
-fn hulls(
-    state: &DriverState,
-    read: &[usize],
-    (formed, made): (&[(usize, usize)], &BTreeMap<usize, usize>),
-) -> Vec<Hull> {
+fn hulls(state: &DriverState, read: &[usize], formed: &[(usize, (usize, usize))]) -> Vec<Hull> {
     let tree = &state.tree;
     let mut out: Vec<Hull> = Vec::new();
     let mut starts: Vec<usize> = read.to_vec();
@@ -3166,99 +3217,24 @@ fn hulls(
         if at != start || out.last().is_some_and(|hull| tile <= hull.last) {
             continue;
         }
-        let Some(prose) = prose_of(rec) else {
+        if prose_of(rec).is_none() {
             continue;
-        };
-        let (mut first, mut last) = tied(tree, (tile, tile), prose.depth, UNITES);
-        // Lines that raw text holds as written are tied by what they
-        // show alone, to a line before them: alone they are read as they
-        // are.
-        if veiled(tree, tile) && first == tile {
+        }
+        // Lines that raw text holds as written are read as they are.
+        if veiled(tree, tile) {
             continue;
         }
         // A construct that the text after the tile forms goes on to its
-        // last tile. A tile that is tied to others is asked as one with
-        // them, when they are read so: what ties them could hold what the
-        // tile alone tries.
-        if let Some((_, wide)) = formed
-            .iter()
-            .find(|(from, _)| *from == tile && first == last)
-        {
-            (first, last) = tied(tree, (tile, *wide), prose.depth, UNITES);
-        }
-        // A tile that reads on is read with what is after it. A piece of
-        // a line is read with the pieces of that line after it: as much
-        // of them as the pieces that were united in it since each was
-        // read alone, so that each such step reads twice as much, and
-        // no more than the line has. A tile of whole lines is read with
-        // as much lines after it as it holds. So how much lines a tile
-        // comes to hold is told by the lines, wherever each is cut. How
-        // much it holds otherwise tells nothing: a tile that united
-        // lines before is read line by line first.
-        if first == last && prose.open && reads_on(rec) {
-            let mid = |tile: usize| {
-                tree.tile_at(tile)
-                    .is_some_and(|(_, next)| next.entry_state.pos == LinePos::MidLine)
-            };
-            let whole = !mid(last + 1);
-            let held = |rec: &TileRecord| {
-                rec.alone.as_ref().map_or(1, |lines| {
-                    let more = lines.iter().skip(1);
-                    1 + more
-                        .filter(|line| line.entry_state.pos != LinePos::MidLine)
-                        .count()
-                })
-            };
-            let mut count = if whole {
-                held(rec)
-            } else {
-                made.get(&start).copied().unwrap_or(1)
-            };
-            while count > 0 {
-                let Some((_, next)) = tree.tile_at(last + 1) else {
-                    break;
-                };
-                let Some(more) = prose_of(next).filter(|more| more.resumed) else {
-                    break;
-                };
-                last += 1;
-                if !more.open {
-                    break;
-                }
-                // Pieces are counted in a line, and lines after it.
-                let ends = !mid(last + 1);
-                if ends || !whole {
-                    count -= 1;
-                }
-                if ends && !whole {
-                    break;
-                }
-            }
-            (first, last) = tied(tree, (first, last), prose.depth, UNITES);
-        }
+        // last tile: those are the tiles that it asked of, and no other.
+        let wide = formed.iter().find(|(from, _)| *from == tile);
+        let (mut first, mut last) = wide.map_or((tile, tile), |(_, wide)| *wide);
         // Lines with no text are read with the line before them.
         let leans = |tile: usize| tree.tile_at(tile).is_some_and(|(_, rec)| leans(rec));
-        // So is text that starts in a word with the name of an address,
-        // and each text before it that is all of that name.
-        let named = |tile: usize| {
-            tree.tile_at(tile)
-                .map_or((false, false), |(_, rec)| local(rec))
-        };
-        let mut name = named(first).0;
-        while first > 0 && (leans(first) || name) {
-            (first, last) = tied(tree, (first - 1, last), prose.depth, UNITES);
-            name = name && named(first).1;
+        while first > 0 && leans(first) {
+            first -= 1;
         }
         if last == tile && leans(last + 1) {
-            (first, last) = tied(tree, (first, last + 1), prose.depth, UNITES);
-        }
-        // Attributes that end a line could be text of a token that starts
-        // before them: where what scans before them meets what they
-        // show, what they are turns on each line of the paragraph, which
-        // is read as one.
-        let ends = lines(tree, first, last);
-        if ends.offers & ends.shows & SpanEnds::TAILS != 0 {
-            (first, last) = whole(tree, (first, last), prose.depth);
+            last += 1;
         }
         if first == last {
             continue;
@@ -3266,7 +3242,7 @@ fn hulls(
         // Tiles that a hull before these holds are of one hull with them.
         while out.last().is_some_and(|hull| hull.last >= first) {
             let hull = out.pop().expect("a hull");
-            (first, last) = tied(tree, (first.min(hull.first), last), prose.depth, UNITES);
+            (first, last) = (first.min(hull.first), last.max(hull.last));
         }
         let (Some((from, _)), Some((to, end))) = (tree.tile_at(first), tree.tile_at(last)) else {
             continue;
@@ -4119,7 +4095,7 @@ fn unite(
     let mut made: BTreeMap<usize, usize> = BTreeMap::new();
     // A tile whose scan the text after it settled, and the last tile of
     // what it scanned: the two are read as one.
-    let mut formed: Vec<(usize, usize)> = Vec::new();
+    let mut formed: Vec<(usize, (usize, usize))> = Vec::new();
     loop {
         // What a scan waits for is asked of the text after its tile: of
         // each tile that a pass read, and of each before those that what
@@ -4193,7 +4169,7 @@ fn unite(
                 continue;
             }
             let before = state.tree.clone();
-            let (last, reread) = settle(&mut state, tile, profile, switches, counters);
+            let (wide, reread) = settle(&mut state, tile, profile, switches, counters);
             // What the text of the tile ends in tells what the lines
             // after it are: raw text holds them, or lets them go, and the
             // first of them that was read as other than it is now is
@@ -4209,7 +4185,7 @@ fn unite(
             let Some((at, rec)) = state.tree.tile_at(tile) else {
                 continue;
             };
-            if reread || last.is_some() {
+            if reread || wide.is_some() {
                 read.push(at);
             }
             if reread {
@@ -4223,8 +4199,8 @@ fn unite(
                 };
                 effects.then(next, prior);
             }
-            if let Some(last) = last {
-                formed.push((tile, last));
+            if let Some(wide) = wide {
+                formed.push((tile, wide));
             }
         }
         // What pairs across the lines is paired once each line is as the
@@ -4249,7 +4225,7 @@ fn unite(
         // A tile to read line by line again is read so first: what ties
         // its lines, and ties lines to them, is told by each line alone.
         let list = if stale.is_empty() {
-            let list = hulls(&state, &read, (&formed, &made));
+            let list = hulls(&state, &read, &formed);
             // So is a tile that read lines as one before this, and that
             // other lines are tied to now: with those, what tied its
             // lines could be no more, and its lines alone tell.
@@ -4853,6 +4829,13 @@ fn paired(
 ) -> (Open, Vec<Bracketed>) {
     let mut open = Open::default();
     let mut found: Vec<Bracketed> = vec![];
+    // The key that ends the text of the host before, where one does:
+    // which of the starts it is, and how much the text of the paragraph
+    // holds up to the end of that host.
+    let mut last: Option<(usize, usize)> = None;
+    // Each start that starts a text right after such a key, and the key:
+    // what a `]` of text after makes of the start, it makes of the key.
+    let mut heads: Vec<(usize, usize)> = vec![];
     for (index, host) in hosts.iter().enumerate() {
         let place = (host.tile, host.slot);
         let Some(mut data) = read_of(teller.state, host.tile, host.slot) else {
@@ -4868,6 +4851,14 @@ fn paired(
         let wants = |data: &InlineData| {
             data.brackets.made.len() + data.brackets.lone + usize::from(data.brackets.turns)
         };
+        // A bracket that starts the text right after a key that ends the
+        // text before it could be the tail of that key: the text is told
+        // of the key, and whether a bracket around it takes the key.
+        let near = last.take().filter(|(_, end)| *end == host.before.bytes);
+        let mut tailed = near.map(|(at, _)| open.starts[at].taken);
+        if taken.is_none() {
+            tailed = tailed.map(|now| data.brackets.tailed.unwrap_or(now));
+        }
         let mut count = 0;
         loop {
             count = count.max(wants(&data)).min(open.depth);
@@ -4882,10 +4873,14 @@ fn paired(
             let reach = far.iter().map(|far| far.outer.reach);
             let reach = reach.filter(|reach| *reach < LABEL_PAST).max();
             let lead = reach.map_or(vec![], |reach| text_before(teller.state, place, reach));
-            if far != data.brackets.far || lead != data.brackets.lead {
+            if far != data.brackets.far
+                || lead != data.brackets.lead
+                || tailed != data.brackets.tailed
+            {
                 let tell = Told {
                     far: &far,
                     lead: &lead,
+                    tailed,
                     ..Told::of(&data)
                 };
                 teller.tell(place, tell, data.follows);
@@ -4899,6 +4894,14 @@ fn paired(
             } else if far.len() >= wants(&data).min(open.depth) {
                 break;
             }
+        }
+        // The text tells what its first bracket makes of that key.
+        if let (Some((at, _)), Some(suffix)) = (near, data.brackets.heads) {
+            open.starts[at].fate = Some(Fate::Formed(LabelKind::Tail {
+                author: None,
+                fallback: Fallback::Data,
+                suffix,
+            }));
         }
         let mut closed = vec![];
         for (seen, fate) in data.brackets.made.iter().enumerate() {
@@ -4938,8 +4941,12 @@ fn paired(
             let first = match start.author {
                 Some(Author::First) => true,
                 Some(Author::Open) => held.is_some_and(|held| !held.open_has_key()),
+                Some(Author::Ahead) => near.is_some_and(|(at, _)| open.starts[at].first),
                 Some(Author::Rest) | None => false,
             };
+            if let (Some(Author::Ahead), Some((at, _))) = (start.author, near) {
+                heads.push((open.starts.len(), at));
+            }
             open.starts.push(Start {
                 host: index,
                 nth,
@@ -4958,12 +4965,45 @@ fn paired(
             open.top = Some(open.starts.len() - 1);
             open.depth += 1;
         }
+        // The key that ends the text is a start that the first bracket of
+        // the text after alone could close: it is of the starts of the
+        // host, the last of them, and no `]` after that text finds it.
+        if let Some(author) = data.brackets.author {
+            let nth = data.brackets.open.len();
+            let past = host.before.with(data.width);
+            let first = match author {
+                Author::First => true,
+                Author::Open if nth == 0 => held.is_some_and(|held| !held.open_has_key()),
+                Author::Open | Author::Rest | Author::Ahead => false,
+            };
+            open.starts.push(Start {
+                host: index,
+                nth,
+                kind: LabelKind::Link,
+                inactive: false,
+                marked: false,
+                past,
+                rest: 0,
+                scan: CiteScan::default(),
+                author: true,
+                first,
+                taken: taken.is_some_and(|taken| taken.contains(&(index, nth))),
+                below: open.top,
+                fate: None,
+            });
+            last = Some((open.starts.len() - 1, past.bytes));
+        }
         found.push(Bracketed {
             own: from..open.starts.len(),
             closed,
             under,
             entry,
         });
+    }
+    for (own, key) in heads {
+        if let Some(Fate::Formed(LabelKind::Tail { .. })) = open.starts[own].fate {
+            open.starts[key].fate = open.starts[own].fate;
+        }
     }
     (open, found)
 }
@@ -7062,15 +7102,25 @@ fn word(window: &[u8], at: usize) -> Option<bool> {
 const WORD_SPAN: usize = 32;
 
 /// Whether the place before the byte at `at` of `window` is one where no
-/// construct is told by the characters around it: after a comma, before
-/// a letter, a digit or a quote; between two characters that are not
-/// ASCII; and in a run of ASCII letters and digits, `WORD_SPAN` of them
-/// from each of its ends. `Err` tells that the window ends before the
-/// bytes that tell do.
+/// construct is told by the characters around it: after a comma, a
+/// semicolon or one equals sign, before a letter, a digit or a quote;
+/// after a space or a tab, before a character that is not ASCII; between
+/// two characters that are not ASCII; and in a run of ASCII letters and
+/// digits, `WORD_SPAN` of them from each of its ends. Two equals signs
+/// are a marker, and no place after them is one. `Err` tells that the
+/// window ends before the bytes that tell do.
 fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     let (before, byte) = (window[at - 1], window[at]);
-    if before == b',' {
+    let parts = match before {
+        b',' | b';' => true,
+        b'=' => at >= 2 && window[at - 2] != b'=',
+        _ => false,
+    };
+    if parts {
         return Ok(byte.is_ascii_alphanumeric() || byte == b'"' || !byte.is_ascii());
+    }
+    if matches!(before, b' ' | b'\t') {
+        return Ok(!byte.is_ascii());
     }
     if !before.is_ascii() || !byte.is_ascii() {
         return Ok(!before.is_ascii() && !byte.is_ascii());
@@ -7877,6 +7927,9 @@ struct Told<'a> {
     kept: &'a [usize],
     far: &'a [Far],
     lead: &'a [u8],
+    /// That a key ends the text right before the text, and whether a
+    /// bracket around it takes that key.
+    tailed: Option<bool>,
     fates: &'a [Option<Fate>],
     floor: Option<Floor>,
     /// Whether a link is around the text, from a start before it to a
@@ -7895,6 +7948,7 @@ impl<'a> Told<'a> {
             kept: &data.kept,
             far: &data.brackets.far,
             lead: &data.brackets.lead,
+            tailed: data.brackets.tailed,
             fates: &data.brackets.fates,
             floor: data.brackets.floor,
             linked: data.brackets.linked,
@@ -7908,6 +7962,7 @@ impl<'a> Told<'a> {
         Told {
             far: &data.brackets.far,
             lead: &data.brackets.lead,
+            tailed: data.brackets.tailed,
             fates: &data.brackets.fates,
             floor: data.brackets.floor,
             linked: data.brackets.linked,
@@ -7923,7 +7978,7 @@ impl<'a> Told<'a> {
 /// them below the starts of the text.
 fn bracket(
     tok: &mut Tokenizer,
-    (far, lead): (&[Far], &[u8]),
+    (far, lead, tailed): (&[Far], &[u8], Option<bool>),
     fates: &[Option<Fate>],
     (floor, linked): (Option<Floor>, bool),
 ) {
@@ -7938,6 +7993,7 @@ fn bracket(
         .collect();
     tok.brackets.far = far.to_vec();
     tok.brackets.lead = lead.to_vec();
+    tok.brackets.tailed = tailed;
     tok.brackets.fates = fates.to_vec();
     tok.brackets.floor = floor;
     tok.brackets.linked = linked;
@@ -7973,7 +8029,7 @@ fn run_inline_host(
     tok.ties = told.ties.map(<[Pair]>::to_vec);
     bracket(
         &mut tok,
-        (told.far, told.lead),
+        (told.far, told.lead, told.tailed),
         told.fates,
         (told.floor, told.linked),
     );
@@ -7984,7 +8040,7 @@ fn run_inline_host(
 
     // What the bytes here could close, of what text before left open.
     let mut ends = tok.ends;
-    let local = tok.local;
+    let led = tok.led;
     // A scan that the text after refused waits for what it scans for
     // still: text that shows it could let it go on.
     // So does the opener of raw text that the text after closes: text
@@ -7996,6 +8052,11 @@ fn run_inline_host(
     // while it is: where its text holds them no more, it is told so.
     if !told.far.is_empty() {
         ends.shows |= SpanEnds::LABEL;
+    }
+    // So is a text that was told of the key before it, where no key is
+    // there more.
+    if told.tailed.is_some() {
+        ends.shows |= SpanEnds::KEY;
     }
     if told.fates.iter().any(Option::is_some) {
         ends.offers |= SpanEnds::LABEL;
@@ -8095,9 +8156,48 @@ fn run_inline_host(
     }) {
         plain |= SpanEnds::KEY;
     }
+    // A text that is cut at both ends and is all letters and digits is
+    // what each other such text is to an address around it. Each other
+    // text shows what a word that was cut scans for.
+    let solid = |piece: &Bounds| {
+        env.tile_bytes[piece.start..piece.end]
+            .iter()
+            .all(u8::is_ascii_alphanumeric)
+    };
+    let inner = tok.seams.0 && open && rel_pieces.iter().all(solid);
+    if !inner {
+        plain |= SpanEnds::NAME;
+    }
     ends.shows |= plain;
-    if crate::construct::citation::author(&tok.events, env.tile_bytes, written).is_some() {
-        ends.offers |= SpanEnds::KEY;
+    // A word that the cut ends scans for the first text that shows its
+    // end: an address could go on from it there, or start in it. A text
+    // in such a word is asked of by the text that the word starts in.
+    let word = open
+        && lex.1 == LexMode::Text
+        && !inner
+        && tok.events[..written]
+            .last()
+            .is_some_and(|event| event.name == Name::Data)
+        && rel_pieces.last().is_some_and(|piece| {
+            env.tile_bytes[piece.start..piece.end]
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        });
+    if word {
+        ends.offers |= SpanEnds::NAME;
+    }
+    // What reads on, or scans so, is asked of the text after it at the
+    // cut: what holds the last byte and goes on there forms across the
+    // two. No construct starts at the cut, so what is asked there is that
+    // alone.
+    let mut stops = stops;
+    let sort = if word {
+        SpanEnds::NAME
+    } else {
+        ends.offers & SpanEnds::MORE
+    };
+    if let Some(last) = rel_pieces.last().filter(|_| sort != 0) {
+        stops.push((last.end, sort));
     }
     let mut sub_events = tok.events;
     let mut probed_defs = tok.probed_defs;
@@ -8133,7 +8233,7 @@ fn run_inline_host(
         kept: told.kept.to_vec(),
         follows: Asked::default(),
         lex,
-        local,
+        led,
         shares,
         opens: told.opens,
         lots,
@@ -8284,6 +8384,7 @@ fn compile_block_record(
                     width,
                     rest,
                     floor,
+                    mute,
                     ..
                 },
             ..
@@ -8297,7 +8398,12 @@ fn compile_block_record(
             .clone()
             .next()
             .is_some_and(|host| host.data.shares.0.is_some());
+        let first = read.clone().next();
         let last = read.next_back();
+        *mute = (
+            first.is_some_and(|host| host.data.brackets.mute.0),
+            last.is_some_and(|host| host.data.brackets.mute.1),
+        );
         *tail = last.is_some_and(|host| host.data.lex.1 != LexMode::Text);
         *rest = last.map_or(0, |host| host.data.brackets.rest);
         *floor = last.is_some_and(|host| host.data.brackets.floor.is_some());
@@ -8311,18 +8417,15 @@ fn compile_block_record(
             .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
         *ends = own;
         if let Some(lines) = united {
-            ends.offers = (own.offers & !UNITES) | (lines.offers & UNITES);
             ends.shows |= lines.shows;
         }
         ends.offers &= !SpanEnds::MORE;
         // Attributes that end the line of a heading are text where a
         // token of its text ends in them: what scans, or waits, at the
-        // end of lines before them, and that they show the end of, ties
-        // those lines to theirs, to be read as one. Each line that ends
-        // as attributes do could hold them, whatever it was read as here.
-        if united.is_none() {
-            ends.offers |= SpanEnds::tail(own.offers);
-        }
+        // end of lines before them is asked of them with the text of
+        // their line ([`append`]), so they show what their bytes do. Each
+        // line that ends as attributes do could hold them, whatever it
+        // was read as here.
         let end = node.span.end.min(tile_bytes.len());
         let shown = tile_bytes[node.span.start.min(end)..end]
             .split(|byte| matches!(byte, b'\n' | b'\r'))
@@ -8335,11 +8438,11 @@ fn compile_block_record(
                     _ => shown,
                 }
             });
-        ends.shows |= (shown & SpanEnds::WAITS) | SpanEnds::tail(shown);
+        ends.shows |= shown;
         // What the lines were told of the brackets around them.
         let told = |host: &&InlineHostSlot| {
             let told = &host.data.brackets;
-            !told.far.is_empty() || told.linked || told.floor.is_some()
+            !told.far.is_empty() || told.linked || told.floor.is_some() || told.tailed.is_some()
         };
         if hosts
             .iter()
@@ -8349,10 +8452,10 @@ fn compile_block_record(
             ends.shows |= SpanEnds::TOLD;
         }
         // What the lines show in raw text that holds them as written.
-        *bare = hosts.iter().filter(|host| hosted(node, host)).fold(
-            (shown & SpanEnds::WAITS) | SpanEnds::tail(shown),
-            |bare, host| bare | host.data.bare,
-        );
+        *bare = hosts
+            .iter()
+            .filter(|host| hosted(node, host))
+            .fold(shown, |bare, host| bare | host.data.bare);
         // The nodes that markers of other pieces open or close, and
         // what such a pair is told by: the line ending before a line that
         // goes on is whitespace of it, where the line starts in no raw

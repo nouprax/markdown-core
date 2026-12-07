@@ -742,6 +742,31 @@ fn extend(section: &mut Section, start: Cursor, end: Cursor) {
     });
 }
 
+/// Whether the bracket that enters at `start` starts the text, past
+/// spaces and tabs: a key that ends the text before is right before it.
+pub fn leads(events: &[Event], bytes: &[u8], start: usize) -> bool {
+    let mut index = 0;
+    while index < start {
+        let event = &events[index];
+        let blank = match event.name {
+            Name::SpaceOrTab => true,
+            Name::Data => {
+                let end = events[index + 1].point.index;
+                event.kind == Kind::Enter
+                    && bytes[event.point.index..end]
+                        .iter()
+                        .all(|byte| matches!(byte, b'\t' | b' '))
+            }
+            _ => false,
+        };
+        if !blank {
+            return false;
+        }
+        index += 2;
+    }
+    true
+}
+
 /// The enter index of the key right before the bracket that enters at
 /// `start`, past spaces, tabs, and at most one line ending.
 pub fn author(events: &[Event], bytes: &[u8], start: usize) -> Option<usize> {
@@ -800,6 +825,10 @@ pub enum Head {
     /// In text before this one: the citation of the section that is open
     /// where the text starts has its key (`held`), or none so far.
     Before { held: bool },
+    /// In text before this one, at the key that ends it: the citation of
+    /// that key ends where this text starts, and each section of the
+    /// bracket is a citation.
+    Past,
 }
 
 /// Where the citations of a bracket end, of those that a text holds.
@@ -853,6 +882,8 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
         part.to,
     );
     let mut lead: Vec<(Kind, Name)> = Vec::new();
+    // What ends, where the text starts, of what goes on from before it.
+    let mut shuts: Vec<(Kind, Name)> = Vec::new();
     let mut inserts: Vec<(Cursor, Vec<Event>)> = Vec::new();
     let mut add = |cursor: Cursor, names: &[(Kind, Name)]| {
         let point = match cursor.byte {
@@ -974,6 +1005,17 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
             }
             rest = &all[1..];
         }
+        Head::Past => {
+            lead.extend([
+                (Kind::Enter, Name::Cite),
+                (Kind::Enter, Name::Citation),
+                (Kind::Enter, Name::CitationSuffix),
+            ]);
+            shuts.extend([
+                (Kind::Exit, Name::CitationSuffix),
+                (Kind::Exit, Name::Citation),
+            ]);
+        }
     }
     for (at, section) in rest.iter().enumerate() {
         let shut = closes || at + 1 < rest.len();
@@ -1062,7 +1104,9 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
             continue;
         }
         nested.push(match pair.kind {
-            LabelKind::Tail { author, .. } => author,
+            // The tail of a key in text before this one enters where
+            // the text does.
+            LabelKind::Tail { author, .. } => author.unwrap_or(0),
             _ => pair.start.0,
         });
         top = low + pairs[low..top - 1].partition_point(|inner| inner.end.1 <= pair.start.1);
@@ -1070,8 +1114,10 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
     nested.extend(starts.iter().filter(|start| **start >= part.from.event));
     nested.sort_unstable();
     let point = tokenizer.events[0].point.clone();
+    let entered = lead.len();
     let lead: Vec<Event> = lead
         .into_iter()
+        .chain(shuts)
         .map(|(kind, name)| Event {
             kind,
             name,
@@ -1080,7 +1126,7 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
         })
         .collect();
     if !lead.is_empty() {
-        tokenizer.halves.0 += lead.len();
+        tokenizer.halves.0 += entered;
         tokenizer.map.add_before(0, 0, lead);
     }
     place(tokenizer, &inserts, &nested);

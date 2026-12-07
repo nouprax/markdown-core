@@ -891,6 +891,7 @@ impl TileStats {
                             shared,
                             width,
                             floor,
+                            mute,
                             ..
                         },
                     ..
@@ -901,8 +902,8 @@ impl TileStats {
                         spans: *spans,
                         shared: *shared,
                         paired: Balance {
-                            closes: spans.closes - u32::from(*floor),
-                            opens: spans.opens - u32::from(*floor),
+                            closes: spans.closes - u32::from(*floor) - u32::from(mute.0),
+                            opens: spans.opens - u32::from(*floor) - u32::from(mute.1),
                         },
                         width: *width,
                         span: SpanRun {

@@ -252,8 +252,9 @@ pub enum LabelKind {
     ///
     /// Construct: [Label end][crate::construct::label_end].
     Tail {
-        /// Enter index of the key.
-        author: usize,
+        /// Enter index of the key, where the text of the bracket holds
+        /// it: of a key in text before that one, there is none.
+        author: Option<usize>,
         /// What the bracket is without the key.
         fallback: Fallback,
         /// Whether its first section is the suffix of the key.
@@ -320,6 +321,9 @@ pub enum Author {
     /// It is the first key of what the text holds of its section, which
     /// starts in text before.
     Open,
+    /// It ends the text before the text of the start, which is told of
+    /// it: what it is among the keys of its section is told there.
+    Ahead,
 }
 
 /// The bracket around a text, or around what it has after each `]` that
@@ -403,6 +407,26 @@ pub struct Brackets {
     /// Told: whether a link is around the text, from a start of text
     /// before it to a `]` of text after it.
     pub linked: bool,
+    /// Told: that a key ends the text right before the text, so that a
+    /// bracket that starts the text could be its tail, and whether that
+    /// key is the first of its section in a group or a tail around it:
+    /// the bracket is then what it is with no key.
+    pub tailed: Option<bool>,
+    /// Tells: that the bracket that starts the text is the tail of the
+    /// key that ends the text before it, and whether its first section
+    /// is the suffix of that key.
+    pub heads: Option<bool>,
+    /// Tells: whether the innermost node that goes on from the text
+    /// before has none of its delimiters there, the cite of a key that
+    /// ends that text; and whether the innermost that goes on in the
+    /// text after has none of them here, the cite of the key that ends
+    /// this text.
+    pub mute: (bool, bool),
+    /// Tells: the key that ends the text, past spaces and tabs, with no
+    /// start of the text open after it: a bracket that starts the text
+    /// after could be its tail. What a tail makes of it is the last of
+    /// `fates`, after those of the starts that are open.
+    pub author: Option<Author>,
     /// Tells: what each `]` that closed a start of text before made of
     /// it, the innermost start first.
     pub made: Vec<Fate>,
@@ -724,6 +748,15 @@ impl SpanEnds {
     /// after it what tells is the first that holds one.
     pub const DEST: u64 = 1 << 58;
 
+    /// What a word that the end of the text cut scans for: a byte that
+    /// is no letter and no digit. A text that is cut at both ends and is
+    /// all letters and digits shows none, and is to an address around it
+    /// what each other such text is; each other text shows it. What the
+    /// word and the first text that shows it read as one tells what the
+    /// two are: an address that goes on from the word, or one that the
+    /// word before it leaves none.
+    pub const NAME: u64 = 1 << 41;
+
     /// Shown by text that was told of the brackets around it: a start
     /// before it that a `]` of it closes, or a link or a group that it is
     /// in. It pairs with nothing: lines that are text again after raw
@@ -739,7 +772,8 @@ impl SpanEnds {
         | Self::TITLE_PAREN
         | Self::DEST
         | Self::RAWS
-        | Self::WAITS;
+        | Self::WAITS
+        | Self::NAME;
     /// What raw text that the end of the text stopped scans for: text that
     /// each other construct is no part of, so that the text after it, once
     /// it shows the end, is read from in the raw text ([`LexMode`]).
@@ -866,46 +900,6 @@ impl SpanEnds {
     /// each sort but `%%`, where each byte after could turn it: it is
     /// asked of the text right after it.
     pub const WAITS: u64 = Self::CHEVRON | Self::PAREN | Self::SQUARE | Self::BRACE | Self::DOLLAR;
-
-    /// Each sort that [`SpanEnds::tail`] tells.
-    pub const TAILS: u64 = ((1 << 17) - 1) << 41;
-
-    /// What ties the sorts `scans` of what scans to attributes that end
-    /// the line of a heading, and that show its end: a sort of its own
-    /// for each, but one for code, whatever the size of its run. Text
-    /// that scans is not read as one with the text that shows its end,
-    /// but where that end is in such attributes, they are text, which
-    /// the text and the attributes tell when read as one.
-    #[must_use]
-    pub fn tail(scans: u64) -> u64 {
-        let ticks = ((1 << Self::TICKS) - 1) << 8;
-        let sorts = [
-            ticks,
-            Self::PERCENT,
-            Self::TITLE_QUOTE,
-            Self::TITLE_APOSTROPHE,
-            Self::TITLE_PAREN,
-            Self::DOLLARS,
-            Self::ROUND,
-            Self::BRACKET,
-            Self::CLOSE_COMMENT,
-            Self::CLOSE_CDATA,
-            Self::CLOSE_INSTRUCTION,
-            Self::DEST,
-            Self::CHEVRON,
-            Self::PAREN,
-            Self::SQUARE,
-            Self::BRACE,
-            Self::DOLLAR,
-        ];
-        let mut ties = 0;
-        for (place, sort) in sorts.into_iter().enumerate() {
-            if scans & sort != 0 {
-                ties |= 1 << (41 + place);
-            }
-        }
-        ties
-    }
 
     /// The ends of this text and of `other`, a text of its own.
     #[must_use]
@@ -1257,11 +1251,11 @@ pub struct Tokenizer<'a> {
     /// where it ends here: a tile was cut in its line there, so that end
     /// of it is no end of its line.
     pub seams: (bool, bool),
-    /// What the text is to an address of the text around it, where it is
-    /// cut in a word: whether it starts with a name that an `@` follows,
-    /// so that the address may start in the text before; and whether it
-    /// is all of a name, which such an address after it would hold.
-    pub local: (bool, bool),
+    /// Whether the text, which is cut in its line where it starts, reads
+    /// an address there that the text before could turn: a name that an
+    /// `@` follows, which may start in that text, or a literal, which a
+    /// word that ends that text leaves none.
+    pub led: bool,
     /// Per thing a construct scans for, by a key the construct chooses, the
     /// places a scan for it can start and find none, and where those scans
     /// stop: a construct whose scan does not depend on where it starts reads
@@ -1347,7 +1341,7 @@ impl<'a> Tokenizer<'a> {
             front: false,
             entered: None,
             seams: (false, false),
-            local: (false, false),
+            led: false,
             resolvers: vec![],
         }
     }

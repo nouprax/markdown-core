@@ -315,7 +315,11 @@ pub enum LeafLines {
     /// after what its last section holds. `floor` tells that the
     /// outermost node that ends here and the outermost that is left open
     /// are one, a bracket of citations that goes on through the lines:
-    /// they hold citations of it, and none of its ends. `shared` tells
+    /// they hold citations of it, and none of its ends. `mute` tells
+    /// whether the innermost node that ends here has none of its
+    /// delimiters in the pieces before, and whether the innermost that
+    /// is left open has none of them here: the cite of a key that ends
+    /// a piece, whose bracket starts the next. `shared` tells
     /// whether raw text that the pieces before left open ends here, and
     /// whether raw text that starts here is left open. `bare` is what the
     /// lines show where raw text that is open before them holds them as
@@ -331,6 +335,7 @@ pub enum LeafLines {
         width: Width,
         rest: usize,
         floor: bool,
+        mute: (bool, bool),
     },
     /// Lines of a leaf that are kept as written, which `text` is: the
     /// node is the leaf with none of them, and with the fields that its
@@ -421,9 +426,10 @@ pub struct InlineData {
     /// text starts that goes on from the text before, and that goes on in
     /// the text after.
     pub(crate) lex: (LexMode, LexMode),
-    /// What the text is to an address of the text around it
-    /// ([`Tokenizer::local`](crate::tokenizer::Tokenizer::local)).
-    pub(crate) local: (bool, bool),
+    /// Whether the text reads an address where it starts that the text
+    /// before could turn
+    /// ([`Tokenizer::led`](crate::tokenizer::Tokenizer::led)).
+    pub(crate) led: bool,
     pub(crate) shares: (Option<usize>, Option<usize>),
     /// The opener of raw text that the text after closes, which the host
     /// was then read with: where it starts and what closes it.
@@ -605,6 +611,23 @@ impl TileRecord {
             })
     }
 
+    /// Whether the innermost node of text that ends in the piece has none
+    /// of its delimiters in the pieces before, and whether the innermost
+    /// that it leaves open has none of them in it.
+    #[must_use]
+    pub(crate) fn mute(&self) -> (bool, bool) {
+        let mut texts = self.rel_items.iter().filter_map(|item| match item {
+            TileItem::Node(TileNode::Leaf {
+                lines: LeafLines::Text { mute, .. },
+                ..
+            }) => Some(*mute),
+            _ => None,
+        });
+        let first = texts.next().unwrap_or_default();
+        let last = texts.next_back().unwrap_or(first);
+        (first.0, last.1)
+    }
+
     /// A number for what the tile reads as by its own: its size, its nodes
     /// and where its items are, and its events. Two tiles with one mark
     /// read the same where the containers around them are the same. What
@@ -747,6 +770,7 @@ impl TileRecord {
                     },
                     unit,
                     loose: true,
+                    sides: (true, true),
                     block: false,
                     fence: false,
                     frames: 0,
@@ -783,11 +807,11 @@ impl TileRecord {
         let mut list = vec![];
         let veil = veil.then_some(LexMode::Comment);
         self.leaves_in(0, veil, &mut Units::default(), &mut list);
-        let side = |leaf: &Leaf| (leaf.loose && leaf.plain()).then(|| leaf.side());
+        let side = |leaf: &Leaf, on: bool| (on && leaf.plain()).then(|| leaf.side());
         TokenRun::of(
             list.len(),
-            list.first().and_then(side),
-            list.last().and_then(side),
+            list.first().and_then(|leaf| side(leaf, leaf.sides.0)),
+            list.last().and_then(|leaf| side(leaf, leaf.sides.1)),
         )
     }
 
@@ -850,6 +874,11 @@ pub(crate) struct Leaf {
     /// Whether it is in no construct of the text of its piece alone: in
     /// none, or in one that the text of another piece opens or closes.
     pub loose: bool,
+    /// Whether it is in what the text right before its piece ended in,
+    /// and in what the text right after its piece starts in: it is loose
+    /// in a construct that goes on there, and no other starts or ends
+    /// between it and that text.
+    pub sides: (bool, bool),
     /// Whether it is of the block, and not of a region of text in it.
     pub block: bool,
     /// Whether it is in a fence of a block.
@@ -986,6 +1015,8 @@ fn leaves(
         .map_or(0, |at| units.open[at]);
     let mut level = vec![around];
     level.extend(&units.open[floor..]);
+    // What the text before ended in: the innermost of them.
+    let head = units.open[floor..].last().copied().unwrap_or(around);
     let mut shut = 0;
     let mut left: Vec<u32> = vec![];
     let mut stack: Vec<(u32, bool, u16)> = vec![];
@@ -1029,6 +1060,7 @@ fn leaves(
                     name: event.name,
                     unit,
                     loose: false,
+                    sides: (false, false),
                     block,
                     fence,
                     frames,
@@ -1107,8 +1139,21 @@ fn leaves(
         units.span = raws.1;
     }
     level.sort_unstable();
+    // What the text after starts in: the innermost of what is left open,
+    // or raw text that goes on.
+    let foot = units
+        .open
+        .last()
+        .copied()
+        .filter(|_| !block)
+        .unwrap_or(around);
     for leaf in &mut list[from..] {
         leaf.loose = level.binary_search(&leaf.unit).is_ok();
+        let unit = Some(leaf.unit);
+        leaf.sides = (
+            leaf.loose && (leaf.unit == head || unit == raws.0),
+            leaf.loose && (leaf.unit == foot || unit == raws.1),
+        );
     }
     if block {
         let chunk = |leaf: &Leaf, unit: Option<u32>| {
@@ -1124,10 +1169,12 @@ fn leaves(
         };
         if let Some(leaf) = list[from..].first_mut().filter(|leaf| chunk(leaf, resumed)) {
             leaf.loose = true;
+            leaf.sides.0 = true;
         }
         let open = fenced.filter(|_| raw.1);
         if let Some(leaf) = list[from..].last_mut().filter(|leaf| chunk(leaf, open)) {
             leaf.loose = true;
+            leaf.sides.1 = true;
         }
         units.raw = open;
     }
@@ -2808,6 +2855,7 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                         spans,
                         rest,
                         floor,
+                        mute,
                         ..
                     },
                 ..
@@ -2818,7 +2866,9 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                         | u64::from(*tail) << 1
                         | u64::from(*floor) << 2
                         | u64::from(*host == TextHost::Title) << 3
-                        | (*rest as u64) << 4,
+                        | u64::from(mute.0) << 4
+                        | u64::from(mute.1) << 5
+                        | (*rest as u64) << 6,
                 );
                 mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
                 mark.bounds(node.span);

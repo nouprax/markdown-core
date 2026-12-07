@@ -3207,6 +3207,7 @@ pub(crate) fn compile_tile_items(
                                     width: Width::default(),
                                     rest: 0,
                                     floor: false,
+                                    mute: (false, false),
                                 },
                             }));
                         }
@@ -3260,6 +3261,7 @@ pub(crate) fn compile_tile_items(
                                     width: Width::default(),
                                     rest: 0,
                                     floor: false,
+                                    mute: (false, false),
                                 },
                             }));
                         } else {
@@ -3407,6 +3409,7 @@ impl Compiler<'_> {
                         width: Width::default(),
                         rest: 0,
                         floor: false,
+                        mute: (false, false),
                     },
                 }
             } else {

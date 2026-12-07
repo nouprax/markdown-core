@@ -213,7 +213,7 @@ fn led(tokenizer: &mut Tokenizer, name: Name) {
         .find(|event| event.kind == Kind::Enter && event.name == name)
         .map(|event| event.point.index);
     if tokenizer.seams.0 && start == tokenizer.events.first().map(|event| event.point.index) {
-        tokenizer.local.0 = true;
+        tokenizer.led = true;
     }
 }
 
@@ -749,11 +749,8 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
             name += 1 + more;
         }
     }
-    if leads && name > 0 {
-        tokenizer.local = (
-            tokenizer.local.0 || text.get(name) == Some(&b'@'),
-            trails && name == text.len(),
-        );
+    if leads && name > 0 && text.get(name) == Some(&b'@') {
+        tokenizer.led = true;
     }
     if trails {
         let host = text

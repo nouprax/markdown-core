@@ -172,6 +172,11 @@ const VERBATIM: &[&str] = &[
 /// number is in a destination.
 const FEATURED: &[&str] = &["footnote-blocks", "definition-blocks"];
 
+/// Shapes whose text after a number refuses attributes that start before
+/// it: an equals sign right after a class is of no attributes, so the
+/// brace before is content, as a fresh parse reads it.
+const REFUSED: &[&str] = &["long-solid-pairs"];
+
 /// The class of the token of `snapshot` that holds the byte at `at`.
 fn class_at(snapshot: &Snapshot, at: usize) -> Class {
     let tile = snapshot.tile_at_byte(at).expect("expected a tile");
@@ -229,7 +234,10 @@ fn inline_scripts_in_each_shape() {
                         diff.tiles
                     );
                     let core = profile.id() == DialectProfile::core().id();
-                    if VERBATIM.contains(name) || (!core && FEATURED.contains(name)) {
+                    if VERBATIM.contains(name)
+                        || REFUSED.contains(name)
+                        || (!core && FEATURED.contains(name))
+                    {
                         continue;
                     }
                     // What marks in the core dialect, and what is left of

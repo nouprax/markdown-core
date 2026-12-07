@@ -591,19 +591,29 @@ fn cite(tokenizer: &mut Tokenizer, end: usize, tail: bool, defined: bool) -> Sta
     // The key right before the start, where the bracket could be its
     // tail. A tail that begins with `^` is left to its own bracket
     // syntax. A start of text before this one is told its key.
+    // A key that ends the text before this one is right before a start
+    // that starts the text: the text is told of it.
+    let ahead = tokenizer
+        .brackets
+        .tailed
+        .filter(|_| outer.is_none() && citation::leads(&tokenizer.events, bytes, place.0));
     let author = if tail && scan.is_tail() {
         match outer {
-            Some(outer) => outer.author.then_some(0),
+            Some(outer) => outer.author.then_some(None),
             None if bytes.get(tokenizer.events[place.1].point.index) == Some(&b'^') => None,
-            None => citation::author(&tokenizer.events, bytes, place.0),
+            None => citation::author(&tokenizer.events, bytes, place.0)
+                .map(Some)
+                .or(ahead.map(|_| None)),
         }
     } else {
         None
     };
     // A tail whose key is the first of a section around it is what it is
-    // with no key: for a start of text before this one, the text is told
-    // so; for one of this text, the labels tell when they are resolved.
-    let taken = outer.is_some_and(|outer| outer.taken);
+    // with no key: for a start of text before this one, and for a key of
+    // text before this one, the text is told so; for one of this text,
+    // the labels tell when they are resolved.
+    let taken =
+        outer.is_some_and(|outer| outer.taken) || (author == Some(None) && ahead == Some(true));
     if let Some(author) = author.filter(|_| !taken) {
         if !inactive {
             tokenizer.keep_asked();
@@ -1188,6 +1198,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         tell(tokenizer);
     }
     let authors = authors(tokenizer);
+    let last = last_author(tokenizer);
     let mut labels = tokenizer.labels.pairs.split_off(0);
     let mut starts = tokenizer.labels.starts.split_off(0);
     starts.retain(|start| start.outer.is_none());
@@ -1212,6 +1223,19 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         }
         fates.push(fate);
     }
+    // The key that ends the text is one that the bracket which starts the
+    // text after could be the tail of: where it is, the text is told so,
+    // after what it is told of its starts.
+    tokenizer.brackets.author = last.map(|(_, author)| author);
+    if last.is_some() {
+        tokenizer.ends.offers |= SpanEnds::KEY;
+    }
+    let tailed = last.map(|(key, _)| key).filter(|_| {
+        matches!(
+            tokenizer.brackets.fates.get(starts.len()),
+            Some(Some(Fate::Formed(LabelKind::Tail { .. })))
+        )
+    });
     // What the text holds of each group and each tail that starts or
     // ends in other text, the innermost last.
     let mut parts = vec![];
@@ -1229,7 +1253,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     // The events that enter the node of each start that text after this
     // one closes: what is inserted where one is goes around it.
     let mut enters = vec![];
-    for (start, fate) in starts.iter().zip(&fates) {
+    for ((start, fate), author) in starts.iter().zip(&fates).zip(&authors) {
         let bytes = tokenizer.parse_state.bytes;
         let head = match fate {
             Some(Fate::Formed(LabelKind::Group)) => Head::Group(start.start.0),
@@ -1240,6 +1264,19 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                             suffix_marker(&mut tokenizer.events, start.start.0);
                         }
                         Head::Tail(key, *suffix)
+                    }
+                    // The tail of the key that ends the text before this
+                    // one: its cite enters there.
+                    None if *author == Some(Author::Ahead) => {
+                        if *suffix {
+                            suffix_marker(&mut tokenizer.events, start.start.0);
+                        }
+                        tokenizer.brackets.mute.0 = true;
+                        if *suffix {
+                            Head::Before { held: true }
+                        } else {
+                            Head::Past
+                        }
                     }
                     None => Head::Group(start.start.0),
                 }
@@ -1261,6 +1298,20 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             foot: Foot::After,
         });
     }
+    // The tail of the key that ends the text holds nothing of the text:
+    // its cite enters at the key, with the citation of the key, which
+    // goes on where the text ends: the text after tells where it ends.
+    if let Some(key) = tailed {
+        let end = tokenizer.events.len();
+        tokenizer.brackets.mute.1 = true;
+        enters.push(key);
+        parts.push(Part {
+            from: citation::whole(end),
+            to: end,
+            head: Head::Tail(key, true),
+            foot: Foot::After,
+        });
+    }
     tokenizer.labels.ends.clear();
     // Inject labels.
     let dropped = settle(tokenizer, &mut labels, &parts);
@@ -1272,6 +1323,11 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let end = tokenizer.events.len();
     let mut texts = vec![];
     let mut far = parts.iter().rev();
+    if tailed.is_some() {
+        if let Some(part) = far.next() {
+            citation::insert(tokenizer, part, &labels, &enters);
+        }
+    }
     for (start, fate) in starts.iter().zip(&fates).rev() {
         match fate {
             Some(Fate::Formed(LabelKind::Group | LabelKind::Tail { .. })) => {
@@ -1356,6 +1412,17 @@ fn authors(tokenizer: &Tokenizer) -> Vec<Option<Author>> {
                     && bytes.get(events[start.start.1].point.index) != Some(&b'^')
             })
             .and_then(|start| citation::author(events, bytes, start.start.0));
+        // A start that starts the text is right after the key that ends
+        // the text before, which the text is told of.
+        let ahead = tokenizer.brackets.tailed.is_some()
+            && start.kind == LabelKind::Link
+            && bytes.get(events[start.start.1].point.index) != Some(&b'^')
+            && citation::leads(events, bytes, start.start.0);
+        if key.is_none() && ahead {
+            list.push(Some(Author::Ahead));
+            from = (citation::whole(start.start.1 + 1), true);
+            continue;
+        }
         list.push(key.map(|key| {
             let sections = citation::sections(
                 events,
@@ -1374,6 +1441,42 @@ fn authors(tokenizer: &Tokenizer) -> Vec<Option<Author>> {
         from = (citation::whole(start.start.1 + 1), true);
     }
     list
+}
+
+/// The key that ends the text, past spaces and tabs, with no start of the
+/// text open after it, and what it is among the keys of the bracket that
+/// it is in: a bracket that starts the text after could be its tail.
+fn last_author(tokenizer: &Tokenizer) -> Option<(usize, Author)> {
+    let bytes = tokenizer.parse_state.bytes;
+    let events = &tokenizer.events;
+    let key = citation::author(events, bytes, events.len())?;
+    // Where the stretch that the key is in starts, and whether that is
+    // where a bracket of the text does.
+    let mut own = tokenizer.labels.starts.iter();
+    let from = match own.rfind(|start| start.outer.is_none()) {
+        Some(start) if start.start.0 > key => return None,
+        Some(start) => (citation::whole(start.start.1 + 1), true),
+        None => match tokenizer.labels.ends.last() {
+            Some((_, after)) => (*after, false),
+            None => (citation::whole(0), false),
+        },
+    };
+    let sections = citation::sections(
+        events,
+        bytes,
+        (&tokenizer.labels.pairs, &tokenizer.labels.shut),
+        from.0,
+        events.len(),
+    );
+    let first = sections.last().and_then(|section| section.key) == Some(key);
+    Some((
+        key,
+        match (first, sections.len() > 1 || from.1) {
+            (false, _) => Author::Rest,
+            (true, true) => Author::First,
+            (true, false) => Author::Open,
+        },
+    ))
 }
 
 /// Settle citation tails, from the outside in: a tail whose key is the
@@ -1418,7 +1521,7 @@ fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>, parts: &[Part]) -> Vec
             author, fallback, ..
         } = labels[index].kind
         {
-            if referents.contains(&author) {
+            if author.is_some_and(|author| referents.contains(&author)) {
                 labels[index].kind = match fallback {
                     Fallback::Link => LabelKind::Link,
                     Fallback::Group => LabelKind::Group,
@@ -1579,7 +1682,27 @@ fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label], enters: &[usize]) 
                 Some(Head::Before { held })
             }
             (LabelKind::Group, None) => Some(Head::Group(label.start.0)),
-            (LabelKind::Tail { author, suffix, .. }, None) => Some(Head::Tail(author, suffix)),
+            (
+                LabelKind::Tail {
+                    author: Some(author),
+                    suffix,
+                    ..
+                },
+                None,
+            ) => Some(Head::Tail(author, suffix)),
+            // The tail of the key that ends the text before this one:
+            // its cite enters there, with the citation of that key,
+            // which the first section goes on as the suffix of, or
+            // which ends where this text starts.
+            (LabelKind::Tail { suffix, .. }, None) => {
+                tokenizer.brackets.heads = Some(suffix);
+                tokenizer.brackets.mute.0 = true;
+                Some(if suffix {
+                    Head::Before { held: true }
+                } else {
+                    Head::Past
+                })
+            }
             _ => None,
         };
         if let Some(head) = head {

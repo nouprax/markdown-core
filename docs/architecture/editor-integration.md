@@ -540,7 +540,8 @@ line can be:
 - **What a cut in a word needs.** A literal link or an address that a cut is
   in is one of the text of both pieces: the piece before tells that its text
   reads on (`MORE`), and the piece after that a name or a protocol leads it
-  (`local`), so the two are read as one text. An address in a link whose
+  (`led`): the cut is asked of the text after it (`ask`), and the two are
+  read as one text where the address forms across the cut. An address in a link whose
   brackets are in other pieces is told so (`Brackets::linked`).
 - **Atoms.** A line is cut in no attributes that could end it
   (`attributes::line_open`), and in no construct that the piece alone would
@@ -1074,9 +1075,15 @@ A3.4, but for `wide-table@start` (risk 1).
      read so, which can be past the pieces (a row of a table takes the
      blank line after it): the tiles after it are read from there, and
      from where the pieces end when they are tiles again, up to a tile
-     that starts as it was read to (`tail`). Brackets, labels and groups of
-     citations unite no pieces: what they are is asked of the text
-     (`CiteScan`).
+     that starts as it was read to (`tail`). So is what a cut ends and
+     could go on after it: a literal address, a run of markers, and a
+     word that an address could go on from or start in, which is asked of
+     the first text after it that is not all letters and digits. A token
+     that ends in the attributes of a heading makes the heading one tile:
+     what those attributes are is told by all of its text. Brackets,
+     labels and groups of citations unite no pieces, and neither does a
+     key with the bracket after it: what they are is asked of the text
+     (`CiteScan`), and each piece holds its half.
    - A mark that opens raw text, written before a mark that closes it, turns
      what is between the two into raw text. The pieces between are kept as
      they were read, and the summaries tell that raw text holds them
