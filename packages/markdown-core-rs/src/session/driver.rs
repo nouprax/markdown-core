@@ -2385,8 +2385,8 @@ fn crosses(events: &[Event], start: usize, seam: usize) -> Option<usize> {
 
 /// Where the token of `events` that holds the byte at `start` and goes on
 /// the most past `seam` ends, when one does: a construct that holds no
-/// text of its own. One that does is what its markers pair to, each in
-/// its own text.
+/// text of its own, or that is content, as a literal address is. One
+/// that holds text is what its markers pair to, each in its own text.
 fn spans(events: &[Event], start: usize, seam: usize) -> Option<usize> {
     // Each construct that is open: where it starts, and whether it holds
     // an inline.
@@ -2404,7 +2404,9 @@ fn spans(events: &[Event], start: usize, seam: usize) -> Option<usize> {
         if let Some((_, outer)) = open.last_mut() {
             *outer |= holds || inline;
         }
-        if event.name != Name::Data && !holds && from <= start && event.point.index > seam {
+        // A literal address is content, whatever text it is made of.
+        let whole = !holds || event.name.sort() == Sort::Content;
+        if event.name != Name::Data && whole && from <= start && event.point.index > seam {
             end = end.max(Some(event.point.index));
         }
     }
@@ -7131,12 +7133,13 @@ const WORD_SPAN: usize = 32;
 
 /// Whether the place before the byte at `at` of `window` is one where no
 /// construct is told by the characters around it: after a comma, a
-/// semicolon or one equals sign, before a letter, a digit or a quote;
-/// after a space or a tab, before a character that is not ASCII; between
-/// two characters that are not ASCII; and in a run of ASCII letters and
-/// digits, `WORD_SPAN` of them from each of its ends. Two equals signs
-/// are a marker, and no place after them is one. `Err` tells that the
-/// window ends before the bytes that tell do.
+/// semicolon or one equals sign, before a letter, a digit or a quote,
+/// but a `w`, which could start an address that the character before it
+/// tells of; after a space or a tab, before a character that is not
+/// ASCII; between two characters that are not ASCII; and in a run of
+/// ASCII letters and digits, `WORD_SPAN` of them from each of its ends.
+/// Two equals signs are a marker, and no place after them is one. `Err`
+/// tells that the window ends before the bytes that tell do.
 fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     let (before, byte) = (window[at - 1], window[at]);
     let parts = match before {
@@ -7145,7 +7148,8 @@ fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
         _ => false,
     };
     if parts {
-        return Ok(byte.is_ascii_alphanumeric() || byte == b'"' || !byte.is_ascii());
+        let address = matches!(byte, b'W' | b'w');
+        return Ok(!address && (byte.is_ascii_alphanumeric() || byte == b'"' || !byte.is_ascii()));
     }
     if matches!(before, b' ' | b'\t') {
         return Ok(!byte.is_ascii());
@@ -8269,7 +8273,8 @@ fn run_inline_host(
         ties: told.ties.map(<[Pair]>::to_vec),
         halves,
         brackets,
-        bare: plain,
+        // A bracket that raw text holds as written is the tail of no key.
+        bare: plain & !SpanEnds::KEY,
         veil,
         written: bytes_mark,
     })

@@ -825,10 +825,11 @@ pub enum Head {
     /// In text before this one: the citation of the section that is open
     /// where the text starts has its key (`held`), or none so far.
     Before { held: bool },
-    /// In text before this one, at the key that ends it: the citation of
-    /// that key ends where this text starts, and each section of the
-    /// bracket is a citation.
-    Past,
+    /// In text before this one, at the key that ends it: the first
+    /// section of the bracket is the suffix of that key, which starts
+    /// where the section does; or the citation of that key ends where
+    /// this text starts, and each section of the bracket is a citation.
+    Past(bool),
 }
 
 /// Where the citations of a bracket end, of those that a text holds.
@@ -927,36 +928,7 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
                 whole(key),
                 &[(Kind::Enter, Name::Cite), (Kind::Enter, Name::Citation)],
             );
-            if suffix {
-                // The first section goes on with the citation of the
-                // key: an empty suffix is where the bracket opens, and
-                // one that text after this goes on with where it does.
-                shape = Shape {
-                    part: None,
-                    open: true,
-                    key: true,
-                };
-                let shut = closes || all.len() > 1;
-                let bounds = match all[0].content {
-                    None if shut => Some((part.from, part.from)),
-                    other => other,
-                };
-                if let Some((start, end)) = bounds {
-                    add(start, &[(Kind::Enter, Name::CitationSuffix)]);
-                    shape.part = Some(Name::CitationSuffix);
-                    if shut {
-                        add(
-                            end,
-                            &[
-                                (Kind::Exit, Name::CitationSuffix),
-                                (Kind::Exit, Name::Citation),
-                            ],
-                        );
-                        shape = Shape::default();
-                    }
-                }
-                rest = &all[1..];
-            } else {
+            if !suffix {
                 add(
                     whole(exit_of(events, key) + 1),
                     &[(Kind::Exit, Name::Citation)],
@@ -1005,17 +977,49 @@ pub fn insert(tokenizer: &mut Tokenizer, part: &Part, pairs: &[Label], starts: &
             }
             rest = &all[1..];
         }
-        Head::Past => {
+        Head::Past(suffix) => {
+            // What goes on from the text before holds nothing here: the
+            // suffix of the key is where the first section is.
             lead.extend([
                 (Kind::Enter, Name::Cite),
                 (Kind::Enter, Name::Citation),
                 (Kind::Enter, Name::CitationSuffix),
             ]);
-            shuts.extend([
-                (Kind::Exit, Name::CitationSuffix),
-                (Kind::Exit, Name::Citation),
-            ]);
+            shuts.push((Kind::Exit, Name::CitationSuffix));
+            if !suffix {
+                shuts.push((Kind::Exit, Name::Citation));
+            }
         }
+    }
+    if let Head::Tail(_, true) | Head::Past(true) = part.head {
+        // The first section goes on with the citation of the key: an
+        // empty suffix is where the bracket opens, and one that text
+        // after this goes on with where it does.
+        shape = Shape {
+            part: None,
+            open: true,
+            key: true,
+        };
+        let shut = closes || all.len() > 1;
+        let bounds = match all[0].content {
+            None if shut => Some((part.from, part.from)),
+            other => other,
+        };
+        if let Some((start, end)) = bounds {
+            add(start, &[(Kind::Enter, Name::CitationSuffix)]);
+            shape.part = Some(Name::CitationSuffix);
+            if shut {
+                add(
+                    end,
+                    &[
+                        (Kind::Exit, Name::CitationSuffix),
+                        (Kind::Exit, Name::Citation),
+                    ],
+                );
+                shape = Shape::default();
+            }
+        }
+        rest = &all[1..];
     }
     for (at, section) in rest.iter().enumerate() {
         let shut = closes || at + 1 < rest.len();

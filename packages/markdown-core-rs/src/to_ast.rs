@@ -2098,26 +2098,29 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // The suffix is the last such part: one that goes on from the
+        // text before and holds nothing here is before where it starts.
+        let after = self
+            .inside(index)
+            .into_iter()
+            .rev()
+            .find(|child| self.name(*child) == Name::CitationSuffix);
         let (prefix, suffix) = if key == Some(index) {
             (vec![], vec![])
         } else {
             (
                 self.part_content(index, Name::CitationPrefix),
-                self.part_content(index, Name::CitationSuffix),
+                after.map_or(vec![], |part| self.label_content(part)),
             )
         };
         // A citation is where what it holds is: it starts with the first
         // of that, which is after the whitespace that a line starts with,
         // and one that goes on in the text after this one ends where the
         // text does, past what it holds so far.
-        let end = [
-            Name::CitationSuffix,
-            Name::CitationKey,
-            Name::CitationPrefix,
-        ]
-        .into_iter()
-        .find_map(|part| self.child(index, part))
-        .map_or(self.start(index), |part| self.end(part));
+        let end = after
+            .or_else(|| self.child(index, Name::CitationKey))
+            .or_else(|| self.child(index, Name::CitationPrefix))
+            .map_or(self.start(index), |part| self.end(part));
         let end = if key == Some(index) {
             self.end(index)
         } else {

@@ -1272,11 +1272,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                             suffix_marker(&mut tokenizer.events, start.start.0);
                         }
                         tokenizer.brackets.mute.0 = true;
-                        if *suffix {
-                            Head::Before { held: true }
-                        } else {
-                            Head::Past
-                        }
+                        Head::Past(*suffix)
                     }
                     None => Head::Group(start.start.0),
                 }
@@ -1501,7 +1497,7 @@ fn settle(tokenizer: &Tokenizer, labels: &mut Vec<Label>, parts: &[Part]) -> Vec
             .collect::<Vec<usize>>()
     };
     for part in parts {
-        let held = matches!(part.head, Head::Before { held: true });
+        let held = matches!(part.head, Head::Before { held: true } | Head::Past(true));
         referents.extend(cited(labels, (part.from, held), part.to));
     }
     for label in labels.iter() {
@@ -1697,11 +1693,7 @@ fn insert_labels(tokenizer: &mut Tokenizer, labels: &[Label], enters: &[usize]) 
             (LabelKind::Tail { suffix, .. }, None) => {
                 tokenizer.brackets.heads = Some(suffix);
                 tokenizer.brackets.mute.0 = true;
-                Some(if suffix {
-                    Head::Before { held: true }
-                } else {
-                    Head::Past
-                })
+                Some(Head::Past(suffix))
             }
             _ => None,
         };

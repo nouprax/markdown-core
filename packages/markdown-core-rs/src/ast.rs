@@ -161,7 +161,7 @@ impl Node {
                 },
                 // The text after the last citation of those that the
                 // bracket holds so far goes on in it.
-                None => citations.last().and_then(|last| last.part(last.has_key())),
+                None => citations.last().and_then(Node::last_part),
             },
             _ => None,
         }
@@ -207,6 +207,15 @@ impl Node {
     pub(crate) fn lead_part(&self) -> Option<&Vec<Node>> {
         let before = self.part(false).is_some_and(|prefix| !prefix.is_empty());
         self.part(!(self.has_key() || before))
+    }
+
+    /// The part of this citation that the text after what is held of it
+    /// goes on in: its suffix when it has its key, or when a piece holds
+    /// of it the suffix alone, of a key that a piece before has.
+    fn last_part(&self) -> Option<&Vec<Node>> {
+        let suffix = self.part(true).is_some_and(|suffix| !suffix.is_empty());
+        let prefix = self.part(false).is_some_and(|prefix| !prefix.is_empty());
+        self.part(self.has_key() || (suffix && !prefix))
     }
 
     /// The suffix of this citation (`after`), or its prefix.

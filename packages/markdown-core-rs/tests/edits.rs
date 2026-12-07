@@ -2449,12 +2449,20 @@ fn a_line_with_no_space_is_cut_in_its_text() {
             &[(75, 76, ""), (75, 75, "#"), (1, 2, ""), (1, 1, "#"), (40, 40, " ")],
         ),
         (
+            "a ma0123456@ex.am9abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567o: b\n",
+            &[(11, 12, ""), (11, 11, "@"), (50, 50, " "), (50, 51, "")],
+        ),
+        (
             "d d see www.ex.am/a,b,c,d,e,f wo\n",
             &[(8, 9, ""), (8, 8, "w"), (20, 20, " ")],
         ),
         (
             "l[\nn@.a\n[]@o]\n",
             &[(12, 13, ""), (12, 12, "]"), (1, 2, ""), (1, 1, "[")],
+        ),
+        (
+            "x|\\\";www.ex.am [W|A]] 1,www.ex.am 2=www.ex.am\n",
+            &[(4, 5, ","), (4, 5, " "), (4, 5, "="), (4, 5, ";")],
         ),
         (
             "x\na1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5\n",
@@ -3952,6 +3960,17 @@ fn a_tail_that_starts_a_line_is_of_the_key_before_it() {
         ("a @k\n[p [l](u) q] d\n", &[(7, 8, ""), (7, 7, "[")]),
         ("a @k [@b c] d @m [p] e\n", &[(5, 6, ""), (5, 5, "[")]),
         ("a @k\n\t [p] d\n", &[(5, 7, ""), (5, 5, "  ")]),
+        (
+            "a @k\n[\nc] d\n",
+            &[
+                (6, 6, " "),
+                (8, 8, "\t"),
+                (6, 7, "x"),
+                (5, 6, ""),
+                (5, 5, "["),
+            ],
+        ),
+        ("a @k\n[ \n]\n", &[(8, 8, "c\n"), (8, 10, "")]),
     ];
     check_traces(cases);
     for source in ["a @k\n[p. 3] b\n", "a @k\n[p\nq] d\n"] {
@@ -3959,6 +3978,31 @@ fn a_tail_that_starts_a_line_is_of_the_key_before_it() {
         let lines = source.lines().count();
         assert_eq!(snapshot.piece_count(), lines, "pieces of {source:?}");
     }
+}
+
+/// Raw text that goes across lines holds each bracket of them as it is
+/// written: one that starts such a line is the tail of no key and pairs
+/// with no bracket. Raw text in the tail of a key that ends the line
+/// before is of the suffix that the tail is, in each line that it holds.
+#[test]
+fn raw_text_holds_a_bracket_that_starts_a_line() {
+    let cases: &[Trace] = &[
+        (
+            "a[`\n[^[\n`]\n",
+            &[(4, 5, ""), (4, 4, "["), (2, 3, ""), (2, 2, "`")],
+        ),
+        (
+            "[[^fn][W%%\n[[Wiki^[\nx%%i s]]\n",
+            &[(11, 12, ""), (11, 11, "["), (8, 10, ""), (8, 8, "%%")],
+        ),
+        (
+            "a @k\n[`\nb\n`c]\n",
+            &[(8, 9, "[b]"), (8, 11, "b"), (6, 7, ""), (6, 6, "`")],
+        ),
+        ("a @k\n[x; @m `\nb\n`c]\n", &[(15, 16, ""), (15, 15, "[")]),
+        ("a @k\n[%%\n[^[\n%% c]\n", &[(9, 10, ""), (9, 9, "[")]),
+    ];
+    check_traces(cases);
 }
 
 /// A section that holds nothing in the piece it starts in ends where
