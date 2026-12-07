@@ -7137,7 +7137,7 @@ const WORD_SPAN: usize = 32;
 /// construct is told by the characters around it: after a comma, a
 /// semicolon or one equals sign, before a letter, a digit or a quote,
 /// but a `w`, which could start an address that the character before it
-/// tells of, and but a word that is cut in itself ([`long`]); after a
+/// tells of, and but a word that is cut in itself ([`lasts`]); after a
 /// space or a tab, before a character that is not
 /// ASCII; between two characters that are not ASCII; and in a run of
 /// ASCII letters and digits, `WORD_SPAN` of them from each of its ends.
@@ -7152,7 +7152,7 @@ fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     };
     if parts {
         let address = matches!(byte, b'W' | b'w');
-        let starts = byte.is_ascii_alphanumeric() && !address && !long(window, at, whole)?;
+        let starts = byte.is_ascii_alphanumeric() && !address && !lasts(window, at, whole)?;
         return Ok(starts || byte == b'"' || !byte.is_ascii());
     }
     if matches!(before, b' ' | b'\t') {
@@ -7181,7 +7181,7 @@ fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
 /// place in it. No line is cut where such a word starts: the text that
 /// the word starts in asks for what the word is of. `Err` tells that the
 /// window ends before the bytes that tell do.
-fn long(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
+fn lasts(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     let end = (at + 2 * WORD_SPAN).min(window.len());
     let word = window[at..end].iter().all(u8::is_ascii_alphanumeric);
     if word && end < at + 2 * WORD_SPAN {
@@ -7202,7 +7202,7 @@ fn delimiter(window: &[u8], at: usize, whole: bool, fine: Fine) -> Result<Option
         return Ok(None);
     }
     let starts = match word(window, at) {
-        Some(_) if long(window, at, whole)? => None,
+        Some(_) if lasts(window, at, whole)? => None,
         other => other,
     };
     let sort = match (starts, fine) {
