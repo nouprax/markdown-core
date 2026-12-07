@@ -4010,6 +4010,22 @@ fn raw_text_holds_a_bracket_that_starts_a_line() {
     check_traces(cases);
 }
 
+/// A definition in the body of a definition ends with its last line, in
+/// whichever tile that line is: a line that goes on its text lazily ends
+/// both, with none of the line ending after it.
+#[test]
+fn a_definition_in_a_definition_ends_with_its_last_line() {
+    let cases: &[Trace] = &[
+        (
+            "a\n: b\n\t: c\nx\n\n",
+            &[(12, 12, "z"), (11, 13, ""), (11, 11, "x\n\ny")],
+        ),
+        ("a\n: b\n\t: c\n\t\t: d\ny\n\nz\n", &[(17, 18, "")]),
+        ("> a\n> : b\n> \t: c\nx\n\ny\n", &[(17, 17, "w")]),
+    ];
+    check_traces(cases);
+}
+
 /// A section that holds nothing in the piece it starts in ends where
 /// it starts: the citation of a key whose tail has its `]` in the line
 /// after ends where the bracket opens.

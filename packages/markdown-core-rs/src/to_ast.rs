@@ -3885,15 +3885,39 @@ impl Compiler<'_> {
     /// Where the last block of the definition body at `index` ends. A
     /// footnote definition holds the line ending after its last line, and
     /// ends before it: a body whose last block is one ends where it does.
+    /// So does a body whose last block is a definition list, or a body
+    /// of one that goes on from the tile before: it ends where the last
+    /// body of the last definition does.
     fn body_end(&self, index: usize) -> usize {
-        let found = self
-            .inside(index)
-            .into_iter()
-            .rfind(|child| !between(self.name(*child)));
-        match found {
-            Some(child) if self.name(child) == Name::FootnoteDefinition => self.note_end(child),
-            Some(child) => self.stop(child),
-            None => self.start(index),
+        let mut body = index;
+        loop {
+            let found = self
+                .inside(body)
+                .into_iter()
+                .rfind(|child| !between(self.name(*child)));
+            let Some(child) = found else {
+                return self.start(body);
+            };
+            // A body that goes on from the tile before is in the body
+            // with no list around it.
+            let inner = match self.name(child) {
+                Name::DefinitionBody => Some(child),
+                Name::DefinitionList => {
+                    self.inside(child).into_iter().next_back().and_then(|item| {
+                        self.inside(item)
+                            .into_iter()
+                            .rfind(|part| self.name(*part) == Name::DefinitionBody)
+                    })
+                }
+                _ => None,
+            };
+            match inner {
+                Some(inner) => body = inner,
+                None if self.name(child) == Name::FootnoteDefinition => {
+                    return self.note_end(child);
+                }
+                None => return self.stop(child),
+            }
         }
     }
 
