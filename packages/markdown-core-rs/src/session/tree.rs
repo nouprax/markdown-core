@@ -1471,31 +1471,29 @@ impl TileTree {
     /// The summary of the pieces `pieces` (`O(log B)`).
     #[must_use]
     pub(crate) fn sum_of(&self, pieces: Range<usize>) -> TileStats {
-        let mut sum = None;
-        // What the first of them starts in tells what each reads as.
-        let seed = |flow: bool| {
-            if flow {
-                TileStats::raw()
-            } else {
-                TileStats::default()
+        // What the first of them starts in tells what each reads as: the
+        // sum starts as raw text does where that is open there.
+        let mut sum = TileStats::default();
+        let mut seeded = false;
+        self.tree.walk(pieces.start, &mut |visit| {
+            let (stats, flow) = match &visit {
+                Visit::Tree { stats, first, flow } if first + stats.pieces <= pieces.end => {
+                    (stats, *flow)
+                }
+                Visit::Tree { first, .. } if *first < pieces.end => return Walk::Open,
+                Visit::Item { item, index, flow } if *index < pieces.end => {
+                    (&item.cached_stats, *flow)
+                }
+                _ => return Walk::Stop,
+            };
+            if !seeded && flow {
+                sum = TileStats::raw();
             }
-        };
-        self.tree.walk(pieces.start, &mut |visit| match visit {
-            Visit::Tree { stats, first, flow } if first + stats.pieces <= pieces.end => {
-                sum = Some(sum.unwrap_or_else(|| seed(flow)).combine(&stats));
-                Walk::Pass
-            }
-            Visit::Tree { first, .. } if first < pieces.end => Walk::Open,
-            Visit::Item { item, index, flow } if index < pieces.end => {
-                sum = Some(
-                    sum.unwrap_or_else(|| seed(flow))
-                        .combine(&item.cached_stats),
-                );
-                Walk::Pass
-            }
-            _ => Walk::Stop,
+            seeded = true;
+            sum = sum.combine(stats);
+            Walk::Pass
         });
-        sum.unwrap_or_default()
+        sum
     }
 
     /// Whether raw text of a paragraph is open where piece `piece`
