@@ -35,6 +35,36 @@ pub trait TreeStats: Copy + Default + core::fmt::Debug {
     fn flow(&self, flow: Self::Flow) -> Self::Flow;
 }
 
+/// What a walk or a lookup makes of the summaries it passes: a part of a
+/// summary, small where the summary is not. The part of a run and then of
+/// another, each as it reads from what it starts in, is the part of the
+/// two as one run (`then`), and the default is the part of no items.
+pub trait View<S: TreeStats>: Copy + Default {
+    /// The part of the summary `stats` of a run that starts in `flow`.
+    #[must_use]
+    fn of(stats: &S, flow: S::Flow) -> Self;
+
+    /// The part of the run of `self` followed by the run of `right`.
+    #[must_use]
+    fn then(&self, right: &Self) -> Self;
+}
+
+impl<S: TreeStats> View<S> for () {
+    fn of(_: &S, _: S::Flow) {}
+
+    fn then(&self, (): &Self) {}
+}
+
+impl<S: TreeStats, A: View<S>, B: View<S>> View<S> for (A, B) {
+    fn of(stats: &S, flow: S::Flow) -> Self {
+        (A::of(stats, flow), B::of(stats, flow))
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        (self.0.then(&right.0), self.1.then(&right.1))
+    }
+}
+
 /// An item of a tree.
 pub trait TreeItem: core::fmt::Debug {
     type Stats: TreeStats;
@@ -65,8 +95,8 @@ pub struct TreeNode<T: TreeItem> {
 }
 
 impl<T: TreeItem> TreeNode<T> {
-    fn stats(&self) -> T::Stats {
-        self.sums[self.sums.len() - 1]
+    fn stats(&self) -> &T::Stats {
+        &self.sums[self.sums.len() - 1]
     }
 
     fn count(&self) -> usize {
@@ -92,15 +122,6 @@ impl<T: TreeItem> TreeNode<T> {
     /// tier count `O(log n)`.
     fn filled(&self) -> bool {
         self.width() >= FANOUT_MIN
-    }
-
-    /// The summary of the children before child `index`.
-    fn before(&self, index: usize) -> T::Stats {
-        if index == 0 {
-            T::Stats::default()
-        } else {
-            self.sums[index - 1]
-        }
     }
 
     /// What child `index` starts in, where the node starts in `enter`:
@@ -167,7 +188,7 @@ fn node_of_nodes<T: TreeItem>(mut list: Vec<Arc<TreeNode<T>>>) -> Arc<TreeNode<T
     let mut sums = Vec::with_capacity(list.len());
     let mut counts = Vec::with_capacity(list.len());
     for node in &list {
-        stats = stats.combine(&node.stats());
+        stats = stats.combine(node.stats());
         total += node.count();
         sums.push(stats);
         counts.push(total);
@@ -336,7 +357,7 @@ pub enum Visit<'a, T: TreeItem> {
     /// A whole subtree, with its summary, the index of its first item,
     /// and what it starts in.
     Tree {
-        stats: T::Stats,
+        stats: &'a T::Stats,
         first: usize,
         flow: <T::Stats as TreeStats>::Flow,
     },
@@ -453,12 +474,13 @@ fn walk_back_in<'a, T: TreeItem>(
     true
 }
 
-/// Where an item is: the item, its index, and the summary of the items
-/// before it.
-pub struct Place<'a, T: TreeItem> {
+/// Where an item is: the item, its index, what a view makes of the items
+/// before it, and what the item starts in.
+pub struct Place<'a, T: TreeItem, V> {
     pub item: &'a Arc<T>,
     pub index: usize,
-    pub before: T::Stats,
+    pub before: V,
+    pub flow: <T::Stats as TreeStats>::Flow,
 }
 
 /// A persistent tree of items: `O(log n)` lookups, summaries and splices,
@@ -509,12 +531,10 @@ impl<T: TreeItem> SumTree<T> {
         Self { root: row.pop() }
     }
 
-    /// The summary of all items (`O(1)`).
+    /// The summary of all items, when there is one (`O(1)`).
     #[must_use]
-    pub fn stats(&self) -> T::Stats {
-        self.root
-            .as_ref()
-            .map_or_else(T::Stats::default, |root| root.stats())
+    pub fn stats(&self) -> Option<&T::Stats> {
+        self.root.as_ref().map(|root| root.stats())
     }
 
     /// The count of items (`O(1)`).
@@ -537,146 +557,122 @@ impl<T: TreeItem> SumTree<T> {
             .map_or(0, |root| usize::from(root.tier()))
     }
 
-    /// Item `index`, with what `step` makes of `sum` and the summary of
-    /// each stretch of items before it, in order (`O(log n)`).
-    fn descend<A>(
-        &self,
-        index: usize,
-        mut sum: A,
-        step: impl Fn(&A, &T::Stats) -> A,
-    ) -> Option<(&Arc<T>, A)> {
+    /// What `V` makes of all items (`O(1)`).
+    #[must_use]
+    pub fn all<V: View<T::Stats>>(&self) -> V {
+        self.stats()
+            .map_or_else(V::default, |stats| V::of(stats, Default::default()))
+    }
+
+    /// Item `index`, with what `V` makes of the items before it and what
+    /// the item starts in (`O(log n)`): each stretch of them is summed up
+    /// in a node, and `V` takes its part of that.
+    #[must_use]
+    pub fn place<V: View<T::Stats>>(&self, index: usize) -> Option<Place<'_, T, V>> {
         let mut node = self.root.as_ref()?.as_ref();
         if index >= node.count() {
             return None;
         }
         let mut at = index;
+        let mut before = V::default();
+        let mut flow = <T::Stats as TreeStats>::Flow::default();
         loop {
             let (child, skipped) = node.child_at(at);
-            if let Some(before) = child.checked_sub(1) {
-                sum = step(&sum, &node.sums[before]);
+            if let Some(last) = child.checked_sub(1) {
+                before = before.then(&V::of(&node.sums[last], flow));
+                flow = node.sums[last].flow(flow);
             }
             at -= skipped;
             match &node.kids {
-                Kids::Items(items) => return Some((&items[child], sum)),
+                Kids::Items(items) => {
+                    return Some(Place {
+                        item: &items[child],
+                        index,
+                        before,
+                        flow,
+                    })
+                }
                 Kids::Nodes { list, .. } => node = list[child].as_ref(),
             }
         }
-    }
-
-    /// Item `index`, with the summary of the items before it (`O(log n)`).
-    #[must_use]
-    pub fn place(&self, index: usize) -> Option<Place<'_, T>> {
-        self.descend(index, T::Stats::default(), TreeStats::combine)
-            .map(|(item, before)| Place {
-                item,
-                index,
-                before,
-            })
-    }
-
-    /// Item `index`, with the sum of `measure` over the items before it:
-    /// `measure` of a stretch and then another is the sum of that of each
-    /// (`O(log n)`).
-    pub fn place_sum<M: Copy + Default + core::ops::Add<Output = M>>(
-        &self,
-        index: usize,
-        measure: impl Fn(&T::Stats) -> M,
-    ) -> Option<(&Arc<T>, M)> {
-        self.descend(index, M::default(), |sum, next| *sum + measure(next))
     }
 
     /// Item `index` (`O(log n)`).
     #[must_use]
     pub fn item(&self, index: usize) -> Option<&Arc<T>> {
-        self.descend(index, (), |&(), _| ()).map(|(item, ())| item)
+        self.place::<()>(index).map(|place| place.item)
     }
 
-    /// The first item with which what `step` makes of the stretches up to
-    /// and including it meets `met`, which stays met once it is; the last
-    /// item when none does. With it, its index and what `step` makes of
-    /// the stretches before it (`O(log n)`).
-    fn find<A>(
-        &self,
-        mut sum: A,
-        step: impl Fn(&A, &T::Stats) -> A,
-        met: impl Fn(&A) -> bool,
-    ) -> Option<(&Arc<T>, usize, A)> {
+    /// The first item with which what `V` makes of the items up to and
+    /// including it meets `met`, which stays met once it is; the last
+    /// item when none does (`O(log n)`).
+    pub fn seek<V: View<T::Stats>>(&self, met: impl Fn(&V) -> bool) -> Option<Place<'_, T, V>> {
         let mut node = self.root.as_ref()?.as_ref();
         let mut index = 0usize;
+        let mut before = V::default();
+        let mut flow = <T::Stats as TreeStats>::Flow::default();
         loop {
             let child = node
                 .sums
-                .partition_point(|next| !met(&step(&sum, next)))
+                .partition_point(|next| !met(&before.then(&V::of(next, flow))))
                 .min(node.width() - 1);
             index += node.count_before(child);
-            if let Some(before) = child.checked_sub(1) {
-                sum = step(&sum, &node.sums[before]);
+            if let Some(last) = child.checked_sub(1) {
+                before = before.then(&V::of(&node.sums[last], flow));
+                flow = node.sums[last].flow(flow);
             }
             match &node.kids {
-                Kids::Items(items) => return Some((&items[child], index, sum)),
+                Kids::Items(items) => {
+                    return Some(Place {
+                        item: &items[child],
+                        index,
+                        before,
+                        flow,
+                    })
+                }
                 Kids::Nodes { list, .. } => node = list[child].as_ref(),
             }
         }
     }
 
-    /// The first item with which the summary of the items up to and
-    /// including it meets `met`, which stays met once it is; the last item
-    /// when none does (`O(log n)`).
-    pub fn seek(&self, met: impl Fn(&T::Stats) -> bool) -> Option<Place<'_, T>> {
-        self.find(T::Stats::default(), TreeStats::combine, met)
-            .map(|(item, index, before)| Place {
-                item,
-                index,
-                before,
-            })
-    }
-
-    /// [`SumTree::seek`] by the sum of `measure` over the items, which is
-    /// that of a stretch and then another summed: the item, its index and
-    /// the sum over the items before it (`O(log n)`).
-    pub fn seek_sum<M: Copy + Default + core::ops::Add<Output = M>>(
-        &self,
-        measure: impl Fn(&T::Stats) -> M,
-        met: impl Fn(M) -> bool,
-    ) -> Option<(&Arc<T>, usize, M)> {
-        self.find(
-            M::default(),
-            |sum, next| *sum + measure(next),
-            |sum| met(*sum),
-        )
-    }
-
     /// The item that `order` finds equal, among items in rising order:
     /// `order` tells how an item stands to the one sought. At each tier
     /// the last items of the children are compared, so `O(log² n)`.
-    pub fn search(&self, order: impl Fn(&T) -> core::cmp::Ordering) -> Option<Place<'_, T>> {
+    pub fn search<V: View<T::Stats>>(
+        &self,
+        order: impl Fn(&T) -> core::cmp::Ordering,
+    ) -> Option<Place<'_, T, V>> {
         let mut node = self.root.as_ref()?.as_ref();
-        let mut before = T::Stats::default();
         let mut index = 0usize;
+        let mut before = V::default();
+        let mut flow = <T::Stats as TreeStats>::Flow::default();
         loop {
-            match &node.kids {
+            let child = match &node.kids {
                 Kids::Items(items) => {
-                    let child =
-                        items.partition_point(|item| order(item) == core::cmp::Ordering::Less);
-                    if child == items.len() || order(&items[child]) != core::cmp::Ordering::Equal {
-                        return None;
-                    }
-                    return Some(Place {
-                        item: &items[child],
-                        index: index + child,
-                        before: before.combine(&node.before(child)),
-                    });
+                    items.partition_point(|item| order(item) == core::cmp::Ordering::Less)
                 }
                 Kids::Nodes { list, .. } => {
-                    let child = list
-                        .partition_point(|kid| order(last_of(kid)) == core::cmp::Ordering::Less);
-                    if child == list.len() {
-                        return None;
-                    }
-                    index += node.count_before(child);
-                    before = before.combine(&node.before(child));
-                    node = list[child].as_ref();
+                    list.partition_point(|kid| order(last_of(kid)) == core::cmp::Ordering::Less)
                 }
+            };
+            if child == node.width() {
+                return None;
+            }
+            index += node.count_before(child);
+            if let Some(last) = child.checked_sub(1) {
+                before = before.then(&V::of(&node.sums[last], flow));
+                flow = node.sums[last].flow(flow);
+            }
+            match &node.kids {
+                Kids::Items(items) => {
+                    return (order(&items[child]) == core::cmp::Ordering::Equal).then(|| Place {
+                        item: &items[child],
+                        index,
+                        before,
+                        flow,
+                    });
+                }
+                Kids::Nodes { list, .. } => node = list[child].as_ref(),
             }
         }
     }

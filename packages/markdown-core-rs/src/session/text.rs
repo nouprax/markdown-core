@@ -10,7 +10,7 @@
 //! This module is the only place that counts UTF-16 code units.
 
 use crate::ast::Bounds;
-use crate::session::sum::{Items, SumTree, TreeItem, TreeStats, Visit, Walk};
+use crate::session::sum::{Items, SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use crate::session::{CommittedEdit, Edit, Position, Revision, Scope, SessionError, Side, Unit};
 pub use crate::util::line::Line;
 use crate::util::line::LineScan;
@@ -200,6 +200,17 @@ impl TreeStats for TextStats {
     fn flow(&self, (): ()) {}
 }
 
+/// The summary of a stretch of text is small: a lookup takes all of it.
+impl View<TextStats> for TextStats {
+    fn of(stats: &TextStats, (): ()) -> Self {
+        *stats
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        TreeStats::combine(self, right)
+    }
+}
+
 /// One chunk of the text: a whole number of scalars.
 #[derive(Debug)]
 pub struct TextLeaf {
@@ -297,10 +308,12 @@ fn text_before(tree: &TextTree, at: usize) -> TextTree {
     if at == 0 {
         return TextTree::default();
     }
-    if at >= tree.stats().bytes {
+    if at >= tree.all::<TextStats>().bytes {
         return tree.clone();
     }
-    let place = tree.seek(|sum| sum.bytes > at).expect("a tree with bytes");
+    let place = tree
+        .seek(|sum: &TextStats| sum.bytes > at)
+        .expect("a tree with bytes");
     let cut = at - place.before.bytes;
     let whole = tree.prefix(place.index);
     if cut == 0 {
@@ -318,10 +331,12 @@ fn text_from(tree: &TextTree, at: usize) -> TextTree {
     if at == 0 {
         return tree.clone();
     }
-    if at >= tree.stats().bytes {
+    if at >= tree.all::<TextStats>().bytes {
         return TextTree::default();
     }
-    let place = tree.seek(|sum| sum.bytes > at).expect("a tree with bytes");
+    let place = tree
+        .seek(|sum: &TextStats| sum.bytes > at)
+        .expect("a tree with bytes");
     let cut = at - place.before.bytes;
     if cut == 0 {
         tree.suffix(place.index)
@@ -349,7 +364,7 @@ pub struct TextChunks<'a> {
 impl<'a> TextChunks<'a> {
     fn new(tree: &'a TextTree, start: usize, end: usize) -> Self {
         let left = end.saturating_sub(start);
-        match tree.seek(|sum| sum.bytes > start) {
+        match tree.seek(|sum: &TextStats| sum.bytes > start) {
             Some(place) if left > 0 => Self {
                 leaves: tree.items(place.index),
                 from: start - place.before.bytes,
@@ -400,7 +415,7 @@ impl TextStore {
     }
 
     fn stats(&self) -> TextStats {
-        self.tree.stats()
+        self.tree.all()
     }
 
     /// Total length in `unit` (`O(1)`).
@@ -441,7 +456,7 @@ impl TextStore {
         if offset >= self.len_bytes() {
             return None;
         }
-        let place = self.tree.seek(|sum| sum.bytes > offset)?;
+        let place = self.tree.seek(|sum: &TextStats| sum.bytes > offset)?;
         Some((place.item.as_ref(), place.before))
     }
 
@@ -504,7 +519,7 @@ impl TextStore {
         if from >= self.len_bytes() {
             return None;
         }
-        let place = self.tree.seek(|sum| sum.bytes > from)?;
+        let place = self.tree.seek(|sum: &TextStats| sum.bytes > from)?;
         // The scan of the line the search is in, where that line starts,
         // and where the next chunk starts. A subtree with no such line is
         // passed by its summary, so the walk is one path to the line.
@@ -561,7 +576,7 @@ impl TextStore {
     pub fn row(&self, bounds: Bounds) -> RowScan {
         let end = bounds.end.min(self.len_bytes());
         let mut out = RowScan::default();
-        let Some(place) = self.tree.seek(|sum| sum.bytes > bounds.start) else {
+        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
             return out;
         };
         let mut base = place.before.bytes;
@@ -597,7 +612,7 @@ impl TextStore {
     pub fn scan(&self, bounds: Bounds) -> LineScan {
         let end = bounds.end.min(self.len_bytes());
         let mut out = LineScan::default();
-        let Some(place) = self.tree.seek(|sum| sum.bytes > bounds.start) else {
+        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
             return out;
         };
         let mut base = place.before.bytes;
@@ -729,7 +744,7 @@ impl TextStore {
             return 0;
         }
         // The first leaf with which the count of endings reaches `line`.
-        let Some(place) = self.tree.seek(|sum| sum.breaks >= line) else {
+        let Some(place) = self.tree.seek(|sum: &TextStats| sum.breaks >= line) else {
             return 0;
         };
         let before = place.before;
@@ -819,7 +834,7 @@ impl TextStore {
         }
         let place = self
             .tree
-            .seek(|sum| sum.utf16 > utf16_offset)
+            .seek(|sum: &TextStats| sum.utf16 > utf16_offset)
             .expect("a tree with units");
         let mut rem = utf16_offset - place.before.utf16;
         let slice = &place.item.data;

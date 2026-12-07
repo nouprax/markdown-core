@@ -13,6 +13,7 @@
 use crate::ast::{Kind, Node};
 use crate::construct::citation::CiteScan;
 use crate::event::Name;
+use crate::session::sum::View;
 use crate::session::tree::{CloseTail, LeafLines, OpenHead, TileItem, TileNode};
 
 /// What a peer leaves for the peer after it to fuse with: for a container
@@ -57,6 +58,26 @@ pub enum LeftBorder {
     /// whether a blank line is before it: its tile tells, or else the end
     /// of the tile before, once that is in the stretch.
     Anchor { quotes: u16, blank: Option<bool> },
+}
+
+impl LeftBorder {
+    /// The peer as it is after a stretch: where a piece ends in that
+    /// (`has_pieces`), the tile before the tile of an identifier line
+    /// ends in it, on a blank line of `quotes` quote markers when it ends
+    /// on one, which tells whether a blank line is before the identifier
+    /// line.
+    fn after(self, has_pieces: bool, quotes: Option<u16>) -> Self {
+        match self {
+            LeftBorder::Anchor {
+                quotes: own,
+                blank: None,
+            } if has_pieces => LeftBorder::Anchor {
+                quotes: own,
+                blank: Some(quotes.is_some_and(|before| before <= own)),
+            },
+            other => other,
+        }
+    }
 }
 
 impl RightBorder {
@@ -700,29 +721,48 @@ enum Pick {
     Both,
 }
 
+impl Pick {
+    /// Which of them: `left` closes and opens the containers `left.0`
+    /// and has peers in its least deep scope when `left.1`, and `right`
+    /// likewise.
+    fn between(left: (Balance, bool), right: (Balance, bool)) -> Self {
+        match left.0.opens.cmp(&right.0.closes) {
+            // `right` is in the container that is open where `left` ends.
+            core::cmp::Ordering::Greater => Pick::Left,
+            // `left` is in the container that `right` closes first.
+            core::cmp::Ordering::Less => Pick::Right,
+            core::cmp::Ordering::Equal => match (left.1, right.1) {
+                (false, _) => Pick::Right,
+                (_, false) => Pick::Left,
+                _ => Pick::Both,
+            },
+        }
+    }
+
+    /// The loose ends of the two.
+    fn of(self, left: SpanRun, right: SpanRun) -> SpanRun {
+        match self {
+            Pick::Left => left,
+            Pick::Right => right,
+            Pick::Both => left.then(right),
+        }
+    }
+}
+
 impl Lex {
     /// That of a stretch and then of the stretch `right`, as it reads
     /// from where this one ends.
     #[inline]
     fn then(&self, right: &Self, pick: Pick) -> Self {
         Self {
-            // The ends of tiles where the least nodes of the text are open.
-            tiles: match self.spans.opens.cmp(&right.spans.closes) {
-                core::cmp::Ordering::Greater => self.tiles,
-                core::cmp::Ordering::Less => right.tiles,
-                core::cmp::Ordering::Equal => self.tiles + right.tiles,
-            },
+            tiles: Tiles::of_lex(self).then(&Tiles::of_lex(right)).tiles,
             spans: self.spans.combine(right.spans),
             paired: self.paired.combine(right.paired),
             shared: self.shared.combine(right.shared),
             width: self.width.with(right.width),
             seal: self.seal.combine(right.seal),
             tokens: self.tokens.combine(right.tokens),
-            span: match pick {
-                Pick::Left => self.span,
-                Pick::Right => right.span,
-                Pick::Both => self.span.then(right.span),
-            },
+            span: pick.of(self.span, right.span),
             lost: self.lost + right.lost,
             open: right.open,
         }
@@ -734,9 +774,15 @@ impl Lex {
 /// from the start of its first tile.
 ///
 /// What the text of its lines comes to is told for both that it could
-/// start in ([`Lex`]): `text`, which a summary reads as, and `veil`. A
-/// stretch from the start of the document starts in text, and a stretch
-/// that starts elsewhere is told what it starts in ([`TileStats::seen`]).
+/// start in ([`Lex`]): `text` and `veil`. A subtree does not know what is
+/// before it, so its summary holds both; a walk from the first piece of
+/// the document does, and takes the one that holds there
+/// ([`TileStats::lex`]).
+///
+/// Two summaries are summed up where a node of the tree is built
+/// ([`TileStats::combine`]). A reader sums up the part that it reads
+/// ([`View`]): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
+/// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileStats {
     /// The bytes of the tiles that end in the stretch.
@@ -777,14 +823,6 @@ pub struct TileStats {
     even: bool,
 }
 
-impl core::ops::Deref for TileStats {
-    type Target = Lex;
-
-    fn deref(&self) -> &Lex {
-        &self.text
-    }
-}
-
 impl TileStats {
     /// The summary of a stretch with no item.
     #[must_use]
@@ -792,19 +830,6 @@ impl TileStats {
         Self {
             live: true,
             veil: Lex {
-                open: true,
-                ..Lex::default()
-            },
-            ..Self::default()
-        }
-    }
-
-    /// What a stretch that starts in raw text is summed up from: no
-    /// stretch, with raw text open.
-    #[must_use]
-    pub fn raw() -> Self {
-        Self {
-            text: Lex {
                 open: true,
                 ..Lex::default()
             },
@@ -825,6 +850,17 @@ impl TileStats {
         self
     }
 
+    /// What the text of the stretch comes to where it starts in raw
+    /// text (`raw`), or in text.
+    #[must_use]
+    pub fn lex(&self, raw: bool) -> &Lex {
+        if raw {
+            &self.veil
+        } else {
+            &self.text
+        }
+    }
+
     /// The summary, with whether it reads the same wherever it starts
     /// told of it.
     #[must_use]
@@ -838,7 +874,7 @@ impl TileStats {
     #[must_use]
     pub fn flows(&self, raw: bool) -> bool {
         if !self.live {
-            raw || self.text.open
+            raw
         } else if raw {
             self.veil.open
         } else {
@@ -983,18 +1019,264 @@ impl TileStats {
         }
     }
 
+    /// The summary of the stretch of `self` and then that of `right`,
+    /// which starts where the tiles that end in `self` end.
+    #[must_use]
+    pub fn combine(&self, right: &Self) -> Self {
+        if !self.live {
+            return *right;
+        }
+        if !right.live {
+            return *self;
+        }
+        let shift = self.bytes;
+        let (peers, pick) = Peers::of(self, false).with(&Peers::of(right, false));
+        // What `right` comes to turns on what `self` ends in.
+        let then = |left: &Lex| left.then(if left.open { &right.veil } else { &right.text }, pick);
+        let text = then(&self.text);
+        Self {
+            bytes: peers.bytes,
+            pieces: self.pieces + right.pieces,
+            max_reach: self.max_reach.max(if right.max_reach > 0 {
+                shift + right.max_reach
+            } else {
+                0
+            }),
+            live: true,
+            balance: peers.balance,
+            firm: self.firm.combine(right.firm),
+            last_tail_quotes: peers.last_tail_quotes,
+            scope: peers.scope,
+            first_anchor_end: peers.first_anchor_end,
+            leads: self.leads + right.leads,
+            text,
+            // What reads the same wherever it starts does so with what is
+            // after it.
+            veil: if self.even { text } else { then(&self.veil) },
+            even: self.even,
+        }
+    }
+}
+
+/// The part of a summary that is of the pieces alone: how many bytes
+/// they have.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bytes(pub usize);
+
+impl View<TileStats> for Bytes {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        Self(stats.bytes)
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0 + right.0)
+    }
+}
+
+/// The part of a summary that is of the containers: those that the
+/// stretch closes and opens.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Depths(pub Balance);
+
+impl View<TileStats> for Depths {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        Self(stats.balance)
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0.combine(right.0))
+    }
+}
+
+/// The part of a summary that counts the nodes which the peers of the
+/// least deep scope of the stretch make: what tells where a run of peers
+/// that fuse starts and ends. It reads the same whatever the stretch
+/// starts in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Blocks {
+    /// Whether the stretch has an item or a tile.
+    live: bool,
+    /// Whether a piece ends in the stretch.
+    has_pieces: bool,
+    /// The containers that it closes and opens.
+    pub balance: Balance,
+    /// The count of quote markers on the blank line that the last tile to
+    /// end in the stretch ended on, when it ended on one.
+    last_tail_quotes: Option<u16>,
+    /// How many nodes the peers that start here make.
+    nodes: usize,
+    /// The first peer that starts here, and what the last one leaves.
+    first: LeftBorder,
+    last: RightBorder,
+}
+
+impl View<TileStats> for Blocks {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        Self {
+            live: stats.live,
+            has_pieces: stats.pieces > 0,
+            balance: stats.balance,
+            last_tail_quotes: stats.last_tail_quotes,
+            nodes: stats.scope.blocks,
+            first: stats.scope.first,
+            last: stats.scope.last,
+        }
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        if !self.live {
+            return *right;
+        }
+        if !right.live {
+            return *self;
+        }
+        let first = right.first.after(self.has_pieces, self.last_tail_quotes);
+        let (has, next) = (self.has_peers(), right.has_peers());
+        let (nodes, first, last) = match self.balance.opens.cmp(&right.balance.closes) {
+            // `right` is in the container that is open where `self` ends.
+            core::cmp::Ordering::Greater => (self.nodes, self.first, self.last),
+            // `self` is in the container that `right` closes first.
+            core::cmp::Ordering::Less => (right.nodes, first, right.last),
+            core::cmp::Ordering::Equal => {
+                let fused = has && next && peer_fuses(self.last, first);
+                (
+                    self.nodes + right.nodes - usize::from(fused),
+                    if has { self.first } else { first },
+                    if next { right.last } else { self.last },
+                )
+            }
+        };
+        Self {
+            live: true,
+            has_pieces: self.has_pieces || right.has_pieces,
+            balance: self.balance.combine(right.balance),
+            last_tail_quotes: if right.has_pieces {
+                right.last_tail_quotes
+            } else {
+                self.last_tail_quotes
+            },
+            nodes,
+            first,
+            last,
+        }
+    }
+}
+
+impl Blocks {
+    /// Whether a peer starts in the least deep scope of the stretch.
+    #[must_use]
+    pub fn has_peers(&self) -> bool {
+        self.first != LeftBorder::Vacant
+    }
+
+    /// How many nodes the peers of the scope at `depth` make in a
+    /// stretch that has an item or a tile when `live`, and `blocks`
+    /// nodes in its least deep scope, at the depth `low` (none where it
+    /// closes more than is open): none when the stretch is all in a
+    /// container of that scope, and no count when the scope ends in the
+    /// stretch.
+    fn count_in((live, blocks): (bool, usize), low: Option<usize>, depth: usize) -> Option<usize> {
+        if !live {
+            return Some(0);
+        }
+        match low?.cmp(&depth) {
+            core::cmp::Ordering::Greater => Some(0),
+            core::cmp::Ordering::Equal => Some(blocks),
+            core::cmp::Ordering::Less => None,
+        }
+    }
+
+    /// The count of a stretch that starts at the depth `entry`.
+    #[must_use]
+    pub fn blocks_from(&self, entry: usize, depth: usize) -> Option<usize> {
+        Self::count_in((self.live, self.nodes), self.balance.low_from(entry), depth)
+    }
+
+    /// The count of a stretch that ends at the depth `exit`.
+    #[must_use]
+    pub fn blocks_to(&self, exit: usize, depth: usize) -> Option<usize> {
+        Self::count_in((self.live, self.nodes), self.balance.low_to(exit), depth)
+    }
+}
+
+/// The part of a summary that is of the peers of the least deep scope of
+/// the stretch: what tells where a node of that scope starts and ends.
+/// It reads the same whatever the stretch starts in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Peers {
+    /// Whether the stretch has an item or a tile.
+    pub live: bool,
+    /// Whether a piece ends in the stretch.
+    has_pieces: bool,
+    /// The bytes of the tiles that end in the stretch.
+    pub bytes: usize,
+    /// The containers that it closes and opens.
+    pub balance: Balance,
+    /// The count of quote markers on the blank line that the last tile to
+    /// end in the stretch ended on, when it ended on one.
+    last_tail_quotes: Option<u16>,
+    /// Where the identifier of the first peer ends, when that peer is an
+    /// identifier line.
+    first_anchor_end: Option<usize>,
+    /// The peers of the least deep scope.
+    pub scope: ScopeStats,
+}
+
+impl View<TileStats> for Peers {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        Self {
+            live: stats.live,
+            has_pieces: stats.pieces > 0,
+            bytes: stats.bytes,
+            balance: stats.balance,
+            last_tail_quotes: stats.last_tail_quotes,
+            first_anchor_end: stats.first_anchor_end,
+            scope: stats.scope,
+        }
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        if !self.live {
+            return *right;
+        }
+        if !right.live {
+            return *self;
+        }
+        self.with(right).0
+    }
+}
+
+impl Peers {
+    /// The peers of a stretch and then of the stretch `right`, both with
+    /// an item or a tile, and which of the two the least deep scope of
+    /// both is of.
+    fn with(&self, right: &Self) -> (Self, Pick) {
+        let pick = Pick::between(
+            (self.balance, self.scope.has_peers()),
+            (right.balance, right.scope.has_peers()),
+        );
+        let (scope, first_anchor_end) = self.scope_with(right);
+        let all = Self {
+            live: true,
+            has_pieces: self.has_pieces || right.has_pieces,
+            bytes: self.bytes + right.bytes,
+            balance: self.balance.combine(right.balance),
+            last_tail_quotes: if right.has_pieces {
+                right.last_tail_quotes
+            } else {
+                self.last_tail_quotes
+            },
+            first_anchor_end,
+            scope,
+        };
+        (all, pick)
+    }
+
     /// The peers of the scope at `depth`, when that is the least deep one
     /// of the stretch, which starts at the depth `entry`.
     #[must_use]
     pub fn scope_from(&self, entry: usize, depth: usize) -> Option<&ScopeStats> {
         self.scope_in(self.balance.low_from(entry), depth)
-    }
-
-    /// The peers of the scope at `depth`, when that is the least deep one
-    /// of the stretch, which ends at the depth `exit`.
-    #[must_use]
-    pub fn scope_to(&self, exit: usize, depth: usize) -> Option<&ScopeStats> {
-        self.scope_in(self.balance.low_to(exit), depth)
     }
 
     /// The peers of the scope at `depth`, when that is the least deep one
@@ -1010,95 +1292,28 @@ impl TileStats {
     /// scope, and no count when the scope ends in the stretch.
     #[must_use]
     pub fn blocks_in(&self, low: Option<usize>, depth: usize) -> Option<usize> {
-        if !self.live {
-            return Some(0);
-        }
-        match low?.cmp(&depth) {
-            core::cmp::Ordering::Greater => Some(0),
-            core::cmp::Ordering::Equal => Some(self.scope.blocks),
-            core::cmp::Ordering::Less => None,
-        }
+        Blocks::count_in((self.live, self.scope.blocks), low, depth)
     }
 
-    /// [`TileStats::blocks_in`] of a stretch that starts at the depth
+    /// [`Peers::blocks_in`] of a stretch that starts at the depth
     /// `entry`.
     #[must_use]
     pub fn blocks_from(&self, entry: usize, depth: usize) -> Option<usize> {
         self.blocks_in(self.balance.low_from(entry), depth)
     }
 
-    /// [`TileStats::blocks_in`] of a stretch that ends at the depth
-    /// `exit`.
+    /// [`Peers::blocks_in`] of a stretch that ends at the depth `exit`.
     #[must_use]
     pub fn blocks_to(&self, exit: usize, depth: usize) -> Option<usize> {
         self.blocks_in(self.balance.low_to(exit), depth)
     }
 
-    /// The summary of the stretch of `self` and then that of `right`,
-    /// which starts where the tiles that end in `self` end.
-    #[must_use]
-    pub fn combine(&self, right: &Self) -> Self {
-        if !self.live {
-            return if self.text.open {
-                right.seen(true)
-            } else {
-                *right
-            };
-        }
-        if !right.live {
-            return *self;
-        }
-        let shift = self.bytes;
-        let (scope, first_anchor_end, pick) = self.scope_with(right);
-        // What `right` comes to turns on what `self` ends in.
-        let then = |left: &Lex| left.then(if left.open { &right.veil } else { &right.text }, pick);
-        let text = then(&self.text);
-        Self {
-            bytes: self.bytes + right.bytes,
-            pieces: self.pieces + right.pieces,
-            max_reach: self.max_reach.max(if right.max_reach > 0 {
-                shift + right.max_reach
-            } else {
-                0
-            }),
-            live: true,
-            balance: self.balance.combine(right.balance),
-            firm: self.firm.combine(right.firm),
-            last_tail_quotes: if right.pieces > 0 {
-                right.last_tail_quotes
-            } else {
-                self.last_tail_quotes
-            },
-            scope,
-            first_anchor_end,
-            leads: self.leads + right.leads,
-            text,
-            // What reads the same wherever it starts does so with what is
-            // after it.
-            veil: if self.even { text } else { then(&self.veil) },
-            even: self.even,
-        }
-    }
-
     /// The peers of the least deep scope of the stretch of `self` and then
     /// that of `right`, and where the identifier of the first ends.
-    fn scope_with(&self, right: &Self) -> (ScopeStats, Option<usize>, Pick) {
+    fn scope_with(&self, right: &Self) -> (ScopeStats, Option<usize>) {
         let shift = self.bytes;
         let (left, mut next) = (self.scope, right.scope.shifted(shift));
-        if self.pieces > 0 {
-            // The tile before the identifier line's tile ends in `self`.
-            if let LeftBorder::Anchor {
-                quotes,
-                blank: None,
-            } = next.first
-            {
-                let blank = self.last_tail_quotes.is_some_and(|before| before <= quotes);
-                next.first = LeftBorder::Anchor {
-                    quotes,
-                    blank: Some(blank),
-                };
-            }
-        }
+        next.first = next.first.after(self.has_pieces, self.last_tail_quotes);
         let (opens, closes) = (self.balance.opens, right.balance.closes);
         if opens > closes {
             // `right` is in the container that is open where `self` ends.
@@ -1106,18 +1321,14 @@ impl TileStats {
             if opens == closes + 1 {
                 scope.tail_body = left.tail_body.then(next.outer_body);
             }
-            return (scope, self.first_anchor_end, Pick::Left);
+            return (scope, self.first_anchor_end);
         }
         if opens < closes {
             // `self` is in the container that `right` closes first.
             if closes == opens + 1 {
                 next.lead_body = left.outer_body.then(next.lead_body);
             }
-            return (
-                next,
-                right.first_anchor_end.map(|end| end + shift),
-                Pick::Right,
-            );
+            return (next, right.first_anchor_end.map(|end| end + shift));
         }
         let across = opens > 0;
         let fused = left.has_peers() && next.has_peers() && peer_fuses(left.last, next.first);
@@ -1154,11 +1365,6 @@ impl TileStats {
             outer_body: left.outer_body.then(next.outer_body),
             sealed: left.sealed || next.sealed,
             defs: left.defs.combine(next.defs),
-        };
-        let pick = match (left.has_peers(), next.has_peers()) {
-            (false, _) => Pick::Right,
-            (_, false) => Pick::Left,
-            _ => Pick::Both,
         };
         let first_anchor_end = if left.has_peers() {
             self.first_anchor_end
@@ -1204,6 +1410,320 @@ impl TileStats {
                 scope.tail_blank = next.tail_blank;
             }
         }
-        (scope, first_anchor_end, pick)
+        (scope, first_anchor_end)
+    }
+}
+
+/// The part of a summary that is of the nodes of the text of paragraphs
+/// which are in more than one piece, as the stretch reads from what it
+/// starts in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Spans {
+    /// The nodes that it closes and opens.
+    pub spans: Balance,
+    /// Those of them that have an end in it.
+    pub paired: Balance,
+    /// The raw text that it closes and opens.
+    pub shared: Balance,
+    /// How many of its lines were read as starting in raw text where
+    /// none is open.
+    pub lost: u32,
+}
+
+impl View<TileStats> for Spans {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        let lex = stats.lex(raw);
+        Self {
+            spans: lex.spans,
+            paired: lex.paired,
+            shared: lex.shared,
+            lost: lex.lost,
+        }
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self {
+            spans: self.spans.combine(right.spans),
+            paired: self.paired.combine(right.paired),
+            shared: self.shared.combine(right.shared),
+            lost: self.lost + right.lost,
+        }
+    }
+}
+
+/// The part of a summary that counts tiles, as the stretch reads from
+/// what it starts in: the pieces that end a tile, where no node of the
+/// text that the stretch closes or leaves open is open.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Tiles {
+    pub tiles: usize,
+    /// The nodes of the text that it closes and opens.
+    pub spans: Balance,
+}
+
+impl Tiles {
+    fn of_lex(lex: &Lex) -> Self {
+        Self {
+            tiles: lex.tiles,
+            spans: lex.spans,
+        }
+    }
+}
+
+impl View<TileStats> for Tiles {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        Self::of_lex(stats.lex(raw))
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self {
+            // The ends of tiles where the least nodes of the text are open.
+            tiles: match self.spans.opens.cmp(&right.spans.closes) {
+                core::cmp::Ordering::Greater => self.tiles,
+                core::cmp::Ordering::Less => right.tiles,
+                core::cmp::Ordering::Equal => self.tiles + right.tiles,
+            },
+            spans: self.spans.combine(right.spans),
+        }
+    }
+}
+
+/// The part of a summary that counts the tokens of the pieces, as the
+/// stretch reads from what it starts in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Tokens(pub TokenRun);
+
+impl View<TileStats> for Tokens {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        Self(stats.lex(raw).tokens)
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0.combine(right.0))
+    }
+}
+
+/// The part of a summary that tells what the pieces are cut as and read
+/// as, as the stretch reads from what it starts in.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Seals(pub Seal);
+
+impl View<TileStats> for Seals {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        Self(stats.lex(raw).seal)
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0.combine(right.0))
+    }
+}
+
+/// The part of a summary that is of the lines of paragraphs in the least
+/// deep scope of the stretch, as it reads from what it starts in: their
+/// loose ends, and how much their text holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Loose {
+    /// Whether the stretch has an item or a tile.
+    live: bool,
+    /// The containers that it closes and opens.
+    pub balance: Balance,
+    /// Whether a peer starts in its least deep scope.
+    peers: bool,
+    /// How many of its lines were read as starting in raw text.
+    pub leads: u32,
+    /// How much the text of its lines of paragraphs holds.
+    pub width: Width,
+    /// The loose ends of the lines of paragraphs in its least deep scope.
+    pub span: SpanRun,
+}
+
+impl View<TileStats> for Loose {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        let lex = stats.lex(raw);
+        Self {
+            live: stats.live,
+            balance: stats.balance,
+            peers: stats.scope.has_peers(),
+            leads: stats.leads,
+            width: lex.width,
+            span: lex.span,
+        }
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        if !self.live {
+            return *right;
+        }
+        if !right.live {
+            return *self;
+        }
+        let pick = Pick::between((self.balance, self.peers), (right.balance, right.peers));
+        Self {
+            live: true,
+            balance: self.balance.combine(right.balance),
+            // The peers of the least deep scope of the two: a peer of
+            // the one that it is of, and of either where it is of both.
+            peers: match pick {
+                Pick::Left => self.peers,
+                Pick::Right => right.peers,
+                Pick::Both => true,
+            },
+            leads: self.leads + right.leads,
+            width: self.width.with(right.width),
+            span: pick.of(self.span, right.span),
+        }
+    }
+}
+
+impl Loose {
+    /// Whether the stretch, whose least depth is `low` (none where it
+    /// closes more than is open), holds no peer of the scope at `depth`:
+    /// it is all in a container of that scope, or of that scope with no
+    /// peer.
+    #[must_use]
+    pub fn rests(&self, low: Option<usize>, depth: usize) -> bool {
+        !self.live || low.is_some_and(|low| low > depth || (low == depth && !self.peers))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{DialectProfile, Session};
+
+    /// Documents whose tiles sum up to what the views are of: lines with
+    /// no item, identifier lines, containers that close and open across
+    /// tiles, nodes of the text and raw text that are open from a piece
+    /// into the next, and lines that raw text holds as written.
+    fn sources() -> Vec<String> {
+        let mut out: Vec<String> = [
+            "a\n\n\nb\n",
+            "# h\n\npara *one\ntwo* three\n\n- a\n- b\n\n  c\n\n1. x\n",
+            "> q\n> - a\n>   - b\n>\n> c\n\n- > x\n\n  y\n- z\n",
+            "a\n\n#id#\n\nb\n#k#\n",
+            "> ```\n> a\n>\n\n#id#\n",
+            "- a\n\n#id#\n- b\n\n- a\n- b\n\n#id#\n- c\n\n#k#\n",
+            "> [!note]\n> x\n\n#id#\n- b\n",
+            "| a | b |\n| - | - |\n| 1 | 2 |\n\n#id#\n| 3 |\n",
+            "term\n: one\n: two\n\n  more\n\nnext\n: body\n",
+            "a `b\nc` d **e\nf** [g\nh](u) i\n",
+            "a %%b\nc\nd%% e\n\n> x %%y\n> z%% w\n",
+            "a `b\n*c*\n[d\ne` f] g\n",
+            "```\ncode\n```\n\n:::note\ninner\n:::\n\n[^1]: note\n    more\n",
+            "- a `b\n  c` d\n  - e *f\n    g* h\n\n> i\n",
+        ]
+        .iter()
+        .map(|source| (*source).to_string())
+        .collect();
+        // One long line, which is cut in pieces: nodes of its text and raw
+        // text go on from a piece into the next.
+        let mut line = String::new();
+        for at in 0..160 {
+            line.push_str(match at % 8 {
+                0 => "*word ",
+                3 => "more* ",
+                5 => "`raw ",
+                6 => "text` ",
+                _ => "plain ",
+            });
+        }
+        out.push(format!("{line}\n"));
+        out.push(format!("> {line}\n> - {line}\n\n%%{line}\n"));
+        out
+    }
+
+    /// The summaries of stretches of those documents: each item, each
+    /// piece, and each stretch of a few pieces side by side, summed up as
+    /// a node of the tree sums them up.
+    fn stretches() -> Vec<TileStats> {
+        let mut out = vec![TileStats::default(), TileStats::level()];
+        for source in sources() {
+            let session = Session::open(&source, DialectProfile::core()).expect("a session");
+            let snapshot = session.snapshot();
+            let pieces: Vec<TileStats> = snapshot
+                .state
+                .tree
+                .records(0)
+                .map(|rec| {
+                    out.extend(rec.rel_items.iter().map(TileStats::of_item));
+                    rec.cached_stats
+                })
+                .collect();
+            for from in 0..pieces.len() {
+                let mut sum = TileStats::default();
+                for piece in pieces.iter().skip(from).take(3) {
+                    sum = sum.combine(piece);
+                    out.push(sum);
+                }
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    /// What `V` makes of a stretch and then of another, each as it reads
+    /// from what it starts in, is what it makes of the two summed up.
+    fn check<V: View<TileStats> + PartialEq + core::fmt::Debug>(all: &[TileStats]) {
+        for one in all {
+            for two in all {
+                for enter in [false, true] {
+                    let parts = V::of(one, enter).then(&V::of(two, one.flows(enter)));
+                    assert_eq!(
+                        parts,
+                        V::of(&one.combine(two), enter),
+                        "{one:?} then {two:?}, from {enter}"
+                    );
+                    // A stretch with an item or a tile, told what it
+                    // starts in, tells the stretch after it what that
+                    // one starts in: one with neither leaves that as it
+                    // is, and holds nothing to tell it with.
+                    if one.live {
+                        assert_eq!(
+                            parts,
+                            V::of(&one.seen(enter).combine(two), false),
+                            "{one:?} then {two:?}, seen from {enter}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_view_of_two_stretches_is_that_of_their_sum() {
+        let all = stretches();
+        assert!(all.iter().any(|stats| stats.veil != stats.text));
+        assert!(all.iter().any(|stats| stats.first_anchor_end.is_some()));
+        assert!(all.iter().any(|stats| stats.balance.closes > 0));
+        assert!(all.iter().any(|stats| stats.text.spans.opens > 0));
+        assert!(all.iter().any(|stats| stats.text.shared.opens > 0));
+        check::<Bytes>(&all);
+        check::<Depths>(&all);
+        check::<Blocks>(&all);
+        check::<Peers>(&all);
+        check::<Spans>(&all);
+        check::<Tiles>(&all);
+        check::<Tokens>(&all);
+        check::<Seals>(&all);
+        check::<Loose>(&all);
+        check::<(Peers, Spans)>(&all);
+    }
+
+    #[test]
+    fn a_stretch_with_no_peer_of_a_scope_rests_in_it() {
+        for stats in stretches() {
+            for enter in [false, true] {
+                let (loose, peers) = (Loose::of(&stats, enter), Peers::of(&stats, enter));
+                for depth in 0..4 {
+                    for low in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        assert_eq!(
+                            loose.rests(low, depth),
+                            peers.blocks_in(low, depth) == Some(0),
+                            "{stats:?} at {low:?} in {depth}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

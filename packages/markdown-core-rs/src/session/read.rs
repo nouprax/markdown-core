@@ -11,7 +11,7 @@ use crate::session::drive::{
     fuse_lines, fuse_tails, nest, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver,
     ScopeSink, Seam,
 };
-use crate::session::scope::TileStats;
+use crate::session::scope::{Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, Leaf, TileRecord, Units};
 use crate::session::{SessionError, Unit};
@@ -400,13 +400,12 @@ impl Reader<'_> {
     /// a run of another closes is one construct. Those that are open where
     /// the stretch starts are told too, and those that it leaves open.
     fn leaves(&self, pieces: Range<usize>) -> Option<(Vec<Leaf>, Units)> {
-        let (mut base, _) = self.tree.tile_at(pieces.start)?;
+        let ((Bytes(mut base), before), mut raw, _) =
+            self.tree.before::<(Bytes, Spans)>(pieces.start)?;
         let mut list: Vec<Leaf> = vec![];
-        let (before, _) = self.tree.before(pieces.start)?;
-        let mut units = Units::within(before.spans.opens);
         // Raw text that is open where a piece starts holds lines of it as
         // they are written: the piece that opened it tells what it is.
-        let mut raw = before.open;
+        let mut units = Units::within(before.spans.opens);
         let mut opener: Option<&TileRecord> = None;
         for (index, rec) in self
             .tree
@@ -422,7 +421,7 @@ impl Reader<'_> {
                     .map(|(_, rec)| &**rec);
             }
             rec.leaves(base, opener.filter(|_| raw), &mut units, &mut list);
-            let seen = rec.stats().seen(raw);
+            let seen = rec.cached_stats.lex(raw);
             raw = seen.open;
             if seen.shared.opens > 0 {
                 opener = Some(&**rec);
@@ -838,20 +837,33 @@ impl Reader<'_> {
         Some((plan, tokens, ends, shared))
     }
 
+    /// What the text of the piece `piece` comes to, as it reads where it
+    /// is (`O(log B)`).
+    fn own(&self, piece: usize) -> Option<&Lex> {
+        let ((), raw, rec) = self.tree.before(piece)?;
+        Some(rec.cached_stats.lex(raw))
+    }
+
     /// How much tokens are before the first token of the piece `rec`,
-    /// with the pieces of the document read as one: `before` sums up the
-    /// pieces before it.
-    fn tokens_to(before: &TileStats, rec: &TileRecord) -> usize {
-        let own = rec.stats().seen(before.open).tokens;
-        before.tokens.count - usize::from(before.tokens.fuses(own))
+    /// with the pieces of the document read as one: `before` are the
+    /// tokens of the pieces before it, and `raw` tells that raw text is
+    /// open where it starts.
+    fn tokens_to((before, raw): (TokenRun, bool), rec: &TileRecord) -> usize {
+        let own = rec.cached_stats.lex(raw).tokens;
+        before.count - usize::from(before.fuses(own))
+    }
+
+    /// How much tokens are before the first token of the piece `piece`,
+    /// with the pieces of the document read as one (`O(log B)`).
+    fn tokens_before(&self, piece: usize) -> Option<usize> {
+        let (Tokens(before), raw, rec) = self.tree.before(piece)?;
+        Some(Self::tokens_to((before, raw), rec))
     }
 
     /// Which of the tokens of the tile whose first piece is `first` the
     /// first token of the piece at `piece` is.
     fn token_base(&self, first: usize, piece: usize) -> Option<usize> {
-        let (start, head) = self.tree.before(first)?;
-        let (before, rec) = self.tree.before(piece)?;
-        Some(Self::tokens_to(&before, rec) - Self::tokens_to(&start, head))
+        Some(self.tokens_before(piece)? - self.tokens_before(first)?)
     }
 
     /// The piece of `tile` that holds its token `token`, and which of the
@@ -859,10 +871,9 @@ impl Reader<'_> {
     /// pieces before it are counted in the summaries of the tree.
     fn token_piece(&self, tile: usize, token: usize) -> Option<(usize, usize)> {
         let pieces = self.pieces(tile)?;
-        let (start, head) = self.tree.before(pieces.start)?;
-        let from = Self::tokens_to(&start, head);
-        let (piece, before, rec) = self.tree.past_tokens(from + token)?;
-        let base = Self::tokens_to(&before, rec) - from;
+        let from = self.tokens_before(pieces.start)?;
+        let (piece, before, raw, rec) = self.tree.past_tokens(from + token)?;
+        let base = Self::tokens_to((before, raw), rec) - from;
         (pieces.contains(&piece) && base <= token).then(|| (piece, token - base))
     }
 
@@ -915,13 +926,13 @@ impl Reader<'_> {
                     MarkRole::Close => {
                         let (far, rank) = self.opener(piece, level(&starts)?)?;
                         let (_, _, [_, ends], _) = self.scan(far..far + 1)?;
-                        let own = self.tree.tile_at(far)?.1.stats().paired.opens as usize;
+                        let own = self.own(far)?.paired.opens as usize;
                         (far, token(&ends, own, rank)?)
                     }
                     MarkRole::Open => {
                         let (far, rank) = self.closer(piece, level(&stops)?)?;
                         let (_, _, [ends, _], _) = self.scan(far..far + 1)?;
-                        let own = self.tree.tile_at(far)?.1.stats().paired.closes as usize;
+                        let own = self.own(far)?.paired.closes as usize;
                         (far, token(&ends, own, rank)?)
                     }
                     MarkRole::Inner => return None,

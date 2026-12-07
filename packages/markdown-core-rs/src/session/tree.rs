@@ -13,8 +13,11 @@ use crate::construct::attention::{Lot, Pair};
 use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
-use crate::session::scope::{Balance, BodyRun, Seal, Side, TileStats, TokenRun, Width};
-use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
+use crate::session::scope::{
+    Balance, Blocks, BodyRun, Bytes, Depths, Peers, Seal, Seals, Side, TileStats, Tiles, TokenRun,
+    Tokens, Width,
+};
+use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::to_ast::raw_held;
@@ -520,11 +523,6 @@ pub struct TileRecord {
 }
 
 impl TileRecord {
-    #[must_use]
-    pub fn stats(&self) -> TileStats {
-        self.cached_stats
-    }
-
     /// Whether a tile ends where the piece does: at the end of a line,
     /// and in no raw text that goes on, which is one node with what the
     /// piece after holds of it. `raw` tells that raw text is open where
@@ -815,17 +813,39 @@ impl TileRecord {
         )
     }
 
-    /// The summary of each of the items.
+    /// What `V` makes of each of the items, where raw text is open where
+    /// the tile starts (`raw`), or is not: each as it reads from what it
+    /// starts in.
     #[must_use]
-    pub(crate) fn pieces(&self) -> Vec<TileStats> {
-        pieces(self.entry_state.depth(), &self.rel_items)
+    pub(crate) fn views<V: View<TileStats>>(&self, raw: bool) -> Vec<V> {
+        let mut raw = raw;
+        parts(self.entry_state.depth(), &self.rel_items)
+            .iter()
+            .map(|(item, body)| {
+                let mut view = V::of(item, raw);
+                raw = item.flows(raw);
+                if let Some(body) = body {
+                    // Text goes on through the lines of a list item.
+                    view = view.then(&V::of(&TileStats::of_body(*body), raw));
+                }
+                view
+            })
+            .collect()
+    }
+
+    /// What `V` makes of the end of the tile, with no item: `raw` tells
+    /// that raw text is open where the tile starts.
+    #[must_use]
+    pub(crate) fn tail_as<V: View<TileStats>>(&self, raw: bool) -> V {
+        // The end of a tile reads the same whatever it starts in.
+        V::of(&self.tail(raw), false)
     }
 
     /// The summary of the end of the tile, with no item: `raw` tells
     /// that raw text is open where the tile starts.
     #[must_use]
-    pub(crate) fn tail(&self, raw: bool) -> TileStats {
-        let seen = self.cached_stats.seen(raw);
+    fn tail(&self, raw: bool) -> TileStats {
+        let seen = self.cached_stats.lex(raw);
         TileStats::end(
             (self.tile_bytes, self.exit_state.ends_tile() && !seen.open),
             self.cached_stats.max_reach,
@@ -1189,14 +1209,14 @@ pub(crate) struct Spot {
 
 /// A stretch of items side by side, as a walk over the tiles found it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Run {
-    /// Its summary, with offsets from `base`.
-    pub stats: TileStats,
+pub(crate) struct Run<V> {
+    /// What the view of the walk makes of it, with offsets from `base`.
+    pub stats: V,
     /// Where the first tile of the stretch starts.
     pub base: usize,
-    /// The item that the stretch does not fit with, and its summary: none
-    /// when the tiles ran out.
-    pub stop: Option<(Spot, TileStats)>,
+    /// The item that the stretch does not fit with, and what the view
+    /// makes of it: none when the tiles ran out.
+    pub stop: Option<(Spot, V)>,
     /// The item at the end of the stretch that the walk went to: its
     /// first item when the walk went back, the item after its last one
     /// when it went on.
@@ -1298,19 +1318,21 @@ impl TileItem {
     }
 }
 
-/// The summary of each of `items`, the first of which is at depth `entry`.
+/// The summary of each of `items`, the first of which is at depth `entry`,
+/// and the lines of a list item that are summed up after it.
 ///
 /// What the lines of a list item do to its list is told by an item step,
 /// which comes before the items of the scope it is of: it is summed up
 /// where the items are at the depth of that scope, at the step or else
 /// after the item that closes down to it.
 #[must_use]
-pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
+fn parts(entry: usize, items: &[TileItem]) -> Vec<(TileStats, Option<BodyRun>)> {
     let mut out = Vec::with_capacity(items.len());
     let mut depth = entry;
     let mut waits: Vec<(usize, BodyRun)> = Vec::new();
     for item in items {
         let mut piece = TileStats::of_item(item);
+        let mut after = None;
         match item {
             TileItem::ItemStep {
                 item_depth,
@@ -1333,13 +1355,12 @@ pub(crate) fn pieces(entry: usize, items: &[TileItem]) -> Vec<TileStats> {
             TileItem::Close(_) => {
                 depth = depth.saturating_sub(1);
                 if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
-                    let (_, body) = waits.swap_remove(at);
-                    piece = piece.combine(&TileStats::of_body(body));
+                    after = Some(waits.swap_remove(at).1);
                 }
             }
             TileItem::Node(_) => {}
         }
-        out.push(piece);
+        out.push((piece, after));
     }
     out
 }
@@ -1358,8 +1379,11 @@ impl TileStats {
         let reach = if ahead > 0 { rec.tile_bytes + ahead } else { 0 };
         let entry = rec.entry_state.depth();
         let mut stats = TileStats::level();
-        for piece in pieces(entry, &rec.rel_items) {
+        for (piece, body) in parts(entry, &rec.rel_items) {
             stats = stats.combine(&piece);
+            if let Some(body) = body {
+                stats = stats.combine(&TileStats::of_body(body));
+            }
         }
         debug_assert_eq!(
             stats.balance.exit_from(entry),
@@ -1392,11 +1416,14 @@ impl TileStats {
                 None => (Seal::of(rec.tile_bytes, mark), tokens),
             };
             seen.combine(&TileStats::end(
-                (rec.tile_bytes, rec.exit_state.ends_tile() && !seen.open),
+                (
+                    rec.tile_bytes,
+                    rec.exit_state.ends_tile() && !seen.text.open,
+                ),
                 reach,
                 rec.tail_blank_quotes,
                 read,
-                seen.open,
+                seen.text.open,
             ))
         };
         let mut all = end(false);
@@ -1439,12 +1466,6 @@ impl TileTree {
         }
     }
 
-    /// The summary of all tiles (`O(1)`).
-    #[must_use]
-    pub fn stats(&self) -> TileStats {
-        self.tree.stats()
-    }
-
     /// How many pieces the tree has.
     #[must_use]
     pub fn piece_count(&self) -> usize {
@@ -1454,31 +1475,30 @@ impl TileTree {
     /// How many tiles the pieces make: a tile is the pieces of its lines.
     #[must_use]
     pub fn tile_count(&self) -> usize {
-        self.stats().tiles
+        self.tree.all::<Tiles>().tiles
     }
 
     /// The pieces of tile `tile`: the first, and past the last (`O(log B)`).
     #[must_use]
     pub fn tile_pieces(&self, tile: usize) -> Option<Range<usize>> {
-        let last = self.tree.seek(|stats| stats.tiles > tile)?.index;
+        let past = |count: usize| self.tree.seek(|sum: &Tiles| sum.tiles > count);
+        let last = past(tile)?.index;
         let first = match tile.checked_sub(1) {
-            Some(before) => self.tree.seek(|stats| stats.tiles > before)?.index + 1,
+            Some(before) => past(before)?.index + 1,
             None => 0,
         };
         Some(first..last + 1)
     }
 
-    /// The summary of the pieces `pieces` (`O(log B)`).
+    /// What `V` makes of the pieces `pieces`, as they read from what the
+    /// first of them starts in (`O(log B)`).
     #[must_use]
-    pub(crate) fn sum_of(&self, pieces: Range<usize>) -> TileStats {
-        // What the first of them starts in tells what each reads as: the
-        // sum starts as raw text does where that is open there.
-        let mut sum = TileStats::default();
-        let mut seeded = false;
+    pub(crate) fn sum_as<V: View<TileStats>>(&self, pieces: Range<usize>) -> V {
+        let mut sum = V::default();
         self.tree.walk(pieces.start, &mut |visit| {
             let (stats, flow) = match &visit {
                 Visit::Tree { stats, first, flow } if first + stats.pieces <= pieces.end => {
-                    (stats, *flow)
+                    (*stats, *flow)
                 }
                 Visit::Tree { first, .. } if *first < pieces.end => return Walk::Open,
                 Visit::Item { item, index, flow } if *index < pieces.end => {
@@ -1486,24 +1506,20 @@ impl TileTree {
                 }
                 _ => return Walk::Stop,
             };
-            if !seeded && flow {
-                sum = TileStats::raw();
-            }
-            seeded = true;
-            sum = sum.combine(stats);
+            sum = sum.then(&V::of(stats, flow));
             Walk::Pass
         });
         sum
     }
 
     /// Whether raw text of a paragraph is open where piece `piece`
-    /// starts (`O(log B)`).
+    /// starts, or where the pieces end (`O(log B)`).
     #[must_use]
     pub(crate) fn raw_at(&self, piece: usize) -> bool {
-        self.tree
-            .place(piece)
-            .map_or_else(|| self.stats(), |place| place.before)
-            .open
+        match self.tree.place::<()>(piece) {
+            Some(place) => place.flow,
+            None => self.tree.stats().is_some_and(|all| all.flows(false)),
+        }
     }
 
     /// How much of the pieces `here`, from the first on or from the last
@@ -1525,8 +1541,9 @@ impl TileTree {
             }
         };
         let same = |count: usize| {
-            let one = self.sum_of(part(here, count)).seal;
-            one.same(other.sum_of(part(there, count)).seal).1
+            let Seals(one) = self.sum_as(part(here, count));
+            let Seals(two) = other.sum_as(part(there, count));
+            one.same(two).1
         };
         let (mut least, mut most) = (0, most);
         while least < most {
@@ -1540,27 +1557,34 @@ impl TileTree {
         least
     }
 
-    /// Piece `piece`, and the summary of the pieces before it
-    /// (`O(log B)`).
+    /// Piece `piece`, with what `V` makes of the pieces before it and
+    /// whether raw text is open where it starts (`O(log B)`).
     #[must_use]
-    pub(crate) fn before(&self, piece: usize) -> Option<(TileStats, &Arc<TileRecord>)> {
-        let place = self.tree.place(piece)?;
-        Some((place.before, place.item))
+    pub(crate) fn before<V: View<TileStats>>(
+        &self,
+        piece: usize,
+    ) -> Option<(V, bool, &Arc<TileRecord>)> {
+        let place = self.tree.place::<V>(piece)?;
+        Some((place.before, place.flow, place.item))
     }
 
     /// The first piece with which the pieces up to and with it have more
-    /// than `count` tokens, read as one, and the summary of the pieces
-    /// before it (`O(log B)`).
+    /// than `count` tokens, read as one, with the tokens of the pieces
+    /// before it and whether raw text is open where it starts
+    /// (`O(log B)`).
     #[must_use]
-    pub(crate) fn past_tokens(&self, count: usize) -> Option<(usize, TileStats, &Arc<TileRecord>)> {
-        let place = self.tree.seek(|stats| stats.tokens.count > count)?;
-        Some((place.index, place.before, place.item))
+    pub(crate) fn past_tokens(
+        &self,
+        count: usize,
+    ) -> Option<(usize, TokenRun, bool, &Arc<TileRecord>)> {
+        let place = self.tree.seek(|sum: &Tokens| sum.0.count > count)?;
+        Some((place.index, place.before.0, place.flow, place.item))
     }
 
     /// The tile that piece `piece` is of (`O(log B)`).
     #[must_use]
     pub fn tile_of(&self, piece: usize) -> Option<usize> {
-        Some(self.tree.place(piece)?.before.tiles)
+        Some(self.tree.place::<Tiles>(piece)?.before.tiles)
     }
 
     /// How much nodes right in the document are before its blocks: its
@@ -1576,36 +1600,34 @@ impl TileTree {
 
     #[must_use]
     pub fn ast_block_count(&self) -> usize {
-        self.stats().blocks_from(0, 0).unwrap_or(0) - self.front()
+        self.tree.all::<Blocks>().blocks_from(0, 0).unwrap_or(0) - self.front()
     }
 
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.stats().bytes
+        self.tree.all::<Bytes>().0
     }
 
     /// Look up tile `tile_idx` and its absolute start byte in `O(log B)`.
     #[must_use]
     pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<TileRecord>)> {
-        let (rec, start) = self.tree.place_sum(tile_idx, |stats| stats.bytes)?;
-        Some((start, rec))
+        let place = self.tree.place::<Bytes>(tile_idx)?;
+        Some((place.before.0, place.item))
     }
 
     /// Find `(tile_idx, tile_start_byte, rec)` matching `aim`, by the order of the `OrderKey`s.
     #[must_use]
     pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<TileRecord>)> {
-        let place = self.tree.search(|rec| rec.order_key.cmp(aim))?;
-        Some((place.index, place.before.bytes, place.item))
+        let place = self.tree.search::<Bytes>(|rec| rec.order_key.cmp(aim))?;
+        Some((place.index, place.before.0, place.item))
     }
 
     /// Find the tile at `byte_offset` in `O(log B)`, returning `(tile_idx, tile_start, rec)`.
     #[must_use]
     pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<TileRecord>)> {
-        let clamped = byte_offset.min(self.stats().bytes);
-        let (rec, index, start) = self
-            .tree
-            .seek_sum(|stats| stats.bytes, |bytes| bytes > clamped)?;
-        Some((index, start, rec))
+        let clamped = byte_offset.min(self.total_bytes());
+        let place = self.tree.seek(|sum: &Bytes| sum.0 > clamped)?;
+        Some((place.index, place.before.0, place.item))
     }
 
     /// Each tile in `0..limit_tile` that read as far as `mark_offset`
@@ -1614,7 +1636,9 @@ impl TileTree {
     /// costs `O(log B)`.
     #[must_use]
     pub fn reach_tiles(&self, limit_tile: usize, mark_offset: usize) -> (Vec<usize>, usize) {
-        let all = self.stats();
+        let Some(all) = self.tree.stats() else {
+            return (Vec::new(), 1);
+        };
         let cap = limit_tile.min(all.pieces);
         if cap == 0 || all.max_reach == 0 || all.max_reach < mark_offset {
             return (Vec::new(), 1);
@@ -1657,20 +1681,20 @@ impl TileTree {
     #[must_use]
     pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<TileRecord>)> {
         let index = index + self.front();
-        let past = |scope: &TileStats| scope.blocks_from(0, 0).is_some_and(|blocks| blocks > index);
-        if !past(&self.stats()) {
+        let past = |scope: &Blocks| scope.blocks_from(0, 0).is_some_and(|blocks| blocks > index);
+        if !past(&self.tree.all()) {
             return None;
         }
-        let place = self.tree.seek(past)?;
-        let mut scope = place.before;
-        for (item, piece) in place.item.pieces().iter().enumerate() {
-            scope = scope.combine(piece);
+        let place = self.tree.seek(|(scope, _): &(Blocks, Bytes)| past(scope))?;
+        let (mut scope, Bytes(start)) = place.before;
+        for (item, piece) in place.item.views::<Blocks>(place.flow).iter().enumerate() {
+            scope = scope.then(piece);
             if past(&scope) {
                 let spot = Spot {
                     tile: place.index,
                     item,
                 };
-                return Some((spot, place.before.bytes, place.item));
+                return Some((spot, start, place.item));
             }
         }
         None
@@ -1681,7 +1705,7 @@ impl TileTree {
     pub fn ast_block_bounds(&self, index: usize) -> Option<Bounds> {
         let (spot, base, rec) = self.block_spot(index)?;
         let start = base + rec.rel_items.get(spot.item)?.start()?;
-        let run = self.run_ahead(spot, |scope| {
+        let run = self.run_ahead(spot, |scope: &Peers| {
             scope.blocks_from(0, 0).is_some_and(|blocks| blocks <= 1)
         });
         let end = run.stats.scope.end.map_or(start, |end| run.base + end);
@@ -1691,22 +1715,22 @@ impl TileTree {
     /// The depth at the item at `spot`: how many containers are open
     /// before it. The depth where the tiles end, past the last of them.
     pub(crate) fn depth_at(&self, spot: Spot) -> usize {
-        let Some((_, rec)) = self.tile_at(spot.tile) else {
+        let Some(rec) = self.tree.item(spot.tile) else {
             return self
                 .piece_count()
                 .checked_sub(1)
-                .and_then(|last| self.tile_at(last))
-                .map_or(0, |(_, rec)| rec.exit_state.depth());
+                .and_then(|last| self.tree.item(last))
+                .map_or(0, |rec| rec.exit_state.depth());
         };
         let entry = rec.entry_state.depth();
         if spot.item == 0 {
             return entry;
         }
-        rec.pieces()
+        rec.views::<Depths>(false)
             .iter()
             .take(spot.item)
-            .fold(TileStats::level(), |all, piece| all.combine(piece))
-            .balance
+            .fold(Depths::default(), |all, piece| all.then(piece))
+            .0
             .exit_from(entry)
     }
 
@@ -1740,27 +1764,25 @@ impl TileTree {
         stop
     }
 
-    /// The longest stretch of items from the item at `from` on whose
-    /// summary `fits`, where a stretch that fits does so without its last
-    /// items too. A stretch of tiles that fits whole is passed whole:
-    /// `O(log B)`.
-    pub(crate) fn run_ahead(&self, from: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
-        // What the stretch starts in tells what each item of it reads as.
-        let mut raw = self.raw_at(from.tile);
-        let mut stats = TileStats::default();
+    /// The longest stretch of items from the item at `from` on that
+    /// `fits`, as `V` sees it, where a stretch that fits does so without
+    /// its last items too. A stretch of tiles that fits whole is passed
+    /// whole, by the part of its summary that `V` takes: `O(log B)`.
+    pub(crate) fn run_ahead<V: View<TileStats>>(
+        &self,
+        from: Spot,
+        fits: impl Fn(&V) -> bool,
+    ) -> Run<V> {
+        let mut stats = V::default();
         let mut base = self.total_bytes();
         let mut first = from.tile;
-        if let Some((start, rec)) = self.tile_at(from.tile) {
-            base = start;
+        if let Some(place) = self.tree.place::<Bytes>(from.tile) {
+            base = place.before.0;
             if from.item > 0 {
-                let enter = raw;
-                let list = rec.pieces();
-                for piece in list.iter().take(from.item) {
-                    raw = piece.flows(raw);
-                }
+                let rec = place.item;
+                let list = rec.views::<V>(place.flow);
                 for (item, piece) in list.iter().enumerate().skip(from.item) {
-                    let piece = piece.seen(raw);
-                    let next = stats.combine(&piece);
+                    let next = stats.then(piece);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: from.tile,
@@ -1769,15 +1791,14 @@ impl TileTree {
                         return Run {
                             stats,
                             base,
-                            stop: Some((spot, piece)),
+                            stop: Some((spot, *piece)),
                             cut: spot,
                         };
                     }
-                    raw = piece.open;
                     stats = next;
                 }
-                if stats.live {
-                    stats = stats.combine(&rec.tail(enter));
+                if from.item < list.len() {
+                    stats = stats.then(&rec.tail_as(place.flow));
                 } else {
                     base += rec.tile_bytes;
                 }
@@ -1786,13 +1807,13 @@ impl TileTree {
         }
         let mut stop = None;
         self.tree.walk(first, &mut |visit| match visit {
-            Visit::Tree { stats: all, .. } => {
-                let all = all.seen(raw);
-                let next = stats.combine(&all);
+            Visit::Tree {
+                stats: all, flow, ..
+            } => {
+                let next = stats.then(&V::of(all, flow));
                 if !fits(&next) {
                     return Walk::Open;
                 }
-                raw = all.open;
                 stats = next;
                 Walk::Pass
             }
@@ -1801,24 +1822,20 @@ impl TileTree {
                 index,
                 flow,
             } => {
-                let all = rec.cached_stats.seen(raw);
-                let next = stats.combine(&all);
+                let next = stats.then(&V::of(&rec.cached_stats, flow));
                 if fits(&next) {
-                    raw = all.open;
                     stats = next;
                     return Walk::Pass;
                 }
-                for (item, piece) in rec.pieces().iter().enumerate() {
-                    let piece = piece.seen(raw);
-                    let next = stats.combine(&piece);
+                for (item, piece) in rec.views::<V>(flow).iter().enumerate() {
+                    let next = stats.then(piece);
                     if !fits(&next) {
-                        stop = Some((Spot { tile: index, item }, piece));
+                        stop = Some((Spot { tile: index, item }, *piece));
                         return Walk::Stop;
                     }
-                    raw = piece.open;
                     stats = next;
                 }
-                stats = stats.combine(&rec.tail(flow));
+                stats = stats.then(&rec.tail_as(flow));
                 Walk::Pass
             }
         });
@@ -1837,37 +1854,30 @@ impl TileTree {
         }
     }
 
-    /// The longest stretch of items before the item at `before` whose
-    /// summary `fits`, where a stretch that fits does so without its first
-    /// items too. A stretch of tiles that fits whole is passed whole:
-    /// `O(log B)`.
-    pub(crate) fn run_back(&self, before: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
-        // Each item of `rec`, as it reads from what it starts in, where
-        // `rec` starts in raw text (`enter`) or in text.
-        let seen = |rec: &TileRecord, enter: bool| {
-            let mut raw = enter;
-            let mut list = rec.pieces();
-            for piece in &mut list {
-                *piece = piece.seen(raw);
-                raw = piece.open;
-            }
-            list
-        };
-        let mut stats = TileStats::default();
+    /// The longest stretch of items before the item at `before` that
+    /// `fits`, as `V` sees it, where a stretch that fits does so without
+    /// its first items too. A stretch of tiles that fits whole is passed
+    /// whole, by the part of its summary that `V` takes: `O(log B)`.
+    pub(crate) fn run_back<V: View<TileStats>>(
+        &self,
+        before: Spot,
+        fits: impl Fn(&V) -> bool,
+    ) -> Run<V> {
+        let mut stats = V::default();
         let mut base = self.total_bytes();
         let mut limit = self.piece_count();
-        if let Some((start, rec)) = self.tile_at(before.tile) {
-            base = start;
+        if let Some(place) = self.tree.place::<Bytes>(before.tile) {
+            base = place.before.0;
             limit = before.tile;
             if before.item > 0 {
-                let enter = self.raw_at(before.tile);
-                let list = seen(rec, enter);
+                let rec = place.item;
+                let list = rec.views::<V>(place.flow);
                 let to = before.item.min(list.len());
                 if to == list.len() {
-                    stats = rec.tail(enter);
+                    stats = rec.tail_as(place.flow);
                 }
                 for item in (0..to).rev() {
-                    let next = list[item].combine(&stats);
+                    let next = list[item].then(&stats);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: before.tile,
@@ -1892,7 +1902,7 @@ impl TileTree {
             Visit::Tree {
                 stats: all, flow, ..
             } => {
-                let next = all.seen(flow).combine(&stats);
+                let next = V::of(all, flow).then(&stats);
                 if !fits(&next) {
                     return Walk::Open;
                 }
@@ -1905,23 +1915,23 @@ impl TileTree {
                 index,
                 flow,
             } => {
-                let next = rec.cached_stats.seen(flow).combine(&stats);
+                let next = V::of(&rec.cached_stats, flow).then(&stats);
                 if fits(&next) {
                     stats = next;
                     base -= rec.tile_bytes;
                     return Walk::Pass;
                 }
-                let list = seen(rec, flow);
-                let mut part = rec.tail(flow);
+                let list = rec.views::<V>(flow);
+                let mut part: V = rec.tail_as(flow);
                 for item in (0..list.len()).rev() {
-                    let next = list[item].combine(&part);
-                    if !fits(&next.combine(&stats)) {
+                    let next = list[item].then(&part);
+                    if !fits(&next.then(&stats)) {
                         stop = Some((Spot { tile: index, item }, list[item]));
                         break;
                     }
                     part = next;
                 }
-                stats = part.combine(&stats);
+                stats = part.then(&stats);
                 base -= rec.tile_bytes;
                 if stop.is_some() {
                     Walk::Stop

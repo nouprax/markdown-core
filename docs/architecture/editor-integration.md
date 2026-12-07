@@ -932,13 +932,7 @@ middle and end, and inside the deepest container.
   with `N` is one line of `N` bytes: it is read a part at a time
   (`tile_nodes_in`, `tile_tokens_in`), and a part passes the sublinear gate
   in each shape of one long line (`read:long-line`, `-pipes`, `-heading`,
-  `-atx`, `-cell`, `-title`, `-emphasis`, `-runs`, and each `long-solid`
-  shape). Those reads are counted at `4N` and `16N`: a read walks the tree
-  of the pieces of the line, `O(log)` of them, and that tree is a level
-  deeper at four times the size, which from two levels to three is alone
-  half as much again (`long-solid` is 36 pieces at `N` and 144 at `4N`, and
-  its reads cost 3.4, 4.2, 6.5, 7.9 and 9.1 million instructions at 1, 4,
-  16, 64 and 256 thousand).
+  `-atx`, `-cell`, `-title`, `-emphasis`, `-runs`).
 
 ### 7.4 R3 half-typed input
 

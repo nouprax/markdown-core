@@ -6,8 +6,9 @@
 //! with no recursion, and hands each container to a [`ScopeSink`] as a
 //! [`Head`] and the nodes right in it, innermost first.
 //!
-//! What a run is as a whole is the sum of its parts
-//! ([`TileStats::combine`]). The driver sums up the parts that pass by; for
+//! What a run is as a whole is the sum of its parts ([`Peers`], the part
+//! of a summary that is of the peers of a scope). The driver sums up the
+//! parts that pass by; for
 //! a run that goes on before or after the stretch, the tiles have the sum
 //! ([`Reader::peers`]). So the whole document and one tile are read by the
 //! same walk: the document is the stretch that no run leaves.
@@ -15,7 +16,10 @@
 //! [`peer_fuses`]: crate::session::scope::peer_fuses
 
 use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
-use crate::session::scope::{Balance, DefRun, LeftBorder, ScopeStats, TileStats};
+use crate::session::scope::{
+    Balance, Blocks, DefRun, Depths, LeftBorder, Peers, ScopeStats, Spans,
+};
+use crate::session::sum::View;
 use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
@@ -646,7 +650,7 @@ struct Run<'a, I> {
     /// first peer may be before the stretch.
     whole: Option<(Whole<'a>, Spot)>,
     /// What its parts sum up to, when they are all in the stretch so far.
-    fold: TileStats,
+    fold: Peers,
     /// The nodes right in the node it makes.
     items: Vec<I>,
     /// Its share of the stretch.
@@ -686,7 +690,7 @@ impl<'a, I> Run<'a, I> {
             base,
             item,
             whole,
-            fold: TileStats::default(),
+            fold: Peers::default(),
             items: vec![],
             extent: None,
             anchor: None,
@@ -727,7 +731,7 @@ struct Level<'a, I> {
     /// The peers at its end, which the next one may fuse with.
     run: Option<Run<'a, I>>,
     /// What its items in the stretch sum up to.
-    total: TileStats,
+    total: Peers,
     /// Whether a peer of it may be before the stretch, and none was in
     /// the stretch so far.
     lead: bool,
@@ -742,7 +746,7 @@ impl<'a, I> Level<'a, I> {
             frame,
             items: vec![],
             run: None,
-            total: TileStats::default(),
+            total: Peers::default(),
             lead,
             heads: 0,
         }
@@ -833,11 +837,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     .and_then(|at| tree.tile_at(at))
                     .map(|(_, rec)| &**rec);
             }
-            let pieces = rec.pieces();
+            let pieces = rec.views::<Peers>(enter);
             for (index, (item, piece)) in rec.rel_items.iter().zip(pieces).enumerate() {
                 let spot = Spot { tile, item: index };
-                let piece = piece.seen(raw);
-                raw = piece.open;
                 match item {
                     TileItem::ItemStep { .. } => driver.fold(&piece),
                     TileItem::Open(head) => {
@@ -854,13 +856,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     TileItem::Close(tail) => driver.close(base, tail, &piece),
                 }
             }
-            let seen = rec.stats().seen(enter);
+            let seen = rec.cached_stats.lex(enter);
+            raw = seen.open;
             if seen.shared.opens > 0 {
                 opener = Some(&**rec);
-            } else if !seen.open {
+            } else if !raw {
                 opener = None;
             }
-            driver.fold(&rec.tail(enter));
+            driver.fold(&rec.tail_as(enter));
             base += rec.tile_bytes;
             tile += 1;
             if S::PASSES && !rec.ends_tile(enter) {
@@ -888,7 +891,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         if stop <= from {
             return None;
         }
-        let sum = tree.sum_of(from..stop);
+        let (sum, text): (Peers, Spans) = tree.sum_as(from..stop);
         if sum.balance != Balance::default() {
             return None;
         }
@@ -922,7 +925,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             .as_ref()
             .is_some_and(|run| match &run.whole {
                 Some((_, past)) => until <= *past,
-                None => run.fold.combine(&sum).blocks_from(depth, depth) == Some(1),
+                None => run.fold.then(&sum).blocks_from(depth, depth) == Some(1),
             });
         if fuses {
             self.fold(&sum);
@@ -930,7 +933,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             // The nodes of the text that the pieces close and leave open.
             if let Some(run) = self.levels[depth].run.as_mut() {
                 run.open =
-                    run.open.saturating_sub(sum.spans.closes as usize) + sum.spans.opens as usize;
+                    run.open.saturating_sub(text.spans.closes as usize) + text.spans.opens as usize;
                 if let Some((_, _, node, open)) = last {
                     run.ends.1 = !open;
                     run.tail = Some(node);
@@ -977,7 +980,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 let first = whole.as_ref().map(|(whole, _)| whole.first.tile);
                 let mut run = Run::new(spot, start, item, whole);
                 run.open = tree
-                    .sum_of(first.unwrap_or(stop - 1).max(from)..stop)
+                    .sum_as::<Spans>(first.unwrap_or(stop - 1).max(from)..stop)
                     .spans
                     .opens as usize;
                 run.ends = (first.is_some_and(|first| first >= from), false);
@@ -993,13 +996,13 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     }
 
     /// Sum `piece` up in the innermost scope.
-    fn fold(&mut self, piece: &TileStats) {
+    fn fold(&mut self, piece: &Peers) {
         let Some(level) = self.levels.last_mut() else {
             return;
         };
-        level.total = level.total.combine(piece);
+        level.total = level.total.then(piece);
         if let Some(run) = level.run.as_mut().filter(|run| run.whole.is_none()) {
-            run.fold = run.fold.combine(piece);
+            run.fold = run.fold.then(piece);
         }
     }
 
@@ -1035,14 +1038,14 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
     /// The item at `spot`, which sums up to `piece`, is a peer of the
     /// innermost scope: it is of the run at the end of that scope when it
     /// fuses, and else starts one. Tells whether it is the first of its run.
-    fn peer(&mut self, spot: Spot, base: usize, item: &'a TileItem, piece: &TileStats) -> bool {
+    fn peer(&mut self, spot: Spot, base: usize, item: &'a TileItem, piece: &Peers) -> bool {
         let depth = self.levels.len() - 1;
         let fuses = self.levels[depth]
             .run
             .as_ref()
             .is_some_and(|run| match &run.whole {
                 Some((_, until)) => spot < *until,
-                None => run.fold.combine(piece).blocks_from(depth, depth) == Some(1),
+                None => run.fold.then(piece).blocks_from(depth, depth) == Some(1),
             });
         let mut starts = false;
         if fuses {
@@ -1327,7 +1330,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
 
     /// The innermost container closes with `tail`, in a tile that starts
     /// at `base`: `piece` sums `tail` up.
-    fn close(&mut self, base: usize, tail: &CloseTail, piece: &TileStats) {
+    fn close(&mut self, base: usize, tail: &CloseTail, piece: &Peers) {
         if self.levels.len() < 2 {
             return;
         }
@@ -1357,7 +1360,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 | CloseTail::TableRow { rel_end, .. } => *rel_end,
                 CloseTail::ListItem { rel_item_end, .. } => *rel_item_end,
             };
-        let total = level.total.combine(piece);
+        let total = level.total.then(piece);
         self.cursor = self.cursor.max(end);
         self.leave(level, Some(end));
         self.fold(&total);
@@ -1924,7 +1927,7 @@ pub(crate) struct Whole<'a> {
 /// How the peers of the scope at `depth` in a stretch whose least depth
 /// is `low` sort for a definition list: none when the stretch is all in
 /// one of them, and no answer when the scope ends in the stretch.
-fn sorts(scope: &TileStats, low: Option<usize>, depth: usize) -> Option<DefRun> {
+fn sorts(scope: &Peers, low: Option<usize>, depth: usize) -> Option<DefRun> {
     scope.blocks_in(low, depth)?;
     Some(
         scope
@@ -2015,7 +2018,7 @@ impl<'a> Reader<'a> {
     /// nothing in it, at `start`: the piece that each starts in tells
     /// them (`O(log B)` for each).
     pub(crate) fn heads(&self, piece: usize, start: usize) -> Vec<Node> {
-        let Some((before, _)) = self.tree.before(piece) else {
+        let Some((before, _, _)) = self.tree.before::<Spans>(piece) else {
             return vec![];
         };
         let all = before.spans.opens as usize;
@@ -2031,7 +2034,7 @@ impl<'a> Reader<'a> {
             let found = out.len();
             let run = self
                 .tree
-                .run_back(from, |stats| (stats.spans.opens as usize) <= found);
+                .run_back(from, |stats: &Spans| (stats.spans.opens as usize) <= found);
             let Some((spot, own)) = run.stop else {
                 break;
             };
@@ -2078,7 +2081,7 @@ impl<'a> Reader<'a> {
             let found = out.len();
             let run = self
                 .tree
-                .run_ahead(from, |stats| (stats.spans.closes as usize) <= found);
+                .run_ahead(from, |stats: &Spans| (stats.spans.closes as usize) <= found);
             let Some((spot, own)) = run.stop else {
                 break;
             };
@@ -2131,7 +2134,7 @@ impl<'a> Reader<'a> {
         loop {
             let run = self
                 .tree
-                .run_back(from, |stats| (stats.paired.opens as usize) <= found);
+                .run_back(from, |stats: &Spans| (stats.paired.opens as usize) <= found);
             let (spot, own) = run.stop?;
             let left = (own.paired.combine(run.stats.paired).opens as usize).checked_sub(found)?;
             if level < found + left {
@@ -2152,9 +2155,9 @@ impl<'a> Reader<'a> {
         };
         let mut found = 0;
         loop {
-            let run = self
-                .tree
-                .run_ahead(from, |stats| (stats.paired.closes as usize) <= found);
+            let run = self.tree.run_ahead(from, |stats: &Spans| {
+                (stats.paired.closes as usize) <= found
+            });
             let (spot, own) = run.stop?;
             // The piece ends first what the pieces before it opened.
             let inner = own.paired.closes.min(run.stats.paired.opens) as usize;
@@ -2177,7 +2180,9 @@ impl<'a> Reader<'a> {
             tile: piece,
             item: 0,
         };
-        let run = self.tree.run_back(from, |stats| stats.shared.opens == 0);
+        let run = self
+            .tree
+            .run_back(from, |stats: &Spans| stats.shared.opens == 0);
         Some(run.stop?.0.tile)
     }
 
@@ -2188,7 +2193,9 @@ impl<'a> Reader<'a> {
             tile: piece + 1,
             item: 0,
         };
-        let run = self.tree.run_ahead(from, |stats| stats.shared.closes == 0);
+        let run = self
+            .tree
+            .run_ahead(from, |stats: &Spans| stats.shared.closes == 0);
         Some(run.stop?.0.tile)
     }
 
@@ -2293,8 +2300,8 @@ impl<'a> Reader<'a> {
     pub(crate) fn open_of(&self, tile: usize, depth: usize) -> Option<Spot> {
         let before = Spot { tile, item: 0 };
         let exit = self.tree.depth_at(before);
-        let run = self.tree.run_back(before, |scope| {
-            scope.balance.low_to(exit).is_some_and(|low| low > depth)
+        let run = self.tree.run_back(before, |scope: &Depths| {
+            scope.0.low_to(exit).is_some_and(|low| low > depth)
         });
         run.stop.map(|(spot, _)| spot)
     }
@@ -2306,7 +2313,9 @@ impl<'a> Reader<'a> {
             item: open.item + 1,
         };
         // What the container holds starts one level in.
-        let run = self.tree.run_ahead(from, |scope| scope.balance.closes == 0);
+        let run = self
+            .tree
+            .run_ahead(from, |scope: &Depths| scope.0.closes == 0);
         run.stop.map(|(spot, _)| spot)
     }
 
@@ -2314,14 +2323,12 @@ impl<'a> Reader<'a> {
     /// which is in that scope: a node, or what opened a container.
     fn before(&self, tile: usize, item: usize, depth: usize) -> Option<Spot> {
         let exit = self.tree.depth_at(Spot { tile, item });
-        let run = self.tree.run_back(Spot { tile, item }, |scope| {
+        let run = self.tree.run_back(Spot { tile, item }, |scope: &Blocks| {
             scope.blocks_to(exit, depth) == Some(0)
         });
         let (found, piece) = run.stop?;
-        piece
-            .scope_from(self.tree.depth_at(found), depth)
-            .is_some_and(ScopeStats::has_peers)
-            .then_some(found)
+        let low = piece.balance.low_from(self.tree.depth_at(found));
+        (low == Some(depth) && piece.has_peers()).then_some(found)
     }
 
     /// Where the list item or the row that `open` opened ends: a list item, before the blank lines that its list has
@@ -2349,7 +2356,7 @@ impl<'a> Reader<'a> {
             item: spot.item + 1,
         };
         let exit = self.tree.depth_at(past);
-        let lead = self.tree.run_back(past, |scope| {
+        let lead = self.tree.run_back(past, |scope: &Blocks| {
             scope
                 .blocks_to(exit, depth)
                 .is_some_and(|blocks| blocks <= 1)
@@ -2357,10 +2364,12 @@ impl<'a> Reader<'a> {
         let entry = self.tree.depth_at(lead.cut);
         let (first, _) = self
             .tree
-            .run_ahead(lead.cut, |scope| scope.blocks_from(entry, depth) == Some(0))
+            .run_ahead(lead.cut, |scope: &Blocks| {
+                scope.blocks_from(entry, depth) == Some(0)
+            })
             .stop?;
         // The first of the run is a peer of the scope.
-        let run = self.tree.run_ahead(first, |scope| {
+        let run = self.tree.run_ahead(first, |scope: &Peers| {
             scope
                 .blocks_from(depth, depth)
                 .is_some_and(|blocks| blocks <= 1)
@@ -2430,7 +2439,7 @@ impl<'a> Reader<'a> {
 
     /// Where the last peer of the stretch `run` ends, which starts at a
     /// peer of the scope at `depth`.
-    fn run_end(&self, run: &crate::session::tree::Run, depth: usize) -> Option<usize> {
+    fn run_end(&self, run: &crate::session::tree::Run<Peers>, depth: usize) -> Option<usize> {
         if run.stats.balance.exit_from(depth) > depth {
             return Some(self.end);
         }
@@ -2443,11 +2452,11 @@ impl<'a> Reader<'a> {
     pub(crate) fn definition_of(&self, spot: Spot, depth: usize) -> Option<DefInfo> {
         // The peer and the term are of the scope: a stretch that ends at
         // the one, or starts at the other, is at its depth there.
-        let bodies_of = |scope: &TileStats| {
+        let bodies_of = |scope: &Peers| {
             sorts(scope, scope.balance.low_to(depth), depth)
                 .is_some_and(|run| run.terms == 0 && run.others == 0)
         };
-        let one = |scope: &TileStats| {
+        let one = |scope: &Peers| {
             sorts(scope, scope.balance.low_from(depth), depth)
                 .is_some_and(|run| run.terms <= 1 && run.others == 0)
         };

@@ -14,7 +14,7 @@ use crate::parser::ParseState;
 use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
-use crate::session::scope::{Balance, SpanRun, TileStats, Width};
+use crate::session::scope::{Balance, Bytes, Loose, Seals, SpanRun, Spans, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, hosted, Asked, BlockPiece, CheckpointState, ContainerFrame, InlineData,
@@ -447,7 +447,7 @@ impl Part<'_> {
     /// Whether the tile is cut as `other` is, and whether each piece then
     /// reads by its own as the one of `other` does.
     fn same(&self, other: &Self) -> (bool, bool) {
-        let seal = |part: &Self| part.tree.sum_of(part.pieces.clone()).seal;
+        let seal = |part: &Self| part.tree.sum_as::<Seals>(part.pieces.clone()).0;
         seal(self).same(seal(other))
     }
 
@@ -1020,7 +1020,7 @@ impl Finder<'_> {
                     size += piece.tile_bytes;
                     own.push(piece);
                     let (ends, left) = piece.ends_of(raw, open);
-                    raw = piece.stats().flows(raw);
+                    raw = piece.cached_stats.flows(raw);
                     open = left;
                     if ends {
                         break;
@@ -2124,7 +2124,7 @@ fn raw_in(tree: &TileTree, tile: usize) -> Option<(LexMode, u64)> {
     }
     let from = Spot { tile, item: 0 };
     let opener = tree
-        .run_back(from, |stats| stats.shared.opens == 0)
+        .run_back(from, |stats: &Spans| stats.shared.opens == 0)
         .stop?
         .0
         .tile;
@@ -2159,27 +2159,26 @@ impl Lines<'_> {
     /// The stretch from `from` on of lines of the paragraph, and of what
     /// is in none of its scope's peers, as far as `fits` tells of the
     /// lines.
-    fn ahead(&self, from: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+    fn ahead(&self, from: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run<Loose> {
         self.ahead_in(from, |stats| fits(&stats.span))
     }
 
     /// The stretch from `from` on, likewise, as far as `fits` tells of
     /// what the lines sum up to.
-    fn ahead_in(&self, from: Spot, fits: impl Fn(&TileStats) -> bool) -> Run {
+    fn ahead_in(&self, from: Spot, fits: impl Fn(&Loose) -> bool) -> Run<Loose> {
         let entry = self.tree.depth_at(from);
-        self.tree.run_ahead(from, |stats| {
+        self.tree.run_ahead(from, |stats: &Loose| {
             let low = stats.balance.low_from(entry);
-            stats.blocks_in(low, self.depth) == Some(0) || (low == Some(self.depth) && fits(stats))
+            stats.rests(low, self.depth) || (low == Some(self.depth) && fits(stats))
         })
     }
 
     /// The stretch before `before`, likewise.
-    fn back(&self, before: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run {
+    fn back(&self, before: Spot, fits: impl Fn(&SpanRun) -> bool) -> Run<Loose> {
         let exit = self.tree.depth_at(before);
-        self.tree.run_back(before, |stats| {
+        self.tree.run_back(before, |stats: &Loose| {
             let low = stats.balance.low_to(exit);
-            stats.blocks_in(low, self.depth) == Some(0)
-                || (low == Some(self.depth) && fits(&stats.span))
+            stats.rests(low, self.depth) || (low == Some(self.depth) && fits(&stats.span))
         })
     }
 
@@ -2718,7 +2717,10 @@ fn amiss(tree: &TileTree, from: usize) -> Option<usize> {
         item: 0,
     };
     let stop = match raw_in(tree, from) {
-        None => tree.run_ahead(spot, |stats| stats.lost == 0).stop,
+        None => tree
+            .run_ahead(spot, |stats: &Spans| stats.lost == 0)
+            .stop
+            .map(|(spot, _)| spot),
         Some((_, sort)) => {
             let depth = prose_at(tree, from.checked_sub(1)?)?.depth;
             let lines = Lines { tree, depth };
@@ -2727,9 +2729,10 @@ fn amiss(tree: &TileTree, from: usize) -> Option<usize> {
                     stats.leads == 0 && stats.span.lead_whole && stats.span.lead & sort == 0
                 })
                 .stop
+                .map(|(spot, _)| spot)
         }
     };
-    stop.map(|(spot, _)| spot.tile)
+    stop.map(|spot| spot.tile)
         .filter(|tile| misled(tree, *tile))
 }
 
@@ -2765,7 +2768,7 @@ fn flip(
             return out;
         }
         let end = from + count - 1;
-        let sum = tree.sum_of(from..end + 1);
+        let sum: Loose = tree.sum_as(from..end + 1);
         let ends = if sum.span.lead_whole && sum.span.tail_whole {
             SpanEnds {
                 offers: sum.span.tail,
@@ -2820,7 +2823,7 @@ fn flip(
     };
     if let (Some(_), Some(prose)) = (before, line(was, at)) {
         let from = Spot { tile: at, item: 0 };
-        let run = was.run_ahead(from, |stats| stats.shared.closes == 0);
+        let run = was.run_ahead(from, |stats: &Spans| stats.shared.closes == 0);
         let count = run.stop.map_or(run.cut.tile, |(spot, _)| spot.tile) - at;
         let lines = Lines {
             tree,
@@ -5595,7 +5598,7 @@ fn filter_probes(
 
 fn piece_bytes(piece: &BlockPiece) -> usize {
     match piece {
-        BlockPiece::Tiles(tiles) => tiles.stats().bytes,
+        BlockPiece::Tiles(tiles) => tiles.all::<Bytes>().0,
         BlockPiece::Records(recs) => recs.iter().map(|r| r.tile_bytes).sum(),
     }
 }
