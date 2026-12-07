@@ -2461,6 +2461,10 @@ fn a_line_with_no_space_is_cut_in_its_text() {
             &[(12, 13, ""), (12, 12, "]"), (1, 2, ""), (1, 1, "[")],
         ),
         (
+            "abc x defghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklJKLMNOPQRSTUVWXYZ0123456789abcdefghijklQRSTUVWXYZ012@ex.am w\n",
+            &[(5, 6, ""), (5, 5, " "), (40, 40, " "), (40, 41, ""), (123, 124, ""), (123, 123, "@")],
+        ),
+        (
             "x|\\\";www.ex.am [W|A]] 1,www.ex.am 2=www.ex.am\n",
             &[(4, 5, ","), (4, 5, " "), (4, 5, "="), (4, 5, ";")],
         ),
@@ -3971,6 +3975,7 @@ fn a_tail_that_starts_a_line_is_of_the_key_before_it() {
             ],
         ),
         ("a @k\n[ \n]\n", &[(8, 8, "c\n"), (8, 10, "")]),
+        ("a @k\n[p] d\n", &[(4, 4, "\n"), (4, 5, ""), (2, 5, "\n\n")]),
     ];
     check_traces(cases);
     for source in ["a @k\n[p. 3] b\n", "a @k\n[p\nq] d\n"] {

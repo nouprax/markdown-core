@@ -2480,6 +2480,14 @@ fn ask(
         .text
         .read_into(Bounds::new(at, at + rec.tile_bytes), &mut scratch);
     let seam = scratch.len();
+    // A word that starts at the cut and ends in the text right after it
+    // is of that text alone.
+    if sort == SpanEnds::NAME
+        && first == tile + 1
+        && !scratch.last().is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return Verdict::Kept(Asked { tiles: 1, bytes: 0 });
+    }
     let mut parts: Vec<Bounds> = Vec::new();
     // Where the text of each tile that is read with this one ends.
     let mut read: Vec<usize> = Vec::new();
@@ -2583,7 +2591,9 @@ fn ask(
             .events
             .iter()
             .any(|event| event.point.index == seam && event.name != Name::Data);
-        if crossed.is_none() && sort == SpanEnds::NAME && led && !splits {
+        // Text between the two is of the word, and of what starts in it.
+        let apart = first > tile + 1;
+        if crossed.is_none() && sort == SpanEnds::NAME && led && (apart || !splits) {
             return Verdict::Formed(first, follows);
         }
         // What the tile ends in where it was cut, and reads on, is none
@@ -5213,6 +5223,7 @@ fn couple(
                         || !data.brackets.fates.is_empty()
                         || data.brackets.floor.is_some()
                         || data.brackets.linked
+                        || data.brackets.tailed.is_some()
                 }) else {
                     continue;
                 };
@@ -5223,6 +5234,7 @@ fn couple(
                     fates: &[],
                     floor: None,
                     linked: false,
+                    tailed: None,
                     ..Told::of(&data)
                 };
                 teller.tell((*seed, slot), tell, data.follows);
@@ -8204,30 +8216,34 @@ fn run_inline_host(
     // A word that the cut ends scans for the first text that shows its
     // end: an address could go on from it there, or start in it. A text
     // in such a word is asked of by the text that the word starts in.
-    let word = open
+    let cut = open
         && lex.1 == LexMode::Text
         && !inner
         && tok.events[..written]
             .last()
-            .is_some_and(|event| event.name == Name::Data)
+            .is_some_and(|event| event.name == Name::Data);
+    let word = cut
         && rel_pieces.last().is_some_and(|piece| {
             env.tile_bytes[piece.start..piece.end]
                 .last()
                 .is_some_and(u8::is_ascii_alphanumeric)
         });
-    if word {
-        ends.offers |= SpanEnds::NAME;
-    }
     // What reads on, or scans so, is asked of the text after it at the
     // cut: what holds the last byte and goes on there forms across the
     // two. No construct starts at the cut, so what is asked there is that
-    // alone.
+    // alone. A word that starts at the cut is asked of by the text
+    // before the cut, where nothing else is.
     let mut stops = stops;
     let sort = if word {
         SpanEnds::NAME
+    } else if ends.offers & SpanEnds::MORE != 0 {
+        SpanEnds::MORE
+    } else if cut {
+        SpanEnds::NAME
     } else {
-        ends.offers & SpanEnds::MORE
+        0
     };
+    ends.offers |= sort & SpanEnds::NAME;
     if let Some(last) = rel_pieces.last().filter(|_| sort != 0) {
         stops.push((last.end, sort));
     }
