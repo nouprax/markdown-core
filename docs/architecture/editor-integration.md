@@ -420,10 +420,16 @@ line that opens them: whether such a line is there is asked of the text,
 which keeps of each stretch of a line what it is to those lines
 (`util::line::LineScan` in `TextStats`), so the opening line is read with no
 scan to the closer. In no container the text tells where the first such
-line is, with no line between read; in containers each line after the
-opening one is read as far as its containers go, and what is after them is
-summed up (`raw_lines::closes_at`), so no line is read for its length. The
-answer is kept with the tile (`Ask::Closes`): an edit after the tile asks
+line is, with no line between read. In containers (`raw_lines::closes_at`)
+the tiles of the parse before tell how far the lines go on in those
+containers (`TileStats::firm`, summed up of `TileRecord::held_depth`, which
+`TileTree::firm_ahead` walks in `O(log B)`), and the text tells which of
+those lines end as a fence does (`Line::TailFence` in `LineScan`): only
+those are read, so an edit that opens such a leaf reads no line of the
+containers that it did not touch. A line that no tile tells of yet, as the
+lines of the edit itself and each line of a first parse, is read as far as
+its containers go, and what is after them is summed up, so no line is read
+for its length. The answer is kept with the tile (`Ask::Closes`): an edit after the tile asks
 again of the lines that it wrote alone (`LineSort`), and the tile is read
 again where one of them closes the leaf, is in no such container, or is
 the line that told. A tile that is read again for another reason is told
