@@ -2480,14 +2480,6 @@ fn ask(
         .text
         .read_into(Bounds::new(at, at + rec.tile_bytes), &mut scratch);
     let seam = scratch.len();
-    // A word that starts at the cut and ends in the text right after it
-    // is of that text alone.
-    if sort == SpanEnds::NAME
-        && first == tile + 1
-        && !scratch.last().is_some_and(u8::is_ascii_alphanumeric)
-    {
-        return Verdict::Kept(Asked { tiles: 1, bytes: 0 });
-    }
     let mut parts: Vec<Bounds> = Vec::new();
     // Where the text of each tile that is read with this one ends.
     let mut read: Vec<usize> = Vec::new();
@@ -2591,9 +2583,7 @@ fn ask(
             .events
             .iter()
             .any(|event| event.point.index == seam && event.name != Name::Data);
-        // Text between the two is of the word, and of what starts in it.
-        let apart = first > tile + 1;
-        if crossed.is_none() && sort == SpanEnds::NAME && led && (apart || !splits) {
+        if crossed.is_none() && sort == SpanEnds::NAME && led && !splits {
             return Verdict::Formed(first, follows);
         }
         // What the tile ends in where it was cut, and reads on, is none
@@ -7147,7 +7137,8 @@ const WORD_SPAN: usize = 32;
 /// construct is told by the characters around it: after a comma, a
 /// semicolon or one equals sign, before a letter, a digit or a quote,
 /// but a `w`, which could start an address that the character before it
-/// tells of; after a space or a tab, before a character that is not
+/// tells of, and but a word that is cut in itself ([`long`]); after a
+/// space or a tab, before a character that is not
 /// ASCII; between two characters that are not ASCII; and in a run of
 /// ASCII letters and digits, `WORD_SPAN` of them from each of its ends.
 /// Two equals signs are a marker, and no place after them is one. `Err`
@@ -7161,7 +7152,8 @@ fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     };
     if parts {
         let address = matches!(byte, b'W' | b'w');
-        return Ok(!address && (byte.is_ascii_alphanumeric() || byte == b'"' || !byte.is_ascii()));
+        let starts = byte.is_ascii_alphanumeric() && !address && !long(window, at, whole)?;
+        return Ok(starts || byte == b'"' || !byte.is_ascii());
     }
     if matches!(before, b' ' | b'\t') {
         return Ok(!byte.is_ascii());
@@ -7184,6 +7176,20 @@ fn inert(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
     Ok(word)
 }
 
+/// Whether the word that starts at `at` of `window` is one that is cut in
+/// itself: `WORD_SPAN` letters and digits of ASCII are on each side of a
+/// place in it. No line is cut where such a word starts: the text that
+/// the word starts in asks for what the word is of. `Err` tells that the
+/// window ends before the bytes that tell do.
+fn long(window: &[u8], at: usize, whole: bool) -> Result<bool, ()> {
+    let end = (at + 2 * WORD_SPAN).min(window.len());
+    let word = window[at..end].iter().all(u8::is_ascii_alphanumeric);
+    if word && end < at + 2 * WORD_SPAN {
+        return if whole { Ok(false) } else { Err(()) };
+    }
+    Ok(word)
+}
+
 /// What the delimiter before the byte at `at` of `window` is to those
 /// around it, when one is there by `fine`: the less, the better a line is
 /// cut at it. One where a word starts is better than each where none
@@ -7195,7 +7201,11 @@ fn delimiter(window: &[u8], at: usize, whole: bool, fine: Fine) -> Result<Option
     if (0x80..0xC0).contains(&window[at]) {
         return Ok(None);
     }
-    let sort = match (word(window, at), fine) {
+    let starts = match word(window, at) {
+        Some(_) if long(window, at, whole)? => None,
+        other => other,
+    };
+    let sort = match (starts, fine) {
         (Some(sentence), _) => u64::from(!sentence),
         (None, Fine::Each) => 2,
         (None, Fine::Inert) if inert(window, at, whole)? => 2,
@@ -7285,6 +7295,11 @@ fn prose_cut(
         // none.
         if fine == Fine::Inert {
             seen = seen.max((at + WORD_SPAN).min(window.len()));
+        }
+        // Whether a word starts at a delimiter is told by the word as far
+        // as it is cut in itself.
+        if window[at].is_ascii_alphanumeric() && !window[at - 1].is_ascii_alphanumeric() {
+            seen = seen.max((at + 2 * WORD_SPAN).min(window.len()));
         }
         let Ok(rank) = delimiter(window, at, whole, fine) else {
             return ProseCut::Wider;
@@ -8216,34 +8231,30 @@ fn run_inline_host(
     // A word that the cut ends scans for the first text that shows its
     // end: an address could go on from it there, or start in it. A text
     // in such a word is asked of by the text that the word starts in.
-    let cut = open
+    let word = open
         && lex.1 == LexMode::Text
         && !inner
         && tok.events[..written]
             .last()
-            .is_some_and(|event| event.name == Name::Data);
-    let word = cut
+            .is_some_and(|event| event.name == Name::Data)
         && rel_pieces.last().is_some_and(|piece| {
             env.tile_bytes[piece.start..piece.end]
                 .last()
                 .is_some_and(u8::is_ascii_alphanumeric)
         });
+    if word {
+        ends.offers |= SpanEnds::NAME;
+    }
     // What reads on, or scans so, is asked of the text after it at the
     // cut: what holds the last byte and goes on there forms across the
     // two. No construct starts at the cut, so what is asked there is that
-    // alone. A word that starts at the cut is asked of by the text
-    // before the cut, where nothing else is.
+    // alone.
     let mut stops = stops;
     let sort = if word {
         SpanEnds::NAME
-    } else if ends.offers & SpanEnds::MORE != 0 {
-        SpanEnds::MORE
-    } else if cut {
-        SpanEnds::NAME
     } else {
-        0
+        ends.offers & SpanEnds::MORE
     };
-    ends.offers |= sort & SpanEnds::NAME;
     if let Some(last) = rel_pieces.last().filter(|_| sort != 0) {
         stops.push((last.end, sort));
     }
