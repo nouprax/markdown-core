@@ -76,7 +76,7 @@ const SHAPES: &[Shape] = &[
     }),
 ];
 
-/// Parse and drop `source`: what is counted.
+/// What is counted: `source` parsed and dropped.
 #[inline(never)]
 fn run(source: &str) {
     drop(black_box(markdown_core::parse(black_box(source))));

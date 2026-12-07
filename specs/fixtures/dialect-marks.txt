@@ -205,10 +205,11 @@ Document scope=1:1..9:21 anchor=null attributes={} children=5
 │   ├── Mark scope=7:1..7:7 anchor=null attributes={} children=1
 │   │   └── Text scope=7:3..7:5 anchor=null attributes={} literal="!a!" children=0
 │   └── Text scope=7:8..7:12 anchor=null attributes={} literal="!b!==" children=0
-└── Paragraph scope=9:1..9:21 anchor=null attributes={} children=2
-    ├── Text scope=9:1..9:16 anchor=null attributes={} literal="==x== ==x== =" children=0
-    └── Mark scope=9:17..9:21 anchor=null attributes={} children=1
-        └── Text scope=9:19..9:19 anchor=null attributes={} literal="x" children=0
+└── Paragraph scope=9:1..9:21 anchor=null attributes={} children=3
+    ├── Text scope=9:1..9:7 anchor=null attributes={} literal="==x== " children=0
+    ├── Mark scope=9:8..9:18 anchor=null attributes={} children=1
+    │   └── Text scope=9:10..9:16 anchor=null attributes={} literal="x== =" children=0
+    └── Text scope=9:19..9:21 anchor=null attributes={} literal="x==" children=0
 ````````````````````````````````
 
 ## Opaque bodies and enabled content between HTML tags

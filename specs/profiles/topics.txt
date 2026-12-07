@@ -1,0 +1,188 @@
+# Topics
+
+Topics.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Topics`
+- `commonmark +Topics`
+- `commonmark`
+
+A topic.
+
+```````````````````````````````` example core
+#topic here
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=2
+    ├── Topic scope=1:1..1:6 anchor=null attributes={} name="topic" children=0
+    └── Text scope=1:7..1:11 anchor=null attributes={} literal=" here" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Topics
+#topic here
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="#topic here" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Topics
+#topic here
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=2
+    ├── Topic scope=1:1..1:6 anchor=null attributes={} name="topic" children=0
+    └── Text scope=1:7..1:11 anchor=null attributes={} literal=" here" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+#topic here
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:11 anchor=null attributes={} literal="#topic here" children=0
+````````````````````````````````
+
+A nested topic inside a line.
+
+```````````````````````````````` example core
+a #nested/topic b
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Topic scope=1:3..1:15 anchor=null attributes={} name="nested/topic" children=0
+    └── Text scope=1:16..1:17 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Topics
+a #nested/topic b
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:17 anchor=null attributes={} literal="a #nested/topic b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Topics
+a #nested/topic b
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="a " children=0
+    ├── Topic scope=1:3..1:15 anchor=null attributes={} name="nested/topic" children=0
+    └── Text scope=1:16..1:17 anchor=null attributes={} literal=" b" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+a #nested/topic b
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:17 anchor=null attributes={} literal="a #nested/topic b" children=0
+````````````````````````````````
+
+Digits alone are no topic.
+
+```````````````````````````````` example core
+#1 and #2024
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="#1 and #2024" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Topics
+#1 and #2024
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="#1 and #2024" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Topics
+#1 and #2024
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="#1 and #2024" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+#1 and #2024
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:12 anchor=null attributes={} literal="#1 and #2024" children=0
+````````````````````````````````
+
+Inside a word.
+
+```````````````````````````````` example core
+text#no
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="text#no" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Topics
+text#no
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="text#no" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Topics
+text#no
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="text#no" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+text#no
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal="text#no" children=0
+````````````````````````````````
+
+A heading is CommonMark's.
+
+```````````````````````````````` example core
+# Head #topic
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Heading scope=1:1..1:13 anchor=null attributes={} level=1 children=2
+    ├── Text scope=1:3..1:7 anchor=null attributes={} literal="Head " children=0
+    └── Topic scope=1:8..1:13 anchor=null attributes={} name="topic" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Topics
+# Head #topic
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Heading scope=1:1..1:13 anchor=null attributes={} level=1 children=1
+    └── Text scope=1:3..1:13 anchor=null attributes={} literal="Head #topic" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Topics
+# Head #topic
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Heading scope=1:1..1:13 anchor=null attributes={} level=1 children=2
+    ├── Text scope=1:3..1:7 anchor=null attributes={} literal="Head " children=0
+    └── Topic scope=1:8..1:13 anchor=null attributes={} name="topic" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+# Head #topic
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Heading scope=1:1..1:13 anchor=null attributes={} level=1 children=1
+    └── Text scope=1:3..1:13 anchor=null attributes={} literal="Head #topic" children=0
+````````````````````````````````

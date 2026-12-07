@@ -2971,3 +2971,251 @@ Document scope=1:1..4:4 anchor=null attributes={} children=3
 ├── ThematicBreak scope=3:1..3:5 anchor=null attributes={} children=0
 └── HTMLBlock scope=4:1..4:4 anchor=null attributes={} literal="<div\n" children=0
 ````````````````````````````````
+
+A shortcut reference is one unless a link label follows it in its own
+paragraph: a `[` whose `]` is in a later block opens no label. This is the
+input of fuzz seed 237, which the parse of the whole document read
+otherwise than a session did.
+
+```````````````````````````````` example
+[id][f
+
+]
+
+[id]:"
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:6 anchor=null attributes={} children=2
+│   ├── Link scope=1:1..1:4 anchor=null attributes={} dest=reference("id") title=null children=1
+│   │   └── Text scope=1:2..1:3 anchor=null attributes={} literal="id" children=0
+│   └── Text scope=1:5..1:6 anchor=null attributes={} literal="[f" children=0
+├── Paragraph scope=3:1..3:1 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:1 anchor=null attributes={} literal="]" children=0
+└── Reference scope=5:1..5:6 anchor=null attributes={} label="id" dest=url("\"") title=null children=0
+````````````````````````````````
+
+The later block may come with no blank line between.
+
+```````````````````````````````` example
+[id][f
+> ]
+
+[id]: /u
+.
+Document scope=1:1..4:8 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:6 anchor=null attributes={} children=2
+│   ├── Link scope=1:1..1:4 anchor=null attributes={} dest=reference("id") title=null children=1
+│   │   └── Text scope=1:2..1:3 anchor=null attributes={} literal="id" children=0
+│   └── Text scope=1:5..1:6 anchor=null attributes={} literal="[f" children=0
+├── Callout scope=2:1..2:3 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+│       └── Text scope=2:3..2:3 anchor=null attributes={} literal="]" children=0
+└── Reference scope=4:1..4:8 anchor=null attributes={} label="id" dest=url("/u") title=null children=0
+````````````````````````````````
+
+In one paragraph the label is whole, over a line ending and a container's
+prefix, and names nothing: no link.
+
+```````````````````````````````` example
+> [id][f
+> ]
+
+[id]: /u
+.
+Document scope=1:1..4:8 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:3 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Paragraph scope=1:3..2:3 anchor=null attributes={} children=3
+│       ├── Text scope=1:3..1:8 anchor=null attributes={} literal="[id][f" children=0
+│       ├── SoftBreak scope=1:9..2:0 anchor=null attributes={} children=0
+│       └── Text scope=2:3..2:3 anchor=null attributes={} literal="]" children=0
+└── Reference scope=4:1..4:8 anchor=null attributes={} label="id" dest=url("/u") title=null children=0
+````````````````````````````````
+
+A definition body whose last block is a footnote definition ends where the
+footnote definition does, before the line ending after its last line. This
+is the input of fuzz seed 6687, which a session read otherwise than the
+parse of the whole document did.
+
+```````````````````````````````` example
+r
+: [^n]:e
+t
+
+x
+.
+Document scope=1:1..5:1 anchor=null attributes={} children=2
+├── DefinitionList scope=1:1..3:1 anchor=null attributes={} children=1
+│   └── Definition scope=1:1..3:1 anchor=null attributes={} compact=true children=1
+│       ├── DefinitionTerm children=1
+│       │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="r" children=0
+│       └── DefinitionBody children=1
+│           └── Footnote scope=2:3..3:1 anchor=null attributes={} label="n" children=1
+│               └── Paragraph scope=2:8..3:1 anchor=null attributes={} children=3
+│                   ├── Text scope=2:8..2:8 anchor=null attributes={} literal="e" children=0
+│                   ├── SoftBreak scope=2:9..3:0 anchor=null attributes={} children=0
+│                   └── Text scope=3:1..3:1 anchor=null attributes={} literal="t" children=0
+└── Paragraph scope=5:1..5:1 anchor=null attributes={} children=1
+    └── Text scope=5:1..5:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+A line that may be an identifier line is read again as what it is when the
+line after it makes it none, with what that line itself is to its
+containers, not what the line after it is: a line outside a quote is not a
+row of the table in it. This is the input of fuzz seed 47.
+
+```````````````````````````````` example
+> | h |
+> |-|
+#id#
+x
+.
+Document scope=1:1..4:1 anchor=null attributes={} children=2
+├── Callout scope=1:1..2:5 anchor=null attributes={} variant=null collapsed=null children=1
+│   └── Table scope=1:3..2:5 anchor=null attributes={} columns=[none] children=1
+│       ├── TableHead children=1
+│       │   └── TableRow scope=1:3..1:7 anchor=null attributes={} children=1
+│       │       └── TableCell scope=1:4..1:6 anchor=null attributes={} children=1
+│       │           └── Text scope=1:5..1:5 anchor=null attributes={} literal="h" children=0
+│       └── TableBody children=0
+└── Paragraph scope=3:1..4:1 anchor=null attributes={} children=3
+    ├── Text scope=3:1..3:4 anchor=null attributes={} literal="#id#" children=0
+    ├── SoftBreak scope=3:5..4:0 anchor=null attributes={} children=0
+    └── Text scope=4:1..4:1 anchor=null attributes={} literal="x" children=0
+````````````````````````````````
+
+An underline after content that is definitions alone starts a paragraph,
+and that content starts at the line that opens its container: the paragraph
+before the list is not of it.
+
+```````````````````````````````` example
+a
+1. [x]: /u
+   ---
+.
+Document scope=1:1..3:6 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:1 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+└── List scope=2:1..3:6 anchor=null attributes={} flavor=ordered start=1 delimiter=period tight=true children=1
+    └── ListItem scope=2:1..3:6 anchor=null attributes={} status=null children=2
+        ├── Reference scope=2:4..2:10 anchor=null attributes={} label="x" dest=url("/u") title=null children=0
+        └── Paragraph scope=3:4..3:6 anchor=null attributes={} children=1
+            └── Text scope=3:4..3:6 anchor=null attributes={} literal="---" children=0
+````````````````````````````````
+
+A lax line after a paragraph in a quote is the head row of a table when the
+line after it, in the quote, is a delimiter row: the table is in the quote.
+A session reads so too, also with the head row in more than one tile.
+
+```````````````````````````````` example
+> a
+h | i | j |
+> |:-|-|-:|
+> | 8 | 9 | 0 |
+.
+Document scope=1:1..4:15 anchor=null attributes={} children=1
+└── Callout scope=1:1..4:15 anchor=null attributes={} variant=null collapsed=null children=2
+    ├── Paragraph scope=1:3..1:3 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    └── Table scope=2:1..4:15 anchor=null attributes={} columns=[left,none,right] children=2
+        ├── TableHead children=1
+        │   └── TableRow scope=2:1..2:11 anchor=null attributes={} children=3
+        │       ├── TableCell scope=2:1..2:2 anchor=null attributes={} children=1
+        │       │   └── Text scope=2:1..2:1 anchor=null attributes={} literal="h" children=0
+        │       ├── TableCell scope=2:4..2:6 anchor=null attributes={} children=1
+        │       │   └── Text scope=2:5..2:5 anchor=null attributes={} literal="i" children=0
+        │       └── TableCell scope=2:8..2:10 anchor=null attributes={} children=1
+        │           └── Text scope=2:9..2:9 anchor=null attributes={} literal="j" children=0
+        └── TableBody children=1
+            └── TableRow scope=4:3..4:15 anchor=null attributes={} children=3
+                ├── TableCell scope=4:4..4:6 anchor=null attributes={} children=1
+                │   └── Text scope=4:5..4:5 anchor=null attributes={} literal="8" children=0
+                ├── TableCell scope=4:8..4:10 anchor=null attributes={} children=1
+                │   └── Text scope=4:9..4:9 anchor=null attributes={} literal="9" children=0
+                └── TableCell scope=4:12..4:14 anchor=null attributes={} children=1
+                    └── Text scope=4:13..4:13 anchor=null attributes={} literal="0" children=0
+````````````````````````````````
+
+A lax line is no head row when the delimiter row after it is lax too: the
+two go on with the paragraph.
+
+```````````````````````````````` example
+Term
+: Def
+| c1 | c2 |
+| - | - |
+.
+Document scope=1:1..4:9 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..4:9 anchor=null attributes={} children=1
+    └── Definition scope=1:1..4:9 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=2:3..4:9 anchor=null attributes={} children=5
+                ├── Text scope=2:3..2:5 anchor=null attributes={} literal="Def" children=0
+                ├── SoftBreak scope=2:6..3:0 anchor=null attributes={} children=0
+                ├── Text scope=3:1..3:11 anchor=null attributes={} literal="| c1 | c2 |" children=0
+                ├── SoftBreak scope=3:12..4:0 anchor=null attributes={} children=0
+                └── Text scope=4:1..4:9 anchor=null attributes={} literal="| - | - |" children=0
+````````````````````````````````
+
+A head row after a definition body with no content is not lax: the table
+is after the definition list, in a session too, with the row in more than
+one tile.
+
+```````````````````````````````` example
+m
+:
+%|a|b
+-|-|-
+.
+Document scope=1:1..4:5 anchor=null attributes={} children=2
+├── DefinitionList scope=1:1..2:1 anchor=null attributes={} children=1
+│   └── Definition scope=1:1..2:1 anchor=null attributes={} compact=true children=1
+│       ├── DefinitionTerm children=1
+│       │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="m" children=0
+│       └── DefinitionBody children=0
+└── Table scope=3:1..4:5 anchor=null attributes={} columns=[none,none,none] children=1
+    ├── TableHead children=1
+    │   └── TableRow scope=3:1..3:5 anchor=null attributes={} children=3
+    │       ├── TableCell scope=3:1..3:1 anchor=null attributes={} children=1
+    │       │   └── Text scope=3:1..3:1 anchor=null attributes={} literal="%" children=0
+    │       ├── TableCell scope=3:3..3:3 anchor=null attributes={} children=1
+    │       │   └── Text scope=3:3..3:3 anchor=null attributes={} literal="a" children=0
+    │       └── TableCell scope=3:5..3:5 anchor=null attributes={} children=1
+    │           └── Text scope=3:5..3:5 anchor=null attributes={} literal="b" children=0
+    └── TableBody children=0
+````````````````````````````````
+
+A line that is read as an identifier line until the line after it says
+otherwise looks ahead from its own containers again: a lax line is no
+delimiter row of a head row in a list item.
+
+```````````````````````````````` example
+- #id#
+| - |
+| v1
+.
+Document scope=1:1..3:4 anchor=null attributes={} children=1
+└── List scope=1:1..3:4 anchor=null attributes={} flavor=bullet start=null delimiter=null tight=true children=1
+    └── ListItem scope=1:1..3:4 anchor=null attributes={} status=null children=1
+        └── Paragraph scope=1:3..3:4 anchor=null attributes={} children=5
+            ├── Text scope=1:3..1:6 anchor=null attributes={} literal="#id#" children=0
+            ├── SoftBreak scope=1:7..2:0 anchor=null attributes={} children=0
+            ├── Text scope=2:1..2:5 anchor=null attributes={} literal="| - |" children=0
+            ├── SoftBreak scope=2:6..3:0 anchor=null attributes={} children=0
+            └── Text scope=3:1..3:4 anchor=null attributes={} literal="| v1" children=0
+````````````````````````````````
+
+Nor is a line in a container that the head row is not in.
+
+```````````````````````````````` example
+#id#
+> | - |
+.
+Document scope=1:1..2:7 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:4 anchor=null attributes={} literal="#id#" children=0
+└── Callout scope=2:1..2:7 anchor=null attributes={} variant=null collapsed=null children=1
+    └── Paragraph scope=2:3..2:7 anchor=null attributes={} children=1
+        └── Text scope=2:3..2:7 anchor=null attributes={} literal="| - |" children=0
+````````````````````````````````

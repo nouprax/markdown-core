@@ -1,0 +1,318 @@
+# DefinitionLists
+
+Definition lists.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -DefinitionLists`
+- `commonmark +DefinitionLists`
+- `commonmark`
+
+A term and its definition.
+
+```````````````````````````````` example core
+Term
+: Definition
+.
+Document scope=1:1..2:12 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..2:12 anchor=null attributes={} children=1
+    └── Definition scope=1:1..2:12 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=2:3..2:12 anchor=null attributes={} children=1
+                └── Text scope=2:3..2:12 anchor=null attributes={} literal="Definition" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -DefinitionLists
+Term
+: Definition
+.
+Document scope=1:1..2:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:12 anchor=null attributes={} literal=": Definition" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +DefinitionLists
+Term
+: Definition
+.
+Document scope=1:1..2:12 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..2:12 anchor=null attributes={} children=1
+    └── Definition scope=1:1..2:12 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=2:3..2:12 anchor=null attributes={} children=1
+                └── Text scope=2:3..2:12 anchor=null attributes={} literal="Definition" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+Term
+: Definition
+.
+Document scope=1:1..2:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..2:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    └── Text scope=2:1..2:12 anchor=null attributes={} literal=": Definition" children=0
+````````````````````````````````
+
+Two definitions of one term.
+
+```````````````````````````````` example core
+Term
+: A
+: B
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..3:3 anchor=null attributes={} children=1
+    └── Definition scope=1:1..3:3 anchor=null attributes={} compact=true children=2
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        ├── DefinitionBody children=1
+        │   └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+        │       └── Text scope=2:3..2:3 anchor=null attributes={} literal="A" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=3:3..3:3 anchor=null attributes={} children=1
+                └── Text scope=3:3..3:3 anchor=null attributes={} literal="B" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -DefinitionLists
+Term
+: A
+: B
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:3 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:3 anchor=null attributes={} literal=": A" children=0
+    ├── SoftBreak scope=2:4..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:3 anchor=null attributes={} literal=": B" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +DefinitionLists
+Term
+: A
+: B
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..3:3 anchor=null attributes={} children=1
+    └── Definition scope=1:1..3:3 anchor=null attributes={} compact=true children=2
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        ├── DefinitionBody children=1
+        │   └── Paragraph scope=2:3..2:3 anchor=null attributes={} children=1
+        │       └── Text scope=2:3..2:3 anchor=null attributes={} literal="A" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=3:3..3:3 anchor=null attributes={} children=1
+                └── Text scope=3:3..3:3 anchor=null attributes={} literal="B" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+Term
+: A
+: B
+.
+Document scope=1:1..3:3 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..3:3 anchor=null attributes={} children=5
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+    ├── SoftBreak scope=1:5..2:0 anchor=null attributes={} children=0
+    ├── Text scope=2:1..2:3 anchor=null attributes={} literal=": A" children=0
+    ├── SoftBreak scope=2:4..3:0 anchor=null attributes={} children=0
+    └── Text scope=3:1..3:3 anchor=null attributes={} literal=": B" children=0
+````````````````````````````````
+
+A loose definition with two paragraphs.
+
+```````````````````````````````` example core
+Term
+
+: Loose
+
+  more
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..5:6 anchor=null attributes={} children=1
+    └── Definition scope=1:1..5:6 anchor=null attributes={} compact=false children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        └── DefinitionBody children=2
+            ├── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            │   └── Text scope=3:3..3:7 anchor=null attributes={} literal="Loose" children=0
+            └── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+                └── Text scope=5:3..5:6 anchor=null attributes={} literal="more" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -DefinitionLists
+Term
+
+: Loose
+
+  more
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+├── Paragraph scope=3:1..3:7 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:7 anchor=null attributes={} literal=": Loose" children=0
+└── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+    └── Text scope=5:3..5:6 anchor=null attributes={} literal="more" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +DefinitionLists
+Term
+
+: Loose
+
+  more
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..5:6 anchor=null attributes={} children=1
+    └── Definition scope=1:1..5:6 anchor=null attributes={} compact=false children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+        └── DefinitionBody children=2
+            ├── Paragraph scope=3:3..3:7 anchor=null attributes={} children=1
+            │   └── Text scope=3:3..3:7 anchor=null attributes={} literal="Loose" children=0
+            └── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+                └── Text scope=5:3..5:6 anchor=null attributes={} literal="more" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+Term
+
+: Loose
+
+  more
+.
+Document scope=1:1..5:6 anchor=null attributes={} children=3
+├── Paragraph scope=1:1..1:4 anchor=null attributes={} children=1
+│   └── Text scope=1:1..1:4 anchor=null attributes={} literal="Term" children=0
+├── Paragraph scope=3:1..3:7 anchor=null attributes={} children=1
+│   └── Text scope=3:1..3:7 anchor=null attributes={} literal=": Loose" children=0
+└── Paragraph scope=5:3..5:6 anchor=null attributes={} children=1
+    └── Text scope=5:3..5:6 anchor=null attributes={} literal="more" children=0
+````````````````````````````````
+
+Two terms.
+
+```````````````````````````````` example core
+A
+: one
+
+B
+: two
+.
+Document scope=1:1..5:5 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..5:5 anchor=null attributes={} children=2
+    ├── Definition scope=1:1..2:5 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="A" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=2:3..2:5 anchor=null attributes={} children=1
+    │           └── Text scope=2:3..2:5 anchor=null attributes={} literal="one" children=0
+    └── Definition scope=4:1..5:5 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=4:1..4:1 anchor=null attributes={} literal="B" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=5:3..5:5 anchor=null attributes={} children=1
+                └── Text scope=5:3..5:5 anchor=null attributes={} literal="two" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -DefinitionLists
+A
+: one
+
+B
+: two
+.
+Document scope=1:1..5:5 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..2:5 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal="A" children=0
+│   ├── SoftBreak scope=1:2..2:0 anchor=null attributes={} children=0
+│   └── Text scope=2:1..2:5 anchor=null attributes={} literal=": one" children=0
+└── Paragraph scope=4:1..5:5 anchor=null attributes={} children=3
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="B" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:5 anchor=null attributes={} literal=": two" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +DefinitionLists
+A
+: one
+
+B
+: two
+.
+Document scope=1:1..5:5 anchor=null attributes={} children=1
+└── DefinitionList scope=1:1..5:5 anchor=null attributes={} children=2
+    ├── Definition scope=1:1..2:5 anchor=null attributes={} compact=true children=1
+    │   ├── DefinitionTerm children=1
+    │   │   └── Text scope=1:1..1:1 anchor=null attributes={} literal="A" children=0
+    │   └── DefinitionBody children=1
+    │       └── Paragraph scope=2:3..2:5 anchor=null attributes={} children=1
+    │           └── Text scope=2:3..2:5 anchor=null attributes={} literal="one" children=0
+    └── Definition scope=4:1..5:5 anchor=null attributes={} compact=true children=1
+        ├── DefinitionTerm children=1
+        │   └── Text scope=4:1..4:1 anchor=null attributes={} literal="B" children=0
+        └── DefinitionBody children=1
+            └── Paragraph scope=5:3..5:5 anchor=null attributes={} children=1
+                └── Text scope=5:3..5:5 anchor=null attributes={} literal="two" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+A
+: one
+
+B
+: two
+.
+Document scope=1:1..5:5 anchor=null attributes={} children=2
+├── Paragraph scope=1:1..2:5 anchor=null attributes={} children=3
+│   ├── Text scope=1:1..1:1 anchor=null attributes={} literal="A" children=0
+│   ├── SoftBreak scope=1:2..2:0 anchor=null attributes={} children=0
+│   └── Text scope=2:1..2:5 anchor=null attributes={} literal=": one" children=0
+└── Paragraph scope=4:1..5:5 anchor=null attributes={} children=3
+    ├── Text scope=4:1..4:1 anchor=null attributes={} literal="B" children=0
+    ├── SoftBreak scope=4:2..5:0 anchor=null attributes={} children=0
+    └── Text scope=5:1..5:5 anchor=null attributes={} literal=": two" children=0
+````````````````````````````````
+
+A colon line with no term before it is text.
+
+```````````````````````````````` example core
+: alone
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal=": alone" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -DefinitionLists
+: alone
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal=": alone" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +DefinitionLists
+: alone
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal=": alone" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+: alone
+.
+Document scope=1:1..1:7 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:7 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:7 anchor=null attributes={} literal=": alone" children=0
+````````````````````````````````

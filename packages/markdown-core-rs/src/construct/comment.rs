@@ -15,8 +15,8 @@
 //! ```
 //!
 //! In flow, a fence line opens a comment only when a later line under the
-//! same containers is a fence, which a [lookahead][crate::ahead] finds
-//! before anything opens.
+//! same containers is a fence, which the [lines][crate::construct::raw_lines]
+//! of the leaf are asked for before anything opens.
 //! Otherwise the line is not a comment, and is likely a paragraph.
 //! The lines between the fences are the body, and no construct is
 //! recognized in them: not even containers.
@@ -43,12 +43,12 @@
 //! [text]: crate::construct::text
 //! [flow]: crate::construct::flow
 
-use crate::ahead::ahead;
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes this construct can start at in text.
@@ -74,6 +74,23 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// At the start of text that a comment from the text before goes on in.
+///
+/// ```markdown
+/// > | b%% c
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::Comment);
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::Comment(Step::Between))
+    } else {
+        State::Redo(StateName::Comment(Step::Line))
+    }
+}
+
 /// After the first sign of the opener.
 ///
 /// ```markdown
@@ -84,6 +101,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'%') {
         tokenizer.consume();
         tokenizer.exit(Name::CommentSequence);
+        tokenizer.opened();
         State::Next(StateName::Comment(Step::Between))
     } else {
         State::Nok
@@ -98,7 +116,16 @@ fn open(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        // The text ended with the comment open: it goes on in the text
+        // after, or waits for a closer.
+        None => {
+            if tokenizer.share(Name::Comment, LexMode::Comment) {
+                tokenizer.exit(Name::Comment);
+                State::Ok
+            } else {
+                tokenizer.exhaust_in(SpanEnds::PERCENT)
+            }
+        }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();
@@ -211,114 +238,7 @@ fn flow_start(tokenizer: &mut Tokenizer) -> State {
 ///   | %%
 /// ```
 fn flow_open(tokenizer: &mut Tokenizer) -> State {
-    if ahead(tokenizer, StateName::Comment(Step::FenceStart), usize::MAX) {
-        // Do not form containers.
-        tokenizer.concrete = true;
-        State::Redo(StateName::Comment(Step::FlowBreak))
-    } else {
-        State::Nok
-    }
-}
-
-/// At a line ending in the comment, before a closing fence or a body line.
-///
-/// ```markdown
-/// > | %%
-///       ^
-/// > | a
-///      ^
-///   | %%
-/// ```
-fn flow_break(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.attempt(
-        State::Next(StateName::Comment(Step::FlowAfter)),
-        State::Next(StateName::Comment(Step::FlowEol)),
-    );
-    State::Redo(StateName::Comment(Step::FlowClose))
-}
-
-/// At a line ending, before a closing fence.
-///
-/// ```markdown
-///   | %%
-/// > | a
-///      ^
-///   | %%
-/// ```
-fn flow_close(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::Comment(Step::FenceStart))
-}
-
-/// At a line ending, before a body line.
-///
-/// ```markdown
-/// > | %%
-///       ^
-///   | a
-///   | %%
-/// ```
-fn flow_eol(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::Comment(Step::FlowLine))
-}
-
-/// At the start of a body line.
-///
-/// ```markdown
-///   | %%
-/// > | a
-///     ^
-///   | %%
-/// ```
-fn flow_line(tokenizer: &mut Tokenizer) -> State {
-    match tokenizer.current {
-        None => State::Redo(StateName::Comment(Step::FlowAfter)),
-        Some(b'\n') => State::Redo(StateName::Comment(Step::FlowBreak)),
-        _ => {
-            tokenizer.enter(Name::CommentChunk);
-            State::Redo(StateName::Comment(Step::FlowChunk))
-        }
-    }
-}
-
-/// In a body line.
-///
-/// ```markdown
-///   | %%
-/// > | a
-///     ^
-///   | %%
-/// ```
-fn flow_chunk(tokenizer: &mut Tokenizer) -> State {
-    if matches!(tokenizer.current, None | Some(b'\n')) {
-        tokenizer.exit(Name::CommentChunk);
-        State::Redo(StateName::Comment(Step::FlowLine))
-    } else {
-        tokenizer.consume();
-        State::Next(StateName::Comment(Step::FlowChunk))
-    }
-}
-
-/// After the closing fence.
-///
-/// ```markdown
-///   | %%
-///   | a
-/// > | %%
-///       ^
-/// ```
-fn flow_after(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.exit(Name::CommentFlow);
-    // No longer concrete.
-    tokenizer.concrete = false;
-    // Feel free to interrupt.
-    tokenizer.interrupt = false;
-    State::Ok
+    raw_lines::open(tokenizer, RawLeaf::Comment)
 }
 
 /// Start of a fence line.
@@ -409,6 +329,7 @@ fn fence_after(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume,
     Open,
     Between,
     Line,
@@ -417,12 +338,6 @@ pub enum Step {
     Close,
     FlowStart,
     FlowOpen,
-    FlowBreak,
-    FlowClose,
-    FlowEol,
-    FlowLine,
-    FlowChunk,
-    FlowAfter,
     FenceStart,
     FenceBefore,
     FenceSecond,
@@ -440,6 +355,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume => resume(tokenizer),
         Step::Open => open(tokenizer),
         Step::Between => between(tokenizer),
         Step::Line => line(tokenizer),
@@ -448,12 +364,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Close => close(tokenizer),
         Step::FlowStart => flow_start(tokenizer),
         Step::FlowOpen => flow_open(tokenizer),
-        Step::FlowBreak => flow_break(tokenizer),
-        Step::FlowClose => flow_close(tokenizer),
-        Step::FlowEol => flow_eol(tokenizer),
-        Step::FlowLine => flow_line(tokenizer),
-        Step::FlowChunk => flow_chunk(tokenizer),
-        Step::FlowAfter => flow_after(tokenizer),
         Step::FenceStart => fence_start(tokenizer),
         Step::FenceBefore => fence_before(tokenizer),
         Step::FenceSecond => fence_second(tokenizer),

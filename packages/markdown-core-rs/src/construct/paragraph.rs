@@ -69,7 +69,12 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///     ^
 /// ```
 fn line_start(tokenizer: &mut Tokenizer, connect: bool) -> State {
-    debug_assert!(tokenizer.current.is_some());
+    // The paragraph goes on after the tile: the line ending is its last
+    // byte here, and what ends it is not known here.
+    if tokenizer.current.is_none() {
+        tokenizer.exit(Name::Paragraph);
+        return State::Ok;
+    }
     tokenizer.enter_link(
         Name::Data,
         Link {
@@ -97,7 +102,11 @@ fn inside(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None => {
             tokenizer.exit(Name::Data);
-            block_identifier::tail(tokenizer);
+            // A paragraph that a tile cut in a line goes on: what ends it
+            // is not here.
+            if !tokenizer.seams.1 {
+                block_identifier::tail(tokenizer);
+            }
             tokenizer.exit(Name::Paragraph);
             State::Ok
         }

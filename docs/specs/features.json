@@ -1,0 +1,178 @@
+{
+    "comment": "The optional features of the dialect. A code is the feature's number across the C ABI and is never reused. `requires` names the features a feature cannot be enabled without. Every binding's feature list is generated from this file by scripts/tools/generate-features.mjs.",
+    "bases": [
+        {
+            "name": "Core",
+            "code": 0,
+            "summary": "The Markdown Core dialect: every feature."
+        },
+        {
+            "name": "CommonMark",
+            "code": 1,
+            "summary": "Strict `CommonMark` 0.31.2: no feature."
+        }
+    ],
+    "features": [
+        {
+            "name": "Tables",
+            "code": 1,
+            "requires": [],
+            "summary": "Tables.",
+            "module": "tables"
+        },
+        {
+            "name": "Strikethrough",
+            "code": 2,
+            "requires": [],
+            "summary": "Strikethrough.",
+            "module": "strikethrough"
+        },
+        {
+            "name": "TaskList",
+            "code": 3,
+            "requires": [],
+            "summary": "Task list items.",
+            "module": "task-lists"
+        },
+        {
+            "name": "AutolinkLiteral",
+            "code": 4,
+            "requires": [],
+            "summary": "Bare links.",
+            "module": "links-and-images"
+        },
+        {
+            "name": "Footnotes",
+            "code": 5,
+            "requires": [],
+            "summary": "Footnote calls and definitions.",
+            "module": "footnotes"
+        },
+        {
+            "name": "InlineNotes",
+            "code": 6,
+            "requires": [],
+            "summary": "Inline notes.",
+            "module": "footnotes"
+        },
+        {
+            "name": "CrossLinks",
+            "code": 7,
+            "requires": [],
+            "summary": "Cross links and embeds.",
+            "module": "cross-links"
+        },
+        {
+            "name": "Callouts",
+            "code": 8,
+            "requires": [],
+            "summary": "Callouts.",
+            "module": "callouts"
+        },
+        {
+            "name": "Comments",
+            "code": 9,
+            "requires": [],
+            "summary": "Comments.",
+            "module": "comments"
+        },
+        {
+            "name": "Marks",
+            "code": 10,
+            "requires": [],
+            "summary": "Marks.",
+            "module": "marks"
+        },
+        {
+            "name": "Insertions",
+            "code": 11,
+            "requires": [],
+            "summary": "Insertions.",
+            "module": "insertion"
+        },
+        {
+            "name": "Superscripts",
+            "code": 12,
+            "requires": [],
+            "summary": "Superscripts.",
+            "module": "superscript-and-subscript"
+        },
+        {
+            "name": "Subscripts",
+            "code": 13,
+            "requires": [],
+            "summary": "Subscripts.",
+            "module": "superscript-and-subscript"
+        },
+        {
+            "name": "Spans",
+            "code": 14,
+            "requires": ["Attributes"],
+            "summary": "Bracketed spans.",
+            "module": "bracketed-spans"
+        },
+        {
+            "name": "Attributes",
+            "code": 15,
+            "requires": [],
+            "summary": "Attributes.",
+            "module": "attributes"
+        },
+        {
+            "name": "BlockIdentifiers",
+            "code": 16,
+            "requires": [],
+            "summary": "Block identifiers.",
+            "module": "block-identifiers"
+        },
+        {
+            "name": "Properties",
+            "code": 17,
+            "requires": [],
+            "summary": "Front matter properties.",
+            "module": "properties"
+        },
+        {
+            "name": "Formulas",
+            "code": 18,
+            "requires": [],
+            "summary": "Inline and block formulas.",
+            "module": "formulas"
+        },
+        {
+            "name": "Directives",
+            "code": 19,
+            "requires": [],
+            "summary": "Inline, leaf and container directives.",
+            "module": "directives"
+        },
+        {
+            "name": "DefinitionLists",
+            "code": 20,
+            "requires": [],
+            "summary": "Definition lists.",
+            "module": "definition-lists"
+        },
+        {
+            "name": "Citations",
+            "code": 21,
+            "requires": [],
+            "summary": "Citations.",
+            "module": "citations"
+        },
+        {
+            "name": "Topics",
+            "code": 22,
+            "requires": [],
+            "summary": "Topics.",
+            "module": "topics"
+        },
+        {
+            "name": "LooseFlanks",
+            "code": 23,
+            "requires": [],
+            "summary": "A delimiter run next to punctuation opens and closes by the whitespace around it alone.",
+            "module": "emphasis"
+        }
+    ]
+}

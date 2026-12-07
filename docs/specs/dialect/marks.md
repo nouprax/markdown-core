@@ -21,11 +21,12 @@ The highlight contains ordinary parsed inline content, including strong text
 and a link. It can span soft line breaks inside a paragraph, but not a block
 boundary.
 
-Pairs use CommonMark's asterisk flanking rules without the rule of three:
+Pairs open and close by the whitespace around them, without the rule of three:
 opening pairs cannot be followed by [Unicode
-whitespace](../dialect.md#whitespace), closing pairs cannot be preceded by it,
-and punctuation affects whether a pair can open or close. Intraword highlights
-are allowed.
+whitespace](../dialect.md#whitespace) and closing pairs cannot be preceded by
+it. Punctuation next to a pair does not keep it from opening or closing (see
+[Delimiters next to punctuation](emphasis.md#delimiters-next-to-punctuation)).
+Intraword highlights are allowed.
 
 ```markdown
 a==b==c

@@ -122,19 +122,20 @@ impl List {
 
 fn flow_rule(index: usize) -> RuleId {
     match index {
-        0 => RuleId::CODE_INDENTED,
-        1 => RuleId::CALLOUT_HEADER,
-        2 => RuleId::FORMULA_FLOW,
-        3 => RuleId::RAW_FLOW,
-        4 => RuleId::HTML_FLOW,
-        5 => RuleId::HEADING_ATX,
-        6 => RuleId::HEADING_SETEXT,
-        7 => RuleId::THEMATIC_BREAK,
-        8 => RuleId::DIRECTIVE_LEAF,
-        9 => RuleId::COMMENT_FLOW,
-        10 => RuleId::BLOCK_IDENTIFIER,
-        11 => RuleId::DEFINITION_TERM,
-        12 => RuleId::TABLE,
+        0 => RuleId::FRONTMATTER,
+        1 => RuleId::CODE_INDENTED,
+        2 => RuleId::CALLOUT_HEADER,
+        3 => RuleId::FORMULA_FLOW,
+        4 => RuleId::RAW_FLOW,
+        5 => RuleId::HTML_FLOW,
+        6 => RuleId::HEADING_ATX,
+        7 => RuleId::HEADING_SETEXT,
+        8 => RuleId::THEMATIC_BREAK,
+        9 => RuleId::DIRECTIVE_LEAF,
+        10 => RuleId::COMMENT_FLOW,
+        11 => RuleId::BLOCK_IDENTIFIER,
+        12 => RuleId::DEFINITION_TERM,
+        13 => RuleId::TABLE,
         _ => RuleId::PARAGRAPH,
     }
 }
@@ -193,7 +194,7 @@ fn probe_custom_at_slot(tokenizer: &mut Tokenizer, slot: usize, ok: StateName) -
         };
         match func(&tokenizer.parse_state.bytes[..limit], start_idx) {
             Ok(matched) => {
-                tokenizer.parse_state.note_seen(matched.read_end);
+                tokenizer.note_seen(matched.read_end);
                 let end_idx = start_idx + matched.consumed;
                 if matched.consumed > 0 && end_idx <= limit {
                     tokenizer.enter(Name::CustomToken);
@@ -210,7 +211,7 @@ fn probe_custom_at_slot(tokenizer: &mut Tokenizer, slot: usize, ok: StateName) -
                 }
             }
             Err(horizon) => {
-                tokenizer.parse_state.note_seen(horizon);
+                tokenizer.note_seen(horizon);
             }
         }
     }

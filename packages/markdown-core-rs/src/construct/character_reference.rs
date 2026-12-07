@@ -114,6 +114,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///       ^
 /// ```
 fn open(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.opened();
     if let Some(b'#') = tokenizer.current {
         tokenizer.enter(Name::CharacterReferenceMarkerNumeric);
         tokenizer.consume();
@@ -202,7 +203,7 @@ fn value(tokenizer: &mut Tokenizer, marker: u8, size: usize) -> State {
         }
     }
 
-    State::Nok
+    tokenizer.stop()
 }
 
 /// Steps of this construct.

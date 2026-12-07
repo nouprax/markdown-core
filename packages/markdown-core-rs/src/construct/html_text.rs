@@ -53,10 +53,16 @@
 
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::space_or_tab;
-use crate::event::Name;
+use crate::event::{Event, Kind, Name, Point};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 use crate::util::constant::HTML_CDATA_PREFIX;
+
+/// The size of the `<!--` of a comment.
+const HTML_COMMENT_OPEN_SIZE: usize = 4;
+
+/// The size of the `-->` of a comment.
+const HTML_COMMENT_CLOSE_SIZE: usize = 3;
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Bytes(b"<");
@@ -72,6 +78,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
         tokenizer.enter(Name::HtmlText);
         tokenizer.enter(Name::HtmlTextData);
         tokenizer.consume();
+        tokenizer.opened();
         State::Next(StateName::HtmlText(Step::Open))
     } else {
         State::Nok
@@ -107,7 +114,7 @@ fn open(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::TagOpen))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -125,6 +132,9 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'-') => {
             tokenizer.consume();
+            // What is written of the opener of a comment is of it: when
+            // no comment forms, it is a marker that is text.
+            tokenizer.opened();
             State::Next(StateName::HtmlText(Step::CommentOpenInside))
         }
         // ASCII alphabetical.
@@ -136,7 +146,7 @@ fn declaration_open(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::CdataOpenInside { size: 0 }))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -150,9 +160,11 @@ fn comment_open_inside(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'-') => {
             tokenizer.consume();
+            // The opener of a comment is all of `<!--`.
+            tokenizer.opened();
             State::Next(StateName::HtmlText(Step::CommentEnd))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -164,7 +176,7 @@ fn comment_open_inside(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn comment(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => stopped(tokenizer, LexMode::HtmlComment),
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlText(Step::Comment)), State::Nok);
             State::Redo(StateName::HtmlText(Step::LineEndingBefore))
@@ -227,7 +239,7 @@ fn cdata_open_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
             }))
         }
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 
@@ -239,7 +251,7 @@ fn cdata_open_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn cdata(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => stopped(tokenizer, LexMode::Cdata),
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlText(Step::Cdata)), State::Nok);
             State::Redo(StateName::HtmlText(Step::LineEndingBefore))
@@ -316,7 +328,7 @@ fn declaration(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn instruction(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => stopped(tokenizer, LexMode::Instruction),
         Some(b'\n') => {
             tokenizer.attempt(
                 State::Next(StateName::HtmlText(Step::Instruction)),
@@ -361,7 +373,7 @@ fn tag_close_start(tokenizer: &mut Tokenizer) -> State {
             tokenizer.consume();
             State::Next(StateName::HtmlText(Step::TagClose))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -421,7 +433,7 @@ fn tag_open(tokenizer: &mut Tokenizer) -> State {
         Some(b'\t' | b'\n' | b' ' | b'/' | b'>') => {
             State::Redo(StateName::HtmlText(Step::TagOpenBetween))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -511,7 +523,7 @@ fn tag_open_attribute_name_after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn tag_open_attribute_value_before(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'<' | b'=' | b'>' | b'`') => State::Nok,
+        None | Some(b'<' | b'=' | b'>' | b'`') => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.attempt(
                 State::Next(StateName::HtmlText(Step::TagOpenAttributeValueBefore)),
@@ -549,7 +561,7 @@ fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer, marker: u8) -> Sta
         State::Next(StateName::HtmlText(Step::TagOpenAttributeValueQuotedAfter))
     } else {
         match tokenizer.current {
-            None => State::Nok,
+            None => tokenizer.stop(),
             Some(b'\n') => {
                 tokenizer.attempt(
                     State::Next(StateName::HtmlText(Step::TagOpenAttributeValueQuoted {
@@ -577,7 +589,7 @@ fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer, marker: u8) -> Sta
 /// ```
 fn tag_open_attribute_value_unquoted(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'"' | b'\'' | b'<' | b'=' | b'`') => State::Nok,
+        None | Some(b'"' | b'\'' | b'<' | b'=' | b'`') => tokenizer.stop(),
         // `/` may be in an unquoted value (CommonMark 6.6).
         Some(b'\t' | b'\n' | b' ' | b'>') => State::Redo(StateName::HtmlText(Step::TagOpenBetween)),
         Some(_) => {
@@ -599,7 +611,7 @@ fn tag_open_attribute_value_quoted_after(tokenizer: &mut Tokenizer) -> State {
         Some(b'\t' | b'\n' | b' ' | b'/' | b'>') => {
             State::Redo(StateName::HtmlText(Step::TagOpenBetween))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -614,11 +626,145 @@ fn end(tokenizer: &mut Tokenizer) -> State {
         Some(b'>') => {
             tokenizer.consume();
             tokenizer.exit(Name::HtmlTextData);
+            sequences(tokenizer, true);
             tokenizer.exit(Name::HtmlText);
             State::Ok
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
+}
+
+/// The text ended in HTML that its closer alone ends, which is read in
+/// `mode`: it goes on in the text after, or waits for its closer.
+fn stopped(tokenizer: &mut Tokenizer, mode: LexMode) -> State {
+    if !tokenizer.share(Name::HtmlText, mode) {
+        return tokenizer.exhaust_in(match mode {
+            LexMode::HtmlComment => SpanEnds::CLOSE_COMMENT,
+            LexMode::Cdata => SpanEnds::CLOSE_CDATA,
+            _ => SpanEnds::CLOSE_INSTRUCTION,
+        });
+    }
+    // Data that the end of the text stopped before its first byte is none.
+    let bare = tokenizer.events.last().is_some_and(|event| {
+        event.kind == Kind::Enter && event.point.index == tokenizer.point.index
+    });
+    if bare {
+        tokenizer.events.pop();
+        tokenizer.stack.pop();
+    } else {
+        tokenizer.exit(Name::HtmlTextData);
+    }
+    sequences(tokenizer, false);
+    tokenizer.exit(Name::HtmlText);
+    State::Ok
+}
+
+/// At the start of text that HTML from the text before goes on in, which
+/// is read in `mode`.
+///
+/// ```markdown
+/// > | b--> c
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, mode: LexMode) -> State {
+    let step = match mode {
+        LexMode::HtmlComment => Step::Comment,
+        LexMode::Cdata => Step::Cdata,
+        _ => Step::Instruction,
+    };
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::HtmlText);
+    tokenizer.attempt(State::Next(StateName::HtmlText(step)), State::Nok);
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::HtmlText(Step::LineEndingAfterPrefix))
+    } else {
+        State::Redo(StateName::HtmlText(Step::LineEndingAfter))
+    }
+}
+
+/// The `<!--` and the `-->` (the `>` or `->` of an empty one) of the HTML
+/// that is open, when it is a comment, are its sequences, and what is
+/// between them its data, in each dialect: where comments are no feature
+/// the node is HTML that holds them, and they are what was typed to open
+/// and close it all the same. `ended` tells that its closer is right
+/// before here: else it goes on in the text after. One that goes on from
+/// the text before has no opener here.
+fn sequences(tokenizer: &mut Tokenizer, ended: bool) {
+    let bytes = tokenizer.parse_state.bytes;
+    let mut first = tokenizer.events.len();
+    while tokenizer.events[first - 1].name != Name::HtmlText {
+        first -= 1;
+    }
+    let start = tokenizer.events[first - 1].point.index;
+    let end = tokenizer.point.index;
+    let lead = tokenizer.shares.0 == Some(start);
+    let opens = !lead && bytes[start..end].starts_with(b"<!--");
+    if !(opens || lead && tokenizer.lex.0 == LexMode::HtmlComment) {
+        return;
+    }
+    let open = if opens {
+        start + HTML_COMMENT_OPEN_SIZE
+    } else {
+        start
+    };
+    let close = if ended {
+        open.max(end - HTML_COMMENT_CLOSE_SIZE)
+    } else {
+        end
+    };
+    let part = |name: Name, from: &Point, to: &Point| {
+        [
+            Event {
+                kind: Kind::Enter,
+                name,
+                point: from.clone(),
+                link: None,
+            },
+            Event {
+                kind: Kind::Exit,
+                name,
+                point: to.clone(),
+                link: None,
+            },
+        ]
+    };
+    let mut events = Vec::with_capacity(tokenizer.events.len() - first + 4);
+    for pair in tokenizer.events[first..].chunks_exact(2) {
+        let (enter, exit) = (&pair[0].point, &pair[1].point);
+        if pair[0].name != Name::HtmlTextData {
+            events.extend(pair.iter().cloned());
+            continue;
+        }
+        // The opener is at the start of the first data, and the closer at
+        // the end of the last.
+        let from = enter.index.max(open).min(exit.index);
+        let to = exit.index.min(close).max(from);
+        let shift = |point: &Point, index: usize| {
+            if point.index < index {
+                point.shift_to(bytes, index)
+            } else {
+                point.clone()
+            }
+        };
+        let opened = shift(enter, from);
+        let closes = if to < exit.index {
+            shift(&opened, to)
+        } else {
+            exit.clone()
+        };
+        if enter.index < from {
+            events.extend(part(Name::HtmlCommentSequence, enter, &opened));
+        }
+        if from < to {
+            events.extend(part(Name::HtmlTextData, &opened, &closes));
+        }
+        if to < exit.index {
+            events.extend(part(Name::HtmlCommentSequence, &closes, exit));
+        }
+    }
+    tokenizer.events.truncate(first);
+    tokenizer.events.extend(events);
 }
 
 /// At eol.
@@ -685,6 +831,7 @@ fn line_ending_after_prefix(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume { mode: LexMode },
     Open,
     DeclarationOpen,
     TagCloseStart,
@@ -725,6 +872,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume { mode } => resume(tokenizer, mode),
         Step::Open => open(tokenizer),
         Step::DeclarationOpen => declaration_open(tokenizer),
         Step::TagCloseStart => tag_close_start(tokenizer),

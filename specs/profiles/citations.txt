@@ -1,0 +1,230 @@
+# Citations
+
+Citations.
+
+Each input is read four times, in this turn (see `README.md`):
+
+- `core`
+- `core -Citations`
+- `commonmark +Citations`
+- `commonmark`
+
+A group, and a citation in the text.
+
+```````````````````````````````` example core
+[@doe2020] and @smith say
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=4
+    ├── Cite scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:9 anchor=null attributes={} referent=bib(key="doe2020",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:11..1:15 anchor=null attributes={} literal=" and " children=0
+    ├── Cite scope=1:16..1:21 anchor=null attributes={} children=1
+    │   └── Citation scope=1:16..1:21 anchor=null attributes={} referent=bib(key="smith",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:22..1:25 anchor=null attributes={} literal=" say" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Citations
+[@doe2020] and @smith say
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:25 anchor=null attributes={} literal="[@doe2020] and @smith say" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Citations
+[@doe2020] and @smith say
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=4
+    ├── Cite scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Citation scope=1:2..1:9 anchor=null attributes={} referent=bib(key="doe2020",mode=normal) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    ├── Text scope=1:11..1:15 anchor=null attributes={} literal=" and " children=0
+    ├── Cite scope=1:16..1:21 anchor=null attributes={} children=1
+    │   └── Citation scope=1:16..1:21 anchor=null attributes={} referent=bib(key="smith",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=0
+    └── Text scope=1:22..1:25 anchor=null attributes={} literal=" say" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[@doe2020] and @smith say
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:25 anchor=null attributes={} literal="[@doe2020] and @smith say" children=0
+````````````````````````````````
+
+Two keys, and a locator.
+
+```````````````````````````````` example core
+[@a; @b, p. 3]
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:14 anchor=null attributes={} children=2
+        ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        └── Citation scope=1:6..1:13 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:8..1:13 anchor=null attributes={} literal=", p. 3" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Citations
+[@a; @b, p. 3]
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="[@a; @b, p. 3]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Citations
+[@a; @b, p. 3]
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:14 anchor=null attributes={} children=2
+        ├── Citation scope=1:2..1:3 anchor=null attributes={} referent=bib(key="a",mode=normal) children=0
+        │   ├── CitationPrefix children=0
+        │   └── CitationSuffix children=0
+        └── Citation scope=1:6..1:13 anchor=null attributes={} referent=bib(key="b",mode=normal) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=1
+                └── Text scope=1:8..1:13 anchor=null attributes={} literal=", p. 3" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[@a; @b, p. 3]
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="[@a; @b, p. 3]" children=0
+````````````````````````````````
+
+A citation in the text with a locator after it.
+
+```````````````````````````````` example core
+@doe2020 [p. 5] says
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=2
+    ├── Cite scope=1:1..1:15 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:14 anchor=null attributes={} referent=bib(key="doe2020",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:11..1:14 anchor=null attributes={} literal="p. 5" children=0
+    └── Text scope=1:16..1:20 anchor=null attributes={} literal=" says" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Citations
+@doe2020 [p. 5] says
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="@doe2020 [p. 5] says" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Citations
+@doe2020 [p. 5] says
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=2
+    ├── Cite scope=1:1..1:15 anchor=null attributes={} children=1
+    │   └── Citation scope=1:1..1:14 anchor=null attributes={} referent=bib(key="doe2020",mode=authorInText) children=0
+    │       ├── CitationPrefix children=0
+    │       └── CitationSuffix children=1
+    │           └── Text scope=1:11..1:14 anchor=null attributes={} literal="p. 5" children=0
+    └── Text scope=1:16..1:20 anchor=null attributes={} literal=" says" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+@doe2020 [p. 5] says
+.
+Document scope=1:1..1:20 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:20 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:20 anchor=null attributes={} literal="@doe2020 [p. 5] says" children=0
+````````````````````````````````
+
+The author left out.
+
+```````````````````````````````` example core
+[-@a]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:5 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:4 anchor=null attributes={} referent=bib(key="a",mode=suppressAuthor) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Citations
+[-@a]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:5 anchor=null attributes={} literal="[-@a]" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Citations
+[-@a]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Cite scope=1:1..1:5 anchor=null attributes={} children=1
+        └── Citation scope=1:2..1:4 anchor=null attributes={} referent=bib(key="a",mode=suppressAuthor) children=0
+            ├── CitationPrefix children=0
+            └── CitationSuffix children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+[-@a]
+.
+Document scope=1:1..1:5 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:5 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:5 anchor=null attributes={} literal="[-@a]" children=0
+````````````````````````````````
+
+An e-mail address is no citation.
+
+```````````````````````````````` example core
+me@example.com
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:14 anchor=null attributes={} dest=url("mailto:me@example.com") title=null children=1
+        └── Text scope=1:1..1:14 anchor=null attributes={} literal="me@example.com" children=0
+````````````````````````````````
+
+```````````````````````````````` example core -Citations
+me@example.com
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Link scope=1:1..1:14 anchor=null attributes={} dest=url("mailto:me@example.com") title=null children=1
+        └── Text scope=1:1..1:14 anchor=null attributes={} literal="me@example.com" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark +Citations
+me@example.com
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="me@example.com" children=0
+````````````````````````````````
+
+```````````````````````````````` example commonmark
+me@example.com
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=1
+    └── Text scope=1:1..1:14 anchor=null attributes={} literal="me@example.com" children=0
+````````````````````````````````

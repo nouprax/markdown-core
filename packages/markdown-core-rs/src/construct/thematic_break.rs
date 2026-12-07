@@ -60,7 +60,7 @@ use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Miss, Tokenizer};
 use crate::util::constant::{TAB_SIZE, THEMATIC_BREAK_MARKER_COUNT_MIN};
 
 /// Bytes this construct can start at.
@@ -127,7 +127,13 @@ fn at_break(tokenizer: &mut Tokenizer, marker: u8, size: usize) -> State {
             State::Nok
         }
     } else {
-        tokenizer.barren(key(marker));
+        // A byte that is no marker refused the break, here.
+        tokenizer.barren(
+            key(marker),
+            Miss::Refused {
+                at: tokenizer.point.index,
+            },
+        );
         State::Nok
     }
 }

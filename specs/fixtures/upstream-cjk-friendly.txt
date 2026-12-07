@@ -1,0 +1,1497 @@
+# CJK-friendly specification test inputs
+
+Test inputs of the CJK-friendly specification
+([`tats-u/markdown-cjk-friendly`](https://github.com/tats-u/markdown-cjk-friendly),
+branch `main` as fetched on 2026-12-03, version 3.0.0 of its packages; MIT,
+Copyright (c) 2024 Tatsunori Uchino, and authors and contributors of original
+packages): each paragraph of the `testcases` files named below, copied
+verbatim, one example per paragraph. The expected output of that
+specification is kept as test snapshots that are not copied here, so each
+expected dump is the dialect's reading, reviewed against the specification's
+rule: a delimiter run next to a CJK character opens and closes whatever
+punctuation is beside it. Under `LooseFlanks`
+(`docs/specs/dialect/emphasis.md`, "Delimiters next to punctuation") every
+run in these inputs pairs.
+
+The specification relaxes the punctuation clause only beside a CJK
+character; `LooseFlanks` drops the clause. The examples of `non-bmp.md` and
+`pseudo-emoji.md` have no CJK character beside the run and stay literal
+under that specification; they pair here, and their notes say so. No input
+here uses `_`: the underscore word rule is CommonMark's.
+
+## `testcases/strong.md`
+
+`testcases/strong.md`, paragraph 1.
+
+```````````````````````````````` example
+これは**私のやりたかったこと。**だからするの。
+.
+Document scope=1:1..1:67 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:67 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="これは" children=0
+    ├── Strong scope=1:10..1:46 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:44 anchor=null attributes={} literal="私のやりたかったこと。" children=0
+    └── Text scope=1:47..1:67 anchor=null attributes={} literal="だからするの。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 2.
+
+```````````````````````````````` example
+**[製品ほげ](./product-foo)**と**[製品ふが](./product-bar)**をお試しください
+.
+Document scope=1:1..1:93 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:93 anchor=null attributes={} children=4
+    ├── Strong scope=1:1..1:33 anchor=null attributes={} children=1
+    │   └── Link scope=1:3..1:31 anchor=null attributes={} dest=url("./product-foo") title=null children=1
+    │       └── Text scope=1:4..1:15 anchor=null attributes={} literal="製品ほげ" children=0
+    ├── Text scope=1:34..1:36 anchor=null attributes={} literal="と" children=0
+    ├── Strong scope=1:37..1:69 anchor=null attributes={} children=1
+    │   └── Link scope=1:39..1:67 anchor=null attributes={} dest=url("./product-bar") title=null children=1
+    │       └── Text scope=1:40..1:51 anchor=null attributes={} literal="製品ふが" children=0
+    └── Text scope=1:70..1:93 anchor=null attributes={} literal="をお試しください" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 3.
+
+```````````````````````````````` example
+単語と**[単語と](word-and)**単語
+.
+Document scope=1:1..1:40 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:40 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="単語と" children=0
+    ├── Strong scope=1:10..1:34 anchor=null attributes={} children=1
+    │   └── Link scope=1:12..1:32 anchor=null attributes={} dest=url("word-and") title=null children=1
+    │       └── Text scope=1:13..1:21 anchor=null attributes={} literal="単語と" children=0
+    └── Text scope=1:35..1:40 anchor=null attributes={} literal="単語" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 4.
+
+```````````````````````````````` example
+**これは太字になりません。**ご注意ください。
+.
+Document scope=1:1..1:64 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:64 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:40 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:38 anchor=null attributes={} literal="これは太字になりません。" children=0
+    └── Text scope=1:41..1:64 anchor=null attributes={} literal="ご注意ください。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 5.
+
+```````````````````````````````` example
+カッコに注意**（太字にならない）**文が続く場合に要警戒。
+.
+Document scope=1:1..1:82 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:82 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:18 anchor=null attributes={} literal="カッコに注意" children=0
+    ├── Strong scope=1:19..1:49 anchor=null attributes={} children=1
+    │   └── Text scope=1:21..1:47 anchor=null attributes={} literal="（太字にならない）" children=0
+    └── Text scope=1:50..1:82 anchor=null attributes={} literal="文が続く場合に要警戒。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 6.
+
+```````````````````````````````` example
+**[リンク](https://example.com)**も注意。（画像も同様）
+.
+Document scope=1:1..1:69 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:69 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:36 anchor=null attributes={} children=1
+    │   └── Link scope=1:3..1:34 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │       └── Text scope=1:4..1:12 anchor=null attributes={} literal="リンク" children=0
+    └── Text scope=1:37..1:69 anchor=null attributes={} literal="も注意。（画像も同様）" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 7.
+
+```````````````````````````````` example
+先頭の**\`コード\`も注意。**
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="先頭の" children=0
+    └── Strong scope=1:10..1:38 anchor=null attributes={} children=1
+        └── Text scope=1:12..1:36 anchor=null attributes={} literal="`コード`も注意。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 8.
+
+```````````````````````````````` example
+**末尾の\`コード\`**も注意。
+.
+Document scope=1:1..1:38 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:38 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:26 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:24 anchor=null attributes={} literal="末尾の`コード`" children=0
+    └── Text scope=1:27..1:38 anchor=null attributes={} literal="も注意。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 9.
+
+```````````````````````````````` example
+税込**¥10,000**で入手できます。
+.
+Document scope=1:1..1:42 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:42 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="税込" children=0
+    ├── Strong scope=1:7..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:16 anchor=null attributes={} literal="¥10,000" children=0
+    └── Text scope=1:19..1:42 anchor=null attributes={} literal="で入手できます。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 10.
+
+```````````````````````````````` example
+正解は**④**です。
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="正解は" children=0
+    ├── Strong scope=1:10..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:14 anchor=null attributes={} literal="④" children=0
+    └── Text scope=1:17..1:25 anchor=null attributes={} literal="です。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 11.
+
+```````````````````````````````` example
+太郎は**「こんにちわ」**といった
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:34 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:32 anchor=null attributes={} literal="「こんにちわ」" children=0
+    └── Text scope=1:35..1:46 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 12.
+
+```````````````````````````````` example
+太郎は**"こんにちわ"**といった
+.
+Document scope=1:1..1:42 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:42 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:30 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:28 anchor=null attributes={} literal="\"こんにちわ\"" children=0
+    └── Text scope=1:31..1:42 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 13.
+
+```````````````````````````````` example
+太郎は**こんにちわ**といった
+.
+Document scope=1:1..1:40 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:40 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:28 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:26 anchor=null attributes={} literal="こんにちわ" children=0
+    └── Text scope=1:29..1:40 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 14.
+
+```````````````````````````````` example
+太郎は**「Hello」**といった
+.
+Document scope=1:1..1:36 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:36 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:24 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:22 anchor=null attributes={} literal="「Hello」" children=0
+    └── Text scope=1:25..1:36 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 15.
+
+```````````````````````````````` example
+太郎は**"Hello"**といった
+.
+Document scope=1:1..1:32 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:32 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:20 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:18 anchor=null attributes={} literal="\"Hello\"" children=0
+    └── Text scope=1:21..1:32 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 16.
+
+```````````````````````````````` example
+太郎は**Hello**といった
+.
+Document scope=1:1..1:30 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:30 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:16 anchor=null attributes={} literal="Hello" children=0
+    └── Text scope=1:19..1:30 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 17.
+
+```````````````````````````````` example
+太郎は**「Oh my god」**といった
+.
+Document scope=1:1..1:40 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:40 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:28 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:26 anchor=null attributes={} literal="「Oh my god」" children=0
+    └── Text scope=1:29..1:40 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 18.
+
+```````````````````````````````` example
+太郎は**"Oh my god"**といった
+.
+Document scope=1:1..1:36 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:36 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:24 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:22 anchor=null attributes={} literal="\"Oh my god\"" children=0
+    └── Text scope=1:25..1:36 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 19.
+
+```````````````````````````````` example
+太郎は**Oh my god**といった
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:20 anchor=null attributes={} literal="Oh my god" children=0
+    └── Text scope=1:23..1:34 anchor=null attributes={} literal="といった" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 20.
+
+```````````````````````````````` example
+**C#**や**F#**は**「.NET」**というプラットフォーム上で動作します。
+.
+Document scope=1:1..1:89 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:89 anchor=null attributes={} children=6
+    ├── Strong scope=1:1..1:6 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:4 anchor=null attributes={} literal="C#" children=0
+    ├── Text scope=1:7..1:9 anchor=null attributes={} literal="や" children=0
+    ├── Strong scope=1:10..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:13 anchor=null attributes={} literal="F#" children=0
+    ├── Text scope=1:16..1:18 anchor=null attributes={} literal="は" children=0
+    ├── Strong scope=1:19..1:32 anchor=null attributes={} children=1
+    │   └── Text scope=1:21..1:30 anchor=null attributes={} literal="「.NET」" children=0
+    └── Text scope=1:33..1:89 anchor=null attributes={} literal="というプラットフォーム上で動作します。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 21.
+
+```````````````````````````````` example
+IDが**001号**になります。
+.
+Document scope=1:1..1:33 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:33 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="IDが" children=0
+    ├── Strong scope=1:6..1:15 anchor=null attributes={} children=1
+    │   └── Text scope=1:8..1:13 anchor=null attributes={} literal="001号" children=0
+    └── Text scope=1:16..1:33 anchor=null attributes={} literal="になります。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 22.
+
+```````````````````````````````` example
+IDが**００１号**になります。
+.
+Document scope=1:1..1:39 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:39 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:5 anchor=null attributes={} literal="IDが" children=0
+    ├── Strong scope=1:6..1:21 anchor=null attributes={} children=1
+    │   └── Text scope=1:8..1:19 anchor=null attributes={} literal="００１号" children=0
+    └── Text scope=1:22..1:39 anchor=null attributes={} literal="になります。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 23.
+
+```````````````````````````````` example
+Go**「初心者」**を対象とした記事です。
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:2 anchor=null attributes={} literal="Go" children=0
+    ├── Strong scope=1:3..1:21 anchor=null attributes={} children=1
+    │   └── Text scope=1:5..1:19 anchor=null attributes={} literal="「初心者」" children=0
+    └── Text scope=1:22..1:54 anchor=null attributes={} literal="を対象とした記事です。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 24.
+
+```````````````````````````````` example
+**[リンク](https://example.com)**も注意。
+.
+Document scope=1:1..1:48 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:48 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:36 anchor=null attributes={} children=1
+    │   └── Link scope=1:3..1:34 anchor=null attributes={} dest=url("https://example.com") title=null children=1
+    │       └── Text scope=1:4..1:12 anchor=null attributes={} literal="リンク" children=0
+    └── Text scope=1:37..1:48 anchor=null attributes={} literal="も注意。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 25.
+
+```````````````````````````````` example
+**⻲田太郎**と申します
+.
+Document scope=1:1..1:31 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:31 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:14 anchor=null attributes={} literal="⻲田太郎" children=0
+    └── Text scope=1:17..1:31 anchor=null attributes={} literal="と申します" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 26.
+
+```````````````````````````````` example
+・**㋐**:選択肢１つ目
+.
+Document scope=1:1..1:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:29 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="・" children=0
+    ├── Strong scope=1:4..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:6..1:8 anchor=null attributes={} literal="㋐" children=0
+    └── Text scope=1:11..1:29 anchor=null attributes={} literal=":選択肢１つ目" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 27.
+
+```````````````````````````````` example
+**真，**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真，" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 28.
+
+```````````````````````````````` example
+**真。**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真。" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 29.
+
+```````````````````````````````` example
+**真、**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真、" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 30.
+
+```````````````````````````````` example
+**真；**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真；" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 31.
+
+```````````````````````````````` example
+**真：**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真：" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 32.
+
+```````````````````````````````` example
+**真？**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真？" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 33.
+
+```````````````````````````````` example
+**真！**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真！" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 34.
+
+```````````````````````````````` example
+**真“**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真“" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 35.
+
+```````````````````````````````` example
+**真”**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真”" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 36.
+
+```````````````````````````````` example
+**真‘**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真‘" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 37.
+
+```````````````````````````````` example
+**真’**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真’" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 38.
+
+```````````````````````````````` example
+**真（**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真（" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 39.
+
+```````````````````````````````` example
+真**（她**
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="真" children=0
+    └── Strong scope=1:4..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:11 anchor=null attributes={} literal="（她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 40.
+
+```````````````````````````````` example
+**真）**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真）" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 41.
+
+```````````````````````````````` example
+**真【**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真【" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 42.
+
+```````````````````````````````` example
+真**【她**
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="真" children=0
+    └── Strong scope=1:4..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:11 anchor=null attributes={} literal="【她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 43.
+
+```````````````````````````````` example
+**真】**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真】" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 44.
+
+```````````````````````````````` example
+**真《**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真《" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 45.
+
+```````````````````````````````` example
+真**《她**
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="真" children=0
+    └── Strong scope=1:4..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:11 anchor=null attributes={} literal="《她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 46.
+
+```````````````````````````````` example
+**真》**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真》" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 47.
+
+```````````````````````````````` example
+**真—**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真—" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 48.
+
+```````````````````````````````` example
+**真～**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真～" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 49.
+
+```````````````````````````````` example
+**真…**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真…" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 50.
+
+```````````````````````````````` example
+**真·**她
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:7 anchor=null attributes={} literal="真·" children=0
+    └── Text scope=1:10..1:12 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 51.
+
+```````````````````````````````` example
+**真〃**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真〃" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 52.
+
+```````````````````````````````` example
+**真-**她
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:6 anchor=null attributes={} literal="真-" children=0
+    └── Text scope=1:9..1:11 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 53.
+
+```````````````````````````````` example
+**真々**她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真々" children=0
+    └── Text scope=1:11..1:13 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 54.
+
+```````````````````````````````` example
+**真**她
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:7 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="真" children=0
+    └── Text scope=1:8..1:10 anchor=null attributes={} literal="她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 55.
+
+```````````````````````````````` example
+**真，** 她
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真，" children=0
+    └── Text scope=1:11..1:14 anchor=null attributes={} literal=" 她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 56.
+
+```````````````````````````````` example
+**真**，她
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:7 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="真" children=0
+    └── Text scope=1:8..1:13 anchor=null attributes={} literal="，她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 57.
+
+```````````````````````````````` example
+**真，**&ZeroWidthSpace;她
+.
+Document scope=1:1..1:29 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:29 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:8 anchor=null attributes={} literal="真，" children=0
+    └── Text scope=1:11..1:29 anchor=null attributes={} literal="​她" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 58.
+
+```````````````````````````````` example
+私は**⻲田太郎**と申します
+.
+Document scope=1:1..1:37 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:37 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="私は" children=0
+    ├── Strong scope=1:7..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:20 anchor=null attributes={} literal="⻲田太郎" children=0
+    └── Text scope=1:23..1:37 anchor=null attributes={} literal="と申します" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 59.
+
+```````````````````````````````` example
+選択肢**㋐**: 1つ目の選択肢
+.
+Document scope=1:1..1:37 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:37 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="選択肢" children=0
+    ├── Strong scope=1:10..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:14 anchor=null attributes={} literal="㋐" children=0
+    └── Text scope=1:17..1:37 anchor=null attributes={} literal=": 1つ目の選択肢" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 60.
+
+```````````````````````````````` example
+**さようなら︙**と太郎はいった。
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:20 anchor=null attributes={} literal="さようなら︙" children=0
+    └── Text scope=1:23..1:46 anchor=null attributes={} literal="と太郎はいった。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 61.
+
+```````````````````````````````` example
+.NET**（.NET Frameworkは不可）**では、
+.
+Document scope=1:1..1:46 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:46 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal=".NET" children=0
+    ├── Strong scope=1:5..1:37 anchor=null attributes={} children=1
+    │   └── Text scope=1:7..1:35 anchor=null attributes={} literal="（.NET Frameworkは不可）" children=0
+    └── Text scope=1:38..1:46 anchor=null attributes={} literal="では、" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 62.
+
+```````````````````````````````` example
+「禰󠄀」の偏は示ではなく**礻**です。
+.
+Document scope=1:1..1:53 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:53 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:37 anchor=null attributes={} literal="「禰󠄀」の偏は示ではなく" children=0
+    ├── Strong scope=1:38..1:44 anchor=null attributes={} children=1
+    │   └── Text scope=1:40..1:42 anchor=null attributes={} literal="礻" children=0
+    └── Text scope=1:45..1:53 anchor=null attributes={} literal="です。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 63.
+
+```````````````````````````````` example
+Git**（注：不是GitHub）**
+.
+Document scope=1:1..1:31 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:31 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="Git" children=0
+    └── Strong scope=1:4..1:31 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:29 anchor=null attributes={} literal="（注：不是GitHub）" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 64.
+
+```````````````````````````````` example
+太郎は**「こんにちわ」**といった。
+.
+Document scope=1:1..1:49 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:49 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="太郎は" children=0
+    ├── Strong scope=1:10..1:34 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:32 anchor=null attributes={} literal="「こんにちわ」" children=0
+    └── Text scope=1:35..1:49 anchor=null attributes={} literal="といった。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 65.
+
+```````````````````````````````` example
+𰻞𰻞**（ビャンビャン）**麺
+.
+Document scope=1:1..1:39 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:39 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:8 anchor=null attributes={} literal="𰻞𰻞" children=0
+    ├── Strong scope=1:9..1:36 anchor=null attributes={} children=1
+    │   └── Text scope=1:11..1:34 anchor=null attributes={} literal="（ビャンビャン）" children=0
+    └── Text scope=1:37..1:39 anchor=null attributes={} literal="麺" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 66.
+
+```````````````````````````````` example
+𰻞𰻞**(ビャンビャン)**麺
+.
+Document scope=1:1..1:35 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:35 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:8 anchor=null attributes={} literal="𰻞𰻞" children=0
+    ├── Strong scope=1:9..1:32 anchor=null attributes={} children=1
+    │   └── Text scope=1:11..1:30 anchor=null attributes={} literal="(ビャンビャン)" children=0
+    └── Text scope=1:33..1:35 anchor=null attributes={} literal="麺" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 67.
+
+```````````````````````````````` example
+ハイパーテキストコーヒーポット制御プロトコル**(HTCPCP)**
+.
+Document scope=1:1..1:78 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:78 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:66 anchor=null attributes={} literal="ハイパーテキストコーヒーポット制御プロトコル" children=0
+    └── Strong scope=1:67..1:78 anchor=null attributes={} children=1
+        └── Text scope=1:69..1:76 anchor=null attributes={} literal="(HTCPCP)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 68.
+
+```````````````````````````````` example
+﨑**(崎)**
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="﨑" children=0
+    └── Strong scope=1:4..1:12 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:10 anchor=null attributes={} literal="(崎)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 69.
+
+```````````````````````````````` example
+国際規格**[ECMA-262](https://tc39.es/ecma262/)**
+.
+Document scope=1:1..1:52 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:52 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:12 anchor=null attributes={} literal="国際規格" children=0
+    └── Strong scope=1:13..1:52 anchor=null attributes={} children=1
+        └── Link scope=1:15..1:50 anchor=null attributes={} dest=url("https://tc39.es/ecma262/") title=null children=1
+            └── Text scope=1:16..1:23 anchor=null attributes={} literal="ECMA-262" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 70.
+
+```````````````````````````````` example
+㐧**(第の俗字)**
+.
+Document scope=1:1..1:21 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:21 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="㐧" children=0
+    └── Strong scope=1:4..1:21 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:19 anchor=null attributes={} literal="(第の俗字)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 71.
+
+```````````````````````````````` example
+𠮟**(こちらが正式表記)**
+.
+Document scope=1:1..1:34 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:34 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𠮟" children=0
+    └── Strong scope=1:5..1:34 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:32 anchor=null attributes={} literal="(こちらが正式表記)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 72.
+
+```````````````````````````````` example
+𪜈**(トモの合略仮名)**
+.
+Document scope=1:1..1:31 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:31 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𪜈" children=0
+    └── Strong scope=1:5..1:31 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:29 anchor=null attributes={} literal="(トモの合略仮名)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 73.
+
+```````````````````````````````` example
+𫠉**(馬の俗字)**
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𫠉" children=0
+    └── Strong scope=1:5..1:22 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:20 anchor=null attributes={} literal="(馬の俗字)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 74.
+
+```````````````````````````````` example
+谺𬤲**(こだま)**石神社
+.
+Document scope=1:1..1:31 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:31 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="谺𬤲" children=0
+    ├── Strong scope=1:8..1:22 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:20 anchor=null attributes={} literal="(こだま)" children=0
+    └── Text scope=1:23..1:31 anchor=null attributes={} literal="石神社" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 75.
+
+```````````````````````````````` example
+石𮧟**(いしただら)**
+.
+Document scope=1:1..1:28 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:28 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="石𮧟" children=0
+    └── Strong scope=1:8..1:28 anchor=null attributes={} children=1
+        └── Text scope=1:10..1:26 anchor=null attributes={} literal="(いしただら)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 76.
+
+```````````````````````````````` example
+**推荐几个框架：**React、Vue等前端框架。
+.
+Document scope=1:1..1:54 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:54 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:25 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:23 anchor=null attributes={} literal="推荐几个框架：" children=0
+    └── Text scope=1:26..1:54 anchor=null attributes={} literal="React、Vue等前端框架。" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 77.
+
+```````````````````````````````` example
+葛󠄀**(こちらが正式表記)**城市
+.
+Document scope=1:1..1:43 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:43 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="葛󠄀" children=0
+    ├── Strong scope=1:8..1:37 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:35 anchor=null attributes={} literal="(こちらが正式表記)" children=0
+    └── Text scope=1:38..1:43 anchor=null attributes={} literal="城市" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 78.
+
+```````````````````````````````` example
+禰󠄀**(こちらが正式表記)**豆子
+.
+Document scope=1:1..1:43 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:43 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="禰󠄀" children=0
+    ├── Strong scope=1:8..1:37 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:35 anchor=null attributes={} literal="(こちらが正式表記)" children=0
+    └── Text scope=1:38..1:43 anchor=null attributes={} literal="豆子" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 79.
+
+```````````````````````````````` example
+𱟛**(U+317DB)**
+.
+Document scope=1:1..1:17 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:17 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𱟛" children=0
+    └── Strong scope=1:5..1:17 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:15 anchor=null attributes={} literal="(U+317DB)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 80.
+
+```````````````````````````````` example
+阿寒湖アイヌシアターイコㇿ**(Akanko Ainu Theater Ikor)**
+.
+Document scope=1:1..1:69 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:69 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:39 anchor=null attributes={} literal="阿寒湖アイヌシアターイコㇿ" children=0
+    └── Strong scope=1:40..1:69 anchor=null attributes={} children=1
+        └── Text scope=1:42..1:67 anchor=null attributes={} literal="(Akanko Ainu Theater Ikor)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 81.
+
+```````````````````````````````` example
+あ𛀙**(か)**よろし
+.
+Document scope=1:1..1:25 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:25 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="あ𛀙" children=0
+    ├── Strong scope=1:8..1:16 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:14 anchor=null attributes={} literal="(か)" children=0
+    └── Text scope=1:17..1:25 anchor=null attributes={} literal="よろし" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 82.
+
+```````````````````````````````` example
+𮹝**(simplified form of 龘 in China)**
+.
+Document scope=1:1..1:41 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:41 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𮹝" children=0
+    └── Strong scope=1:5..1:41 anchor=null attributes={} children=1
+        └── Text scope=1:7..1:39 anchor=null attributes={} literal="(simplified form of 龘 in China)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 83.
+
+```````````````````````````````` example
+大塚︀**(U+585A U+FE00)** 大塚**(U+FA10)**
+.
+Document scope=1:1..1:47 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:47 anchor=null attributes={} children=4
+    ├── Text scope=1:1..1:9 anchor=null attributes={} literal="大塚︀" children=0
+    ├── Strong scope=1:10..1:28 anchor=null attributes={} children=1
+    │   └── Text scope=1:12..1:26 anchor=null attributes={} literal="(U+585A U+FE00)" children=0
+    ├── Text scope=1:29..1:35 anchor=null attributes={} literal=" 大塚" children=0
+    └── Strong scope=1:36..1:47 anchor=null attributes={} children=1
+        └── Text scope=1:38..1:45 anchor=null attributes={} literal="(U+FA10)" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 84.
+
+```````````````````````````````` example
+〽︎**(庵点)**は、
+.
+Document scope=1:1..1:24 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:24 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="〽︎" children=0
+    ├── Strong scope=1:7..1:18 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:16 anchor=null attributes={} literal="(庵点)" children=0
+    └── Text scope=1:19..1:24 anchor=null attributes={} literal="は、" children=0
+````````````````````````````````
+
+`testcases/strong.md`, paragraph 85.
+
+```````````````````````````````` example
+**“︁Git”︁**Hub
+.
+Document scope=1:1..1:22 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:22 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:19 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:17 anchor=null attributes={} literal="“︁Git”︁" children=0
+    └── Text scope=1:20..1:22 anchor=null attributes={} literal="Hub" children=0
+````````````````````````````````
+
+## `testcases/korean.md`
+
+`testcases/korean.md`, paragraph 1.
+
+```````````````````````````````` example
+**이 [링크](https://example.kr/)**만을 강조하고 싶다.
+.
+Document scope=1:1..1:64 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:64 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:37 anchor=null attributes={} children=2
+    │   ├── Text scope=1:3..1:6 anchor=null attributes={} literal="이 " children=0
+    │   └── Link scope=1:7..1:35 anchor=null attributes={} dest=url("https://example.kr/") title=null children=1
+    │       └── Text scope=1:8..1:13 anchor=null attributes={} literal="링크" children=0
+    └── Text scope=1:38..1:64 anchor=null attributes={} literal="만을 강조하고 싶다." children=0
+````````````````````````````````
+
+`testcases/korean.md`, paragraph 2.
+
+```````````````````````````````` example
+**스크립트(script)**라고
+.
+Document scope=1:1..1:30 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:30 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:24 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:22 anchor=null attributes={} literal="스크립트(script)" children=0
+    └── Text scope=1:25..1:30 anchor=null attributes={} literal="라고" children=0
+````````````````````````````````
+
+`testcases/korean.md`, paragraph 3.
+
+```````````````````````````````` example
+패키지를 발행하려면 **`npm publish`**를 실행하십시오.
+.
+Document scope=1:1..1:69 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:69 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:29 anchor=null attributes={} literal="패키지를 발행하려면 " children=0
+    ├── Strong scope=1:30..1:46 anchor=null attributes={} children=1
+    │   └── Code scope=1:32..1:44 anchor=null attributes={} literal="npm publish" children=0
+    └── Text scope=1:47..1:69 anchor=null attributes={} literal="를 실행하십시오." children=0
+````````````````````````````````
+
+`testcases/korean.md`, paragraph 4.
+
+```````````````````````````````` example
+**안녕(hello)**하세요.
+.
+Document scope=1:1..1:27 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:27 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:17 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:15 anchor=null attributes={} literal="안녕(hello)" children=0
+    └── Text scope=1:18..1:27 anchor=null attributes={} literal="하세요." children=0
+````````````````````````````````
+
+`testcases/korean.md`, paragraph 5.
+
+```````````````````````````````` example
+ᅡ**(a)**
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="ᅡ" children=0
+    └── Strong scope=1:4..1:10 anchor=null attributes={} children=1
+        └── Text scope=1:6..1:8 anchor=null attributes={} literal="(a)" children=0
+````````````````````````````````
+
+`testcases/korean.md`, paragraph 6.
+
+```````````````````````````````` example
+**(k)**ᄏ
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=2
+    ├── Strong scope=1:1..1:7 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:5 anchor=null attributes={} literal="(k)" children=0
+    └── Text scope=1:8..1:10 anchor=null attributes={} literal="ᄏ" children=0
+````````````````````````````````
+
+## `testcases/gfm-strikethrough.md`
+
+`testcases/gfm-strikethrough.md`, paragraph 1.
+
+```````````````````````````````` example
+a~~a()~~あ
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="a()" children=0
+    └── Text scope=1:9..1:11 anchor=null attributes={} literal="あ" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 2.
+
+```````````````````````````````` example
+あ~~()a~~a
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="あ" children=0
+    ├── Strikethrough scope=1:4..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:6..1:8 anchor=null attributes={} literal="()a" children=0
+    └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 3.
+
+```````````````````````````````` example
+𩸽~~()a~~a
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:4 anchor=null attributes={} literal="𩸽" children=0
+    ├── Strikethrough scope=1:5..1:11 anchor=null attributes={} children=1
+    │   └── Text scope=1:7..1:9 anchor=null attributes={} literal="()a" children=0
+    └── Text scope=1:12..1:12 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 4.
+
+```````````````````````````````` example
+a~~a()~~𩸽
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="a()" children=0
+    └── Text scope=1:9..1:12 anchor=null attributes={} literal="𩸽" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 5.
+
+```````````````````````````````` example
+葛󠄀~~()a~~a
+.
+Document scope=1:1..1:15 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:15 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:7 anchor=null attributes={} literal="葛󠄀" children=0
+    ├── Strikethrough scope=1:8..1:14 anchor=null attributes={} children=1
+    │   └── Text scope=1:10..1:12 anchor=null attributes={} literal="()a" children=0
+    └── Text scope=1:15..1:15 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 6.
+
+```````````````````````````````` example
+羽︀~~()a~~a
+.
+Document scope=1:1..1:14 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:14 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:6 anchor=null attributes={} literal="羽︀" children=0
+    ├── Strikethrough scope=1:7..1:13 anchor=null attributes={} children=1
+    │   └── Text scope=1:9..1:11 anchor=null attributes={} literal="()a" children=0
+    └── Text scope=1:14..1:14 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 7.
+
+```````````````````````````````` example
+a~~「a~~」
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strikethrough scope=1:2..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:7 anchor=null attributes={} literal="「a" children=0
+    └── Text scope=1:10..1:12 anchor=null attributes={} literal="」" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 8.
+
+```````````````````````````````` example
+「~~a」~~a
+.
+Document scope=1:1..1:12 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:12 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:3 anchor=null attributes={} literal="「" children=0
+    ├── Strikethrough scope=1:4..1:11 anchor=null attributes={} children=1
+    │   └── Text scope=1:6..1:9 anchor=null attributes={} literal="a」" children=0
+    └── Text scope=1:12..1:12 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 9.
+
+```````````````````````````````` example
+~~a~~：~~a~~
+.
+Document scope=1:1..1:13 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:13 anchor=null attributes={} children=3
+    ├── Strikethrough scope=1:1..1:5 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:3 anchor=null attributes={} literal="a" children=0
+    ├── Text scope=1:6..1:8 anchor=null attributes={} literal="：" children=0
+    └── Strikethrough scope=1:9..1:13 anchor=null attributes={} children=1
+        └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 10.
+
+```````````````````````````````` example
+~~日本語。︀~~English.
+.
+Document scope=1:1..1:27 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:27 anchor=null attributes={} children=2
+    ├── Strikethrough scope=1:1..1:19 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:17 anchor=null attributes={} literal="日本語。︀" children=0
+    └── Text scope=1:20..1:27 anchor=null attributes={} literal="English." children=0
+````````````````````````````````
+
+`testcases/gfm-strikethrough.md`, paragraph 11.
+
+```````````````````````````````` example
+~~“︁a”︁~~a
+.
+Document scope=1:1..1:18 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:18 anchor=null attributes={} children=2
+    ├── Strikethrough scope=1:1..1:17 anchor=null attributes={} children=1
+    │   └── Text scope=1:3..1:15 anchor=null attributes={} literal="“︁a”︁" children=0
+    └── Text scope=1:18..1:18 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+## `testcases/non-bmp.md`
+
+`testcases/non-bmp.md`, paragraph 1. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**a«**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="a«" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 2. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**»a**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="»a" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 3. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**a∇**a
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:7 anchor=null attributes={} literal="a∇" children=0
+    └── Text scope=1:10..1:10 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 4. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**∇a**a
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:7 anchor=null attributes={} literal="∇a" children=0
+    └── Text scope=1:10..1:10 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 5. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**a𝜵**a
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="a𝜵" children=0
+    └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 6. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**𝜵a**a
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="𝜵a" children=0
+    └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 7. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**𐬻a**a
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="𐬻a" children=0
+    └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/non-bmp.md`, paragraph 8. No CJK character is beside the run: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**a𐬻**a
+.
+Document scope=1:1..1:11 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:11 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:10 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:8 anchor=null attributes={} literal="a𐬻" children=0
+    └── Text scope=1:11..1:11 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+## `testcases/pseudo-emoji.md`
+
+`testcases/pseudo-emoji.md`, paragraph 1. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**〰**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="〰" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/pseudo-emoji.md`, paragraph 2. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**〽**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="〽" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/pseudo-emoji.md`, paragraph 3. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**🈂**a
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:7 anchor=null attributes={} literal="🈂" children=0
+    └── Text scope=1:10..1:10 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/pseudo-emoji.md`, paragraph 4. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**🈷**a
+.
+Document scope=1:1..1:10 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:10 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:9 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:7 anchor=null attributes={} literal="🈷" children=0
+    └── Text scope=1:10..1:10 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/pseudo-emoji.md`, paragraph 5. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**㊗**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="㊗" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````
+
+`testcases/pseudo-emoji.md`, paragraph 6. The character inside the run is not CJK there: literal under the CJK-friendly specification, paired under `LooseFlanks`.
+
+```````````````````````````````` example
+a**㊙**a
+.
+Document scope=1:1..1:9 anchor=null attributes={} children=1
+└── Paragraph scope=1:1..1:9 anchor=null attributes={} children=3
+    ├── Text scope=1:1..1:1 anchor=null attributes={} literal="a" children=0
+    ├── Strong scope=1:2..1:8 anchor=null attributes={} children=1
+    │   └── Text scope=1:4..1:6 anchor=null attributes={} literal="㊙" children=0
+    └── Text scope=1:9..1:9 anchor=null attributes={} literal="a" children=0
+````````````````````````````````

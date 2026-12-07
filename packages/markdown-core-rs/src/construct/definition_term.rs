@@ -40,8 +40,9 @@ use crate::construct::definition_body::{blank_at, marks};
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::construct::{blank_line, definition, definition_body, table};
 use crate::event::{Content, Link, Name};
+use crate::parser::ParseState;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Ask, Tokenizer};
 
 /// Bytes a term may start with: any.
 pub const STARTS: Starts = Starts::Any;
@@ -54,14 +55,27 @@ pub const STARTS: Starts = Starts::Any;
 ///   | : b
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
-    let bytes = tokenizer.parse_state.bytes;
+    let text = tokenizer.parse_state;
+    let bytes = text.bytes;
     let index = tokenizer.point.index;
-    let eol = line_end(bytes, index);
     // A quick refusal of almost every line: no marker is near.
-    let near = near(bytes, index);
+    let (near, eol, reach) = near(text, index);
+    tokenizer.ask(Ask::Near {
+        index,
+        near,
+        far: reach,
+    });
     // A term interrupts nothing, and a line that goes on with a table holds
     // none.
-    if !near || tokenizer.interrupt || table::open(tokenizer) || reference(tokenizer, eol) {
+    if !near || tokenizer.interrupt || table::open(tokenizer) {
+        return State::Nok;
+    }
+    // A term is read whole: the window is to hold its line.
+    if eol > bytes.len() {
+        tokenizer.note_seen(bytes.len());
+        return State::Nok;
+    }
+    if reference(tokenizer, eol) {
         return State::Nok;
     }
     let mut end = eol;
@@ -77,26 +91,34 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     ))
 }
 
-/// The end of the line at `index`.
-fn line_end(bytes: &[u8], index: usize) -> usize {
-    bytes[index..]
-        .iter()
-        .position(|byte| matches!(byte, b'\n' | b'\r'))
-        .map_or(bytes.len(), |at| index + at)
-}
-
 /// Whether a body marker is near the line at `index`: on the line after it,
-/// or on the one after a blank line, so that the line may be a term.
-pub fn near(bytes: &[u8], index: usize) -> bool {
-    let eol = line_end(bytes, index);
-    let next = eol
-        + if bytes[eol..].starts_with(b"\r\n") {
-            2
-        } else {
-            1
-        };
-    next < bytes.len()
-        && (marks(bytes, next) || blank_at(bytes, next).is_some_and(|after| marks(bytes, after)))
+/// or on the one after a blank line, so that the line may be a term. Tells
+/// too where the line ends, and how far the text was asked: the lines
+/// that tell are read where they start, and the line itself is not.
+pub fn near(text: &ParseState, index: usize) -> (bool, usize, usize) {
+    let len = text.end();
+    let eol = text.line_end(index);
+    let wide = text.at(eol) == Some(b'\r') && text.at(eol + 1) == Some(b'\n');
+    let next = eol + 1 + usize::from(wide);
+    if next >= len {
+        return (false, eol, len);
+    }
+    // How far a line that starts at `from` is asked for its marker.
+    let asked = |from: usize| {
+        let mut index = from;
+        while matches!(text.at(index), Some(b'\t' | b' ' | b'>')) {
+            index += 1;
+        }
+        index + 1 + usize::from(text.at(index) == Some(b':'))
+    };
+    let at = |index: usize| text.at(index);
+    let mut reach = asked(next);
+    let near = marks(at, next)
+        || blank_at(at, next).is_some_and(|after| {
+            reach = asked(after);
+            marks(at, after)
+        });
+    (near, eol, reach.min(len))
 }
 
 /// Whether the line from the cursor to `eol` holds a reference definition,

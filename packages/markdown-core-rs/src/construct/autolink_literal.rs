@@ -135,9 +135,9 @@
 //! [html_a]: https://html.spec.whatwg.org/multipage/text-level-semantics.html#the-a-element
 
 use crate::choice::Starts;
-use crate::event::{Event, Kind, Name};
+use crate::event::{Event, Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 use crate::util::{
     char::after_index,
     character_reference::decode_at,
@@ -189,6 +189,46 @@ fn address(bytes: &[u8], start: usize) -> bool {
     at > start && bytes.get(at) == Some(&b'@') && domain(bytes, at + 1, false).is_some()
 }
 
+/// Whether a literal that could start here starts in an open label, where
+/// it is none.
+fn labelled(tokenizer: &mut Tokenizer) -> bool {
+    let found = tokenizer.in_label();
+    if found {
+        turns(tokenizer);
+    }
+    found
+}
+
+/// A literal is one, or is none, as the label starts that are open tell:
+/// where the text has none of its own open, those of the text before it
+/// tell, so the literal is a loose end of the text.
+/// The literal of `name` that formed starts where the text does, and the
+/// text is cut in its line there: what is before the literal, which tells
+/// whether it is one, is in the text before.
+fn led(tokenizer: &mut Tokenizer, name: Name) {
+    let start = tokenizer
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.kind == Kind::Enter && event.name == name)
+        .map(|event| event.point.index);
+    if tokenizer.seams.0 && start == tokenizer.events.first().map(|event| event.point.index) {
+        tokenizer.led = true;
+    }
+}
+
+fn turns(tokenizer: &mut Tokenizer) {
+    if tokenizer
+        .labels
+        .starts
+        .iter()
+        .all(|start| start.outer.is_some())
+    {
+        tokenizer.ends.shows |= SpanEnds::LABEL;
+        tokenizer.brackets.turns = true;
+    }
+}
+
 /// Start of protocol autolink literal.
 ///
 /// ```markdown
@@ -200,7 +240,7 @@ fn protocol_start(tokenizer: &mut Tokenizer) -> State {
             // Source: <https://github.com/github/cmark-gfm/blob/ef1cfcb/extensions/autolink.c#L214>.
             && !matches!(tokenizer.previous, Some(b'A'..=b'Z' | b'a'..=b'z'))
             // No literal inside an open label.
-            && !tokenizer.in_label()
+            && !labelled(tokenizer)
     {
         tokenizer.enter(Name::AutolinkLiteralProtocol);
         tokenizer.attempt(
@@ -227,6 +267,8 @@ fn protocol_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn protocol_after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::AutolinkLiteralProtocol);
+    led(tokenizer, Name::AutolinkLiteralProtocol);
+    turns(tokenizer);
     State::Ok
 }
 
@@ -262,7 +304,7 @@ fn protocol_prefix_inside(tokenizer: &mut Tokenizer, start: usize) -> State {
                 State::Nok
             }
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -283,7 +325,7 @@ fn protocol_slashes_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
             State::Ok
         }
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 
@@ -300,7 +342,7 @@ fn www_start(tokenizer: &mut Tokenizer) -> State {
                 // The start of an inline note is a start of text.
                 || tokenizer.at_note_start())
             // No literal inside an open label.
-            && !tokenizer.in_label()
+            && !labelled(tokenizer)
     {
         tokenizer.enter(Name::AutolinkLiteralWww);
         tokenizer.attempt(
@@ -329,6 +371,8 @@ fn www_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn www_after(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::AutolinkLiteralWww);
+    led(tokenizer, Name::AutolinkLiteralWww);
+    turns(tokenizer);
     State::Ok
 }
 
@@ -350,7 +394,7 @@ fn www_prefix_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
                 size: size + 1,
             }))
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -362,8 +406,10 @@ fn www_prefix_inside(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn www_prefix_after(tokenizer: &mut Tokenizer) -> State {
     // If there is *anything*, we can link: the whitespace that ends the text
-    // is none, as cmark-gfm strips it.
+    // is none, as cmark-gfm strips it. Text that goes on after its end here
+    // goes on with a word.
     match tokenizer.current {
+        None if tokenizer.seams.1 => State::Ok,
         None => State::Nok,
         Some(b'\t' | b' ') => {
             tokenizer.consume();
@@ -426,7 +472,11 @@ fn reach(tokenizer: &mut Tokenizer, start: usize, end: usize) -> State {
             tokenizer.consume();
             State::Next(StateName::AutolinkLiteral(Step::Escape { start, end }))
         }
-        Some(_) => {
+        Some(byte) => {
+            // With a label start in text before this, the `]` would end it.
+            if byte == b']' {
+                turns(tokenizer);
+            }
             tokenizer.consume();
             State::Next(StateName::AutolinkLiteral(Step::Reach { start, end }))
         }
@@ -457,6 +507,11 @@ fn close(tokenizer: &mut Tokenizer, start: usize) -> State {
         end -= 1;
     }
     tokenizer.mark = trail(bytes, start, end);
+    // The extent ends where the text is cut in its line: it goes on in
+    // the text after, and so may what it leaves as its trail.
+    if tokenizer.current.is_none() && tokenizer.seams.1 {
+        tokenizer.ends.offers |= SpanEnds::MORE;
+    }
     State::Ok
 }
 
@@ -604,10 +659,13 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
 
 /// Whether a token of `name` is a piece of the text an address is read in.
 fn piece(name: Name) -> bool {
-    matches!(
-        name,
-        Name::Data | Name::CharacterEscape | Name::CharacterReference
-    )
+    data(name) || matches!(name, Name::CharacterEscape | Name::CharacterReference)
+}
+
+/// Whether a token of `name` is data: text that is its bytes, a marker
+/// that is text too.
+fn data(name: Name) -> bool {
+    name.role() == Role::Inline(Inline::Data)
 }
 
 /// A piece of a run of text.
@@ -624,6 +682,8 @@ struct Piece {
     at: usize,
     /// Whether it is data, whose text is its bytes.
     data: bool,
+    /// Its name: outside an address, its bytes keep it.
+    name: Name,
 }
 
 /// Link the addresses in the run of text pieces whose first enter event is
@@ -647,7 +707,7 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
         let end = events[last].point.index;
         let at = text.len();
         match name {
-            Name::Data => text.extend_from_slice(&bytes[start..end]),
+            name if data(name) => text.extend_from_slice(&bytes[start..end]),
             Name::CharacterEscape => text.push(bytes[end - 1]),
             _ => {
                 let value = core::str::from_utf8(&bytes[start..end])
@@ -667,15 +727,55 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
             start,
             end,
             at,
-            data: name == Name::Data,
+            data: data(name),
+            name,
         });
         index = last + 1;
     }
 
     let after = index;
+    // The run is cut in a word where the text is: an address could start
+    // before it, or go on after it.
+    let leads = tokenizer.seams.0 && first == tokenizer.halves.0;
+    let trails = tokenizer.seams.1 && after == events.len() - tokenizer.halves.1;
+    // A name, or a protocol and a name after its colon.
+    let mut name = text.iter().take_while(|byte| atext(**byte)).count();
+    if text.get(name) == Some(&b':') && text[..name].iter().all(u8::is_ascii_alphanumeric) {
+        let more = text[name + 1..]
+            .iter()
+            .take_while(|byte| atext(**byte))
+            .count();
+        if more > 0 || name + 1 == text.len() {
+            name += 1 + more;
+        }
+    }
+    if leads && name > 0 && text.get(name) == Some(&b'@') {
+        tokenizer.led = true;
+    }
+    if trails {
+        let host = text
+            .iter()
+            .rev()
+            .take_while(|byte| {
+                matches!(byte, b'-' | b'.' | b'/' | b'_') || byte.is_ascii_alphanumeric()
+            })
+            .count();
+        let at = text.len() - host;
+        if at > 1 && text[at - 1] == b'@' && atext(text[at - 2]) {
+            tokenizer.ends.offers |= SpanEnds::MORE;
+        }
+    }
     let spans = addresses(&text);
 
     if spans.is_empty() {
+        return after;
+    }
+    // An address in a link is text, and a link around the text has no
+    // events in it: whether one is, the text is told.
+    if tokenizer.brackets.tells {
+        tokenizer.ends.shows |= SpanEnds::LABEL;
+    }
+    if tokenizer.brackets.linked {
         return after;
     }
 
@@ -701,6 +801,8 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
 
     let mut replace = Vec::new();
     let mut cut = 0;
+    // How many addresses are open: a marker in one is its data.
+    let mut open = 0usize;
     let mut point = events[first].point.clone();
 
     for piece in &pieces {
@@ -709,20 +811,26 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
         while cut < cuts.len() && cuts[cut].0 < piece.end {
             let (place, kind, name) = cuts[cut].clone();
             if piece.data && place > at {
+                let part = if open > 0 { Name::Data } else { piece.name };
                 replace.push(Event {
                     kind: Kind::Enter,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
                 point = point.shift_to(bytes, place);
                 replace.push(Event {
                     kind: Kind::Exit,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
                 at = place;
+            }
+            if kind == Kind::Enter {
+                open += 1;
+            } else {
+                open -= 1;
             }
             replace.push(Event {
                 kind,
@@ -735,13 +843,16 @@ fn run(tokenizer: &mut Tokenizer, first: usize) -> usize {
 
         if piece.data {
             if at < piece.end {
+                let part = if open > 0 { Name::Data } else { piece.name };
                 replace.push(Event {
                     kind: Kind::Enter,
-                    name: Name::Data,
+                    name: part,
                     point: point.clone(),
                     link: None,
                 });
-                replace.push(events[piece.last].clone());
+                let mut exit = events[piece.last].clone();
+                exit.name = part;
+                replace.push(exit);
             }
         } else {
             replace.extend_from_slice(&events[piece.first..=piece.last]);
@@ -798,6 +909,11 @@ fn addresses(bytes: &[u8]) -> Vec<(usize, usize, Name)> {
     spans
 }
 
+/// Whether `byte` is one of the name of an address, before its `@`.
+fn atext(byte: u8) -> bool {
+    matches!(byte, b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z')
+}
+
 /// Move back past atext.
 ///
 /// Moving back is only used when post processing text: so for the email address
@@ -814,9 +930,7 @@ fn peek_bytes_atext(bytes: &[u8], min: usize, end: usize) -> Option<usize> {
     // Take simplified atext.
     // See `email_atext` in `autolink.rs` for a similar algorithm.
     // Source: <https://github.com/github/cmark-gfm/blob/ef1cfcb/extensions/autolink.c#L301>.
-    while index > min
-        && matches!(bytes[index - 1], b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z')
-    {
+    while index > min && atext(bytes[index - 1]) {
         index -= 1;
     }
 

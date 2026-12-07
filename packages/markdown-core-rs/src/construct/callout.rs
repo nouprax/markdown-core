@@ -35,11 +35,12 @@
 //! [parts::attributes]: crate::construct::parts::attributes
 
 use crate::choice::Starts;
+use crate::construct::flow;
 use crate::construct::parts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
 use crate::event::{Content, Link, Name};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::{Container, Tokenizer};
+use crate::tokenizer::{Container, FlowState, LineLeaf, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes this construct can start at.
@@ -55,7 +56,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     // Only where a block quote starts on this line, as its first flow.
     let quote = tokenizer.pierce
         && matches!(
-            tokenizer.ahead.stack.last(),
+            tokenizer.ahead.stack[..tokenizer.ahead.count].last(),
             Some(container) if container.kind == Container::BlockQuote
         );
     if !quote {
@@ -201,6 +202,27 @@ fn title(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
+/// Start of a tile, in the title of a header: the title goes on, or the
+/// attributes that end its line are all that is left of it.
+///
+/// ```markdown
+/// > | > [!note] a b
+///                 ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.enter(Name::Callout);
+    tokenizer.flow = FlowState::Line(LineLeaf::Title);
+    tokenizer.attempt(State::Next(StateName::Flow(flow::Step::After)), State::Nok);
+    State::Redo(StateName::Callout(Step::Title))
+}
+
+/// Whether a tile can end before the byte that the step `name` is at: in
+/// the title of a header, with the header open, to go on in the tile
+/// after ([`Step::Resume`]).
+pub fn cuts(name: StateName) -> bool {
+    matches!(name, StateName::Callout(Step::TitleInside))
+}
+
 /// At the title, which is not attributes alone.
 ///
 /// ```markdown
@@ -208,6 +230,8 @@ fn title(tokenizer: &mut Tokenizer) -> State {
 ///               ^
 /// ```
 fn title_start(tokenizer: &mut Tokenizer) -> State {
+    // The line is the header from here on, whatever it holds.
+    tokenizer.flow = FlowState::Line(LineLeaf::Title);
     tokenizer.enter(Name::CalloutTitle);
     tokenizer.enter_link(
         Name::Data,
@@ -254,6 +278,7 @@ fn title_inside(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn end(tokenizer: &mut Tokenizer) -> State {
     tokenizer.exit(Name::Callout);
+    tokenizer.flow = FlowState::Idle;
     // Feel free to interrupt.
     tokenizer.interrupt = false;
     State::Ok
@@ -273,6 +298,7 @@ pub enum Step {
     TitleStart,
     TitleInside,
     End,
+    Resume,
 }
 
 impl From<Step> for StateName {
@@ -295,5 +321,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::TitleStart => title_start(tokenizer),
         Step::TitleInside => title_inside(tokenizer),
         Step::End => end(tokenizer),
+        Step::Resume => resume(tokenizer),
     }
 }

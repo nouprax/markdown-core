@@ -9,6 +9,7 @@
     },
     "scripts": {
         "audit:ast-projections": "node scripts/audit/check-ast-projections.mjs",
+        "audit:features": "node scripts/tools/generate-features.mjs --check",
         "audit:node-kinds": "node --test scripts/tools/tests/generate-node-kinds.test.mjs && node scripts/tools/generate-node-kinds.mjs --check",
         "audit:ci": "scripts/audit/check-ci-policy.sh",
         "audit:packages": "scripts/audit/check-package-contents.sh",
@@ -34,6 +35,7 @@
         "conformance:kotlin-macos-arm64": "scripts/tools/run-gradle.sh :packages:kotlin-markdown-core:macosArm64ConformanceTest",
         "conformance:swift-ios-simulator": "scripts/shared/run-swift-ios-tests.sh MarkdownCoreConformanceTests",
         "conformance:swift-macos": "CLANG_MODULE_CACHE_PATH=build/swift-module-cache swift test --disable-sandbox --filter '^MarkdownCoreConformanceTests\\.'",
+        "generate:features": "node scripts/tools/generate-features.mjs",
         "generate:node-kinds": "node scripts/tools/generate-node-kinds.mjs",
         "format": "pnpm run format:swift && pnpm run format:kotlin && pnpm run format:es && pnpm run format:rust",
         "format:check": "pnpm run format:swift:check && pnpm run format:kotlin:check && pnpm run format:es:check && pnpm run format:rust:check",

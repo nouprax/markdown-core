@@ -63,13 +63,14 @@
 //! [atx]: http://www.aaronsw.com/2002/atx/
 
 use crate::choice::Starts;
+use crate::construct::flow;
 use crate::construct::parts;
-use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
+use crate::construct::parts::space_or_tab::space_or_tab_min_max;
 use crate::event::{Content, Event, Kind, Link, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{FlowState, LineLeaf, Tokenizer};
 use crate::util::constant::{HEADING_ATX_OPEN_FENCE_SIZE_MAX, TAB_SIZE};
 
 /// Bytes this construct can start at.
@@ -120,10 +121,25 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
     // Always at least one `#`.
     else if matches!(tokenizer.current, None | Some(b'\t' | b'\n' | b' ')) {
         tokenizer.exit(Name::HeadingAtxSequence);
+        // The line is a heading from here on, whatever it holds.
+        tokenizer.flow = FlowState::Line(LineLeaf::Heading(u8::try_from(size).unwrap_or(6)));
         State::Redo(StateName::HeadingAtx(Step::AtBreak))
     } else {
         State::Nok
     }
+}
+
+/// Start of a tile, in the line of a heading: its text goes on.
+///
+/// ```markdown
+/// > | ## aa bb
+///           ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, level: u8) -> State {
+    tokenizer.enter(Name::HeadingAtx);
+    tokenizer.flow = FlowState::Line(LineLeaf::Heading(level));
+    tokenizer.attempt(State::Next(StateName::Flow(flow::Step::After)), State::Nok);
+    State::Redo(StateName::HeadingAtx(Step::AtBreak))
 }
 
 /// After something, before something else.
@@ -137,16 +153,14 @@ fn at_break(tokenizer: &mut Tokenizer) -> State {
         None | Some(b'\n') => {
             tokenizer.exit(Name::HeadingAtx);
             tokenizer.register_resolver(ResolveName::HeadingAtx);
+            tokenizer.flow = FlowState::Idle;
             // Feel free to interrupt.
             tokenizer.interrupt = false;
             State::Ok
         }
         Some(b'\t' | b' ') => {
-            tokenizer.attempt(
-                State::Next(StateName::HeadingAtx(Step::AtBreak)),
-                State::Nok,
-            );
-            State::Redo(space_or_tab())
+            tokenizer.enter(Name::SpaceOrTab);
+            State::Redo(StateName::HeadingAtx(Step::Space))
         }
         // A sequence ends at whitespace, the line's end, or attributes;
         // otherwise its hashes are text (`# #a`).
@@ -164,6 +178,29 @@ fn at_break(tokenizer: &mut Tokenizer) -> State {
         }
         Some(_) => State::Redo(StateName::HeadingAtx(Step::DataStart)),
     }
+}
+
+/// In whitespace.
+///
+/// ```markdown
+/// > | ## aa
+///       ^
+/// ```
+fn space(tokenizer: &mut Tokenizer) -> State {
+    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
+        tokenizer.consume();
+        State::Next(StateName::HeadingAtx(Step::Space))
+    } else {
+        tokenizer.exit(Name::SpaceOrTab);
+        State::Redo(StateName::HeadingAtx(Step::AtBreak))
+    }
+}
+
+/// Whether a tile can end before the byte that the step `name` is at: in
+/// the whitespace of a heading or in its text, with the heading open, to
+/// go on in the tile after ([`Step::Resume`]).
+pub fn cuts(name: StateName) -> bool {
+    matches!(name, StateName::HeadingAtx(Step::Space | Step::Data))
 }
 
 /// Whether the hashes at the current byte end where a sequence may.
@@ -270,7 +307,10 @@ fn data_escape(tokenizer: &mut Tokenizer) -> State {
 
 /// Resolve heading (atx): its text runs from the first text or sequence
 /// after the opening sequence to the last one before a closing sequence,
-/// so that the sequences in it are text (`# # a`, `# ## ##`).
+/// so that the sequences in it are text (`# # a`, `# ## ##`). A heading
+/// that the tile starts in has no opening sequence here, and the text of
+/// one that the tile ends in goes on to where the tile ends, whatever is
+/// there.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     let mut index = 0;
     let mut heading_inside = false;
@@ -284,18 +324,20 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         if event.name == Name::HeadingAtx {
             if event.kind == Kind::Enter {
                 heading_inside = true;
-                opened = false;
+                opened = tokenizer.seams.0 && event.point.index == tokenizer.events[0].point.index;
                 items.clear();
             } else {
+                let cut = tokenizer.seams.1 && event.point.index == tokenizer.point.index;
                 // A sequence that ends the heading closes it.
-                if items
-                    .last()
-                    .is_some_and(|item| tokenizer.events[item.0].name == Name::HeadingAtxSequence)
+                if !cut
+                    && items.last().is_some_and(|item| {
+                        tokenizer.events[item.0].name == Name::HeadingAtxSequence
+                    })
                 {
                     items.pop();
                 }
                 if let (Some(first), Some(last)) = (items.first(), items.last()) {
-                    let (start, end) = (first.0, last.1);
+                    let (start, end) = (first.0, if cut { index - 1 } else { last.1 });
                     for at in [start, end] {
                         tokenizer.events[at].name = Name::Data;
                     }
@@ -356,7 +398,9 @@ pub enum Step {
     Start,
     Before,
     SequenceOpen { size: usize },
+    Resume { level: u8 },
     AtBreak,
+    Space,
     SequenceFurther,
     DataStart,
     DataFirst,
@@ -376,7 +420,9 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Start => start(tokenizer),
         Step::Before => before(tokenizer),
         Step::SequenceOpen { size } => sequence_open(tokenizer, size),
+        Step::Resume { level } => resume(tokenizer, level),
         Step::AtBreak => at_break(tokenizer),
+        Step::Space => space(tokenizer),
         Step::SequenceFurther => sequence_further(tokenizer),
         Step::DataStart => data_start(tokenizer),
         Step::DataFirst => data_first(tokenizer),

@@ -83,7 +83,7 @@ use crate::parser::ParseState;
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{feed, Subresult};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{SpanEnds, Tokenizer};
 use crate::util::char::{
     after_index as char_after_index, before_index as char_before_index, class_opt,
     Kind as CharacterKind,
@@ -258,33 +258,118 @@ impl Rule {
     }
 }
 
-/// Attention sequence that we can take markers from.
+/// A run of markers as its text has it: where it is among the events, and
+/// what is left of it.
 #[derive(Debug)]
-struct Sequence {
-    rule: Rule,
-    /// We track whether sequences are in balanced events, and where the
+struct Place {
+    /// The index into events where the `Enter` of the run currently resides.
+    index: usize,
+    /// The (shifted) point where the run starts.
+    start_point: Point,
+    /// The (shifted) point where the run ends.
+    end_point: Point,
+    /// Where the node of the run starts, when a run of text before this
+    /// one opens it, and where it ends, when a run of text after closes
+    /// it: in the innermost node of a label that goes on from the text
+    /// before, or into the text after, which the run is in.
+    lead: usize,
+    tail: usize,
+}
+
+/// A run of markers as what pairs runs sees it: what it is, and none of
+/// where.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct Lot {
+    /// The marker of the run.
+    pub marker: u8,
+    /// We track whether runs are in balanced events, and where the
     /// innermost of those starts (`NONE` in none), so that one attention
     /// doesn’t start in say, one link, and end in another: events nest, so
     /// the innermost decides all of them.
-    stack: usize,
-    /// Whitespace seen in text before this sequence; a word body cannot
-    /// pair across whitespace.
-    spaces: usize,
-    /// The index into events where this sequence’s `Enter` currently resides.
-    index: usize,
-    /// The (shifted) point where this sequence starts.
-    start_point: Point,
-    /// The (shifted) point where this sequence end.
-    end_point: Point,
+    ///
+    /// For a run that runs of other text could pair with (`top`), as the
+    /// text tells of it, this is which of the nodes that go on from the
+    /// text before, or into the text after, the run is in
+    /// ([`Lot::entered`], [`Lot::opened`]).
+    pub stack: usize,
+    /// Whether the run is in no construct that starts and ends in its
+    /// text: runs of other text could pair with it.
+    pub top: bool,
+    /// Whitespace seen in text before this run; a word body cannot pair
+    /// across whitespace.
+    pub spaces: usize,
     /// The number of markers we can still use.
-    size: usize,
+    pub size: usize,
     /// The number of markers in the run as written, which the rule of three
     /// counts.
-    run: usize,
-    /// Whether this sequence can open attention.
-    open: bool,
-    /// Whether this sequence can close attention.
-    close: bool,
+    pub run: usize,
+    /// Whether this run can open attention.
+    pub open: bool,
+    /// Whether this run can close attention.
+    pub close: bool,
+    /// Whether the feature of its rule is on.
+    pub live: bool,
+}
+
+impl Lot {
+    /// Where a run is that is in the nodes of labels which go on from the
+    /// text before, after `closed` of them ended: in the innermost of
+    /// those left, or in none.
+    pub(crate) fn entered(closed: usize) -> usize {
+        closed
+    }
+
+    /// Where a run is that is in the node of the label that the text
+    /// leaves open, the one at `place` among those.
+    pub(crate) fn opened(place: usize) -> usize {
+        NONE - 1 - place
+    }
+
+    /// Which of the labels that its text leaves open the run is in the
+    /// node of, when it is in one.
+    pub(crate) fn within(&self) -> Option<usize> {
+        (NONE - 1)
+            .checked_sub(self.stack)
+            .filter(|place| *place < NONE / 2)
+    }
+
+    /// The run as one of the runs of the lines of a paragraph: the text
+    /// of the paragraph has `spaces` whitespace before the text of the
+    /// run, which is in the node `node` of a label, of those that start
+    /// in one text and end in another.
+    pub(crate) fn placed(self, spaces: usize, node: Option<usize>) -> Self {
+        Self {
+            spaces: self.spaces + spaces,
+            stack: node.unwrap_or(NONE),
+            ..self
+        }
+    }
+
+    /// What the run can pair into.
+    fn rule(&self) -> Rule {
+        Rule::of(self.marker, self.run)
+    }
+
+    /// Take `count` markers for a pair: a remainder too short to pair
+    /// again is text, and a run with no markers left opens and closes
+    /// nothing more.
+    fn spend(&mut self, count: usize) {
+        self.size -= count;
+        if self.size < self.rule().spec().min {
+            self.open = false;
+            self.close = false;
+        }
+    }
+}
+
+/// Two runs that pair, each by its place among the runs of its text, and
+/// how much markers each gives: a run that is in other text has no place.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Pair {
+    pub open: Option<usize>,
+    pub close: Option<usize>,
+    pub take: usize,
 }
 
 /// At start of attention.
@@ -325,12 +410,16 @@ fn inside(tokenizer: &mut Tokenizer, marker: u8, size: usize) -> State {
     }
 }
 
-/// Resolve sequences.
-pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
-    // Find all sequences, gather info about them.
-    let mut sequences = read_sequences(tokenizer);
-    // The sequences before the current one that can still open, in order: a
-    // match takes the openers between its two sequences away, as attention
+/// Pair the runs `lots`, which are in the order of their text: each
+/// closer takes the nearest opener that fits it. What is left of each run
+/// stays in `lots`. Tells the pairs, in the order they were made, and the
+/// loose ends of the text: the runs in no construct that could pair with
+/// runs of other text.
+pub(crate) fn pair(lots: &mut [Lot]) -> (Vec<Pair>, SpanEnds) {
+    let mut pairs = vec![];
+    let mut ends = SpanEnds::default();
+    // The runs before the current one that can still open, in order: a
+    // match takes the openers between its two runs away, as attention
     // nests, so they are a stack, and what a match takes is its top.
     let mut openers: Vec<usize> = vec![];
     // Where the search down the openers stops, per what a closer looks for:
@@ -338,16 +427,11 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     // for this one too, as matching only ever takes openers away.
     let mut bottoms = BTreeMap::new();
 
-    for close in 0..sequences.len() {
-        while sequences[close].close {
-            let sequence_close = &sequences[close];
-            let spec = sequence_close.rule.spec();
-            let key = (
-                sequence_close.rule,
-                sequence_close.stack,
-                sequence_close.open,
-                sequence_close.run % 3,
-            );
+    for close in 0..lots.len() {
+        while lots[close].close {
+            let shut = lots[close];
+            let spec = shut.rule().spec();
+            let key = (shut.rule(), shut.stack, shut.open, shut.run % 3);
             let bottom = bottoms.get(&key).copied().unwrap_or(0);
             let mut found = None;
             let mut depth = openers.len();
@@ -355,26 +439,24 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             // Now walk down to find an opener.
             while depth > 0 && openers[depth - 1] >= bottom {
                 depth -= 1;
-                let sequence_open = &sequences[openers[depth]];
+                let open = &lots[openers[depth]];
 
                 // A word body cannot reach past whitespace.
-                if spec.inner == Inner::Word && sequence_open.spaces != sequence_close.spaces {
+                if spec.inner == Inner::Word && open.spaces != shut.spaces {
                     break;
                 }
 
                 // An opener matching our closer:
-                if sequence_close.rule == sequence_open.rule
-                    && sequence_close.stack == sequence_open.stack
-                {
+                if shut.rule() == open.rule() && shut.stack == open.stack {
                     // If the opening can close or the closing can open,
                     // and the closing run *is not* a multiple of three,
                     // but the sum of the opening and closing runs *is*
                     // multiple of three, then **don’t** match: the runs
                     // as written, not what earlier matches left of them.
                     if spec.three
-                        && (sequence_open.close || sequence_close.open)
-                        && !sequence_close.run.is_multiple_of(3)
-                        && (sequence_open.run + sequence_close.run).is_multiple_of(3)
+                        && (open.close || shut.open)
+                        && !shut.run.is_multiple_of(3)
+                        && (open.run + shut.run).is_multiple_of(3)
                     {
                         continue;
                     }
@@ -392,22 +474,99 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             // We found a match! The openers above it are between the two.
             openers.truncate(depth + 1);
             let open = openers[depth];
-            match_sequences(tokenizer, &mut sequences, open, close);
-            if !sequences[open].open {
+            // A run that opens here and could close would close what text
+            // before this one opened, so it is a loose end of the text too.
+            if lots[open].close && lots[open].top {
+                ends.shows |= SpanEnds::attention(lots[open].marker);
+            }
+            // Number of markers to use from each run.
+            let take = if lots[open].size >= spec.max && lots[close].size >= spec.max {
+                spec.max
+            } else {
+                spec.min
+            };
+            lots[open].spend(take);
+            lots[close].spend(take);
+            pairs.push(Pair {
+                open: Some(open),
+                close: Some(close),
+                take,
+            });
+            if !lots[open].open {
                 openers.pop();
             }
         }
 
-        if sequences[close].open {
+        if lots[close].open {
             openers.push(close);
         }
     }
 
-    // Mark remaining sequences as data: those taken out have no markers
-    // left.
-    for sequence in sequences.iter().filter(|sequence| sequence.size > 0) {
-        tokenizer.events[sequence.index].name = Name::Data;
-        tokenizer.events[sequence.index + 1].name = Name::Data;
+    // A run in no construct with markers left is a loose end of the text:
+    // text after it could close what it opens, and text before it could
+    // have opened what it closes.
+    for lot in lots.iter() {
+        if lot.size > 0 && lot.top && lot.live {
+            let sort = SpanEnds::attention(lot.marker);
+            if lot.open {
+                ends.offers |= sort;
+            }
+            if lot.close {
+                ends.shows |= sort;
+            }
+        }
+    }
+    (pairs, ends)
+}
+
+/// Resolve sequences.
+pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
+    // Find all sequences, gather info about them.
+    let (mut places, mut lots, told, seen) = read_sequences(tokenizer);
+    // What the text makes of them alone tells its loose ends.
+    let (mut pairs, ends) = pair(&mut lots.clone());
+    tokenizer.ends = tokenizer.ends.with(ends);
+    // The runs in no construct are those that runs of other text could
+    // pair with.
+    let tops: Vec<usize> = (0..lots.len()).filter(|at| lots[*at].top).collect();
+    tokenizer.lots = told;
+    tokenizer.spaces = Some(seen);
+    // The text around tells how they pair: the runs in a construct pair
+    // as the text alone has them, which is in the construct.
+    if let Some(ties) = &tokenizer.ties {
+        let place = |at: Option<usize>| at.and_then(|at| tops.get(at).copied());
+        pairs.retain(|each| each.open.is_some_and(|open| !lots[open].top));
+        pairs.extend(ties.iter().map(|tie| Pair {
+            open: place(tie.open),
+            close: place(tie.close),
+            take: tie.take,
+        }));
+    }
+    for each in &pairs {
+        form(tokenizer, &mut places, &mut lots, *each);
+    }
+
+    // The remaining sequences are text, and each says what it could have
+    // been: those taken out have no markers left.
+    // A sequence that could open is unclosed: the end of the text stopped
+    // it. One that could only close found no partner, and one that could
+    // do neither is literal.
+    for (place, lot) in places.iter().zip(&lots) {
+        if lot.size == 0 {
+            continue;
+        }
+        let state = if !lot.live {
+            // A sequence of a feature that is off is text, and no marker.
+            Name::Data
+        } else if lot.open {
+            Name::MarkerUnclosed
+        } else if lot.close {
+            Name::MarkerUnmatched
+        } else {
+            Name::MarkerLiteral
+        };
+        tokenizer.events[place.index].name = state;
+        tokenizer.events[place.index + 1].name = state;
     }
 
     tokenizer.map.consume(&mut tokenizer.events);
@@ -445,13 +604,24 @@ fn near(
 }
 
 /// Whether a run with these neighbours can open and close.
-fn flanks(flank: Flank, before: &CharacterKind, after: &CharacterKind) -> (bool, bool) {
+///
+/// `CommonMark` has a run next to punctuation open or close when its other
+/// neighbour is whitespace or punctuation too, which keeps `**Note:**text`
+/// literal. With `loose`, whitespace alone decides: a run opens when what
+/// follows is not whitespace, and closes when what is before is not. The
+/// word rule of `_` ([`Flank::Bound`][]) is the same in both.
+fn flanks(
+    flank: Flank,
+    loose: bool,
+    before: &CharacterKind,
+    after: &CharacterKind,
+) -> (bool, bool) {
     let space_before = *before == CharacterKind::Whitespace;
     let space_after = *after == CharacterKind::Whitespace;
     let punct_before = *before == CharacterKind::Punctuation;
     let punct_after = *after == CharacterKind::Punctuation;
-    let left = !space_after && (!punct_after || space_before || punct_before);
-    let right = !space_before && (!punct_before || space_after || punct_after);
+    let left = !space_after && (loose || !punct_after || space_before || punct_before);
+    let right = !space_before && (loose || !punct_before || space_after || punct_after);
     match flank {
         Flank::Free => (left, right),
         Flank::Bound => (
@@ -484,7 +654,7 @@ fn hides(name: Name) -> bool {
 /// one.
 /// The chunks of a nested field, such as a directive label, are text to be
 /// parsed: their whitespace is that of their own text.
-fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
+fn spaces(parse_state: &ParseState, events: &[Event], index: usize, lookups: &mut usize) -> usize {
     let event = &events[index];
     match event.name {
         Name::LineEnding => 1,
@@ -501,14 +671,21 @@ fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
                 State::Next(StateName::Text(text::Step::Before)),
             );
             field.flush(state, false);
-            text_spaces(parse_state, &field.events)
+            *lookups += field.lookups;
+            text_spaces(parse_state, &field.events, lookups)
         }
         Name::Data => {
             let end = events[index + 1].point.index;
             let bytes = &parse_state.bytes[event.point.index..end];
+            // A backslash that escapes none is a marker of its own
+            // before the data.
+            let slash = index > 0
+                && events[index - 1].name == Name::MarkerLiteral
+                && parse_state.bytes[event.point.index - 1] == b'\\';
             usize::from(bytes.iter().enumerate().any(|(at, byte)| match byte {
                 b'\t' | b'\n' => true,
-                b' ' => at == 0 || bytes[at - 1] != b'\\',
+                b' ' if at == 0 => !slash,
+                b' ' => bytes[at - 1] != b'\\',
                 _ => false,
             }))
         }
@@ -517,7 +694,11 @@ fn spaces(parse_state: &ParseState, events: &[Event], index: usize) -> usize {
 }
 
 /// Count whitespace in the text of `events`, past what [`hides`][] hides.
-fn text_spaces(parse_state: &ParseState, events: &[Event]) -> usize {
+pub(crate) fn text_spaces(
+    parse_state: &ParseState,
+    events: &[Event],
+    lookups: &mut usize,
+) -> usize {
     let mut hidden = 0;
     let mut seen = 0;
     for (index, event) in events.iter().enumerate() {
@@ -528,7 +709,7 @@ fn text_spaces(parse_state: &ParseState, events: &[Event]) -> usize {
                 hidden -= 1;
             }
         } else if hidden == 0 && event.kind == Kind::Enter {
-            seen += spaces(parse_state, events, index);
+            seen += spaces(parse_state, events, index, lookups);
         }
     }
     seen
@@ -546,11 +727,14 @@ fn rule_enabled(tokenizer: &Tokenizer, rule: Rule) -> bool {
     }
 }
 
-/// Get sequences.
-fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
+/// Get sequences: where each is, and what it is, those that runs of other
+/// text could pair with as the text tells of them, and how much whitespace
+/// the text has.
+fn read_sequences(tokenizer: &mut Tokenizer) -> (Vec<Place>, Vec<Lot>, Vec<Lot>, usize) {
     use crate::session::profile::Feature;
     let skip_tilde =
         tokenizer.has_feature(Feature::Strikethrough) || tokenizer.has_feature(Feature::Subscripts);
+    let loose = tokenizer.has_feature(Feature::LooseFlanks);
     let bytes = tokenizer.parse_state.bytes;
     let bounds = match (tokenizer.events.first(), tokenizer.events.last()) {
         (Some(first), Some(last)) => (first.point.index, last.point.index),
@@ -558,10 +742,20 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
     };
     let mut index = 0;
     let mut stack = vec![];
-    let mut sequences = vec![];
+    let mut places = vec![];
+    let mut lots = vec![];
     let mut seen = 0;
     // Inside a resource, a reference, or a literal body, data is not text.
     let mut hidden = 0;
+    // The nodes of brackets that go on from the text before are the
+    // first events, and those of brackets that go on into the text after
+    // end with the last ones: three events each, of which the innermost
+    // is what holds the text, of a label or of a part of a citation.
+    let len = tokenizer.events.len();
+    let (entered, left) = (tokenizer.halves.0 / 3, tokenizer.halves.1 / 3);
+    // Where the text of each label that goes on starts, the innermost
+    // first.
+    let mut opened: Vec<usize> = vec![];
 
     while index < tokenizer.events.len() {
         let enter = &tokenizer.events[index];
@@ -574,7 +768,8 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                 let size = exit.point.index - enter.point.index;
                 let rule = Rule::of(marker, size);
                 let spec = rule.spec();
-                let (open, close) = if !rule_enabled(tokenizer, rule) {
+                let live = rule_enabled(tokenizer, rule);
+                let (open, close) = if !live {
                     (false, false)
                 } else if spec.inner == Inner::Word {
                     (true, true)
@@ -588,170 +783,178 @@ fn read_sequences(tokenizer: &mut Tokenizer) -> Vec<Sequence> {
                     });
                     let before = near(bytes, bounds, start, false, skip_tilde);
                     let after = near(bytes, bounds, exit.point.index, true, skip_tilde);
-                    flanks(spec.flank, &before, &after)
+                    flanks(spec.flank, loose, &before, &after)
                 };
 
-                sequences.push(Sequence {
-                    rule,
+                places.push(Place {
                     index,
-                    stack: stack.last().copied().unwrap_or(NONE),
-                    spaces: seen,
                     start_point: enter.point.clone(),
                     end_point: exit.point.clone(),
+                    lead: 0,
+                    tail: len,
+                });
+                lots.push(Lot {
+                    marker,
+                    stack: stack.last().copied().unwrap_or(NONE),
+                    spaces: seen,
                     size,
                     run: size,
                     open,
                     close,
+                    live,
+                    top: false,
                 });
             }
         } else if enter.kind == Kind::Enter {
             if hides(enter.name) {
                 hidden += 1;
             } else if hidden == 0 {
-                seen += spaces(tokenizer.parse_state, &tokenizer.events, index);
+                let mut lookups = 0;
+                seen += spaces(
+                    tokenizer.parse_state,
+                    &tokenizer.events,
+                    index,
+                    &mut lookups,
+                );
+                tokenizer.lookups += lookups;
             }
             stack.push(index);
         } else {
             if hides(enter.name) {
                 hidden -= 1;
             }
-            stack.pop();
+            let start = stack.pop();
+            if index >= len - 3 * left && (index + 3 * left - len).is_multiple_of(3) {
+                opened.extend(start);
+            }
         }
 
         index += 1;
     }
 
-    sequences
+    // A run in the text of a label that goes on is in no construct that
+    // starts and ends here.
+    let mut told = vec![];
+    for (place, lot) in places.iter_mut().zip(&mut lots) {
+        let within = if lot.stack == NONE {
+            Some(Lot::entered(entered))
+        } else if lot.stack < 3 * entered && lot.stack % 3 == 2 {
+            place.lead = lot.stack + 1;
+            Some(Lot::entered(entered - 1 - lot.stack / 3))
+        } else if let Some(depth) = opened.iter().position(|start| *start == lot.stack) {
+            // The node ends before the text of the label does.
+            place.tail = len - 3 * (left - depth);
+            Some(Lot::opened(left - 1 - depth))
+        } else {
+            None
+        };
+        if let Some(stack) = within {
+            lot.top = true;
+            told.push(Lot { stack, ..*lot });
+        }
+    }
+
+    (places, lots, told, seen)
 }
 
-/// Match two sequences.
-#[allow(clippy::too_many_lines)]
-fn match_sequences(
-    tokenizer: &mut Tokenizer,
-    sequences: &mut [Sequence],
-    open: usize,
-    close: usize,
-) {
-    let spec = sequences[close].rule.spec();
-
-    // Number of markers to use from the sequence.
-    let take = if sequences[open].size >= spec.max && sequences[close].size >= spec.max {
-        spec.max
-    } else {
-        spec.min
+/// Make the node of `pair` in the events: the markers that each of its
+/// runs gives are a sequence of the node, and what is between them is its
+/// text. A run that is in other text leaves the node open at that end of
+/// this text: it starts where the text does, or ends where it does.
+fn form(tokenizer: &mut Tokenizer, places: &mut [Place], lots: &mut [Lot], pair: Pair) {
+    let Some(side) = pair.open.or(pair.close) else {
+        return;
     };
-
+    let spec = lots[side].rule().spec();
+    let take = pair.take;
     let names = if take == 1 { spec.lone } else { spec.double }
         .expect("expected a node for the markers taken");
     let (group_name, seq_name, text_name) = (names.whole, names.sequence, names.text);
-    let open_index = sequences[open].index;
-    let close_index = sequences[close].index;
-    let open_exit = sequences[open].end_point.clone();
-    let close_enter = sequences[close].start_point.clone();
-
-    // No need to worry about `VS`, because sequences are only actual characters.
-    sequences[open].size -= take;
-    sequences[close].size -= take;
-    sequences[open].end_point.column -= take;
-    sequences[open].end_point.index -= take;
-    sequences[close].start_point.column += take;
-    sequences[close].start_point.index += take;
-
-    // A remainder too short to pair again is text.
-    if sequences[close].size > 0 && sequences[close].size < spec.min {
-        sequences[close].open = false;
-        sequences[close].close = false;
-    }
-
-    if sequences[open].size > 0 && sequences[open].size < spec.min {
-        sequences[open].open = false;
-        sequences[open].close = false;
-    }
+    let event = |kind: Kind, name: Name, point: &Point| Event {
+        kind,
+        name,
+        point: point.clone(),
+        link: None,
+    };
 
     // Opening.
-    tokenizer.map.add_before(
-        // Add after the current sequence (it might remain).
-        open_index + 2,
-        0,
-        vec![
-            Event {
-                kind: Kind::Enter,
-                name: group_name,
-                point: sequences[open].end_point.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Enter,
-                name: seq_name,
-                point: sequences[open].end_point.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Exit,
-                name: seq_name,
-                point: open_exit.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Enter,
-                name: text_name,
-                point: open_exit,
-                link: None,
-            },
-        ],
-    );
-    // Closing.
-    tokenizer.map.add(
-        close_index,
-        0,
-        vec![
-            Event {
-                kind: Kind::Exit,
-                name: text_name,
-                point: close_enter.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Enter,
-                name: seq_name,
-                point: close_enter,
-                link: None,
-            },
-            Event {
-                kind: Kind::Exit,
-                name: seq_name,
-                point: sequences[close].start_point.clone(),
-                link: None,
-            },
-            Event {
-                kind: Kind::Exit,
-                name: group_name,
-                point: sequences[close].start_point.clone(),
-                link: None,
-            },
-        ],
-    );
-
-    // A sequence with no markers left is taken out: it opens and closes
-    // nothing more.
-    if sequences[close].size == 0 {
-        sequences[close].open = false;
-        sequences[close].close = false;
-        tokenizer.map.add(close_index, 2, vec![]);
-    } else {
-        // Shift remaining closing sequence forward.
-        // Do it here because a sequence can open and close different
-        // other sequences, and the remainder can be on any side or
-        // somewhere in the middle.
-        tokenizer.events[close_index].point = sequences[close].start_point.clone();
+    if let Some(open) = pair.open {
+        let open_index = places[open].index;
+        let open_exit = places[open].end_point.clone();
+        // No need to worry about `VS`, because sequences are only actual characters.
+        lots[open].spend(take);
+        places[open].end_point.column -= take;
+        places[open].end_point.index -= take;
+        let start = &places[open].end_point;
+        tokenizer.map.add_before(
+            // Add after the current sequence (it might remain).
+            open_index + 2,
+            0,
+            vec![
+                event(Kind::Enter, group_name, start),
+                event(Kind::Enter, seq_name, start),
+                event(Kind::Exit, seq_name, &open_exit),
+                event(Kind::Enter, text_name, &open_exit),
+            ],
+        );
+        // A sequence with no markers left is taken out.
+        if lots[open].size == 0 {
+            tokenizer.map.add(open_index, 2, vec![]);
+        } else {
+            tokenizer.events[open_index + 1].point = places[open].end_point.clone();
+        }
+    } else if let Some(first) = tokenizer.events.first() {
+        let start = first.point.clone();
+        tokenizer.map.add_before(
+            pair.close.map_or(0, |close| places[close].lead),
+            0,
+            vec![
+                event(Kind::Enter, group_name, &start),
+                event(Kind::Enter, text_name, &start),
+            ],
+        );
+        tokenizer.halves.0 += 2;
     }
 
-    if sequences[open].size == 0 {
-        sequences[open].open = false;
-        sequences[open].close = false;
-        tokenizer.map.add(open_index, 2, vec![]);
-    } else {
-        tokenizer.events[open_index + 1].point = sequences[open].end_point.clone();
+    // Closing.
+    if let Some(close) = pair.close {
+        let close_index = places[close].index;
+        let close_enter = places[close].start_point.clone();
+        lots[close].spend(take);
+        places[close].start_point.column += take;
+        places[close].start_point.index += take;
+        let end = &places[close].start_point;
+        tokenizer.map.add(
+            close_index,
+            0,
+            vec![
+                event(Kind::Exit, text_name, &close_enter),
+                event(Kind::Enter, seq_name, &close_enter),
+                event(Kind::Exit, seq_name, end),
+                event(Kind::Exit, group_name, end),
+            ],
+        );
+        if lots[close].size == 0 {
+            tokenizer.map.add(close_index, 2, vec![]);
+        } else {
+            // Shift remaining closing sequence forward.
+            // Do it here because a sequence can open and close different
+            // other sequences, and the remainder can be on any side or
+            // somewhere in the middle.
+            tokenizer.events[close_index].point = places[close].start_point.clone();
+        }
+    } else if let Some(last) = tokenizer.events.last() {
+        let end = last.point.clone();
+        tokenizer.map.add(
+            pair.open
+                .map_or(tokenizer.events.len(), |open| places[open].tail),
+            0,
+            vec![
+                event(Kind::Exit, text_name, &end),
+                event(Kind::Exit, group_name, &end),
+            ],
+        );
+        tokenizer.halves.1 += 2;
     }
 }
 

@@ -9,9 +9,14 @@ struct WireDecoder {
     ///
     /// - Throws: ``MarkdownCoreError`` with the code a failure message carries.
     static func decode(_ wire: UnsafePointer<UInt8>, unit: TextUnit) throws -> DocumentRecord {
-        let size = UInt32(littleEndian: UnsafeRawPointer(wire + 4).loadUnaligned(as: UInt32.self))
-        var reader = WireDecoder(data: UnsafeBufferPointer(start: wire, count: Int(size)), unit: unit)
+        var reader = WireDecoder(data: message(wire), unit: unit)
         return try reader.decode()
+    }
+
+    /// The whole message at `wire`, whose header gives its length.
+    static func message(_ wire: UnsafePointer<UInt8>) -> UnsafeBufferPointer<UInt8> {
+        let size = UInt32(littleEndian: UnsafeRawPointer(wire + 4).loadUnaligned(as: UInt32.self))
+        return UnsafeBufferPointer(start: wire, count: Int(size))
     }
 
     /// Each failure's code by its `u32` status.
@@ -22,20 +27,21 @@ struct WireDecoder {
         4: .staleRevision,
         5: .invalidEdit,
         6: .sessionClosed,
+        7: .invalidProfile,
     ]
 
     // The contract's enums, in the order of their wire indices.
-    private static let flavors: [ListFlavor] = [.bullet, .ordered]
-    private static let delimiters: [OrderedListDelimiter] = [.period, .parenthesis]
-    private static let statuses: [TaskStatus] = [.open, .done, .question, .cancelled]
-    private static let flows: [Flow] = [.none, .left, .center, .right]
+    static let flavors: [ListFlavor] = [.bullet, .ordered]
+    static let delimiters: [OrderedListDelimiter] = [.period, .parenthesis]
+    static let statuses: [TaskStatus] = [.open, .done, .question, .cancelled]
+    static let flows: [Flow] = [.none, .left, .center, .right]
     private static let placements: [Placement] = [.embedded, .standalone]
     private static let modes: [BibMode] = [.normal, .authorInText, .suppressAuthor]
 
-    private let data: UnsafeBufferPointer<UInt8>
+    let data: UnsafeBufferPointer<UInt8>
     private let unit: TextUnit
     /// The header: the mark, the `u32` message length, the `u8` status.
-    private var offset = 9
+    private(set) var offset = 9
     /// The records built and not yet taken by a parent.
     private var nodes: [MarkupRecord] = []
     /// Where the nodes of the record in hand start, and the next one its
@@ -46,15 +52,13 @@ struct WireDecoder {
     private var footnotes: [UInt64: FootnoteRecord] = [:]
     private var references: [UInt64: ReferenceRecord] = [:]
 
-    private init(data: UnsafeBufferPointer<UInt8>, unit: TextUnit) {
+    init(data: UnsafeBufferPointer<UInt8>, unit: TextUnit) {
         self.data = data
         self.unit = unit
     }
 
     private mutating func decode() throws -> DocumentRecord {
-        if data[8] == 1 {
-            throw MarkdownCoreError(code: Self.codes[u32()] ?? .kindMismatch)
-        }
+        if data[8] == 1 { throw Self.failure(data) }
         // The document's record is the last; its definition tables end the
         // message.
         while true {
@@ -66,7 +70,7 @@ struct WireDecoder {
     // MARK: Records
 
     /// Reads one record and replaces the nodes it takes with the one it builds.
-    private mutating func record() -> MarkupRecord {
+    mutating func record() -> MarkupRecord {
         // swift-format-ignore: NeverForceUnwrap
         let kind = NodeKind(rawValue: Int32(u8()))!
         let fields = InheritedFields(
@@ -312,7 +316,7 @@ extension WireDecoder {
 
 // The message's compound values: attributes, destinations and metadata.
 extension WireDecoder {
-    private mutating func attributes() -> Attributes {
+    mutating func attributes() -> Attributes {
         let classes = list { $0.text() }
         let records = list { Record(name: $0.text(), value: $0.text()) }
         return Attributes(classes: classes, records: records)
@@ -390,7 +394,7 @@ extension WireDecoder {
 
 // The message's values: counts, scalars and text.
 extension WireDecoder {
-    private mutating func optional<Value>(_ read: (inout Self) -> Value) -> Value? {
+    mutating func optional<Value>(_ read: (inout Self) -> Value) -> Value? {
         bool() ? read(&self) : nil
     }
 
@@ -399,7 +403,7 @@ extension WireDecoder {
         bool() ? 1 : 0
     }
 
-    private mutating func list<Value>(_ read: (inout Self) -> Value) -> [Value] {
+    mutating func list<Value>(_ read: (inout Self) -> Value) -> [Value] {
         let size = count()
         var values: [Value] = []
         values.reserveCapacity(size)
@@ -407,29 +411,33 @@ extension WireDecoder {
         return values
     }
 
-    private mutating func count() -> Int {
+    mutating func count() -> Int {
         Int(u32())
     }
 
-    private mutating func index<Value>(_ values: [Value]) -> Value {
+    mutating func index<Value>(_ values: [Value]) -> Value {
         values[Int(u8())]
     }
 
-    private mutating func bool() -> Bool {
+    mutating func bool() -> Bool {
         u8() == 1
     }
 
-    private mutating func text() -> String {
+    mutating func text() -> String {
         // The parser writes UTF-8 only.
         // swiftlint:disable:next optional_data_string_conversion
         String(decoding: slice(count()), as: UTF8.self)
     }
 
-    private mutating func u8() -> UInt8 {
+    mutating func u8() -> UInt8 {
         slice(1).first ?? 0
     }
 
-    private mutating func u32() -> UInt32 {
+    mutating func u16() -> UInt16 {
+        little(slice(2), as: UInt16.self)
+    }
+
+    mutating func u32() -> UInt32 {
         little(slice(4), as: UInt32.self)
     }
 
@@ -437,7 +445,7 @@ extension WireDecoder {
         little(slice(8), as: UInt64.self)
     }
 
-    private mutating func i64() -> Int64 {
+    mutating func i64() -> Int64 {
         Int64(bitPattern: u64())
     }
 

@@ -4,10 +4,15 @@ use crate::construct::{document, heading};
 use crate::event::{Event, Point};
 use crate::session::index::{DefLookup, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature, RuleId};
+use crate::session::text::TextStore;
+use crate::session::tree::Prior;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
-use crate::tokenizer::{Definitions, Tokenizer};
-use std::cell::Cell;
+use crate::tokenizer::{Ask, Definitions, Tokenizer};
+use crate::util::constant::TAB_SIZE;
+use crate::util::line::{Line, LineScan};
+use crate::util::row::RowScan;
+use std::borrow::Cow;
 
 /// Info needed, in all content types, when parsing markdown.
 ///
@@ -23,10 +28,19 @@ pub struct ParseState<'a> {
     pub profile: Option<&'a DialectProfile>,
     /// Optional indexed definition lookup (`None` falls back to `definitions`).
     pub lookup: Option<&'a RelationIndex>,
-    /// Furthest lookahead byte offset inspected across multi-line probes.
-    pub max_seen: Cell<usize>,
-    /// Count of definition lookup probes executed.
-    pub lookup_calls: Cell<usize>,
+    /// The text that the bytes are a window of, and where in it they
+    /// start: `None` when the bytes are all of the text. What a line is
+    /// past the window is asked of it, so that a long line is told what
+    /// it is from its first bytes.
+    pub store: Option<(&'a TextStore, usize)>,
+    /// What the text told before of lines past the window, and tells
+    /// still: an answer that took the lines up to a far one to tell is
+    /// not asked again.
+    pub known: &'a [Ask],
+    /// The tiles of a parse before, which tell of lines past the window
+    /// still: the lines that go on in their containers are passed by
+    /// what the tiles sum up of them.
+    pub prior: Option<Prior<'a>>,
 }
 
 impl ParseState<'_> {
@@ -34,18 +48,126 @@ impl ParseState<'_> {
         self.profile.is_none_or(|p| p.has(feature))
     }
 
+    /// Where the text ends, from where the bytes start.
+    pub fn end(&self) -> usize {
+        self.store
+            .map_or(self.bytes.len(), |(store, base)| store.len_bytes() - base)
+    }
+
+    /// The byte at `index`, in the window or past it.
+    pub fn at(&self, index: usize) -> Option<u8> {
+        match (self.bytes.get(index), self.store) {
+            (Some(byte), _) => Some(*byte),
+            (None, Some((store, base))) => store.byte_at(base + index),
+            (None, None) => None,
+        }
+    }
+
+    /// Where the line that holds the byte at `index` ends, before its
+    /// line ending: in the window when the line ends there.
+    pub fn line_end(&self, index: usize) -> usize {
+        let found = self.bytes[index.min(self.bytes.len())..]
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'));
+        match (found, self.store) {
+            (Some(more), _) => index + more,
+            (None, Some((store, base))) => store.line_end_from(base + index) - base,
+            (None, None) => self.bytes.len(),
+        }
+    }
+
+    /// The bytes from `from` to `to`, of the window or read past it.
+    pub fn far(&self, from: usize, to: usize) -> Cow<'_, [u8]> {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                let mut out = Vec::new();
+                store.read_into(crate::ast::Bounds::new(base + from, base + to), &mut out);
+                Cow::Owned(out)
+            }
+            _ => Cow::Borrowed(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
+    /// What the bytes from `from` to `to`, which no line ends in, are to
+    /// a table: summed up from the text when the window does not hold
+    /// them, so that a long line is not read for it.
+    pub fn row(&self, from: usize, to: usize) -> RowScan {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                store.row(crate::ast::Bounds::new(base + from, base + to))
+            }
+            _ => RowScan::of(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
+    /// What the bytes from `from` to `to`, which no line ends in, are to
+    /// the lines that the text tells of, summed up as [`row`][Self::row]
+    /// is.
+    pub fn scan(&self, from: usize, to: usize) -> LineScan {
+        match self.store {
+            Some((store, base)) if to > self.bytes.len() => {
+                store.scan(crate::ast::Bounds::new(base + from, base + to))
+            }
+            _ => LineScan::of(&self.bytes[from.min(to)..to.min(self.bytes.len())]),
+        }
+    }
+
+    /// Where the first line at or after `from`, where a line starts, is
+    /// `line`: the text tells so past each line that is none, and where
+    /// the bytes are all of the text each line is read.
+    pub fn line_from(&self, from: usize, line: Line) -> Option<usize> {
+        if let Some((store, base)) = self.store {
+            return store.line_from(base + from, line).map(|at| at - base);
+        }
+        let mut at = from;
+        while at < self.bytes.len() {
+            let end = self.line_end(at);
+            if LineScan::of(&self.bytes[at..end]).is(line) {
+                return Some(at);
+            }
+            at = self.line_after(end);
+        }
+        None
+    }
+
+    /// Where the line starts that holds the byte at `index`.
+    pub fn line_back(&self, index: usize) -> usize {
+        match self.store {
+            Some((store, base)) => store.line_start_from(base + index).saturating_sub(base),
+            None => self.bytes[..index.min(self.bytes.len())]
+                .iter()
+                .rposition(|byte| matches!(byte, b'\n' | b'\r'))
+                .map_or(0, |at| at + 1),
+        }
+    }
+
+    /// Where the line starts after the one that ends at `end`, before its
+    /// line ending.
+    pub fn line_after(&self, end: usize) -> usize {
+        end + 1 + usize::from(self.at(end) == Some(b'\r') && self.at(end + 1) == Some(b'\n'))
+    }
+
+    /// Where the spaces and tabs from `point` end, before `end`, and how
+    /// much columns they take.
+    pub fn indent(&self, point: &Point, end: usize) -> (usize, usize) {
+        let mut index = point.index;
+        let mut column = point.column;
+        while index < end {
+            match self.at(index) {
+                Some(b' ') => column += 1,
+                Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
+                _ => break,
+            }
+            index += 1;
+        }
+        (index, column - point.column)
+    }
+
     pub fn has_rule(&self, id: RuleId) -> bool {
         self.profile.is_none_or(|p| p.has_rule(id))
     }
 
-    pub fn note_seen(&self, end_offset: usize) {
-        if end_offset > self.max_seen.get() {
-            self.max_seen.set(end_offset);
-        }
-    }
-
     pub fn check_link(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_link(normalized)
         } else {
@@ -54,7 +176,6 @@ impl ParseState<'_> {
     }
 
     pub fn check_note(&self, normalized: &str) -> bool {
-        self.lookup_calls.set(self.lookup_calls.get() + 1);
         if let Some(lookup) = self.lookup {
             lookup.has_note(normalized)
         } else {
@@ -74,8 +195,9 @@ pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
         definitions: Definitions::default(),
         profile: None,
         lookup: None,
-        max_seen: Cell::new(0),
-        lookup_calls: Cell::new(0),
+        store: None,
+        known: &[],
+        prior: None,
     };
 
     let start = Point {

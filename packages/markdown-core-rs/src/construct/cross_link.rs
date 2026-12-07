@@ -94,6 +94,7 @@ fn open_second(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'[') {
         tokenizer.consume();
         tokenizer.exit(Name::CrossLinkMarker);
+        tokenizer.opened();
         State::Next(StateName::CrossLink(Step::Dest {
             part: Part::Bare,
             open: false,
@@ -122,8 +123,8 @@ pub enum Part {
 /// ```
 fn dest(tokenizer: &mut Tokenizer, part: Part, open: bool) -> State {
     match tokenizer.current {
-        None | Some(b'\n' | b'[') => State::Nok,
-        Some(b']' | b'|') if part != Part::Filled => State::Nok,
+        None | Some(b'\n' | b'[') => tokenizer.stop(),
+        Some(b']' | b'|') if part != Part::Filled => tokenizer.stop(),
         Some(b']') => {
             tokenizer.exit(Name::CrossLinkDest);
             State::Redo(StateName::CrossLink(Step::Close))
@@ -139,7 +140,7 @@ fn dest(tokenizer: &mut Tokenizer, part: Part, open: bool) -> State {
         // destination. In a cell, where `\\|` is `\|`, so is `\\\|`.
         Some(b'\\') if separator(tokenizer) => {
             if part != Part::Filled {
-                return State::Nok;
+                return tokenizer.stop();
             }
             if open {
                 tokenizer.exit(Name::CrossLinkDest);
@@ -148,7 +149,7 @@ fn dest(tokenizer: &mut Tokenizer, part: Part, open: bool) -> State {
             tokenizer.consume();
             State::Next(StateName::CrossLink(Step::Pipe))
         }
-        Some(b'#') if part == Part::Hash => State::Nok,
+        Some(b'#') if part == Part::Hash => tokenizer.stop(),
         Some(code) => {
             if !open {
                 tokenizer.enter(Name::CrossLinkDest);
@@ -219,7 +220,7 @@ fn label_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn label(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'\n' | b'[') => State::Nok,
+        None | Some(b'\n' | b'[') => tokenizer.stop(),
         Some(b']') => {
             tokenizer.exit(Name::CrossLinkLabel);
             State::Redo(StateName::CrossLink(Step::Close))
@@ -257,7 +258,7 @@ fn close_second(tokenizer: &mut Tokenizer) -> State {
             Name::CrossLink,
         )))
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 

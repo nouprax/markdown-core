@@ -57,7 +57,7 @@
 //! [callout]: crate::construct::callout
 
 use crate::construct::parts::space_or_tab::space_or_tab;
-use crate::event::{Event, Name, Point};
+use crate::event::{Event, Kind, Name, Point};
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::slice::advance;
@@ -142,7 +142,22 @@ pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Po
                     State::Next(StateName::Attributes(Step::Tail)),
                 );
                 if state == State::Ok {
-                    return Some((advance(bytes, start, cut), scratch.events));
+                    // The spaces and tabs between the text and the
+                    // attributes are neither's.
+                    let cut = advance(bytes, start, cut);
+                    let mut events = Vec::with_capacity(scratch.events.len() + 2);
+                    if cut.index < at {
+                        for (kind, place) in [(Kind::Enter, &cut), (Kind::Exit, &point)] {
+                            events.push(Event {
+                                kind,
+                                name: Name::SpaceOrTab,
+                                point: place.clone(),
+                                link: None,
+                            });
+                        }
+                    }
+                    events.append(&mut scratch.events);
+                    return Some((cut, events));
                 }
             }
             _ => {}
@@ -150,6 +165,46 @@ pub fn line_tail(tokenizer: &Tokenizer, start: &Point, end: usize) -> Option<(Po
         at += 1;
     }
     None
+}
+
+/// Whether attributes that end a line could start in `start..end` of it,
+/// where the line goes on after `end`: at a brace, not escaped, whose
+/// attributes the end of the bytes stops, or which end there. What the
+/// line is after `end` then tells whether they end it.
+pub fn line_open(tokenizer: &Tokenizer, start: usize, end: usize) -> bool {
+    if !tokenizer.has_feature(crate::session::profile::Feature::Attributes) {
+        return false;
+    }
+    let bytes = tokenizer.parse_state.bytes;
+    let mut at = start;
+    while at < end {
+        match bytes[at] {
+            b'\\' if at + 1 < end && bytes[at + 1].is_ascii_punctuation() => {
+                at += 2;
+                continue;
+            }
+            b'{' => {
+                let point = Point {
+                    line: 1,
+                    column: 1,
+                    index: at,
+                    vs: 0,
+                };
+                let mut scratch = Tokenizer::new(point, tokenizer.parse_state);
+                let state = scratch.run(
+                    (at, 0),
+                    (end, 0),
+                    State::Next(StateName::Attributes(Step::Tail)),
+                );
+                if state == State::Ok || scratch.exhausted() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// At attributes that end a block's line, but for spaces and tabs.
@@ -208,10 +263,12 @@ fn start(tokenizer: &mut Tokenizer, line: bool) -> State {
     if tokenizer.has_feature(crate::session::profile::Feature::Attributes)
         && tokenizer.current == Some(b'{')
     {
+        let start = tokenizer.point.index;
         tokenizer.enter(Name::Attributes);
         tokenizer.enter(Name::AttributesMarker);
         tokenizer.consume();
         tokenizer.exit(Name::AttributesMarker);
+        tokenizer.opened_as(start, start + 1);
         State::Next(StateName::Attributes(Step::Between { eol: line, line }))
     } else {
         State::Nok
@@ -255,7 +312,7 @@ fn between(tokenizer: &mut Tokenizer, eol: bool, line: bool) -> State {
             State::Next(StateName::Attributes(Step::Marked { first: true, line }))
         }
         byte if name_byte(byte) => State::Redo(StateName::Attributes(Step::NameStart { line })),
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 
@@ -287,7 +344,7 @@ fn marked(tokenizer: &mut Tokenizer, first: bool, line: bool) -> State {
         tokenizer.consume();
         State::Next(StateName::Attributes(Step::Marked { first: false, line }))
     } else if first {
-        State::Nok
+        tokenizer.stop()
     } else {
         let name = tokenizer.events[tokenizer.events.len() - 1].name;
         tokenizer.exit(name);
@@ -329,7 +386,7 @@ fn name_inside(tokenizer: &mut Tokenizer, line: bool) -> State {
         tokenizer.exit(Name::AttributeRecord);
         State::Redo(StateName::Attributes(Step::Between { eol: line, line }))
     } else {
-        State::Nok
+        tokenizer.stop()
     }
 }
 
@@ -364,8 +421,8 @@ fn value_start(tokenizer: &mut Tokenizer, line: bool) -> State {
 /// ```
 fn quoted(tokenizer: &mut Tokenizer, quote: u8, line: bool) -> State {
     match tokenizer.current {
-        None => State::Nok,
-        Some(b'\n') if line => State::Nok,
+        None => tokenizer.stop(),
+        Some(b'\n') if line => tokenizer.stop(),
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();

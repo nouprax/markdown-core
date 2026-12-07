@@ -322,28 +322,25 @@ fn marker_test_after(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
-/// Whether the raw line starting at `index` of `bytes` may hold a definition
-/// marker, after the bytes a container prefix may have: a quick refusal of
-/// almost every line, before a lookahead decides.
-pub fn marks(bytes: &[u8], mut index: usize) -> bool {
-    while index < bytes.len() && matches!(bytes[index], b'\t' | b' ' | b'>') {
+/// Whether the raw line starting at `index` may hold a definition marker,
+/// after the bytes a container prefix may have: a quick refusal of almost
+/// every line, before a lookahead decides. `at` tells each byte of the
+/// text, and none where the text ends.
+pub fn marks(at: impl Fn(usize) -> Option<u8>, mut index: usize) -> bool {
+    while matches!(at(index), Some(b'\t' | b' ' | b'>')) {
         index += 1;
     }
-    matches!(bytes.get(index), Some(b':'))
-        && matches!(
-            bytes.get(index + 1),
-            None | Some(b'\t' | b'\n' | b'\r' | b' ')
-        )
+    at(index) == Some(b':') && matches!(at(index + 1), None | Some(b'\t' | b'\n' | b'\r' | b' '))
 }
 
-/// Whether the raw line starting at `index` of `bytes` is blank, after the
-/// bytes a container prefix may have; and where the line after it starts.
-pub fn blank_at(bytes: &[u8], mut index: usize) -> Option<usize> {
-    while index < bytes.len() && matches!(bytes[index], b'\t' | b' ' | b'>') {
+/// Whether the raw line starting at `index` is blank, after the bytes a
+/// container prefix may have; and where the line after it starts.
+pub fn blank_at(at: impl Fn(usize) -> Option<u8>, mut index: usize) -> Option<usize> {
+    while matches!(at(index), Some(b'\t' | b' ' | b'>')) {
         index += 1;
     }
-    match bytes.get(index) {
-        Some(b'\r') if bytes.get(index + 1) == Some(&b'\n') => Some(index + 2),
+    match at(index) {
+        Some(b'\r') if at(index + 1) == Some(b'\n') => Some(index + 2),
         Some(b'\n' | b'\r') => Some(index + 1),
         _ => None,
     }

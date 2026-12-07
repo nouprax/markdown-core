@@ -1,4 +1,5 @@
-//! Frontmatter occurs at the start of the document.
+//! Frontmatter occurs in the [flow][] content type, at the start of the
+//! document.
 //!
 //! ## Grammar
 //!
@@ -37,11 +38,17 @@
 //!
 //! * [`micromark-extension-frontmatter`](https://github.com/micromark/micromark-extension-frontmatter)
 //!
+//! [flow]: crate::construct::flow
 
+use crate::choice::Starts;
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::constant::FRONTMATTER_SEQUENCE_SIZE;
+
+/// Bytes this construct can start at.
+pub const STARTS: Starts = Starts::Bytes(b"-");
 
 /// Start of frontmatter.
 ///
@@ -53,7 +60,7 @@ use crate::util::constant::FRONTMATTER_SEQUENCE_SIZE;
 /// ```
 fn start(tokenizer: &mut Tokenizer) -> State {
     // Indent not allowed.
-    if tokenizer.current == Some(b'-') {
+    if tokenizer.front && tokenizer.point.index == 0 && tokenizer.current == Some(b'-') {
         let marker = tokenizer.current.unwrap();
         tokenizer.enter(Name::Frontmatter);
         tokenizer.enter(Name::FrontmatterFence);
@@ -101,14 +108,7 @@ fn open_sequence(tokenizer: &mut Tokenizer, marker: u8, size: usize) -> State {
 fn open_after(tokenizer: &mut Tokenizer, marker: u8) -> State {
     if let Some(b'\n') = tokenizer.current {
         tokenizer.exit(Name::FrontmatterFence);
-        tokenizer.enter(Name::LineEnding);
-        tokenizer.consume();
-        tokenizer.exit(Name::LineEnding);
-        tokenizer.attempt(
-            State::Next(StateName::Frontmatter(Step::After)),
-            State::Next(StateName::Frontmatter(Step::ContentStart { marker })),
-        );
-        State::Next(StateName::Frontmatter(Step::CloseStart { marker }))
+        raw_lines::open(tokenizer, RawLeaf::Front(marker))
     } else {
         State::Nok
     }
@@ -176,97 +176,12 @@ fn close_after(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
-/// Start of content chunk.
-///
-/// ```markdown
-///   | ---
-/// > | title: "Venus"
-///     ^
-///   | ---
-/// ```
-fn content_start(tokenizer: &mut Tokenizer, marker: u8) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => State::Redo(StateName::Frontmatter(Step::ContentEnd { marker })),
-        Some(_) => {
-            tokenizer.enter(Name::FrontmatterChunk);
-            State::Redo(StateName::Frontmatter(Step::ContentInside { marker }))
-        }
-    }
-}
-
-/// In content chunk.
-///
-/// ```markdown
-///   | ---
-/// > | title: "Venus"
-///     ^
-///   | ---
-/// ```
-fn content_inside(tokenizer: &mut Tokenizer, marker: u8) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => {
-            tokenizer.exit(Name::FrontmatterChunk);
-            State::Redo(StateName::Frontmatter(Step::ContentEnd { marker }))
-        }
-        Some(_) => {
-            tokenizer.consume();
-            State::Next(StateName::Frontmatter(Step::ContentInside { marker }))
-        }
-    }
-}
-
-/// End of content chunk.
-///
-/// ```markdown
-///   | ---
-/// > | title: "Venus"
-///                   ^
-///   | ---
-/// ```
-fn content_end(tokenizer: &mut Tokenizer, marker: u8) -> State {
-    match tokenizer.current {
-        None => State::Nok,
-        Some(b'\n') => {
-            tokenizer.enter(Name::LineEnding);
-            tokenizer.consume();
-            tokenizer.exit(Name::LineEnding);
-            tokenizer.attempt(
-                State::Next(StateName::Frontmatter(Step::After)),
-                State::Next(StateName::Frontmatter(Step::ContentStart { marker })),
-            );
-            State::Next(StateName::Frontmatter(Step::CloseStart { marker }))
-        }
-        Some(_) => unreachable!("expected eof/eol"),
-    }
-}
-
-/// After frontmatter.
-///
-/// ```markdown
-///   | ---
-///   | title: "Venus"
-/// > | ---
-///        ^
-/// ```
-fn after(tokenizer: &mut Tokenizer) -> State {
-    debug_assert!(
-        matches!(tokenizer.current, None | Some(b'\n')),
-        "expected eol/eof after closing fence"
-    );
-    tokenizer.exit(Name::Frontmatter);
-    State::Ok
-}
-
 /// Steps of this construct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
     OpenSequence { marker: u8, size: usize },
     OpenAfter { marker: u8 },
-    After,
-    ContentStart { marker: u8 },
-    ContentInside { marker: u8 },
-    ContentEnd { marker: u8 },
     CloseStart { marker: u8 },
     CloseSequence { marker: u8, size: usize },
     CloseAfter,
@@ -284,10 +199,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Start => start(tokenizer),
         Step::OpenSequence { marker, size } => open_sequence(tokenizer, marker, size),
         Step::OpenAfter { marker } => open_after(tokenizer, marker),
-        Step::After => after(tokenizer),
-        Step::ContentStart { marker } => content_start(tokenizer, marker),
-        Step::ContentInside { marker } => content_inside(tokenizer, marker),
-        Step::ContentEnd { marker } => content_end(tokenizer, marker),
         Step::CloseStart { marker } => close_start(tokenizer, marker),
         Step::CloseSequence { marker, size } => close_sequence(tokenizer, marker, size),
         Step::CloseAfter => close_after(tokenizer),

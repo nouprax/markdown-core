@@ -1,19 +1,32 @@
-//! Persistent 3-level B-tree sum-tree (`BlockTree`) of tile-relative syntax fragments.
+//! The tiles of a document (`TileTree`): tile-relative syntax fragments in a summarized tree.
 //!
-//! Separates immutable syntax content (`Arc<BlockRecord>`, `Arc<InlineData>`,
+//! Separates immutable syntax content (`Arc<TileRecord>`, `Arc<InlineData>`,
 //! `Arc<Vec<TileItem>>` with tile-relative `Bounds`) from absolute document byte offsets,
 //! supporting both top-level and container-interior incremental splicing in `O(log B)`
 //! with zero recursive functions or recursive `Clone`/`Drop` instantiations.
 
-use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Flow, Kind, Node, Note, Referent, Status};
-use crate::event::Event;
+use crate::ast::{
+    Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Item, Kind, Node, Note,
+    Referent, Scalar, Status, Value,
+};
+use crate::construct::attention::{Lot, Pair};
+use crate::construct::raw_lines;
+use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
+use crate::session::scope::{
+    Balance, Blocks, BodyRun, Bytes, Depths, Peers, Seal, Seals, Side, TileStats, Tiles, TokenRun,
+    Tokens, Width,
+};
+use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
+use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
-use crate::tokenizer::{Container, FlowState};
+use crate::to_ast::raw_held;
+use crate::tokenizer::{
+    Ask, Brackets, Container, ContainerState, FlowState, LexMode, LinePos, RowSort, SpanEnds,
+};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
-
-const BLOCK_FANOUT: usize = 64;
-const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
 
 /// Active open container descriptor at a tile border.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +36,10 @@ pub struct ContainerFrame {
     pub blank_initial: bool,
     pub closed: bool,
     pub marker: u8,
+    /// Whether the header of a callout ended at the border, right in
+    /// this container: a lax line after the border is the first content
+    /// of the callout.
+    pub headed: bool,
 }
 
 fn vacant_frames() -> Arc<[ContainerFrame]> {
@@ -44,6 +61,7 @@ fn hash_frames(frames: &[ContainerFrame]) -> u64 {
         h = h.rotate_left(13) ^ u64::from(f.blank_initial);
         h = h.rotate_left(13) ^ u64::from(f.closed);
         h = h.rotate_left(13) ^ u64::from(f.marker);
+        h = h.rotate_left(13) ^ u64::from(f.headed);
     }
     h
 }
@@ -55,6 +73,8 @@ pub struct CheckpointState {
     pub at_doc_start: bool,
     pub exited: Option<Container>,
     pub flow: FlowState,
+    /// Where in its line the border is.
+    pub pos: LinePos,
     pub containers: Arc<[ContainerFrame]>,
     pub containers_hash: u64,
 }
@@ -65,6 +85,7 @@ impl PartialEq for CheckpointState {
             && self.at_doc_start == other.at_doc_start
             && self.exited == other.exited
             && self.flow == other.flow
+            && self.pos == other.pos
             && self.containers_hash == other.containers_hash
             && (Arc::ptr_eq(&self.containers, &other.containers)
                 || *self.containers == *other.containers)
@@ -82,18 +103,20 @@ impl CheckpointState {
             at_doc_start: true,
             exited: None,
             flow: FlowState::Idle,
+            pos: LinePos::LineStart,
             containers: vacant_frames(),
             containers_hash: hash_frames(&[]),
         }
     }
 
-    /// Construct a checkpoint state with explicit open container stack `frames` and `flow`.
+    /// Construct a checkpoint state with explicit open container stack
+    /// `frames` and `flow`, at `pos` of its line.
     #[must_use]
     pub fn new(
         profile_id: ProfileId,
         at_doc_start: bool,
         exited: Option<Container>,
-        flow: FlowState,
+        (flow, pos): (FlowState, LinePos),
         frames: &[ContainerFrame],
     ) -> Self {
         let containers = if frames.is_empty() {
@@ -106,9 +129,68 @@ impl CheckpointState {
             at_doc_start,
             exited,
             flow,
+            pos,
             containers,
             containers_hash: hash_frames(frames),
         }
+    }
+
+    /// Whether a row of a table is open here, in its line: the scope here
+    /// is that row, and its peers are its cells.
+    #[must_use]
+    pub fn in_row(&self) -> bool {
+        self.pos == LinePos::MidLine
+            && matches!(
+                self.flow,
+                FlowState::TableRow {
+                    sort: RowSort::Head | RowSort::Body,
+                    ..
+                }
+            )
+    }
+
+    /// Whether a line is cut here: one of a paragraph, of a heading, or
+    /// of a leaf that keeps its lines as written.
+    #[must_use]
+    pub fn in_line(&self) -> bool {
+        self.pos == LinePos::MidLine && (self.flow.text() || matches!(self.flow, FlowState::Raw(_)))
+    }
+
+    /// Whether a tile ends here: a piece that ends in a line does not end
+    /// the tile of that line.
+    #[must_use]
+    pub fn ends_tile(&self) -> bool {
+        self.pos == LinePos::LineStart
+    }
+
+    /// How much cells of the row that is open here ended before.
+    #[must_use]
+    pub fn cells(&self) -> usize {
+        match self.flow {
+            FlowState::TableRow { cells, .. } if self.in_row() => cells,
+            _ => 0,
+        }
+    }
+
+    /// How much cells of the delimiter row that goes on here, in its
+    /// line, ended before.
+    #[must_use]
+    pub fn rule_cells(&self) -> usize {
+        match self.flow {
+            FlowState::TableRow {
+                sort: RowSort::Rule,
+                cells,
+                ..
+            } if self.pos == LinePos::MidLine => cells,
+            _ => 0,
+        }
+    }
+
+    /// How deep the scope here is: in each container that is open, and in
+    /// the row that is.
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.containers.len() + usize::from(self.in_row())
     }
 }
 
@@ -148,11 +230,14 @@ pub enum OpenHead {
         rel_min_end: usize,
         rel_term: Vec<Node>,
         compact: bool,
-        prior_items: Vec<Vec<Node>>,
     },
     PeerDefBody {
+        rel_start: usize,
         rel_min_end: usize,
     },
+    /// A row of a table that is cut in its line: its cells are the nodes
+    /// in it. `head` tells that it is the head row of its table.
+    TableRow { rel_start: usize, head: bool },
 }
 
 /// Complete tile-relative block or sibling construct item inside the active container scope.
@@ -171,34 +256,27 @@ pub enum TileNode {
     },
     Definition(Node),
     PeerDefBody {
+        rel_start: usize,
         rel_end: usize,
         content: Vec<Node>,
     },
+    /// The head row of a table, and its delimiter row as far as the tile
+    /// has it: `flows` are the alignments that the cells of the delimiter
+    /// row here tell.
     TableStart {
         rel_span: Bounds,
-        columns: Vec<Flow>,
-        head: Vec<Node>,
-        rows: Vec<Node>,
+        flows: Arc<[Flow]>,
+        head: Node,
+    },
+    /// The delimiter row of a table whose head row is in a tile before,
+    /// or a part of it: it makes no node, and tells the alignments of the
+    /// columns that its cells here are of.
+    TableRule {
+        rel_span: Bounds,
+        flows: Arc<[Flow]>,
     },
     TableRow {
         node: Node,
-    },
-    CodeFencedStart {
-        rel_span: Bounds,
-        info: Option<String>,
-        language: Option<String>,
-        is_formula: bool,
-        finishes: bool,
-        fence_closed: bool,
-        anchor: Option<String>,
-        attributes: Attributes,
-        literal: String,
-    },
-    CodeFencedPiece {
-        rel_end: Option<usize>,
-        finishes: bool,
-        fence_closed: bool,
-        literal: String,
     },
     AnchorLine {
         rel_id_span: Bounds,
@@ -207,6 +285,76 @@ pub enum TileNode {
         quotes_before: u16,
         local_blank_before: Option<bool>,
     },
+    /// Lines of a leaf that has lines in other pieces: `node` is the leaf of
+    /// these lines alone. `resumed` tells that it started before the
+    /// piece, and `open` that lines of it are after; `seam`, that the
+    /// piece starts in a line of it, which goes on with what is before.
+    Leaf {
+        node: Node,
+        resumed: bool,
+        seam: bool,
+        open: bool,
+        lines: LeafLines,
+    },
+}
+
+/// What the lines that a piece holds of a leaf are to the lines of it in
+/// other pieces.
+#[derive(Debug)]
+pub enum LeafLines {
+    /// Lines of a paragraph: the node is the paragraph of them, or the
+    /// heading when an underline ends them. `lead` tells that its first
+    /// node is raw text that goes on from the piece before, of one node
+    /// with the last there, and `tail` that the text ends in raw text that
+    /// goes on in the piece after. `ends` are the loose ends of the lines:
+    /// what ties them to the lines in other tiles. They are those of the
+    /// lines read as one and, in a tile that reads lines as one
+    /// ([`TileRecord::alone`]), those of each line read alone.
+    /// `spans` tells how much nodes of the text that the pieces before
+    /// left open end here, and how much that start here are left open:
+    /// the first nodes of the node, each in the one before, are what is
+    /// here of the first, and its last nodes of the others. `width` is how
+    /// much the text holds, and `rest` how much whitespace it ends with
+    /// after what its last section holds. `floor` tells that the
+    /// outermost node that ends here and the outermost that is left open
+    /// are one, a bracket of citations that goes on through the lines:
+    /// they hold citations of it, and none of its ends. `mute` tells
+    /// whether the innermost node that ends here has none of its
+    /// delimiters in the pieces before, and whether the innermost that
+    /// is left open has none of them here: the cite of a key that ends
+    /// a piece, whose bracket starts the next. `shared` tells
+    /// whether raw text that the pieces before left open ends here, and
+    /// whether raw text that starts here is left open. `bare` is what the
+    /// lines show where raw text that is open before them holds them as
+    /// they are written. `host` tells what the lines are text of.
+    Text {
+        host: TextHost,
+        lead: bool,
+        tail: bool,
+        ends: SpanEnds,
+        bare: u64,
+        spans: Balance,
+        shared: Balance,
+        width: Width,
+        rest: usize,
+        floor: bool,
+        mute: (bool, bool),
+    },
+    /// Lines of a leaf that are kept as written, which `text` is: the
+    /// node is the leaf with none of them, and with the fields that its
+    /// opening line tells where that is here. `sealed` tells that its
+    /// closing line is here.
+    Raw { text: String, sealed: bool },
+}
+
+/// What the lines of text of a leaf are text of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextHost {
+    /// A leaf of their own: a paragraph, a heading, or a cell.
+    Leaf,
+    /// The title of the callout that is open around them: they are of
+    /// its head, and its header ends with their line.
+    Title,
 }
 
 /// Closing span metadata of an open container that exits in this tile.
@@ -222,6 +370,8 @@ pub enum CloseTail {
     },
     Directive {
         rel_end: usize,
+        /// Whether a fence of its own closes the directive.
+        fence_closed: bool,
     },
     Footnote {
         rel_end: usize,
@@ -229,9 +379,15 @@ pub enum CloseTail {
     DefBody {
         rel_end: usize,
     },
+    /// The row is `absent` cells short of the columns of its table:
+    /// each is an empty cell at its last byte.
+    TableRow {
+        rel_end: usize,
+        absent: usize,
+    },
 }
 
-/// Bracketed AST construction operation emitted by a [`BlockRecord`].
+/// Bracketed AST construction operation emitted by a [`TileRecord`].
 #[derive(Debug)]
 pub enum TileItem {
     Node(TileNode),
@@ -254,9 +410,61 @@ pub struct InlineData {
     pub(crate) custom_tokens: Vec<(usize, usize, String, bool)>,
     /// All normalized `DefKey`s probed (both hits and misses) while resolving this host.
     pub probed_defs: Vec<DefKey>,
+    /// The definitions that a link or an image of this host is of: each
+    /// whose node holds the label of one.
+    pub(crate) named: Vec<DefKey>,
+    /// The loose ends of the text of this host.
+    pub(crate) ends: SpanEnds,
+    /// Where each outermost construct starts that a scan stopped in at
+    /// the end of the text, and what the scan is for: the text after the
+    /// tile is asked for it, and not read as one with the tile.
+    pub(crate) stops: Vec<(usize, u64)>,
+    /// Those of them that the text after refused, which the host was then
+    /// read without, and those that it leaves as they were read.
+    pub(crate) bars: Vec<(usize, u64)>,
+    pub(crate) kept: Vec<usize>,
+    /// How much of the text after the tile was read to tell so.
+    pub(crate) follows: Asked,
+    /// What the text starts in and what it ends in, and where the raw
+    /// text starts that goes on from the text before, and that goes on in
+    /// the text after.
+    pub(crate) lex: (LexMode, LexMode),
+    /// Whether the text reads an address where it starts that the text
+    /// before could turn
+    /// ([`Tokenizer::led`](crate::tokenizer::Tokenizer::led)).
+    pub(crate) led: bool,
+    pub(crate) shares: (Option<usize>, Option<usize>),
+    /// The opener of raw text that the text after closes, which the host
+    /// was then read with: where it starts and what closes it.
+    pub(crate) opens: Option<(usize, u64)>,
+    /// The runs of attention markers in no construct of the text, as they
+    /// are written, and how much the text holds: what the runs of the text
+    /// around pair with.
+    pub(crate) lots: Vec<Lot>,
+    pub(crate) width: Width,
+    /// The brackets of the text and those of the text around it: what the
+    /// host was told and read with, and what it tells.
+    pub(crate) brackets: Brackets,
+    /// How those runs pair, where the text around tells so, and the text
+    /// alone would pair them otherwise: the host was then read with it.
+    pub(crate) ties: Option<Vec<Pair>>,
+    /// How much events at the start of the text enter nodes that a run of
+    /// another piece opened, and how much at its end exit nodes that a
+    /// run of another piece closes.
+    pub(crate) halves: (usize, usize),
+    /// What the bytes of the text show, whatever they are read as.
+    pub(crate) bare: u64,
+    /// What raw text that is open before the text, and that it closes
+    /// none of, holds of it ([`LexMode::held`]): each part, and what it
+    /// is.
+    pub(crate) veil: Vec<(Bounds, Name)>,
+    /// A number for what raw text holds of the bytes of the text as they
+    /// are written, between the line endings: raw text that holds them so
+    /// reads other bytes as other text.
+    pub(crate) written: u64,
 }
 
-/// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`BlockRecord`].
+/// Descriptor and cached result of one inline region (`Text` or `Cell`) inside a [`TileRecord`].
 #[derive(Clone, Debug)]
 pub struct InlineHostSlot {
     pub host_id: HostId,
@@ -267,88 +475,32 @@ pub struct InlineHostSlot {
     pub data: Arc<InlineData>,
 }
 
-/// First depth-0 syntax action of a subtree (when `entry_depth == 0` or after closing to depth 0).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TopLeft {
-    #[default]
-    Vacant,
-    Plain,
-    List {
-        marker: u8,
-    },
-    DefList,
-    TableRow,
-    CodePiece,
-    AnchorLine {
-        quotes: u16,
-        has_local_blank: bool,
-    },
-}
-
-/// Right-border depth-0 state after evaluating a subtree.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TopRight {
-    #[default]
-    Vacant,
-    Plain,
-    Anchorable,
-    List {
-        marker: u8,
-        unanchored: bool,
-    },
-    DefList,
-    Table,
-    OpenCode,
-    OpenCallout {
-        unanchored: bool,
-    },
-    OpenListItem {
-        marker: u8,
-    },
-    OpenDef,
-    OpenPlain,
-}
-
-/// Pure `List` transducer at the subtree's `min_depth` (`O(log B)` across nested sublists and open items).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ListRun {
-    /// `Some((min_depth, marker))` iff every `min_depth` event in this subtree belongs to a single `List` of `marker`.
-    pub uniform: Option<(u16, u8)>,
-    pub left_open_block: bool,
-    pub left_open_loose: bool,
-    pub internal_loose: bool,
-    pub right_tail_blank: bool,
-    pub right_open_blank: bool,
-    pub right_open_loose: bool,
-    pub has_closed_end: bool,
-    pub last_rel_end: usize,
-}
-
-/// Associative `ItemStep` summary at `item_depth = min_depth - 1` when `min_depth >= 1`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ItemBodyRun {
-    pub local_loose: bool,
-    pub has_block: bool,
-    pub has_blank: bool,
-}
-
-/// Immutable, tile-relative syntax unit stored in [`BlockTree`].
+/// Immutable, tile-relative syntax unit stored in [`TileTree`].
 #[derive(Clone, Debug)]
-pub struct BlockRecord {
+pub struct TileRecord {
     pub owner_id: OwnerId,
     pub order_key: OrderKey,
     /// Total byte width of this tile (`[tile_start, tile_end)`), including trailing blank lines.
     pub tile_bytes: usize,
     /// Furthest lookahead byte offset past `tile_bytes` inspected when parsing this tile.
     pub read_ahead_bytes: usize,
+    /// As much of that as the tile read each byte of: what it read
+    /// further is what it asked of the text (`asks`).
+    pub firm_ahead_bytes: usize,
+    /// What the tile asked of the text past what it read, and what the
+    /// text told: the tile is read again where it tells otherwise.
+    pub asks: Vec<Ask>,
     pub entry_state: CheckpointState,
     pub exit_state: CheckpointState,
     /// Open containers at the end of this tile's lines right before cut-exit trimming.
     pub pre_cut_containers: Arc<[ContainerFrame]>,
     /// Number of `entry_state.containers` that survived unbroken through this entire tile.
     pub kept_depth: usize,
+    /// How many of them each line that starts in the tile goes on in, with
+    /// what each puts before a line: a lax line goes on in less than it
+    /// leaves open, and a line that is the closing fence of one in none
+    /// from that one on.
+    pub held_depth: usize,
     /// True if this tile ended on a blank continuation line.
     pub ended_with_blank: bool,
     /// Quote marker count on the final physical line if that line held only spaces/tabs/`>`.
@@ -359,4002 +511,828 @@ pub struct BlockRecord {
     /// Unexpanded block-level event stream (tile-relative byte indices).
     pub(crate) block_events: Arc<Vec<Event>>,
     pub hosts: Vec<InlineHostSlot>,
-    /// Optional `Metadata` node (tile-relative `Bounds`) when this tile begins with frontmatter.
-    pub rel_metadata: Option<Arc<Node>>,
     /// Bracketed tile-relative AST operations (`Node`, `Open`, `ItemStep`, `Close`).
     pub rel_items: Arc<Vec<TileItem>>,
+    /// The lines of a paragraph that the tile reads as one: each as it
+    /// reads alone, a tile of its own, which it is again where the lines
+    /// are read as one no more. What ties the lines is told by these, and
+    /// by nothing that the tile kept of when it was read.
+    pub alone: Option<Arc<[Arc<TileRecord>]>>,
     /// Cached single-tile summary.
-    pub cached_stats: BlockStats,
+    pub cached_stats: TileStats,
 }
 
-impl BlockRecord {
+impl TileRecord {
+    /// Whether a tile ends where the piece does: at the end of a line,
+    /// and in no raw text that goes on, which is one node with what the
+    /// piece after holds of it. `raw` tells that raw text is open where
+    /// the piece starts.
     #[must_use]
-    pub fn stats(&self) -> BlockStats {
-        self.cached_stats
+    pub fn ends_tile(&self, raw: bool) -> bool {
+        self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
     }
-}
 
-/// Associative summary over a contiguous sequence of [`BlockRecord`]s.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct BlockStats {
-    pub bytes: usize,
-    pub tiles: usize,
-    pub max_reach: usize,
-    pub entry_depth: u16,
-    pub exit_depth: u16,
-    pub min_depth: u16,
-    /// True if this subtree reaches `depth == 0` (`min_depth == 0`).
-    pub touches_top: bool,
-    /// Top-level AST blocks formed standalone within this subtree (assuming `TopRight::Vacant` on the left).
-    pub top_blocks: usize,
-    /// First depth-0 item kind in this subtree (after any initial depth-0 `Close`).
-    pub first_top: TopLeft,
-    /// True if this subtree's depth-0 activity starts by closing an open container from the left.
-    pub closes_open_top: bool,
-    /// Right-border depth-0 state when entered from `TopRight::Vacant` (or after resetting left state).
-    pub last_top: TopRight,
-    /// True if this subtree's depth-0 activity is SOLELY a single `AnchorLine` at its start.
-    pub lone_anchor_line: bool,
-    /// True if this subtree's depth-0 activity is SOLELY closing an open container from the left (plus optional `AnchorLine` on it).
-    pub closes_top_alone: bool,
-    /// True if an `AnchorLine` attached to the closed left container when `closes_top_alone` is true.
-    pub closed_top_anchored: bool,
-    /// `tail_blank_quotes` of the last tile in this subtree.
-    pub last_tail_quotes: Option<u16>,
-    /// Generalized `List` transducer at `min_depth`.
-    pub list_run: ListRun,
-    /// Uniform `DefinitionList` run at depth 0 (`true` when every tile is depth-0 `Definition` / `PeerDefBody`).
-    pub uniform_top_def_list: bool,
-    /// True when every tile in this subtree is a uniform open-table `TableRow` continuation at `min_depth`.
-    pub all_table_rows: bool,
-    /// True when every tile in this subtree is an interior `CodeFencedPiece` continuation (`!finishes`) at `min_depth`.
-    pub all_open_code: bool,
-    /// Associative `ListItem` interior summary at `item_depth = min_depth - 1` (for `min_depth >= 1`).
-    pub item_body: ItemBodyRun,
-}
-
-fn clamp_depth(d: usize) -> u16 {
-    u16::try_from(d).unwrap_or(u16::MAX)
-}
-
-fn close_open_top(left: TopRight) -> TopRight {
-    match left {
-        TopRight::OpenCallout { unanchored } => {
-            if unanchored {
-                TopRight::Anchorable
-            } else {
-                TopRight::Plain
-            }
-        }
-        TopRight::OpenListItem { marker } => TopRight::List {
-            marker,
-            unanchored: true,
-        },
-        TopRight::OpenDef => TopRight::DefList,
-        _ => TopRight::Plain,
-    }
-}
-
-fn fuses_at_border(left: TopRight, left_quotes: Option<u16>, right: TopLeft) -> bool {
-    match (left, right) {
-        (TopRight::List { marker: m1, .. }, TopLeft::List { marker: m2 }) => m1 == m2,
-        (TopRight::DefList, TopLeft::DefList)
-        | (TopRight::Table, TopLeft::TableRow)
-        | (TopRight::OpenCode, TopLeft::CodePiece) => true,
-        (
-            TopRight::Anchorable
-            | TopRight::Table
-            | TopRight::List {
-                unanchored: true, ..
-            },
-            TopLeft::AnchorLine {
-                quotes,
-                has_local_blank,
-            },
-        ) => has_local_blank || left_quotes.is_some_and(|pq| pq <= quotes),
-        _ => false,
-    }
-}
-
-impl BlockStats {
-    /// Compute the exact [`BlockStats`] for a single [`BlockRecord`] payload.
+    /// Whether the text that `host` reads is in a node of the piece: the
+    /// text of a cell that its table has no column for is in none.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn from_tile(
-        tile_bytes: usize,
-        read_ahead_bytes: usize,
-        entry_state: &CheckpointState,
-        exit_state: &CheckpointState,
-        kept_depth: usize,
-        tail_blank_quotes: Option<u16>,
-        items: &[TileItem],
-    ) -> Self {
-        let max_reach = if read_ahead_bytes > 0 {
-            tile_bytes + read_ahead_bytes
-        } else {
-            0
-        };
-        let d_in = entry_state.containers.len();
-        let d_out = exit_state.containers.len();
-        let entry_depth = clamp_depth(d_in);
-        let exit_depth = clamp_depth(d_out);
-        let min_depth = clamp_depth(kept_depth);
-
-        let list_run = compute_tile_list_run(entry_state, d_in, kept_depth, items);
-        let item_body = compute_tile_item_body(entry_state, kept_depth, items);
-        let (all_table_rows, all_open_code) =
-            compute_tile_flow_runs(entry_state, exit_state, d_in, d_out, kept_depth, items);
-
-        if kept_depth > 0 {
-            return Self {
-                bytes: tile_bytes,
-                tiles: 1,
-                max_reach,
-                entry_depth,
-                exit_depth,
-                min_depth,
-                touches_top: false,
-                top_blocks: 0,
-                first_top: TopLeft::Vacant,
-                closes_open_top: false,
-                last_top: TopRight::Vacant,
-                lone_anchor_line: false,
-                closes_top_alone: false,
-                closed_top_anchored: false,
-                last_tail_quotes: tail_blank_quotes,
-                list_run,
-                uniform_top_def_list: false,
-                all_table_rows,
-                all_open_code,
-                item_body,
-            };
+    pub(crate) fn lands(&self, host: &InlineHostSlot) -> bool {
+        if !host.in_table_cell {
+            return true;
         }
-
-        // Evaluate depth-0 transitions across `items`.
-        let mut cur_d = d_in;
-        let closes_open_top = d_in > 0;
-        let mut top_blocks = 0usize;
-        let mut first_top = TopLeft::Vacant;
-        let mut saw_first = false;
-        let mut state = TopRight::Vacant;
-        let mut after_close_count = 0usize;
-        let mut first_after_close_was_anchor = false;
-        let mut closed_top_anchored = false;
-        let mut all_def_list = !closes_open_top && d_out == 0;
-        let mut saw_any_def = false;
-
-        for item in items {
+        let mut left: Vec<&Node> = Vec::new();
+        for item in self.rel_items.iter() {
             match item {
-                TileItem::Open(head) => {
-                    if cur_d == 0 {
-                        after_close_count += 1;
-                        let (t_left, next_st, is_def) = match head {
-                            OpenHead::Callout { anchor, .. } => (
-                                TopLeft::Plain,
-                                TopRight::OpenCallout {
-                                    unanchored: anchor.is_none(),
-                                },
-                                false,
-                            ),
-                            OpenHead::ListItem { marker, .. } => (
-                                TopLeft::List { marker: *marker },
-                                TopRight::OpenListItem { marker: *marker },
-                                false,
-                            ),
-                            OpenHead::Definition { .. } | OpenHead::PeerDefBody { .. } => {
-                                (TopLeft::DefList, TopRight::OpenDef, true)
-                            }
-                            OpenHead::Directive { .. } | OpenHead::Footnote { .. } => {
-                                (TopLeft::Plain, TopRight::OpenPlain, false)
-                            }
-                        };
-                        all_def_list &= is_def;
-                        if !saw_first {
-                            first_top = t_left;
-                            saw_first = true;
-                        }
-                        if !fuses_at_border(state, None, t_left) {
-                            top_blocks += 1;
-                        }
-                        state = next_st;
-                    }
-                    cur_d += 1;
-                }
-                TileItem::Close(tail) => {
-                    cur_d = cur_d.saturating_sub(1);
-                    if cur_d == 0 && closes_open_top && after_close_count == 0 {
-                        state = match tail {
-                            CloseTail::Callout { .. } => TopRight::Anchorable,
-                            CloseTail::ListItem { .. } => {
-                                let m = entry_state.containers.first().map_or(b'-', |f| f.marker);
-                                TopRight::List {
-                                    marker: m,
-                                    unanchored: true,
-                                }
-                            }
-                            CloseTail::DefBody { .. } => TopRight::DefList,
-                            CloseTail::Directive { .. } | CloseTail::Footnote { .. } => {
-                                TopRight::Plain
-                            }
-                        };
-                    }
-                }
-                TileItem::Node(tn) if cur_d == 0 => {
-                    after_close_count += 1;
-                    match tn {
-                        TileNode::Block(n) => {
-                            all_def_list = false;
-                            if !saw_first {
-                                first_top = TopLeft::Plain;
-                                saw_first = true;
-                            }
-                            top_blocks += 1;
-                            let is_anc =
-                                matches!(n.kind, Kind::Callout { .. } | Kind::Table { .. })
-                                    && n.anchor.is_none();
-                            state = if is_anc {
-                                TopRight::Anchorable
-                            } else {
-                                TopRight::Plain
-                            };
-                        }
-                        TileNode::ListItem { marker, .. } => {
-                            all_def_list = false;
-                            let tl = TopLeft::List { marker: *marker };
-                            if !saw_first {
-                                first_top = tl;
-                                saw_first = true;
-                            }
-                            if !fuses_at_border(state, None, tl) {
-                                top_blocks += 1;
-                            }
-                            state = TopRight::List {
-                                marker: *marker,
-                                unanchored: true,
-                            };
-                        }
-                        TileNode::Definition(_) | TileNode::PeerDefBody { .. } => {
-                            saw_any_def = true;
-                            if !saw_first {
-                                first_top = TopLeft::DefList;
-                                saw_first = true;
-                            }
-                            if !fuses_at_border(state, None, TopLeft::DefList) {
-                                top_blocks += 1;
-                            }
-                            state = TopRight::DefList;
-                        }
-                        TileNode::TableStart { .. } => {
-                            all_def_list = false;
-                            if !saw_first {
-                                first_top = TopLeft::Plain;
-                                saw_first = true;
-                            }
-                            top_blocks += 1;
-                            state = TopRight::Table;
-                        }
-                        TileNode::TableRow { .. } => {
-                            all_def_list = false;
-                            if !saw_first {
-                                first_top = TopLeft::TableRow;
-                                saw_first = true;
-                            }
-                            if !fuses_at_border(state, None, TopLeft::TableRow) {
-                                top_blocks += 1;
-                            }
-                            state = TopRight::Table;
-                        }
-                        TileNode::CodeFencedStart { finishes, .. } => {
-                            all_def_list = false;
-                            if !saw_first {
-                                first_top = TopLeft::Plain;
-                                saw_first = true;
-                            }
-                            top_blocks += 1;
-                            state = if *finishes {
-                                TopRight::Plain
-                            } else {
-                                TopRight::OpenCode
-                            };
-                        }
-                        TileNode::CodeFencedPiece { finishes, .. } => {
-                            all_def_list = false;
-                            if !saw_first {
-                                first_top = TopLeft::CodePiece;
-                                saw_first = true;
-                            }
-                            if !fuses_at_border(state, None, TopLeft::CodePiece) {
-                                top_blocks += 1;
-                            }
-                            state = if *finishes {
-                                TopRight::Plain
-                            } else {
-                                TopRight::OpenCode
-                            };
-                        }
-                        TileNode::AnchorLine {
-                            quotes_before,
-                            local_blank_before,
-                            ..
-                        } => {
-                            all_def_list = false;
-                            if saw_first {
-                                let local_ok = local_blank_before.unwrap_or(false);
-                                let can_attach = local_ok
-                                    && matches!(
-                                        state,
-                                        TopRight::Anchorable
-                                            | TopRight::Table
-                                            | TopRight::List {
-                                                unanchored: true,
-                                                ..
-                                            }
-                                    );
-                                if can_attach {
-                                    state = match state {
-                                        TopRight::List { marker, .. } => TopRight::List {
-                                            marker,
-                                            unanchored: false,
-                                        },
-                                        _ => TopRight::Plain,
-                                    };
-                                } else {
-                                    top_blocks += 1;
-                                    state = TopRight::Plain;
-                                }
-                            } else {
-                                if after_close_count == 1 {
-                                    first_after_close_was_anchor = true;
-                                }
-                                if closes_open_top {
-                                    first_top = TopLeft::Plain;
-                                    saw_first = true;
-                                    let local_ok = local_blank_before.unwrap_or(false);
-                                    let can_attach = local_ok
-                                        && matches!(
-                                            state,
-                                            TopRight::Anchorable
-                                                | TopRight::Table
-                                                | TopRight::List {
-                                                    unanchored: true,
-                                                    ..
-                                                }
-                                        );
-                                    if can_attach {
-                                        if after_close_count == 1 {
-                                            closed_top_anchored = true;
-                                        }
-                                        state = match state {
-                                            TopRight::List { marker, .. } => TopRight::List {
-                                                marker,
-                                                unanchored: false,
-                                            },
-                                            _ => TopRight::Plain,
-                                        };
-                                    } else {
-                                        top_blocks += 1;
-                                        state = TopRight::Plain;
-                                    }
-                                } else if *local_blank_before == Some(false) {
-                                    first_top = TopLeft::Plain;
-                                    saw_first = true;
-                                    top_blocks += 1;
-                                    state = TopRight::Plain;
-                                } else {
-                                    // First top-level item of this tile: attachment depends on predecessor tile!
-                                    first_top = TopLeft::AnchorLine {
-                                        quotes: *quotes_before,
-                                        has_local_blank: *local_blank_before == Some(true),
-                                    };
-                                    saw_first = true;
-                                    top_blocks += 1;
-                                    state = TopRight::Plain;
-                                }
-                            }
-                        }
-                    }
-                }
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-
-        let lone_anchor_line = !closes_open_top
-            && after_close_count == 1
-            && first_after_close_was_anchor
-            && matches!(first_top, TopLeft::AnchorLine { .. });
-        let closes_top_alone = closes_open_top
-            && (after_close_count == 0 || closed_top_anchored && after_close_count == 1);
-
-        Self {
-            bytes: tile_bytes,
-            tiles: 1,
-            max_reach,
-            entry_depth,
-            exit_depth,
-            min_depth: 0,
-            touches_top: true,
-            top_blocks,
-            first_top,
-            closes_open_top,
-            last_top: state,
-            lone_anchor_line,
-            closes_top_alone,
-            closed_top_anchored,
-            last_tail_quotes: tail_blank_quotes,
-            list_run,
-            uniform_top_def_list: all_def_list && saw_any_def,
-            all_table_rows,
-            all_open_code,
-            item_body,
-        }
-    }
-
-    /// Number of new top-level AST blocks contributed by `self` when preceded by `(left_top, left_quotes)`.
-    #[must_use]
-    pub fn added_after(&self, left_top: TopRight, left_quotes: Option<u16>) -> usize {
-        if !self.touches_top {
-            return 0;
-        }
-        let eff_left = if self.closes_open_top {
-            let closed = close_open_top(left_top);
-            if self.closed_top_anchored {
-                match closed {
-                    TopRight::List { marker, .. } => TopRight::List {
-                        marker,
-                        unanchored: false,
-                    },
-                    _ => TopRight::Plain,
-                }
-            } else {
-                closed
-            }
-        } else {
-            left_top
-        };
-        let eff_quotes = if self.closes_open_top {
-            None
-        } else {
-            left_quotes
-        };
-        let fused = usize::from(fuses_at_border(eff_left, eff_quotes, self.first_top));
-        self.top_blocks.saturating_sub(fused)
-    }
-
-    /// Resulting `(TopRight, Option<u16>)` after evaluating `self` following `(left_top, left_quotes)`.
-    #[must_use]
-    pub fn next_after(
-        &self,
-        left_top: TopRight,
-        left_quotes: Option<u16>,
-    ) -> (TopRight, Option<u16>) {
-        if !self.touches_top {
-            return (left_top, self.last_tail_quotes);
-        }
-        let eff_left = if self.closes_open_top {
-            let closed = close_open_top(left_top);
-            if self.closed_top_anchored {
-                match closed {
-                    TopRight::List { marker, .. } => TopRight::List {
-                        marker,
-                        unanchored: false,
-                    },
-                    _ => TopRight::Plain,
-                }
-            } else {
-                closed
-            }
-        } else {
-            left_top
-        };
-
-        if self.closes_top_alone {
-            return (eff_left, self.last_tail_quotes);
-        }
-
-        let eff_quotes = if self.closes_open_top {
-            None
-        } else {
-            left_quotes
-        };
-        if self.lone_anchor_line && fuses_at_border(eff_left, eff_quotes, self.first_top) {
-            let anchored_state = match eff_left {
-                TopRight::List { marker, .. } => TopRight::List {
-                    marker,
-                    unanchored: false,
-                },
-                _ => TopRight::Plain,
-            };
-            return (anchored_state, self.last_tail_quotes);
-        }
-        if self.uniform_top_def_list && eff_left == TopRight::DefList {
-            return (TopRight::DefList, self.last_tail_quotes);
-        }
-        if self.all_table_rows && self.min_depth == 0 && eff_left == TopRight::Table {
-            return (TopRight::Table, self.last_tail_quotes);
-        }
-        if self.all_open_code && self.min_depth == 0 && eff_left == TopRight::OpenCode {
-            return (TopRight::OpenCode, self.last_tail_quotes);
-        }
-        (self.last_top, self.last_tail_quotes)
-    }
-
-    #[must_use]
-    pub fn combine(self, right: Self) -> Self {
-        if self.tiles == 0 {
-            return right;
-        }
-        if right.tiles == 0 {
-            return self;
-        }
-        let right_reach = if right.max_reach > 0 {
-            self.bytes + right.max_reach
-        } else {
-            0
-        };
-        let bytes = self.bytes + right.bytes;
-        let tiles = self.tiles + right.tiles;
-        let max_reach = self.max_reach.max(right_reach);
-        let entry_depth = self.entry_depth;
-        let exit_depth = right.exit_depth;
-        let min_depth = self.min_depth.min(right.min_depth);
-
-        let list_run = combine_list_run(&self, &right);
-        let item_body = combine_item_body(
-            self.item_body,
-            self.min_depth,
-            right.item_body,
-            right.min_depth,
-        );
-        let flat_same_depth = self.min_depth == right.min_depth
-            && self.entry_depth == self.min_depth
-            && self.exit_depth == self.min_depth
-            && right.entry_depth == right.min_depth
-            && right.exit_depth == right.min_depth;
-        let all_table_rows = flat_same_depth && self.all_table_rows && right.all_table_rows;
-        let all_open_code = flat_same_depth && self.all_open_code && right.all_open_code;
-
-        if !self.touches_top && !right.touches_top {
-            return Self {
-                bytes,
-                tiles,
-                max_reach,
-                entry_depth,
-                exit_depth,
-                min_depth,
-                touches_top: false,
-                top_blocks: 0,
-                first_top: TopLeft::Vacant,
-                closes_open_top: false,
-                last_top: TopRight::Vacant,
-                lone_anchor_line: false,
-                closes_top_alone: false,
-                closed_top_anchored: false,
-                last_tail_quotes: right.last_tail_quotes,
-                list_run,
-                uniform_top_def_list: false,
-                all_table_rows,
-                all_open_code,
-                item_body,
-            };
-        }
-        if !right.touches_top {
-            let mut out = self;
-            out.bytes = bytes;
-            out.tiles = tiles;
-            out.max_reach = max_reach;
-            out.exit_depth = exit_depth;
-            out.min_depth = min_depth;
-            out.last_tail_quotes = right.last_tail_quotes;
-            out.list_run = list_run;
-            out.all_table_rows = false;
-            out.all_open_code = false;
-            out.item_body = item_body;
-            return out;
-        }
-        if !self.touches_top {
-            let mut out = right;
-            out.bytes = bytes;
-            out.tiles = tiles;
-            out.max_reach = max_reach;
-            out.entry_depth = entry_depth;
-            out.min_depth = min_depth;
-            out.list_run = list_run;
-            out.all_table_rows = false;
-            out.all_open_code = false;
-            out.item_body = item_body;
-            return out;
-        }
-
-        // Both `self` and `right` touch `depth == 0`!
-        let added_r = right.added_after(self.last_top, self.last_tail_quotes);
-        let top_blocks = self.top_blocks + added_r;
-        let (last_top, last_tail_quotes) = right.next_after(self.last_top, self.last_tail_quotes);
-
-        let closes_open_top = self.closes_open_top;
-        let closes_top_alone = self.closes_top_alone
-            && right.lone_anchor_line
-            && !self.closed_top_anchored
-            && match right.first_top {
-                TopLeft::AnchorLine {
-                    quotes,
-                    has_local_blank,
-                } => has_local_blank || self.last_tail_quotes.is_some_and(|pq| pq <= quotes),
-                _ => false,
-            };
-        let closed_top_anchored = self.closed_top_anchored || closes_top_alone;
-
-        let first_top = if self.closes_top_alone {
-            if closes_top_alone {
-                TopLeft::Vacant
-            } else if matches!(right.first_top, TopLeft::AnchorLine { .. }) {
-                TopLeft::Plain
-            } else {
-                right.first_top
-            }
-        } else {
-            self.first_top
-        };
-
-        let uniform_top_def_list = self.uniform_top_def_list && right.uniform_top_def_list;
-
-        Self {
-            bytes,
-            tiles,
-            max_reach,
-            entry_depth,
-            exit_depth,
-            min_depth: 0,
-            touches_top: true,
-            top_blocks,
-            first_top,
-            closes_open_top,
-            last_top,
-            lone_anchor_line: false,
-            closes_top_alone,
-            closed_top_anchored,
-            last_tail_quotes,
-            list_run,
-            uniform_top_def_list,
-            all_table_rows,
-            all_open_code,
-            item_body,
-        }
-    }
-}
-
-fn compute_tile_flow_runs(
-    entry_state: &CheckpointState,
-    exit_state: &CheckpointState,
-    d_in: usize,
-    d_out: usize,
-    kept_depth: usize,
-    items: &[TileItem],
-) -> (bool, bool) {
-    if d_in != kept_depth || d_out != kept_depth {
-        return (false, false);
-    }
-    let mut saw_row = false;
-    let mut all_rows = matches!(entry_state.flow, FlowState::Table { .. })
-        && matches!(exit_state.flow, FlowState::Table { .. });
-    let mut saw_code = false;
-    let mut all_code = matches!(entry_state.flow, FlowState::Fence(_))
-        && matches!(exit_state.flow, FlowState::Fence(_));
-    if !all_rows && !all_code {
-        return (false, false);
-    }
-    for item in items {
-        match item {
-            TileItem::ItemStep { .. } => {}
-            TileItem::Node(TileNode::TableRow { .. }) => {
-                saw_row = true;
-                all_code = false;
-            }
-            TileItem::Node(TileNode::CodeFencedPiece {
-                finishes: false, ..
-            }) => {
-                saw_code = true;
-                all_rows = false;
-            }
-            _ => return (false, false),
-        }
-    }
-    (all_rows && saw_row, all_code && saw_code)
-}
-
-#[allow(clippy::too_many_lines)]
-fn compute_tile_list_run(
-    entry_state: &CheckpointState,
-    d_in: usize,
-    kept_depth: usize,
-    items: &[TileItem],
-) -> ListRun {
-    let mut marker_opt: Option<u8> = if d_in > kept_depth {
-        let Some(frame) = entry_state.containers.get(kept_depth) else {
-            return ListRun::default();
-        };
-        if frame.kind != Container::ListItem {
-            return ListRun::default();
-        }
-        Some(frame.marker)
-    } else {
-        None
-    };
-
-    let mut cur_d = d_in;
-    let mut in_left_open = d_in > kept_depth;
-    let mut left_open_block = false;
-    let mut left_open_loose = false;
-    let mut in_local_open = false;
-    let mut local_open_blank = false;
-    let mut local_open_loose = false;
-    let mut has_prev_closed = false;
-    let mut prev_tail_blank = false;
-    let mut internal_loose = false;
-    let mut has_closed_end = false;
-    let mut last_rel_end = 0usize;
-    let mut saw_at_min = false;
-
-    for item in items {
-        match item {
-            TileItem::ItemStep {
-                item_depth,
-                local_loose,
-                has_block,
-                has_blank,
-            } => {
-                if *item_depth == kept_depth {
-                    if in_left_open {
-                        left_open_loose = *local_loose;
-                        left_open_block = *has_block;
-                    } else if in_local_open {
-                        if *local_loose || (local_open_blank && *has_block) {
-                            local_open_loose = true;
-                        }
-                        if *has_blank {
-                            local_open_blank = true;
-                        }
-                    }
-                }
-            }
-            TileItem::Open(oh) => {
-                if cur_d == kept_depth {
-                    let OpenHead::ListItem { marker, .. } = oh else {
-                        return ListRun::default();
-                    };
-                    if let Some(m) = marker_opt {
-                        if m != *marker {
-                            return ListRun::default();
-                        }
-                    } else {
-                        marker_opt = Some(*marker);
-                    }
-                    saw_at_min = true;
-                    if has_prev_closed && prev_tail_blank {
-                        internal_loose = true;
-                    }
-                    in_local_open = true;
-                    local_open_blank = false;
-                    local_open_loose = false;
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d < kept_depth {
-                    return ListRun::default();
-                }
-                if cur_d == kept_depth {
-                    let CloseTail::ListItem {
-                        rel_item_end,
-                        rel_list_end,
-                        tail_blank,
-                    } = ct
-                    else {
-                        return ListRun::default();
-                    };
-                    saw_at_min = true;
-                    if in_left_open {
-                        in_left_open = false;
-                    } else if in_local_open {
-                        internal_loose |= local_open_loose;
-                        in_local_open = false;
-                    }
-                    has_prev_closed = true;
-                    prev_tail_blank = *tail_blank;
-                    has_closed_end = true;
-                    last_rel_end = (*rel_item_end).max(*rel_list_end);
-                }
-            }
-            TileItem::Node(tn) if cur_d == kept_depth => {
-                let TileNode::ListItem {
-                    marker,
-                    item_loose,
-                    tail_blank,
-                    rel_list_end,
-                    node,
-                    ..
-                } = tn
-                else {
-                    return ListRun::default();
-                };
-                if let Some(m) = marker_opt {
-                    if m != *marker {
-                        return ListRun::default();
-                    }
-                } else {
-                    marker_opt = Some(*marker);
-                }
-                saw_at_min = true;
-                if has_prev_closed && prev_tail_blank {
-                    internal_loose = true;
-                }
-                internal_loose |= *item_loose;
-                has_prev_closed = true;
-                prev_tail_blank = *tail_blank;
-                has_closed_end = true;
-                last_rel_end = node.span.end.max(*rel_list_end);
-            }
-            TileItem::Node(_) => {}
-        }
-    }
-
-    let Some(marker) = marker_opt.filter(|_| saw_at_min && !in_left_open) else {
-        return ListRun::default();
-    };
-
-    ListRun {
-        uniform: Some((clamp_depth(kept_depth), marker)),
-        left_open_block,
-        left_open_loose,
-        internal_loose,
-        right_tail_blank: if in_local_open {
-            false
-        } else {
-            prev_tail_blank
-        },
-        right_open_blank: local_open_blank,
-        right_open_loose: local_open_loose,
-        has_closed_end,
-        last_rel_end,
-    }
-}
-
-fn combine_list_run(left: &BlockStats, right: &BlockStats) -> ListRun {
-    if left.exit_depth != right.entry_depth {
-        return ListRun::default();
-    }
-    let m = left.min_depth.min(right.min_depth);
-    let border = left.exit_depth;
-
-    if left.min_depth == m && right.min_depth == m {
-        let (Some((d1, mk1)), Some((d2, mk2))) = (left.list_run.uniform, right.list_run.uniform)
-        else {
-            return ListRun::default();
-        };
-        if d1 != m || d2 != m || mk1 != mk2 || border < m {
-            return ListRun::default();
-        }
-        let lr = left.list_run;
-        let rr = right.list_run;
-        let middle_loose = if border == m {
-            lr.right_tail_blank
-        } else {
-            lr.right_open_loose || rr.left_open_loose || (lr.right_open_blank && rr.left_open_block)
-        };
-        let (has_closed_end, last_rel_end) = if rr.has_closed_end {
-            (true, left.bytes + rr.last_rel_end)
-        } else {
-            (lr.has_closed_end, lr.last_rel_end)
-        };
-        return ListRun {
-            uniform: Some((m, mk1)),
-            left_open_block: lr.left_open_block,
-            left_open_loose: lr.left_open_loose,
-            internal_loose: lr.internal_loose || rr.internal_loose || middle_loose,
-            right_tail_blank: rr.right_tail_blank,
-            right_open_blank: rr.right_open_blank,
-            right_open_loose: rr.right_open_loose,
-            has_closed_end,
-            last_rel_end,
-        };
-    }
-
-    if left.min_depth == m {
-        // `right.min_depth > m`, so `right` remains inside `left`'s unclosed `ListItem` at `m`.
-        let Some((d1, _)) = left.list_run.uniform else {
-            return ListRun::default();
-        };
-        if d1 != m || border <= m {
-            return ListRun::default();
-        }
-        let mut out = left.list_run;
-        if right.min_depth == m.saturating_add(1) {
-            let ib = right.item_body;
-            out.right_open_loose =
-                out.right_open_loose || ib.local_loose || (out.right_open_blank && ib.has_block);
-            out.right_open_blank |= ib.has_blank;
-        }
-        return out;
-    }
-
-    // `left.min_depth > m && right.min_depth == m`, so `left` precedes `right`'s left-open `ListItem` close at `m`.
-    let Some((d2, _)) = right.list_run.uniform else {
-        return ListRun::default();
-    };
-    if d2 != m || border <= m {
-        return ListRun::default();
-    }
-    let mut out = right.list_run;
-    if left.min_depth == m.saturating_add(1) {
-        let ib = left.item_body;
-        out.left_open_loose =
-            ib.local_loose || out.left_open_loose || (ib.has_blank && out.left_open_block);
-        out.left_open_block |= ib.has_block;
-    }
-    if out.has_closed_end {
-        out.last_rel_end += left.bytes;
-    }
-    out
-}
-
-fn compute_tile_item_body(
-    entry_state: &CheckpointState,
-    kept_depth: usize,
-    items: &[TileItem],
-) -> ItemBodyRun {
-    if kept_depth == 0 {
-        return ItemBodyRun::default();
-    }
-    let parent_idx = kept_depth - 1;
-    if entry_state.containers.get(parent_idx).map(|f| f.kind) != Some(Container::ListItem) {
-        return ItemBodyRun::default();
-    }
-    for item in items {
-        if let TileItem::ItemStep {
-            item_depth,
-            local_loose,
-            has_block,
-            has_blank,
-        } = item
-        {
-            if *item_depth == parent_idx {
-                return ItemBodyRun {
-                    local_loose: *local_loose,
-                    has_block: *has_block,
-                    has_blank: *has_blank,
-                };
-            }
-        }
-    }
-    ItemBodyRun::default()
-}
-
-fn combine_item_body(
-    left: ItemBodyRun,
-    m_left: u16,
-    right: ItemBodyRun,
-    m_right: u16,
-) -> ItemBodyRun {
-    let m = m_left.min(m_right);
-    if m == 0 {
-        return ItemBodyRun::default();
-    }
-    if m_left == m && m_right == m {
-        return ItemBodyRun {
-            local_loose: left.local_loose
-                || right.local_loose
-                || (left.has_blank && right.has_block),
-            has_block: left.has_block || right.has_block,
-            has_blank: left.has_blank || right.has_blank,
-        };
-    }
-    if m_left == m {
-        left
-    } else {
-        right
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BlockLeaf {
-    stats: BlockStats,
-    items: Vec<Arc<BlockRecord>>,
-}
-
-impl BlockLeaf {
-    fn new(items: Vec<Arc<BlockRecord>>) -> Arc<Self> {
-        let mut stats = BlockStats::default();
-        for item in &items {
-            stats = stats.combine(item.stats());
-        }
-        Arc::new(Self { stats, items })
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.stats.bytes
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BlockNode1 {
-    stats: BlockStats,
-    items: Vec<Arc<BlockLeaf>>,
-}
-
-impl BlockNode1 {
-    fn new(items: Vec<Arc<BlockLeaf>>) -> Arc<Self> {
-        let mut stats = BlockStats::default();
-        for item in &items {
-            stats = stats.combine(item.stats);
-        }
-        Arc::new(Self { stats, items })
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.stats.bytes
-    }
-}
-
-#[derive(Clone, Debug)]
-struct BlockNode2 {
-    stats: BlockStats,
-    items: Vec<Arc<BlockNode1>>,
-}
-
-impl BlockNode2 {
-    fn new(items: Vec<Arc<BlockNode1>>) -> Arc<Self> {
-        let mut stats = BlockStats::default();
-        for item in &items {
-            stats = stats.combine(item.stats);
-        }
-        Arc::new(Self { stats, items })
-    }
-}
-
-/// Head tile metadata `(tile_idx, tile_start_byte, rec, local_top_skip, left_top, left_quotes)` for a top-level AST block.
-pub type AstBlockHead<'a> = (
-    usize,
-    usize,
-    &'a Arc<BlockRecord>,
-    usize,
-    TopRight,
-    Option<u16>,
-);
-
-/// Information about a `List` surrounding a tile, computed in `O(log B)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OuterListSpan {
-    pub head_owner: OwnerId,
-    pub start_tile: usize,
-    pub end_tile: usize,
-    pub span: Bounds,
-    pub tight: bool,
-}
-
-/// Persistent 3-level B-tree sum-tree over [`BlockRecord`]s with zero recursive types.
-#[derive(Clone, Debug, Default)]
-pub struct BlockTree {
-    stats: BlockStats,
-    roots: Vec<Arc<BlockNode2>>,
-}
-
-impl BlockTree {
-    #[must_use]
-    pub fn from_records(records: &[Arc<BlockRecord>]) -> Self {
-        if records.is_empty() {
-            return Self::default();
-        }
-        let mut leaves = Vec::with_capacity(records.len().div_ceil(BLOCK_FANOUT));
-        for chunk in records.chunks(BLOCK_FANOUT) {
-            leaves.push(BlockLeaf::new(chunk.to_vec()));
-        }
-        let mut n1_list = Vec::with_capacity(leaves.len().div_ceil(BLOCK_FANOUT));
-        for chunk in leaves.chunks(BLOCK_FANOUT) {
-            n1_list.push(BlockNode1::new(chunk.to_vec()));
-        }
-        let mut roots = Vec::with_capacity(n1_list.len().div_ceil(BLOCK_FANOUT));
-        for chunk in n1_list.chunks(BLOCK_FANOUT) {
-            roots.push(BlockNode2::new(chunk.to_vec()));
-        }
-        Self::from_roots(roots)
-    }
-
-    fn from_roots(roots: Vec<Arc<BlockNode2>>) -> Self {
-        let mut stats = BlockStats::default();
-        for r in &roots {
-            stats = stats.combine(r.stats);
-        }
-        Self { stats, roots }
-    }
-
-    #[must_use]
-    pub fn tile_count(&self) -> usize {
-        self.stats.tiles
-    }
-
-    #[must_use]
-    pub fn ast_block_count(&self) -> usize {
-        self.stats.top_blocks
-    }
-
-    #[must_use]
-    pub fn total_bytes(&self) -> usize {
-        self.stats.bytes
-    }
-
-    /// Look up tile `tile_idx` and its absolute start byte in `O(log B)`.
-    #[must_use]
-    pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<BlockRecord>)> {
-        if tile_idx >= self.stats.tiles {
-            return None;
-        }
-        let mut rem = tile_idx;
-        let mut byte_off = 0usize;
-        for n2 in &self.roots {
-            if rem >= n2.stats.tiles {
-                rem -= n2.stats.tiles;
-                byte_off += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                if rem >= n1.stats.tiles {
-                    rem -= n1.stats.tiles;
-                    byte_off += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    if rem >= leaf.stats.tiles {
-                        rem -= leaf.stats.tiles;
-                        byte_off += leaf.stats.bytes;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if rem == 0 {
-                            return Some((byte_off, rec));
-                        }
-                        rem -= 1;
-                        byte_off += rec.tile_bytes;
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find `(tile_idx, tile_start_byte, rec)` matching `aim` in `O(log B)` using monotonic `OrderKey` order.
-    #[must_use]
-    pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<BlockRecord>)> {
-        let mut tile_off = 0usize;
-        let mut byte_off = 0usize;
-        for n2 in &self.roots {
-            let last2 = n2
-                .items
-                .last()
-                .and_then(|n1| n1.items.last())
-                .and_then(|lf| lf.items.last())?;
-            if *aim > last2.order_key {
-                tile_off += n2.stats.tiles;
-                byte_off += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                let last1 = n1.items.last().and_then(|lf| lf.items.last())?;
-                if *aim > last1.order_key {
-                    tile_off += n1.stats.tiles;
-                    byte_off += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let last0 = leaf.items.last()?;
-                    if *aim > last0.order_key {
-                        tile_off += leaf.stats.tiles;
-                        byte_off += leaf.stats.bytes;
-                        continue;
-                    }
-                    let mut lo = 0usize;
-                    let mut hi = leaf.items.len();
-                    let mut found_pos = None;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let ord = leaf.items[mid].order_key.cmp(aim);
-                        if ord == core::cmp::Ordering::Less {
-                            lo = mid + 1;
-                        } else if ord == core::cmp::Ordering::Equal {
-                            found_pos = Some(mid);
-                            break;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    let pos = found_pos?;
-                    for rec in &leaf.items[..pos] {
-                        byte_off += rec.tile_bytes;
-                    }
-                    return Some((tile_off + pos, byte_off, &leaf.items[pos]));
-                }
-            }
-        }
-        None
-    }
-
-    /// Find the tile at `byte_offset` in `O(log B)`, returning `(tile_idx, tile_start, rec)`.
-    #[must_use]
-    pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<BlockRecord>)> {
-        if self.stats.tiles == 0 {
-            return None;
-        }
-        let clamped = byte_offset.min(self.stats.bytes);
-        let mut tile_idx = 0usize;
-        let mut byte_pos = 0usize;
-        for n2 in &self.roots {
-            if byte_pos + n2.stats.bytes < clamped
-                || (byte_pos + n2.stats.bytes == clamped
-                    && tile_idx + n2.stats.tiles < self.stats.tiles)
-            {
-                byte_pos += n2.stats.bytes;
-                tile_idx += n2.stats.tiles;
-                continue;
-            }
-            for n1 in &n2.items {
-                if byte_pos + n1.stats.bytes < clamped
-                    || (byte_pos + n1.stats.bytes == clamped
-                        && tile_idx + n1.stats.tiles < self.stats.tiles)
-                {
-                    byte_pos += n1.stats.bytes;
-                    tile_idx += n1.stats.tiles;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    if byte_pos + leaf.stats.bytes < clamped
-                        || (byte_pos + leaf.stats.bytes == clamped
-                            && tile_idx + leaf.stats.tiles < self.stats.tiles)
-                    {
-                        byte_pos += leaf.stats.bytes;
-                        tile_idx += leaf.stats.tiles;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        let rec_end = byte_pos + rec.tile_bytes;
-                        if clamped < rec_end || tile_idx + 1 == self.stats.tiles {
-                            return Some((tile_idx, byte_pos, rec));
-                        }
-                        byte_pos = rec_end;
-                        tile_idx += 1;
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find the earliest tile in `0..limit_tile` whose `read_ahead_bytes > 0` reaches `>= mark_offset`,
-    /// pruning entire subtrees whose `max_reach` falls short in `O(log B)`. Returns `(tile_idx, visited_steps)`.
-    #[must_use]
-    pub fn first_reach_tile(
-        &self,
-        limit_tile: usize,
-        mark_offset: usize,
-    ) -> (Option<usize>, usize) {
-        let cap = limit_tile.min(self.stats.tiles);
-        if cap == 0 || self.stats.max_reach == 0 || self.stats.max_reach < mark_offset {
-            return (None, 1);
-        }
-        let mut steps = 0usize;
-        let mut tile_idx = 0usize;
-        let mut byte_pos = 0usize;
-        for n2 in &self.roots {
-            steps += 1;
-            if tile_idx >= cap {
-                break;
-            }
-            if n2.stats.max_reach == 0 || byte_pos + n2.stats.max_reach < mark_offset {
-                tile_idx += n2.stats.tiles;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                steps += 1;
-                if tile_idx >= cap {
-                    break;
-                }
-                if n1.stats.max_reach == 0 || byte_pos + n1.stats.max_reach < mark_offset {
-                    tile_idx += n1.stats.tiles;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    steps += 1;
-                    if tile_idx >= cap {
-                        break;
-                    }
-                    if leaf.stats.max_reach == 0 || byte_pos + leaf.stats.max_reach < mark_offset {
-                        tile_idx += leaf.stats.tiles;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        steps += 1;
-                        if tile_idx >= cap {
-                            break;
-                        }
-                        if rec.read_ahead_bytes > 0
-                            && byte_pos + rec.tile_bytes + rec.read_ahead_bytes >= mark_offset
-                        {
-                            return (Some(tile_idx), steps);
-                        }
-                        tile_idx += 1;
-                        byte_pos += rec.tile_bytes;
-                    }
-                }
-            }
-        }
-        (None, steps)
-    }
-
-    /// Locate the head tile `(tile_idx, tile_start_byte, rec, local_top_skip)` of the `ast_idx`-th
-    /// top-level AST block in `O(log B)`.
-    #[must_use]
-    pub fn ast_block_head(&self, ast_idx: usize) -> Option<AstBlockHead<'_>> {
-        if ast_idx >= self.stats.top_blocks {
-            return None;
-        }
-        let mut rem = ast_idx;
-        let mut tile_idx = 0usize;
-        let mut byte_off = 0usize;
-        let mut left_st = TopRight::Vacant;
-        let mut left_q: Option<u16> = None;
-
-        for n2 in &self.roots {
-            let added = n2.stats.added_after(left_st, left_q);
-            if rem >= added {
-                rem -= added;
-                tile_idx += n2.stats.tiles;
-                byte_off += n2.stats.bytes;
-                (left_st, left_q) = n2.stats.next_after(left_st, left_q);
-                continue;
-            }
-            for n1 in &n2.items {
-                let added1 = n1.stats.added_after(left_st, left_q);
-                if rem >= added1 {
-                    rem -= added1;
-                    tile_idx += n1.stats.tiles;
-                    byte_off += n1.stats.bytes;
-                    (left_st, left_q) = n1.stats.next_after(left_st, left_q);
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let added0 = leaf.stats.added_after(left_st, left_q);
-                    if rem >= added0 {
-                        rem -= added0;
-                        tile_idx += leaf.stats.tiles;
-                        byte_off += leaf.stats.bytes;
-                        (left_st, left_q) = leaf.stats.next_after(left_st, left_q);
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        let added_r = rec.cached_stats.added_after(left_st, left_q);
-                        if rem < added_r {
-                            return Some((tile_idx, byte_off, rec, rem, left_st, left_q));
-                        }
-                        rem -= added_r;
-                        tile_idx += 1;
-                        byte_off += rec.tile_bytes;
-                        (left_st, left_q) = rec.cached_stats.next_after(left_st, left_q);
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Compute the exact absolute UTF-8 [`Bounds`] of top-level AST block `ast_idx` in `O(log B)`.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn ast_block_bounds(&self, ast_idx: usize) -> Option<Bounds> {
-        let (head_tile, head_byte, head_rec, local_skip, left_st, left_q) =
-            self.ast_block_head(ast_idx)?;
-
-        // Walk depth-0 items inside `head_rec` to find the `local_skip`-th newly started top-level block!
-        let mut cur_d = head_rec.entry_state.containers.len();
-        let mut st = left_st;
-        let mut q = left_q;
-        let mut skipped = 0usize;
-        let mut found_start = 0usize;
-        let mut found_end = 0usize;
-        let mut active_mode: TopScanMode = TopScanMode::None;
-
-        for item in head_rec.rel_items.iter() {
-            match item {
-                TileItem::Open(oh) => {
-                    if cur_d == 0 {
-                        let (tl, rel_s, mode) = match oh {
-                            OpenHead::Callout {
-                                rel_start, anchor, ..
-                            } => (
-                                TopLeft::Plain,
-                                *rel_start,
-                                TopScanMode::OpenContainer {
-                                    unanchored_callout: anchor.is_none(),
-                                    list_marker: None,
-                                    is_def: false,
-                                },
-                            ),
-                            OpenHead::ListItem {
-                                rel_start, marker, ..
-                            } => (
-                                TopLeft::List { marker: *marker },
-                                *rel_start,
-                                TopScanMode::OpenContainer {
-                                    unanchored_callout: false,
-                                    list_marker: Some(*marker),
-                                    is_def: false,
-                                },
-                            ),
-                            OpenHead::Definition {
-                                rel_start,
-                                rel_min_end,
-                                ..
-                            } => (
-                                TopLeft::DefList,
-                                *rel_start,
-                                TopScanMode::OpenDef {
-                                    abs_min_end: head_byte + *rel_min_end,
-                                },
-                            ),
-                            OpenHead::PeerDefBody { rel_min_end } => (
-                                TopLeft::DefList,
-                                0,
-                                TopScanMode::OpenDef {
-                                    abs_min_end: head_byte + *rel_min_end,
-                                },
-                            ),
-                            OpenHead::Directive { rel_start, .. }
-                            | OpenHead::Footnote { rel_start, .. } => (
-                                TopLeft::Plain,
-                                *rel_start,
-                                TopScanMode::OpenContainer {
-                                    unanchored_callout: false,
-                                    list_marker: None,
-                                    is_def: false,
-                                },
-                            ),
-                        };
-                        let fused = fuses_at_border(st, q, tl);
-                        if !fused {
-                            if active_mode != TopScanMode::None {
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            if skipped == local_skip {
-                                found_start = head_byte + rel_s;
-                                found_end = found_start;
-                                active_mode = mode;
-                            } else {
-                                skipped += 1;
-                            }
-                        } else if active_mode != TopScanMode::None {
-                            active_mode = mode;
-                        }
-                        st = match oh {
-                            OpenHead::Callout { anchor, .. } => TopRight::OpenCallout {
-                                unanchored: anchor.is_none(),
-                            },
-                            OpenHead::ListItem { marker, .. } => {
-                                TopRight::OpenListItem { marker: *marker }
-                            }
-                            OpenHead::Definition { .. } | OpenHead::PeerDefBody { .. } => {
-                                TopRight::OpenDef
-                            }
-                            OpenHead::Directive { .. } | OpenHead::Footnote { .. } => {
-                                TopRight::OpenPlain
-                            }
-                        };
-                        q = None;
-                    }
-                    cur_d += 1;
-                }
-                TileItem::Close(_) => {
-                    cur_d = cur_d.saturating_sub(1);
-                    if cur_d == 0 {
-                        st = close_open_top(st);
-                        q = None;
-                    }
-                }
-                TileItem::Node(tn) if cur_d == 0 => match tn {
-                    TileNode::Block(n) => {
-                        if active_mode != TopScanMode::None {
-                            return Some(Bounds::new(found_start, found_end.max(found_start)));
-                        }
-                        let is_anc = matches!(n.kind, Kind::Callout { .. } | Kind::Table { .. })
-                            && n.anchor.is_none();
-                        if skipped == local_skip {
-                            found_start = head_byte + n.span.start;
-                            found_end = head_byte + n.span.end;
-                            active_mode = if is_anc {
-                                TopScanMode::ClosedAnchorable
-                            } else {
-                                TopScanMode::Done
-                            };
-                        } else {
-                            skipped += 1;
-                        }
-                        st = if is_anc {
-                            TopRight::Anchorable
-                        } else {
-                            TopRight::Plain
-                        };
-                        q = None;
-                    }
-                    TileNode::ListItem {
-                        marker,
-                        rel_list_end,
-                        node,
-                        ..
-                    } => {
-                        let tl = TopLeft::List { marker: *marker };
-                        if fuses_at_border(st, q, tl) {
-                            if active_mode != TopScanMode::None {
-                                found_end =
-                                    (head_byte + node.span.end).max(head_byte + *rel_list_end);
-                            }
-                        } else {
-                            if active_mode != TopScanMode::None {
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            if skipped == local_skip {
-                                found_start = head_byte + node.span.start;
-                                found_end =
-                                    (head_byte + node.span.end).max(head_byte + *rel_list_end);
-                                active_mode = TopScanMode::ClosedList {
-                                    marker: *marker,
-                                    unanchored: true,
-                                };
-                            } else {
-                                skipped += 1;
-                            }
-                        }
-                        st = TopRight::List {
-                            marker: *marker,
-                            unanchored: true,
-                        };
-                        q = None;
-                    }
-                    TileNode::Definition(n) => {
-                        if fuses_at_border(st, q, TopLeft::DefList) {
-                            if active_mode != TopScanMode::None {
-                                found_end = head_byte + n.span.end;
-                            }
-                        } else {
-                            if active_mode != TopScanMode::None {
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            if skipped == local_skip {
-                                found_start = head_byte + n.span.start;
-                                found_end = head_byte + n.span.end;
-                                active_mode = TopScanMode::ClosedDefList;
-                            } else {
-                                skipped += 1;
-                            }
-                        }
-                        st = TopRight::DefList;
-                        q = None;
-                    }
-                    TileNode::PeerDefBody { rel_end, .. } => {
-                        if active_mode != TopScanMode::None {
-                            found_end = found_end.max(head_byte + *rel_end);
-                        }
-                        st = TopRight::DefList;
-                        q = None;
-                    }
-                    TileNode::TableStart { rel_span, rows, .. } => {
-                        if active_mode != TopScanMode::None {
-                            return Some(Bounds::new(found_start, found_end.max(found_start)));
-                        }
-                        let last_r = rows
-                            .last()
-                            .map_or(rel_span.end, Node::end)
-                            .max(rel_span.end);
-                        if skipped == local_skip {
-                            found_start = head_byte + rel_span.start;
-                            found_end = head_byte + last_r;
-                            active_mode = TopScanMode::ClosedTable;
-                        } else {
-                            skipped += 1;
-                        }
-                        st = TopRight::Table;
-                        q = None;
-                    }
-                    TileNode::TableRow { node } => {
-                        if fuses_at_border(st, q, TopLeft::TableRow) {
-                            if active_mode != TopScanMode::None {
-                                found_end = found_end.max(head_byte + node.span.end);
-                            }
-                        } else {
-                            if active_mode != TopScanMode::None {
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            if skipped == local_skip {
-                                found_start = head_byte + node.span.start;
-                                found_end = head_byte + node.span.end;
-                                active_mode = TopScanMode::ClosedTable;
-                            } else {
-                                skipped += 1;
-                            }
-                        }
-                        st = TopRight::Table;
-                        q = None;
-                    }
-                    TileNode::CodeFencedStart {
-                        rel_span, finishes, ..
-                    } => {
-                        if active_mode != TopScanMode::None {
-                            return Some(Bounds::new(found_start, found_end.max(found_start)));
-                        }
-                        if skipped == local_skip {
-                            found_start = head_byte + rel_span.start;
-                            found_end = head_byte + rel_span.end;
-                            active_mode = if *finishes {
-                                TopScanMode::Done
-                            } else {
-                                TopScanMode::OpenCode
-                            };
-                        } else {
-                            skipped += 1;
-                        }
-                        st = if *finishes {
-                            TopRight::Plain
-                        } else {
-                            TopRight::OpenCode
-                        };
-                        q = None;
-                    }
-                    TileNode::CodeFencedPiece {
-                        rel_end, finishes, ..
-                    } => {
-                        if fuses_at_border(st, q, TopLeft::CodePiece) {
-                            if active_mode != TopScanMode::None {
-                                if let Some(re) = rel_end {
-                                    found_end = (head_byte + *re).max(found_start);
-                                }
-                                if *finishes {
-                                    active_mode = TopScanMode::Done;
-                                }
-                            }
-                        } else if active_mode != TopScanMode::None {
-                            return Some(Bounds::new(found_start, found_end.max(found_start)));
-                        }
-                        st = if *finishes {
-                            TopRight::Plain
-                        } else {
-                            TopRight::OpenCode
-                        };
-                        q = None;
-                    }
-                    TileNode::AnchorLine {
-                        rel_id_span,
-                        rel_line_span,
-                        quotes_before,
-                        local_blank_before,
-                        ..
-                    } => {
-                        let ok = local_blank_before
-                            .unwrap_or_else(|| q.is_some_and(|pq| pq <= *quotes_before));
-                        let can_att = ok
-                            && matches!(
-                                st,
-                                TopRight::Anchorable
-                                    | TopRight::Table
-                                    | TopRight::List {
-                                        unanchored: true,
-                                        ..
-                                    }
-                            );
-                        if can_att {
-                            if active_mode != TopScanMode::None {
-                                found_end = (head_byte + rel_id_span.end).max(found_start);
-                                active_mode = match active_mode {
-                                    TopScanMode::ClosedList { marker, .. } => {
-                                        TopScanMode::ClosedList {
-                                            marker,
-                                            unanchored: false,
-                                        }
-                                    }
-                                    _ => TopScanMode::Done,
-                                };
-                            }
-                            st = match st {
-                                TopRight::List { marker, .. } => TopRight::List {
-                                    marker,
-                                    unanchored: false,
-                                },
-                                _ => TopRight::Plain,
-                            };
-                        } else {
-                            if active_mode != TopScanMode::None {
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            if skipped == local_skip {
-                                found_start = head_byte + rel_line_span.start;
-                                found_end = head_byte + rel_line_span.end;
-                                return Some(Bounds::new(found_start, found_end.max(found_start)));
-                            }
-                            skipped += 1;
-                            st = TopRight::Plain;
-                        }
-                        q = None;
-                    }
-                },
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-        }
-
-        if active_mode == TopScanMode::Done {
-            return Some(Bounds::new(found_start, found_end.max(found_start)));
-        }
-
-        // Continue forward past `head_tile + 1` in `O(log B)` skipping interior / uniform subtrees!
-        found_end = self.scan_top_end_from(
-            head_tile + 1,
-            head_byte + head_rec.tile_bytes,
-            found_start,
-            found_end,
-            active_mode,
-            head_rec.tail_blank_quotes,
-        );
-        Some(Bounds::new(found_start, found_end.max(found_start)))
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn scan_top_end_from(
-        &self,
-        from_tile: usize,
-        from_byte: usize,
-        found_start: usize,
-        mut found_end: usize,
-        mut mode: TopScanMode,
-        mut prev_quotes: Option<u16>,
-    ) -> usize {
-        if from_tile >= self.stats.tiles {
-            return found_end;
-        }
-        let mut cur_tile = 0usize;
-        let mut cur_byte = 0usize;
-
-        for n2 in &self.roots {
-            if cur_tile + n2.stats.tiles <= from_tile {
-                cur_tile += n2.stats.tiles;
-                cur_byte += n2.stats.bytes;
-                continue;
-            }
-            if cur_tile >= from_tile {
-                let prior_mode = mode;
-                if skip_top_subtree(&n2.stats, cur_byte, &mut found_end, &mut mode) {
-                    if let Some(last_rec_end) = self.subtree_tail_end_n2(n2, cur_byte, prior_mode) {
-                        found_end = found_end.max(last_rec_end);
-                    }
-                    prev_quotes = n2.stats.last_tail_quotes;
-                    cur_tile += n2.stats.tiles;
-                    cur_byte += n2.stats.bytes;
-                    continue;
-                }
-            }
-            for n1 in &n2.items {
-                if cur_tile + n1.stats.tiles <= from_tile {
-                    cur_tile += n1.stats.tiles;
-                    cur_byte += n1.stats.bytes;
-                    continue;
-                }
-                if cur_tile >= from_tile {
-                    let prior_mode = mode;
-                    if skip_top_subtree(&n1.stats, cur_byte, &mut found_end, &mut mode) {
-                        if let Some(last_rec_end) =
-                            self.subtree_tail_end_n1(n1, cur_byte, prior_mode)
-                        {
-                            found_end = found_end.max(last_rec_end);
-                        }
-                        prev_quotes = n1.stats.last_tail_quotes;
-                        cur_tile += n1.stats.tiles;
-                        cur_byte += n1.stats.bytes;
-                        continue;
-                    }
-                }
-                for leaf in &n1.items {
-                    if cur_tile + leaf.stats.tiles <= from_tile {
-                        cur_tile += leaf.stats.tiles;
-                        cur_byte += leaf.stats.bytes;
-                        continue;
-                    }
-                    if cur_tile >= from_tile {
-                        let prior_mode = mode;
-                        if skip_top_subtree(&leaf.stats, cur_byte, &mut found_end, &mut mode) {
-                            if let Some(last_rec_end) =
-                                self.subtree_tail_end_leaf(leaf, cur_byte, prior_mode)
-                            {
-                                found_end = found_end.max(last_rec_end);
-                            }
-                            prev_quotes = leaf.stats.last_tail_quotes;
-                            cur_tile += leaf.stats.tiles;
-                            cur_byte += leaf.stats.bytes;
-                            continue;
-                        }
-                    }
-                    for rec in &leaf.items {
-                        if cur_tile < from_tile {
-                            cur_tile += 1;
-                            cur_byte += rec.tile_bytes;
-                            let _ = from_byte;
-                            continue;
-                        }
-                        let step_ok = advance_top_mode_on_rec(
-                            rec,
-                            cur_byte,
-                            found_start,
-                            &mut found_end,
-                            &mut mode,
-                            prev_quotes,
-                        );
-                        prev_quotes = rec.tail_blank_quotes;
-                        cur_tile += 1;
-                        cur_byte += rec.tile_bytes;
-                        if !step_ok || mode == TopScanMode::Done {
-                            return found_end;
-                        }
-                    }
-                }
-            }
-        }
-        found_end
-    }
-
-    fn subtree_tail_end_n2(
-        &self,
-        n2: &BlockNode2,
-        n2_byte: usize,
-        mode: TopScanMode,
-    ) -> Option<usize> {
-        if matches!(
-            mode,
-            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
-        ) {
-            return None;
-        }
-        let last_n1 = n2.items.last()?;
-        let n1_byte = n2_byte + n2.stats.bytes - last_n1.stats.bytes;
-        self.subtree_tail_end_n1(last_n1, n1_byte, mode)
-    }
-
-    fn subtree_tail_end_n1(
-        &self,
-        n1: &BlockNode1,
-        n1_byte: usize,
-        mode: TopScanMode,
-    ) -> Option<usize> {
-        if matches!(
-            mode,
-            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
-        ) {
-            return None;
-        }
-        let last_leaf = n1.items.last()?;
-        let leaf_byte = n1_byte + n1.stats.bytes - last_leaf.stats.bytes;
-        self.subtree_tail_end_leaf(last_leaf, leaf_byte, mode)
-    }
-
-    fn subtree_tail_end_leaf(
-        &self,
-        leaf: &BlockLeaf,
-        leaf_byte: usize,
-        mode: TopScanMode,
-    ) -> Option<usize> {
-        let _ = self;
-        if matches!(
-            mode,
-            TopScanMode::OpenContainer { .. } | TopScanMode::ClosedList { .. }
-        ) {
-            return None;
-        }
-        let last_rec = leaf.items.last()?;
-        let rec_byte = leaf_byte + leaf.stats.bytes - last_rec.tile_bytes;
-        match mode {
-            TopScanMode::OpenDef { .. } => last_block_end_in_rec(last_rec, rec_byte),
-            TopScanMode::ClosedDefList => last_def_end_in_rec(last_rec, rec_byte),
-            TopScanMode::ClosedTable => last_table_end_in_rec(last_rec, rec_byte),
-            TopScanMode::OpenCode => last_code_end_in_rec(last_rec, rec_byte),
-            _ => None,
-        }
-    }
-
-    /// Query the innermost `List` surrounding or containing `tile_idx` in `O(log B)`, if any.
-    #[must_use]
-    pub fn outer_list_span(&self, tile_idx: usize) -> Option<OuterListSpan> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (list_depth, marker) = find_list_aim(center_rec)?;
-        self.list_span_for_marker(tile_idx, center_rec, list_depth, marker)
-    }
-
-    /// Query the `List` at explicit container depth `list_depth` surrounding or containing `tile_idx` in `O(log B)`.
-    #[must_use]
-    pub fn list_span_at_depth(&self, tile_idx: usize, list_depth: usize) -> Option<OuterListSpan> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let marker = find_marker_at_depth(center_rec, list_depth)?;
-        self.list_span_for_marker(tile_idx, center_rec, list_depth, marker)
-    }
-
-    fn list_span_for_marker(
-        &self,
-        tile_idx: usize,
-        center_rec: &BlockRecord,
-        list_depth: usize,
-        marker: u8,
-    ) -> Option<OuterListSpan> {
-        let (start_tile, start_item_idx) =
-            self.find_list_start(tile_idx, center_rec, list_depth, marker);
-        self.eval_list_from(start_tile, start_item_idx, list_depth, marker)
-    }
-
-    /// Single-pass reverse `O(log B)` descent finding `(start_tile, start_item_idx)` of `(list_depth, marker)`.
-    fn find_list_start(
-        &self,
-        from_tile: usize,
-        center_rec: &BlockRecord,
-        list_depth: usize,
-        marker: u8,
-    ) -> (usize, usize) {
-        let (broken_left, first_start) = rec_list_first_start(center_rec, list_depth, marker);
-        if broken_left {
-            return (from_tile, first_start.unwrap_or(0));
-        }
-
-        let d_u16 = clamp_depth(list_depth);
-        let mut cur = from_tile;
-        let mut cur_entry_open = center_rec.entry_state.containers.len() > list_depth;
-        if cur == 0 {
-            return (0, 0);
-        }
-
-        let mut total = self.stats.tiles;
-        for n2 in self.roots.iter().rev() {
-            let start2 = total - n2.stats.tiles;
-            if start2 >= cur {
-                total = start2;
-                continue;
-            }
-            if total == cur && can_skip_list_left(&n2.stats, d_u16, marker, &mut cur_entry_open) {
-                cur = start2;
-                total = start2;
-                if cur == 0 {
-                    return (0, 0);
-                }
-                continue;
-            }
-            let mut t1 = total;
-            for n1 in n2.items.iter().rev() {
-                let start1 = t1 - n1.stats.tiles;
-                if start1 >= cur {
-                    t1 = start1;
-                    continue;
-                }
-                if t1 == cur && can_skip_list_left(&n1.stats, d_u16, marker, &mut cur_entry_open) {
-                    cur = start1;
-                    t1 = start1;
-                    if cur == 0 {
-                        return (0, 0);
-                    }
-                    continue;
-                }
-                let mut t0 = t1;
-                for leaf in n1.items.iter().rev() {
-                    let start0 = t0 - leaf.stats.tiles;
-                    if start0 >= cur {
-                        t0 = start0;
-                        continue;
-                    }
-                    if t0 == cur
-                        && can_skip_list_left(&leaf.stats, d_u16, marker, &mut cur_entry_open)
-                    {
-                        cur = start0;
-                        t0 = start0;
-                        if cur == 0 {
-                            return (0, 0);
-                        }
-                        continue;
-                    }
-                    let mut r_idx = t0;
-                    for rec in leaf.items.iter().rev() {
-                        r_idx -= 1;
-                        if r_idx >= cur {
-                            continue;
-                        }
-                        if cur_entry_open {
-                            if rec.kept_depth > list_depth {
-                                cur = r_idx;
-                                cur_entry_open = true;
-                                continue;
-                            }
-                            let (r_broken, r_start) =
-                                rec_list_suffix_start(rec, list_depth, marker);
-                            if r_broken {
-                                return (r_idx, r_start.unwrap_or(0));
-                            }
-                            cur = r_idx;
-                            cur_entry_open = rec.entry_state.containers.len() > list_depth;
-                        } else {
-                            if rec.exit_state.containers.len() != list_depth {
-                                return (cur, 0);
-                            }
-                            if rec.rel_items.is_empty() {
-                                if rec.kept_depth < list_depth {
-                                    return (cur, 0);
-                                }
-                                cur = r_idx;
-                                cur_entry_open = rec.entry_state.containers.len() > list_depth;
-                                continue;
-                            }
-                            if !rec_ends_with_list_item(rec, list_depth, marker) {
-                                return (cur, 0);
-                            }
-                            let (r_broken, r_start) =
-                                rec_list_suffix_start(rec, list_depth, marker);
-                            if r_broken {
-                                return match r_start {
-                                    Some(idx) => (r_idx, idx),
-                                    None => (cur, 0),
-                                };
-                            }
-                            cur = r_idx;
-                            cur_entry_open = rec.entry_state.containers.len() > list_depth;
-                        }
-                    }
-                    t0 = start0;
-                }
-                t1 = start1;
-            }
-            total = start2;
-        }
-        (cur, 0)
-    }
-
-    /// Single-pass forward `O(log B)` evaluation from `(start_tile, start_item_idx)` to the end of the `List`.
-    #[allow(clippy::too_many_lines)]
-    fn eval_list_from(
-        &self,
-        start_tile: usize,
-        start_item_idx: usize,
-        list_depth: usize,
-        marker: u8,
-    ) -> Option<OuterListSpan> {
-        let d_u16 = clamp_depth(list_depth);
-        let mut st = ListEvalState {
-            head_owner: None,
-            list_start: 0,
-            list_end: 0,
-            last_tile: start_tile,
-            loose: false,
-            last_tail_blank: false,
-            open_item_blank: false,
-            open_item_loose: false,
-            in_open_item: false,
-            prev_quotes: None,
-            started: false,
-        };
-
-        let mut base = 0usize;
-        let mut byte_pos = 0usize;
-
-        for n2 in &self.roots {
-            let end2 = base + n2.stats.tiles;
-            if end2 <= start_tile {
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            if st.started
-                && base > start_tile
-                && skip_list_eval(&n2.stats, byte_pos, end2, d_u16, marker, &mut st)
-            {
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                let end1 = base + n1.stats.tiles;
-                if end1 <= start_tile {
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                if st.started
-                    && base > start_tile
-                    && skip_list_eval(&n1.stats, byte_pos, end1, d_u16, marker, &mut st)
-                {
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= start_tile {
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    if st.started
-                        && base > start_tile
-                        && skip_list_eval(&leaf.stats, byte_pos, end0, d_u16, marker, &mut st)
-                    {
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if base < start_tile {
-                            base += 1;
-                            byte_pos += rec.tile_bytes;
-                            continue;
-                        }
-                        let skip_items = if base == start_tile {
-                            start_item_idx
-                        } else {
-                            0
-                        };
-                        if !advance_list_eval_rec(
-                            rec, base, byte_pos, skip_items, list_depth, marker, &mut st,
-                        ) {
-                            return st.finish(start_tile);
-                        }
-                        base += 1;
-                        byte_pos += rec.tile_bytes;
-                    }
-                }
-            }
-        }
-
-        st.finish(start_tile)
-    }
-
-    /// Query the enclosing multi-tile `CodeFenced` block around `tile_idx` in `O(log B)`, if any.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn outer_code_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (start_tile, code_depth) = if matches!(center_rec.entry_state.flow, FlowState::Fence(_))
-        {
-            let d = center_rec.entry_state.containers.len();
-            let s = self.find_code_start_tile(tile_idx, clamp_depth(d));
-            (s, d)
-        } else if matches!(center_rec.exit_state.flow, FlowState::Fence(_)) {
-            (tile_idx, center_rec.exit_state.containers.len())
-        } else {
-            return None;
-        };
-
-        let d_u16 = clamp_depth(code_depth);
-        let mut head_owner: Option<OwnerId> = None;
-        let mut code_start = 0usize;
-        let mut code_end = 0usize;
-        let mut end_tile = start_tile;
-        let mut started = false;
-        let mut base = 0usize;
-        let mut byte_pos = 0usize;
-
-        for n2 in &self.roots {
-            let end2 = base + n2.stats.tiles;
-            if end2 <= start_tile {
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            if started && base > start_tile && n2.stats.all_open_code && n2.stats.min_depth == d_u16
-            {
-                if let Some(re) = self.subtree_tail_end_n2(n2, byte_pos, TopScanMode::OpenCode) {
-                    code_end = re.max(code_start);
-                }
-                end_tile = end2 - 1;
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                let end1 = base + n1.stats.tiles;
-                if end1 <= start_tile {
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                if started
-                    && base > start_tile
-                    && n1.stats.all_open_code
-                    && n1.stats.min_depth == d_u16
-                {
-                    if let Some(re) = self.subtree_tail_end_n1(n1, byte_pos, TopScanMode::OpenCode)
-                    {
-                        code_end = re.max(code_start);
-                    }
-                    end_tile = end1 - 1;
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= start_tile {
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    if started
-                        && base > start_tile
-                        && leaf.stats.all_open_code
-                        && leaf.stats.min_depth == d_u16
-                    {
-                        if let Some(re) =
-                            self.subtree_tail_end_leaf(leaf, byte_pos, TopScanMode::OpenCode)
-                        {
-                            code_end = re.max(code_start);
-                        }
-                        end_tile = end0 - 1;
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if base < start_tile {
-                            base += 1;
-                            byte_pos += rec.tile_bytes;
-                            continue;
-                        }
-                        if base == start_tile {
-                            let mut cur_d = rec.entry_state.containers.len();
-                            for item in rec.rel_items.iter() {
-                                match item {
-                                    TileItem::Open(_) => cur_d += 1,
-                                    TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-                                    TileItem::Node(TileNode::CodeFencedStart {
-                                        rel_span,
-                                        finishes: false,
-                                        ..
-                                    }) if cur_d == code_depth => {
-                                        head_owner = Some(rec.owner_id);
-                                        code_start = byte_pos + rel_span.start;
-                                        code_end = byte_pos + rel_span.end;
-                                        started = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if !started {
-                                return None;
-                            }
-                        } else {
-                            let mut cur_d = rec.entry_state.containers.len();
-                            for item in rec.rel_items.iter() {
-                                match item {
-                                    TileItem::Open(_) => cur_d += 1,
-                                    TileItem::Close(_) => {
-                                        cur_d = cur_d.saturating_sub(1);
-                                        if cur_d < code_depth {
-                                            return head_owner.map(|ho| {
-                                                (
-                                                    ho,
-                                                    start_tile,
-                                                    end_tile,
-                                                    Bounds::new(code_start, code_end),
-                                                )
-                                            });
-                                        }
-                                    }
-                                    TileItem::Node(TileNode::CodeFencedPiece {
-                                        rel_end,
-                                        finishes,
-                                        ..
-                                    }) if cur_d == code_depth => {
-                                        end_tile = base;
-                                        if let Some(re) = rel_end {
-                                            code_end = (byte_pos + *re).max(code_start);
-                                        }
-                                        if *finishes {
-                                            return head_owner.map(|ho| {
-                                                (
-                                                    ho,
-                                                    start_tile,
-                                                    end_tile,
-                                                    Bounds::new(code_start, code_end),
-                                                )
-                                            });
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        base += 1;
-                        byte_pos += rec.tile_bytes;
-                    }
-                }
-            }
-        }
-        head_owner.map(|ho| (ho, start_tile, end_tile, Bounds::new(code_start, code_end)))
-    }
-
-    fn find_code_start_tile(&self, from_tile: usize, d_u16: u16) -> usize {
-        let mut cur = from_tile;
-        let mut total = self.stats.tiles;
-        for n2 in self.roots.iter().rev() {
-            let start2 = total - n2.stats.tiles;
-            if start2 >= cur {
-                total = start2;
-                continue;
-            }
-            if total == cur && n2.stats.all_open_code && n2.stats.min_depth == d_u16 {
-                cur = start2;
-                total = start2;
-                continue;
-            }
-            let mut t1 = total;
-            for n1 in n2.items.iter().rev() {
-                let start1 = t1 - n1.stats.tiles;
-                if start1 >= cur {
-                    t1 = start1;
-                    continue;
-                }
-                if t1 == cur && n1.stats.all_open_code && n1.stats.min_depth == d_u16 {
-                    cur = start1;
-                    t1 = start1;
-                    continue;
-                }
-                let mut t0 = t1;
-                for leaf in n1.items.iter().rev() {
-                    let start0 = t0 - leaf.stats.tiles;
-                    if start0 >= cur {
-                        t0 = start0;
-                        continue;
-                    }
-                    if t0 == cur && leaf.stats.all_open_code && leaf.stats.min_depth == d_u16 {
-                        cur = start0;
-                        t0 = start0;
-                        continue;
-                    }
-                    let mut r_idx = t0;
-                    for rec in leaf.items.iter().rev() {
-                        r_idx -= 1;
-                        if r_idx >= cur {
-                            continue;
-                        }
-                        if matches!(rec.entry_state.flow, FlowState::Fence(_))
-                            && rec.kept_depth == usize::from(d_u16)
-                            && matches!(rec.exit_state.flow, FlowState::Fence(_))
-                            && !rec.rel_items.iter().any(|it| {
-                                matches!(it, TileItem::Node(TileNode::CodeFencedStart { .. }))
-                            })
-                        {
-                            cur = r_idx;
-                        } else {
-                            return r_idx;
-                        }
-                    }
-                    t0 = start0;
-                }
-                t1 = start1;
-            }
-            total = start2;
-        }
-        cur.saturating_sub(1)
-    }
-
-    /// Query the enclosing multi-tile `Table`'s `(head_tile, head_owner, columns)` around `tile_idx` in `O(log B)`.
-    #[must_use]
-    pub fn table_head_at(&self, tile_idx: usize) -> Option<(usize, OwnerId, &[Flow])> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (head_tile, table_depth) =
-            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
-                let d = center_rec.entry_state.containers.len();
-                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
-            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
-                (tile_idx, center_rec.exit_state.containers.len())
-            } else {
-                return None;
-            };
-        let (_, head_rec) = self.tile_at(head_tile)?;
-        let mut cur_d = head_rec.entry_state.containers.len();
-        let mut cols_found: Option<&[Flow]> = None;
-        for item in head_rec.rel_items.iter() {
-            match item {
-                TileItem::Open(_) => cur_d += 1,
-                TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-                TileItem::Node(TileNode::TableStart { columns, .. }) if cur_d == table_depth => {
-                    cols_found = Some(columns.as_slice());
-                }
+                TileItem::Node(
+                    TileNode::Block(node)
+                    | TileNode::Definition(node)
+                    | TileNode::ListItem { node, .. }
+                    | TileNode::TableRow { node }
+                    | TileNode::TableStart { head: node, .. }
+                    | TileNode::Leaf { node, .. },
+                ) => left.push(node),
+                TileItem::Node(TileNode::PeerDefBody { content, .. }) => left.extend(content),
                 _ => {}
             }
         }
-        cols_found.map(|cols| (head_tile, head_rec.owner_id, cols))
-    }
-
-    fn find_table_start_tile(&self, from_tile: usize, d_u16: u16) -> usize {
-        let mut cur = from_tile;
-        let mut total = self.stats.tiles;
-        for n2 in self.roots.iter().rev() {
-            let start2 = total - n2.stats.tiles;
-            if start2 >= cur {
-                total = start2;
-                continue;
-            }
-            if total == cur && n2.stats.all_table_rows && n2.stats.min_depth == d_u16 {
-                cur = start2;
-                total = start2;
-                continue;
-            }
-            let mut t1 = total;
-            for n1 in n2.items.iter().rev() {
-                let start1 = t1 - n1.stats.tiles;
-                if start1 >= cur {
-                    t1 = start1;
-                    continue;
+        while let Some(node) = left.pop() {
+            if matches!(node.kind, Kind::TableCell { .. }) {
+                if hosted(node, host) {
+                    return true;
                 }
-                if t1 == cur && n1.stats.all_table_rows && n1.stats.min_depth == d_u16 {
-                    cur = start1;
-                    t1 = start1;
-                    continue;
-                }
-                let mut t0 = t1;
-                for leaf in n1.items.iter().rev() {
-                    let start0 = t0 - leaf.stats.tiles;
-                    if start0 >= cur {
-                        t0 = start0;
-                        continue;
-                    }
-                    if t0 == cur && leaf.stats.all_table_rows && leaf.stats.min_depth == d_u16 {
-                        cur = start0;
-                        t0 = start0;
-                        continue;
-                    }
-                    let mut r_idx = t0;
-                    for rec in leaf.items.iter().rev() {
-                        r_idx -= 1;
-                        if r_idx >= cur {
-                            continue;
-                        }
-                        if matches!(rec.entry_state.flow, FlowState::Table { .. })
-                            && rec.kept_depth == usize::from(d_u16)
-                            && matches!(rec.exit_state.flow, FlowState::Table { .. })
-                            && !rec
-                                .rel_items
-                                .iter()
-                                .any(|it| matches!(it, TileItem::Node(TileNode::TableStart { .. })))
-                        {
-                            cur = r_idx;
-                        } else {
-                            return r_idx;
-                        }
-                    }
-                    t0 = start0;
-                }
-                t1 = start1;
-            }
-            total = start2;
-        }
-        cur.saturating_sub(1)
-    }
-
-    /// Query the full span of a multi-tile `Table` around `tile_idx` in `O(log B)`.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn outer_table_span(&self, tile_idx: usize) -> Option<(OwnerId, usize, usize, Bounds)> {
-        let (_, center_rec) = self.tile_at(tile_idx)?;
-        let (head_tile, table_depth) =
-            if matches!(center_rec.entry_state.flow, FlowState::Table { .. }) {
-                let d = center_rec.entry_state.containers.len();
-                (self.find_table_start_tile(tile_idx, clamp_depth(d)), d)
-            } else if matches!(center_rec.exit_state.flow, FlowState::Table { .. }) {
-                (tile_idx, center_rec.exit_state.containers.len())
             } else {
-                return None;
-            };
-        let d_u16 = clamp_depth(table_depth);
-
-        let mut head_owner: Option<OwnerId> = None;
-        let mut t_start = 0usize;
-        let mut t_end = 0usize;
-        let mut end_tile = head_tile;
-        let mut prev_quotes: Option<u16> = None;
-        let mut started = false;
-        let mut base = 0usize;
-        let mut byte_pos = 0usize;
-
-        for n2 in &self.roots {
-            let end2 = base + n2.stats.tiles;
-            if end2 <= head_tile {
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            if started && base > head_tile && n2.stats.all_table_rows && n2.stats.min_depth == d_u16
-            {
-                if let Some(re) = self.subtree_tail_end_n2(n2, byte_pos, TopScanMode::ClosedTable) {
-                    t_end = t_end.max(re);
-                }
-                prev_quotes = n2.stats.last_tail_quotes;
-                end_tile = end2 - 1;
-                base = end2;
-                byte_pos += n2.stats.bytes;
-                continue;
-            }
-            for n1 in &n2.items {
-                let end1 = base + n1.stats.tiles;
-                if end1 <= head_tile {
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                if started
-                    && base > head_tile
-                    && n1.stats.all_table_rows
-                    && n1.stats.min_depth == d_u16
-                {
-                    if let Some(re) =
-                        self.subtree_tail_end_n1(n1, byte_pos, TopScanMode::ClosedTable)
-                    {
-                        t_end = t_end.max(re);
-                    }
-                    prev_quotes = n1.stats.last_tail_quotes;
-                    end_tile = end1 - 1;
-                    base = end1;
-                    byte_pos += n1.stats.bytes;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let end0 = base + leaf.stats.tiles;
-                    if end0 <= head_tile {
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    if started
-                        && base > head_tile
-                        && leaf.stats.all_table_rows
-                        && leaf.stats.min_depth == d_u16
-                    {
-                        if let Some(re) =
-                            self.subtree_tail_end_leaf(leaf, byte_pos, TopScanMode::ClosedTable)
-                        {
-                            t_end = t_end.max(re);
-                        }
-                        prev_quotes = leaf.stats.last_tail_quotes;
-                        end_tile = end0 - 1;
-                        base = end0;
-                        byte_pos += leaf.stats.bytes;
-                        continue;
-                    }
-                    for rec in &leaf.items {
-                        if base < head_tile {
-                            base += 1;
-                            byte_pos += rec.tile_bytes;
-                            continue;
-                        }
-                        if base == head_tile {
-                            let mut cur_d = rec.entry_state.containers.len();
-                            for item in rec.rel_items.iter() {
-                                match item {
-                                    TileItem::Open(_) => cur_d += 1,
-                                    TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-                                    TileItem::Node(TileNode::TableStart {
-                                        rel_span, rows, ..
-                                    }) if cur_d == table_depth => {
-                                        let r_end = rows
-                                            .last()
-                                            .map_or(rel_span.end, Node::end)
-                                            .max(rel_span.end);
-                                        head_owner = Some(rec.owner_id);
-                                        t_start = byte_pos + rel_span.start;
-                                        t_end = byte_pos + r_end;
-                                        started = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if !started {
-                                return None;
-                            }
-                        } else {
-                            if rec.entry_state.containers.len() != table_depth {
-                                return head_owner.map(|ho| {
-                                    (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
-                                });
-                            }
-                            let mut cur_d = rec.entry_state.containers.len();
-                            for item in rec.rel_items.iter() {
-                                match item {
-                                    TileItem::ItemStep { .. } => {}
-                                    TileItem::Node(TileNode::TableRow { node })
-                                        if cur_d == table_depth =>
-                                    {
-                                        t_end = t_end.max(byte_pos + node.span.end);
-                                        end_tile = base;
-                                        prev_quotes = None;
-                                    }
-                                    TileItem::Node(TileNode::AnchorLine {
-                                        rel_id_span,
-                                        quotes_before,
-                                        local_blank_before,
-                                        ..
-                                    }) if cur_d == table_depth => {
-                                        let ok = local_blank_before.unwrap_or_else(|| {
-                                            prev_quotes.is_some_and(|pq| pq <= *quotes_before)
-                                        });
-                                        if ok {
-                                            t_end = (byte_pos + rel_id_span.end).max(t_start);
-                                            end_tile = base;
-                                        }
-                                        return head_owner.map(|ho| {
-                                            (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
-                                        });
-                                    }
-                                    _ => {
-                                        let _ = &mut cur_d;
-                                        return head_owner.map(|ho| {
-                                            (ho, head_tile, end_tile, Bounds::new(t_start, t_end))
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        prev_quotes = rec.tail_blank_quotes;
-                        base += 1;
-                        byte_pos += rec.tile_bytes;
-                    }
-                }
+                left.extend(node.owned());
             }
         }
-        head_owner.map(|ho| (ho, head_tile, end_tile, Bounds::new(t_start, t_end)))
+        false
     }
 
-    /// Replace a single tile at `tile_idx` in `O(log B)`, sharing all sibling subtrees.
+    /// Whether a tile ends where the piece does, as the tree counts its
+    /// tiles, and how much nodes of the text are open there: a line that
+    /// ends in a node of the text is of one tile with the lines that the
+    /// node is in. `raw` tells that raw text is open where the piece
+    /// starts, and `open` how much nodes of the text are.
     #[must_use]
-    pub fn replace_tile(&self, tile_idx: usize, replacement: &Arc<BlockRecord>) -> Self {
-        let mut rem = tile_idx;
-        let mut new_roots = Vec::with_capacity(self.roots.len());
-        for n2 in &self.roots {
-            if rem >= n2.stats.tiles {
-                rem -= n2.stats.tiles;
-                new_roots.push(Arc::clone(n2));
-                continue;
-            }
-            let mut rem1 = rem;
-            let mut new_n1 = Vec::with_capacity(n2.items.len());
-            for n1 in &n2.items {
-                if rem1 >= n1.stats.tiles {
-                    rem1 -= n1.stats.tiles;
-                    new_n1.push(Arc::clone(n1));
-                    continue;
-                }
-                let mut rem0 = rem1;
-                let mut new_leaves = Vec::with_capacity(n1.items.len());
-                for leaf in &n1.items {
-                    if rem0 >= leaf.stats.tiles {
-                        rem0 -= leaf.stats.tiles;
-                        new_leaves.push(Arc::clone(leaf));
-                        continue;
-                    }
-                    let mut items = leaf.items.clone();
-                    items[rem0] = Arc::clone(replacement);
-                    new_leaves.push(BlockLeaf::new(items));
-                    rem0 = usize::MAX / 2;
-                }
-                new_n1.push(BlockNode1::new(new_leaves));
-                rem1 = usize::MAX / 2;
-            }
-            new_roots.push(BlockNode2::new(new_n1));
-            rem = usize::MAX / 2;
+    pub(crate) fn ends_of(&self, raw: bool, open: u32) -> (bool, u32) {
+        let lex = if raw {
+            self.cached_stats.veil
+        } else {
+            self.cached_stats.text
+        };
+        if lex.tiles > 0 && lex.spans.closes >= open {
+            (true, 0)
+        } else {
+            (
+                false,
+                open.saturating_sub(lex.spans.closes) + lex.spans.opens,
+            )
         }
-        Self::from_roots(new_roots)
     }
 
-    /// Collect untouched tile sub-range `[start_tile, end_tile)` into `out_n1` in `O(log B)`
-    /// without visiting individual `BlockRecord`s inside interior subtrees!
-    pub(crate) fn collect_tile_range(
+    /// The lines of a paragraph that the piece starts with, when raw text
+    /// that is open where it starts holds them as they are written: they
+    /// go on from the lines before, and were read as text. Which item they
+    /// are, and the paragraph of them.
+    #[must_use]
+    pub(crate) fn veiled(&self) -> Option<(usize, &Node)> {
+        self.rel_items
+            .iter()
+            .enumerate()
+            .find(|(_, item)| !matches!(item, TileItem::ItemStep { .. }))
+            .and_then(|(index, item)| match item {
+                TileItem::Node(TileNode::Leaf {
+                    node,
+                    resumed: true,
+                    lines: LeafLines::Text { lead: false, .. },
+                    ..
+                }) => Some((index, node)),
+                _ => None,
+            })
+    }
+
+    /// Whether the innermost node of text that ends in the piece has none
+    /// of its delimiters in the pieces before, and whether the innermost
+    /// that it leaves open has none of them in it.
+    #[must_use]
+    pub(crate) fn mute(&self) -> (bool, bool) {
+        let mut texts = self.rel_items.iter().filter_map(|item| match item {
+            TileItem::Node(TileNode::Leaf {
+                lines: LeafLines::Text { mute, .. },
+                ..
+            }) => Some(*mute),
+            _ => None,
+        });
+        let first = texts.next().unwrap_or_default();
+        let last = texts.next_back().unwrap_or(first);
+        (first.0, last.1)
+    }
+
+    /// A number for what the tile reads as by its own: its size, its nodes
+    /// and where its items are, and its events. Two tiles with one mark
+    /// read the same where the containers around them are the same. What
+    /// an item tells of how it fuses is not in the mark: that is of the
+    /// containers.
+    #[must_use]
+    pub(crate) fn mark(&self) -> u64 {
+        own_mark(self, None)
+    }
+
+    /// That number where raw text that is open where the piece starts
+    /// holds its first lines as they are written ([`TileRecord::veiled`]):
+    /// what those lines read as in text is not of it.
+    #[must_use]
+    pub(crate) fn veil_mark(&self) -> Option<u64> {
+        let (item, _) = self.veiled()?;
+        Some(own_mark(self, Some(item)))
+    }
+
+    /// The leaf events of the tile, which starts at `base`: those of its
+    /// block and of each region of text in it, in source order.
+    /// They go to `list`, after the leaves of the pieces before this one
+    /// in its tile, which hold the constructs that `units` tells of.
+    /// `opener` is the piece that opened the raw text which is open where
+    /// this one starts, when some is: lines that it holds as written have
+    /// what it holds of them ([`TileRecord::veiled`]).
+    pub(crate) fn leaves(
         &self,
-        start_tile: usize,
-        end_tile: usize,
-        out_n1: &mut Vec<Arc<BlockPiece>>,
+        base: usize,
+        opener: Option<&TileRecord>,
+        units: &mut Units,
+        list: &mut Vec<Leaf>,
     ) {
-        if start_tile >= end_tile || start_tile >= self.stats.tiles {
-            return;
+        self.leaves_in(base, opener.and_then(TileRecord::raw_tail), units, list);
+    }
+
+    /// What raw text that `opener` opened, and that is open where the
+    /// piece starts, holds of the lines the piece starts with, as they
+    /// are written in `text`: the piece starts at `base`. What the piece
+    /// holds of the node of that raw text, from the start of the piece.
+    pub(crate) fn veil(&self, opener: &TileRecord, base: usize, text: &TextStore) -> Option<Node> {
+        let (_, lines) = self.veiled()?;
+        let mode = opener.raw_tail()?;
+        // The node of the raw text: the last of the text of `opener`, in
+        // each node that the text leaves open.
+        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = opener.rel_items.last() else {
+            return None;
+        };
+        let mut shell = match &node.kind {
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content } => content.last()?,
+            _ => return None,
+        };
+        while !matches!(
+            shell.kind,
+            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
+        ) {
+            shell = shell.inner()?.last()?;
         }
-        let limit = end_tile.min(self.stats.tiles);
-        let mut cur = 0usize;
-        for n2 in &self.roots {
-            let n2_end = cur + n2.stats.tiles;
-            if n2_end <= start_tile {
-                cur = n2_end;
+        let parts: Vec<(Bounds, Option<String>)> = self
+            .hosts
+            .iter()
+            .filter(|host| hosted(lines, host))
+            .flat_map(|host| &host.data.veil)
+            .filter(|(_, name)| *name != Name::SpaceOrTab)
+            .map(|(bounds, name)| {
+                let held = (*name == Name::Data)
+                    .then(|| text.slice_str(Bounds::new(base + bounds.start, base + bounds.end)));
+                (*bounds, held)
+            })
+            .collect();
+        let cell = matches!(lines.kind, Kind::TableCell { .. });
+        let kind = raw_held(
+            &shell.kind,
+            (mode, cell),
+            parts.iter().map(|(_, held)| held.as_deref()),
+        )?;
+        let span = Bounds::new(
+            self.hosts
+                .iter()
+                .find(|host| hosted(lines, host))
+                .and_then(|host| host.data.veil.first())
+                .map_or(lines.span.start, |(bounds, _)| bounds.start),
+            parts
+                .last()
+                .map_or(lines.span.end, |(bounds, _)| bounds.end),
+        );
+        Some(Node::new(kind, span))
+    }
+
+    /// What the text of the piece ends in, where that is raw text.
+    fn raw_tail(&self) -> Option<LexMode> {
+        self.hosts
+            .last()
+            .map(|host| host.data.lex.1)
+            .filter(|mode| *mode != LexMode::Text)
+    }
+
+    /// [`TileRecord::leaves`], in raw text of the sort `veil` where some
+    /// is open.
+    fn leaves_in(
+        &self,
+        base: usize,
+        veil: Option<LexMode>,
+        units: &mut Units,
+        list: &mut Vec<Leaf>,
+    ) {
+        let from = list.len();
+        let veiled = veil.and_then(|mode| Some((mode, self.veiled()?.1)));
+        let raw = |state: &CheckpointState| {
+            state.pos == LinePos::MidLine && matches!(state.flow, FlowState::Raw(_))
+        };
+        leaves(
+            base,
+            (&self.block_events, None),
+            (raw(&self.entry_state), raw(&self.exit_state)),
+            (None, None),
+            units,
+            list,
+        );
+        for host in &self.hosts {
+            if let Some((mode, _)) = veiled.filter(|(_, node)| hosted(node, host)) {
+                // One raw text holds them, which goes on from the piece
+                // before, or from before the stretch.
+                let unit = if let Some(open) = units.span {
+                    open
+                } else {
+                    let unit = units.next();
+                    units.lead = Some(unit);
+                    units.span = Some(unit);
+                    unit
+                };
+                list.extend(host.data.veil.iter().map(|(bounds, name)| Leaf {
+                    bounds: Bounds::new(base + bounds.start, base + bounds.end),
+                    name: if *name == Name::Data {
+                        mode.data()
+                    } else {
+                        *name
+                    },
+                    unit,
+                    loose: true,
+                    sides: (true, true),
+                    block: false,
+                    fence: false,
+                    frames: 0,
+                }));
                 continue;
             }
-            if cur >= limit {
-                break;
-            }
-            for n1 in &n2.items {
-                let n1_end = cur + n1.stats.tiles;
-                if n1_end <= start_tile {
-                    cur = n1_end;
-                    continue;
-                }
-                if cur >= limit {
-                    break;
-                }
-                if cur >= start_tile && n1_end <= limit {
-                    out_n1.push(Arc::new(BlockPiece::Node1(Arc::clone(n1))));
-                    cur = n1_end;
-                    continue;
-                }
-                for leaf in &n1.items {
-                    let l_end = cur + leaf.stats.tiles;
-                    if l_end <= start_tile {
-                        cur = l_end;
-                        continue;
-                    }
-                    if cur >= limit {
-                        break;
-                    }
-                    if cur >= start_tile && l_end <= limit {
-                        out_n1.push(Arc::new(BlockPiece::Leaf(Arc::clone(leaf))));
-                    } else {
-                        let from = start_tile.saturating_sub(cur);
-                        let to = (limit - cur).min(leaf.items.len());
-                        out_n1.push(Arc::new(BlockPiece::Records(leaf.items[from..to].to_vec())));
-                    }
-                    cur = l_end;
-                }
+            leaves(
+                base,
+                (&host.data.sub_events, Some(host.data.halves)),
+                (false, false),
+                host.data.shares,
+                units,
+                list,
+            );
+        }
+        list[from..].sort_by_key(|leaf| leaf.bounds.start);
+        // Text of a region that goes on with text of its sort is one
+        // leaf, as it is where a piece is cut between the two.
+        let mut kept = from;
+        for next in from + 1..list.len() {
+            if !list[kept].block && list[kept].meets(&list[next]) {
+                list[kept].bounds.end = list[next].bounds.end;
+            } else {
+                kept += 1;
+                list.swap(kept, next);
             }
         }
+        list.truncate((kept + 1).max(from).min(list.len()));
     }
 
-    /// Rebuild a balanced `BlockTree` from spliced pieces in `O(pieces)`.
-    pub(crate) fn assemble(pieces: Vec<Arc<BlockPiece>>) -> Self {
-        let mut n1_out: Vec<Arc<BlockNode1>> = Vec::new();
-        let mut leaf_held: Vec<Arc<BlockLeaf>> = Vec::new();
-        let mut rec_held: Vec<Arc<BlockRecord>> = Vec::new();
-
-        let flush_recs = |rec_held: &mut Vec<Arc<BlockRecord>>,
-                          leaf_held: &mut Vec<Arc<BlockLeaf>>| {
-            if rec_held.is_empty() {
-                return;
-            }
-            let recs = core::mem::take(rec_held);
-            for chunk in recs.chunks(BLOCK_FANOUT) {
-                leaf_held.push(BlockLeaf::new(chunk.to_vec()));
-            }
-        };
-        let flush_leaves = |leaf_held: &mut Vec<Arc<BlockLeaf>>,
-                            n1_out: &mut Vec<Arc<BlockNode1>>| {
-            if leaf_held.is_empty() {
-                return;
-            }
-            let leaves = core::mem::take(leaf_held);
-            for chunk in leaves.chunks(BLOCK_FANOUT) {
-                n1_out.push(BlockNode1::new(chunk.to_vec()));
-            }
-        };
-
-        for piece in pieces {
-            match piece.as_ref() {
-                BlockPiece::Node1(n1) => {
-                    flush_recs(&mut rec_held, &mut leaf_held);
-                    if n1.items.len() >= BLOCK_FANOUT / 4 && leaf_held.is_empty() {
-                        n1_out.push(Arc::clone(n1));
-                    } else {
-                        leaf_held.extend(n1.items.iter().cloned());
-                        while leaf_held.len() >= BLOCK_FANOUT {
-                            let rest = leaf_held.split_off(BLOCK_FANOUT);
-                            n1_out.push(BlockNode1::new(leaf_held));
-                            leaf_held = rest;
-                        }
-                    }
-                }
-                BlockPiece::Leaf(leaf) => {
-                    if leaf.items.len() >= BLOCK_FANOUT / 4 && rec_held.is_empty() {
-                        leaf_held.push(Arc::clone(leaf));
-                        if leaf_held.len() >= BLOCK_FANOUT {
-                            let rest = leaf_held.split_off(BLOCK_FANOUT);
-                            n1_out.push(BlockNode1::new(leaf_held));
-                            leaf_held = rest;
-                        }
-                    } else {
-                        rec_held.extend(leaf.items.iter().cloned());
-                        while rec_held.len() >= BLOCK_FANOUT {
-                            let rest = rec_held.split_off(BLOCK_FANOUT);
-                            leaf_held.push(BlockLeaf::new(rec_held));
-                            rec_held = rest;
-                        }
-                    }
-                }
-                BlockPiece::Records(recs) => {
-                    rec_held.extend(recs.iter().cloned());
-                    while rec_held.len() >= BLOCK_FANOUT {
-                        let rest = rec_held.split_off(BLOCK_FANOUT);
-                        leaf_held.push(BlockLeaf::new(rec_held));
-                        rec_held = rest;
-                    }
-                }
-            }
-        }
-        flush_recs(&mut rec_held, &mut leaf_held);
-        flush_leaves(&mut leaf_held, &mut n1_out);
-
-        let mut roots = Vec::with_capacity(n1_out.len().div_ceil(BLOCK_FANOUT));
-        for chunk in n1_out.chunks(BLOCK_FANOUT) {
-            roots.push(BlockNode2::new(chunk.to_vec()));
-        }
-        Self::from_roots(roots)
+    /// How much tokens the tile has: one for each of its leaves. `veil`
+    /// tells that raw text is open where it starts.
+    fn tokens(&self, veil: bool) -> TokenRun {
+        let mut list = vec![];
+        let veil = veil.then_some(LexMode::Comment);
+        self.leaves_in(0, veil, &mut Units::default(), &mut list);
+        let side = |leaf: &Leaf, on: bool| (on && leaf.plain()).then(|| leaf.side());
+        TokenRun::of(
+            list.len(),
+            list.first().and_then(|leaf| side(leaf, leaf.sides.0)),
+            list.last().and_then(|leaf| side(leaf, leaf.sides.1)),
+        )
     }
 
-    /// Iterate all `(tile_start_byte, &Arc<BlockRecord>)` pairs in document order.
+    /// What `V` makes of each of the items, where raw text is open where
+    /// the tile starts (`raw`), or is not: each as it reads from what it
+    /// starts in.
     #[must_use]
-    pub fn iter_tiles(&self) -> Vec<(usize, &Arc<BlockRecord>)> {
-        let mut out = Vec::with_capacity(self.stats.tiles);
-        let mut pos = 0usize;
-        for n2 in &self.roots {
-            for n1 in &n2.items {
-                for leaf in &n1.items {
-                    for rec in &leaf.items {
-                        out.push((pos, rec));
-                        pos += rec.tile_bytes;
-                    }
+    pub(crate) fn views<V: View<TileStats>>(&self, raw: bool) -> Vec<V> {
+        let mut raw = raw;
+        parts(self.entry_state.depth(), &self.rel_items)
+            .iter()
+            .map(|(item, body)| {
+                let mut view = V::of(item, raw);
+                raw = item.flows(raw);
+                if let Some(body) = body {
+                    // Text goes on through the lines of a list item.
+                    view = view.then(&V::of(&TileStats::of_body(*body), raw));
                 }
-            }
-        }
-        out
+                view
+            })
+            .collect()
     }
 
-    /// Explicitly materialize the full canonical [`Node`] AST (`O(n)` iterative walk, zero recursion).
+    /// What `V` makes of the end of the tile, with no item: `raw` tells
+    /// that raw text is open where the tile starts.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn materialize_ast(&self, doc_span_end: usize) -> (Node, usize) {
-        let mut metadata: Option<Box<Node>> = None;
-        let mut node_count = 1usize;
-        let mut byte_pos = 0usize;
-        let mut prev_tile_quotes: Option<u16> = None;
+    pub(crate) fn tail_as<V: View<TileStats>>(&self, raw: bool) -> V {
+        // The end of a tile reads the same whatever it starts in.
+        V::of(&self.tail(raw), false)
+    }
 
-        let mut stack: Vec<ScopeFrame> = Vec::with_capacity(8);
-        stack.push(ScopeFrame::new(FrameKind::Root, self.stats.top_blocks));
+    /// The summary of the end of the tile, with no item: `raw` tells
+    /// that raw text is open where the tile starts.
+    #[must_use]
+    fn tail(&self, raw: bool) -> TileStats {
+        let seen = self.cached_stats.lex(raw);
+        TileStats::end(
+            (self.tile_bytes, self.exit_state.ends_tile() && !seen.open),
+            self.cached_stats.max_reach,
+            self.tail_blank_quotes,
+            (seen.seal, seen.tokens),
+            seen.open,
+        )
+    }
 
-        for n2 in &self.roots {
-            for n1 in &n2.items {
-                for leaf in &n1.items {
-                    for rec in &leaf.items {
-                        if byte_pos == 0 {
-                            if let Some(meta) = &rec.rel_metadata {
-                                let (shifted, count) = clone_shifted(meta, 0);
-                                node_count += count;
-                                metadata = Some(Box::new(shifted));
-                            }
-                        }
+    /// The tile with its summary, which is kept with it: each field that
+    /// the summary is of is set.
+    #[must_use]
+    pub(crate) fn summed(mut self) -> Self {
+        self.cached_stats = TileStats::of_tile(&self);
+        self
+    }
+}
 
-                        for item in rec.rel_items.iter() {
-                            match item {
-                                TileItem::Open(oh) => {
-                                    let parent = stack.last_mut().expect("non-vacant scope stack");
-                                    match oh {
-                                        OpenHead::Callout {
-                                            rel_start,
-                                            variant,
-                                            collapsed,
-                                            rel_title,
-                                            anchor,
-                                            attributes,
-                                        } => {
-                                            parent.flush_active(&mut node_count);
-                                            let title = rel_title.as_ref().map(|nodes| {
-                                                clone_vec_shifted(nodes, byte_pos, &mut node_count)
-                                            });
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Callout {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    variant: variant.clone(),
-                                                    collapsed: *collapsed,
-                                                    title,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::ListItem {
-                                            rel_start,
-                                            marker,
-                                            flavor,
-                                            start_value,
-                                            delimiter,
-                                            status,
-                                            anchor,
-                                        } => {
-                                            parent.flush_non_list(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::ListItem {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    marker: *marker,
-                                                    flavor: *flavor,
-                                                    start_value: *start_value,
-                                                    delimiter: *delimiter,
-                                                    status: *status,
-                                                    anchor: anchor.clone(),
-                                                    seen_blank: false,
-                                                    item_loose: false,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Directive {
-                                            rel_start,
-                                            name,
-                                            rel_label,
-                                            anchor,
-                                            attributes,
-                                        } => {
-                                            parent.flush_active(&mut node_count);
-                                            let label = rel_label.as_ref().map(|lbl| {
-                                                let (s, c) = clone_shifted(lbl, byte_pos);
-                                                node_count += c;
-                                                Box::new(s)
-                                            });
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Directive {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    name: name.clone(),
-                                                    label,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Footnote { rel_start, label } => {
-                                            parent.flush_active(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Footnote {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    label: label.clone(),
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::Definition {
-                                            rel_start,
-                                            rel_min_end,
-                                            rel_term,
-                                            compact,
-                                            prior_items,
-                                        } => {
-                                            parent.flush_non_def_list(&mut node_count);
-                                            let term = clone_vec_shifted(
-                                                rel_term,
-                                                byte_pos,
-                                                &mut node_count,
-                                            );
-                                            let mut p_out = Vec::with_capacity(prior_items.len());
-                                            for body_vec in prior_items {
-                                                p_out.push(clone_vec_shifted(
-                                                    body_vec,
-                                                    byte_pos,
-                                                    &mut node_count,
-                                                ));
-                                            }
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::Definition {
-                                                    abs_start: byte_pos + *rel_start,
-                                                    abs_min_end: byte_pos + *rel_min_end,
-                                                    term,
-                                                    compact: *compact,
-                                                    prior_items: p_out,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                        OpenHead::PeerDefBody { rel_min_end } => {
-                                            parent.flush_non_def_list(&mut node_count);
-                                            stack.push(ScopeFrame::new(
-                                                FrameKind::PeerDefBody {
-                                                    abs_min_end: byte_pos + *rel_min_end,
-                                                },
-                                                4,
-                                            ));
-                                        }
-                                    }
-                                }
-                                TileItem::ItemStep {
-                                    item_depth,
-                                    local_loose,
-                                    has_block,
-                                    has_blank,
-                                } => {
-                                    let slot_idx = *item_depth + 1;
-                                    if slot_idx < stack.len() {
-                                        let aim_frame = &mut stack[slot_idx];
-                                        if let FrameKind::ListItem {
-                                            seen_blank,
-                                            item_loose,
-                                            ..
-                                        } = &mut aim_frame.kind
-                                        {
-                                            if *local_loose || (*seen_blank && *has_block) {
-                                                *item_loose = true;
-                                            }
-                                            if *has_blank {
-                                                *seen_blank = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                TileItem::Close(ct) => {
-                                    if stack.len() > 1 {
-                                        let mut finished = stack.pop().expect("open scope frame");
-                                        finished.flush_active(&mut node_count);
-                                        let parent = stack.last_mut().expect("parent scope frame");
-                                        finalize_closed_frame(
-                                            finished,
-                                            *ct,
-                                            byte_pos,
-                                            parent,
-                                            &mut node_count,
-                                        );
-                                    }
-                                }
-                                TileItem::Node(tn) => {
-                                    let top = stack.last_mut().expect("active scope frame");
-                                    match tn {
-                                        TileNode::Block(rel_n) => {
-                                            let (shifted, count) = clone_shifted(rel_n, byte_pos);
-                                            node_count += count;
-                                            top.push_block(shifted, &mut node_count);
-                                        }
-                                        TileNode::ListItem {
-                                            marker,
-                                            flavor,
-                                            start_value,
-                                            delimiter,
-                                            item_loose,
-                                            tail_blank,
-                                            rel_list_end,
-                                            node,
-                                        } => {
-                                            let (shifted, count) = clone_shifted(node, byte_pos);
-                                            node_count += count;
-                                            top.push_list_item(
-                                                ListItemPush {
-                                                    marker: *marker,
-                                                    flavor: *flavor,
-                                                    start_value: *start_value,
-                                                    delimiter: *delimiter,
-                                                    item_loose: *item_loose,
-                                                    tail_blank: *tail_blank,
-                                                    abs_list_end: byte_pos + *rel_list_end,
-                                                    node: shifted,
-                                                },
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::Definition(rel_def) => {
-                                            let (shifted, count) = clone_shifted(rel_def, byte_pos);
-                                            node_count += count;
-                                            top.push_definition(shifted, &mut node_count);
-                                        }
-                                        TileNode::PeerDefBody { rel_end, content } => {
-                                            let shifted_body = clone_vec_shifted(
-                                                content,
-                                                byte_pos,
-                                                &mut node_count,
-                                            );
-                                            top.push_peer_def_body(
-                                                byte_pos + *rel_end,
-                                                shifted_body,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::TableStart {
-                                            rel_span,
-                                            columns,
-                                            head,
-                                            rows,
-                                        } => {
-                                            let shifted_head =
-                                                clone_vec_shifted(head, byte_pos, &mut node_count);
-                                            let shifted_rows =
-                                                clone_vec_shifted(rows, byte_pos, &mut node_count);
-                                            top.push_table_start(
-                                                Bounds::new(
-                                                    byte_pos + rel_span.start,
-                                                    byte_pos + rel_span.end,
-                                                ),
-                                                columns.clone(),
-                                                shifted_head,
-                                                shifted_rows,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::TableRow { node } => {
-                                            let (shifted, count) = clone_shifted(node, byte_pos);
-                                            node_count += count;
-                                            top.push_table_row(shifted, &mut node_count);
-                                        }
-                                        TileNode::CodeFencedStart {
-                                            rel_span,
-                                            info,
-                                            language,
-                                            is_formula,
-                                            finishes,
-                                            fence_closed,
-                                            anchor,
-                                            attributes,
-                                            literal,
-                                        } => {
-                                            top.push_code_start(
-                                                CodeStartPush {
-                                                    abs_span: Bounds::new(
-                                                        byte_pos + rel_span.start,
-                                                        byte_pos + rel_span.end,
-                                                    ),
-                                                    info: info.clone(),
-                                                    language: language.clone(),
-                                                    is_formula: *is_formula,
-                                                    finishes: *finishes,
-                                                    fence_closed: *fence_closed,
-                                                    anchor: anchor.clone(),
-                                                    attributes: attributes.clone(),
-                                                    literal: literal.clone(),
-                                                },
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::CodeFencedPiece {
-                                            rel_end,
-                                            finishes,
-                                            fence_closed,
-                                            literal,
-                                        } => {
-                                            top.push_code_piece(
-                                                rel_end.map(|re| byte_pos + re),
-                                                *finishes,
-                                                *fence_closed,
-                                                literal,
-                                                &mut node_count,
-                                            );
-                                        }
-                                        TileNode::AnchorLine {
-                                            rel_id_span,
-                                            rel_line_span,
-                                            id,
-                                            quotes_before,
-                                            local_blank_before,
-                                        } => {
-                                            let blank_ok =
-                                                local_blank_before.unwrap_or_else(|| {
-                                                    byte_pos > 0
-                                                        && prev_tile_quotes
-                                                            .is_some_and(|pq| pq <= *quotes_before)
-                                                });
-                                            top.push_anchor_line(
-                                                Bounds::new(
-                                                    byte_pos + rel_id_span.start,
-                                                    byte_pos + rel_id_span.end,
-                                                ),
-                                                Bounds::new(
-                                                    byte_pos + rel_line_span.start,
-                                                    byte_pos + rel_line_span.end,
-                                                ),
-                                                id,
-                                                blank_ok,
-                                                &mut node_count,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+/// How much of the text after a tile what its lines were asked of that
+/// text read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Asked {
+    /// The tiles after the first one that was read with the tile.
+    pub tiles: usize,
+    /// The bytes right after the tile, where each of them was read.
+    pub bytes: usize,
+}
 
-                        prev_tile_quotes = rec.tail_blank_quotes;
-                        byte_pos += rec.tile_bytes;
-                    }
+impl Asked {
+    /// This and `other`: as much as the one that read more.
+    #[must_use]
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self {
+            tiles: self.tiles.max(other.tiles),
+            bytes: self.bytes.max(other.bytes),
+        }
+    }
+}
+
+/// A leaf event of a tile, and where it is in its events.
+pub(crate) struct Leaf {
+    pub bounds: Bounds,
+    pub name: Name,
+    /// The construct it is in; `0` for none.
+    pub unit: u32,
+    /// Whether it is in no construct of the text of its piece alone: in
+    /// none, or in one that the text of another piece opens or closes.
+    pub loose: bool,
+    /// Whether it is in what the text right before its piece ended in,
+    /// and in what the text right after its piece starts in: it is loose
+    /// in a construct that goes on there, and no other starts or ends
+    /// between it and that text.
+    pub sides: (bool, bool),
+    /// Whether it is of the block, and not of a region of text in it.
+    pub block: bool,
+    /// Whether it is in a fence of a block.
+    pub fence: bool,
+    /// How much containers with a prefix of their own it is in.
+    pub frames: u16,
+}
+
+impl Leaf {
+    /// Whether it is text that goes on with text of its sort: a piece
+    /// that ends in it and the next, which starts with it, have one leaf.
+    pub(crate) fn plain(&self) -> bool {
+        matches!(self.name.sort(), Sort::Content | Sort::Space)
+    }
+
+    /// Whether it and the leaf `next`, which starts where it ends, are
+    /// text of one sort in one construct.
+    fn meets(&self, next: &Self) -> bool {
+        self.plain()
+            && self.name == next.name
+            && self.block == next.block
+            && self.bounds.end == next.bounds.start
+            && self.unit == next.unit
+    }
+
+    /// Whether it and the leaf `next`, which starts where it ends in the
+    /// piece after its own, are one.
+    pub(crate) fn fuses(&self, next: &Self) -> bool {
+        self.meets(next) && self.loose && next.loose
+    }
+
+    /// What it is to the piece on a side of its own, where it is text
+    /// that goes on there.
+    fn side(&self) -> Side {
+        if matches!(
+            self.name,
+            Name::CodeTextData | Name::CommentText | Name::FormulaText | Name::HtmlTextData
+        ) {
+            Side::Raw
+        } else {
+            Side::Text(self.name, self.block)
+        }
+    }
+}
+
+/// Whether `host` reads text of `node`, lines of a paragraph: the first
+/// of its text is in them, after what indents the line.
+pub(crate) fn hosted(node: &Node, host: &InlineHostSlot) -> bool {
+    host.rel_pieces
+        .first()
+        .zip(host.rel_pieces.last())
+        .is_some_and(|(first, last)| first.start < node.span.end && node.span.start < last.end)
+}
+
+/// The constructs that the leaves of a stretch of pieces are in, each a
+/// number from `1` on.
+#[derive(Default)]
+pub(crate) struct Units {
+    /// How much of them there are.
+    pub count: u32,
+    /// Those of the text of a paragraph that are open where the walk is,
+    /// the outermost first: each goes on in the text of the next piece.
+    /// A node of the text is two of them, the node and then its text.
+    pub open: Vec<u32>,
+    /// Those that were open where the stretch starts.
+    pub before: Vec<u32>,
+    /// The fenced block that the walk is in a body line of, where a piece
+    /// was cut in that line: it goes on in the next piece.
+    raw: Option<u32>,
+    /// The raw text of a paragraph that the walk is in, where a piece was
+    /// cut in it: it goes on in the text of the next piece.
+    pub span: Option<u32>,
+    /// The raw text that was open where the stretch starts.
+    pub lead: Option<u32>,
+}
+
+impl Units {
+    /// The constructs of a stretch that starts in `open` nodes of the text
+    /// of a paragraph.
+    pub(crate) fn within(open: u32) -> Self {
+        let list: Vec<u32> = (1..=2 * open).collect();
+        Self {
+            count: 2 * open,
+            open: list.clone(),
+            before: list,
+            raw: None,
+            span: None,
+            lead: None,
+        }
+    }
+
+    fn next(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+}
+
+/// The leaves of `events`, which are relative to `base`: those of a
+/// region of text, whose first constructs a run of another piece opened
+/// and whose last ones a run of another piece closes, as much as `halves`
+/// tells, or those of the block. `raw` tells whether the piece starts, and
+/// whether it ends, in a body line of a fenced block: the chunk of that
+/// line here is one leaf with the chunk of it in the piece on that side.
+fn leaves(
+    base: usize,
+    (events, halves): (&[Event], Option<(usize, usize)>),
+    raw: (bool, bool),
+    shares: (Option<usize>, Option<usize>),
+    units: &mut Units,
+    list: &mut Vec<Leaf>,
+) {
+    let from = list.len();
+    let block = halves.is_none();
+    // Each node that a run of another piece opens or closes is as much
+    // constructs as events here enter or exit a whole one for it.
+    let (enters, exits) = halves.unwrap_or_default();
+    let tail = events.len() - exits;
+    let closes = events[..enters]
+        .iter()
+        .filter(|event| event.name.sort() == Sort::Whole)
+        .count();
+    // A node that ends here was open before a stretch that shows no
+    // start of it.
+    while units.open.len() < closes {
+        let unit = units.next();
+        units.open.insert(0, unit);
+        units.before.push(unit);
+    }
+    // The text is in what stays open of the nodes around it.
+    let floor = units.open.len() - closes;
+    let around = floor
+        .checked_sub(1)
+        .filter(|_| !block)
+        .map_or(0, |at| units.open[at]);
+    let mut level = vec![around];
+    level.extend(&units.open[floor..]);
+    // What the text before ended in: the innermost of them.
+    let head = units.open[floor..].last().copied().unwrap_or(around);
+    let mut shut = 0;
+    let mut left: Vec<u32> = vec![];
+    let mut stack: Vec<(u32, bool, u16)> = vec![];
+    let (mut unit, mut fence, mut frames) = (around, false, 0);
+    // The fenced block that the piece starts in, and the last one of it.
+    let mut resumed = None;
+    let mut fenced = None;
+    // The raw text that the text starts in, and that it ends in.
+    let mut raws = (None, None);
+    let mut index = 0;
+    while index < events.len() {
+        let event = &events[index];
+        if event.kind == Step::Exit {
+            // A node that a run of a later piece closes ends with the
+            // text, the innermost first.
+            if index >= tail && event.name.sort() == Sort::Whole {
+                left.push(unit);
+            }
+            if let Some(last) = stack.pop() {
+                (unit, fence, frames) = last;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(exit) = events.get(index + 1).filter(|next| next.kind == Step::Exit) {
+            // A linked leaf of the block events is a share of an inline
+            // region, whose own events hold its bytes.
+            let linked = block && event.link.is_some();
+            // The text of a node that a run of another piece opens or
+            // closes is one of its two constructs where it holds nothing.
+            if event.name.sort() == Sort::Whole {
+                if index < enters && shut < closes {
+                    shut += 1;
+                } else if index + 1 >= tail {
+                    left.push(units.next());
                 }
             }
+            if !linked && exit.point.index > event.point.index {
+                list.push(Leaf {
+                    bounds: Bounds::new(base + event.point.index, base + exit.point.index),
+                    name: event.name,
+                    unit,
+                    loose: false,
+                    sides: (false, false),
+                    block,
+                    fence,
+                    frames,
+                });
+            }
+            index += 2;
+            continue;
         }
-
-        // Defensively close any residual open frames at `doc_span_end`.
-        while stack.len() > 1 {
-            let mut finished = stack.pop().expect("residual frame");
-            finished.flush_active(&mut node_count);
-            let fallback_ct = match &finished.kind {
-                FrameKind::Callout { .. } => CloseTail::Callout {
-                    rel_end: doc_span_end,
-                },
-                FrameKind::ListItem { .. } => CloseTail::ListItem {
-                    rel_item_end: doc_span_end,
-                    rel_list_end: doc_span_end,
-                    tail_blank: false,
-                },
-                FrameKind::Directive { .. } => CloseTail::Directive {
-                    rel_end: doc_span_end,
-                },
-                FrameKind::Footnote { .. } => CloseTail::Footnote {
-                    rel_end: doc_span_end,
-                },
-                FrameKind::Definition { .. } | FrameKind::PeerDefBody { .. } => {
-                    CloseTail::DefBody {
-                        rel_end: doc_span_end,
+        stack.push((unit, fence, frames));
+        match event.name.sort() {
+            // The first nodes of a text are those that the text before
+            // left open, where a run here closes them.
+            Sort::Whole if shut < closes => {
+                unit = units.open[floor + shut];
+                shut += 1;
+                fence = false;
+            }
+            Sort::Whole => {
+                unit = units.next();
+                fence = false;
+                if block && raw_lines::is_leaf(event.name) {
+                    if raw.0 && fenced.is_none() {
+                        // It goes on from the piece before.
+                        unit = units.raw.unwrap_or(unit);
+                        resumed = Some(unit);
                     }
+                    fenced = Some(unit);
                 }
-                FrameKind::Root => unreachable!(),
-            };
-            let parent = stack.last_mut().expect("parent frame");
-            finalize_closed_frame(finished, fallback_ct, 0, parent, &mut node_count);
+                let start = Some(event.point.index);
+                if !block && start == shares.0 && raws.0.is_none() {
+                    // It goes on from the text of the piece before, or
+                    // from before the stretch.
+                    match units.span {
+                        Some(open) => unit = open,
+                        None => units.lead = Some(unit),
+                    }
+                    raws.0 = Some(unit);
+                }
+                // The innermost construct that starts there: the text of a
+                // node around it starts there too.
+                if !block && start == shares.1 {
+                    raws.1 = Some(unit);
+                }
+            }
+            Sort::Part => {
+                fence |= matches!(
+                    event.name,
+                    Name::CodeFencedFence
+                        | Name::FormulaFence
+                        | Name::DirectiveContainerFence
+                        | Name::CommentFence
+                        | Name::FrontmatterFence
+                );
+            }
+            _ => {}
         }
-
-        let mut root_frame = stack.pop().expect("root frame");
-        root_frame.flush_active(&mut node_count);
-
-        let doc = Node::new(
-            Kind::Document {
-                metadata,
-                content: root_frame.nodes,
-            },
-            Bounds::new(0, doc_span_end),
+        if matches!(
+            event.name,
+            Name::BlockQuote
+                | Name::ListItem
+                | Name::FootnoteDefinition
+                | Name::DirectiveContainer
+                | Name::DefinitionBody
+        ) {
+            frames += 1;
+        }
+        index += 1;
+    }
+    if !block {
+        units.open.truncate(floor);
+        left.reverse();
+        level.extend(&left);
+        units.open.append(&mut left);
+        level.extend(raws.0);
+        level.extend(raws.1);
+        units.span = raws.1;
+    }
+    level.sort_unstable();
+    // What the text after starts in: the innermost of what is left open,
+    // or raw text that goes on.
+    let foot = units
+        .open
+        .last()
+        .copied()
+        .filter(|_| !block)
+        .unwrap_or(around);
+    for leaf in &mut list[from..] {
+        leaf.loose = level.binary_search(&leaf.unit).is_ok();
+        let unit = Some(leaf.unit);
+        leaf.sides = (
+            leaf.loose && (leaf.unit == head || unit == raws.0),
+            leaf.loose && (leaf.unit == foot || unit == raws.1),
         );
-        (doc, node_count)
+    }
+    if block {
+        let chunk = |leaf: &Leaf, unit: Option<u32>| {
+            Some(leaf.unit) == unit
+                && matches!(
+                    leaf.name,
+                    Name::CodeFlowChunk
+                        | Name::FormulaChunk
+                        | Name::CommentChunk
+                        | Name::FrontmatterChunk
+                        | Name::HtmlFlowData
+                )
+        };
+        if let Some(leaf) = list[from..].first_mut().filter(|leaf| chunk(leaf, resumed)) {
+            leaf.loose = true;
+            leaf.sides.0 = true;
+        }
+        let open = fenced.filter(|_| raw.1);
+        if let Some(leaf) = list[from..].last_mut().filter(|leaf| chunk(leaf, open)) {
+            leaf.loose = true;
+            leaf.sides.1 = true;
+        }
+        units.raw = open;
     }
 }
 
+/// An item of a tile: spots are in the order of the items.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Spot {
+    pub tile: usize,
+    pub item: usize,
+}
+
+/// A stretch of items side by side, as a walk over the tiles found it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run<V> {
+    /// What the view of the walk makes of it, with offsets from `base`.
+    pub stats: V,
+    /// Where the first tile of the stretch starts.
+    pub base: usize,
+    /// The item that the stretch does not fit with, and what the view
+    /// makes of it: none when the tiles ran out.
+    pub stop: Option<(Spot, V)>,
+    /// The item at the end of the stretch that the walk went to: its
+    /// first item when the walk went back, the item after its last one
+    /// when it went on.
+    pub cut: Spot,
+}
+
+/// What the peers of the innermost scope of a tile are, so far.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum TopScanMode {
-    None,
-    Done,
-    OpenContainer {
-        unanchored_callout: bool,
-        list_marker: Option<u8>,
-        is_def: bool,
-    },
-    OpenDef {
-        abs_min_end: usize,
-    },
-    ClosedAnchorable,
-    ClosedList {
-        marker: u8,
-        unanchored: bool,
-    },
-    ClosedDefList,
-    ClosedTable,
-    OpenCode,
+enum Chain {
+    /// No peer.
+    Vacant,
+    /// Complete blocks, each a node of the scope.
+    Plain,
+    /// Rows of one table.
+    Table,
+    /// One peer that is a part of a node of more tiles.
+    Sole,
+    /// A container closed: the scope is an outer one, and holds no more.
+    Closed,
 }
 
-fn skip_top_subtree(
-    stats: &BlockStats,
-    subtree_byte: usize,
-    found_end: &mut usize,
-    mode: &mut TopScanMode,
-) -> bool {
-    match *mode {
-        TopScanMode::OpenContainer {
-            list_marker: None, ..
-        }
-        | TopScanMode::OpenDef { .. } => !stats.touches_top,
-        TopScanMode::OpenContainer {
-            list_marker: Some(m),
-            ..
-        } => {
-            if !stats.touches_top {
-                return true;
-            }
-            if stats.entry_depth > 0 && stats.list_run.uniform == Some((0, m)) {
-                if stats.list_run.has_closed_end {
-                    *found_end = subtree_byte + stats.list_run.last_rel_end;
+/// Where the first item of `items` starts that is not on the one chain of
+/// containers that a tile holds, from the start of the tile.
+///
+/// A tile opens containers, each in the one before; has peers in the
+/// innermost one, which are complete blocks, or the rows of one table, or
+/// one part of a list, a definition list or a fenced block; and closes
+/// containers. So the containers of a tile are a path, and its nodes are in
+/// the last of them.
+pub(crate) fn chain_break(items: &[TileItem]) -> Option<usize> {
+    let mut chain = Chain::Vacant;
+    for item in items {
+        let next = match item {
+            TileItem::ItemStep { .. } => continue,
+            TileItem::Close(_) => Some(Chain::Closed),
+            TileItem::Open(_) => (chain == Chain::Vacant).then_some(Chain::Vacant),
+            TileItem::Node(node) => match (chain, node) {
+                (Chain::Vacant | Chain::Plain, TileNode::Block(_))
+                | (Chain::Plain, TileNode::AnchorLine { .. }) => Some(Chain::Plain),
+                (Chain::Vacant, TileNode::TableStart { .. })
+                | (
+                    Chain::Vacant | Chain::Table,
+                    TileNode::TableRow { .. } | TileNode::TableRule { .. },
+                ) => Some(Chain::Table),
+                // The last lines of a leaf of one line end it where its
+                // line ends: what is after them is after a complete block.
+                (
+                    Chain::Vacant,
+                    TileNode::Leaf {
+                        node,
+                        open: false,
+                        lines: LeafLines::Text { host, .. },
+                        ..
+                    },
+                ) if *host == TextHost::Title || matches!(node.kind, Kind::Heading { .. }) => {
+                    Some(Chain::Plain)
                 }
-                *mode = if stats.exit_depth == 0 {
-                    TopScanMode::ClosedList {
-                        marker: m,
-                        unanchored: true,
-                    }
-                } else {
-                    TopScanMode::OpenContainer {
-                        unanchored_callout: false,
-                        list_marker: Some(m),
-                        is_def: false,
-                    }
-                };
-                return true;
-            }
-            false
-        }
-        TopScanMode::ClosedList { marker: m, .. } => {
-            if stats.entry_depth == 0 && stats.list_run.uniform == Some((0, m)) {
-                if stats.list_run.has_closed_end {
-                    *found_end = subtree_byte + stats.list_run.last_rel_end;
-                }
-                *mode = if stats.exit_depth == 0 {
-                    TopScanMode::ClosedList {
-                        marker: m,
-                        unanchored: true,
-                    }
-                } else {
-                    TopScanMode::OpenContainer {
-                        unanchored_callout: false,
-                        list_marker: Some(m),
-                        is_def: false,
-                    }
-                };
-                return true;
-            }
-            false
-        }
-        TopScanMode::ClosedDefList => stats.uniform_top_def_list,
-        TopScanMode::ClosedTable => stats.all_table_rows && stats.min_depth == 0,
-        TopScanMode::OpenCode => stats.all_open_code && stats.min_depth == 0,
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn advance_top_mode_on_rec(
-    rec: &BlockRecord,
-    rec_byte: usize,
-    found_start: usize,
-    found_end: &mut usize,
-    mode: &mut TopScanMode,
-    mut prev_quotes: Option<u16>,
-) -> bool {
-    let mut cur_d = rec.entry_state.containers.len();
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(oh) => {
-                if cur_d == 0 {
-                    match (*mode, oh) {
-                        (
-                            TopScanMode::ClosedList { marker, .. },
-                            OpenHead::ListItem { marker: m2, .. },
-                        ) if marker == *m2 => {
-                            *mode = TopScanMode::OpenContainer {
-                                unanchored_callout: false,
-                                list_marker: Some(marker),
-                                is_def: false,
-                            };
-                        }
-                        (
-                            TopScanMode::ClosedDefList,
-                            OpenHead::Definition { rel_min_end, .. }
-                            | OpenHead::PeerDefBody { rel_min_end },
-                        ) => {
-                            *mode = TopScanMode::OpenDef {
-                                abs_min_end: rec_byte + *rel_min_end,
-                            };
-                        }
-                        _ => {
-                            *mode = TopScanMode::Done;
-                            return false;
-                        }
-                    }
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d == 0 {
-                    match (*mode, ct) {
-                        (
-                            TopScanMode::OpenContainer {
-                                unanchored_callout,
-                                list_marker: None,
-                                is_def: false,
-                            },
-                            CloseTail::Callout { rel_end }
-                            | CloseTail::Directive { rel_end }
-                            | CloseTail::Footnote { rel_end },
-                        ) => {
-                            *found_end = rec_byte + *rel_end;
-                            *mode = if unanchored_callout {
-                                TopScanMode::ClosedAnchorable
-                            } else {
-                                TopScanMode::Done
-                            };
-                            prev_quotes = None;
-                            if *mode == TopScanMode::Done {
-                                return false;
-                            }
-                        }
-                        (
-                            TopScanMode::OpenContainer {
-                                list_marker: Some(m),
-                                ..
-                            },
-                            CloseTail::ListItem {
-                                rel_item_end,
-                                rel_list_end,
-                                ..
-                            },
-                        ) => {
-                            *found_end = (rec_byte + *rel_item_end).max(rec_byte + *rel_list_end);
-                            *mode = TopScanMode::ClosedList {
-                                marker: m,
-                                unanchored: true,
-                            };
-                            prev_quotes = None;
-                        }
-                        (TopScanMode::OpenDef { abs_min_end }, CloseTail::DefBody { rel_end }) => {
-                            *found_end = (*found_end).max(abs_min_end).max(rec_byte + *rel_end);
-                            *mode = TopScanMode::ClosedDefList;
-                            prev_quotes = None;
-                        }
-                        _ => {
-                            *mode = TopScanMode::Done;
-                            return false;
-                        }
-                    }
-                } else if cur_d == 1 && matches!(*mode, TopScanMode::OpenDef { .. }) {
-                    let child_e = match ct {
-                        CloseTail::Callout { rel_end }
-                        | CloseTail::Directive { rel_end }
-                        | CloseTail::Footnote { rel_end }
-                        | CloseTail::DefBody { rel_end } => rec_byte + *rel_end,
-                        CloseTail::ListItem {
-                            rel_item_end,
-                            rel_list_end,
-                            ..
-                        } => (rec_byte + *rel_item_end).max(rec_byte + *rel_list_end),
-                    };
-                    *found_end = (*found_end).max(child_e);
-                }
-            }
-            TileItem::Node(tn) => {
-                if cur_d == 1 && matches!(*mode, TopScanMode::OpenDef { .. }) {
-                    let child_e = match tn {
-                        TileNode::Block(n) | TileNode::Definition(n) => rec_byte + n.span.end,
-                        TileNode::ListItem {
-                            rel_list_end, node, ..
-                        } => (rec_byte + node.span.end).max(rec_byte + *rel_list_end),
-                        TileNode::PeerDefBody { rel_end, .. } => rec_byte + *rel_end,
-                        TileNode::TableStart { rel_span, rows, .. } => {
-                            let r_end = rows
-                                .last()
-                                .map_or(rel_span.end, Node::end)
-                                .max(rel_span.end);
-                            rec_byte + r_end
-                        }
-                        TileNode::TableRow { node } => rec_byte + node.span.end,
-                        TileNode::CodeFencedStart { rel_span, .. } => rec_byte + rel_span.end,
-                        TileNode::CodeFencedPiece { rel_end, .. } => {
-                            rel_end.map_or(*found_end, |re| rec_byte + re)
-                        }
-                        TileNode::AnchorLine {
-                            rel_id_span,
-                            rel_line_span,
-                            ..
-                        } => (rec_byte + rel_id_span.end).max(rec_byte + rel_line_span.end),
-                    };
-                    *found_end = (*found_end).max(child_e);
-                } else if cur_d == 0 {
-                    match (*mode, tn) {
-                        (
-                            TopScanMode::ClosedList { marker, .. },
-                            TileNode::ListItem {
-                                marker: m2,
-                                rel_list_end,
-                                node,
-                                ..
-                            },
-                        ) if marker == *m2 => {
-                            *found_end = (rec_byte + node.span.end).max(rec_byte + *rel_list_end);
-                            prev_quotes = None;
-                        }
-                        (TopScanMode::ClosedDefList, TileNode::Definition(n)) => {
-                            *found_end = rec_byte + n.span.end;
-                            prev_quotes = None;
-                        }
-                        (TopScanMode::ClosedDefList, TileNode::PeerDefBody { rel_end, .. }) => {
-                            *found_end = (*found_end).max(rec_byte + *rel_end);
-                            prev_quotes = None;
-                        }
-                        (TopScanMode::ClosedTable, TileNode::TableRow { node }) => {
-                            *found_end = (*found_end).max(rec_byte + node.span.end);
-                            prev_quotes = None;
-                        }
-                        (
-                            TopScanMode::OpenCode,
-                            TileNode::CodeFencedPiece {
-                                rel_end, finishes, ..
-                            },
-                        ) => {
-                            if let Some(re) = rel_end {
-                                *found_end = (rec_byte + *re).max(found_start);
-                            }
-                            prev_quotes = None;
-                            if *finishes {
-                                *mode = TopScanMode::Done;
-                                return false;
-                            }
-                        }
-                        (
-                            TopScanMode::ClosedAnchorable
-                            | TopScanMode::ClosedTable
-                            | TopScanMode::ClosedList {
-                                unanchored: true, ..
-                            },
-                            TileNode::AnchorLine {
-                                rel_id_span,
-                                quotes_before,
-                                local_blank_before,
-                                ..
-                            },
-                        ) => {
-                            let ok = local_blank_before.unwrap_or_else(|| {
-                                prev_quotes.is_some_and(|pq| pq <= *quotes_before)
-                            });
-                            if ok {
-                                *found_end = (rec_byte + rel_id_span.end).max(found_start);
-                            }
-                            *mode = TopScanMode::Done;
-                            return false;
-                        }
-                        _ => {
-                            *mode = TopScanMode::Done;
-                            return false;
-                        }
-                    }
-                }
-            }
-            TileItem::ItemStep { .. } => {}
-        }
-    }
-    true
-}
-
-fn last_block_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for item in rec.rel_items.iter() {
-        if let TileItem::Node(tn) = item {
-            let e_opt = match tn {
-                TileNode::Block(n) | TileNode::Definition(n) => Some(rec_byte + n.span.end),
-                TileNode::ListItem {
-                    rel_list_end, node, ..
-                } => Some((rec_byte + node.span.end).max(rec_byte + *rel_list_end)),
-                TileNode::PeerDefBody { rel_end, .. } => Some(rec_byte + *rel_end),
-                TileNode::TableStart { rel_span, rows, .. } => {
-                    let r_end = rows
-                        .last()
-                        .map_or(rel_span.end, Node::end)
-                        .max(rel_span.end);
-                    Some(rec_byte + r_end)
-                }
-                TileNode::TableRow { node } => Some(rec_byte + node.span.end),
-                TileNode::CodeFencedStart { rel_span, .. } => Some(rec_byte + rel_span.end),
-                TileNode::CodeFencedPiece { rel_end, .. } => rel_end.map(|re| rec_byte + re),
-                TileNode::AnchorLine { rel_line_span, .. } => Some(rec_byte + rel_line_span.end),
-            };
-            if let Some(e) = e_opt {
-                best = Some(best.map_or(e, |b| b.max(e)));
-            }
-        }
-    }
-    best
-}
-
-fn last_def_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Node(TileNode::Definition(n)) => best = Some(rec_byte + n.span.end),
-            TileItem::Node(TileNode::PeerDefBody { rel_end, .. })
-            | TileItem::Close(CloseTail::DefBody { rel_end }) => {
-                best = Some(rec_byte + *rel_end);
-            }
-            _ => {}
-        }
-    }
-    best
-}
-
-fn last_table_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Node(TileNode::TableStart { rel_span, rows, .. }) => {
-                let r_end = rows
-                    .last()
-                    .map_or(rel_span.end, Node::end)
-                    .max(rel_span.end);
-                best = Some(rec_byte + r_end);
-            }
-            TileItem::Node(TileNode::TableRow { node }) => {
-                best = Some(rec_byte + node.span.end);
-            }
-            _ => {}
-        }
-    }
-    best
-}
-
-fn last_code_end_in_rec(rec: &BlockRecord, rec_byte: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Node(TileNode::CodeFencedStart { rel_span, .. }) => {
-                best = Some(rec_byte + rel_span.end);
-            }
-            TileItem::Node(TileNode::CodeFencedPiece {
-                rel_end: Some(re), ..
-            }) => {
-                best = Some(rec_byte + *re);
-            }
-            _ => {}
-        }
-    }
-    best
-}
-
-fn find_list_aim(rec: &BlockRecord) -> Option<(usize, u8)> {
-    // 1. Check if `rec` itself emits or opens a `ListItem` at `rec.kept_depth`.
-    let mut cur_d = rec.entry_state.containers.len();
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(OpenHead::ListItem { marker, .. }) if cur_d == rec.kept_depth => {
-                return Some((cur_d, *marker));
-            }
-            TileItem::Open(_) => cur_d += 1,
-            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-            TileItem::Node(TileNode::ListItem { marker, .. }) if cur_d == rec.kept_depth => {
-                return Some((cur_d, *marker));
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-        }
-    }
-    // 2. Otherwise check the innermost enclosing `ListItem` in `entry_state.containers`.
-    for (d, frame) in rec.entry_state.containers.iter().enumerate().rev() {
-        if frame.kind == Container::ListItem {
-            return Some((d, frame.marker));
+                (Chain::Vacant, _) => Some(Chain::Sole),
+                _ => None,
+            },
+        };
+        match next {
+            Some(next) => chain = next,
+            None => return item.start(),
         }
     }
     None
 }
 
-fn find_marker_at_depth(rec: &BlockRecord, list_depth: usize) -> Option<u8> {
-    let mut cur_d = rec.entry_state.containers.len();
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(OpenHead::ListItem { marker, .. }) if cur_d == list_depth => {
-                return Some(*marker);
-            }
-            TileItem::Open(_) => cur_d += 1,
-            TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-            TileItem::Node(TileNode::ListItem { marker, .. }) if cur_d == list_depth => {
-                return Some(*marker);
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
+impl TileItem {
+    /// Where the peer that this item starts does, from the start of the
+    /// tile, when the item tells.
+    #[must_use]
+    pub(crate) fn start(&self) -> Option<usize> {
+        match self {
+            TileItem::Open(
+                OpenHead::Callout { rel_start, .. }
+                | OpenHead::ListItem { rel_start, .. }
+                | OpenHead::Directive { rel_start, .. }
+                | OpenHead::Footnote { rel_start, .. }
+                | OpenHead::Definition { rel_start, .. }
+                | OpenHead::PeerDefBody { rel_start, .. }
+                | OpenHead::TableRow { rel_start, .. },
+            )
+            | TileItem::Node(TileNode::PeerDefBody { rel_start, .. }) => Some(*rel_start),
+            TileItem::Node(
+                TileNode::Block(node)
+                | TileNode::Definition(node)
+                | TileNode::ListItem { node, .. }
+                | TileNode::TableRow { node }
+                | TileNode::Leaf { node, .. },
+            ) => Some(node.span.start),
+            TileItem::Node(
+                TileNode::TableStart { rel_span, .. } | TileNode::TableRule { rel_span, .. },
+            ) => Some(rel_span.start),
+            TileItem::Node(TileNode::AnchorLine { rel_line_span, .. }) => Some(rel_line_span.start),
+            TileItem::ItemStep { .. } | TileItem::Close(_) => None,
         }
-    }
-    rec.entry_state
-        .containers
-        .get(list_depth)
-        .filter(|f| f.kind == Container::ListItem)
-        .map(|f| f.marker)
-}
-
-fn rec_list_first_start(rec: &BlockRecord, list_depth: usize, marker: u8) -> (bool, Option<usize>) {
-    let d_in = rec.entry_state.containers.len();
-    if d_in > list_depth {
-        if let Some(frame) = rec.entry_state.containers.get(list_depth) {
-            if frame.kind == Container::ListItem && frame.marker == marker {
-                return (false, Some(0));
-            }
-        }
-    }
-    let mut cur_d = d_in;
-    let mut broken_left = d_in < list_depth;
-    for (idx, item) in rec.rel_items.iter().enumerate() {
-        match item {
-            TileItem::Open(oh) => {
-                if cur_d < list_depth {
-                    broken_left = true;
-                } else if cur_d == list_depth {
-                    if matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker) {
-                        return (broken_left, Some(idx));
-                    }
-                    broken_left = true;
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d < list_depth {
-                    broken_left = true;
-                } else if cur_d == list_depth {
-                    let ok =
-                        matches!(ct, CloseTail::ListItem { .. })
-                            && rec.entry_state.containers.get(list_depth).is_some_and(|f| {
-                                f.kind == Container::ListItem && f.marker == marker
-                            });
-                    if ok {
-                        return (broken_left, Some(0));
-                    }
-                    broken_left = true;
-                }
-            }
-            TileItem::Node(tn) if cur_d == list_depth => {
-                if matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker) {
-                    return (broken_left, Some(idx));
-                }
-                broken_left = true;
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-        }
-    }
-    (broken_left, None)
-}
-
-fn rec_list_suffix_start(
-    rec: &BlockRecord,
-    list_depth: usize,
-    marker: u8,
-) -> (bool, Option<usize>) {
-    let d_in = rec.entry_state.containers.len();
-    let mut cur_d = d_in;
-    let mut broken_left = d_in < list_depth;
-    let mut suffix_start: Option<usize> = if d_in > list_depth
-        && rec
-            .entry_state
-            .containers
-            .get(list_depth)
-            .is_some_and(|f| f.kind == Container::ListItem && f.marker == marker)
-    {
-        Some(0)
-    } else {
-        None
-    };
-
-    for (idx, item) in rec.rel_items.iter().enumerate() {
-        match item {
-            TileItem::Open(oh) => {
-                if cur_d < list_depth {
-                    broken_left = true;
-                    suffix_start = None;
-                } else if cur_d == list_depth {
-                    if matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker) {
-                        if suffix_start.is_none() {
-                            suffix_start = Some(idx);
-                        }
-                    } else {
-                        broken_left = true;
-                        suffix_start = None;
-                    }
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d < list_depth {
-                    broken_left = true;
-                    suffix_start = None;
-                } else if cur_d == list_depth {
-                    let ok =
-                        matches!(ct, CloseTail::ListItem { .. })
-                            && rec.entry_state.containers.get(list_depth).is_some_and(|f| {
-                                f.kind == Container::ListItem && f.marker == marker
-                            });
-                    if !ok {
-                        broken_left = true;
-                        suffix_start = None;
-                    }
-                }
-            }
-            TileItem::Node(tn) if cur_d == list_depth => {
-                if matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker) {
-                    if suffix_start.is_none() {
-                        suffix_start = Some(idx);
-                    }
-                } else {
-                    broken_left = true;
-                    suffix_start = None;
-                }
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-        }
-    }
-    (broken_left, suffix_start)
-}
-
-fn can_skip_list_left(
-    stats: &BlockStats,
-    d_u16: u16,
-    marker: u8,
-    cur_entry_open: &mut bool,
-) -> bool {
-    if *cur_entry_open {
-        if stats.min_depth > d_u16 && stats.exit_depth > d_u16 {
-            *cur_entry_open = true;
-            return true;
-        }
-        if stats.min_depth == d_u16
-            && stats.exit_depth > d_u16
-            && stats.list_run.uniform == Some((d_u16, marker))
-        {
-            *cur_entry_open = stats.entry_depth > d_u16;
-            return true;
-        }
-        false
-    } else if stats.min_depth == d_u16
-        && stats.exit_depth == d_u16
-        && stats.list_run.uniform == Some((d_u16, marker))
-    {
-        *cur_entry_open = stats.entry_depth > d_u16;
-        true
-    } else {
-        false
     }
 }
 
-fn rec_ends_with_list_item(rec: &BlockRecord, depth: usize, marker: u8) -> bool {
-    let mut cur_d = rec.entry_state.containers.len();
-    let mut matched = false;
-    for item in rec.rel_items.iter() {
-        match item {
-            TileItem::Open(oh) => {
-                if cur_d == depth {
-                    matched = matches!(oh, OpenHead::ListItem { marker: m, .. } if *m == marker);
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d < depth {
-                    matched = false;
-                } else if cur_d == depth {
-                    if matches!(ct, CloseTail::ListItem { .. }) {
-                        let m = rec
-                            .entry_state
-                            .containers
-                            .get(depth)
-                            .map_or(0, |f| f.marker);
-                        matched = m == marker;
-                    } else {
-                        matched = false;
-                    }
-                }
-            }
-            TileItem::Node(tn) if cur_d == depth => {
-                matched = matches!(tn, TileNode::ListItem { marker: m, .. } if *m == marker);
-            }
-            TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-        }
-    }
-    matched
-}
-
-#[allow(clippy::struct_excessive_bools)]
-struct ListEvalState {
-    head_owner: Option<OwnerId>,
-    list_start: usize,
-    list_end: usize,
-    last_tile: usize,
-    loose: bool,
-    last_tail_blank: bool,
-    open_item_blank: bool,
-    open_item_loose: bool,
-    in_open_item: bool,
-    prev_quotes: Option<u16>,
-    started: bool,
-}
-
-impl ListEvalState {
-    fn finish(self, start_tile: usize) -> Option<OuterListSpan> {
-        let head_owner = self.head_owner?;
-        let loose = self.loose || (self.in_open_item && self.open_item_loose);
-        Some(OuterListSpan {
-            head_owner,
-            start_tile,
-            end_tile: self.last_tile,
-            span: Bounds::new(self.list_start, self.list_end.max(self.list_start)),
-            tight: !loose,
-        })
-    }
-}
-
-fn skip_list_eval(
-    stats: &BlockStats,
-    byte_pos: usize,
-    end_tile_excl: usize,
-    d_u16: u16,
-    marker: u8,
-    st: &mut ListEvalState,
-) -> bool {
-    if st.in_open_item {
-        if stats.min_depth > d_u16 {
-            if stats.min_depth == d_u16.saturating_add(1) {
-                let ib = stats.item_body;
-                if ib.local_loose || (st.open_item_blank && ib.has_block) {
-                    st.open_item_loose = true;
-                }
-                if ib.has_blank {
-                    st.open_item_blank = true;
-                }
-            }
-            st.last_tile = end_tile_excl - 1;
-            st.prev_quotes = stats.last_tail_quotes;
-            return true;
-        }
-        if stats.min_depth == d_u16
-            && stats.entry_depth > d_u16
-            && stats.list_run.uniform == Some((d_u16, marker))
-        {
-            let lr = stats.list_run;
-            let closed_loose = st.open_item_loose
-                || lr.left_open_loose
-                || (st.open_item_blank && lr.left_open_block);
-            st.loose |= closed_loose || lr.internal_loose;
-            if lr.has_closed_end {
-                st.list_end = byte_pos + lr.last_rel_end;
-            }
-            st.last_tile = end_tile_excl - 1;
-            if stats.exit_depth > d_u16 {
-                st.in_open_item = true;
-                st.open_item_blank = lr.right_open_blank;
-                st.open_item_loose = lr.right_open_loose;
-                st.last_tail_blank = false;
-            } else {
-                st.in_open_item = false;
-                st.open_item_blank = false;
-                st.open_item_loose = false;
-                st.last_tail_blank = lr.right_tail_blank;
-            }
-            st.prev_quotes = stats.last_tail_quotes;
-            return true;
-        }
-        false
-    } else if stats.entry_depth == d_u16
-        && stats.min_depth == d_u16
-        && stats.list_run.uniform == Some((d_u16, marker))
-    {
-        let lr = stats.list_run;
-        st.loose |= st.last_tail_blank || lr.internal_loose;
-        if lr.has_closed_end {
-            st.list_end = byte_pos + lr.last_rel_end;
-        }
-        st.last_tile = end_tile_excl - 1;
-        if stats.exit_depth > d_u16 {
-            st.in_open_item = true;
-            st.open_item_blank = lr.right_open_blank;
-            st.open_item_loose = lr.right_open_loose;
-            st.last_tail_blank = false;
-        } else {
-            st.in_open_item = false;
-            st.open_item_blank = false;
-            st.open_item_loose = false;
-            st.last_tail_blank = lr.right_tail_blank;
-        }
-        st.prev_quotes = stats.last_tail_quotes;
-        true
-    } else {
-        false
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn advance_list_eval_rec(
-    rec: &BlockRecord,
-    tile_idx: usize,
-    byte_pos: usize,
-    skip_items: usize,
-    list_depth: usize,
-    marker: u8,
-    st: &mut ListEvalState,
-) -> bool {
-    let mut cur_d = rec.entry_state.containers.len();
-    if !st.started && cur_d < list_depth && skip_items == 0 && rec.rel_items.is_empty() {
-        return false;
-    }
-    if st.started && !st.in_open_item && cur_d < list_depth {
-        return false;
-    }
-    for (idx, item) in rec.rel_items.iter().enumerate() {
-        if idx < skip_items {
-            match item {
-                TileItem::Open(_) => cur_d += 1,
-                TileItem::Close(_) => cur_d = cur_d.saturating_sub(1),
-                TileItem::Node(_) | TileItem::ItemStep { .. } => {}
-            }
-            continue;
-        }
+/// The summary of each of `items`, the first of which is at depth `entry`,
+/// and the lines of a list item that are summed up after it.
+///
+/// What the lines of a list item do to its list is told by an item step,
+/// which comes before the items of the scope it is of: it is summed up
+/// where the items are at the depth of that scope, at the step or else
+/// after the item that closes down to it.
+#[must_use]
+fn parts(entry: usize, items: &[TileItem]) -> Vec<(TileStats, Option<BodyRun>)> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut depth = entry;
+    let mut waits: Vec<(usize, BodyRun)> = Vec::new();
+    for item in items {
+        let mut piece = TileStats::of_item(item);
+        let mut after = None;
         match item {
             TileItem::ItemStep {
                 item_depth,
@@ -4362,682 +1340,690 @@ fn advance_list_eval_rec(
                 has_block,
                 has_blank,
             } => {
-                if st.in_open_item && *item_depth == list_depth {
-                    if *local_loose || (st.open_item_blank && *has_block) {
-                        st.open_item_loose = true;
-                    }
-                    if *has_blank {
-                        st.open_item_blank = true;
-                    }
+                let body = BodyRun {
+                    loose: *local_loose,
+                    block: *has_block,
+                    blank: *has_blank,
+                };
+                if item_depth + 1 == depth {
+                    piece = TileStats::of_body(body);
+                } else {
+                    waits.push((item_depth + 1, body));
                 }
             }
-            TileItem::Open(oh) => {
-                if cur_d == list_depth {
-                    let OpenHead::ListItem {
-                        rel_start,
-                        marker: m2,
-                        ..
-                    } = oh
-                    else {
-                        return false;
-                    };
-                    if *m2 != marker {
-                        return false;
-                    }
-                    if st.started {
-                        st.loose |= st.last_tail_blank;
-                    } else {
-                        st.head_owner = Some(rec.owner_id);
-                        st.list_start = byte_pos + *rel_start;
-                        st.list_end = st.list_start;
-                        st.started = true;
-                    }
-                    st.last_tail_blank = false;
-                    st.in_open_item = true;
-                    st.open_item_blank = false;
-                    st.open_item_loose = false;
-                    st.last_tile = tile_idx;
-                    st.prev_quotes = None;
-                }
-                cur_d += 1;
-            }
-            TileItem::Close(ct) => {
-                cur_d = cur_d.saturating_sub(1);
-                if cur_d < list_depth {
-                    return false;
-                }
-                if cur_d == list_depth {
-                    let CloseTail::ListItem {
-                        rel_item_end,
-                        rel_list_end,
-                        tail_blank,
-                    } = ct
-                    else {
-                        return false;
-                    };
-                    st.loose |= st.open_item_loose;
-                    st.in_open_item = false;
-                    st.open_item_blank = false;
-                    st.open_item_loose = false;
-                    st.last_tail_blank = *tail_blank;
-                    st.list_end = (byte_pos + *rel_item_end).max(byte_pos + *rel_list_end);
-                    st.last_tile = tile_idx;
-                    st.prev_quotes = None;
+            TileItem::Open(_) => depth += 1,
+            TileItem::Close(_) => {
+                depth = depth.saturating_sub(1);
+                if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
+                    after = Some(waits.swap_remove(at).1);
                 }
             }
-            TileItem::Node(tn) if cur_d == list_depth => match tn {
-                TileNode::ListItem {
-                    marker: m2,
-                    item_loose,
-                    tail_blank,
-                    rel_list_end,
-                    node,
-                    ..
-                } if *m2 == marker => {
-                    if st.started {
-                        st.loose |= st.last_tail_blank;
-                    } else {
-                        st.head_owner = Some(rec.owner_id);
-                        st.list_start = byte_pos + node.span.start;
-                        st.started = true;
-                    }
-                    st.loose |= *item_loose;
-                    st.last_tail_blank = *tail_blank;
-                    st.list_end = (byte_pos + node.span.end).max(byte_pos + *rel_list_end);
-                    st.last_tile = tile_idx;
-                    st.prev_quotes = None;
-                }
-                TileNode::AnchorLine {
-                    rel_id_span,
-                    quotes_before,
-                    local_blank_before,
-                    ..
-                } if st.started && !st.in_open_item => {
-                    let ok = local_blank_before
-                        .unwrap_or_else(|| st.prev_quotes.is_some_and(|pq| pq <= *quotes_before));
-                    if ok {
-                        st.list_end = (byte_pos + rel_id_span.end).max(st.list_start);
-                        st.last_tile = tile_idx;
-                    }
-                    return false;
-                }
-                _ => return false,
-            },
             TileItem::Node(_) => {}
         }
-    }
-    if st.in_open_item {
-        st.last_tile = tile_idx;
-    }
-    st.prev_quotes = rec.tail_blank_quotes;
-    true
-}
-
-enum FrameKind {
-    Root,
-    Callout {
-        abs_start: usize,
-        variant: Option<String>,
-        collapsed: Option<bool>,
-        title: Option<Vec<Node>>,
-        anchor: Option<String>,
-        attributes: Attributes,
-    },
-    ListItem {
-        abs_start: usize,
-        marker: u8,
-        flavor: Flavor,
-        start_value: Option<u64>,
-        delimiter: Option<Delimiter>,
-        status: Option<Status>,
-        anchor: Option<String>,
-        seen_blank: bool,
-        item_loose: bool,
-    },
-    Directive {
-        abs_start: usize,
-        name: String,
-        label: Option<Box<Node>>,
-        anchor: Option<String>,
-        attributes: Attributes,
-    },
-    Footnote {
-        abs_start: usize,
-        label: Option<String>,
-    },
-    Definition {
-        abs_start: usize,
-        abs_min_end: usize,
-        term: Vec<Node>,
-        compact: bool,
-        prior_items: Vec<Vec<Node>>,
-    },
-    PeerDefBody {
-        abs_min_end: usize,
-    },
-}
-
-struct ActiveList {
-    marker: u8,
-    flavor: Flavor,
-    start_value: Option<u64>,
-    delimiter: Option<Delimiter>,
-    span_start: usize,
-    span_end: usize,
-    loose: bool,
-    last_tail_blank: bool,
-    items: Vec<Node>,
-}
-
-struct ActiveDefList {
-    span_start: usize,
-    span_end: usize,
-    definitions: Vec<Node>,
-}
-
-struct ActiveTable {
-    span_start: usize,
-    span_end: usize,
-    columns: Vec<Flow>,
-    head: Vec<Node>,
-    rows: Vec<Node>,
-}
-
-struct ActiveCode {
-    span_start: usize,
-    span_end: usize,
-    info: Option<String>,
-    language: Option<String>,
-    is_formula: bool,
-    closed: bool,
-    anchor: Option<String>,
-    attributes: Attributes,
-    literal: String,
-}
-
-struct CodeStartPush {
-    abs_span: Bounds,
-    info: Option<String>,
-    language: Option<String>,
-    is_formula: bool,
-    finishes: bool,
-    fence_closed: bool,
-    anchor: Option<String>,
-    attributes: Attributes,
-    literal: String,
-}
-
-struct ListItemPush {
-    marker: u8,
-    flavor: Flavor,
-    start_value: Option<u64>,
-    delimiter: Option<Delimiter>,
-    item_loose: bool,
-    tail_blank: bool,
-    abs_list_end: usize,
-    node: Node,
-}
-
-struct ScopeFrame {
-    kind: FrameKind,
-    nodes: Vec<Node>,
-    active_list: Option<ActiveList>,
-    active_def_list: Option<ActiveDefList>,
-    active_table: Option<ActiveTable>,
-    active_code: Option<ActiveCode>,
-}
-
-impl ScopeFrame {
-    fn new(kind: FrameKind, cap: usize) -> Self {
-        Self {
-            kind,
-            nodes: Vec::with_capacity(cap),
-            active_list: None,
-            active_def_list: None,
-            active_table: None,
-            active_code: None,
-        }
-    }
-
-    fn flush_list(&mut self, node_count: &mut usize) {
-        if let Some(al) = self.active_list.take() {
-            *node_count += 1;
-            self.nodes.push(Node::new(
-                Kind::List {
-                    flavor: al.flavor,
-                    start: al.start_value,
-                    delimiter: al.delimiter,
-                    tight: !al.loose,
-                    items: al.items,
-                },
-                Bounds::new(al.span_start, al.span_end.max(al.span_start)),
-            ));
-        }
-    }
-
-    fn flush_def_list(&mut self, node_count: &mut usize) {
-        if let Some(adl) = self.active_def_list.take() {
-            *node_count += 1;
-            self.nodes.push(Node::new(
-                Kind::DefinitionList {
-                    definitions: adl.definitions,
-                },
-                Bounds::new(adl.span_start, adl.span_end.max(adl.span_start)),
-            ));
-        }
-    }
-
-    fn flush_table(&mut self, node_count: &mut usize) {
-        if let Some(at) = self.active_table.take() {
-            *node_count += 1;
-            self.nodes.push(Node::new(
-                Kind::Table {
-                    columns: at.columns,
-                    head: at.head,
-                    content: at.rows,
-                },
-                Bounds::new(at.span_start, at.span_end.max(at.span_start)),
-            ));
-        }
-    }
-
-    fn flush_code(&mut self, node_count: &mut usize) {
-        if let Some(ac) = self.active_code.take() {
-            *node_count += 1;
-            let span = Bounds::new(ac.span_start, ac.span_end.max(ac.span_start));
-            if ac.is_formula {
-                self.nodes.push(Node::new(
-                    Kind::FormulaBlock {
-                        literal: ac.literal.trim_matches(BLOCK_WHITESPACE).to_string(),
-                    },
-                    span,
-                ));
-            } else {
-                let mut node = Node::new(
-                    Kind::CodeBlock {
-                        info: ac.info,
-                        language: ac.language,
-                        literal: ac.literal,
-                        fenced: true,
-                        closed: ac.closed,
-                    },
-                    span,
-                );
-                node.anchor = ac.anchor;
-                node.attributes = ac.attributes;
-                self.nodes.push(node);
-            }
-        }
-    }
-
-    fn flush_non_list(&mut self, node_count: &mut usize) {
-        self.flush_def_list(node_count);
-        self.flush_table(node_count);
-        self.flush_code(node_count);
-    }
-
-    fn flush_non_def_list(&mut self, node_count: &mut usize) {
-        self.flush_list(node_count);
-        self.flush_table(node_count);
-        self.flush_code(node_count);
-    }
-
-    fn flush_active(&mut self, node_count: &mut usize) {
-        self.flush_list(node_count);
-        self.flush_def_list(node_count);
-        self.flush_table(node_count);
-        self.flush_code(node_count);
-    }
-
-    fn push_block(&mut self, node: Node, node_count: &mut usize) {
-        self.flush_active(node_count);
-        self.nodes.push(node);
-    }
-
-    fn push_list_item(&mut self, item: ListItemPush, node_count: &mut usize) {
-        self.flush_non_list(node_count);
-        if let Some(ref mut al) = self.active_list {
-            if al.marker == item.marker {
-                al.loose |= al.last_tail_blank || item.item_loose;
-                al.last_tail_blank = item.tail_blank;
-                al.span_end = item.node.span.end.max(item.abs_list_end);
-                al.items.push(item.node);
-                return;
-            }
-        }
-        self.flush_list(node_count);
-        self.active_list = Some(ActiveList {
-            marker: item.marker,
-            flavor: item.flavor,
-            start_value: item.start_value,
-            delimiter: item.delimiter,
-            span_start: item.node.span.start,
-            span_end: item.node.span.end.max(item.abs_list_end),
-            loose: item.item_loose,
-            last_tail_blank: item.tail_blank,
-            items: vec![item.node],
-        });
-    }
-
-    fn push_definition(&mut self, def_node: Node, node_count: &mut usize) {
-        self.flush_non_def_list(node_count);
-        if let Some(ref mut adl) = self.active_def_list {
-            adl.span_end = def_node.span.end;
-            adl.definitions.push(def_node);
-        } else {
-            self.active_def_list = Some(ActiveDefList {
-                span_start: def_node.span.start,
-                span_end: def_node.span.end,
-                definitions: vec![def_node],
-            });
-        }
-    }
-
-    fn push_peer_def_body(
-        &mut self,
-        abs_end: usize,
-        body_nodes: Vec<Node>,
-        node_count: &mut usize,
-    ) {
-        self.flush_non_def_list(node_count);
-        let body_last_end = body_nodes.last().map_or(abs_end, Node::end).max(abs_end);
-        if let Some(ref mut adl) = self.active_def_list {
-            if let Some(last_def) = adl.definitions.last_mut() {
-                if let Kind::Definition { bodies, .. } = &mut last_def.kind {
-                    bodies.push(body_nodes);
-                }
-                last_def.span.end = last_def.span.end.max(body_last_end);
-                adl.span_end = adl.span_end.max(last_def.span.end);
-            }
-        }
-    }
-
-    fn push_table_start(
-        &mut self,
-        abs_span: Bounds,
-        columns: Vec<Flow>,
-        head: Vec<Node>,
-        rows: Vec<Node>,
-        node_count: &mut usize,
-    ) {
-        self.flush_active(node_count);
-        let span_end = rows
-            .last()
-            .map_or(abs_span.end, Node::end)
-            .max(abs_span.end);
-        self.active_table = Some(ActiveTable {
-            span_start: abs_span.start,
-            span_end,
-            columns,
-            head,
-            rows,
-        });
-    }
-
-    fn push_table_row(&mut self, row: Node, node_count: &mut usize) {
-        if let Some(ref mut at) = self.active_table {
-            at.span_end = at.span_end.max(row.span.end);
-            at.rows.push(row);
-            return;
-        }
-        self.flush_active(node_count);
-        let col_len = match &row.kind {
-            Kind::TableRow { cells } => cells.len(),
-            _ => 0,
-        };
-        self.active_table = Some(ActiveTable {
-            span_start: row.span.start,
-            span_end: row.span.end,
-            columns: vec![Flow::None; col_len],
-            head: Vec::new(),
-            rows: vec![row],
-        });
-    }
-
-    fn push_code_start(&mut self, item: CodeStartPush, node_count: &mut usize) {
-        self.flush_active(node_count);
-        self.active_code = Some(ActiveCode {
-            span_start: item.abs_span.start,
-            span_end: item.abs_span.end,
-            info: item.info,
-            language: item.language,
-            is_formula: item.is_formula,
-            closed: item.fence_closed,
-            anchor: item.anchor,
-            attributes: item.attributes,
-            literal: item.literal,
-        });
-        if item.finishes {
-            self.flush_code(node_count);
-        }
-    }
-
-    fn push_code_piece(
-        &mut self,
-        abs_end: Option<usize>,
-        finishes: bool,
-        fence_closed: bool,
-        literal: &str,
-        node_count: &mut usize,
-    ) {
-        if let Some(ref mut ac) = self.active_code {
-            if let Some(ae) = abs_end {
-                ac.span_end = ae.max(ac.span_start);
-            }
-            ac.literal.push_str(literal);
-            if fence_closed {
-                ac.closed = true;
-            }
-            if finishes {
-                self.flush_code(node_count);
-            }
-        }
-    }
-
-    fn push_anchor_line(
-        &mut self,
-        abs_id_span: Bounds,
-        abs_line_span: Bounds,
-        id: &str,
-        blank_ok: bool,
-        node_count: &mut usize,
-    ) {
-        self.flush_active(node_count);
-        if let Some(owner) = self.nodes.last_mut() {
-            let trailed = matches!(
-                owner.kind,
-                Kind::List { .. } | Kind::Callout { .. } | Kind::Table { .. }
-            );
-            if trailed && owner.anchor.is_none() && blank_ok {
-                owner.anchor = Some(id.to_string());
-                owner.span.end = abs_id_span.end.max(owner.span.start);
-                return;
-            }
-        }
-        let mut raw_text = String::with_capacity(id.len() + 2);
-        raw_text.push('#');
-        raw_text.push_str(id);
-        raw_text.push('#');
-        *node_count += 2;
-        self.nodes.push(Node::new(
-            Kind::Paragraph {
-                content: vec![Node::new(Kind::Text { literal: raw_text }, abs_id_span)],
-            },
-            abs_line_span,
-        ));
-    }
-}
-
-fn finalize_closed_frame(
-    finished: ScopeFrame,
-    ct: CloseTail,
-    tile_byte: usize,
-    parent: &mut ScopeFrame,
-    node_count: &mut usize,
-) {
-    match (finished.kind, ct) {
-        (
-            FrameKind::Callout {
-                abs_start,
-                variant,
-                collapsed,
-                title,
-                anchor,
-                attributes,
-            },
-            CloseTail::Callout { rel_end },
-        ) => {
-            *node_count += 1;
-            let end = (tile_byte + rel_end).max(abs_start);
-            let mut node = Node::new(
-                Kind::Callout {
-                    variant,
-                    collapsed,
-                    title,
-                    content: finished.nodes,
-                },
-                Bounds::new(abs_start, end),
-            );
-            node.anchor = anchor;
-            node.attributes = attributes;
-            parent.push_block(node, node_count);
-        }
-        (
-            FrameKind::ListItem {
-                abs_start,
-                marker,
-                flavor,
-                start_value,
-                delimiter,
-                status,
-                anchor,
-                item_loose,
-                ..
-            },
-            CloseTail::ListItem {
-                rel_item_end,
-                rel_list_end,
-                tail_blank,
-            },
-        ) => {
-            *node_count += 1;
-            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
-            let end = (tile_byte + rel_item_end).max(content_end).max(abs_start);
-            let mut node = Node::new(
-                Kind::ListItem {
-                    status,
-                    content: finished.nodes,
-                },
-                Bounds::new(abs_start, end),
-            );
-            node.anchor = anchor;
-            parent.push_list_item(
-                ListItemPush {
-                    marker,
-                    flavor,
-                    start_value,
-                    delimiter,
-                    item_loose,
-                    tail_blank,
-                    abs_list_end: (tile_byte + rel_list_end).max(end),
-                    node,
-                },
-                node_count,
-            );
-        }
-        (
-            FrameKind::Directive {
-                abs_start,
-                name,
-                label,
-                anchor,
-                attributes,
-            },
-            CloseTail::Directive { rel_end },
-        ) => {
-            *node_count += 1;
-            let end = (tile_byte + rel_end).max(abs_start);
-            let mut node = Node::new(
-                Kind::DirectiveBlock {
-                    name,
-                    label,
-                    content: finished.nodes,
-                },
-                Bounds::new(abs_start, end),
-            );
-            node.anchor = anchor;
-            node.attributes = attributes;
-            parent.push_block(node, node_count);
-        }
-        (FrameKind::Footnote { abs_start, label }, CloseTail::Footnote { rel_end }) => {
-            *node_count += 1;
-            let content_end = finished.nodes.last().map_or(abs_start, Node::end);
-            let end = (tile_byte + rel_end).max(content_end).max(abs_start);
-            let node = Node::new(
-                Kind::Footnote {
-                    label,
-                    content: finished.nodes,
-                },
-                Bounds::new(abs_start, end),
-            );
-            parent.push_block(node, node_count);
-        }
-        (
-            FrameKind::Definition {
-                abs_start,
-                abs_min_end,
-                term,
-                compact,
-                mut prior_items,
-            },
-            CloseTail::DefBody { rel_end },
-        ) => {
-            *node_count += 1;
-            let last_end = finished
-                .nodes
-                .last()
-                .map_or(tile_byte + rel_end, Node::end)
-                .max(abs_min_end)
-                .max(abs_start);
-            prior_items.push(finished.nodes);
-            let def_node = Node::new(
-                Kind::Definition {
-                    term,
-                    bodies: prior_items,
-                    compact,
-                },
-                Bounds::new(abs_start, last_end),
-            );
-            parent.push_definition(def_node, node_count);
-        }
-        (FrameKind::PeerDefBody { abs_min_end }, CloseTail::DefBody { rel_end }) => {
-            let end = finished
-                .nodes
-                .last()
-                .map_or(tile_byte + rel_end, Node::end)
-                .max(abs_min_end);
-            parent.push_peer_def_body(end, finished.nodes, node_count);
-        }
-        _ => {}
-    }
-}
-
-fn clone_vec_shifted(nodes: &[Node], offset: usize, node_count: &mut usize) -> Vec<Node> {
-    let mut out = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let (s, c) = clone_shifted(n, offset);
-        *node_count += c;
-        out.push(s);
+        out.push((piece, after));
     }
     out
 }
 
-/// Spliceable subtree unit used by [`BlockTree::collect_tile_range`] and [`BlockTree::assemble`].
+impl TileStats {
+    /// The summary of the one tile `rec`.
+    #[must_use]
+    fn of_tile(rec: &TileRecord) -> Self {
+        // What the tile read past its end, and what its lines were asked
+        // of the text right after it.
+        let ahead = rec
+            .hosts
+            .iter()
+            .map(|host| host.data.follows.bytes)
+            .fold(rec.read_ahead_bytes, usize::max);
+        let reach = if ahead > 0 { rec.tile_bytes + ahead } else { 0 };
+        let entry = rec.entry_state.depth();
+        let mut stats = TileStats::level();
+        for (piece, body) in parts(entry, &rec.rel_items) {
+            stats = stats.combine(&piece);
+            if let Some(body) = body {
+                stats = stats.combine(&TileStats::of_body(body));
+            }
+        }
+        debug_assert_eq!(
+            stats.balance.exit_from(entry),
+            rec.exit_state.depth(),
+            "the items of a tile leave open what the tile leaves open"
+        );
+        // A row that is open where the tile starts and where it ends is
+        // kept, as the containers around it are.
+        debug_assert_eq!(
+            stats.balance.low_from(entry),
+            Some(rec.kept_depth + usize::from(rec.entry_state.in_row() && rec.exit_state.in_row())),
+            "the items of a tile close what the tile closes"
+        );
+        // The least depth that a line of the tile holds, and what the
+        // tile leaves open from there.
+        let held = rec.held_depth.min(rec.kept_depth);
+        stats.firm = Balance {
+            closes: u32::try_from(entry - held).unwrap_or(u32::MAX),
+            opens: u32::try_from(stats.balance.exit_from(entry) - held).unwrap_or(u32::MAX),
+        };
+        // What the tile comes to where it starts in text, and where it
+        // starts in raw text: lines that the raw text holds as written
+        // have the tokens of it, and read as no text.
+        let mark = rec.mark();
+        let tokens = rec.tokens(false);
+        let end = |raw: bool| {
+            let seen = stats.seen(raw);
+            let read = match rec.veil_mark().filter(|_| raw) {
+                Some(mark) => (Seal::of(rec.tile_bytes, mark), rec.tokens(true)),
+                None => (Seal::of(rec.tile_bytes, mark), tokens),
+            };
+            seen.combine(&TileStats::end(
+                (
+                    rec.tile_bytes,
+                    rec.exit_state.ends_tile() && !seen.text.open,
+                ),
+                reach,
+                rec.tail_blank_quotes,
+                read,
+                seen.text.open,
+            ))
+        };
+        let mut all = end(false);
+        all.veil = end(true).text;
+        all.told()
+    }
+}
+
+impl TreeStats for TileStats {
+    type Flow = bool;
+
+    fn combine(&self, right: &Self) -> Self {
+        TileStats::combine(self, right)
+    }
+
+    fn flow(&self, flow: bool) -> bool {
+        self.flows(flow)
+    }
+}
+
+impl TreeItem for TileRecord {
+    type Stats = TileStats;
+
+    fn stats(&self) -> TileStats {
+        self.cached_stats
+    }
+}
+
+/// The tiles of a document, in order, with their summaries.
+#[derive(Clone, Debug, Default)]
+pub struct TileTree {
+    tree: SumTree<TileRecord>,
+}
+
+impl TileTree {
+    #[must_use]
+    pub fn from_records(records: &[Arc<TileRecord>]) -> Self {
+        Self {
+            tree: SumTree::from_items(records),
+        }
+    }
+
+    /// How many pieces the tree has.
+    #[must_use]
+    pub fn piece_count(&self) -> usize {
+        self.tree.count()
+    }
+
+    /// How many tiles the pieces make: a tile is the pieces of its lines.
+    #[must_use]
+    pub fn tile_count(&self) -> usize {
+        self.tree.all::<Tiles>().tiles
+    }
+
+    /// The pieces of tile `tile`: the first, and past the last (`O(log B)`).
+    #[must_use]
+    pub fn tile_pieces(&self, tile: usize) -> Option<Range<usize>> {
+        let past = |count: usize| self.tree.seek(|sum: &Tiles| sum.tiles > count);
+        let last = past(tile)?.index;
+        let first = match tile.checked_sub(1) {
+            Some(before) => past(before)?.index + 1,
+            None => 0,
+        };
+        Some(first..last + 1)
+    }
+
+    /// What `V` makes of the pieces `pieces`, as they read from what the
+    /// first of them starts in (`O(log B)`).
+    #[must_use]
+    pub(crate) fn sum_as<V: View<TileStats>>(&self, pieces: Range<usize>) -> V {
+        let mut sum = V::default();
+        self.tree.walk(pieces.start, &mut |visit| {
+            let (stats, flow) = match &visit {
+                Visit::Tree { stats, first, flow } if first + stats.pieces <= pieces.end => {
+                    (*stats, *flow)
+                }
+                Visit::Tree { first, .. } if *first < pieces.end => return Walk::Open,
+                Visit::Item { item, index, flow } if *index < pieces.end => {
+                    (&item.cached_stats, *flow)
+                }
+                _ => return Walk::Stop,
+            };
+            sum = sum.then(&V::of(stats, flow));
+            Walk::Pass
+        });
+        sum
+    }
+
+    /// Whether raw text of a paragraph is open where piece `piece`
+    /// starts, or where the pieces end (`O(log B)`).
+    #[must_use]
+    pub(crate) fn raw_at(&self, piece: usize) -> bool {
+        match self.tree.place::<()>(piece) {
+            Some(place) => place.flow,
+            None => self.tree.stats().is_some_and(|all| all.flows(false)),
+        }
+    }
+
+    /// How much of the pieces `here`, from the first on or from the last
+    /// back, are cut and read each by its own as those of `there` of
+    /// `other` are, of `most` at the most (`O(log B)` a step of the
+    /// search, and as much steps as `most` has bits).
+    #[must_use]
+    pub(crate) fn same_run(
+        &self,
+        here: &Range<usize>,
+        (other, there): (&Self, &Range<usize>),
+        (most, back): (usize, bool),
+    ) -> usize {
+        let part = |pieces: &Range<usize>, count: usize| {
+            if back {
+                pieces.end - count..pieces.end
+            } else {
+                pieces.start..pieces.start + count
+            }
+        };
+        let same = |count: usize| {
+            let Seals(one) = self.sum_as(part(here, count));
+            let Seals(two) = other.sum_as(part(there, count));
+            one.same(two).1
+        };
+        let (mut least, mut most) = (0, most);
+        while least < most {
+            let mid = (least + most).div_ceil(2);
+            if same(mid) {
+                least = mid;
+            } else {
+                most = mid - 1;
+            }
+        }
+        least
+    }
+
+    /// Piece `piece`, with what `V` makes of the pieces before it and
+    /// whether raw text is open where it starts (`O(log B)`).
+    #[must_use]
+    pub(crate) fn before<V: View<TileStats>>(
+        &self,
+        piece: usize,
+    ) -> Option<(V, bool, &Arc<TileRecord>)> {
+        let place = self.tree.place::<V>(piece)?;
+        Some((place.before, place.flow, place.item))
+    }
+
+    /// The first piece with which the pieces up to and with it have more
+    /// than `count` tokens, read as one, with the tokens of the pieces
+    /// before it and whether raw text is open where it starts
+    /// (`O(log B)`).
+    #[must_use]
+    pub(crate) fn past_tokens(
+        &self,
+        count: usize,
+    ) -> Option<(usize, TokenRun, bool, &Arc<TileRecord>)> {
+        let place = self.tree.seek(|sum: &Tokens| sum.0.count > count)?;
+        Some((place.index, place.before.0, place.flow, place.item))
+    }
+
+    /// The tile that piece `piece` is of (`O(log B)`).
+    #[must_use]
+    pub fn tile_of(&self, piece: usize) -> Option<usize> {
+        Some(self.tree.place::<Tiles>(piece)?.before.tiles)
+    }
+
+    /// How much nodes right in the document are before its blocks: its
+    /// metadata, which is the first node of the tiles where it has one.
+    fn front(&self) -> usize {
+        let first = self.tile_at(0).and_then(|(_, rec)| rec.rel_items.first());
+        usize::from(matches!(
+            first,
+            Some(TileItem::Node(TileNode::Block(node) | TileNode::Leaf { node, .. }))
+                if matches!(node.kind, Kind::Metadata { .. })
+        ))
+    }
+
+    #[must_use]
+    pub fn ast_block_count(&self) -> usize {
+        self.tree.all::<Blocks>().blocks_from(0, 0).unwrap_or(0) - self.front()
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.tree.all::<Bytes>().0
+    }
+
+    /// Look up tile `tile_idx` and its absolute start byte in `O(log B)`.
+    #[must_use]
+    pub fn tile_at(&self, tile_idx: usize) -> Option<(usize, &Arc<TileRecord>)> {
+        let place = self.tree.place::<Bytes>(tile_idx)?;
+        Some((place.before.0, place.item))
+    }
+
+    /// Find `(tile_idx, tile_start_byte, rec)` matching `aim`, by the order of the `OrderKey`s.
+    #[must_use]
+    pub fn tile_at_order_key(&self, aim: &OrderKey) -> Option<(usize, usize, &Arc<TileRecord>)> {
+        let place = self.tree.search::<Bytes>(|rec| rec.order_key.cmp(aim))?;
+        Some((place.index, place.before.0, place.item))
+    }
+
+    /// Find the tile at `byte_offset` in `O(log B)`, returning `(tile_idx, tile_start, rec)`.
+    #[must_use]
+    pub fn tile_at_byte(&self, byte_offset: usize) -> Option<(usize, usize, &Arc<TileRecord>)> {
+        let clamped = byte_offset.min(self.total_bytes());
+        let place = self.tree.seek(|sum: &Bytes| sum.0 > clamped)?;
+        Some((place.index, place.before.0, place.item))
+    }
+
+    /// Each tile in `0..limit_tile` that read as far as `mark_offset`
+    /// (`read_ahead_bytes > 0`), in order, and how much steps finding them
+    /// took: a subtree whose `max_reach` falls short is passed, so a tile
+    /// costs `O(log B)`.
+    #[must_use]
+    pub fn reach_tiles(&self, limit_tile: usize, mark_offset: usize) -> (Vec<usize>, usize) {
+        let Some(all) = self.tree.stats() else {
+            return (Vec::new(), 1);
+        };
+        let cap = limit_tile.min(all.pieces);
+        if cap == 0 || all.max_reach == 0 || all.max_reach < mark_offset {
+            return (Vec::new(), 1);
+        }
+        let mut steps = 0usize;
+        let mut byte_pos = 0usize;
+        let mut found = Vec::new();
+        self.tree.walk(0, &mut |visit| {
+            steps += 1;
+            match visit {
+                Visit::Tree { stats, first, .. } => {
+                    if first >= cap {
+                        return Walk::Stop;
+                    }
+                    if stats.max_reach == 0 || byte_pos + stats.max_reach < mark_offset {
+                        byte_pos += stats.bytes;
+                        return Walk::Pass;
+                    }
+                    Walk::Open
+                }
+                Visit::Item { item, index, .. } => {
+                    if index >= cap {
+                        return Walk::Stop;
+                    }
+                    if item.read_ahead_bytes > 0
+                        && byte_pos + item.tile_bytes + item.read_ahead_bytes >= mark_offset
+                    {
+                        found.push(index);
+                    }
+                    byte_pos += item.tile_bytes;
+                    Walk::Pass
+                }
+            }
+        });
+        (found, steps)
+    }
+
+    /// The item that starts top-level block `index`, with the start of its
+    /// tile and the tile, in `O(log B)`.
+    #[must_use]
+    pub(crate) fn block_spot(&self, index: usize) -> Option<(Spot, usize, &Arc<TileRecord>)> {
+        let index = index + self.front();
+        let past = |scope: &Blocks| scope.blocks_from(0, 0).is_some_and(|blocks| blocks > index);
+        if !past(&self.tree.all()) {
+            return None;
+        }
+        let place = self.tree.seek(|(scope, _): &(Blocks, Bytes)| past(scope))?;
+        let (mut scope, Bytes(start)) = place.before;
+        for (item, piece) in place.item.views::<Blocks>(place.flow).iter().enumerate() {
+            scope = scope.then(piece);
+            if past(&scope) {
+                let spot = Spot {
+                    tile: place.index,
+                    item,
+                };
+                return Some((spot, start, place.item));
+            }
+        }
+        None
+    }
+
+    /// The bounds of top-level block `index`, in `O(log B)`.
+    #[must_use]
+    pub fn ast_block_bounds(&self, index: usize) -> Option<Bounds> {
+        let (spot, base, rec) = self.block_spot(index)?;
+        let start = base + rec.rel_items.get(spot.item)?.start()?;
+        let run = self.run_ahead(spot, |scope: &Peers| {
+            scope.blocks_from(0, 0).is_some_and(|blocks| blocks <= 1)
+        });
+        let end = run.stats.scope.end.map_or(start, |end| run.base + end);
+        Some(Bounds::new(start, end.max(start)))
+    }
+
+    /// The depth at the item at `spot`: how many containers are open
+    /// before it. The depth where the tiles end, past the last of them.
+    pub(crate) fn depth_at(&self, spot: Spot) -> usize {
+        let Some(rec) = self.tree.item(spot.tile) else {
+            return self
+                .piece_count()
+                .checked_sub(1)
+                .and_then(|last| self.tree.item(last))
+                .map_or(0, |rec| rec.exit_state.depth());
+        };
+        let entry = rec.entry_state.depth();
+        if spot.item == 0 {
+            return entry;
+        }
+        rec.views::<Depths>(false)
+            .iter()
+            .take(spot.item)
+            .fold(Depths::default(), |all, piece| all.then(piece))
+            .0
+            .exit_from(entry)
+    }
+
+    /// The first tile from the tile `from` on that holds a line which
+    /// goes on in less containers than are open where the tile `from`
+    /// starts, less `slack`, as the tiles tell ([`TileStats::firm`]): the
+    /// count of the tiles when none does. A stretch of tiles with no such
+    /// line is passed whole: `O(log B)`.
+    pub(crate) fn firm_ahead(&self, from: usize, slack: u32) -> usize {
+        let mut firm = Balance::default();
+        let mut stop = self.piece_count();
+        self.tree.walk(from, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                let next = firm.combine(stats.firm);
+                if next.closes > slack {
+                    return Walk::Open;
+                }
+                firm = next;
+                Walk::Pass
+            }
+            Visit::Item { item, index, .. } => {
+                let next = firm.combine(item.cached_stats.firm);
+                if next.closes > slack {
+                    stop = index;
+                    return Walk::Stop;
+                }
+                firm = next;
+                Walk::Pass
+            }
+        });
+        stop
+    }
+
+    /// The longest stretch of items from the item at `from` on that
+    /// `fits`, as `V` sees it, where a stretch that fits does so without
+    /// its last items too. A stretch of tiles that fits whole is passed
+    /// whole, by the part of its summary that `V` takes: `O(log B)`.
+    pub(crate) fn run_ahead<V: View<TileStats>>(
+        &self,
+        from: Spot,
+        fits: impl Fn(&V) -> bool,
+    ) -> Run<V> {
+        let mut stats = V::default();
+        let mut base = self.total_bytes();
+        let mut first = from.tile;
+        if let Some(place) = self.tree.place::<Bytes>(from.tile) {
+            base = place.before.0;
+            if from.item > 0 {
+                let rec = place.item;
+                let list = rec.views::<V>(place.flow);
+                for (item, piece) in list.iter().enumerate().skip(from.item) {
+                    let next = stats.then(piece);
+                    if !fits(&next) {
+                        let spot = Spot {
+                            tile: from.tile,
+                            item,
+                        };
+                        return Run {
+                            stats,
+                            base,
+                            stop: Some((spot, *piece)),
+                            cut: spot,
+                        };
+                    }
+                    stats = next;
+                }
+                if from.item < list.len() {
+                    stats = stats.then(&rec.tail_as(place.flow));
+                } else {
+                    base += rec.tile_bytes;
+                }
+                first += 1;
+            }
+        }
+        let mut stop = None;
+        self.tree.walk(first, &mut |visit| match visit {
+            Visit::Tree {
+                stats: all, flow, ..
+            } => {
+                let next = stats.then(&V::of(all, flow));
+                if !fits(&next) {
+                    return Walk::Open;
+                }
+                stats = next;
+                Walk::Pass
+            }
+            Visit::Item {
+                item: rec,
+                index,
+                flow,
+            } => {
+                let next = stats.then(&V::of(&rec.cached_stats, flow));
+                if fits(&next) {
+                    stats = next;
+                    return Walk::Pass;
+                }
+                for (item, piece) in rec.views::<V>(flow).iter().enumerate() {
+                    let next = stats.then(piece);
+                    if !fits(&next) {
+                        stop = Some((Spot { tile: index, item }, *piece));
+                        return Walk::Stop;
+                    }
+                    stats = next;
+                }
+                stats = stats.then(&rec.tail_as(flow));
+                Walk::Pass
+            }
+        });
+        let cut = stop.map_or(
+            Spot {
+                tile: self.piece_count(),
+                item: 0,
+            },
+            |(spot, _)| spot,
+        );
+        Run {
+            stats,
+            base,
+            stop,
+            cut,
+        }
+    }
+
+    /// The longest stretch of items before the item at `before` that
+    /// `fits`, as `V` sees it, where a stretch that fits does so without
+    /// its first items too. A stretch of tiles that fits whole is passed
+    /// whole, by the part of its summary that `V` takes: `O(log B)`.
+    pub(crate) fn run_back<V: View<TileStats>>(
+        &self,
+        before: Spot,
+        fits: impl Fn(&V) -> bool,
+    ) -> Run<V> {
+        let mut stats = V::default();
+        let mut base = self.total_bytes();
+        let mut limit = self.piece_count();
+        if let Some(place) = self.tree.place::<Bytes>(before.tile) {
+            base = place.before.0;
+            limit = before.tile;
+            if before.item > 0 {
+                let rec = place.item;
+                let list = rec.views::<V>(place.flow);
+                let to = before.item.min(list.len());
+                if to == list.len() {
+                    stats = rec.tail_as(place.flow);
+                }
+                for item in (0..to).rev() {
+                    let next = list[item].then(&stats);
+                    if !fits(&next) {
+                        let spot = Spot {
+                            tile: before.tile,
+                            item,
+                        };
+                        return Run {
+                            stats,
+                            base,
+                            stop: Some((spot, list[item])),
+                            cut: Spot {
+                                tile: before.tile,
+                                item: item + 1,
+                            },
+                        };
+                    }
+                    stats = next;
+                }
+            }
+        }
+        let mut stop = None;
+        self.tree.walk_back(limit, &mut |visit| match visit {
+            Visit::Tree {
+                stats: all, flow, ..
+            } => {
+                let next = V::of(all, flow).then(&stats);
+                if !fits(&next) {
+                    return Walk::Open;
+                }
+                stats = next;
+                base -= all.bytes;
+                Walk::Pass
+            }
+            Visit::Item {
+                item: rec,
+                index,
+                flow,
+            } => {
+                let next = V::of(&rec.cached_stats, flow).then(&stats);
+                if fits(&next) {
+                    stats = next;
+                    base -= rec.tile_bytes;
+                    return Walk::Pass;
+                }
+                let list = rec.views::<V>(flow);
+                let mut part: V = rec.tail_as(flow);
+                for item in (0..list.len()).rev() {
+                    let next = list[item].then(&part);
+                    if !fits(&next.then(&stats)) {
+                        stop = Some((Spot { tile: index, item }, list[item]));
+                        break;
+                    }
+                    part = next;
+                }
+                stats = part.then(&stats);
+                base -= rec.tile_bytes;
+                if stop.is_some() {
+                    Walk::Stop
+                } else {
+                    Walk::Pass
+                }
+            }
+        });
+        let cut = stop.map_or(Spot { tile: 0, item: 0 }, |(spot, _)| Spot {
+            tile: spot.tile,
+            item: spot.item + 1,
+        });
+        Run {
+            stats,
+            base,
+            stop,
+            cut,
+        }
+    }
+
+    /// Replace a single tile at `tile_idx` in `O(log B)`, sharing all sibling subtrees.
+    #[must_use]
+    pub fn replace_tile(&self, tile_idx: usize, replacement: &Arc<TileRecord>) -> Self {
+        Self {
+            tree: self
+                .tree
+                .splice(tile_idx, tile_idx + 1, core::slice::from_ref(replacement)),
+        }
+    }
+
+    /// The tree with `records` where its tiles `tiles` are (`O(log B)`
+    /// and the records).
+    #[must_use]
+    pub(crate) fn splice(&self, tiles: Range<usize>, records: &[Arc<TileRecord>]) -> Self {
+        Self {
+            tree: self.tree.splice(tiles.start, tiles.end, records),
+        }
+    }
+
+    /// The tiles `start_tile..end_tile` as they are, whole subtrees shared
+    /// (`O(log B)`).
+    pub(crate) fn collect_tile_range(
+        &self,
+        start_tile: usize,
+        end_tile: usize,
+        out: &mut Vec<BlockPiece>,
+    ) {
+        let limit = end_tile.min(self.piece_count());
+        if start_tile < limit {
+            out.push(BlockPiece::Tiles(
+                self.tree.prefix(limit).suffix(start_tile),
+            ));
+        }
+    }
+
+    /// The tree of `pieces` in order, in `O(log B)` per piece and `O(1)`
+    /// per record of a piece that lists its records.
+    pub(crate) fn assemble(pieces: Vec<BlockPiece>) -> Self {
+        let mut tree = SumTree::default();
+        for piece in pieces {
+            tree = match piece {
+                BlockPiece::Tiles(tiles) => tree.concat(&tiles),
+                BlockPiece::Records(records) => tree.concat(&SumTree::from_items(&records)),
+            };
+        }
+        Self { tree }
+    }
+
+    /// The tiles from tile `from` on, in order.
+    pub(crate) fn records(&self, from: usize) -> impl Iterator<Item = &Arc<TileRecord>> {
+        self.tree.items(from)
+    }
+
+    /// Iterate all `(tile_start_byte, &Arc<TileRecord>)` pairs in document order.
+    #[must_use]
+    pub fn iter_tiles(&self) -> Vec<(usize, &Arc<TileRecord>)> {
+        let mut out = Vec::with_capacity(self.piece_count());
+        let mut pos = 0usize;
+        for rec in self.tree.items(0) {
+            out.push((pos, rec));
+            pos += rec.tile_bytes;
+        }
+        out
+    }
+}
+
+/// A run of tiles to build a tree of: tiles of a tree as they are, or
+/// records.
 #[derive(Clone, Debug)]
 pub(crate) enum BlockPiece {
-    Node1(Arc<BlockNode1>),
-    Leaf(Arc<BlockLeaf>),
-    Records(Vec<Arc<BlockRecord>>),
+    Tiles(SumTree<TileRecord>),
+    Records(Vec<Arc<TileRecord>>),
 }
 
 /// Clone `root` while adding `offset` to every `Node.span` using an explicit post-order
@@ -5333,4 +2319,722 @@ pub fn clone_shifted(root: &Node, offset: usize) -> (Node, usize) {
     }
 
     (built.pop().expect("expected root node"), count)
+}
+
+/// The paragraph that a block identifier line `#id#` is when it gives its
+/// identifier to no peer: `name` is where the identifier with its markers
+/// is, `line` where the line is.
+#[must_use]
+pub(crate) fn anchor_text(id: &str, name: Bounds, line: Bounds) -> Node {
+    let text = Node::new(
+        Kind::Text {
+            literal: format!("#{id}#"),
+        },
+        name,
+    );
+    Node::new(
+        Kind::Paragraph {
+            content: vec![text],
+        },
+        line,
+    )
+}
+
+/// Content summed up to one number.
+struct Mark(u64);
+
+impl Mark {
+    /// Each bit of `word` reaches each bit of the sum: two words that
+    /// differ in turn do not cancel.
+    fn word(&mut self, word: u64) {
+        let mut sum = (self.0 ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        sum ^= sum >> 29;
+        sum = sum.wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.0 = sum ^ (sum >> 32);
+    }
+
+    fn size(&mut self, size: usize) {
+        self.word(size as u64);
+    }
+
+    fn bounds(&mut self, bounds: Bounds) {
+        self.size(bounds.start);
+        self.size(bounds.end);
+    }
+
+    fn flows(&mut self, flows: &[Flow]) {
+        self.size(flows.len());
+        for flow in flows {
+            self.word(*flow as u64);
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        self.size(text.len());
+        for part in text.as_bytes().chunks(8) {
+            let mut word = [0u8; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.word(u64::from_le_bytes(word));
+        }
+    }
+
+    fn option(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) => {
+                self.word(1);
+                self.text(text);
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn destination(&mut self, dest: &Destination) {
+        match dest {
+            Destination::Url(url) => {
+                self.word(1);
+                self.text(url);
+            }
+            Destination::Cross { path, anchor } => {
+                self.word(2);
+                self.text(path);
+                self.option(anchor.as_deref());
+            }
+            Destination::Reference(label) => {
+                self.word(3);
+                self.text(label);
+            }
+        }
+    }
+
+    fn dimensions(&mut self, dimensions: Option<Dimensions>) {
+        match dimensions {
+            Some(found) => {
+                self.word(1 + u64::from(found.width));
+                self.word(found.height.map_or(0, |height| 1 + u64::from(height)));
+            }
+            None => self.word(0),
+        }
+    }
+
+    fn value(&mut self, value: Option<&Value>) {
+        match value {
+            None => self.word(0),
+            Some(Value::Scalar(Scalar::Null)) => self.word(1),
+            Some(Value::Scalar(Scalar::Bool(flag))) => self.word(2 + u64::from(*flag)),
+            Some(Value::Scalar(Scalar::Number(text))) => {
+                self.word(4);
+                self.text(text);
+            }
+            Some(Value::Scalar(Scalar::Text(text))) => {
+                self.word(5);
+                self.text(text);
+            }
+            Some(Value::List(list)) => {
+                self.word(6);
+                self.size(list.len());
+                for item in list {
+                    match item {
+                        Item::Number(text) => {
+                            self.word(1);
+                            self.text(text);
+                        }
+                        Item::Text(text) => {
+                            self.word(2);
+                            self.text(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fields of `kind` that are not nodes, and how the nodes it owns
+    /// are shared out among its fields.
+    #[allow(clippy::too_many_lines)]
+    fn kind(&mut self, kind: &Kind) {
+        match kind {
+            Kind::Document { metadata, content } => {
+                self.word(1);
+                self.word(u64::from(metadata.is_some()));
+                self.size(content.len());
+            }
+            Kind::Callout {
+                variant,
+                collapsed,
+                title,
+                content,
+            } => {
+                self.word(2);
+                self.option(variant.as_deref());
+                self.word(collapsed.map_or(0, |flag| 1 + u64::from(flag)));
+                self.size(title.as_ref().map_or(0, |title| 1 + title.len()));
+                self.size(content.len());
+            }
+            Kind::Paragraph { content } => {
+                self.word(3);
+                self.size(content.len());
+            }
+            Kind::Heading { level, content } => {
+                self.word(4);
+                self.word(u64::from(*level));
+                self.size(content.len());
+            }
+            Kind::ThematicBreak => self.word(5),
+            Kind::List {
+                flavor,
+                start,
+                delimiter,
+                tight,
+                items,
+            } => {
+                self.word(6);
+                self.word(*flavor as u64);
+                self.word(start.map_or(0, |start| start.wrapping_add(1)));
+                self.word(delimiter.map_or(0, |found| 1 + found as u64));
+                self.word(u64::from(*tight));
+                self.size(items.len());
+            }
+            Kind::ListItem { status, content } => {
+                self.word(7);
+                self.word(status.map_or(0, |found| 1 + found as u64));
+                self.size(content.len());
+            }
+            Kind::CodeBlock {
+                info,
+                language,
+                literal,
+                fenced,
+                closed,
+            } => {
+                self.word(8);
+                self.option(info.as_deref());
+                self.option(language.as_deref());
+                self.text(literal);
+                self.word(u64::from(*fenced) | u64::from(*closed) << 1);
+            }
+            Kind::HtmlBlock { literal } => {
+                self.word(9);
+                self.text(literal);
+            }
+            Kind::FormulaBlock { literal } => {
+                self.word(10);
+                self.text(literal);
+            }
+            Kind::Table {
+                columns,
+                head,
+                content,
+            } => {
+                self.word(11);
+                self.flows(columns);
+                self.size(head.len());
+                self.size(content.len());
+            }
+            Kind::TableRow { cells } => {
+                self.word(12);
+                self.size(cells.len());
+            }
+            Kind::TableCell { content } => {
+                self.word(13);
+                self.size(content.len());
+            }
+            Kind::DirectiveBlock {
+                name,
+                label,
+                content,
+            } => {
+                self.word(14);
+                self.text(name);
+                self.word(u64::from(label.is_some()));
+                self.size(content.len());
+            }
+            Kind::DirectiveLabel { content } => {
+                self.word(15);
+                self.size(content.len());
+            }
+            Kind::Text { literal } => {
+                self.word(16);
+                self.text(literal);
+            }
+            Kind::SoftBreak => self.word(17),
+            Kind::LineBreak => self.word(18),
+            Kind::Code { literal } => {
+                self.word(19);
+                self.text(literal);
+            }
+            Kind::Html { literal } => {
+                self.word(20);
+                self.text(literal);
+            }
+            Kind::CrossLink { dest, label } => {
+                self.word(21);
+                self.destination(dest);
+                self.option(label.as_deref());
+            }
+            Kind::CrossEmbed {
+                dest,
+                label,
+                dimensions,
+            } => {
+                self.word(22);
+                self.destination(dest);
+                self.option(label.as_deref());
+                self.dimensions(*dimensions);
+            }
+            Kind::Comment { literal } => {
+                self.word(23);
+                self.text(literal);
+            }
+            Kind::Formula { mode, literal } => {
+                self.word(24);
+                self.word(*mode as u64);
+                self.text(literal);
+            }
+            Kind::Emphasis { content } => {
+                self.word(25);
+                self.size(content.len());
+            }
+            Kind::Strong { content } => {
+                self.word(26);
+                self.size(content.len());
+            }
+            Kind::Strikethrough { content } => {
+                self.word(27);
+                self.size(content.len());
+            }
+            Kind::Mark { content } => {
+                self.word(28);
+                self.size(content.len());
+            }
+            Kind::Insertion { content } => {
+                self.word(29);
+                self.size(content.len());
+            }
+            Kind::Span { content } => {
+                self.word(30);
+                self.size(content.len());
+            }
+            Kind::Superscript { content } => {
+                self.word(31);
+                self.size(content.len());
+            }
+            Kind::Subscript { content } => {
+                self.word(32);
+                self.size(content.len());
+            }
+            Kind::Link {
+                dest,
+                title,
+                content,
+            } => {
+                self.word(33);
+                self.destination(dest);
+                self.option(title.as_deref());
+                self.size(content.len());
+            }
+            Kind::Embed {
+                dest,
+                title,
+                dimensions,
+                content,
+            } => {
+                self.word(34);
+                self.destination(dest);
+                self.option(title.as_deref());
+                self.dimensions(*dimensions);
+                self.size(content.len());
+            }
+            Kind::Directive { name, label } => {
+                self.word(35);
+                self.text(name);
+                self.word(u64::from(label.is_some()));
+            }
+            Kind::Cite { citations } => {
+                self.word(36);
+                self.size(citations.len());
+            }
+            Kind::Topic { name } => {
+                self.word(37);
+                self.text(name);
+            }
+            Kind::DefinitionList { definitions } => {
+                self.word(38);
+                self.size(definitions.len());
+            }
+            Kind::Definition {
+                term,
+                bodies,
+                compact,
+            } => {
+                self.word(39);
+                self.word(u64::from(*compact));
+                self.size(term.len());
+                self.size(bodies.len());
+                for each in bodies {
+                    self.size(each.len());
+                }
+            }
+            Kind::Citation {
+                referent,
+                prefix,
+                suffix,
+            } => {
+                self.word(40);
+                match referent {
+                    Referent::Bib { key, mode } => {
+                        self.word(1);
+                        self.text(key);
+                        self.word(*mode as u64);
+                    }
+                    Referent::Footnote(Note::Label(label)) => {
+                        self.word(2);
+                        self.text(label);
+                    }
+                    Referent::Footnote(Note::Inline(_)) => self.word(3),
+                }
+                self.size(prefix.len());
+                self.size(suffix.len());
+            }
+            Kind::Footnote { label, content } => {
+                self.word(41);
+                self.option(label.as_deref());
+                self.size(content.len());
+            }
+            Kind::Metadata { fields } => {
+                self.word(42);
+                for value in [
+                    &fields.name,
+                    &fields.title,
+                    &fields.subtitle,
+                    &fields.time,
+                    &fields.date,
+                    &fields.authors,
+                    &fields.keywords,
+                    &fields.abstract_,
+                    &fields.state,
+                    &fields.comment,
+                ] {
+                    self.value(value.as_ref());
+                }
+            }
+            Kind::Reference { label, dest, title } => {
+                self.word(43);
+                self.text(label);
+                self.destination(dest);
+                self.option(title.as_deref());
+            }
+        }
+    }
+
+    /// `nodes` and each node they own, with no recursion.
+    fn nodes<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>) {
+        let mut left: Vec<&Node> = nodes.into_iter().collect();
+        self.size(left.len());
+        left.reverse();
+        while let Some(node) = left.pop() {
+            self.bounds(node.span);
+            self.option(node.anchor.as_deref());
+            self.size(node.attributes.classes.len());
+            for class in &node.attributes.classes {
+                self.text(class);
+            }
+            self.size(node.attributes.records.len());
+            for record in &node.attributes.records {
+                self.text(&record.name);
+                self.text(&record.value);
+            }
+            self.kind(&node.kind);
+            left.extend(node.owned().into_iter().rev());
+        }
+    }
+
+    /// What the tokens of a tile read of its leaves: where each is, its
+    /// class, and for a delimiter the construct it pairs in, as the place
+    /// of that construct among those that have delimiters.
+    fn leaves(&mut self, leaves: &[Leaf]) {
+        let mut units: BTreeMap<u32, usize> = BTreeMap::new();
+        self.size(leaves.len());
+        for leaf in leaves {
+            self.bounds(leaf.bounds);
+            match leaf.name.sort() {
+                Sort::Content | Sort::Whole | Sort::Part => self.word(1),
+                Sort::Prefix => {
+                    self.word(2);
+                    self.word(u64::from(leaf.frames));
+                }
+                Sort::Space => self.word(3),
+                Sort::Literal => self.word(4),
+                Sort::Lone => self.word(5),
+                Sort::Unclosed => self.word(6),
+                Sort::UnclosedInner => self.word(7),
+                Sort::Unmatched => self.word(8),
+                Sort::UnresolvedOpen => self.word(9),
+                Sort::UnresolvedClose => self.word(10),
+                Sort::Delimiter => {
+                    self.word(11);
+                    let next = units.len() + 1;
+                    let place = if leaf.unit == 0 {
+                        0
+                    } else {
+                        *units.entry(leaf.unit).or_insert(next)
+                    };
+                    self.size(place);
+                    // The fence of a container pairs with the other fence
+                    // of that container.
+                    let fence = match leaf.name {
+                        Name::CodeFencedFenceSequence | Name::FormulaSequence => 1,
+                        Name::DirectiveContainerSequence => 2,
+                        _ => 0,
+                    };
+                    self.word(fence | u64::from(leaf.fence) << 2 | u64::from(leaf.block) << 3);
+                }
+            }
+        }
+    }
+}
+
+/// What [`TileRecord::mark`] tells of `rec`. The lines of the item
+/// `veiled`, when one is told, are held as they are written: what they
+/// hold so tells, and not what they read as in text.
+fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
+    let mut mark = Mark(0xCBF2_9CE4_8422_2325);
+    mark.size(rec.tile_bytes);
+    for (index, item) in rec.rel_items.iter().enumerate() {
+        match item {
+            TileItem::Node(TileNode::Leaf { node, .. }) if veiled == Some(index) => {
+                mark.word(21);
+                mark.bounds(node.span);
+                // What the lines hold, each stretch of one sort: where
+                // the text that they were read as cuts it is not of it.
+                let sort = |name: Name| {
+                    u64::from(name == Name::Data) | u64::from(name == Name::SpaceOrTab) << 1
+                };
+                let mut held: Option<(Bounds, u64)> = None;
+                let hosts = || rec.hosts.iter().filter(|host| hosted(node, host));
+                for host in hosts() {
+                    mark.word(host.data.written);
+                }
+                for (bounds, name) in hosts().flat_map(|host| &host.data.veil) {
+                    match &mut held {
+                        Some((last, was)) if last.end == bounds.start && *was == sort(*name) => {
+                            last.end = bounds.end;
+                        }
+                        _ => {
+                            if let Some((last, was)) = held.replace((*bounds, sort(*name))) {
+                                mark.bounds(last);
+                                mark.word(was);
+                            }
+                        }
+                    }
+                }
+                if let Some((last, was)) = held {
+                    mark.bounds(last);
+                    mark.word(was);
+                }
+            }
+            // A step of an item tells how its list is spaced, which is a
+            // field of the list, and where a container ends in the tile
+            // is of the containers around it, which the walk tells: the
+            // tile reads the same with each.
+            // But for the cells that a row is absent where it ends.
+            TileItem::Close(CloseTail::TableRow { absent, .. }) => {
+                mark.word(1);
+                mark.size(*absent);
+            }
+            TileItem::ItemStep { .. } | TileItem::Close(_) => {}
+            TileItem::Node(TileNode::Block(node)) => {
+                mark.word(2);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::ListItem { node, .. }) => {
+                mark.word(3);
+                mark.nodes([node]);
+            }
+            // The block whose lines these are is a container around
+            // the piece, or a node of its tile: what the piece holds is
+            // its content, from where to where.
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines:
+                    LeafLines::Text {
+                        host,
+                        lead,
+                        tail,
+                        spans,
+                        rest,
+                        floor,
+                        mute,
+                        ..
+                    },
+                ..
+            }) => {
+                mark.word(13);
+                mark.word(
+                    u64::from(*lead)
+                        | u64::from(*tail) << 1
+                        | u64::from(*floor) << 2
+                        | u64::from(*host == TextHost::Title) << 3
+                        | u64::from(mute.0) << 4
+                        | u64::from(mute.1) << 5
+                        | (*rest as u64) << 6,
+                );
+                mark.word(u64::from(spans.closes) << 32 | u64::from(spans.opens));
+                mark.bounds(node.span);
+                mark.nodes(node.owned());
+            }
+            // The lines are kept as written: what leaf they are of is of
+            // the containers, as the fields of its opening line are.
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines: LeafLines::Raw { text, .. },
+                ..
+            }) => {
+                mark.word(8);
+                mark.bounds(node.span);
+                mark.text(text);
+            }
+            TileItem::Node(TileNode::Definition(node)) => {
+                mark.word(4);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::PeerDefBody {
+                rel_end, content, ..
+            }) => {
+                mark.word(5);
+                mark.size(*rel_end);
+                mark.nodes(content);
+            }
+            // The alignments that a delimiter row tells are fields of its
+            // table: what a tile reads of the containers around it.
+            TileItem::Node(TileNode::TableStart { rel_span, head, .. }) => {
+                mark.word(6);
+                mark.bounds(*rel_span);
+                mark.nodes([head]);
+            }
+            TileItem::Node(TileNode::TableRule { rel_span, .. }) => {
+                mark.word(17);
+                mark.bounds(*rel_span);
+            }
+            TileItem::Node(TileNode::TableRow { node }) => {
+                mark.word(7);
+                mark.nodes([node]);
+            }
+            TileItem::Node(TileNode::AnchorLine {
+                rel_id_span,
+                rel_line_span,
+                id,
+                ..
+            }) => {
+                // The line reads as the paragraph it is when it gives its
+                // identifier to no peer: whether it does is of the
+                // containers.
+                mark.word(2);
+                mark.nodes([&anchor_text(id, *rel_id_span, *rel_line_span)]);
+            }
+            TileItem::Open(OpenHead::Callout {
+                rel_start,
+                rel_title,
+                ..
+            }) => {
+                mark.word(11);
+                mark.size(*rel_start);
+                mark.nodes(rel_title.iter().flatten());
+            }
+            TileItem::Open(OpenHead::ListItem { rel_start, .. }) => {
+                mark.word(12);
+                mark.size(*rel_start);
+            }
+            TileItem::Open(OpenHead::Directive {
+                rel_start,
+                rel_label,
+                ..
+            }) => {
+                mark.word(13);
+                mark.size(*rel_start);
+                mark.nodes(rel_label.as_deref());
+            }
+            TileItem::Open(OpenHead::Footnote { rel_start, .. }) => {
+                mark.word(14);
+                mark.size(*rel_start);
+            }
+            TileItem::Open(OpenHead::Definition {
+                rel_start,
+                rel_term,
+                ..
+            }) => {
+                mark.word(15);
+                mark.size(*rel_start);
+                mark.nodes(rel_term);
+            }
+            TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
+            TileItem::Open(OpenHead::TableRow { rel_start, head }) => {
+                mark.word(18);
+                mark.size(*rel_start);
+                mark.word(u64::from(*head));
+            }
+        }
+    }
+    // The events of lines that are held as they are written are those of
+    // raw text, of whatever sort it is.
+    let mut list = vec![];
+    let veil = veiled.map(|_| LexMode::Comment);
+    rec.leaves_in(0, veil, &mut Units::default(), &mut list);
+    mark.leaves(&list);
+    mark.0
+}
+
+/// The tiles of a parse before of a text that ends as the text does now,
+/// which tell of its lines still: what is at or after `now` in the text
+/// was at or after `then` in that parse, as far on.
+#[derive(Clone, Copy, Debug)]
+pub struct Prior<'a> {
+    pub tree: &'a TileTree,
+    pub now: usize,
+    pub then: usize,
+}
+
+impl<'a> Prior<'a> {
+    /// The tiles of `tree`, when the profile `profile` read them: what
+    /// is at or after `now` in the text was at or after `then` in them.
+    pub fn of(tree: &'a TileTree, profile: ProfileId, (now, then): (usize, usize)) -> Option<Self> {
+        let (_, first) = tree.tile_at(0)?;
+        (first.entry_state.profile_id == profile).then_some(Self { tree, now, then })
+    }
+
+    /// Where the lines from `at` on, where a line starts, go on each in
+    /// the containers `stack` up to, with what each container puts
+    /// before a line: where a later line starts, or the text ends. None
+    /// when the tiles tell of no line there in these containers.
+    ///
+    /// A tile that starts at the line, in these containers, tells of its
+    /// lines and those of the tiles after it: `O(log B)`.
+    pub fn holds(&self, at: usize, stack: &[ContainerState]) -> Option<usize> {
+        let then = at.checked_sub(self.now)? + self.then;
+        let (index, start, rec) = self.tree.tile_at_byte(then)?;
+        let entry = &rec.entry_state;
+        let same = |(frame, state): (&ContainerFrame, &ContainerState)| {
+            frame.kind == state.kind
+                && frame.size == state.size
+                && frame.blank_initial == state.blank_initial
+                && !frame.closed
+                && !state.closed
+        };
+        if start != then
+            || entry.pos != LinePos::LineStart
+            || entry.containers.len() < stack.len()
+            || !entry.containers.iter().zip(stack).all(same)
+        {
+            return None;
+        }
+        let spare = u32::try_from(entry.depth() - stack.len()).ok()?;
+        let stop = self.tree.firm_ahead(index, spare);
+        if stop == index {
+            return None;
+        }
+        let end = self
+            .tree
+            .tile_at(stop)
+            .map_or(self.tree.total_bytes(), |(start, _)| start);
+        Some(end - self.then + self.now)
+    }
 }

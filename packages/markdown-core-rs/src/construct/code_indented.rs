@@ -55,6 +55,7 @@
 
 use crate::choice::Starts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
+use crate::construct::raw_lines::{self, RawLeaf};
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
@@ -78,68 +79,15 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     if !tokenizer.interrupt && matches!(tokenizer.current, Some(b'\t' | b' ')) {
         tokenizer.enter(Name::CodeIndented);
         tokenizer.attempt(
-            State::Next(StateName::CodeIndented(Step::AtBreak)),
+            State::Next(StateName::RawLines(raw_lines::Step::Open {
+                leaf: RawLeaf::Indented,
+            })),
             State::Nok,
         );
         State::Redo(space_or_tab_min_max(TAB_SIZE, TAB_SIZE))
     } else {
         State::Nok
     }
-}
-
-/// At a break.
-///
-/// ```markdown
-/// > |     aaa
-///         ^  ^
-/// ```
-fn at_break(tokenizer: &mut Tokenizer) -> State {
-    match tokenizer.current {
-        None => State::Redo(StateName::CodeIndented(Step::After)),
-        Some(b'\n') => {
-            tokenizer.attempt(
-                State::Next(StateName::CodeIndented(Step::AtBreak)),
-                State::Next(StateName::CodeIndented(Step::After)),
-            );
-            State::Redo(StateName::CodeIndented(Step::FurtherStart))
-        }
-        _ => {
-            tokenizer.enter(Name::CodeFlowChunk);
-            State::Redo(StateName::CodeIndented(Step::Inside))
-        }
-    }
-}
-
-/// In code content.
-///
-/// ```markdown
-/// > |     aaa
-///         ^^^^
-/// ```
-fn inside(tokenizer: &mut Tokenizer) -> State {
-    match tokenizer.current {
-        None | Some(b'\n') => {
-            tokenizer.exit(Name::CodeFlowChunk);
-            State::Redo(StateName::CodeIndented(Step::AtBreak))
-        }
-        _ => {
-            tokenizer.consume();
-            State::Next(StateName::CodeIndented(Step::Inside))
-        }
-    }
-}
-
-/// After indented code.
-///
-/// ```markdown
-/// > |     aaa
-///            ^
-/// ```
-fn after(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.exit(Name::CodeIndented);
-    // Feel free to interrupt.
-    tokenizer.interrupt = false;
-    State::Ok
 }
 
 /// At eol, trying to parse another indent.
@@ -160,7 +108,12 @@ fn further_start(tokenizer: &mut Tokenizer) -> State {
         .events
         .last()
         .is_some_and(|event| event.name == Name::LineEnding);
-    if tokenizer.current == Some(b'\n') && !(line_start && (tokenizer.pierce || tokenizer.lazy)) {
+    if tokenizer.current.is_none() && tokenizer.more {
+        // The text is a tile that ends before one more line of the code.
+        State::Ok
+    } else if tokenizer.current == Some(b'\n')
+        && !(line_start && (tokenizer.pierce || tokenizer.lazy))
+    {
         tokenizer.enter(Name::LineEnding);
         tokenizer.consume();
         tokenizer.exit(Name::LineEnding);
@@ -213,10 +166,7 @@ fn further_after(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
-    AtBreak,
-    After,
     FurtherStart,
-    Inside,
     FurtherLead,
     FurtherAfter,
 }
@@ -231,10 +181,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
-        Step::AtBreak => at_break(tokenizer),
-        Step::After => after(tokenizer),
         Step::FurtherStart => further_start(tokenizer),
-        Step::Inside => inside(tokenizer),
         Step::FurtherLead => further_lead(tokenizer),
         Step::FurtherAfter => further_after(tokenizer),
     }

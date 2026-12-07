@@ -169,7 +169,7 @@
             "canInterrupt": "Paragraph, IndentedCodecontinuation, Table, tight List",
             "shieldedBy": ["FencedCode", "FormulaBlock", "HtmlBlock 1-5"],
             "allowsNesting": false,
-            "successOutput": "Trivia separator (lead_bytes on next BlockRecord; updates List.tight)",
+            "successOutput": "Trivia separator (lead_bytes on next TileRecord; updates List.tight)",
             "failureConsumed": 0,
             "eofBehavior": "Trailing blank line ends cleanly",
             "sourceSpan": "Trivia gap between blocks",

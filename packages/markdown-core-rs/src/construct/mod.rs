@@ -188,6 +188,7 @@ pub mod list_item;
 pub mod paragraph;
 pub mod parts;
 pub mod raw_flow;
+pub mod raw_lines;
 pub mod raw_text;
 pub mod string;
 pub mod table;

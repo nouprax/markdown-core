@@ -69,6 +69,7 @@ pub enum Name {
     NonLazyContinuation(construct::parts::non_lazy_continuation::Step),
     Paragraph(construct::paragraph::Step),
     RawFlow(construct::raw_flow::Step),
+    RawLines(construct::raw_lines::Step),
     RawText(construct::raw_text::Step),
     String(construct::string::Step),
     Text(construct::text::Step),
@@ -133,6 +134,7 @@ pub fn call(tokenizer: &mut Tokenizer, name: Name) -> State {
         }
         Name::Paragraph(step) => construct::paragraph::step(tokenizer, step),
         Name::RawFlow(step) => construct::raw_flow::step(tokenizer, step),
+        Name::RawLines(step) => construct::raw_lines::step(tokenizer, step),
         Name::RawText(step) => construct::raw_text::step(tokenizer, step),
         Name::String(step) => construct::string::step(tokenizer, step),
         Name::Text(step) => construct::text::step(tokenizer, step),

@@ -347,6 +347,39 @@ impl Default for HostRoot {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OrderSlot {
+    owner: OwnerId,
+    order_key: OrderKey,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OrderLeaf {
+    slots: Vec<OrderSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct OrderBank {
+    leaves: Vec<Arc<OrderLeaf>>,
+}
+
+#[derive(Clone, Debug)]
+struct OrderRoot {
+    banks: Vec<Arc<OrderBank>>,
+}
+
+impl Default for OrderRoot {
+    fn default() -> Self {
+        let vacant_leaf = Arc::new(OrderLeaf::default());
+        let vacant_bank = Arc::new(OrderBank {
+            leaves: vec![vacant_leaf; SHARD_WIDTH],
+        });
+        Self {
+            banks: vec![vacant_bank; SHARD_WIDTH],
+        }
+    }
+}
+
 /// Persistent `Arc`-shared semantic index mapping definitions to winners and dependent inline hosts.
 ///
 /// Cloning a [`RelationIndex`] across snapshots is `O(1)` (three `Arc` increments, zero heap allocations),
@@ -356,6 +389,8 @@ pub struct RelationIndex {
     defs: Arc<DefRoot>,
     owners: Arc<OwnerRoot>,
     hosts: Arc<HostRoot>,
+    /// `OwnerId -> OrderKey` of each tile, written for created and removed owners alone.
+    orders: Arc<OrderRoot>,
 }
 
 impl Clone for RelationIndex {
@@ -364,6 +399,7 @@ impl Clone for RelationIndex {
             defs: Arc::clone(&self.defs),
             owners: Arc::clone(&self.owners),
             hosts: Arc::clone(&self.hosts),
+            orders: Arc::clone(&self.orders),
         }
     }
 }
@@ -490,6 +526,45 @@ impl RelationIndex {
         }
     }
 
+    /// Look up the [`OrderKey`] of the tile of `owner` in `O(1)`.
+    #[must_use]
+    pub fn owner_order(&self, owner: OwnerId) -> Option<&OrderKey> {
+        let (b_idx, l_idx) = hash_id(owner.0);
+        let leaf = &self.orders.banks[b_idx].leaves[l_idx];
+        let pos = find_slot(&leaf.slots, |s| s.owner.cmp(&owner)).ok()?;
+        Some(&leaf.slots[pos].order_key)
+    }
+
+    /// Record the [`OrderKey`] of the tile of a created (or re-keyed) `owner`.
+    pub fn put_owner_order(&mut self, owner: OwnerId, order_key: OrderKey) {
+        let (b_idx, l_idx) = hash_id(owner.0);
+        let root = Arc::make_mut(&mut self.orders);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        match find_slot(&leaf.slots, |s| s.owner.cmp(&owner)) {
+            Ok(pos) => leaf.slots[pos].order_key = order_key,
+            Err(ins) => leaf.slots.insert(ins, OrderSlot { owner, order_key }),
+        }
+    }
+
+    /// Drop the [`OrderKey`] of the tile of a removed `owner`.
+    pub fn drop_owner_order(&mut self, owner: OwnerId) {
+        let (b_idx, l_idx) = hash_id(owner.0);
+        if find_slot(&self.orders.banks[b_idx].leaves[l_idx].slots, |s| {
+            s.owner.cmp(&owner)
+        })
+        .is_err()
+        {
+            return;
+        }
+        let root = Arc::make_mut(&mut self.orders);
+        let bank = Arc::make_mut(&mut root.banks[b_idx]);
+        let leaf = Arc::make_mut(&mut bank.leaves[l_idx]);
+        if let Ok(pos) = find_slot(&leaf.slots, |s| s.owner.cmp(&owner)) {
+            leaf.slots.remove(pos);
+        }
+    }
+
     fn host_take(&mut self, host: HostId) -> Option<Vec<DefKey>> {
         let (b_idx, l_idx) = hash_id(host.0);
         find_slot(&self.hosts.banks[b_idx].leaves[l_idx].slots, |s| {
@@ -560,6 +635,14 @@ impl RelationIndex {
             destination: cand.destination.clone(),
             title: cand.title.clone(),
         })
+    }
+
+    /// What `key` names: the destination and title of the winning
+    /// definition of a link reference, and for a footnote that it is
+    /// defined.
+    pub fn winner(&self, key: &DefKey) -> Option<(&str, Option<&str>)> {
+        let (_, found) = self.def_slot(key)?.candidates.first()?;
+        Some((found.destination.as_str(), found.title.as_deref()))
     }
 
     /// Withdraw all reverse dependency edges owned by `host` when `host` is deleted or reparsed.

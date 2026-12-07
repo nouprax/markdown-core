@@ -42,11 +42,11 @@
 //! [flow]: crate::construct::flow
 
 use crate::choice::Starts;
-use crate::construct::parts;
 use crate::construct::parts::space_or_tab::{space_or_tab, space_or_tab_min_max};
-use crate::event::{Kind, Name};
+use crate::construct::raw_lines::{self, RawLeaf};
+use crate::event::{Inline, Kind, Name, Role};
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, Miss, SpanEnds, Tokenizer};
 use crate::util::constant::TAB_SIZE;
 
 /// Bytes a formula can start at.
@@ -69,6 +69,18 @@ pub enum Form {
 }
 
 impl Form {
+    /// What a body of this form scans for, when no construct is a part of
+    /// it and its closer alone ends it: a `$` body ends by what is around
+    /// its closer too, and is read with the text that could hold one.
+    fn closer(self) -> Option<u64> {
+        match self {
+            Form::Dollar => None,
+            Form::Dollars => Some(SpanEnds::DOLLARS),
+            Form::Round => Some(SpanEnds::ROUND),
+            Form::Square => Some(SpanEnds::BRACKET),
+        }
+    }
+
     /// The bracket that closes a backslash form.
     fn bracket(self) -> u8 {
         if self == Form::Round {
@@ -156,7 +168,7 @@ fn dollars(tokenizer: &Tokenizer) -> usize {
     let mut index = events.len();
     while index >= 2
         && events[index - 1].kind == Kind::Exit
-        && events[index - 1].name == Name::Data
+        && events[index - 1].name.role() == Role::Inline(Inline::Data)
         && events[index - 1].point.index == start
         && events[index - 2].kind == Kind::Enter
     {
@@ -182,15 +194,22 @@ fn dollar(tokenizer: &mut Tokenizer) -> State {
     if tokenizer.current == Some(b'$') {
         tokenizer.consume();
         tokenizer.exit(Name::FormulaSequence);
+        tokenizer.opened();
         State::Next(StateName::Formula(Step::Body {
             form: Form::Dollars,
             seen: Seen::default(),
             open: false,
         }))
-    } else if tokenizer.current.is_none() || white(tokenizer.current) {
+    } else if tokenizer.current.is_none() {
+        // The `$` is whole, and what it opens before is to come.
+        tokenizer.opened();
+        tokenizer.exhaust()
+    } else if white(tokenizer.current) {
+        // A `$` opens before what is no whitespace.
         State::Nok
     } else {
         tokenizer.exit(Name::FormulaSequence);
+        tokenizer.opened();
         State::Redo(StateName::Formula(Step::Body {
             form: Form::Dollar,
             seen: Seen::default(),
@@ -228,6 +247,7 @@ fn bracket(tokenizer: &mut Tokenizer) -> State {
     };
     tokenizer.consume();
     tokenizer.exit(Name::FormulaSequence);
+    tokenizer.opened();
     State::Next(StateName::Formula(Step::Body {
         form,
         seen: Seen::default(),
@@ -246,7 +266,7 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     // it starts with a backtick: a body that reaches the end with no closer
     // tells each later one with the same form.
     if seen.size == 0 && tokenizer.scan(key(form, tokenizer.current == Some(b'`'))) {
-        return State::Nok;
+        return stopped(tokenizer, form);
     }
     let special = match tokenizer.current {
         None | Some(b'\n' | b'\\') => true,
@@ -270,8 +290,15 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     }
     match tokenizer.current {
         None => {
-            tokenizer.barren(key(form, seen.tick));
-            State::Nok
+            // The text ended with the formula open: it goes on in the
+            // text after, or waits for a closer.
+            if form.closer().is_some() && tokenizer.share(Name::Formula, LexMode::Formula { form })
+            {
+                tokenizer.exit(Name::Formula);
+                return State::Ok;
+            }
+            tokenizer.barren(key(form, seen.tick), Miss::Exhausted);
+            stopped(tokenizer, form)
         }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
@@ -311,6 +338,41 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
             }
         }
         _ => State::Redo(StateName::Formula(Step::Skip { form, seen })),
+    }
+}
+
+/// The `State::Nok` of a body of `form` that the end of the text stopped.
+fn stopped(tokenizer: &mut Tokenizer, form: Form) -> State {
+    match form.closer() {
+        Some(sort) => tokenizer.exhaust_in(sort),
+        None => tokenizer.exhaust(),
+    }
+}
+
+/// At the start of text that a formula of `form` from the text before
+/// goes on in.
+///
+/// ```markdown
+/// > | b$$ c
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, form: Form) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::Formula);
+    // The body started before: no scan from here tells of another.
+    let seen = Seen {
+        tick: false,
+        size: 2,
+    };
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::Formula(Step::Body {
+            form,
+            seen,
+            open: false,
+        }))
+    } else {
+        State::Redo(StateName::Formula(Step::Line { form, seen }))
     }
 }
 
@@ -470,9 +532,7 @@ fn flow_start(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn flow_open(tokenizer: &mut Tokenizer) -> State {
     let form = fence_form(tokenizer);
-    // Do not form containers.
-    tokenizer.concrete = true;
-    State::Redo(StateName::Formula(Step::FlowLine { form }))
+    raw_lines::open(tokenizer, RawLeaf::Formula(form))
 }
 
 /// The form of the fence that the events end with.
@@ -489,107 +549,6 @@ fn fence_form(tokenizer: &Tokenizer) -> Form {
     } else {
         Form::Square
     }
-}
-
-/// At the end of a line in the block: a line ending that the block goes on
-/// past, or its end.
-///
-/// ```markdown
-/// > | $$
-///       ^
-/// > | a
-///      ^
-///   | $$
-/// ```
-fn flow_line(tokenizer: &mut Tokenizer, form: Form) -> State {
-    match tokenizer.current {
-        None => State::Redo(StateName::Formula(Step::FlowAfter)),
-        Some(b'\n') => {
-            tokenizer.check(
-                State::Next(StateName::Formula(Step::FlowBreak { form })),
-                State::Next(StateName::Formula(Step::FlowAfter)),
-            );
-            State::Redo(StateName::NonLazyContinuation(
-                parts::non_lazy_continuation::Step::Start,
-            ))
-        }
-        _ => {
-            tokenizer.enter(Name::FormulaChunk);
-            State::Redo(StateName::Formula(Step::FlowChunk { form }))
-        }
-    }
-}
-
-/// At a line ending in the block, before a closing fence or a body line.
-///
-/// ```markdown
-/// > | $$
-///       ^
-///   | a
-///   | $$
-/// ```
-fn flow_break(tokenizer: &mut Tokenizer, form: Form) -> State {
-    tokenizer.attempt(
-        State::Next(StateName::Formula(Step::FlowAfter)),
-        State::Next(StateName::Formula(Step::FlowEol { form })),
-    );
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::Formula(Step::FenceStart {
-        form: Some(form),
-        indent: usize::MAX,
-    }))
-}
-
-/// At a line ending, before a body line.
-///
-/// ```markdown
-/// > | $$
-///       ^
-///   | a
-///   | $$
-/// ```
-fn flow_eol(tokenizer: &mut Tokenizer, form: Form) -> State {
-    tokenizer.enter(Name::LineEnding);
-    tokenizer.consume();
-    tokenizer.exit(Name::LineEnding);
-    State::Next(StateName::Formula(Step::FlowLine { form }))
-}
-
-/// In a body line.
-///
-/// ```markdown
-///   | $$
-/// > | a
-///     ^
-///   | $$
-/// ```
-fn flow_chunk(tokenizer: &mut Tokenizer, form: Form) -> State {
-    if matches!(tokenizer.current, None | Some(b'\n')) {
-        tokenizer.exit(Name::FormulaChunk);
-        State::Redo(StateName::Formula(Step::FlowLine { form }))
-    } else {
-        tokenizer.consume();
-        State::Next(StateName::Formula(Step::FlowChunk { form }))
-    }
-}
-
-/// After the block.
-///
-/// ```markdown
-///   | $$
-///   | a
-/// > | $$
-///       ^
-/// ```
-fn flow_after(tokenizer: &mut Tokenizer) -> State {
-    tokenizer.exit(Name::FormulaFlow);
-    // No longer concrete.
-    tokenizer.concrete = false;
-    // Feel free to interrupt.
-    tokenizer.interrupt = false;
-    State::Ok
 }
 
 /// Start of a fence line; `form` is that of the opening fence for a
@@ -696,6 +655,9 @@ fn fence_after(tokenizer: &mut Tokenizer) -> State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume {
+        form: Form,
+    },
     Dollar,
     Slash,
     Bracket,
@@ -724,19 +686,6 @@ pub enum Step {
     Done,
     FlowStart,
     FlowOpen,
-    FlowLine {
-        form: Form,
-    },
-    FlowBreak {
-        form: Form,
-    },
-    FlowEol {
-        form: Form,
-    },
-    FlowChunk {
-        form: Form,
-    },
-    FlowAfter,
     FenceStart {
         form: Option<Form>,
         indent: usize,
@@ -762,6 +711,7 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume { form } => resume(tokenizer, form),
         Step::Dollar => dollar(tokenizer),
         Step::Slash => slash(tokenizer),
         Step::Bracket => bracket(tokenizer),
@@ -773,11 +723,6 @@ pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
         Step::Done => done(tokenizer),
         Step::FlowStart => flow_start(tokenizer),
         Step::FlowOpen => flow_open(tokenizer),
-        Step::FlowLine { form } => flow_line(tokenizer, form),
-        Step::FlowBreak { form } => flow_break(tokenizer, form),
-        Step::FlowEol { form } => flow_eol(tokenizer, form),
-        Step::FlowChunk { form } => flow_chunk(tokenizer, form),
-        Step::FlowAfter => flow_after(tokenizer),
         Step::FenceStart { form, indent } => fence_start(tokenizer, form, indent),
         Step::FenceBefore { form } => fence_before(tokenizer, form),
         Step::FenceSequence { form, size, open } => fence_sequence(tokenizer, form, size, open),

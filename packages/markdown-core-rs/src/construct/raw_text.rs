@@ -91,7 +91,7 @@ use crate::choice::Starts;
 use crate::construct::parts;
 use crate::event::Name;
 use crate::state::{Name as StateName, State};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{LexMode, SpanEnds, Tokenizer};
 
 /// Bytes this construct can start at.
 pub const STARTS: Starts = Starts::Bytes(b"`");
@@ -132,6 +132,53 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
         State::Next(StateName::RawText(Step::SequenceOpen { size: size + 1 }))
     } else {
         tokenizer.exit(Name::CodeTextSequence);
+        tokenizer.opened();
+        State::Redo(StateName::RawText(Step::Between { size }))
+    }
+}
+
+/// At the start of text that code from the text before goes on in.
+///
+/// ```markdown
+/// > | a`
+///     ^
+/// ```
+fn resume(tokenizer: &mut Tokenizer, size: usize) -> State {
+    tokenizer.shares.0 = Some(tokenizer.point.index);
+    tokenizer.enter(Name::CodeText);
+    // Text that was cut in a line goes on in that line.
+    if tokenizer.seams.0 {
+        State::Redo(StateName::RawText(Step::Between { size }))
+    } else {
+        State::Redo(StateName::RawText(Step::Line { size }))
+    }
+}
+
+/// At the start of a line that the code goes on in: the spaces and tabs
+/// that start it are the paragraph's, which strips them (`CommonMark` 4.8),
+/// and none of the code.
+///
+/// ```markdown
+///   | `a
+/// > |   b`
+///     ^
+/// ```
+fn line(tokenizer: &mut Tokenizer, size: usize) -> State {
+    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
+        tokenizer.enter(Name::SpaceOrTab);
+        State::Redo(StateName::RawText(Step::Indent { size }))
+    } else {
+        State::Redo(StateName::RawText(Step::Between { size }))
+    }
+}
+
+/// In the whitespace that starts such a line.
+fn indent(tokenizer: &mut Tokenizer, size: usize) -> State {
+    if matches!(tokenizer.current, Some(b'\t' | b' ')) {
+        tokenizer.consume();
+        State::Next(StateName::RawText(Step::Indent { size }))
+    } else {
+        tokenizer.exit(Name::SpaceOrTab);
         State::Redo(StateName::RawText(Step::Between { size }))
     }
 }
@@ -144,12 +191,21 @@ fn sequence_open(tokenizer: &mut Tokenizer, size: usize) -> State {
 /// ```
 fn between(tokenizer: &mut Tokenizer, size: usize) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        // The text ended with no sequence as long as the opening one: the
+        // code goes on in the text after, or waits for a run of its size.
+        None => {
+            if tokenizer.share(Name::CodeText, LexMode::Code { size }) {
+                tokenizer.exit(Name::CodeText);
+                State::Ok
+            } else {
+                tokenizer.exhaust_in(SpanEnds::ticks(size))
+            }
+        }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();
             tokenizer.exit(Name::LineEnding);
-            State::Next(StateName::RawText(Step::Between { size }))
+            State::Next(StateName::RawText(Step::Line { size }))
         }
         _ => {
             if tokenizer.current == Some(b'`') {
@@ -212,6 +268,9 @@ fn sequence_close(tokenizer: &mut Tokenizer, size: usize, close: usize) -> State
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Start,
+    Resume { size: usize },
+    Line { size: usize },
+    Indent { size: usize },
     SequenceOpen { size: usize },
     Between { size: usize },
     Data { size: usize },
@@ -228,6 +287,9 @@ impl From<Step> for StateName {
 pub fn step(tokenizer: &mut Tokenizer, step: Step) -> State {
     match step {
         Step::Start => start(tokenizer),
+        Step::Resume { size } => resume(tokenizer, size),
+        Step::Line { size } => line(tokenizer, size),
+        Step::Indent { size } => indent(tokenizer, size),
         Step::SequenceOpen { size } => sequence_open(tokenizer, size),
         Step::Between { size } => between(tokenizer, size),
         Step::Data { size } => data(tokenizer, size),

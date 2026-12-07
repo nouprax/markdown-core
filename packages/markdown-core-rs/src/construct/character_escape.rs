@@ -74,6 +74,8 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///       ^
 /// ```
 fn inside(tokenizer: &mut Tokenizer) -> State {
+    // The `\\` is whole: what it escapes is to come.
+    tokenizer.opened();
     match tokenizer.current {
         // ASCII punctuation.
         Some(b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~') => {
@@ -83,7 +85,7 @@ fn inside(tokenizer: &mut Tokenizer) -> State {
             tokenizer.exit(Name::CharacterEscape);
             State::Ok
         }
-        _ => State::Nok,
+        _ => tokenizer.stop(),
     }
 }
 

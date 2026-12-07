@@ -9,8 +9,9 @@ fail() {
     exit 1
 }
 
-# THE PARSER AND SESSION C ABI IS TEN FUNCTIONS. The header every binding links
-# and the Rust exports name the same set; an eleventh is an unreviewed surface.
+# THE PARSER, SESSION AND SNAPSHOT C ABI IS THESE FUNCTIONS. The header every
+# binding links and the Rust exports name the same set; another is an
+# unreviewed surface.
 abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
 abi_source=packages/markdown-core-rs/src/ffi.rs
 declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
@@ -22,12 +23,33 @@ expected=$(printf '%s\n' \
     markdown_core_session_document \
     markdown_core_session_edit \
     markdown_core_session_open \
+    markdown_core_session_open_with_profile \
     markdown_core_session_revision \
+    markdown_core_session_set_profile \
+    markdown_core_session_snapshot \
     markdown_core_session_text \
+    markdown_core_snapshot_close \
+    markdown_core_snapshot_container_bounds \
+    markdown_core_snapshot_document \
+    markdown_core_snapshot_partner_of \
+    markdown_core_snapshot_revision \
+    markdown_core_snapshot_text \
+    markdown_core_snapshot_tile_at \
+    markdown_core_snapshot_tile_count \
+    markdown_core_snapshot_tile_nodes \
+    markdown_core_snapshot_tile_nodes_in \
+    markdown_core_snapshot_tile_of \
+    markdown_core_snapshot_tile_tokens \
+    markdown_core_snapshot_tile_tokens_in \
+    markdown_core_snapshot_unit_at \
     markdown_core_wire_free \
     markdown_core_wire_parse)
 test "$declared" = "$expected" || fail "the C ABI header declares: $(echo $declared)"
 test "$exported" = "$expected" || fail "the Rust parser exports: $(echo $exported)"
+# THE FEATURE LISTS ARE ONE LIST. Rust, Swift, Kotlin and ES are written from
+# docs/specs/features.json; a list that differs from it is stale or edited.
+node scripts/tools/generate-features.mjs --check >/dev/null \
+    || fail "a feature list differs from docs/specs/features.json"
 if grep -n -E 'parse_options|smart_punctuation|strip_html_comments' "$abi_header" "$abi_source"; then
     fail "the C ABI publishes a parse option"
 fi
@@ -41,8 +63,29 @@ if grep -n 'parseOptions' specs/canonical-ast/manifest.json; then
     fail "the canonical manifest still names a parse option"
 fi
 
+# ONLY THE TRANSACTION DRIVER BUILDS A SNAPSHOT'S STATE. `DriverState` is
+# crate-private, its fields are crate-private, and its `_sealed` field is
+# private to `session/driver.rs`, so no reader or binding can assemble one.
+rust_session=packages/markdown-core-rs/src/session
+grep -q '^pub(crate) struct DriverState {$' "$rust_session/driver.rs" \
+    || fail "DriverState is not crate-private"
+grep -q '^    _sealed: (),$' "$rust_session/driver.rs" \
+    || fail "DriverState has no field private to the driver"
+if sed -n '/^pub(crate) struct DriverState {$/,/^}$/p' "$rust_session/driver.rs" | grep -n -E '^    pub [a-z_]+:'; then
+    fail "DriverState has a public field"
+fi
+if grep -R -n -E 'DriverState \{' packages/markdown-core-rs/src | grep -v "^$rust_session/driver.rs:"; then
+    fail "DriverState is constructed outside the transaction driver"
+fi
+if grep -R -n -E 'fn [a-z_]+\([^)]*\) -> (Self|DriverState)' "$rust_session/driver.rs" | grep -E 'pub fn'; then
+    fail "DriverState has a public constructor"
+fi
+
 # These are API identifier checks, not prose checks.
-retired_surface_terms='render|feed|stream|snapshot|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Token|Trivia|Recovery|Walker|WalkEvent'
+# A held revision (`Snapshot`) and the tokens of a tile (`Token`) are the
+# editor surface of docs/architecture/editor-integration.md, not the retired
+# streaming API of those names.
+retired_surface_terms='render|feed|stream|delta|diagnostic|concrete|Concrete|CST|ConcreteSyntax|Trivia|Recovery|Walker|WalkEvent'
 # Mutation verbs end at an identifier or camel/snake-case word boundary;
 # AST Markup nodes remain strictly immutable, while Edit value factories live in Session.
 mutation_surface_terms='set[A-Z]|(insert|append|prepend|replace|unlink|edit)([A-Z_]|\b)'
@@ -246,7 +289,7 @@ const runtimeExports = [
         match[1].split(",").map((name) => name.trim())
     )
 ].sort();
-const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "Session", "markupEquals", "walk"].sort();
+const expectedRuntime = ["Attributes", "Document", "MarkdownCoreError", "MarkupDumper", "Profile", "Session", "Snapshot", "markupEquals", "walk"].sort();
 if (runtimeExports.join("\n") !== expectedRuntime.join("\n")) {
     throw new Error(`Unexpected ES runtime exports: ${runtimeExports.join(", ")}`);
 }
