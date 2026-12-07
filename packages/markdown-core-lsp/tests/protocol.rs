@@ -277,3 +277,80 @@ fn an_unresolved_reference_is_reported_whatever_parts_it_spans() {
     );
     assert!(hover.is_null(), "nothing defines it: {hover}");
 }
+
+#[test]
+fn a_network_path_link_keeps_its_authority() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[x](//example.com/a/../b?q=c/../d)\n");
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(links[0]["target"], "file://example.com/b?q=c/../d");
+}
+
+#[test]
+fn a_link_longer_than_a_part_is_one_usage_and_one_link() {
+    let text = format!("[{}][site]\n\n[site]: ./file.md\n", "word ".repeat(500));
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let parts = {
+        let document = client.server.document(URI).expect("open");
+        let owner = document.snapshot().tile_owner_at(0).expect("a tile");
+        document.ledger.parts(owner, &All).len()
+    };
+    assert!(parts > 1, "the link spans parts");
+    let definition = text.rfind("[site]").expect("a definition");
+    let usages = client.result(
+        "textDocument/references",
+        json!({
+            "textDocument": client.doc(),
+            "position": client.position(definition + 2),
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    let end = u64::try_from(text.find('\n').expect("a line")).expect("short");
+    let ranges: Vec<(u64, u64)> = usages
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| {
+            (
+                each["range"]["start"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+                each["range"]["end"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+            )
+        })
+        .collect();
+    assert_eq!(ranges, [(0, end)]);
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(links.as_array().expect("a list").len(), 1, "{links}");
+    assert_eq!(links[0]["range"]["end"]["character"], end);
+}
+
+#[test]
+fn shortcuts_are_not_references_and_adjacent_pairs_are() {
+    let text = format!("{}\n\n[a][b] [c][] [d][e][f]\n", "[a] ".repeat(400));
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let lines: Vec<u64> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|each| each["code"] == "unresolved-reference")
+        .map(|each| {
+            each["range"]["start"]["character"]
+                .as_u64()
+                .expect("a character")
+        })
+        .collect();
+    // `[a][b]`, `[c][]` and `[d][e]`; `[f]` is a shortcut.
+    assert_eq!(lines, [0, 7, 13]);
+}

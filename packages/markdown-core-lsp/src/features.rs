@@ -4,7 +4,7 @@
 
 use crate::document::Document;
 use crate::facts::{
-    destination_text, references as paired, Bracket, FlagCode, Reference, SemanticToken,
+    destination_text, references as paired, whole, Bracket, FlagCode, Reference, SemanticToken,
 };
 use crate::ledger::{All, Index, Meets, With};
 use crate::position::{line_end, to_position, to_range, Position};
@@ -422,6 +422,20 @@ fn target(uri: &str, destination: &str) -> Option<String> {
     }
     // Where the path of `uri` starts: after its scheme and authority.
     let scheme_end = uri.find("://").map_or(0, |at| at + 3);
+    if let Some(network) = destination.strip_prefix("//") {
+        // A network-path reference names its own authority: only the
+        // scheme of `uri` is kept, and only its path has dot segments.
+        let scheme = &uri[..scheme_end.saturating_sub(2)];
+        let path_at = network.find(['/', '?', '#']).unwrap_or(network.len());
+        let (authority, rest) = network.split_at(path_at);
+        let (path, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+        let path = if path.is_empty() {
+            String::new()
+        } else {
+            without_dots(path)
+        };
+        return Some(format!("{scheme}//{authority}{path}{tail}"));
+    }
     let path_start = uri[scheme_end..]
         .find('/')
         .map_or(uri.len(), |at| scheme_end + at);
@@ -460,13 +474,13 @@ fn resolved(
 pub fn links(document: &Document, uri: &str, unit: Unit) -> Vec<Value> {
     let snapshot = document.snapshot();
     let text = snapshot.source_text();
-    each(document, Index::Links, |facts| &facts.links)
+    whole(each(document, Index::Links, |facts| &facts.links))
         .into_iter()
-        .filter_map(|(base, link)| {
+        .filter_map(|(bounds, link)| {
             let (url, title) = resolved(snapshot, &link.destination, link.title.as_ref())?;
             let target = target(uri, &url)?;
             let mut value = json!({
-                "range": range(text, Bounds::new(base + link.start, base + link.end), unit),
+                "range": range(text, bounds, unit),
                 "target": target,
             });
             if let Some(title) = title {
@@ -655,14 +669,15 @@ pub fn references(
             out.push(json!({ "uri": uri, "range": range(text, bounds, unit) }));
         }
     }
-    let mut found: Vec<Bounds> = each(document, Index::Labels, |facts| &facts.labels)
+    // A link longer than a part is read as a share in each: one usage.
+    let mut found: Vec<Bounds> = whole(each(document, Index::Labels, |facts| &facts.labels))
         .into_iter()
         .filter(|(_, label)| {
             snapshot
                 .resolve_reference(&label.label)
                 .is_some_and(|resolved| resolved.owner == target)
         })
-        .map(|(base, label)| Bounds::new(base + label.start, base + label.end))
+        .map(|(bounds, _)| bounds)
         .collect();
     // An unresolved reference resolves to nothing, unless the label of one
     // is defined since the tile was read; `resolve_reference` tells.

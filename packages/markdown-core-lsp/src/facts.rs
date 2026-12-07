@@ -196,6 +196,9 @@ pub struct HeadingFact {
 pub struct LinkFact {
     pub start: usize,
     pub end: usize,
+    /// The part holds the rest of a link that an earlier part starts: the
+    /// link is longer than a part, and the two are one ([`whole`]).
+    pub continued: bool,
     pub destination: Destination,
     pub title: Option<String>,
 }
@@ -203,10 +206,69 @@ pub struct LinkFact {
 /// A reference link (full, collapsed or shortcut) and its label.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LabelFact {
-    /// The whole link, from its first bracket to its last.
+    /// The whole link, from its first bracket to its last, or the share of
+    /// it in this part.
     pub start: usize,
     pub end: usize,
     pub label: String,
+    /// As [`LinkFact::continued`].
+    pub continued: bool,
+}
+
+/// What a link fact is, to tell the shares of one link from two links.
+pub trait Share {
+    fn bounds(&self) -> (usize, usize);
+    fn continued(&self) -> bool;
+    /// The share `other`, which follows this one, is of the same link.
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl Share for LinkFact {
+    fn bounds(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn continued(&self) -> bool {
+        self.continued
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.destination == other.destination
+    }
+}
+
+impl Share for LabelFact {
+    fn bounds(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn continued(&self) -> bool {
+        self.continued
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.label == other.label
+    }
+}
+
+/// The links of `shares` (in source order, each with the absolute start of
+/// its part) as wholes, in absolute bytes: a share that continues a link
+/// joins the share before it that ends where it starts and names the same
+/// target. A link longer than a part is read as a share in each part.
+pub fn whole<T: Share>(shares: Vec<(usize, &T)>) -> Vec<(Bounds, &T)> {
+    let mut out: Vec<(Bounds, &T)> = Vec::with_capacity(shares.len());
+    for (base, share) in shares {
+        let (start, end) = share.bounds();
+        let bounds = Bounds::new(base + start, base + end);
+        if share.continued() {
+            if let Some(earlier) = out
+                .iter_mut()
+                .rev()
+                .find(|(was, fact)| was.end == bounds.start && fact.same(share))
+            {
+                earlier.0.end = bounds.end;
+                continue;
+            }
+        }
+        out.push((bounds, share));
+    }
+    out
 }
 
 /// A link reference definition.
@@ -279,11 +341,9 @@ pub fn references(brackets: impl IntoIterator<Item = Bracket>) -> Vec<Reference>
             continue;
         }
         let (first, close) = pairs[at];
-        let Some(next) = pairs[at + 1..]
-            .iter()
-            .position(|(second, _)| second.start == close.end)
-            .map(|offset| at + 1 + offset)
-        else {
+        // Openers are sorted and start apart: the one right after `close`
+        // is found by its start.
+        let Ok(next) = pairs.binary_search_by_key(&close.end, |(second, _)| second.start) else {
             continue;
         };
         used[next] = true;
@@ -397,16 +457,27 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
             Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. }
                 if !matches!(dest, Destination::Cross { .. }) =>
             {
+                // A link starts with its opening bracket; a share of one
+                // that starts with anything else goes on from a part before.
+                let continued = node.span.start == base
+                    && !tokens
+                        .iter()
+                        .find(|token| token.bounds.start == node.span.start)
+                        .is_some_and(|token| {
+                            matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
+                        });
                 if let Destination::Reference(label) = dest {
                     facts.labels.push(LabelFact {
                         start,
                         end,
                         label: label.clone(),
+                        continued,
                     });
                 }
                 facts.links.push(LinkFact {
                     start,
                     end,
+                    continued,
                     destination: dest.clone(),
                     title: title.clone(),
                 });

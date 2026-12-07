@@ -161,8 +161,13 @@ An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
 may span parts: its text can be longer than a part. So a part keeps its
 `Unresolved` brackets alone, and a request pairs the brackets of a tile when
 it comes (`facts::references`): the brackets of a tile nest, so a stack pairs
-them, and a pair followed at once by another is a reference. What is
-reported does not depend on where the tile is cut.
+them, and a pair followed at once by another is a reference. The pairs are
+sorted by opener, so the pair right after a closer is found by binary search:
+pairing is `O(b log b)` for `b` brackets. A link longer than a part is read as
+a share in each part; a share that does not start with the link's opening
+bracket is marked `continued`, and `facts::whole` joins it to the share before
+it, so document links and references count one link once. What is reported
+does not depend on where the tile is cut.
 
 The ledger keeps one index per document-wide projection: the set of owners
 whose facts hold flags, brackets, headings, links, labels, definitions or
