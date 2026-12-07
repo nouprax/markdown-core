@@ -365,3 +365,14 @@ fn a_query_only_link_targets_the_document() {
     );
     assert_eq!(links[0]["target"], "file:///notes/doc.md?view=raw");
 }
+
+#[test]
+fn a_heading_is_named_by_the_text_it_shows() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("# [Home](https://example.com \"T\") and ![alt](i.png) [r][d]\n\n[d]: /u\n");
+    let symbols = client.result(
+        "textDocument/documentSymbol",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(symbols[0]["name"], "Home and alt r");
+}

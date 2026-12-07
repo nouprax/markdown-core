@@ -438,6 +438,9 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
 
     // Frames of the nodes, by pre-order ordinal.
     let mut frames: Vec<Frame> = Vec::new();
+    // Nodes whose own content is a field, not text: the destination, title
+    // or label of a link or an embed (its text is in its children).
+    let mut fields: Vec<bool> = Vec::new();
     let mut stack: Vec<(&Node, Frame)> = nodes.nodes.iter().rev().map(|n| (n, frame)).collect();
     while let Some((node, outer)) = stack.pop() {
         let ordinal = u32::try_from(frames.len()).expect("more nodes than u32");
@@ -495,6 +498,7 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
             _ => {}
         }
         frames.push(own);
+        fields.push(matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. }));
         for child in node.owned().into_iter().rev() {
             stack.push((child, own));
         }
@@ -511,7 +515,9 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
         match token.class {
             Class::Space => continue,
             Class::Content => {
-                if let Some(index) = at.heading {
+                let field =
+                    matches!(token.owner, TokenOwner::Node(ordinal) if fields[ordinal as usize]);
+                if let Some(index) = at.heading.filter(|_| !field) {
                     facts.headings[index]
                         .text
                         .push_str(&snapshot.slice(token.bounds));
