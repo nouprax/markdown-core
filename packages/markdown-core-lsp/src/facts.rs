@@ -6,7 +6,7 @@
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -330,8 +330,8 @@ pub struct Reference {
 /// tile nest, so a stack pairs them; a pair followed at once by another is a
 /// reference, labelled by the second pair or, when that is empty, by the
 /// first, when `definable` says that label could be defined and the text
-/// of the first pair holds no link (`links_from`, absolute) unless `image`
-/// says its bracket opens an image; a second pair that opens an image is
+/// of the first pair holds no link (`links_from`, absolute, or a reference
+/// formed inside it first) unless `image` says its bracket opens an image; a second pair that opens an image is
 /// no label. A pair whose
 /// label could not is left free to open a reference of its own
 /// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
@@ -354,19 +354,26 @@ pub fn references(
     pairs.sort_unstable_by_key(|(first, _)| first.start);
     let mut out = Vec::new();
     let mut used = vec![false; pairs.len()];
-    for at in 0..pairs.len() {
+    // A pair is read when its closing bracket is met, so an inner reference
+    // is formed before the pair around it, and the links it forms count as
+    // links in that pair's text.
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    order.sort_unstable_by_key(|&at| pairs[at].1.start);
+    let mut formed = BTreeSet::new();
+    for at in order {
         if used[at] {
             continue;
         }
         let (first, close) = pairs[at];
+        let opens_image = image(first.start);
         // Text that holds a link is no link text (`links_from` is sorted);
         // the description of an image may hold one.
         let after = links_from.partition_point(|&from| from < first.end);
-        if links_from
+        let holds_link = links_from
             .get(after)
             .is_some_and(|&from| from < close.start)
-            && !image(first.start)
-        {
+            || formed.range(first.end..close.start).next().is_some();
+        if holds_link && !opens_image {
             continue;
         }
         // Openers are sorted and start apart: the one right after `close`
@@ -389,11 +396,15 @@ pub fn references(
             continue;
         }
         used[next] = true;
+        if !opens_image {
+            formed.insert(first.start);
+        }
         out.push(Reference {
             whole: Bounds::new(first.start, last.end),
             label,
         });
     }
+    out.sort_unstable_by_key(|reference| reference.whole.start);
     out
 }
 

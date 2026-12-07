@@ -376,6 +376,30 @@ fn an_image_after_a_pair_is_no_label_of_a_reference() {
 }
 
 #[test]
+fn a_reference_around_a_reference_is_no_reference() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[[a][b]][b] ![[a][b]][c]\n");
+    let ranges: Vec<(u64, u64)> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|each| each["code"] == "unresolved-reference")
+        .map(|each| {
+            let at = |end: &str| {
+                each["range"][end]["character"]
+                    .as_u64()
+                    .expect("a character")
+            };
+            (at("start"), at("end"))
+        })
+        .collect();
+    // The inner `[a][b]` is formed first, so the brackets around it are no
+    // link text; an image description may hold it.
+    assert_eq!(ranges, [(1, 7), (12, 24), (14, 20)]);
+}
+
+#[test]
 fn a_query_only_link_targets_the_document() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](?view=raw)\n");
