@@ -447,6 +447,9 @@ fn target(uri: &str, destination: &str) -> Option<String> {
         destination.split_at(destination.find(['?', '#']).unwrap_or(destination.len()));
     let joined = if relative.starts_with('/') {
         relative.to_owned()
+    } else if relative.is_empty() {
+        // Only a query: the document itself (RFC 3986 §5.2.2).
+        path.to_owned()
     } else {
         format!("{}{relative}", &path[..=path.rfind('/')?])
     };

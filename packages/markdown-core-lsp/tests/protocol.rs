@@ -354,3 +354,14 @@ fn shortcuts_are_not_references_and_adjacent_pairs_are() {
     // `[a][b]`, `[c][]` and `[d][e]`; `[f]` is a shortcut.
     assert_eq!(lines, [0, 7, 13]);
 }
+
+#[test]
+fn a_query_only_link_targets_the_document() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[x](?view=raw)\n");
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(links[0]["target"], "file:///notes/doc.md?view=raw");
+}
