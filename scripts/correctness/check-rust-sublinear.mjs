@@ -8,7 +8,10 @@
 //
 // A shape of one long line (`long-line`) is edited at 16 places from its
 // start to its end, a transaction each, and read a part at a time: where a
-// line is cut turns on what is in it, so one place tells too little.
+// line is cut turns on what is in it, so one place tells too little. Its
+// parts are read at four times its base size and at sixteen times: a read
+// walks the tree of its pieces, which is a level deeper at four times the
+// size, and from two levels to three that level alone is half as much again.
 //
 // A shape the example lists as `listed` is one whose edit changes a field of
 // a container (a list turns loose, a table's columns change): the diff lists

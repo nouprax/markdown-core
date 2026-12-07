@@ -78,6 +78,9 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     black_box(sum)
 }
 
+/// How much times its base size a shape of one long line is read at.
+const READ_SPANS: usize = 4;
+
 /// Text-layer shapes: base sizes in bytes.
 const TEXT_CASES: &[(&str, usize)] = &[
     ("text-64k", 64 << 10),
@@ -147,19 +150,28 @@ fn main() {
                     }
                 };
                 println!("{name} {size}{}", sort(name));
+                // A line is read a part at a time by walks of the tree of
+                // its pieces, which is a level deeper at four times the
+                // size: where the line is longer, a level more is a
+                // lesser part of the walk, and a linear part a greater.
+                let read = if LINES.contains(name) {
+                    READ_SPANS * size
+                } else {
+                    *size
+                };
                 if SPREAD.contains(name) {
                     for kind in ["write", "flip"] {
                         let each = format!("{kind}:{name}");
                         println!("{each} {size}{}", sort(&each));
                     }
-                    println!("read:{name} {size}");
+                    println!("read:{name} {read}");
                 } else if !FIXED.contains(name) {
                     for place in ["start", "end"] {
                         let each = format!("{name}@{place}");
                         println!("{each} {size}{}", sort(&each));
                     }
                     println!("write:{name} {size}{}", sort(name));
-                    println!("read:{name} {size}");
+                    println!("read:{name} {read}");
                 }
             }
             println!("{} {}", BATCH.0, BATCH.1);
