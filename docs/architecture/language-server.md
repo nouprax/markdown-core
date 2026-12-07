@@ -164,7 +164,11 @@ it comes (`facts::references`): the brackets of a tile nest, so a stack pairs
 them, and a pair followed at once by another is a reference when its label could be
 defined (not blank, at most 999 characters, no unescaped bracket). The pairs are
 sorted by opener, so the pair right after a closer is found by binary search:
-pairing is `O(b log b)` for `b` brackets. A link longer than a part is read as
+pairing is `O(b log b)` for `b` brackets. A reference can also span lines,
+and a paragraph is a tile a line: since `Unresolved` brackets are balanced,
+the tiles before are read while closing brackets lack openers and the tiles
+after while opening brackets lack closers, so a request reads as far as the
+bracket text spans and no farther. A link longer than a part is read as
 a share in each part; a share that does not start with the link's opening
 bracket is marked `continued`, and `facts::whole` joins it to the share before
 it, so document links and references count one link once. What is reported

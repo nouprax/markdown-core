@@ -624,18 +624,25 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
             )
         })
     });
-    let open = unresolved_in(document, owner, base)
+    let open = unresolved_in(document, tile)
+        .0
         .into_iter()
         .map(|found| (found.whole, snapshot.slice(found.label)));
     around(linked.chain(open), byte)
 }
 
-/// The unresolved references of the tile of `owner`, which starts at
-/// `base`: its brackets paired, which may be in several parts.
-fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Reference> {
+/// The brackets and link starts of tile `tile`, in absolute bytes, and
+/// how many of its closing brackets find no opener in it and how many of its
+/// opening brackets no closer.
+fn brackets_of(document: &Document, tile: usize) -> (Vec<Bracket>, Vec<usize>, (usize, usize)) {
     let snapshot = document.snapshot();
+    let (Some(bounds), Some(owner)) = (snapshot.tile_bounds_at(tile), snapshot.tile_owner_at(tile))
+    else {
+        return (Vec::new(), Vec::new(), (0, 0));
+    };
+    let base = bounds.start;
     let parts = document.ledger.parts(owner, &With(Index::Brackets));
-    let links_from: Vec<usize> = parts
+    let links_from = parts
         .iter()
         .flat_map(|(at, part)| {
             part.facts
@@ -644,18 +651,63 @@ fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Refere
                 .map(move |from| base + at + from)
         })
         .collect();
-    paired(
-        parts.iter().flat_map(|(at, part)| {
+    let brackets: Vec<Bracket> = parts
+        .iter()
+        .flat_map(|(at, part)| {
             part.facts.brackets.iter().map(move |bracket| Bracket {
                 start: base + at + bracket.start,
                 end: base + at + bracket.end,
                 open: bracket.open,
             })
-        }),
+        })
+        .collect();
+    let (mut closes, mut opens) = (0, 0);
+    for bracket in &brackets {
+        if bracket.open {
+            opens += 1;
+        } else if opens > 0 {
+            opens -= 1;
+        } else {
+            closes += 1;
+        }
+    }
+    (brackets, links_from, (closes, opens))
+}
+
+/// The unresolved references whose brackets are in tile `tile`, and the
+/// last tile they reach. Brackets the parser marks `Unresolved` are
+/// balanced, but a reference can span lines, and a paragraph is a tile a
+/// line: tiles before are read while closing brackets lack openers, and
+/// tiles after while opening brackets lack closers. That reads as far as
+/// the bracket text spans, no farther.
+fn unresolved_in(document: &Document, tile: usize) -> (Vec<Reference>, usize) {
+    let snapshot = document.snapshot();
+    let (mut brackets, mut links_from, (mut closes, mut opens)) = brackets_of(document, tile);
+    let (mut first, mut last) = (tile, tile);
+    while closes > 0 && first > 0 {
+        first -= 1;
+        let (before, links, (c, o)) = brackets_of(document, first);
+        brackets.splice(0..0, before);
+        links_from.splice(0..0, links);
+        let met = o.min(closes);
+        closes = closes - met + c;
+        opens += o - met;
+    }
+    while opens > 0 && last + 1 < snapshot.tile_count() {
+        last += 1;
+        let (after, links, (c, o)) = brackets_of(document, last);
+        brackets.extend(after);
+        links_from.extend(links);
+        // Closers past what is open met openers of their own line.
+        opens = opens - c.min(opens) + o;
+    }
+    let found = paired(
+        brackets,
         &links_from,
         |at| image_at(snapshot, at),
         |label| label_like(snapshot, label),
-    )
+    );
+    (found, last)
 }
 
 /// Whether the opening bracket at `at` opens an image: the delimiter of an
@@ -693,13 +745,21 @@ fn label_like(snapshot: &Snapshot, label: Bounds) -> bool {
     !blank
 }
 
-/// Every unresolved reference of the document, in source order.
+/// Every unresolved reference of the document, in source order. A tile
+/// that the references of a tile before reached was read with them.
 fn unresolved(document: &Document) -> Vec<Reference> {
     let snapshot = document.snapshot();
-    ordered(snapshot, document.ledger.owners(Index::Brackets))
-        .into_iter()
-        .flat_map(|(_, base, owner)| unresolved_in(document, owner, base))
-        .collect()
+    let mut out = Vec::new();
+    let mut next = 0;
+    for (tile, _, _) in ordered(snapshot, document.ledger.owners(Index::Brackets)) {
+        if tile < next {
+            continue;
+        }
+        let (found, last) = unresolved_in(document, tile);
+        out.extend(found);
+        next = last + 1;
+    }
+    out
 }
 
 /// The definition that `target` names, with its absolute bounds: a tile

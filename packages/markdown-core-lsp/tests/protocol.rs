@@ -414,6 +414,29 @@ fn a_reference_image_in_a_reference_link_is_found_inside_a_long_text() {
 }
 
 #[test]
+fn a_reference_whose_brackets_span_lines_is_reported_once() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[hello][mis\nsing]\n\n[one\ntwo\nthree][x] [y]\n");
+    let ranges: Vec<(u64, u64, u64, u64)> = client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|each| each["code"] == "unresolved-reference")
+        .map(|each| {
+            let at = |end: &str, field: &str| each["range"][end][field].as_u64().expect("a number");
+            (
+                at("start", "line"),
+                at("start", "character"),
+                at("end", "line"),
+                at("end", "character"),
+            )
+        })
+        .collect();
+    assert_eq!(ranges, [(0, 0, 1, 5), (3, 0, 5, 9)]);
+}
+
+#[test]
 fn a_query_only_link_targets_the_document() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](?view=raw)\n");
