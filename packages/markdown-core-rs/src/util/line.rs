@@ -16,21 +16,49 @@ pub enum Line {
     /// tabs alone after it: a tab before it is as wide as four spaces
     /// are, where a line starts.
     Fence,
+    /// A line that ends as a `%%` fence does, after what containers put
+    /// before one alone: `>`, spaces and tabs. Each line that is a `%%`
+    /// fence in some containers is such a line, so the lines that are
+    /// none are passed where a fence is looked for in containers.
+    TailFence,
 }
 
 impl Line {
-    /// How much columns of spaces may be before the line at most.
+    /// How much columns of spaces may be before the line at most, after
+    /// its containers.
     pub fn lead(self) -> usize {
         match self {
             Line::Rule => 0,
-            Line::Fence => 3,
+            Line::Fence | Line::TailFence => 3,
+        }
+    }
+
+    /// The line that each line which is this one in some containers is,
+    /// as the text alone tells: none when the text tells of no such
+    /// line.
+    pub fn within(self) -> Option<Line> {
+        match self {
+            Line::Fence | Line::TailFence => Some(Line::TailFence),
+            Line::Rule => None,
+        }
+    }
+
+    /// The place where a line that is this one starts, and the place
+    /// where it ends.
+    fn places(self) -> (u64, u64) {
+        match self {
+            Line::Rule => (START, RULE),
+            Line::Fence => (START, FENCE),
+            Line::TailFence => (LEAD, TAIL),
         }
     }
 }
 
 /// The places of a line: at its start, after one to three spaces (`1..=3`),
 /// after one `%`, in a `%%` fence, after one or two `-` (`6..=7`), in a
-/// `---` line, and where the line is none that is told of.
+/// `---` line, and where the line is none that is told of. Then those of
+/// a line in containers: in what they put before it, after one `%`, in a
+/// `%%` fence, and where the line ends as none.
 const START: u64 = 0;
 const SPACES: u64 = 3;
 const MARK: u64 = 4;
@@ -38,8 +66,12 @@ const FENCE: u64 = 5;
 const DASH: u64 = 6;
 const RULE: u64 = 8;
 const DEAD: u64 = 9;
+const LEAD: u64 = 10;
+const ONE: u64 = 11;
+const TAIL: u64 = 12;
+const NONE: u64 = 13;
 /// How much places a line has.
-const PLACES: u64 = 10;
+const PLACES: u64 = 14;
 
 /// The place after `byte` at `place`.
 fn turn(place: u64, byte: u8) -> u64 {
@@ -48,6 +80,10 @@ fn turn(place: u64, byte: u8) -> u64 {
         (START..=SPACES, b'%') => MARK,
         (MARK, b'%') | (FENCE, b'\t' | b' ') => FENCE,
         (START, b'-') => DASH,
+        (LEAD, b'>' | b'\t' | b' ') => LEAD,
+        (LEAD, b'%') => ONE,
+        (ONE, b'%') | (TAIL, b'\t' | b' ') => TAIL,
+        (LEAD..=NONE, _) => NONE,
         _ => DEAD,
     }
 }
@@ -58,7 +94,8 @@ const fn turns_of(dead: bool) -> u64 {
     let mut turns = 0;
     let mut place = 0;
     while place < PLACES {
-        turns |= (if dead { DEAD } else { place }) << (4 * place);
+        let end = if place < LEAD { DEAD } else { NONE };
+        turns |= (if dead { end } else { place }) << (4 * place);
         place += 1;
     }
     turns
@@ -113,10 +150,7 @@ impl LineScan {
     /// Whether the stretch, from the start of a line to its end, is the
     /// line `line`.
     pub fn is(self, line: Line) -> bool {
-        (self.turns & 15)
-            == match line {
-                Line::Rule => RULE,
-                Line::Fence => FENCE,
-            }
+        let (from, to) = line.places();
+        (self.turns >> (4 * from)) & 15 == to
     }
 }

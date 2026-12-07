@@ -48,6 +48,7 @@ use crate::construct::{
 };
 use crate::event::{Name, Point};
 use crate::parser::ParseState;
+use crate::session::tree::Prior;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{Ask, ContainerState, FlowState, Tokenizer};
 use crate::util::constant::TAB_SIZE;
@@ -250,7 +251,11 @@ fn closes(tokenizer: &mut Tokenizer, line: Line) -> bool {
 /// in no such containers, or the text ends with none.
 ///
 /// In no container each line goes on, so the text tells where the first
-/// such line is, far from here, with no line between read.
+/// such line is, far from here, with no line between read. In containers,
+/// the tiles of a parse before tell how far the lines go on in them
+/// ([`Prior::holds`][crate::session::tree::Prior::holds]), and the text
+/// which of those could be the line ([`Line::within`]): no other is read.
+/// Where no tile tells of a line, that line is read.
 pub fn closes_at(
     text: &ParseState,
     point: &Point,
@@ -281,20 +286,63 @@ pub fn closes_at(
             None => (false, len, len),
         };
     }
-    let mut point = point.clone();
-    while point.index < len {
-        let next = text.line_after(text.line_end(point.index)).min(len);
-        match LineSort::of(text, &point, stack, line) {
-            LineSort::Closes => return (true, point.index, next),
-            LineSort::Ends => return (false, point.index, next),
-            LineSort::Holds => {}
-        }
-        point = Point {
-            line: point.line + 1,
-            column: 1,
-            index: next,
-            vs: 0,
+    let found = closes_in(text, point, (stack, line), text.prior);
+    debug_assert_eq!(
+        found,
+        closes_in(text, point, (stack, line), None),
+        "expected what each line tells"
+    );
+    found
+}
+
+/// What [`closes_at`] tells in the containers `stack`, with the tiles
+/// `prior` of a parse before, or by each line where there are none.
+fn closes_in(
+    text: &ParseState,
+    point: &Point,
+    (stack, line): (&[ContainerState], Line),
+    prior: Option<Prior>,
+) -> (bool, usize, usize) {
+    let len = text.end();
+    let sort = |at: usize| {
+        let start = Point {
+            index: at,
+            ..point.clone()
         };
+        let next = text.line_after(text.line_end(at)).min(len);
+        (LineSort::of(text, &start, stack, line), next)
+    };
+    let mut at = point.index;
+    while at < len {
+        // The lines that tiles of a parse before tell to go on in the
+        // containers end none: of those, the ones that the text tells
+        // to be the line in some containers are read alone.
+        let held = prior
+            .zip(text.store)
+            .and_then(|(prior, (_, base))| Some(prior.holds(base + at, stack)? - base));
+        let (end, within) = match held {
+            // A tile that starts in a line tells of the lines after it.
+            Some(end) if end < len && text.line_back(end) < end => {
+                (text.line_after(text.line_end(end)).min(len), line.within())
+            }
+            Some(end) => (end.min(len), line.within()),
+            None => (text.line_after(text.line_end(at)).min(len), None),
+        };
+        while at < end {
+            let from = match within {
+                Some(tail) => text.line_from(at, tail).filter(|from| *from < end),
+                None => Some(at),
+            };
+            let Some(from) = from else {
+                break;
+            };
+            match sort(from) {
+                (LineSort::Closes, next) => return (true, from, next),
+                (LineSort::Ends, next) => return (false, from, next),
+                (LineSort::Holds, next) => at = next,
+            }
+        }
+        at = end;
     }
     (false, len, len)
 }

@@ -18,7 +18,9 @@ use crate::session::sum::{SumTree, TreeItem, TreeStats, Visit, Walk};
 use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
 use crate::to_ast::raw_held;
-use crate::tokenizer::{Ask, Brackets, Container, FlowState, LexMode, LinePos, RowSort, SpanEnds};
+use crate::tokenizer::{
+    Ask, Brackets, Container, ContainerState, FlowState, LexMode, LinePos, RowSort, SpanEnds,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -485,6 +487,11 @@ pub struct TileRecord {
     pub pre_cut_containers: Arc<[ContainerFrame]>,
     /// Number of `entry_state.containers` that survived unbroken through this entire tile.
     pub kept_depth: usize,
+    /// How many of them each line that starts in the tile goes on in, with
+    /// what each puts before a line: a lax line goes on in less than it
+    /// leaves open, and a line that is the closing fence of one in none
+    /// from that one on.
+    pub held_depth: usize,
     /// True if this tile ended on a blank continuation line.
     pub ended_with_blank: bool,
     /// Quote marker count on the final physical line if that line held only spaces/tabs/`>`.
@@ -1319,6 +1326,13 @@ impl TileStats {
             Some(rec.kept_depth + usize::from(rec.entry_state.in_row() && rec.exit_state.in_row())),
             "the items of a tile close what the tile closes"
         );
+        // The least depth that a line of the tile holds, and what the
+        // tile leaves open from there.
+        let held = rec.held_depth.min(rec.kept_depth);
+        stats.firm = Balance {
+            closes: u32::try_from(entry - held).unwrap_or(u32::MAX),
+            opens: u32::try_from(stats.balance.exit_from(entry) - held).unwrap_or(u32::MAX),
+        };
         // What the tile comes to where it starts in text, and where it
         // starts in raw text: lines that the raw text holds as written
         // have the tokens of it, and read as no text.
@@ -1649,6 +1663,36 @@ impl TileTree {
             .fold(TileStats::level(), |all, piece| all.combine(piece))
             .balance
             .exit_from(entry)
+    }
+
+    /// The first tile from the tile `from` on that holds a line which
+    /// goes on in less containers than are open where the tile `from`
+    /// starts, less `slack`, as the tiles tell ([`TileStats::firm`]): the
+    /// count of the tiles when none does. A stretch of tiles with no such
+    /// line is passed whole: `O(log B)`.
+    pub(crate) fn firm_ahead(&self, from: usize, slack: u32) -> usize {
+        let mut firm = Balance::default();
+        let mut stop = self.piece_count();
+        self.tree.walk(from, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                let next = firm.combine(stats.firm);
+                if next.closes > slack {
+                    return Walk::Open;
+                }
+                firm = next;
+                Walk::Pass
+            }
+            Visit::Item { item, index, .. } => {
+                let next = firm.combine(item.cached_stats.firm);
+                if next.closes > slack {
+                    stop = index;
+                    return Walk::Stop;
+                }
+                firm = next;
+                Walk::Pass
+            }
+        });
+        stop
     }
 
     /// The longest stretch of items from the item at `from` on whose
@@ -2879,4 +2923,60 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     rec.leaves_in(0, veil, &mut Units::default(), &mut list);
     mark.leaves(&list);
     mark.0
+}
+
+/// The tiles of a parse before of a text that ends as the text does now,
+/// which tell of its lines still: what is at or after `now` in the text
+/// was at or after `then` in that parse, as far on.
+#[derive(Clone, Copy, Debug)]
+pub struct Prior<'a> {
+    pub tree: &'a TileTree,
+    pub now: usize,
+    pub then: usize,
+}
+
+impl<'a> Prior<'a> {
+    /// The tiles of `tree`, when the profile `profile` read them: what
+    /// is at or after `now` in the text was at or after `then` in them.
+    pub fn of(tree: &'a TileTree, profile: ProfileId, (now, then): (usize, usize)) -> Option<Self> {
+        let (_, first) = tree.tile_at(0)?;
+        (first.entry_state.profile_id == profile).then_some(Self { tree, now, then })
+    }
+
+    /// Where the lines from `at` on, where a line starts, go on each in
+    /// the containers `stack` up to, with what each container puts
+    /// before a line: where a later line starts, or the text ends. None
+    /// when the tiles tell of no line there in these containers.
+    ///
+    /// A tile that starts at the line, in these containers, tells of its
+    /// lines and those of the tiles after it: `O(log B)`.
+    pub fn holds(&self, at: usize, stack: &[ContainerState]) -> Option<usize> {
+        let then = at.checked_sub(self.now)? + self.then;
+        let (index, start, rec) = self.tree.tile_at_byte(then)?;
+        let entry = &rec.entry_state;
+        let same = |(frame, state): (&ContainerFrame, &ContainerState)| {
+            frame.kind == state.kind
+                && frame.size == state.size
+                && frame.blank_initial == state.blank_initial
+                && !frame.closed
+                && !state.closed
+        };
+        if start != then
+            || entry.pos != LinePos::LineStart
+            || entry.containers.len() < stack.len()
+            || !entry.containers.iter().zip(stack).all(same)
+        {
+            return None;
+        }
+        let spare = u32::try_from(entry.depth() - stack.len()).ok()?;
+        let stop = self.tree.firm_ahead(index, spare);
+        if stop == index {
+            return None;
+        }
+        let end = self
+            .tree
+            .tile_at(stop)
+            .map_or(self.tree.total_bytes(), |(start, _)| start);
+        Some(end - self.then + self.now)
+    }
 }

@@ -5462,3 +5462,62 @@ FuzzStep::Lone(Edit::replace(255,258,"|:-|-:|:-:|-|-|\n")),
 FuzzStep::Lone(Edit::replace(316,317,"]]>"))];
     check_trace(init, &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
 }
+
+/// The second `%` of a line in containers is written, and removed: whether
+/// a line after it closes a comment block is told by the tiles that were
+/// read before, of the lines that go on in the containers, and by the
+/// lines that end as a fence does. A lax line, a line that no container
+/// of the first goes on in, and the closing fence of a directive each end
+/// the lines that a fence is looked for in; a fence in more containers is
+/// none.
+#[test]
+fn a_fence_in_containers_is_looked_for_in_the_lines_that_tiles_hold() {
+    let far = |head: &str, line: &str, tail: &str| {
+        let mut text = String::from(head);
+        for index in 0..200 {
+            text.push_str(line);
+            text.push_str(if index % 7 == 0 {
+                " *more*\n"
+            } else {
+                " word\n"
+            });
+        }
+        text.push_str(tail);
+        text
+    };
+    let texts = [
+        "> %\n> a\n> %%\n\nafter\n".to_string(),
+        "> %\n> a\nlax\n> %%\n".to_string(),
+        "> %\n> > %%\n> a\n>  %% \n> b\n".to_string(),
+        "> %\n> a\n\n> %%\n".to_string(),
+        "- %\n  a\n\n  b\n  %%\nout\n".to_string(),
+        "- %\n  a\nb\n  %%\n".to_string(),
+        "> - %\n>   a\n> b\n>   %%\n".to_string(),
+        ":::note\n%\na\n:::\n%%\n".to_string(),
+        ":::note\n%\na\n- b\n  :::\n%%\n:::\n".to_string(),
+        ":::note\n%\n- b\n\n  :::\n\n%%\n:::\n".to_string(),
+        "1. %\n   a\n   > b\n   c\n   %%\n".to_string(),
+        far("> %\n", "> line", "> %%\n\nafter\n"),
+        far("> %\n", "> line", "\n> %%\n"),
+        far("> %\n", "> line", "lax\n> %%\n"),
+        far("> %\n", "> > line", "> > %%\n> %%\nafter\n"),
+        far("- %\n", "  line", "  %%\n"),
+        far("- %\n", "  - line", "  %%\nout\n"),
+        far(":::note\n%\n", "line", ":::\n%%\n"),
+        far(":::note\n%\n", "- line", "  :::\n%%\n:::\n"),
+        far("> %\n> a\n\n", "> line", "> %%\n"),
+        far("%\n", "> line", "> %%\n"),
+    ];
+    for text in &texts {
+        let at = text.find('%').expect("expected a mark") + 1;
+        let steps = vec![
+            FuzzStep::Lone(Edit::insert(at, "%")),
+            FuzzStep::Lone(Edit::delete(at, at + 1)),
+            FuzzStep::Lone(Edit::insert(at, "%")),
+            FuzzStep::Lone(Edit::insert(0, "> ")),
+            FuzzStep::Lone(Edit::delete(0, 2)),
+        ];
+        check_trace(text, &steps, true)
+            .unwrap_or_else(|(step, what)| panic!("{text:?} step {step}: {what}"));
+    }
+}

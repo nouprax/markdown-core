@@ -265,6 +265,31 @@ pub const CASES: &[Case] = &[
     ("quoted-comment-open", 1_000, |n| {
         raw_lines(n, "> %%\n", ("> line ", "\n"), "")
     }),
+    // The second `%` of a line in a container, which could open a comment
+    // block, is written: no line after it closes one, and none of them
+    // is read to tell so.
+    ("quoted-comment-first", 1_000, |n| {
+        let (doc, _) = raw_lines(n, "> %\n", ("> line ", "\n"), "");
+        (doc, Edit::insert(3, "%"))
+    }),
+    // The same, and it is removed: what the text told of the line is
+    // kept with no tile.
+    ("quoted-comment-undone", 1_000, |n| {
+        let (doc, _) = raw_lines(n, "> %%\n", ("> line ", "\n"), "");
+        (doc, Edit::delete(3, 4))
+    }),
+    // The same, with a `%%` line in a container after the one that the
+    // line is in: the tiles tell that the lines between go on, and where
+    // they end.
+    ("quoted-comment-apart", 1_000, |n| {
+        let (doc, _) = raw_lines(n, "> %\n", ("> line ", "\n"), "\n> %%\n");
+        (doc, Edit::insert(3, "%"))
+    }),
+    // The same in a list item, which its lines go on in with spaces.
+    ("listed-comment-first", 1_000, |n| {
+        let (doc, _) = raw_lines(n, "- %\n", ("  line ", "\n"), "");
+        (doc, Edit::insert(3, "%"))
+    }),
     // A comment block in a container, of one long line.
     ("quoted-comment-line", 4_000, |n| {
         one_line(n, "> %%\n> ", "word", "\n> %%\n\nafter\n")
@@ -397,6 +422,10 @@ fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
 /// Shapes whose one edit is not in the text of a block: they are edited
 /// where they say alone, not at the start and the end too.
 pub const FIXED: &[&str] = &[
+    "quoted-comment-first",
+    "quoted-comment-undone",
+    "quoted-comment-apart",
+    "listed-comment-first",
     "nested-list-tight-flip",
     "table-align-flip",
     "remote-reference",

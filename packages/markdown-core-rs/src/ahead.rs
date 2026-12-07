@@ -85,6 +85,7 @@ pub fn rest(
             lookup: None,
             store: None,
             known: &[],
+            prior: None,
         };
         let first = Point {
             index: 0,

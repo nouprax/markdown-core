@@ -385,6 +385,16 @@ fn plain_line(bytes: &[u8], line: Line) -> bool {
                     .iter()
                     .all(|byte| matches!(byte, b' ' | b'\t'))
         }
+        Line::TailFence => {
+            let lead = bytes
+                .iter()
+                .take_while(|byte| matches!(byte, b'>' | b' ' | b'\t'))
+                .count();
+            bytes[lead..].starts_with(b"%%")
+                && bytes[lead + 2..]
+                    .iter()
+                    .all(|byte| matches!(byte, b' ' | b'\t'))
+        }
     }
 }
 
@@ -405,14 +415,16 @@ fn plain_lines(text: &str, from: usize, line: Line) -> Vec<usize> {
     found
 }
 
-/// The `---` lines and the `%%` lines of a text are found from each line
+/// The `---` lines, the `%%` lines and the lines that end as a `%%` line
+/// in containers does are found from each line
 /// start, and what a part of a line is to them is summed up, in a new
 /// text and in an edited one, whatever the leaves cut.
 #[test]
 fn lines_of_the_text_are_found() {
     let parts = [
         "---", "--", "-", "----", "\n", "\r\n", "\r", "a", "猫", "--- ", " ---", "\n---\n", "%%",
-        "%", " %%", "   %% \t", "    %%", "\t%%", "%%%", "\n%%\n", "%% a",
+        "%", " %%", "   %% \t", "    %%", "\t%%", "%%%", "\n%%\n", "%% a", ">", "> ", "> > %%",
+        ">%", "a %%", "> %% >",
     ];
     let mut mix = Mix(29);
     for round in 0..40 {
@@ -434,7 +446,7 @@ fn lines_of_the_text_are_found() {
                     .filter(|(_, byte)| *byte == b'\n' || *byte == b'\r')
                     .map(|(at, _)| at + 1),
             );
-            for line in [Line::Rule, Line::Fence] {
+            for line in [Line::Rule, Line::Fence, Line::TailFence] {
                 for _ in 0..20 {
                     let from = starts[mix.below(starts.len())];
                     assert_eq!(

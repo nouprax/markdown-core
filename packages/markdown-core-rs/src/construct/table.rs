@@ -406,6 +406,7 @@ fn flow_start(
             lookup: None,
             store: None,
             known: &[],
+            prior: None,
         };
         let first = Point {
             index: 0,

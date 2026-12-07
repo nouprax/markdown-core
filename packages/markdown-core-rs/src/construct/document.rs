@@ -267,6 +267,18 @@ const LEAD_STEP: usize = 16;
 ///     ^
 /// ```
 fn container_old_before(tokenizer: &mut Tokenizer) -> State {
+    // Where a line starts, what the line before held is kept. Then the
+    // containers that went on so far, less one whose closing fence the
+    // line is: the last count is what the line holds of them.
+    if tokenizer.document.continued == 0 {
+        tokenizer.document.least = tokenizer.document.held();
+    }
+    tokenizer.document.went = Some(
+        tokenizer
+            .document
+            .continued
+            .min(tokenizer.document.closer.unwrap_or(usize::MAX)),
+    );
     // If there are more existing containers, check whether the next one continues.
     if tokenizer.document.continued < tokenizer.document.stack.len() {
         let container = &tokenizer.document.stack[tokenizer.document.continued];

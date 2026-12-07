@@ -5,6 +5,7 @@ use crate::event::{Event, Point};
 use crate::session::index::{DefLookup, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature, RuleId};
 use crate::session::text::TextStore;
+use crate::session::tree::Prior;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::subtokenize;
 use crate::tokenizer::{Ask, Definitions, Tokenizer};
@@ -36,6 +37,10 @@ pub struct ParseState<'a> {
     /// still: an answer that took the lines up to a far one to tell is
     /// not asked again.
     pub known: &'a [Ask],
+    /// The tiles of a parse before, which tell of lines past the window
+    /// still: the lines that go on in their containers are passed by
+    /// what the tiles sum up of them.
+    pub prior: Option<Prior<'a>>,
 }
 
 impl ParseState<'_> {
@@ -192,6 +197,7 @@ pub fn parse(value: &str) -> (Vec<Event>, &[u8]) {
         lookup: None,
         store: None,
         known: &[],
+        prior: None,
     };
 
     let start = Point {

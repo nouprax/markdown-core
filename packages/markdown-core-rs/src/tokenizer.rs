@@ -973,6 +973,13 @@ pub struct Document<'a> {
     /// its index in `stack`: it ends unless a container inside it goes on
     /// on the line, or flow that is concrete.
     pub closer: Option<usize>,
+    /// How many open containers the line went on in so far, each with
+    /// what it puts before a line, and with no closing fence of it
+    /// there: none before a line starts. A lax line goes on in less than
+    /// it leaves open.
+    pub went: Option<usize>,
+    /// The least such count of the lines before this one.
+    pub least: Option<usize>,
     /// Index of the last `data`.
     pub data: Option<usize>,
     /// Container exits by line number.
@@ -980,6 +987,17 @@ pub struct Document<'a> {
     /// Whether the previous flow was a paragraph or a definition, so a lazy
     /// line can continue it.
     pub open: bool,
+}
+
+impl Document<'_> {
+    /// The least count of open containers that a line fed so far went on
+    /// in, lax lines and closing fences apart: none when no line started.
+    pub fn held(&self) -> Option<usize> {
+        match (self.least, self.went) {
+            (Some(one), Some(two)) => Some(one.min(two)),
+            (one, two) => one.or(two),
+        }
+    }
 }
 
 /// What a line is to its containers, as the document told.

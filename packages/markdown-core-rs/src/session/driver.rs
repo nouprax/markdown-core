@@ -18,7 +18,8 @@ use crate::session::scope::{Balance, SpanRun, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, hosted, Asked, BlockPiece, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, LeafLines, OpenHead, Run, Spot, TileItem, TileNode, TileRecord, TileTree,
+    InlineHostSlot, LeafLines, OpenHead, Prior, Run, Spot, TileItem, TileNode, TileRecord,
+    TileTree,
 };
 use crate::session::{
     Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
@@ -147,6 +148,9 @@ struct RawTile {
     exit_state: CheckpointState,
     pre_cut_containers: Arc<[ContainerFrame]>,
     kept_depth: usize,
+    /// How many of the containers open where the tile starts each line
+    /// that starts in it goes on in, with what each puts before a line.
+    held_depth: usize,
     ended_with_blank: bool,
     tail_blank_quotes: Option<u16>,
     built_at_eof: bool,
@@ -1439,6 +1443,13 @@ fn replace_tiles(
 ) -> Pass {
     let new_len = new_text.len_bytes();
     let old_tile_count = prior.tree.piece_count();
+    // The tiles after the last edit tell of their lines still, as the
+    // same profile read them.
+    let (now, then) = pos_map
+        .edits
+        .last()
+        .map_or((0, 0), |edit| (edit.new_range.end, edit.old_range.end));
+    let was = Prior::of(&prior.tree, new_profile.id(), (now, then));
     let mut read: Vec<usize> = Vec::new();
     let mut stale: BTreeSet<usize> = BTreeSet::new();
     let mut fronts: Vec<usize> = Vec::new();
@@ -1564,7 +1575,7 @@ fn replace_tiles(
                     cur_new_pos,
                     0,
                     &kept,
-                    known.get(&cur_new_pos).map_or(&[], Vec::as_slice),
+                    (known.get(&cur_new_pos).map_or(&[], Vec::as_slice), was),
                 ),
                 &cur_cp,
                 switches,
@@ -1980,6 +1991,7 @@ fn replace_tiles(
                 exit_state: pt.raw.exit_state,
                 pre_cut_containers: pt.raw.pre_cut_containers,
                 kept_depth: pt.raw.kept_depth,
+                held_depth: pt.raw.held_depth,
                 ended_with_blank: pt.raw.ended_with_blank,
                 tail_blank_quotes: pt.raw.tail_blank_quotes,
                 built_at_eof: pt.raw.built_at_eof,
@@ -2394,6 +2406,7 @@ fn ask(
             lookup: Some(&state.relations),
             store: None,
             known: &[],
+            prior: None,
         };
         let mut tok = Tokenizer::new(rec.block_events[host.head_event_idx].point.clone(), &ps);
         let before = host_seams(
@@ -3571,7 +3584,12 @@ fn tail(
         let raw = scan_tile_at(
             &state.text,
             profile,
-            (at, 0, &[], &[]),
+            (
+                at,
+                0,
+                &[],
+                (&[], Prior::of(&state.tree, profile.id(), (0, 0))),
+            ),
             &entry,
             switches,
             counters,
@@ -3683,6 +3701,7 @@ fn raise(
         exit_state: raw.exit_state,
         pre_cut_containers: raw.pre_cut_containers,
         kept_depth: raw.kept_depth,
+        held_depth: raw.held_depth,
         ended_with_blank: raw.ended_with_blank,
         tail_blank_quotes: raw.tail_blank_quotes,
         built_at_eof: raw.built_at_eof,
@@ -3841,7 +3860,12 @@ fn bond(
     let raw = scan_tile_at(
         &state.text,
         profile,
-        (start, hold, &[], &[]),
+        (
+            start,
+            hold,
+            &[],
+            (&[], Prior::of(&state.tree, profile.id(), (0, 0))),
+        ),
         &head.entry_state,
         switches,
         counters,
@@ -5251,6 +5275,7 @@ fn is_identical_reused_tile(
         && raw.entry_state == o_rec.entry_state
         && raw.exit_state == o_rec.exit_state
         && raw.kept_depth == o_rec.kept_depth
+        && raw.held_depth == o_rec.held_depth
         && raw.built_at_eof == o_rec.built_at_eof
         && events_equal(&raw.block_events, &o_rec.block_events)
 }
@@ -5342,7 +5367,7 @@ fn rebuild_all_on_text(
         let raw = scan_tile_at(
             &text,
             profile,
-            (pos, 0, &[], &[]),
+            (pos, 0, &[], (&[], None)),
             &cur_cp,
             switches,
             &mut counters,
@@ -5433,6 +5458,7 @@ fn rebuild_all_on_text(
             exit_state: raw.exit_state,
             pre_cut_containers: raw.pre_cut_containers,
             kept_depth: raw.kept_depth,
+            held_depth: raw.held_depth,
             ended_with_blank: raw.ended_with_blank,
             tail_blank_quotes: raw.tail_blank_quotes,
             built_at_eof: raw.built_at_eof,
@@ -5543,6 +5569,7 @@ fn build_rescan_windows(
             lookup: None,
             store: Some((new_text, base)),
             known: &[],
+            prior: None,
         };
         let mut asks = Vec::with_capacity(rec.asks.len());
         for ask in &rec.asks {
@@ -5688,6 +5715,7 @@ fn build_rescan_windows(
                 lookup: None,
                 store: Some((new_text, base)),
                 known: &[],
+                prior: None,
             };
             let still: Vec<Ask> = rec
                 .asks
@@ -5945,6 +5973,7 @@ fn probe_line_prefix(
         lookup: None,
         store: None,
         known: &[],
+        prior: None,
     };
     let start = Point {
         line: 1,
@@ -6028,6 +6057,10 @@ fn tok_stack_to_frames(
     out
 }
 
+/// What the text told before of lines past a tile and tells still, and
+/// the tiles of a parse before that tell of such lines.
+type Heard<'a> = (&'a [Ask], Option<Prior<'a>>);
+
 /// Scan the tile that starts at `tile_start` in `store`.
 ///
 /// The tile ends at the first line where the text can be cut, and before
@@ -6038,7 +6071,7 @@ fn tok_stack_to_frames(
 fn scan_tile_at(
     store: &TextStore,
     profile: &DialectProfile,
-    (tile_start, hold, kept, known): (usize, usize, &[usize], &[Ask]),
+    (tile_start, hold, kept, (known, prior)): (usize, usize, &[usize], Heard<'_>),
     entry_state: &CheckpointState,
     switches: FaultSwitch,
     counters: &mut Counters,
@@ -6067,7 +6100,7 @@ fn scan_tile_at(
             profile,
             tile_start,
             entry_state.clone(),
-            (limit, floor, kept, &told),
+            (limit, floor, kept, (&told, prior)),
             switches,
             counters,
         );
@@ -6180,7 +6213,7 @@ fn scan_tile_once(
     profile: &DialectProfile,
     tile_start: usize,
     entry_state: CheckpointState,
-    (limit, floor, kept, known): (Option<Limit>, usize, &[usize], &[Ask]),
+    (limit, floor, kept, (known, prior)): (Option<Limit>, usize, &[usize], Heard<'_>),
     switches: FaultSwitch,
     counters: &mut Counters,
 ) -> Scan {
@@ -6226,6 +6259,7 @@ fn scan_tile_once(
             lookup: None,
             store: Some((store, tile_start)),
             known,
+            prior,
         };
         let mut tok = Tokenizer::new(
             Point {
@@ -6717,6 +6751,10 @@ fn scan_tile_once(
             .iter()
             .take_while(|c| c.resume == Resume::Open)
             .count();
+        let held_depth = tok
+            .document
+            .held()
+            .map_or(kept_depth, |held| held.min(kept_depth));
         let exited = (!cut_at_eof && cut_row.is_none() && cut_line.is_none())
             .then(|| {
                 tok.document
@@ -6847,6 +6885,7 @@ fn scan_tile_once(
             lookup: None,
             store: None,
             known: &[],
+            prior: None,
         };
         heading::settle(&mut events, &tile_ps);
         loop {
@@ -6886,6 +6925,7 @@ fn scan_tile_once(
             exit_state,
             pre_cut_containers,
             kept_depth,
+            held_depth,
             ended_with_blank: last_line_blank,
             tail_blank_quotes: tail_quotes,
             built_at_eof: cut_at_eof,
@@ -7587,6 +7627,7 @@ fn line_indent_after_containers(
         lookup: None,
         store: None,
         known: &[],
+        prior: None,
     };
     let start = Point {
         line: 1,
@@ -7919,6 +7960,7 @@ fn run_inline_host(
         lookup: Some(env.relations),
         store: None,
         known: &[],
+        prior: None,
     };
 
     let head = &env.block_events[head_event_idx];

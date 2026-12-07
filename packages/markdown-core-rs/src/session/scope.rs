@@ -751,6 +751,13 @@ pub struct TileStats {
     /// The containers that it closes and opens: its depths, from where
     /// it starts or from where it ends.
     pub balance: Balance,
+    /// The same, where each line closes the containers that it does not
+    /// go on in with what each puts before a line, and opens them again
+    /// when it leaves them open: a lax line does, and a line that is the
+    /// closing fence of one. A stretch that closes none here has no line
+    /// that raw text in those containers ends at. It is summed up of
+    /// whole tiles.
+    pub firm: Balance,
     /// The count of quote markers on the blank line that the last tile to
     /// end in the stretch ended on, when it ended on one.
     pub last_tail_quotes: Option<u16>,
@@ -1055,6 +1062,7 @@ impl TileStats {
             }),
             live: true,
             balance: self.balance.combine(right.balance),
+            firm: self.firm.combine(right.firm),
             last_tail_quotes: if right.pieces > 0 {
                 right.last_tail_quotes
             } else {

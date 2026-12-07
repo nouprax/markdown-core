@@ -42,6 +42,9 @@ pub struct TextStats {
     pub rules: usize,
     /// How many lines that start and end in the slice are `%%` fences.
     pub fences: usize,
+    /// How many lines that start and end in the slice end as `%%` fences
+    /// in containers do.
+    pub tails: usize,
     /// What the bytes before the first line end are to a table: all of
     /// the slice when no line ends in it.
     pub row: RowScan,
@@ -58,6 +61,7 @@ impl TextStats {
         match line {
             Line::Rule => self.rules,
             Line::Fence => self.fences,
+            Line::TailFence => self.tails,
         }
     }
 
@@ -107,12 +111,13 @@ impl TextStats {
             ),
             _ => (LineScan::of(slice), LineScan::of(slice), slice.len()),
         };
-        let (mut rules, mut fences) = (0, 0);
+        let (mut rules, mut fences, mut tails) = (0, 0, 0);
         if let (Some(first), Some(last)) = (first, last) {
             for line in slice[first..last].split(|byte| ends_line(*byte)).skip(1) {
                 let scan = LineScan::of(line);
                 rules += usize::from(scan.is(Line::Rule));
                 fences += usize::from(scan.is(Line::Fence));
+                tails += usize::from(scan.is(Line::TailFence));
             }
         }
         let row = RowScan::of(&slice[..first.unwrap_or(slice.len())]);
@@ -128,6 +133,7 @@ impl TextStats {
             tail_len,
             rules,
             fences,
+            tails,
             row,
         }
     }
@@ -172,6 +178,9 @@ impl TextStats {
             fences: self.fences
                 + right.fences
                 + usize::from(between.is_some_and(|line| line.is(Line::Fence))),
+            tails: self.tails
+                + right.tails
+                + usize::from(between.is_some_and(|line| line.is(Line::TailFence))),
             row: if self.fed {
                 self.row
             } else {
