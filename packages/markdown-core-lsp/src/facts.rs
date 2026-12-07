@@ -330,12 +330,14 @@ pub struct Reference {
 /// tile nest, so a stack pairs them; a pair followed at once by another is a
 /// reference, labelled by the second pair or, when that is empty, by the
 /// first, when `definable` says that label could be defined and the text
-/// of the first pair holds no link (`links_from`, absolute). A pair whose
+/// of the first pair holds no link (`links_from`, absolute) unless `image`
+/// says its bracket opens an image. A pair whose
 /// label could not is left free to open a reference of its own
 /// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
 pub fn references(
     brackets: impl IntoIterator<Item = Bracket>,
     links_from: &[usize],
+    image: impl Fn(usize) -> bool,
     definable: impl Fn(Bounds) -> bool,
 ) -> Vec<Reference> {
     let mut open = Vec::new();
@@ -356,11 +358,13 @@ pub fn references(
             continue;
         }
         let (first, close) = pairs[at];
-        // Text that holds a link is no link text (`links_from` is sorted).
+        // Text that holds a link is no link text (`links_from` is sorted);
+        // the description of an image may hold one.
         let after = links_from.partition_point(|&from| from < first.end);
         if links_from
             .get(after)
             .is_some_and(|&from| from < close.start)
+            && !image(first.start)
         {
             continue;
         }

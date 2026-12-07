@@ -651,8 +651,15 @@ fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Refere
             })
         }),
         &links_from,
+        |at| image_at(snapshot, at),
         |label| label_like(&snapshot.slice(label)),
     )
+}
+
+/// Whether the opening bracket at `at` opens an image: the delimiter of an
+/// image is `![`.
+fn image_at(snapshot: &Snapshot, at: usize) -> bool {
+    snapshot.slice(Bounds::new(at, at + 1)) == "!"
 }
 
 /// Whether `text` can be the label of a definition (`CommonMark` §4.7): not
