@@ -4010,6 +4010,21 @@ fn raw_text_holds_a_bracket_that_starts_a_line() {
     check_traces(cases);
 }
 
+/// A line that is told other brackets than before has other runs of
+/// markers, and pairs those: how the runs that it had paired is not told
+/// to it with the brackets.
+#[test]
+fn runs_pair_anew_where_the_brackets_around_them_turn() {
+    let cases: &[Trace] = &[
+        (
+            "a[~~@a*`\n$*]\n#$",
+            &[(7, 8, ""), (7, 7, "`"), (9, 10, ""), (9, 9, "$")],
+        ),
+        ("a[~~@a*`\n$*]\n#$\n", &[(13, 14, ""), (13, 13, "\n")]),
+    ];
+    check_traces(cases);
+}
+
 /// A definition in the body of a definition ends with its last line, in
 /// whichever tile that line is: a line that goes on its text lazily ends
 /// both, with none of the line ending after it.

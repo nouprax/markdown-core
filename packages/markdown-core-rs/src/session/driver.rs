@@ -4839,6 +4839,10 @@ fn brackets(teller: &mut Teller<'_>, hosts: &[Coupled]) -> (Vec<Start>, Vec<Brac
                 fates: &fates,
                 floor,
                 linked,
+                // How the runs paired is of the runs that the text had
+                // with the brackets as they were told before: `runs`
+                // pairs those that it has now.
+                ties: None,
                 ..Told::of(&data)
             };
             teller.tell((host.tile, host.slot), tell, data.follows);
@@ -4911,6 +4915,7 @@ fn paired(
                     far: &far,
                     lead: &lead,
                     tailed,
+                    ties: None,
                     ..Told::of(&data)
                 };
                 teller.tell(place, tell, data.follows);
