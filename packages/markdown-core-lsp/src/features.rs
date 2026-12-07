@@ -9,7 +9,9 @@ use crate::facts::{
 use crate::ledger::{All, Index, Meets, With};
 use crate::position::{line_end, to_position, to_range, Position};
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
-use markdown_core::session::{Class, OwnerId, Partner, Snapshot, SourceText, Token, Unit};
+use markdown_core::session::{
+    Class, OwnerId, Partner, ResolvedRef, Snapshot, SourceText, Token, Unit,
+};
 use serde_json::{json, Value};
 
 /// An LSP range of byte `bounds`.
@@ -412,8 +414,33 @@ fn without_dots(path: &str) -> String {
     out.join("/")
 }
 
-/// The target of `destination` in the document at `uri`.
+/// The target of `destination` in the document at `uri`, as a URI: the
+/// parser gives a destination decoded (`<my file.md>` is `my file.md`), so
+/// what a URI cannot hold is percent-encoded, and escapes already there are
+/// kept.
 fn target(uri: &str, destination: &str) -> Option<String> {
+    joined(uri, destination).map(|target| encoded(&target))
+}
+
+/// `text` with each byte that a URI cannot hold as it is percent-encoded
+/// (RFC 3986 §2): `%` stays, as it starts an escape already there.
+fn encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    out
+}
+
+/// `destination` joined to the document at `uri`.
+fn joined(uri: &str, destination: &str) -> Option<String> {
     if destination.is_empty() || destination.starts_with('#') {
         return None;
     }
@@ -547,6 +574,22 @@ pub fn hover(document: &Document, byte: usize, unit: Unit) -> Option<Value> {
     }))
 }
 
+/// The item of `items` (bounds, item) around `at`: one that holds it, or
+/// else one that ends at it. Two links can touch, and the byte where one
+/// ends is the first byte of the other.
+fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<T> {
+    let mut ending = None;
+    for (bounds, item) in items {
+        if bounds.start <= at && at < bounds.end {
+            return Some(item);
+        }
+        if bounds.end == at && ending.is_none() {
+            ending = Some(item);
+        }
+    }
+    ending
+}
+
 /// The label of the reference link around `byte`, from the ledger.
 fn label_at(document: &Document, byte: usize) -> Option<String> {
     let snapshot = document.snapshot();
@@ -554,23 +597,19 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
     let base = snapshot.tile_bounds_at(tile)?.start;
     let owner = snapshot.tile_owner_at(tile)?;
     let at = byte - base;
-    let linked = document
-        .ledger
-        .parts(owner, &Meets(at, at))
+    let parts = document.ledger.parts(owner, &Meets(at, at));
+    let linked = parts.iter().flat_map(|(start, part)| {
+        part.facts.labels.iter().map(move |label| {
+            (
+                Bounds::new(base + start + label.start, base + start + label.end),
+                label.label.clone(),
+            )
+        })
+    });
+    let open = unresolved_in(document, owner, base)
         .into_iter()
-        .find_map(|(start, part)| {
-            part.facts
-                .labels
-                .iter()
-                .find(|label| start + label.start <= at && at <= start + label.end)
-                .map(|label| label.label.clone())
-        });
-    linked.or_else(|| {
-        unresolved_in(document, owner, base)
-            .into_iter()
-            .find(|found| found.whole.start <= byte && byte <= found.whole.end)
-            .map(|found| snapshot.slice(found.label))
-    })
+        .map(|found| (found.whole, snapshot.slice(found.label)));
+    around(linked.chain(open), byte)
 }
 
 /// The unresolved references of the tile of `owner`, which starts at
@@ -617,57 +656,69 @@ fn unresolved(document: &Document) -> Vec<Reference> {
         .collect()
 }
 
-/// The definition fact of the tile of `owner`, with its absolute bounds.
-fn definition_of(document: &Document, owner: OwnerId) -> Option<Bounds> {
+/// The definition that `target` names, with its absolute bounds: a tile
+/// can hold several definitions, so the one whose label resolves to
+/// `target` is chosen.
+fn definition_of(document: &Document, target: &ResolvedRef) -> Option<Bounds> {
     let snapshot = document.snapshot();
-    let tile = snapshot.tile_index_of(owner)?;
+    let tile = snapshot.tile_index_of(target.owner)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
     let found = document
         .ledger
-        .parts(owner, &With(Index::Definitions))
+        .parts(target.owner, &With(Index::Definitions))
         .into_iter()
         .find_map(|(at, part)| {
             part.facts
                 .definitions
-                .first()
+                .iter()
+                .find(|fact| names(snapshot, &fact.label, target))
                 .map(|fact| Bounds::new(base + at + fact.start, base + at + fact.end))
         });
     found.or_else(|| snapshot.tile_bounds_at(tile))
+}
+
+/// Whether `label` resolves to the definition `target`: the same tile and
+/// the same normalized label.
+fn names(snapshot: &Snapshot, label: &str, target: &ResolvedRef) -> bool {
+    snapshot
+        .resolve_reference(label)
+        .is_some_and(|resolved| resolved.owner == target.owner && resolved.label == target.label)
 }
 
 /// Where the definition of the reference at `byte` is.
 pub fn definition(document: &Document, uri: &str, byte: usize, unit: Unit) -> Option<Value> {
     let label = label_at(document, byte)?;
     let resolved = document.snapshot().resolve_reference(&label)?;
-    let bounds = definition_of(document, resolved.owner)?;
+    let bounds = definition_of(document, &resolved)?;
     Some(json!({
         "uri": uri,
         "range": range(document.snapshot().source_text(), bounds, unit),
     }))
 }
 
-/// The definition owner that `byte` is a usage or a definition of.
-fn target_at(document: &Document, byte: usize) -> Option<OwnerId> {
+/// The definition that `byte` is a usage or a definition of.
+fn target_at(document: &Document, byte: usize) -> Option<ResolvedRef> {
     let snapshot = document.snapshot();
     if let Some(label) = label_at(document, byte) {
-        return Some(snapshot.resolve_reference(&label)?.owner);
+        return snapshot.resolve_reference(&label);
     }
     let tile = snapshot.tile_at_byte(byte)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
     let owner = snapshot.tile_owner_at(tile)?;
     let at = byte - base;
-    let label = document
-        .ledger
-        .parts(owner, &Meets(at, at))
-        .into_iter()
-        .find_map(|(start, part)| {
-            part.facts
-                .definitions
-                .iter()
-                .find(|fact| start + fact.start <= at && at <= start + fact.end)
-                .map(|fact| fact.label.clone())
-        })?;
-    Some(snapshot.resolve_reference(&label)?.owner)
+    let parts = document.ledger.parts(owner, &Meets(at, at));
+    let label = around(
+        parts.iter().flat_map(|(start, part)| {
+            part.facts.definitions.iter().map(move |fact| {
+                (
+                    Bounds::new(base + start + fact.start, base + start + fact.end),
+                    &fact.label,
+                )
+            })
+        }),
+        byte,
+    )?;
+    snapshot.resolve_reference(label)
 }
 
 /// The usages of the definition at, or named at, `byte`.
@@ -685,18 +736,14 @@ pub fn references(
     };
     let mut out = Vec::new();
     if declaration {
-        if let Some(bounds) = definition_of(document, target) {
+        if let Some(bounds) = definition_of(document, &target) {
             out.push(json!({ "uri": uri, "range": range(text, bounds, unit) }));
         }
     }
     // A link longer than a part is read as a share in each: one usage.
     let mut found: Vec<Bounds> = whole(each(document, Index::Labels, |facts| &facts.labels))
         .into_iter()
-        .filter(|(_, label)| {
-            snapshot
-                .resolve_reference(&label.label)
-                .is_some_and(|resolved| resolved.owner == target)
-        })
+        .filter(|(_, label)| names(snapshot, &label.label, &target))
         .map(|(bounds, _)| bounds)
         .collect();
     // An unresolved reference resolves to nothing, unless the label of one
@@ -704,11 +751,7 @@ pub fn references(
     found.extend(
         unresolved(document)
             .into_iter()
-            .filter(|reference| {
-                snapshot
-                    .resolve_reference(&snapshot.slice(reference.label))
-                    .is_some_and(|resolved| resolved.owner == target)
-            })
+            .filter(|reference| names(snapshot, &snapshot.slice(reference.label), &target))
             .map(|reference| reference.whole),
     );
     found.sort_unstable_by_key(|bounds| bounds.start);

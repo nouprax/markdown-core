@@ -394,3 +394,71 @@ fn a_heading_name_reads_escapes_entities_and_code() {
     );
     assert_eq!(symbols[0]["name"], "hello * & x world");
 }
+
+#[test]
+fn a_link_target_is_a_uri() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[x](<my file.md>) [y](<https://example.com/a b%20c>) [z](./é.md)\n");
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    let targets: Vec<&str> = links
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["target"].as_str().expect("a target"))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "file:///notes/my%20file.md",
+            "https://example.com/a%20b%20c",
+            "file:///notes/%C3%A9.md"
+        ]
+    );
+}
+
+#[test]
+fn touching_links_and_definitions_in_one_tile_are_told_apart() {
+    let text = "[one][a][two][b]\n\n[a]: ./a\n[b]: ./b\n";
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(text);
+    let defined = |client: &mut Client, byte: usize| {
+        let found = client.result(
+            "textDocument/definition",
+            json!({ "textDocument": client.doc(), "position": client.position(byte) }),
+        );
+        found["range"]["start"]["line"].as_u64().expect("a line")
+    };
+    // Byte 8 is the `[` of `[two][b]`, where `[one][a]` ends.
+    assert_eq!(defined(&mut client, 8), 3);
+    assert_eq!(defined(&mut client, 1), 2);
+    let usages = |client: &mut Client, byte: usize| {
+        let found = client.result(
+            "textDocument/references",
+            json!({
+                "textDocument": client.doc(),
+                "position": client.position(byte),
+                "context": { "includeDeclaration": true },
+            }),
+        );
+        found
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|each| {
+                (
+                    each["range"]["start"]["line"].as_u64().expect("a line"),
+                    each["range"]["start"]["character"]
+                        .as_u64()
+                        .expect("a character"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let b = text.find("[b]:").expect("a definition");
+    assert_eq!(usages(&mut client, b + 1), [(3, 0), (0, 8)]);
+    let a = text.find("[a]:").expect("a definition");
+    assert_eq!(usages(&mut client, a + 1), [(2, 0), (0, 0)]);
+}
