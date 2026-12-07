@@ -475,12 +475,19 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         let (start, end) = rel(node.span);
         // A link starts with its opening bracket; a share of one that starts
         // with anything else goes on from a part before.
-        let opens = tokens
-            .iter()
-            .find(|token| token.bounds.start == node.span.start)
-            .is_some_and(|token| {
-                matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
-            });
+        // Only links ask, and tokens are in source order: a binary search,
+        // not a scan for each node.
+        let linked = matches!(
+            node.kind,
+            Kind::Link { .. } | Kind::Embed { .. } | Kind::CrossLink { .. }
+        );
+        let opens = linked
+            && tokens
+                .get(tokens.partition_point(|token| token.bounds.start < node.span.start))
+                .is_some_and(|token| {
+                    token.bounds.start == node.span.start
+                        && matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
+                });
         if opens && matches!(node.kind, Kind::Link { .. } | Kind::CrossLink { .. }) {
             facts.links_from.push(start);
         }

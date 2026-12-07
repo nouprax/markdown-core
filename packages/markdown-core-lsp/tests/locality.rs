@@ -147,3 +147,23 @@ fn typing_in_a_tile_of_many_parts_visits_a_logarithmic_number_of_them() {
     }
     println!("{report}");
 }
+
+/// Reading a part is linear in it: a paragraph of many short inline nodes
+/// reads in time that grows with it, not with its square.
+#[test]
+fn a_part_of_many_inline_nodes_reads_in_linear_time() {
+    let time = |n: usize| {
+        let text = "*x* [y](/z) ".repeat(n);
+        let started = std::time::Instant::now();
+        let mut client = Client::new(Encoding::Utf16, json!({}));
+        client.open(&text);
+        started.elapsed()
+    };
+    time(1000);
+    let (one, eight) = (time(2000), time(16000));
+    // Linear is 8x; quadratic is 64x. Allow noise up to 24x.
+    assert!(
+        eight < one * 24,
+        "{one:?} at N, {eight:?} at 8N: reading is not linear"
+    );
+}
