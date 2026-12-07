@@ -176,8 +176,6 @@ pub struct Flag {
     pub start: usize,
     pub end: usize,
     pub code: FlagCode,
-    /// The label, for an unresolved reference.
-    pub label: Option<String>,
 }
 
 /// A heading, or the share of one that a part holds.
@@ -233,6 +231,75 @@ pub struct Facts {
     /// Depths in `TileNodes::path` of the containers this part opens that
     /// may fold.
     pub opens: Vec<u16>,
+    /// The `Unresolved` brackets of the part. A full or collapsed reference
+    /// may span parts, so the brackets of a tile are paired when a request
+    /// comes ([`references`]), not per part.
+    pub brackets: Vec<Bracket>,
+}
+
+/// An `Unresolved` bracket delimiter: its bytes in its part, and its side.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bracket {
+    pub start: usize,
+    pub end: usize,
+    pub open: bool,
+}
+
+/// A full (`[text][label]`) or collapsed (`[label][]`) reference that no
+/// definition resolves, in the bytes its brackets were given in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reference {
+    /// From its first bracket to its last.
+    pub whole: Bounds,
+    /// The label, between its brackets.
+    pub label: Bounds,
+}
+
+/// The unresolved references that `brackets` (the `Unresolved` brackets of
+/// one tile, in source order, in absolute bytes) form. Brackets of a
+/// tile nest, so a stack pairs them; a pair followed at once by another is a
+/// reference, labelled by the second pair or, when that is empty, by the
+/// first.
+pub fn references(brackets: impl IntoIterator<Item = Bracket>) -> Vec<Reference> {
+    let mut open = Vec::new();
+    let mut pairs: Vec<(Bounds, Bounds)> = Vec::new();
+    for bracket in brackets {
+        let bounds = Bounds::new(bracket.start, bracket.end);
+        if bracket.open {
+            open.push(bounds);
+        } else if let Some(first) = open.pop() {
+            pairs.push((first, bounds));
+        }
+    }
+    pairs.sort_unstable_by_key(|(first, _)| first.start);
+    let mut out = Vec::new();
+    let mut used = vec![false; pairs.len()];
+    for at in 0..pairs.len() {
+        if used[at] {
+            continue;
+        }
+        let (first, close) = pairs[at];
+        let Some(next) = pairs[at + 1..]
+            .iter()
+            .position(|(second, _)| second.start == close.end)
+            .map(|offset| at + 1 + offset)
+        else {
+            continue;
+        };
+        used[next] = true;
+        let (second, last) = pairs[next];
+        let inner = Bounds::new(second.end, last.start);
+        let label = if inner.start == inner.end {
+            Bounds::new(first.end, close.start)
+        } else {
+            inner
+        };
+        out.push(Reference {
+            whole: Bounds::new(first.start, last.end),
+            label,
+        });
+    }
+    out
 }
 
 /// What a node or a container gives the tokens it owns.
@@ -398,16 +465,18 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
                     }
                     MarkState::Unresolved => {
                         modifiers |= modifier::UNRESOLVED;
+                        if mark.role != MarkRole::Inner {
+                            facts.brackets.push(Bracket {
+                                start,
+                                end,
+                                open: mark.role == MarkRole::Open,
+                            });
+                        }
                         None
                     }
                 };
                 if let Some(code) = flag {
-                    facts.flags.push(Flag {
-                        start,
-                        end,
-                        code,
-                        label: None,
-                    });
+                    facts.flags.push(Flag { start, end, code });
                 }
                 if let Some(place) = open_fences.iter().position(|owner| *owner == token.owner) {
                     open_fences.remove(place);
@@ -415,7 +484,6 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
                         start,
                         end,
                         code: FlagCode::UnclosedFence,
-                        label: None,
                     });
                 }
             }
@@ -428,7 +496,6 @@ pub fn derive(snapshot: &Snapshot, nodes: &TileNodes, tokens: &[Token]) -> Facts
         });
     }
 
-    unresolved(snapshot, tokens, base, &mut facts);
     facts.flags.sort_by_key(|flag| (flag.start, flag.end));
     facts
 }
@@ -465,89 +532,4 @@ pub fn destination_text(dest: &Destination) -> String {
             None => path.clone(),
         },
     }
-}
-
-/// Unresolved full or collapsed references of the part: `[text][label]`
-/// and `[label][]` whose label no definition names. (A resolved reference
-/// is a link node whose destination is its label.)
-fn unresolved(snapshot: &Snapshot, tokens: &[Token], base: usize, facts: &mut Facts) {
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        let Class::Delimiter(mark) = token.class else {
-            index += 1;
-            continue;
-        };
-        if mark.role != MarkRole::Open {
-            index += 1;
-            continue;
-        }
-        match mark.state {
-            MarkState::Unresolved => {
-                // `[text]` then, right after it, `[label]` or `[]`.
-                let Some(first) = bracket_close(tokens, index) else {
-                    index += 1;
-                    continue;
-                };
-                let second = tokens
-                    .get(first + 1)
-                    .filter(|next| {
-                        next.bounds.start == tokens[first].bounds.end
-                            && matches!(next.class, Class::Delimiter(m)
-                                if m.role == MarkRole::Open && m.state == MarkState::Unresolved)
-                    })
-                    .and_then(|_| bracket_close(tokens, first + 1));
-                let Some(second) = second else {
-                    index = first + 1;
-                    continue;
-                };
-                let inner = between(tokens, first + 1, second);
-                let label = if inner.start == inner.end {
-                    between(tokens, index, first)
-                } else {
-                    inner
-                };
-                let label = snapshot.slice(label);
-                let start = token.bounds.start - base;
-                let end = tokens[second].bounds.end - base;
-                facts.flags.push(Flag {
-                    start,
-                    end,
-                    code: FlagCode::UnresolvedReference,
-                    label: Some(label.clone()),
-                });
-                facts.labels.push(LabelFact { start, end, label });
-                index = second + 1;
-            }
-            _ => index += 1,
-        }
-    }
-}
-
-/// The bytes strictly between tokens `open` and `close`.
-fn between(tokens: &[Token], open: usize, close: usize) -> Bounds {
-    Bounds::new(tokens[open].bounds.end, tokens[close].bounds.start)
-}
-
-/// The unresolved `]` that closes the unresolved `[` at `open`.
-fn bracket_close(tokens: &[Token], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, token) in tokens.iter().enumerate().skip(open) {
-        if let Class::Delimiter(mark) = token.class {
-            if mark.state != MarkState::Unresolved {
-                continue;
-            }
-            match mark.role {
-                MarkRole::Open => depth += 1,
-                MarkRole::Close => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                MarkRole::Inner => {}
-            }
-        }
-    }
-    None
 }

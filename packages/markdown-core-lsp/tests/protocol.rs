@@ -4,6 +4,7 @@
 mod common;
 
 use common::{Client, Encoding, URI};
+use markdown_core_lsp::ledger::All;
 use markdown_core_lsp::{serve, transport};
 use serde_json::{json, Value};
 use std::io::Cursor;
@@ -215,4 +216,64 @@ fn the_profile_is_configured_and_switched() {
         bad.sent.last().expect("a message")["method"],
         "window/showMessage"
     );
+}
+
+#[test]
+fn a_link_target_keeps_its_query_and_fragment() {
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[x](./a/../file.md?next=a/../b#s/../t)\n");
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(
+        links[0]["target"],
+        "file:///notes/file.md?next=a/../b#s/../t"
+    );
+}
+
+/// The unresolved references of `client`'s document, as start and end
+/// characters on line 0.
+fn unresolved(client: &Client) -> Vec<(u64, u64)> {
+    client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|each| each["code"] == "unresolved-reference")
+        .map(|each| {
+            (
+                each["range"]["start"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+                each["range"]["end"]["character"]
+                    .as_u64()
+                    .expect("a character"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_unresolved_reference_is_reported_whatever_parts_it_spans() {
+    let text = format!("[{}][missing]\n", "word ".repeat(500));
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let parts = {
+        let document = client.server.document(URI).expect("open");
+        let owner = document.snapshot().tile_owner_at(0).expect("a tile");
+        document.ledger.parts(owner, &All).len()
+    };
+    assert!(parts > 1, "the reference spans parts");
+    let end = u64::try_from(text.len() - 1).expect("short");
+    assert_eq!(unresolved(&client), [(0, end)]);
+    // Typing inside the text reads one part again: the reference is still
+    // one, and grows by the byte.
+    client.change(1200, 1200, "x");
+    assert_eq!(unresolved(&client), [(0, end + 1)]);
+    let hover = client.result(
+        "textDocument/definition",
+        json!({ "textDocument": client.doc(), "position": client.position(3) }),
+    );
+    assert!(hover.is_null(), "nothing defines it: {hover}");
 }

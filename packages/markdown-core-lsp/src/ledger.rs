@@ -1,6 +1,14 @@
 //! The facts of each part of each tile, kept from one revision to the next
 //! by the `EditDiff` of each transaction alone
 //! (`docs/architecture/language-server.md` §3.2, §3.3).
+//!
+//! The parts of a tile are a balanced tree (a treap) that holds, at each
+//! node, the bytes and the count of facts of each projection below it. A
+//! part stores its length, not its start, so the parts after an edit move by
+//! the edit without being visited: an edit costs `O(log P)` for the `P`
+//! parts of the tile, plus the parts it reads, and a request that wants the
+//! parts at a byte or the parts that hold one projection skips every subtree
+//! that has none.
 
 use crate::facts::{derive, Facts};
 use markdown_core::ast::Bounds;
@@ -10,16 +18,8 @@ use std::collections::{HashMap, HashSet};
 /// The facts of one part of a tile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Part {
-    /// Where the part starts, relative to its tile.
-    pub start: usize,
     pub len: usize,
     pub facts: Facts,
-}
-
-impl Part {
-    pub fn end(&self) -> usize {
-        self.start + self.len
-    }
 }
 
 /// Which document-wide projection a tile has facts for.
@@ -31,15 +31,17 @@ pub enum Index {
     Labels,
     Definitions,
     Opens,
+    Brackets,
 }
 
-const INDEXES: [Index; 6] = [
+const INDEXES: [Index; 7] = [
     Index::Flags,
     Index::Headings,
     Index::Links,
     Index::Labels,
     Index::Definitions,
     Index::Opens,
+    Index::Brackets,
 ];
 
 impl Index {
@@ -51,19 +53,212 @@ impl Index {
             Self::Labels => !facts.labels.is_empty(),
             Self::Definitions => !facts.definitions.is_empty(),
             Self::Opens => !facts.opens.is_empty(),
+            Self::Brackets => !facts.brackets.is_empty(),
         }
+    }
+}
+
+/// How many parts hold facts of each projection, in the order of
+/// [`INDEXES`].
+type Counts = [u32; INDEXES.len()];
+
+fn counts_of(facts: &Facts) -> Counts {
+    INDEXES.map(|index| u32::from(index.holds(facts)))
+}
+
+/// What a request keeps of a subtree, from its start (relative to the
+/// tile), its bytes and its counts: a subtree it does not keep is skipped,
+/// and so is a part.
+pub trait Keep {
+    fn keep(&self, start: usize, len: usize, counts: &Counts) -> bool;
+}
+
+/// Every part.
+pub struct All;
+
+impl Keep for All {
+    fn keep(&self, _: usize, _: usize, _: &Counts) -> bool {
+        true
+    }
+}
+
+/// The parts that hold facts of one projection.
+pub struct With(pub Index);
+
+impl Keep for With {
+    fn keep(&self, _: usize, _: usize, counts: &Counts) -> bool {
+        let at = INDEXES
+            .iter()
+            .position(|index| *index == self.0)
+            .expect("an index is listed");
+        counts[at] > 0
+    }
+}
+
+/// The parts that meet `[from, to]`, ends included, relative to the tile.
+pub struct Meets(pub usize, pub usize);
+
+impl Keep for Meets {
+    fn keep(&self, start: usize, len: usize, _: &Counts) -> bool {
+        start <= self.1 && self.0 <= start + len
+    }
+}
+
+type Tree = Option<Box<Node>>;
+
+#[derive(Debug)]
+struct Node {
+    part: Part,
+    rank: u64,
+    left: Tree,
+    right: Tree,
+    /// Bytes of the subtree.
+    bytes: usize,
+    /// Counts of the subtree.
+    counts: Counts,
+    /// Counts of this part alone.
+    own: Counts,
+}
+
+fn bytes(tree: &Tree) -> usize {
+    tree.as_ref().map_or(0, |node| node.bytes)
+}
+
+fn counts(tree: &Tree) -> Counts {
+    tree.as_ref().map_or([0; INDEXES.len()], |node| node.counts)
+}
+
+impl Node {
+    fn leaf(part: Part, rank: u64) -> Box<Self> {
+        let own = counts_of(&part.facts);
+        Box::new(Self {
+            bytes: part.len,
+            part,
+            rank,
+            left: None,
+            right: None,
+            counts: own,
+            own,
+        })
+    }
+
+    fn fix(&mut self) {
+        self.bytes = bytes(&self.left) + self.part.len + bytes(&self.right);
+        let (left, right) = (counts(&self.left), counts(&self.right));
+        for at in 0..INDEXES.len() {
+            self.counts[at] = left[at] + self.own[at] + right[at];
+        }
+    }
+}
+
+// `merge` and `split` call themselves once a level of the tree: its height,
+// which the random ranks keep at `O(log P)` whatever the text is.
+
+/// The parts of `a` and then those of `b`. `steps` counts the nodes it
+/// visits.
+fn merge(a: Tree, b: Tree, steps: &mut usize) -> Tree {
+    *steps += 1;
+    match (a, b) {
+        (None, tree) | (tree, None) => tree,
+        (Some(mut a), Some(mut b)) => {
+            if a.rank > b.rank {
+                a.right = merge(a.right.take(), Some(b), steps);
+                a.fix();
+                Some(a)
+            } else {
+                b.left = merge(Some(a), b.left.take(), steps);
+                b.fix();
+                Some(b)
+            }
+        }
+    }
+}
+
+/// The parts of `tree` (which starts at `base`) for which `left(start, end)`
+/// holds, and the rest; `left` holds for a prefix of the parts. `steps`
+/// counts the nodes it visits.
+fn split(
+    tree: Tree,
+    base: usize,
+    left: &impl Fn(usize, usize) -> bool,
+    steps: &mut usize,
+) -> (Tree, Tree) {
+    *steps += 1;
+    let Some(mut node) = tree else {
+        return (None, None);
+    };
+    let start = base + bytes(&node.left);
+    let end = start + node.part.len;
+    if left(start, end) {
+        let (inner, rest) = split(node.right.take(), end, left, steps);
+        node.right = inner;
+        node.fix();
+        (Some(node), rest)
+    } else {
+        let (head, inner) = split(node.left.take(), base, left, steps);
+        node.left = inner;
+        node.fix();
+        (head, Some(node))
+    }
+}
+
+/// The parts of one tile, in source order.
+#[derive(Debug, Default)]
+pub struct Parts {
+    root: Tree,
+}
+
+impl Parts {
+    /// The parts that `keep` keeps, each with its start relative to the
+    /// tile, in source order: `O(log P + k)` for `k` parts kept when `keep`
+    /// prunes a range or a projection.
+    pub fn each(&self, keep: &impl Keep) -> Vec<(usize, &Part)> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(&Node, usize)> = Vec::new();
+        let mut next = self.root.as_deref().map(|node| (node, 0));
+        loop {
+            while let Some((node, base)) = next {
+                if !keep.keep(base, node.bytes, &node.counts) {
+                    break;
+                }
+                stack.push((node, base));
+                next = node.left.as_deref().map(|left| (left, base));
+            }
+            let Some((node, base)) = stack.pop() else {
+                return out;
+            };
+            let start = base + bytes(&node.left);
+            if keep.keep(start, node.part.len, &node.own) {
+                out.push((start, &node.part));
+            }
+            next = node
+                .right
+                .as_deref()
+                .map(|right| (right, start + node.part.len));
+        }
+    }
+
+    fn holds(&self, index: Index) -> bool {
+        With(index).keep(0, 0, &counts(&self.root))
     }
 }
 
 /// The parts of every tile of one document, by tile owner.
 #[derive(Debug, Default)]
 pub struct Ledger {
-    tiles: HashMap<OwnerId, Vec<Part>>,
+    tiles: HashMap<OwnerId, Parts>,
     indexes: HashMap<Index, HashSet<OwnerId>>,
+    /// The seed of the next rank.
+    seed: u64,
     /// Bytes of parts read through the tile readers since the ledger was
     /// made: the work of the server, which the locality gate measures.
     pub read_bytes: usize,
+    /// Nodes of the trees of parts that edits visited since the ledger was
+    /// made: the rest of that work, which the gate measures too.
+    pub steps: usize,
 }
+
+const EMPTY: Parts = Parts { root: None };
 
 impl Ledger {
     /// The ledger of every tile of `snapshot`.
@@ -71,8 +266,7 @@ impl Ledger {
         let mut ledger = Self::default();
         for tile in 0..snapshot.tile_count() {
             let owner = snapshot.tile_owner_at(tile).expect("a tile has an owner");
-            let mut parts = Vec::new();
-            ledger.fill(snapshot, tile, &mut parts);
+            let parts = ledger.fill(snapshot, tile, None, None);
             ledger.put(owner, parts);
         }
         ledger
@@ -89,39 +283,29 @@ impl Ledger {
             let tile = snapshot
                 .tile_index_of(delta.owner)
                 .expect("a tile of the diff is in the snapshot");
-            let mut parts = self.take(delta.owner);
-            match (delta.before, delta.touched) {
+            let parts = self.take(delta.owner);
+            let parts = match (delta.before, delta.touched) {
                 (Some(before), Some(touched)) => {
                     let head = touched.start - after.start;
                     let tail = after.end - touched.end;
                     let old_tail = (before.end - before.start) - tail;
-                    let shift = |start: usize| {
-                        start + (after.end - after.start) - (before.end - before.start)
-                    };
-                    parts = parts
-                        .into_iter()
-                        .filter_map(|mut part| {
-                            if part.end() <= head {
-                                Some(part)
-                            } else if part.start >= old_tail {
-                                part.start = shift(part.start);
-                                Some(part)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
+                    // Parts that end at or before `touched` are kept, and so
+                    // are those that start in the unchanged tail: those move
+                    // with the tile's end, as they hold no start.
+                    let steps = &mut self.steps;
+                    let (left, rest) = split(parts.root, 0, &|_, end| end <= head, steps);
+                    let (_, right) = split(rest, bytes(&left), &|start, _| start < old_tail, steps);
+                    self.fill(snapshot, tile, left, right)
                 }
-                _ => parts.clear(),
-            }
-            self.fill(snapshot, tile, &mut parts);
+                _ => self.fill(snapshot, tile, None, None),
+            };
             self.put(delta.owner, parts);
         }
     }
 
-    /// The parts of the tile of `owner`, in source order.
-    pub fn parts(&self, owner: OwnerId) -> &[Part] {
-        self.tiles.get(&owner).map_or(&[], Vec::as_slice)
+    /// The parts of the tile of `owner` that `keep` keeps.
+    pub fn parts(&self, owner: OwnerId, keep: &impl Keep) -> Vec<(usize, &Part)> {
+        self.tiles.get(&owner).unwrap_or(&EMPTY).each(keep)
     }
 
     /// The owners of the tiles that have facts for `index`, in no order.
@@ -139,52 +323,58 @@ impl Ledger {
         self.tiles.is_empty()
     }
 
-    fn take(&mut self, owner: OwnerId) -> Vec<Part> {
+    fn take(&mut self, owner: OwnerId) -> Parts {
         for set in self.indexes.values_mut() {
             set.remove(&owner);
         }
         self.tiles.remove(&owner).unwrap_or_default()
     }
 
-    fn put(&mut self, owner: OwnerId, parts: Vec<Part>) {
+    fn put(&mut self, owner: OwnerId, parts: Parts) {
         for index in INDEXES {
-            if parts.iter().any(|part| index.holds(&part.facts)) {
+            if parts.holds(index) {
                 self.indexes.entry(index).or_default().insert(owner);
             }
         }
         self.tiles.insert(owner, parts);
     }
 
-    /// Read the parts of tile `tile` that `parts` (sorted, relative to the
-    /// tile) do not cover, so that they partition the tile.
-    fn fill(&mut self, snapshot: &Snapshot, tile: usize, parts: &mut Vec<Part>) {
+    /// The parts of tile `tile`: `left`, which starts the tile, then the
+    /// parts read for the gap, then `right`, which ends it. A read that
+    /// reaches into `right` drops the parts of it that it covers.
+    fn fill(&mut self, snapshot: &Snapshot, tile: usize, mut left: Tree, mut right: Tree) -> Parts {
         let bounds = snapshot.tile_bounds_at(tile).expect("a tile has bounds");
         let len = bounds.end - bounds.start;
-        let mut kept = std::mem::take(parts).into_iter().peekable();
-        let mut at = 0;
-        while at < len {
-            if let Some(part) = kept.next_if(|part| part.start == at) {
-                at = part.end();
-                parts.push(part);
-                continue;
+        loop {
+            let at = bytes(&left);
+            let gap = len - bytes(&right);
+            if at >= gap {
+                debug_assert_eq!(at, gap, "the parts partition the tile");
+                return Parts {
+                    root: merge(left, right, &mut self.steps),
+                };
             }
-            let part = self.read(snapshot, tile, bounds.start, at);
+            let (start, part) = self.read(snapshot, tile, bounds.start, at);
             // The read starts where the parts before it end: what is before
             // `touched` is as it was.
-            debug_assert_eq!(part.start, at, "a part read at a kept border starts there");
-            while parts.last().is_some_and(|last| last.end() > part.start) {
-                parts.pop();
+            debug_assert_eq!(start, at, "a part read at a kept border starts there");
+            let end = start + part.len;
+            if end > gap {
+                // A kept part that the read covers is stale.
+                right = split(right, gap, &|from, _| from < end, &mut self.steps).1;
             }
-            at = part.end();
-            // A kept part that the read covers is stale.
-            while kept.next_if(|old| old.start < at).is_some() {}
-            parts.push(part);
+            self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            left = merge(
+                left,
+                Some(Node::leaf(part, mixed(self.seed))),
+                &mut self.steps,
+            );
         }
     }
 
     /// The part of tile `tile` (which starts at `base`) that holds `at`,
-    /// relative to the tile.
-    fn read(&mut self, snapshot: &Snapshot, tile: usize, base: usize, at: usize) -> Part {
+    /// with its start relative to the tile.
+    fn read(&mut self, snapshot: &Snapshot, tile: usize, base: usize, at: usize) -> (usize, Part) {
         let point = Bounds::new(base + at, base + at);
         let nodes = snapshot
             .tile_nodes_in(tile, point)
@@ -198,10 +388,20 @@ impl Ledger {
             "the part that holds a point is around it"
         );
         self.read_bytes += read.end - read.start;
-        Part {
-            start: read.start - base,
-            len: read.end - read.start,
-            facts: derive(snapshot, &nodes, &tokens),
-        }
+        (
+            read.start - base,
+            Part {
+                len: read.end - read.start,
+                facts: derive(snapshot, &nodes, &tokens),
+            },
+        )
     }
+}
+
+/// A rank from a seed (SplitMix64): ranks that no text can order.
+fn mixed(seed: u64) -> u64 {
+    let mut z = seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }

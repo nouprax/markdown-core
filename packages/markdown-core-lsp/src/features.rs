@@ -3,8 +3,10 @@
 //! document and writes nothing.
 
 use crate::document::Document;
-use crate::facts::{destination_text, FlagCode, SemanticToken};
-use crate::ledger::Index;
+use crate::facts::{
+    destination_text, references as paired, Bracket, FlagCode, Reference, SemanticToken,
+};
+use crate::ledger::{All, Index, Meets, With};
 use crate::position::{line_end, to_position, to_range, Position};
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{Class, OwnerId, Partner, Snapshot, SourceText, Token, Unit};
@@ -45,9 +47,9 @@ fn each<'a, T>(
     let snapshot = document.snapshot();
     let mut out = Vec::new();
     for (_, start, owner) in ordered(snapshot, document.ledger.owners(index)) {
-        for part in document.ledger.parts(owner) {
+        for (at, part) in document.ledger.parts(owner, &With(index)) {
             for item in items(&part.facts) {
-                out.push((start + part.start, item));
+                out.push((start + at, item));
             }
         }
     }
@@ -78,10 +80,20 @@ pub fn semantic_tokens(document: &Document, unit: Unit, within: Option<Bounds>) 
             .tile_bounds_at(tile)
             .expect("a tile has bounds")
             .start;
-        for part in document.ledger.parts(owner) {
+        let parts = match within {
+            Some(bounds) => document.ledger.parts(
+                owner,
+                &Meets(
+                    bounds.start.saturating_sub(base),
+                    bounds.end.saturating_sub(base),
+                ),
+            ),
+            None => document.ledger.parts(owner, &All),
+        };
+        for (at, part) in parts {
             for token in &part.facts.tokens {
-                let start = base + part.start + token.start;
-                let end = base + part.start + token.end;
+                let start = base + at + token.start;
+                let end = base + at + token.end;
                 if within.is_some_and(|bounds| end <= bounds.start || start >= bounds.end) {
                     continue;
                 }
@@ -179,15 +191,34 @@ pub fn token_edits(old: &[u32], new: &[u32]) -> Vec<Value> {
 pub fn diagnostics(document: &Document, unit: Unit) -> Vec<Value> {
     let snapshot = document.snapshot();
     let text = snapshot.source_text();
-    each(document, Index::Flags, |facts| &facts.flags)
+    let mut flags: Vec<(Bounds, FlagCode, Option<Bounds>)> =
+        each(document, Index::Flags, |facts| &facts.flags)
+            .into_iter()
+            .map(|(base, flag)| {
+                (
+                    Bounds::new(base + flag.start, base + flag.end),
+                    flag.code,
+                    None,
+                )
+            })
+            .collect();
+    flags.extend(unresolved(document).into_iter().map(|reference| {
+        (
+            reference.whole,
+            FlagCode::UnresolvedReference,
+            Some(reference.label),
+        )
+    }));
+    flags.sort_unstable_by_key(|(bounds, _, _)| (bounds.start, bounds.end));
+    flags
         .into_iter()
-        .map(|(base, flag)| {
-            let (severity, message) = match flag.code {
+        .map(|(bounds, code, label)| {
+            let (severity, message) = match code {
                 FlagCode::UnresolvedReference => (
                     2,
                     format!(
                         "No definition for the reference \"{}\".",
-                        flag.label.as_deref().unwrap_or_default()
+                        label.map(|label| snapshot.slice(label)).unwrap_or_default()
                     ),
                 ),
                 FlagCode::UnclosedFence => (2, "No fence closes this block.".to_owned()),
@@ -199,9 +230,9 @@ pub fn diagnostics(document: &Document, unit: Unit) -> Vec<Value> {
                 }
             };
             json!({
-                "range": range(text, Bounds::new(base + flag.start, base + flag.end), unit),
+                "range": range(text, bounds, unit),
                 "severity": severity,
-                "code": flag.code.code(),
+                "code": code.code(),
                 "source": "markdown-core",
                 "message": message,
             })
@@ -324,7 +355,7 @@ pub fn folding(document: &Document) -> Vec<Value> {
         ranges.push((first, last));
     }
     for (tile, _, owner) in ordered(snapshot, document.ledger.owners(Index::Opens)) {
-        for part in document.ledger.parts(owner) {
+        for (_, part) in document.ledger.parts(owner, &With(Index::Opens)) {
             for &depth in &part.facts.opens {
                 let Some(bounds) = snapshot.container_bounds(tile, depth) else {
                     continue;
@@ -395,12 +426,17 @@ fn target(uri: &str, destination: &str) -> Option<String> {
         .find('/')
         .map_or(uri.len(), |at| scheme_end + at);
     let (origin, path) = uri.split_at(path_start);
-    let joined = if destination.starts_with('/') {
-        destination.to_owned()
+    // Only a path has dot segments: the query and the fragment of either
+    // are kept as written.
+    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    let (relative, rest) =
+        destination.split_at(destination.find(['?', '#']).unwrap_or(destination.len()));
+    let joined = if relative.starts_with('/') {
+        relative.to_owned()
     } else {
-        format!("{}{destination}", &path[..=path.rfind('/')?])
+        format!("{}{relative}", &path[..=path.rfind('/')?])
     };
-    Some(format!("{origin}{}", without_dots(&joined)))
+    Some(format!("{origin}{}{rest}", without_dots(&joined)))
 }
 
 /// The URL and the title of `destination`: a label is resolved through
@@ -500,17 +536,51 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
     let tile = snapshot.tile_at_byte(byte)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
     let owner = snapshot.tile_owner_at(tile)?;
-    document.ledger.parts(owner).iter().find_map(|part| {
-        part.facts
-            .labels
-            .iter()
-            .find(|label| {
-                let start = base + part.start + label.start;
-                let end = base + part.start + label.end;
-                start <= byte && byte <= end
-            })
-            .map(|label| label.label.clone())
+    let at = byte - base;
+    let linked = document
+        .ledger
+        .parts(owner, &Meets(at, at))
+        .into_iter()
+        .find_map(|(start, part)| {
+            part.facts
+                .labels
+                .iter()
+                .find(|label| start + label.start <= at && at <= start + label.end)
+                .map(|label| label.label.clone())
+        });
+    linked.or_else(|| {
+        unresolved_in(document, owner, base)
+            .into_iter()
+            .find(|found| found.whole.start <= byte && byte <= found.whole.end)
+            .map(|found| snapshot.slice(found.label))
     })
+}
+
+/// The unresolved references of the tile of `owner`, which starts at
+/// `base`: its brackets paired, which may be in several parts.
+fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Reference> {
+    paired(
+        document
+            .ledger
+            .parts(owner, &With(Index::Brackets))
+            .into_iter()
+            .flat_map(|(at, part)| {
+                part.facts.brackets.iter().map(move |bracket| Bracket {
+                    start: base + at + bracket.start,
+                    end: base + at + bracket.end,
+                    open: bracket.open,
+                })
+            }),
+    )
+}
+
+/// Every unresolved reference of the document, in source order.
+fn unresolved(document: &Document) -> Vec<Reference> {
+    let snapshot = document.snapshot();
+    ordered(snapshot, document.ledger.owners(Index::Brackets))
+        .into_iter()
+        .flat_map(|(_, base, owner)| unresolved_in(document, owner, base))
+        .collect()
 }
 
 /// The definition fact of the tile of `owner`, with its absolute bounds.
@@ -518,12 +588,16 @@ fn definition_of(document: &Document, owner: OwnerId) -> Option<Bounds> {
     let snapshot = document.snapshot();
     let tile = snapshot.tile_index_of(owner)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
-    let found = document.ledger.parts(owner).iter().find_map(|part| {
-        part.facts
-            .definitions
-            .first()
-            .map(|fact| Bounds::new(base + part.start + fact.start, base + part.start + fact.end))
-    });
+    let found = document
+        .ledger
+        .parts(owner, &With(Index::Definitions))
+        .into_iter()
+        .find_map(|(at, part)| {
+            part.facts
+                .definitions
+                .first()
+                .map(|fact| Bounds::new(base + at + fact.start, base + at + fact.end))
+        });
     found.or_else(|| snapshot.tile_bounds_at(tile))
 }
 
@@ -547,15 +621,18 @@ fn target_at(document: &Document, byte: usize) -> Option<OwnerId> {
     let tile = snapshot.tile_at_byte(byte)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
     let owner = snapshot.tile_owner_at(tile)?;
-    let label = document.ledger.parts(owner).iter().find_map(|part| {
-        part.facts
-            .definitions
-            .iter()
-            .find(|fact| {
-                base + part.start + fact.start <= byte && byte <= base + part.start + fact.end
-            })
-            .map(|fact| fact.label.clone())
-    })?;
+    let at = byte - base;
+    let label = document
+        .ledger
+        .parts(owner, &Meets(at, at))
+        .into_iter()
+        .find_map(|(start, part)| {
+            part.facts
+                .definitions
+                .iter()
+                .find(|fact| start + fact.start <= at && at <= start + fact.end)
+                .map(|fact| fact.label.clone())
+        })?;
     Some(snapshot.resolve_reference(&label)?.owner)
 }
 
@@ -578,15 +655,33 @@ pub fn references(
             out.push(json!({ "uri": uri, "range": range(text, bounds, unit) }));
         }
     }
-    for (base, label) in each(document, Index::Labels, |facts| &facts.labels) {
-        if snapshot
-            .resolve_reference(&label.label)
-            .is_some_and(|resolved| resolved.owner == target)
-        {
-            let bounds = Bounds::new(base + label.start, base + label.end);
-            out.push(json!({ "uri": uri, "range": range(text, bounds, unit) }));
-        }
-    }
+    let mut found: Vec<Bounds> = each(document, Index::Labels, |facts| &facts.labels)
+        .into_iter()
+        .filter(|(_, label)| {
+            snapshot
+                .resolve_reference(&label.label)
+                .is_some_and(|resolved| resolved.owner == target)
+        })
+        .map(|(base, label)| Bounds::new(base + label.start, base + label.end))
+        .collect();
+    // An unresolved reference resolves to nothing, unless the label of one
+    // is defined since the tile was read; `resolve_reference` tells.
+    found.extend(
+        unresolved(document)
+            .into_iter()
+            .filter(|reference| {
+                snapshot
+                    .resolve_reference(&snapshot.slice(reference.label))
+                    .is_some_and(|resolved| resolved.owner == target)
+            })
+            .map(|reference| reference.whole),
+    );
+    found.sort_unstable_by_key(|bounds| bounds.start);
+    out.extend(
+        found
+            .into_iter()
+            .map(|bounds| json!({ "uri": uri, "range": range(text, bounds, unit) })),
+    );
     out
 }
 

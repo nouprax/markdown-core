@@ -105,9 +105,19 @@ For each `TileDelta`:
 - both: `touched` is the part of the tile that reads otherwise. Parts that end
   at or before `touched.start` are kept; parts that start at or after the
   old start of the unchanged tail (`before.len() - (after.end - touched.end)`)
-  are kept and moved by `after.len() - before.len()`; the others are dropped
+  are kept, and they move with the end of the tile; the others are dropped
   and the gap is filled by reading parts again (§3.3), dropping any kept part
   that a new read overlaps.
+
+The parts of a tile are a balanced tree (a treap with random ranks), and each
+node holds the bytes of its subtree and, for each projection of §3.4, how many
+parts below it have facts for it. A part stores its length, not its start, so
+keeping the parts after `touched` moves them without visiting them: an edit
+is two splits and a merge, `O(log P)` for the `P` parts of the tile, plus
+the parts it reads. A request walks only the subtrees that meet its bytes
+(`Meets`) or that hold its projection (`With`), `O(log P + k)` for `k` parts.
+`tests/locality.rs` counts the nodes an edit visits (`Ledger::steps`) beside
+the bytes it reads (`Ledger::read_bytes`).
 
 The order of tiles is never stored: `Snapshot::tile_index_of(owner)` and
 `tile_owner_at(index)` give it in `O(log B)` when a projection needs it.
@@ -130,10 +140,11 @@ A part is read once, as `(TileNodes, Vec<Token>)`, and turned into one
 | Fact | From | Used by |
 | --- | --- | --- |
 | `tokens: Vec<SemanticToken>` (bytes, type, modifiers) | each `Token`, typed by the kinds of the nodes and heads that own it | semantic tokens |
-| `marks: Vec<Flag>` | `MarkState::{Unclosed, Unmatched, Unresolved}` delimiters, `NodeHead::closed == false` | diagnostics |
+| `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters, the fence of a `NodeHead` with `closed == false` | diagnostics |
+| `brackets: Vec<Bracket>` | `MarkState::Unresolved` brackets (`Open`, `Close`) | diagnostics, definition, references |
 | `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the `Content` tokens it owns | document symbols, folding |
 | `links: Vec<LinkFact>` | `Link` / `Embed` nodes with a URL or a label (`Destination::Url`, `Destination::Reference`); a label is resolved through `resolve_reference` when the request comes | document links, hover |
-| `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label, and unresolved full or collapsed references (the `Unresolved` bracket delimiters `[text][label]`, `[label][]`) | definition, references, diagnostics |
+| `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label | definition, references |
 | `definitions: Vec<Bounds>` | `Reference` nodes | references, hover |
 | `opens: Vec<u16>` | heads of `path` with an `opener` | folding |
 
@@ -146,8 +157,16 @@ ordinal). The modifiers add what the token is to its node (`delimiter`,
 `strikethrough`, `link`). Plain paragraph text and `Space` tokens are not
 emitted.
 
+An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
+may span parts: its text can be longer than a part. So a part keeps its
+`Unresolved` brackets alone, and a request pairs the brackets of a tile when
+it comes (`facts::references`): the brackets of a tile nest, so a stack pairs
+them, and a pair followed at once by another is a reference. What is
+reported does not depend on where the tile is cut.
+
 The ledger keeps one index per document-wide projection: the set of owners
-whose facts hold marks, headings, links, labels, definitions or openers. A
+whose facts hold flags, brackets, headings, links, labels, definitions or
+openers. A
 document-wide request (diagnostics, symbols, folding, links, references) walks
 its set, orders the owners by `tile_index_of`, and costs `O(F log B)` for `F`
 tiles with such facts, not `O(B)`.

@@ -5,6 +5,7 @@
 mod common;
 
 use common::{shapes, Client, Encoding, URI};
+use markdown_core_lsp::ledger::All;
 use serde_json::json;
 
 /// The most bytes one typed character may make the server read: a few
@@ -90,6 +91,58 @@ fn typing_reads_a_bounded_number_of_bytes_in_every_shape() {
         assert!(
             4 * four <= 6 * one + 1024,
             "{name}: {one} at N, {four} at 4N\n{report}"
+        );
+    }
+    println!("{report}");
+}
+
+/// Nodes of the tree of parts that typing `x` in the middle of `text`
+/// visits, and the count of parts of the largest tile.
+fn steps(text: &str) -> (usize, usize) {
+    let mut client = Client::new(Encoding::Utf16, json!({}));
+    client.open(text);
+    let ledger = |client: &Client| {
+        let document = client.server.document(URI).expect("open");
+        let snapshot = document.snapshot();
+        let most = (0..snapshot.tile_count())
+            .map(|tile| {
+                let owner = snapshot.tile_owner_at(tile).expect("an owner");
+                document.ledger.parts(owner, &All).len()
+            })
+            .max()
+            .unwrap_or(0);
+        (document.ledger.steps, most)
+    };
+    let (before, _) = ledger(&client);
+    let at = inside_word(text, 0.5);
+    client.change(at, at, "x");
+    let (after, most) = ledger(&client);
+    (after - before, most)
+}
+
+/// The parts of a tile are a tree: typing in a tile of `P` parts visits
+/// `O(log P)` of them, not each one (a part stores its length, not its
+/// start, so the parts after the edit move without a visit).
+#[test]
+fn typing_in_a_tile_of_many_parts_visits_a_logarithmic_number_of_them() {
+    let mut report = String::new();
+    for name in ["long-line", "wide-table"] {
+        let text = |n: usize| {
+            shapes(n)
+                .into_iter()
+                .find(|(shape, _)| *shape == name)
+                .expect("a shape")
+                .1
+        };
+        let (one, parts) = steps(&text(1000));
+        let (sixteen, more) = steps(&text(16000));
+        report.push_str(&format!(
+            "{name}: {one} steps for {parts} parts, {sixteen} for {more}\n"
+        ));
+        assert!(more >= 8 * parts, "{name}: the tile grows\n{report}");
+        assert!(
+            sixteen <= 2 * one + 64 && 8 * sixteen < more,
+            "{name}: typing visits parts linearly\n{report}"
         );
     }
     println!("{report}");

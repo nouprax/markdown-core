@@ -8,14 +8,20 @@ use common::{random_edit, shapes, Client, Encoding, Seeded, URI};
 use markdown_core::session::{Base, DialectProfile, ProfileChoice, Snapshot, Unit};
 use markdown_core_lsp::document::Document;
 use markdown_core_lsp::features;
+use markdown_core_lsp::ledger::{All, Part};
 use serde_json::json;
 
-fn parts(document: &Document) -> Vec<Vec<markdown_core_lsp::ledger::Part>> {
+fn parts(document: &Document) -> Vec<Vec<(usize, Part)>> {
     let snapshot: &Snapshot = document.snapshot();
     (0..snapshot.tile_count())
         .map(|tile| {
             let owner = snapshot.tile_owner_at(tile).expect("an owner");
-            document.ledger.parts(owner).to_vec()
+            document
+                .ledger
+                .parts(owner, &All)
+                .into_iter()
+                .map(|(start, part)| (start, part.clone()))
+                .collect()
         })
         .collect()
 }
