@@ -216,8 +216,9 @@ pub struct TileDelta {
     pub before: Option<Bounds>,
     /// Where the tile is; `None` for a removed tile.
     pub after: Option<Bounds>,
-    /// The part of `after` that reads otherwise: what is before it in the
-    /// tile and what is after it is as it was, moved. It is the whole tile,
+    /// The part of `after` that reads otherwise: each part of the tile
+    /// before it and after it reads as it did, moved (its bytes, tokens,
+    /// path and nodes). It is the whole tile,
     /// or a part of a long line of it, which
     /// [`Snapshot::tile_nodes_in`] and [`Snapshot::tile_tokens_in`] read
     /// alone. `None` for a removed tile.

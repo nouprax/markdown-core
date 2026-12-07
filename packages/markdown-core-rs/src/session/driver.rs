@@ -882,7 +882,8 @@ impl Finder<'_> {
                     part = hull(part, rec.around(edit.new_range, to));
                 }
             }
-            hull(part, self.probed(&rec)).unwrap_or(to)
+            let part = hull(part, self.probed(&rec)).unwrap_or(to);
+            self.beside(was, from, now, to, part)
         };
         self.list(TileDelta {
             owner: rec.owner(),
@@ -891,6 +892,36 @@ impl Finder<'_> {
             touched: Some(part),
             causes,
         });
+    }
+
+    /// The part of tile `now` (at `to`, and at `from` as tile `was`
+    /// before) that reads otherwise, from `part`, which holds what the
+    /// edits met: with each part beside it that reads otherwise too. A
+    /// part has a copy of what it is of: the kind of a block that is cut
+    /// in parts, the column of the first cell of a row, the fields of a
+    /// citation. Where one of those is another, each part with a copy
+    /// reads otherwise, up to the first part on each side that reads as
+    /// it did.
+    fn beside(&self, was: usize, from: Bounds, now: usize, to: Bounds, mut part: Bounds) -> Bounds {
+        let (old, new) = (&self.old.reader, &self.new.reader);
+        while part.end < to.end {
+            let back = from.end - (to.end - part.end);
+            match new.part_alike(now, part.end, old, was, back) {
+                Some((_, true)) => break,
+                Some((next, false)) if next.end > part.end => part.end = next.end,
+                _ => return to,
+            }
+        }
+        while part.start > to.start {
+            let at = part.start - 1;
+            let back = from.start + (at - to.start);
+            match new.part_alike(now, at, old, was, back) {
+                Some((_, true)) => break,
+                Some((next, false)) if next.start < part.start => part.start = next.start,
+                _ => return to,
+            }
+        }
+        part
     }
 
     /// The tiles of the other side that hold bytes of each of `tiles`,

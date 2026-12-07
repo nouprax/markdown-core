@@ -516,6 +516,69 @@ impl Reader<'_> {
             )
     }
 
+    /// The part of `tile` that holds byte `at`, and whether it reads as
+    /// the part of tile `there` of `other` that holds byte `far` does,
+    /// moved: its path, its nodes, its share of a leaf and its tokens, as
+    /// a host that keeps what it read of a part has them.
+    pub(crate) fn part_alike(
+        &self,
+        tile: usize,
+        at: usize,
+        other: &Reader<'_>,
+        there: usize,
+        far: usize,
+    ) -> Option<(Bounds, bool)> {
+        let (one, one_tokens) = self.read(self.pieces_in(tile, Bounds::new(at, at))?)?;
+        let (two, two_tokens) = other.read(other.pieces_in(there, Bounds::new(far, far))?)?;
+        let bounds = one.bounds;
+        let (from, to) = (one.bounds.start, two.bounds.start);
+        let local =
+            |bounds: Bounds, base: usize| Bounds::new(bounds.start - base, bounds.end - base);
+        // A head is told by its fields, and by where its opener is in the
+        // part.
+        let heads = |left: &Plan, right: &Plan| {
+            left.heads.len() == right.heads.len()
+                && left.heads.iter().zip(&right.heads).all(|(one, two)| {
+                    let (one, two) = (&one.shown, &two.shown);
+                    let opener = |head: &NodeHead, base: usize| {
+                        head.opener
+                            .map(|found| (local(found.bounds, base), found.head_nodes))
+                    };
+                    one.shell == two.shell
+                        && one.slot == two.slot
+                        && one.offset == two.offset
+                        && one.closed == two.closed
+                        && opener(one, from) == opener(two, to)
+                })
+        };
+        let piece = |plan: &Plan, base: usize| {
+            plan.piece
+                .as_ref()
+                .map(|piece| (local(piece.bounds, base), piece.literal.clone()))
+        };
+        let tokens = |list: &[Token], base: usize| -> Vec<(Bounds, Class, TokenOwner)> {
+            list.iter()
+                .map(|token| (local(token.bounds, base), token.class, token.owner))
+                .collect()
+        };
+        // The nodes of the part that starts first are moved to the other.
+        let moved = |nodes: &[Node], shift: usize| -> Vec<Node> {
+            nodes
+                .iter()
+                .map(|node| clone_shifted(node, shift).0)
+                .collect()
+        };
+        let same = one.bounds.end - from == two.bounds.end - to
+            && heads(&one, &two)
+            && piece(&one, from) == piece(&two, to)
+            && tokens(&one_tokens, from) == tokens(&two_tokens, to)
+            && Node::alike(
+                moved(&one.nodes, to.saturating_sub(from)),
+                moved(&two.nodes, from.saturating_sub(to)),
+            );
+        Some((bounds, same))
+    }
+
     /// The plan and the tokens of the stretch `pieces` of a tile.
     pub(crate) fn read(&self, pieces: Range<usize>) -> Option<(Plan, Vec<Token>)> {
         self.scan(pieces).map(|(plan, tokens, ..)| (plan, tokens))

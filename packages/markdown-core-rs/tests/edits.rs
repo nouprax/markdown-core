@@ -2163,6 +2163,22 @@ fn a_line_under_another_underline_reads_as_it_did() {
     diffs::check_diff(&after.text(), &before, &after, &diff);
 }
 
+/// A paragraph that a line after it makes a setext heading is another
+/// block: each part of its tile reads otherwise, the parts before the edit
+/// too.
+#[test]
+fn a_paragraph_that_becomes_a_heading_reads_otherwise_whole() {
+    let source = "  -`id}\n      - item~~`- item 8\n  -  9\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let before = session.snapshot();
+    let at = source.find(" 9").expect("the item");
+    let (after, diff) = session
+        .submit_edits(before.revision(), &[Edit::delete(at + 1, at + 2)])
+        .expect("delete");
+    assert_eq!(after.materialize_ast(), baseline_parse(&after.text()));
+    diffs::check_diff(&after.text(), &before, &after, &diff);
+}
+
 /// The attributes that end the last line of a setext heading are read
 /// from where they start: a line is cut in none that could end it, so the
 /// underline that comes after finds them whole.
