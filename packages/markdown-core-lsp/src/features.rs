@@ -589,14 +589,16 @@ pub fn hover(document: &Document, byte: usize, unit: Unit) -> Option<Value> {
 /// The item of `items` (bounds, item) around `at`: the innermost one that
 /// holds it (a reference image can be inside a reference link), or else one
 /// that ends at it. Two links can touch, and the byte where one ends is the
-/// first byte of the other.
+/// first byte of the other. Items come outer first (facts are read in tree
+/// order), so of two that hold `at` with the same bounds, which happens when
+/// both are clipped to a part inside them, the later is the inner.
 fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<T> {
     let mut inner: Option<(usize, T)> = None;
     let mut ending = None;
     for (bounds, item) in items {
         let width = bounds.end - bounds.start;
         if bounds.start <= at && at < bounds.end {
-            if inner.as_ref().is_none_or(|(was, _)| width < *was) {
+            if inner.as_ref().is_none_or(|(was, _)| width <= *was) {
                 inner = Some((width, item));
             }
         } else if bounds.end == at && ending.is_none() {
@@ -652,7 +654,7 @@ fn unresolved_in(document: &Document, owner: OwnerId, base: usize) -> Vec<Refere
         }),
         &links_from,
         |at| image_at(snapshot, at),
-        |label| label_like(&snapshot.slice(label)),
+        |label| label_like(snapshot, label),
     )
 }
 
@@ -662,18 +664,33 @@ fn image_at(snapshot: &Snapshot, at: usize) -> bool {
     snapshot.slice(Bounds::new(at, at + 1)) == "!"
 }
 
-/// Whether `text` can be the label of a definition (`CommonMark` §4.7): not
-/// blank, at most 999 characters, and no bracket that no backslash escapes.
-/// Two pairs of brackets side by side whose second is no label are text.
-fn label_like(text: &str) -> bool {
-    let mut escaped = false;
-    for c in text.chars() {
+/// Whether `label` can be the label of a definition (`CommonMark` §4.7):
+/// not blank, at most 999 characters, and no bracket that no backslash
+/// escapes. Two pairs of brackets side by side whose second is no label are
+/// text. The text is read in place and only up to the first character that
+/// rules it out: nested brackets offer many long candidates.
+fn label_like(snapshot: &Snapshot, label: Bounds) -> bool {
+    const MOST: usize = 999;
+    // A character is at most four bytes.
+    if label.end - label.start > 4 * MOST {
+        return false;
+    }
+    let Ok(chunks) = snapshot.source_text().chunks(label) else {
+        return false;
+    };
+    let (mut escaped, mut count, mut blank) = (false, 0, true);
+    for c in chunks.flat_map(str::chars) {
         if !escaped && matches!(c, '[' | ']') {
             return false;
         }
         escaped = !escaped && c == '\\';
+        blank &= c.is_whitespace();
+        count += 1;
+        if count > MOST {
+            return false;
+        }
     }
-    !text.trim().is_empty() && text.chars().count() <= 999
+    !blank
 }
 
 /// Every unresolved reference of the document, in source order.

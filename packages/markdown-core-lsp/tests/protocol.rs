@@ -400,6 +400,20 @@ fn a_reference_around_a_reference_is_no_reference() {
 }
 
 #[test]
+fn a_reference_image_in_a_reference_link_is_found_inside_a_long_text() {
+    let words = "word ".repeat(1000);
+    let text = format!("[![{words}][img]][outer]\n\n[img]: /i\n[outer]: /o\n");
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let found = client.result(
+        "textDocument/definition",
+        json!({ "textDocument": client.doc(), "position": client.position(2500) }),
+    );
+    let img = text.matches('\n').count() - 2;
+    assert_eq!(found["range"]["start"]["line"], img, "{found}");
+}
+
+#[test]
 fn a_query_only_link_targets_the_document() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](?view=raw)\n");

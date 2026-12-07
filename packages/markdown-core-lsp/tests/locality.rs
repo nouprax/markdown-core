@@ -167,3 +167,28 @@ fn a_part_of_many_inline_nodes_reads_in_linear_time() {
         "{one:?} at N, {eight:?} at 8N: reading is not linear"
     );
 }
+
+/// Pairing the brackets of a tile reads each candidate label only up to what
+/// rules it out: nested pairs offer many long candidates. A definition
+/// request pairs the brackets of the tile it is in.
+#[test]
+fn nested_brackets_pair_in_linear_time() {
+    let time = |n: usize| {
+        let text = format!("{}z{}\n", "[a][".repeat(n), "]".repeat(n));
+        let mut client = Client::new(Encoding::Utf16, json!({}));
+        client.open(&text);
+        let started = std::time::Instant::now();
+        client.result(
+            "textDocument/definition",
+            json!({ "textDocument": client.doc(), "position": client.position(1) }),
+        );
+        started.elapsed()
+    };
+    time(1000);
+    let (one, eight) = (time(4000), time(32000));
+    // Linear is 8x; quadratic is 64x. Allow noise up to 24x.
+    assert!(
+        eight < one * 24,
+        "{one:?} at N, {eight:?} at 8N: pairing is not linear"
+    );
+}
