@@ -345,7 +345,7 @@ impl Node {
 
     /// Whether this is a bracket of citations whose last citation is of
     /// an author in the text with no key here.
-    pub(crate) fn keyless_author(&self) -> bool {
+    pub(crate) fn lone_author(&self) -> bool {
         let Kind::Cite { citations } = &self.kind else {
             return false;
         };
@@ -380,7 +380,7 @@ impl Node {
     }
 
     /// Give the last citation of this bracket the key `key`, of an author
-    /// in the text ([`Node::keyless_author`]).
+    /// in the text ([`Node::lone_author`]).
     pub(crate) fn lend_key(&mut self, key: String) {
         if let Kind::Cite { citations } = &mut self.kind {
             if let Some(Kind::Citation {

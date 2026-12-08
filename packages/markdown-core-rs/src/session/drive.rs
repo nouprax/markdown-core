@@ -2149,7 +2149,7 @@ impl<'a> Reader<'a> {
                 if floor && chain.is_empty() {
                     shell.in_group();
                 }
-                if mute && chain.is_empty() && shell.keyless_author() {
+                if mute && chain.is_empty() && shell.lone_author() {
                     if let Some(key) = self.key_before(spot.tile) {
                         shell.lend_key(key);
                     }
