@@ -43,11 +43,13 @@ use std::sync::Arc;
 
 const INIT_WIN_BYTES: usize = 1024;
 
-/// A row of a table is cut after a pipe that closes a cell whose count in
-/// the row is a multiple of this, where the piece is half of `ROW_BYTES`
-/// by then: where the row is cut turns on its cells, so that bytes
-/// written in a cell move no cut after it.
-const ROW_CELLS: usize = 64;
+/// A row of a table is cut after a pipe where the number for the bytes
+/// right after it is a multiple of this ([`cell_key`]), where the piece is
+/// half of `ROW_BYTES` by then: one pipe in this much is such a place, so
+/// that a piece is little more than half of `ROW_BYTES`. Where the row is
+/// cut turns on its bytes around each pipe, so that bytes written in a
+/// cell, or a cell more or less, move no cut but the next.
+const ROW_CELLS: usize = 8;
 
 /// A row of a table is cut after the first pipe that is this far in a
 /// piece of it: no piece of a row is much larger, but for a cell that is,
@@ -1788,7 +1790,9 @@ fn replace_tiles(
             let kept: Vec<usize> = (old_idx..old_tile_count)
                 .filter_map(|at| {
                     let (start, rec) = prior.tree.tile_at(at)?;
-                    let cut = rec.entry_state.in_line();
+                    // A piece that starts in a line: in its text, or at a
+                    // border of a row.
+                    let cut = rec.entry_state.pos == LinePos::MidLine;
                     Some((pos_map.old_to_new(start, Side::Right), cut))
                 })
                 .skip_while(|(moved, _)| *moved <= cur_new_pos)
@@ -6673,7 +6677,15 @@ fn scan_tile_once(
                 };
                 // The cell whose text goes on here ends its tile.
                 let each = if text { (1, 0) } else { per };
-                match row_part(&window, (0, 0), whole, (cells, false), each, words, None) {
+                match row_part(
+                    &window,
+                    (0, 0),
+                    whole,
+                    (cells, false),
+                    (each, kept),
+                    words,
+                    None,
+                ) {
                     RowCut::At(found) => cut = Some((found, false)),
                     RowCut::Text(found) => cut = Some((found, true)),
                     RowCut::Wider => {
@@ -6776,7 +6788,15 @@ fn scan_tile_once(
                     .zip(row.filter(|_| !resumed));
                 if let Some((from, sort)) = from {
                     let fed = held.or(Some((fed, 0)));
-                    match row_part(&window, (from, cur), true, (0, true), per, words(sort), fed) {
+                    match row_part(
+                        &window,
+                        (from, cur),
+                        true,
+                        (0, true),
+                        (per, kept),
+                        words(sort),
+                        fed,
+                    ) {
                         RowCut::At(found) => cut = Some((found, false)),
                         RowCut::Text(found) => cut = Some((found, true)),
                         RowCut::Wider => {
@@ -7625,10 +7645,35 @@ fn pipe_from(window: &[u8], from: usize, end: usize) -> Option<usize> {
     (from..end).find(|at| window[*at] == b'|' && (*at == 0 || window[*at - 1] != b'\\'))
 }
 
+/// How much bytes after a pipe of a row tell whether the row is cut there.
+const KEY_BYTES: usize = 8;
+
+/// A number for the bytes right after the pipe before `at` in `window`, up
+/// to `KEY_BYTES` of them and no further than the next pipe or `end`: a
+/// row is cut at a pipe where it is a multiple of the cells a piece has,
+/// so that where a row is cut is told by its bytes around each place
+/// alone, and a cell more or less before it moves no cut after it. `None`
+/// tells that the window ends before the bytes that tell do.
+fn cell_key(window: &[u8], at: usize, end: usize, whole: bool) -> Option<u64> {
+    let stop = (at + KEY_BYTES).min(end);
+    let stop = pipe_from(window, at, stop).unwrap_or(stop);
+    if stop < at + KEY_BYTES && stop == window.len() && !whole {
+        return None;
+    }
+    // FNV-1a over the bytes, mixed once more.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in &window[at..stop] {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    Some(hash ^ (hash >> 32))
+}
+
 /// Where the row of a table that goes on from `from`, in a tile or a line
-/// that starts at `start`, is cut: after the first pipe that closes a cell
-/// which is one of each `per.0` of its row and is half of `per.1` bytes
-/// on, or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
+/// that starts at `start`, is cut: after the first pipe that is half of
+/// `per.1` bytes on and whose key is a multiple of `per.0` ([`cell_key`]),
+/// or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
 /// `from`, and `fresh` tells that the row starts there: a pipe that starts
 /// it closes no cell. The line is `whole` in the window when its end is.
 /// A cell before that pipe that is more than `most` bytes is cut in its
@@ -7639,7 +7684,7 @@ fn row_cut(
     (from, start): (usize, usize),
     whole: bool,
     (mut cells, fresh): (usize, bool),
-    per: (usize, usize),
+    (per, kept): ((usize, usize), &[usize]),
     most: usize,
 ) -> RowCut {
     let end = window[from..]
@@ -7652,6 +7697,12 @@ fn row_cut(
     let mut lead = fresh;
     // How much cells ended after `from`.
     let mut here = 0;
+    // The pipe with the least key so far that the row could be cut at: its
+    // key, where it is, the cells before it, and how far was read.
+    let mut best: Option<(u64, usize, usize, usize)> = None;
+    // The first pipe that the row was cut at before, of those it could be
+    // cut at.
+    let mut held: Option<(u64, usize, usize, usize)> = None;
     loop {
         let pipe = pipe_from(window, at, end);
         let stop = pipe.unwrap_or(end);
@@ -7676,14 +7727,42 @@ fn row_cut(
         cells += 1;
         here += 1;
         let size = at - start;
-        if size < per.1 && (!cells.is_multiple_of(per.0) || 2 * size < per.1) {
+        if 2 * size < per.1 {
             continue;
         }
-        return match window[at..end].iter().position(|byte| !blank(byte)) {
-            Some(more) => RowCut::At((at, cells, at + more + 1)),
-            None if whole || end < window.len() => RowCut::None,
-            None => RowCut::Wider,
+        // Whether the pipe is one to cut at is told by the bytes right
+        // after it, wherever the piece starts; they were read too.
+        let Some(key) = cell_key(window, at, end, whole) else {
+            return RowCut::Wider;
         };
+        let told = (at + KEY_BYTES).min(end);
+        let Some(more) = window[at..end].iter().position(|byte| !blank(byte)) else {
+            // The row ends here.
+            return if whole || end < window.len() {
+                RowCut::None
+            } else {
+                RowCut::Wider
+            };
+        };
+        let place = (key, at, cells, (at + more + 1).max(told));
+        if key.is_multiple_of(per.0 as u64) {
+            return RowCut::At((at, cells, place.3));
+        }
+        // Where no pipe is one to cut at by `per.1` bytes on, the row is
+        // cut where it was cut before (`kept`), and else at the pipe whose
+        // key is least, the first of those alike: a row of cells alike is
+        // cut where it is half of `per.1` on, and where it was cut before
+        // once a cell of it is another.
+        if best.is_none_or(|(least, ..)| key < least) {
+            best = Some(place);
+        }
+        if held.is_none() && kept.contains(&at) {
+            held = Some(place);
+        }
+        if size >= per.1 {
+            let (_, at, cells, _) = held.or(best).unwrap_or(place);
+            return RowCut::At((at, cells, place.3));
+        }
     }
     if whole || end < window.len() {
         RowCut::None
@@ -7704,10 +7783,11 @@ fn row_part(
     place: (usize, usize),
     whole: bool,
     state: (usize, bool),
-    per: (usize, usize),
+    (per, held): ((usize, usize), &[usize]),
     words: Option<(&[usize], usize, usize, bool)>,
     fed: Option<(usize, usize)>,
 ) -> RowCut {
+    let per = (per, held);
     // The cells of a delimiter row hold no words.
     let Some((kept, span, floor, ends)) = words else {
         return row_cut(window, place, whole, state, per, usize::MAX);
