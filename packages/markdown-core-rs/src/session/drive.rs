@@ -2126,6 +2126,16 @@ impl<'a> Reader<'a> {
             // author in the text, as the read of the group tells
             // (`fuse_cites`).
             let floor = matches!(lines, LeafLines::Text { floor: true, .. });
+            // A suffix of a key on the lines before the piece has none of
+            // its delimiters there: the citation is of that key, which
+            // the piece before tells.
+            let mute = matches!(
+                lines,
+                LeafLines::Text {
+                    mute: (true, _),
+                    ..
+                }
+            );
             // The last nodes of the lines, each in the one before.
             let mut chain = vec![];
             let mut list = node.inner_lines();
@@ -2139,6 +2149,11 @@ impl<'a> Reader<'a> {
                 if floor && chain.is_empty() {
                     shell.in_group();
                 }
+                if mute && chain.is_empty() && shell.keyless_author() {
+                    if let Some(key) = self.key_before(spot.tile) {
+                        shell.lend_key(key);
+                    }
+                }
                 chain.push(shell);
                 list = node.inner();
             }
@@ -2149,6 +2164,34 @@ impl<'a> Reader<'a> {
         }
         out.reverse();
         out
+    }
+
+    /// The key of the citation of an author in the text that the text of
+    /// the piece before `piece` ends in: the suffix of that key goes on in
+    /// `piece`, which holds none of its delimiters (`O(log B)`).
+    fn key_before(&self, piece: usize) -> Option<String> {
+        let (_, rec) = self.tree.tile_at(piece.checked_sub(1)?)?;
+        let node = rec.rel_items.iter().rev().find_map(|item| match item {
+            TileItem::Node(TileNode::Leaf {
+                node,
+                lines: LeafLines::Text { .. },
+                ..
+            }) => Some(node),
+            _ => None,
+        })?;
+        let Kind::Cite { citations } = &node.inner_lines()?.last()?.kind else {
+            return None;
+        };
+        citations
+            .iter()
+            .rev()
+            .find_map(|citation| match &citation.kind {
+                Kind::Citation {
+                    referent: Referent::Bib { key, .. },
+                    ..
+                } if !key.is_empty() => Some(key.clone()),
+                _ => None,
+            })
     }
 
     /// What the pieces from `piece` on hold of the `count` nodes of the
@@ -2231,6 +2274,60 @@ impl<'a> Reader<'a> {
     /// ends where the `;` after it is.
     pub(crate) fn span_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
         self.close_in(piece, level, |stats| stats.spans)
+    }
+
+    /// The piece that opens the whole of the node of the text of a
+    /// paragraph which is open where the piece `piece` starts, at `level`
+    /// of those by [`Spans::spans`], the innermost first: where a piece
+    /// starts it again at a seam of its own (a group that goes on through
+    /// lines, or the suffix of a key before it), the node goes on from
+    /// the node before, and that is asked in turn (`O(log B)` a step).
+    pub(crate) fn whole_opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let mut found = self.span_opener(piece, level)?;
+        while self.seamed(found.0) {
+            match self.span_opener(found.0, 0) {
+                Some(more) if more.0 < found.0 => found = more,
+                _ => break,
+            }
+        }
+        Some(found)
+    }
+
+    /// The piece that closes the whole of the node of the text of a
+    /// paragraph which the piece `piece` leaves open, at `level` of those
+    /// by [`Spans::spans`] ([`Reader::whole_opener`]).
+    pub(crate) fn whole_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let mut found = self.span_closer(piece, level)?;
+        while self.seamed(found.0 + 1) {
+            match self.span_closer(found.0 + 1, 0) {
+                Some(more) if more.0 > found.0 => found = more,
+                _ => break,
+            }
+        }
+        Some(found)
+    }
+
+    /// Whether the text of the piece `piece` starts the innermost node of
+    /// the text before it again at a seam: it holds none of its delimiters
+    /// before (`mute`), or it is a group that goes on through lines
+    /// (`floor`).
+    fn seamed(&self, piece: usize) -> bool {
+        self.tree.tile_at(piece).is_some_and(|(_, rec)| {
+            rec.rel_items.iter().any(|item| {
+                matches!(
+                    item,
+                    TileItem::Node(TileNode::Leaf {
+                        resumed: true,
+                        lines: LeafLines::Text { floor: true, .. }
+                            | LeafLines::Text {
+                                mute: (true, _),
+                                ..
+                            },
+                        ..
+                    })
+                )
+            })
+        })
     }
 
     fn open_in(

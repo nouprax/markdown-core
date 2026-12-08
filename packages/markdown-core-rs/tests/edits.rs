@@ -6405,3 +6405,57 @@ fn a_cut_title_line_of_a_callout_reads_as_a_whole_one() {
     let touched = diff.tiles[0].touched.expect("touched");
     assert!(touched.end - touched.start < 2 << 10, "{touched:?}");
 }
+
+/// A citation of an author in the text whose suffix goes on over lines:
+/// the part of each line holds the key, and a key that turns touches
+/// each line of the citation.
+#[test]
+fn a_suffix_on_lines_after_its_key_is_of_that_key() {
+    let source = "@smith\n[p. 1\ny]\n";
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    let snapshot = session.snapshot();
+    let whole = snapshot.tile_nodes(0).expect("the tile");
+    for at in [0, 7, 13] {
+        let part = snapshot
+            .tile_nodes_in(0, Bounds::new(at, at))
+            .expect("a part");
+        let cite = |nodes: &[Node]| {
+            let mut left: Vec<&Node> = nodes.iter().collect();
+            while let Some(node) = left.pop() {
+                if let Kind::Citation { referent, .. } = &node.kind {
+                    return Some(format!("{referent:?}"));
+                }
+                left.extend(node.owned());
+            }
+            None
+        };
+        let heads: Vec<String> = part
+            .path
+            .iter()
+            .map(|head| format!("{:?}", head.shell.kind))
+            .collect();
+        assert!(
+            cite(&part.nodes)
+                .or_else(|| heads.iter().find(|head| head.contains("Cite")).cloned())
+                .is_some_and(|found| found.contains("smith")),
+            "{at}: {part:?}"
+        );
+        // No part puts the suffix of the key in its prefix.
+        let mut left: Vec<&Node> = part.nodes.iter().collect();
+        while let Some(node) = left.pop() {
+            if let Kind::Citation { prefix, .. } = &node.kind {
+                assert!(prefix.is_empty(), "{at}: {part:?}");
+            }
+            left.extend(node.owned());
+        }
+    }
+    assert!(!whole.nodes.is_empty());
+    let (_, diff) = session
+        .submit_edits(session.revision(), &[Edit::replace(1, 6, "jones")])
+        .expect("edit");
+    assert_eq!(diff.tiles[0].touched, Some(Bounds::new(0, 16)), "{diff:?}");
+    let steps = [FuzzStep::Lone(Edit::replace(1, 6, "jones"))];
+    for short in [false, true] {
+        check_trace(source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+}

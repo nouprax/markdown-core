@@ -1075,13 +1075,18 @@ impl Finder<'_> {
         };
         // Which piece opens or ends a node that reads otherwise: the
         // stretch of a citation where the fields of the group are as they
-        // were, and else the node.
+        // were, and else the whole node, over the seams where pieces start
+        // it again. Both are found by the levels of `Spans::spans`, which
+        // `tails` and `heads` count by. A citation of an author in the
+        // text is one key and its suffix: the whole of it reads otherwise.
         let stretch = |one: Option<&Node>, two: Option<&Node>| {
             matches!(
                 (one.map(|node| &node.kind), two.map(|node| &node.kind)),
                 (Some(Kind::Cite { .. }), Some(Kind::Cite { .. }))
             ) && one.map(|node| (&node.anchor, &node.attributes))
                 == two.map(|node| (&node.anchor, &node.attributes))
+                && !one.is_some_and(Node::of_author)
+                && !two.is_some_and(Node::of_author)
         };
         while first > tile.start {
             let enter = tree
@@ -1103,7 +1108,7 @@ impl Finder<'_> {
                 let found = if stretch(one, two) {
                     new.span_opener(first, level)
                 } else {
-                    new.opener(first, level)
+                    new.whole_opener(first, level)
                 };
                 to = to.min(found.map_or(tile.start, |(piece, _)| piece.max(tile.start)));
             }
@@ -1129,7 +1134,7 @@ impl Finder<'_> {
                     let found = if stretch(one, two) {
                         new.span_closer(last - 1, level)
                     } else {
-                        new.closer(last - 1, level)
+                        new.whole_closer(last - 1, level)
                     };
                     to = to.max(found.map_or(tile.end, |(piece, _)| (piece + 1).min(tile.end)));
                 }

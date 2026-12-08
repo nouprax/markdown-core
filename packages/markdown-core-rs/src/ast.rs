@@ -343,6 +343,56 @@ impl Node {
         }
     }
 
+    /// Whether this is a bracket of citations whose last citation is of
+    /// an author in the text with no key here.
+    pub(crate) fn keyless_author(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.last().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    key,
+                    mode: Mode::AuthorInText,
+                },
+                ..
+            }) if key.is_empty()
+        )
+    }
+
+    /// Whether this is a bracket of citations whose last citation is of
+    /// an author in the text.
+    pub(crate) fn of_author(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.last().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    mode: Mode::AuthorInText,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// Give the last citation of this bracket the key `key`, of an author
+    /// in the text ([`Node::keyless_author`]).
+    pub(crate) fn lend_key(&mut self, key: String) {
+        if let Kind::Cite { citations } = &mut self.kind {
+            if let Some(Kind::Citation {
+                referent: Referent::Bib { key: own, .. },
+                ..
+            }) = citations.last_mut().map(|citation| &mut citation.kind)
+            {
+                *own = key;
+            }
+        }
+    }
+
     /// Read the citations of this group as those of a bracket: no key in
     /// it is an author in the text.
     pub(crate) fn in_group(&mut self) {
