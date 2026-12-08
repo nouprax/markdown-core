@@ -3144,9 +3144,10 @@ fn settle(
             afresh = true;
             continue;
         }
-        // Lines that raw text holds are settled as text is: what each reads
-        // as alone is what it reads as once the raw text holds it no more,
-        // so a flip of the raw text has nothing of them to settle.
+        // Lines that raw text holds as they are written wait for nothing.
+        if veiled(&state.tree, tile) {
+            return (None, reread);
+        }
         let keep = |state: &mut DriverState, kept: &[usize], follows: Asked| {
             if data.kept != kept || data.follows != follows {
                 let mut next = (*rec).clone();
@@ -3462,6 +3463,10 @@ fn hulls(state: &DriverState, read: &[usize], formed: &[(usize, (usize, usize))]
             continue;
         }
         if prose_of(rec).is_none() {
+            continue;
+        }
+        // Lines that raw text holds as written are read as they are.
+        if veiled(tree, tile) {
             continue;
         }
         // A construct that the text after the tile forms goes on to its
@@ -8792,11 +8797,13 @@ fn compile_block_record(
             .iter()
             .filter(|host| hosted(node, host))
             .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
+        // What reads on at the end of a line is told too: it ties no line
+        // (no sort of ties holds it), but a line that raw text held, and
+        // holds no more, is settled by it ([`flip`]).
         *ends = own;
         if let Some(lines) = united {
             ends.shows |= lines.shows;
         }
-        ends.offers &= !SpanEnds::MORE;
         // Attributes that end the line of a heading are text where a
         // token of its text ends in them: what scans, or waits, at the
         // end of lines before them is asked of them with the text of
