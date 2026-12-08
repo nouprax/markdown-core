@@ -1079,6 +1079,10 @@ struct Bare {
     loose: (usize, usize),
 }
 
+/// A run of tiles that brackets span, and the unresolved references of
+/// it: each whole and its label ([`Reader::unresolved_around`]).
+type Run = (Range<usize>, Vec<(Bounds, Bounds)>);
+
 impl Bare {
     /// The pairs of the brackets, the inner first: each in the order of
     /// its `]`, which is the order the parser tells them in.
@@ -1213,12 +1217,29 @@ impl Reader<'_> {
         tile: usize,
         footnotes: bool,
     ) -> Option<Vec<(Bounds, Bounds)>> {
+        let pieces = self.pieces(tile)?;
+        let (from, _) = self.tree.tile_at(pieces.start)?;
+        let (end, rec) = self.tree.tile_at(pieces.end - 1)?;
+        let within = Bounds::new(from, end + rec.tile_bytes);
+        let (_, mut out) = self.unresolved_around(tile, footnotes)?;
+        out.retain(|(whole, _)| whole.start < within.end && within.start < whole.end);
+        Some(out)
+    }
+
+    /// The tiles that the brackets of `tile` span, and the unresolved
+    /// references of those tiles, in source order ([`Reader::unresolved_in`]):
+    /// each bracket of those tiles pairs in them, so that the tiles of one
+    /// such run tell the same and a pass over all of them reads each run once.
+    pub(crate) fn unresolved_around(&self, tile: usize, footnotes: bool) -> Option<Run> {
         let mut bare = self.bare_of(tile)?;
         if bare.brackets.is_empty() {
-            return Some(vec![]);
+            return Some((tile..tile + 1, vec![]));
         }
         let (mut first, mut last) = (tile, tile);
         let count = self.tree.tile_count();
+        // The tiles before, the nearest first: laid before the tile once
+        // all are read.
+        let mut befores = vec![];
         while bare.loose.0 > 0 && first > 0 {
             first -= 1;
             let before = self.bare_of(first)?;
@@ -1227,8 +1248,15 @@ impl Reader<'_> {
                 bare.loose.0 - met + before.loose.0,
                 bare.loose.1 + before.loose.1 - met,
             );
-            bare.brackets.splice(0..0, before.brackets);
-            bare.notes.splice(0..0, before.notes);
+            befores.push(before);
+        }
+        if !befores.is_empty() {
+            let own = core::mem::take(&mut bare);
+            bare.loose = own.loose;
+            for before in befores.into_iter().rev().chain([own]) {
+                bare.brackets.extend(before.brackets);
+                bare.notes.extend(before.notes);
+            }
         }
         while bare.loose.1 > 0 && last + 1 < count {
             last += 1;
@@ -1241,10 +1269,6 @@ impl Reader<'_> {
             bare.brackets.extend(after.brackets);
             bare.notes.extend(after.notes);
         }
-        let pieces = self.pieces(tile)?;
-        let (from, _) = self.tree.tile_at(pieces.start)?;
-        let (end, rec) = self.tree.tile_at(pieces.end - 1)?;
-        let within = Bounds::new(from, end + rec.tile_bytes);
         let pairs = bare.pairs();
         let senses = self.senses(&pairs, footnotes);
         // The pairs of each label, in the order of their `]`: a label is
@@ -1269,14 +1293,15 @@ impl Reader<'_> {
                 if taken[*index] || !pair.active || (!pair.embed && bare.walls(pair, &formed)) {
                     continue;
                 }
-                formed.insert(pair.open.start);
+                // A link holds images: only a link walls off those around.
+                if !pair.embed {
+                    formed.insert(pair.open.start);
+                }
                 if let Some(next) = sense.next {
                     taken[next] = true;
                     marked.push(next);
                     let whole = Bounds::new(pair.open.start, pairs[next].close.end);
-                    if whole.start < within.end && within.start < whole.end {
-                        out.push((whole, sense.label));
-                    }
+                    out.push((whole, sense.label));
                 }
             }
             for next in marked {
@@ -1284,7 +1309,7 @@ impl Reader<'_> {
             }
         }
         out.sort_by_key(|(whole, _)| whole.start);
-        Some(out)
+        Some((first..last + 1, out))
     }
 
     /// What each of `pairs` would be, were its label defined: none where

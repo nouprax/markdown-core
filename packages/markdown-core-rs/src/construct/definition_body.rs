@@ -322,27 +322,52 @@ fn marker_test_after(tokenizer: &mut Tokenizer) -> State {
     }
 }
 
-/// Whether the raw line starting at `index` may hold a definition marker,
-/// after the bytes a container prefix may have: a quick refusal of almost
-/// every line, before a lookahead decides. `at` tells each byte of the
-/// text, and none where the text ends.
-pub fn marks(at: impl Fn(usize) -> Option<u8>, mut index: usize) -> bool {
-    while matches!(at(index), Some(b'\t' | b' ' | b'>')) {
-        index += 1;
-    }
-    at(index) == Some(b':') && matches!(at(index + 1), None | Some(b'\t' | b'\n' | b'\r' | b' '))
+/// The start of a raw line: how much bytes a container prefix may have
+/// it start with, and the two bytes after those, none where the text
+/// ends. Read from the bytes of the line one after another, so that a
+/// line past the window is read as it is in it.
+pub struct Lead {
+    pub size: usize,
+    pub first: Option<u8>,
+    pub second: Option<u8>,
 }
 
-/// Whether the raw line starting at `index` is blank, after the bytes a
-/// container prefix may have; and where the line after it starts.
-pub fn blank_at(at: impl Fn(usize) -> Option<u8>, mut index: usize) -> Option<usize> {
-    while matches!(at(index), Some(b'\t' | b' ' | b'>')) {
-        index += 1;
+/// The start of the raw line whose bytes, and those after it, are `bytes`.
+pub fn lead(bytes: impl IntoIterator<Item = u8>) -> Lead {
+    let mut bytes = bytes.into_iter();
+    let mut size = 0;
+    let mut first = bytes.next();
+    while matches!(first, Some(b'\t' | b' ' | b'>')) {
+        size += 1;
+        first = bytes.next();
     }
-    match at(index) {
-        Some(b'\r') if at(index + 1) == Some(b'\n') => Some(index + 2),
-        Some(b'\n' | b'\r') => Some(index + 1),
-        _ => None,
+    Lead {
+        size,
+        first,
+        second: bytes.next(),
+    }
+}
+
+impl Lead {
+    /// Whether the line may hold a definition marker: a quick refusal of
+    /// almost every line, before a lookahead decides.
+    pub fn marks(&self) -> bool {
+        self.first == Some(b':') && matches!(self.second, None | Some(b'\t' | b'\n' | b'\r' | b' '))
+    }
+
+    /// Where the line after starts, from where this one starts, when this
+    /// one is blank.
+    pub fn blank(&self) -> Option<usize> {
+        match self.first {
+            Some(b'\r') if self.second == Some(b'\n') => Some(self.size + 2),
+            Some(b'\n' | b'\r') => Some(self.size + 1),
+            _ => None,
+        }
+    }
+
+    /// How far, from where the line starts, it is read for its marker.
+    pub fn asked(&self) -> usize {
+        self.size + 1 + usize::from(self.first == Some(b':'))
     }
 }
 

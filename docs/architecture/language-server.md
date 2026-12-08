@@ -165,8 +165,11 @@ whose pair could be a link at all: no inline note, no footnote call, no pair
 around a link, which the driver tells across parts), and the core pairs
 those records when it is asked, with no node made and no text parsed again.
 The server keeps one bit a part, whether it has an `Unresolved` bracket, so a
-document-wide request asks only the tiles that have one, and counts each
-reference once, in the tile that it starts in. The answer is the parser's own:
+document-wide request asks only the tiles that have one.
+`Snapshot::unresolved_around(tile)` tells the run of tiles that the brackets
+of the tile span, in which each bracket pairs, and every reference of the
+run: a document-wide request asks one tile of each run and goes on after it,
+so that brackets spanning many lines are read once, not once a tile. The answer is the parser's own:
 `tests/edits.rs` asserts that a reference is listed exactly when its brackets
 are `Unresolved` and a definition of its label makes a link or an image of
 it. A link longer than a part is read as a share in each part; a share that
@@ -189,7 +192,7 @@ tiles with such facts, not `O(B)`.
 | `initialize` | `DialectProfile::from_choice`, `Feature::ALL` | — |
 | `didOpen` | `Session::open`, `tile_count`, `tile_owner_at`, `tile_nodes_in`, `tile_tokens_in` | `O(n)`, once |
 | `didChange` | `SourceText::{line_start, to_unit, to_byte}`, `Session::submit_edits`, `EditDiff`, `tile_index_of`, `tile_bounds_at`, `tile_nodes_in`, `tile_tokens_in` | `O(log n)` per change + the parts that `touched` names |
-| `publishDiagnostics` (after each change) | ledger, `tile_index_of`, `tile_bounds_at`, `unresolved_in`, `SourceText` | `O(F log n)`, and the pieces of the tiles with `Unresolved` brackets |
+| `publishDiagnostics` (after each change) | ledger, `tile_index_of`, `tile_bounds_at`, `unresolved_around`, `SourceText` | `O(F log n)`, and the pieces of the tiles with `Unresolved` brackets |
 | `semanticTokens/full` | ledger, `tile_owner_at`, `SourceText::{line_at, line_start, to_unit}` | `O(T log n)` for `T` tokens: the size of the answer |
 | `semanticTokens/full/delta` | the previous answer, kept per document | `O(T)` compare, one edit |
 | `semanticTokens/range` | `tile_at_byte`, the ledger | `O(log B + range)` |

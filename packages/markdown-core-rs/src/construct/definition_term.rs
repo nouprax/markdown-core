@@ -36,7 +36,7 @@
 
 use crate::ahead::ahead;
 use crate::choice::Starts;
-use crate::construct::definition_body::{blank_at, marks};
+use crate::construct::definition_body::lead;
 use crate::construct::parts::space_or_tab::space_or_tab;
 use crate::construct::{blank_line, definition, definition_body, table};
 use crate::event::{Content, Link, Name};
@@ -103,20 +103,15 @@ pub fn near(text: &ParseState, index: usize) -> (bool, usize, usize) {
     if next >= len {
         return (false, eol, len);
     }
-    // How far a line that starts at `from` is asked for its marker.
-    let asked = |from: usize| {
-        let mut index = from;
-        while matches!(text.at(index), Some(b'\t' | b' ' | b'>')) {
-            index += 1;
-        }
-        index + 1 + usize::from(text.at(index) == Some(b':'))
-    };
-    let at = |index: usize| text.at(index);
-    let mut reach = asked(next);
-    let near = marks(at, next)
-        || blank_at(at, next).is_some_and(|after| {
-            reach = asked(after);
-            marks(at, after)
+    let line = |from: usize| lead(text.bytes_on(from, len));
+    let first = line(next);
+    let mut reach = next + first.asked();
+    let near = first.marks()
+        || first.blank().is_some_and(|size| {
+            let after = next + size;
+            let second = line(after);
+            reach = after + second.asked();
+            second.marks()
         });
     (near, eol, reach.min(len))
 }

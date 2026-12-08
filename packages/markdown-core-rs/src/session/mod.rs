@@ -400,6 +400,22 @@ impl Snapshot {
             .unwrap_or_default()
     }
 
+    /// The tiles that the brackets of tile `tile` span, and every
+    /// unresolved reference of those tiles ([`Snapshot::unresolved_in`]),
+    /// in source order. Each bracket of those tiles pairs among them, so
+    /// that no reference of a tile among them is past them: a pass over
+    /// the tiles of the document asks one tile of each run and goes on
+    /// after the run, reading each bracket once.
+    pub fn unresolved_around(
+        &self,
+        tile: usize,
+    ) -> (core::ops::Range<usize>, Vec<(Bounds, Bounds)>) {
+        let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
+        self.reader()
+            .unresolved_around(tile, footnotes)
+            .unwrap_or((tile..tile + 1, vec![]))
+    }
+
     /// The whole of the container at index `depth` of
     /// [`TileNodes::path`] of tile `tile`, in absolute UTF-8 bytes.
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds> {

@@ -460,6 +460,15 @@ impl TextStore {
         Some((place.item.as_ref(), place.before))
     }
 
+    /// The bytes from `start` to `end`, one after another: `O(log n)` to
+    /// the first, and `O(1)` each after it.
+    pub(crate) fn bytes_on(&self, start: usize, end: usize) -> impl Iterator<Item = u8> + '_ {
+        let mut chunks = self.raw_chunks(start, end);
+        core::iter::from_fn(move || chunks.next_bytes())
+            .flatten()
+            .copied()
+    }
+
     /// Inspect a single byte at `offset` in `O(log n)`.
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
         let (leaf, before) = self.seek(offset)?;

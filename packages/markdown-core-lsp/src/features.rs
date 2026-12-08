@@ -629,21 +629,23 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
     around(linked.chain(open), byte)
 }
 
-/// Every unresolved reference of the document, in source order: those
-/// that the core tells for each tile with an `Unresolved` bracket, each
-/// once, from the tile that it starts in.
+/// Every unresolved reference of the document, in source order: the core
+/// tells those of the run of tiles that the brackets of a tile with an
+/// `Unresolved` bracket span, and the tiles of that run are passed, so
+/// that each bracket is read once.
 fn unresolved(document: &Document) -> Vec<Reference> {
     let snapshot = document.snapshot();
     let mut out = Vec::new();
-    for (tile, start, _) in ordered(snapshot, document.ledger.owners(Index::Brackets)) {
-        let Some(bounds) = snapshot.tile_bounds_at(tile) else {
+    let mut passed = 0;
+    for (tile, ..) in ordered(snapshot, document.ledger.owners(Index::Brackets)) {
+        if tile < passed {
             continue;
-        };
+        }
+        let (run, found) = snapshot.unresolved_around(tile);
+        passed = run.end;
         out.extend(
-            snapshot
-                .unresolved_in(tile)
+            found
                 .into_iter()
-                .filter(|(whole, _)| start <= whole.start && whole.start < bounds.end)
                 .map(|(whole, label)| Reference { whole, label }),
         );
     }

@@ -5851,6 +5851,18 @@ fn references_told(snapshot: &Snapshot) -> Vec<(Bounds, Bounds)> {
         .collect();
     out.sort_by_key(|(whole, _)| whole.start);
     out.dedup();
+    // A pass that asks one tile of each run of tiles that brackets span
+    // tells the same.
+    let (mut passed, mut runs) = (0, vec![]);
+    for tile in 0..snapshot.tile_count() {
+        if tile >= passed {
+            let (run, found) = snapshot.unresolved_around(tile);
+            assert!(run.contains(&tile), "{run:?} holds {tile}");
+            passed = run.end;
+            runs.extend(found);
+        }
+    }
+    assert_eq!(runs, out, "told by runs");
     out
 }
 
@@ -5879,6 +5891,8 @@ fn unresolved_references_are_those_the_parser_reads() {
         "# [a][b]\n\n[c][d\n\ne]\n".to_owned(),
         format!("[a][{}]\n", "x".repeat(1000)),
         "[[a][ ]][a] [[b][ ]][c]\n".to_owned(),
+        "[![a][b]][b] [![c][d]](/u)\n".to_owned(),
+        format!("{}z\n{}", "[a][\n".repeat(6), "]\n".repeat(6)),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {

@@ -6232,14 +6232,18 @@ fn anew(ask: &Ask, text: &ParseState, (start, map): (usize, &PositionMap)) -> As
 
 fn line_at_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
     at_byte < store.len_bytes()
-        && crate::construct::definition_body::marks(|at| store.byte_at(at), at_byte)
+        && crate::construct::definition_body::lead(store.bytes_on(at_byte, store.len_bytes()))
+            .marks()
 }
 
 fn line_after_blank_has_def_marker(store: &TextStore, at_byte: usize) -> bool {
-    let at = |at: usize| store.byte_at(at);
+    let line = |from: usize| {
+        crate::construct::definition_body::lead(store.bytes_on(from, store.len_bytes()))
+    };
     at_byte < store.len_bytes()
-        && crate::construct::definition_body::blank_at(at, at_byte)
-            .is_some_and(|after| crate::construct::definition_body::marks(at, after))
+        && line(at_byte)
+            .blank()
+            .is_some_and(|size| line(at_byte + size).marks())
 }
 
 fn predecessor_cut_broken(
@@ -6270,7 +6274,7 @@ fn predecessor_cut_broken(
     store.read_into(Bounds::new(p_new_end, next_end), &mut next_line);
 
     if profile.has(Feature::DefinitionLists)
-        && (crate::construct::definition_body::marks(|at| next_line.get(at).copied(), 0)
+        && (crate::construct::definition_body::lead(next_line.iter().copied()).marks()
             || line_after_blank_has_def_marker(store, p_new_end))
     {
         return true;
