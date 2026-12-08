@@ -159,7 +159,10 @@ emitted.
 
 An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
 is the core's to tell: `Snapshot::unresolved_in(tile)` lists those with bytes
-in the tile, each whole and its label. The parser records, where it marks a
+in the tile, each an `UnresolvedReference`: its whole, its label, and the key
+a definition names it by. The key is read as the parser reads a label: on lines
+in containers, with no container prefix (`> [a][b` and `> c]` is `b c`), so the
+server never slices the label again to match definitions and usages. The parser records, where it marks a
 bracket `Unresolved`, what the bracket is (an `[` that is plain or not, a `]`
 whose pair could be a link at all: no inline note, no footnote call, no pair
 around a link, which the driver tells across parts), and the core pairs

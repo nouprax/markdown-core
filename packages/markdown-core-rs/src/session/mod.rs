@@ -265,6 +265,21 @@ pub struct ResolvedRef {
     pub title: Option<String>,
 }
 
+/// A full or collapsed reference that no definition resolves
+/// ([`Snapshot::unresolved_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedReference {
+    /// The reference, from its first `[` to its last `]`, in absolute
+    /// UTF-8 bytes.
+    pub whole: Bounds,
+    /// Its label, between the brackets, in absolute UTF-8 bytes: on
+    /// lines in containers, that holds their prefixes too.
+    pub label: Bounds,
+    /// The label as a definition names it ([`normalize_label`] of its
+    /// text with no container prefix), as the parser looks it up.
+    pub key: String,
+}
+
 /// Immutable, `Send + Sync` document revision snapshot.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -386,14 +401,14 @@ impl Snapshot {
 
     /// The full and collapsed references (`[text][label]`, `[label][]`,
     /// and those of images) that no definition resolves and that have
-    /// bytes in tile `tile`, in source order: each whole and its label, in
-    /// absolute UTF-8 bytes. Each is two pairs of brackets that the parser
+    /// bytes in tile `tile`, in source order: each whole, its label, in
+    /// absolute UTF-8 bytes, and the label as a definition names it. Each is two pairs of brackets that the parser
     /// read as `Unresolved`, side by side, that a definition of the label
     /// would make a link or an image of; the parser recorded what tells
     /// so, and no text is parsed again. `O(log B + pieces)` for a tile
     /// with no such bracket; one whose brackets span lines reads the tiles
     /// that they span.
-    pub fn unresolved_in(&self, tile: usize) -> Vec<(Bounds, Bounds)> {
+    pub fn unresolved_in(&self, tile: usize) -> Vec<UnresolvedReference> {
         let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
         self.reader()
             .unresolved_in(tile, footnotes)
@@ -409,7 +424,7 @@ impl Snapshot {
     pub fn unresolved_around(
         &self,
         tile: usize,
-    ) -> (core::ops::Range<usize>, Vec<(Bounds, Bounds)>) {
+    ) -> (core::ops::Range<usize>, Vec<UnresolvedReference>) {
         let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
         self.reader()
             .unresolved_around(tile, footnotes)

@@ -304,16 +304,6 @@ pub struct Facts {
     pub has_unresolved: bool,
 }
 
-/// A full (`[text][label]`) or collapsed (`[label][]`) reference that no
-/// definition resolves, in the bytes its brackets were given in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Reference {
-    /// From its first bracket to its last.
-    pub whole: Bounds,
-    /// The label, between its brackets.
-    pub label: Bounds,
-}
-
 /// What a node or a container gives the tokens it owns.
 #[derive(Clone, Copy, Debug)]
 struct Frame {

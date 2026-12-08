@@ -13,9 +13,9 @@ use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{
-    parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature, MarkRole, MarkState,
-    OwnerId, Position, ProfileBuilder, Revision, Scope, Session, SessionError, Side, Snapshot,
-    Unit,
+    normalize_label, parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature,
+    MarkRole, MarkState, OwnerId, Position, ProfileBuilder, Revision, Scope, Session, SessionError,
+    Side, Snapshot, Unit, UnresolvedReference,
 };
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
@@ -5773,7 +5773,11 @@ fn a_fence_in_containers_is_looked_for_in_the_lines_that_tiles_hold() {
 /// each `[text][label]` or `[label][]` (or of an image) whose brackets the
 /// parser all read as `Unresolved`, and that a definition of the label,
 /// put before the text, makes a link or an image of.
-fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<(Bounds, Bounds)> {
+fn references_as_parsed(
+    source: &str,
+    profile: &DialectProfile,
+    told: &[UnresolvedReference],
+) -> Vec<UnresolvedReference> {
     let snapshot = Session::open(source, profile.clone())
         .expect("open")
         .snapshot();
@@ -5813,12 +5817,20 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<(Bounds, 
                     Bounds::new(first.end, middle.start)
                 };
                 let whole = Bounds::new(first.start, last.end);
-                // The definition goes before the text: a block that the
-                // text leaves open would hold it after.
-                let definition = format!(
-                    "[{}]: https://example.com\n\n",
-                    &source[label.start..label.end]
-                );
+                // The label as told is defined, where it is told: a label
+                // on lines in containers is read with no prefix, which the
+                // text as written has. The definition goes before the
+                // text: a block that the text leaves open would hold it
+                // after.
+                let found = told
+                    .iter()
+                    .find(|found| found.whole == whole && found.label == label);
+                let raw = &source[label.start..label.end];
+                let written = found
+                    .filter(|found| normalize_label(raw) != found.key)
+                    .map_or(raw, |found| found.key.as_str());
+                let key = normalize_label(written);
+                let definition = format!("[{written}]: https://example.com\n\n");
                 let defined = format!("{definition}{source}");
                 let shift = definition.len();
                 let tree = Session::open(&defined, profile.clone())
@@ -5833,23 +5845,23 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<(Bounds, 
                     left.extend(node.owned());
                 }
                 if formed {
-                    out.push((whole, label));
+                    out.push(UnresolvedReference { whole, label, key });
                 }
             }
         }
     }
-    out.sort_by_key(|(whole, _)| whole.start);
+    out.sort_by_key(|found| found.whole.start);
     out.dedup();
     out
 }
 
 /// The unresolved references that `snapshot` tells, each once, in source
 /// order.
-fn references_told(snapshot: &Snapshot) -> Vec<(Bounds, Bounds)> {
-    let mut out: Vec<(Bounds, Bounds)> = (0..snapshot.tile_count())
+fn references_told(snapshot: &Snapshot) -> Vec<UnresolvedReference> {
+    let mut out: Vec<UnresolvedReference> = (0..snapshot.tile_count())
         .flat_map(|tile| snapshot.unresolved_in(tile))
         .collect();
-    out.sort_by_key(|(whole, _)| whole.start);
+    out.sort_by_key(|found| found.whole.start);
     out.dedup();
     // A pass that asks one tile of each run of tiles that brackets span
     // tells the same.
@@ -5864,6 +5876,20 @@ fn references_told(snapshot: &Snapshot) -> Vec<(Bounds, Bounds)> {
     }
     assert_eq!(runs, out, "told by runs");
     out
+}
+
+/// A label on lines in containers is read with no prefix, as the parser
+/// reads it: a definition names it so.
+#[test]
+fn unresolved_labels_have_no_container_prefix() {
+    let snapshot = Session::open("> [a][b\n> c]\n\n> [d][\n> ]\n", DialectProfile::core())
+        .expect("open")
+        .snapshot();
+    let labels: Vec<String> = references_told(&snapshot)
+        .into_iter()
+        .map(|found| found.key)
+        .collect();
+    assert_eq!(labels, ["b c"]);
 }
 
 #[test]
@@ -5893,15 +5919,19 @@ fn unresolved_references_are_those_the_parser_reads() {
         "[[a][ ]][a] [[b][ ]][c]\n".to_owned(),
         "[![a][b]][b] [![c][d]](/u)\n".to_owned(),
         format!("{}z\n{}", "[a][\n".repeat(6), "]\n".repeat(6)),
+        "> [a][b\n> c]\n\n> [d][\n> ]\n\n> > [e\n> > f][]\n".to_owned(),
+        "- [a][b\n  c]\n".to_owned(),
+        "[x ^[a] [b]][b] ".repeat(5),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {
             let snapshot = Session::open(source, profile.clone())
                 .expect("open")
                 .snapshot();
+            let told = references_told(&snapshot);
             assert_eq!(
-                references_told(&snapshot),
-                references_as_parsed(source, &profile),
+                told,
+                references_as_parsed(source, &profile, &told),
                 "{source:?}"
             );
             // Typed a byte at a time from the end, the text tells the same.
@@ -5948,7 +5978,11 @@ fn unresolved_references_of_bracket_soup_are_those_the_parser_reads() {
                 .expect("open")
                 .snapshot();
             let told = references_told(&snapshot);
-            assert_eq!(told, references_as_parsed(&source, &profile), "{source:?}");
+            assert_eq!(
+                told,
+                references_as_parsed(&source, &profile, &told),
+                "{source:?}"
+            );
             // Each byte taken out and put back, the text tells the same.
             for (at, c) in source.char_indices() {
                 let mut session = Session::open(&source, profile.clone()).expect("open");

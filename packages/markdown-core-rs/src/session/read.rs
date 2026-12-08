@@ -17,11 +17,11 @@ use crate::session::tree::{
     clone_shifted, hosted, BareBracket, BareRole, InlineHostSlot, Leaf, TileItem, TileNode,
     TileRecord, Units,
 };
-use crate::session::{SessionError, Unit};
+use crate::session::{SessionError, Unit, UnresolvedReference};
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use core::ops::Range;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Borrowed, read-only access to the text of one snapshot, with every unit
 /// conversion (UTF-8 bytes, UTF-16 code units, lines).
@@ -1076,12 +1076,16 @@ struct BarePair {
 struct Bare {
     brackets: Vec<BareBracket>,
     notes: Vec<Bounds>,
+    /// The bytes of the text of the hosts, with no container prefix: a
+    /// label that spans lines is read in them alone, as the parser reads
+    /// it.
+    texts: Vec<Bounds>,
     loose: (usize, usize),
 }
 
 /// A run of tiles that brackets span, and the unresolved references of
 /// it: each whole and its label ([`Reader::unresolved_around`]).
-type Run = (Range<usize>, Vec<(Bounds, Bounds)>);
+type Run = (Range<usize>, Vec<UnresolvedReference>);
 
 impl Bare {
     /// The pairs of the brackets, the inner first: each in the order of
@@ -1107,19 +1111,99 @@ impl Bare {
         out
     }
 
-    /// Whether a link that formed at one of `formed` is in the text of
-    /// `pair`, and in no inline note of that text, which would wall it
-    /// off: a link holds no link. Only the links in the text are looked
-    /// at, the first that no note walls off ending the search.
-    fn walls(&self, pair: &BarePair, formed: &BTreeSet<usize>) -> bool {
-        let inside =
-            |bounds: Bounds| pair.open.end <= bounds.start && bounds.end <= pair.close.start;
-        formed.range(pair.open.end..pair.close.start).any(|at| {
-            !self
-                .notes
-                .iter()
-                .any(|note| inside(*note) && note.start <= *at && *at < note.end)
-        })
+    /// What tells whether a link that formed in the text of a pair walls
+    /// it off ([`Walls`]), over `pairs`.
+    fn walls(&self, pairs: &[BarePair]) -> Walls {
+        let mut starts: Vec<usize> = pairs.iter().map(|pair| pair.open.start).collect();
+        starts.sort_unstable();
+        let mut notes = self.notes.clone();
+        notes.sort_by_key(|note| (note.start, core::cmp::Reverse(note.end)));
+        // The innermost note that holds each start: notes nest, so the
+        // open ones are a stack.
+        let (mut open, mut next): (Vec<Bounds>, usize) = (vec![], 0);
+        let mut inner = Vec::with_capacity(starts.len());
+        for at in &starts {
+            while next < notes.len() && notes[next].start <= *at {
+                while open.last().is_some_and(|top| top.end <= notes[next].start) {
+                    open.pop();
+                }
+                open.push(notes[next]);
+                next += 1;
+            }
+            while open.last().is_some_and(|top| top.end <= *at) {
+                open.pop();
+            }
+            inner.push(open.last().copied());
+        }
+        let size = starts.len().next_power_of_two();
+        Walls {
+            starts,
+            inner,
+            size,
+            least: vec![usize::MAX; 2 * size],
+        }
+    }
+}
+
+/// The links that formed, by where each starts, and for each the start of
+/// the innermost inline note that holds it: a link in the text of a pair
+/// walls the pair off but where a note in that text holds it. The least
+/// such start over the links in a stretch is kept for each stretch of a
+/// tree, so that a pair asks in `O(log n)`, whatever the count of links
+/// and notes in its text.
+struct Walls {
+    /// Where each pair starts, in order.
+    starts: Vec<usize>,
+    /// The innermost note that holds each of `starts`.
+    inner: Vec<Option<Bounds>>,
+    size: usize,
+    /// For each node of the tree over `starts`, the least start of the
+    /// innermost note of the links under it that formed, 0 for one in no
+    /// note, and `usize::MAX` where none formed.
+    least: Vec<usize>,
+}
+
+impl Walls {
+    /// Mark the link that starts at `at` as formed, or as not.
+    fn set(&mut self, at: usize, formed: bool) {
+        let index = self.starts.partition_point(|start| *start < at);
+        let value = if formed {
+            self.inner[index].map_or(0, |note| note.start)
+        } else {
+            usize::MAX
+        };
+        let mut node = self.size + index;
+        self.least[node] = value;
+        while node > 1 {
+            node /= 2;
+            self.least[node] = self.least[2 * node].min(self.least[2 * node + 1]);
+        }
+    }
+
+    /// Whether a link that formed is in the text of `pair`, and in no
+    /// inline note of that text, which would wall it off: a link holds no
+    /// link.
+    fn block(&self, pair: &BarePair) -> bool {
+        let from = self.starts.partition_point(|start| *start < pair.open.end);
+        let to = self
+            .starts
+            .partition_point(|start| *start < pair.close.start);
+        let (mut low, mut top) = (from + self.size, to + self.size);
+        let mut least = usize::MAX;
+        while low < top {
+            if low % 2 == 1 {
+                least = least.min(self.least[low]);
+                low += 1;
+            }
+            if top % 2 == 1 {
+                top -= 1;
+                least = least.min(self.least[top]);
+            }
+            low /= 2;
+            top /= 2;
+        }
+        // A note that starts in the text holds the link in the text.
+        least < pair.open.end
     }
 }
 
@@ -1183,6 +1267,7 @@ impl Reader<'_> {
                         role: bracket.role,
                     }));
                 out.notes.extend(host.data.notes.iter().map(shift));
+                out.texts.extend(host.rel_pieces.iter().map(shift));
             }
         }
         let (mut closes, mut opens) = (0, 0);
@@ -1216,13 +1301,13 @@ impl Reader<'_> {
         &self,
         tile: usize,
         footnotes: bool,
-    ) -> Option<Vec<(Bounds, Bounds)>> {
+    ) -> Option<Vec<UnresolvedReference>> {
         let pieces = self.pieces(tile)?;
         let (from, _) = self.tree.tile_at(pieces.start)?;
         let (end, rec) = self.tree.tile_at(pieces.end - 1)?;
         let within = Bounds::new(from, end + rec.tile_bytes);
         let (_, mut out) = self.unresolved_around(tile, footnotes)?;
-        out.retain(|(whole, _)| whole.start < within.end && within.start < whole.end);
+        out.retain(|found| found.whole.start < within.end && within.start < found.whole.end);
         Some(out)
     }
 
@@ -1256,6 +1341,7 @@ impl Reader<'_> {
             for before in befores.into_iter().rev().chain([own]) {
                 bare.brackets.extend(before.brackets);
                 bare.notes.extend(before.notes);
+                bare.texts.extend(before.texts);
             }
         }
         while bare.loose.1 > 0 && last + 1 < count {
@@ -1268,9 +1354,12 @@ impl Reader<'_> {
             );
             bare.brackets.extend(after.brackets);
             bare.notes.extend(after.notes);
+            bare.texts.extend(after.texts);
         }
         let pairs = bare.pairs();
-        let senses = self.senses(&pairs, footnotes);
+        bare.texts.sort_by_key(|text| text.start);
+        let senses = self.senses(&pairs, &bare.texts, footnotes);
+        let mut walls = bare.walls(&pairs);
         // The pairs of each label, in the order of their `]`: a label is
         // read over its own pairs alone.
         let mut labels: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1284,37 +1373,83 @@ impl Reader<'_> {
         for group in labels.values() {
             // The pairs that the label makes links of, the inner first,
             // by where each starts.
-            let mut formed: BTreeSet<usize> = BTreeSet::new();
+            let mut formed = vec![];
             let mut marked = vec![];
             for index in group {
                 let (pair, Some(sense)) = (&pairs[*index], senses[*index].as_ref()) else {
                     continue;
                 };
-                if taken[*index] || !pair.active || (!pair.embed && bare.walls(pair, &formed)) {
+                if taken[*index] || !pair.active || (!pair.embed && walls.block(pair)) {
                     continue;
                 }
                 // A link holds images: only a link walls off those around.
                 if !pair.embed {
-                    formed.insert(pair.open.start);
+                    walls.set(pair.open.start, true);
+                    formed.push(pair.open.start);
                 }
                 if let Some(next) = sense.next {
                     taken[next] = true;
                     marked.push(next);
                     let whole = Bounds::new(pair.open.start, pairs[next].close.end);
-                    out.push((whole, sense.label));
+                    out.push(UnresolvedReference {
+                        whole,
+                        label: sense.label,
+                        key: sense.key.clone(),
+                    });
                 }
             }
             for next in marked {
                 taken[next] = false;
             }
+            for at in formed {
+                walls.set(at, false);
+            }
         }
-        out.sort_by_key(|(whole, _)| whole.start);
+        out.sort_by_key(|found| found.whole.start);
         Some((first..last + 1, out))
+    }
+
+    /// The text of `label`, as the parser reads a label: its bytes in
+    /// `texts`, the text of the hosts, and the line endings between them,
+    /// with no container prefix. `None` where it is longer than a label
+    /// can be; no more than that is read.
+    fn written(&self, label: Bounds, texts: &[Bounds]) -> Option<String> {
+        // A character is at most four bytes.
+        let most = 4 * LINK_REFERENCE_SIZE_MAX;
+        let from = texts.partition_point(|text| text.end <= label.start);
+        let mut out = Vec::new();
+        let mut at = label.start;
+        // The bytes between two texts are a line ending and the prefix of
+        // the next line: the line ending is the label's.
+        let ending = |at: usize, end: usize, out: &mut Vec<u8>| {
+            let bytes = self.text.bytes_on(at, end.min(at + 2));
+            out.extend(bytes.take_while(|byte| matches!(byte, b'\n' | b'\r')));
+        };
+        let within = texts[from..]
+            .iter()
+            .take_while(|text| text.start < label.end);
+        for text in within {
+            let (start, end) = (text.start.max(at), text.end.min(label.end));
+            if start > at {
+                ending(at, start, &mut out);
+            }
+            if start < end {
+                if out.len() + end - start > most {
+                    return None;
+                }
+                self.text.read_into(Bounds::new(start, end), &mut out);
+            }
+            at = at.max(end);
+        }
+        if at < label.end {
+            ending(at, label.end, &mut out);
+        }
+        String::from_utf8(out).ok()
     }
 
     /// What each of `pairs` would be, were its label defined: none where
     /// the label could be that of no definition.
-    fn senses(&self, pairs: &[BarePair], footnotes: bool) -> Vec<Option<Sense>> {
+    fn senses(&self, pairs: &[BarePair], texts: &[Bounds], footnotes: bool) -> Vec<Option<Sense>> {
         let mut starts: Vec<usize> = (0..pairs.len()).collect();
         starts.sort_by_key(|index| pairs[*index].open.start);
         let inner = |pair: &BarePair| Bounds::new(pair.open.end, pair.close.start);
@@ -1323,10 +1458,9 @@ impl Reader<'_> {
         // no whitespace before it, and a definition then names it only
         // where that is the same.
         let read = |label: Bounds, next: Option<usize>, own: bool| {
-            if !definable_label(self.text, label, footnotes) {
-                return None;
-            }
-            let text = self.text.slice_str(label);
+            let text = self
+                .written(label, texts)
+                .filter(|text| definable(text, footnotes))?;
             let key = normalize_label(&text);
             let caret = text
                 .strip_prefix('^')
@@ -1350,7 +1484,9 @@ impl Reader<'_> {
                 match next {
                     Some(next)
                         if pairs[next].open.end < pairs[next].close.start
-                            && definable_label(self.text, inner(&pairs[next]), footnotes) =>
+                            && self
+                                .written(inner(&pairs[next]), texts)
+                                .is_some_and(|text| definable(&text, footnotes)) =>
                     {
                         read(inner(&pairs[next]), Some(next), false)
                     }
@@ -1382,17 +1518,11 @@ impl Reader<'_> {
     }
 }
 
-/// Whether the text at `label` could be the label of a definition
-/// (`CommonMark` §4.7): not blank, at most [`LINK_REFERENCE_SIZE_MAX`]
-/// characters, no blank line, and no bracket that is not escaped. Where
-/// `footnotes` are defined, `^` and more with no whitespace is the label
-/// of a footnote. The
-/// text is read in its chunks, and no further than a label could reach.
-pub(crate) fn definable_label(text: &TextStore, label: Bounds, footnotes: bool) -> bool {
-    // A character is at most four bytes.
-    if label.end - label.start > 4 * LINK_REFERENCE_SIZE_MAX || label.end > text.len_bytes() {
-        return false;
-    }
+/// Whether `text` could be the label of a definition (`CommonMark` §4.7):
+/// not blank, at most [`LINK_REFERENCE_SIZE_MAX`] characters, no blank
+/// line, and no bracket that is not escaped. Where `footnotes` are
+/// defined, `^` and more with no whitespace is the label of a footnote.
+pub(crate) fn definable(text: &str, footnotes: bool) -> bool {
     let (mut escaped, mut count, mut blank) = (false, 0, true);
     // Whether the label is `^` and more, with no whitespace: that of a
     // footnote, where footnotes are defined.
@@ -1400,30 +1530,28 @@ pub(crate) fn definable_label(text: &TextStore, label: Bounds, footnotes: bool) 
     // Whether the line so far is blank, after a line ending in the label,
     // and the character before.
     let (mut line, mut before) = (None, '\0');
-    for piece in text.raw_chunks(label.start, label.end) {
-        for c in piece.chars() {
-            if !escaped && matches!(c, '[' | ']') {
-                return false;
-            }
-            match c {
-                '\n' if before == '\r' => {}
-                '\n' | '\r' if line == Some(true) => return false,
-                '\n' | '\r' => line = Some(true),
-                ' ' | '\t' => {}
-                _ => line = Some(false),
-            }
-            before = c;
-            caret = match caret {
-                None => Some(c == '^'),
-                Some(true) => Some(!matches!(c, ' ' | '\t' | '\n' | '\r')),
-                Some(false) => Some(false),
-            };
-            escaped = !escaped && c == '\\';
-            blank &= c.is_whitespace();
-            count += 1;
-            if count > LINK_REFERENCE_SIZE_MAX {
-                return false;
-            }
+    for c in text.chars() {
+        if !escaped && matches!(c, '[' | ']') {
+            return false;
+        }
+        match c {
+            '\n' if before == '\r' => {}
+            '\n' | '\r' if line == Some(true) => return false,
+            '\n' | '\r' => line = Some(true),
+            ' ' | '\t' => {}
+            _ => line = Some(false),
+        }
+        before = c;
+        caret = match caret {
+            None => Some(c == '^'),
+            Some(true) => Some(!matches!(c, ' ' | '\t' | '\n' | '\r')),
+            Some(false) => Some(false),
+        };
+        escaped = !escaped && c == '\\';
+        blank &= c.is_whitespace();
+        count += 1;
+        if count > LINK_REFERENCE_SIZE_MAX {
+            return false;
         }
     }
     !blank && (!footnotes || caret != Some(true) || count <= 1)

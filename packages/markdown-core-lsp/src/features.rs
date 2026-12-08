@@ -3,12 +3,13 @@
 //! document and writes nothing.
 
 use crate::document::Document;
-use crate::facts::{destination_text, whole, FlagCode, Reference, SemanticToken};
+use crate::facts::{destination_text, whole, FlagCode, SemanticToken};
 use crate::ledger::{All, Index, Meets, With};
 use crate::position::{line_end, to_position, to_range, Position};
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{
     normalize_label, Class, OwnerId, Partner, ResolvedRef, Snapshot, SourceText, Token, Unit,
+    UnresolvedReference,
 };
 use serde_json::{json, Value};
 
@@ -191,7 +192,7 @@ pub fn token_edits(old: &[u32], new: &[u32]) -> Vec<Value> {
 pub fn diagnostics(document: &Document, unit: Unit) -> Vec<Value> {
     let snapshot = document.snapshot();
     let text = snapshot.source_text();
-    let mut flags: Vec<(Bounds, FlagCode, Option<Bounds>)> =
+    let mut flags: Vec<(Bounds, FlagCode, Option<String>)> =
         each(document, Index::Flags, |facts| &facts.flags)
             .into_iter()
             .map(|(base, flag)| {
@@ -206,7 +207,7 @@ pub fn diagnostics(document: &Document, unit: Unit) -> Vec<Value> {
         (
             reference.whole,
             FlagCode::UnresolvedReference,
-            Some(reference.label),
+            Some(reference.key),
         )
     }));
     flags.sort_unstable_by_key(|(bounds, _, _)| (bounds.start, bounds.end));
@@ -218,7 +219,7 @@ pub fn diagnostics(document: &Document, unit: Unit) -> Vec<Value> {
                     2,
                     format!(
                         "No definition for the reference \"{}\".",
-                        label.map(|label| snapshot.slice(label)).unwrap_or_default()
+                        label.unwrap_or_default()
                     ),
                 ),
                 FlagCode::UnclosedFence => (2, "No fence closes this block.".to_owned()),
@@ -625,7 +626,7 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
     let open = snapshot
         .unresolved_in(tile)
         .into_iter()
-        .map(|(whole, label)| (whole, snapshot.slice(label)));
+        .map(|found| (found.whole, found.key));
     around(linked.chain(open), byte)
 }
 
@@ -633,7 +634,7 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
 /// tells those of the run of tiles that the brackets of a tile with an
 /// `Unresolved` bracket span, and the tiles of that run are passed, so
 /// that each bracket is read once.
-fn unresolved(document: &Document) -> Vec<Reference> {
+fn unresolved(document: &Document) -> Vec<UnresolvedReference> {
     let snapshot = document.snapshot();
     let mut out = Vec::new();
     let mut passed = 0;
@@ -643,11 +644,7 @@ fn unresolved(document: &Document) -> Vec<Reference> {
         }
         let (run, found) = snapshot.unresolved_around(tile);
         passed = run.end;
-        out.extend(
-            found
-                .into_iter()
-                .map(|(whole, label)| Reference { whole, label }),
-        );
+        out.extend(found);
     }
     out
 }
@@ -742,7 +739,7 @@ pub fn references(
     found.extend(
         unresolved(document)
             .into_iter()
-            .filter(|reference| normalize_label(&snapshot.slice(reference.label)) == key)
+            .filter(|reference| reference.key == key)
             .map(|reference| reference.whole),
     );
     found.sort_unstable_by_key(|bounds| bounds.start);
