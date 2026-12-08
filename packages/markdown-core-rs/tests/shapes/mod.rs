@@ -319,8 +319,64 @@ pub const CASES: &[Case] = &[
         let pos = doc.find(&needle).expect("expected middle cell");
         (doc, Edit::replace(pos, pos + 6, "cXXXXX"))
     }),
+    // A cell of the head row of a wide table is typed in.
+    ("wide-table-head", 1_000, |n| {
+        let source = wide_table(n);
+        let needle = format!("h{:05}", n / 2);
+        at_first(source, &needle, 1, "X")
+    }),
+    // A `|` is put before the first cell of a row of a wide table.
+    ("wide-table-pipe", 1_000, |n| {
+        let source = wide_table(n);
+        let at = source.rfind("\n| c").expect("expected a row") + 1;
+        (source, Edit::insert(at, "|"))
+    }),
     ("long-line", 4_000, |n| {
         one_line(n, "", "word", "\n\nafter\n")
+    }),
+    // A long line of a paragraph that a line after turns into a heading.
+    ("long-line-setext", 4_000, |n| {
+        at_last(one_line(n, "", "word", "\nx\n\nafter\n").0, "\nx\n", 1, "=")
+    }),
+    // A long heading of a line after it that turns into a paragraph.
+    ("long-line-unsetext", 4_000, |n| {
+        at_last(one_line(n, "", "word", "\n=\n\nafter\n").0, "\n=\n", 1, "x")
+    }),
+    // A long heading whose identifier at its end is edited.
+    ("long-line-anchor", 4_000, |n| {
+        at_last(
+            one_line(n, "# ", "word", " {#id}\n\nafter\n").0,
+            "{#id}",
+            3,
+            "e",
+        )
+    }),
+    // A long link whose opening and closing brackets are edited.
+    ("long-link-open", 4_000, |n| {
+        let source = one_line(n, "[", "word", "](https://example.com)\n\nafter\n").0;
+        at_first(source, "[", 0, "x")
+    }),
+    ("long-link-close", 4_000, |n| {
+        let source = one_line(n, "[", "word", "](https://example.com)\n\nafter\n").0;
+        at_last(source, "](", 0, "x")
+    }),
+    // A long group of citations with fields, both of whose ends are edited.
+    ("long-cite-open", 4_000, |n| {
+        let source = one_line(n, "[@key, ", "word", "]{#id}\n\nafter\n").0;
+        at_first(source, "[", 0, "x")
+    }),
+    ("long-cite-close", 4_000, |n| {
+        let source = one_line(n, "[@key, ", "word", "]{#id}\n\nafter\n").0;
+        at_last(source, "]{", 0, "x")
+    }),
+    // A long formula, both of whose ends are edited.
+    ("long-formula-open", 4_000, |n| {
+        let source = one_line(n, "$$", "word", "$$\n\nafter\n").0;
+        at_first(source, "$$", 0, "x")
+    }),
+    ("long-formula-close", 4_000, |n| {
+        let source = one_line(n, "$$", "word", "$$\n\nafter\n").0;
+        at_last(source, "$$", 1, "x")
     }),
     // A line of pipes that the line after makes no head row of.
     ("long-line-pipes", 4_000, |n| {
@@ -416,6 +472,36 @@ fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
     (doc, Edit::replace(pos, pos + 5, "XXXXX"))
 }
 
+/// `source`, with the byte `skip` after the first place of `needle`
+/// replaced with `with`.
+fn at_first(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
+    let at = source.find(needle).expect("expected the needle") + skip;
+    (source, Edit::replace(at, at + 1, with))
+}
+
+/// `source`, with the byte `skip` after the last place of `needle`
+/// replaced with `with`.
+fn at_last(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
+    let at = source.rfind(needle).expect("expected the needle") + skip;
+    (source, Edit::replace(at, at + 1, with))
+}
+
+/// A table of a head row, a delimiter row and one row, each of `n` cells.
+fn wide_table(n: usize) -> String {
+    let mut doc = String::with_capacity(n * 24);
+    for row in ["h", "-", "c"] {
+        for idx in 0..n {
+            doc.push_str(&if row == "-" {
+                "| - ".to_string()
+            } else {
+                format!("| {row}{idx:05} ")
+            });
+        }
+        doc.push_str("|\n");
+    }
+    doc
+}
+
 /// A document of one line with no space in it that starts with `head`, of
 /// `n` numbered parts that start with `part`, with `tail` after it, and
 /// the edit of its middle part.
@@ -435,6 +521,17 @@ fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
 /// Shapes whose one edit is not in the text of a block: they are edited
 /// where they say alone, not at the start and the end too.
 pub const FIXED: &[&str] = &[
+    "long-line-setext",
+    "long-line-unsetext",
+    "long-line-anchor",
+    "long-link-open",
+    "long-link-close",
+    "long-cite-open",
+    "long-cite-close",
+    "long-formula-open",
+    "long-formula-close",
+    "wide-table-head",
+    "wide-table-pipe",
     "quoted-comment-first",
     "quoted-comment-undone",
     "quoted-comment-apart",

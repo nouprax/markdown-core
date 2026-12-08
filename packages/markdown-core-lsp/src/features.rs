@@ -3,14 +3,12 @@
 //! document and writes nothing.
 
 use crate::document::Document;
-use crate::facts::{
-    destination_text, references as paired, whole, Bracket, FlagCode, Reference, SemanticToken,
-};
+use crate::facts::{destination_text, whole, FlagCode, Reference, SemanticToken};
 use crate::ledger::{All, Index, Meets, With};
 use crate::position::{line_end, to_position, to_range, Position};
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{
-    Class, OwnerId, Partner, ResolvedRef, Snapshot, SourceText, Token, Unit,
+    normalize_label, Class, OwnerId, Partner, ResolvedRef, Snapshot, SourceText, Token, Unit,
 };
 use serde_json::{json, Value};
 
@@ -624,140 +622,30 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
             )
         })
     });
-    let open = unresolved_in(document, tile)
-        .0
+    let open = snapshot
+        .unresolved_in(tile)
         .into_iter()
-        .map(|found| (found.whole, snapshot.slice(found.label)));
+        .map(|(whole, label)| (whole, snapshot.slice(label)));
     around(linked.chain(open), byte)
 }
 
-/// The brackets and link starts of tile `tile`, in absolute bytes, and
-/// how many of its closing brackets find no opener in it and how many of its
-/// opening brackets no closer.
-fn brackets_of(document: &Document, tile: usize) -> (Vec<Bracket>, Vec<usize>, (usize, usize)) {
-    let snapshot = document.snapshot();
-    let (Some(bounds), Some(owner)) = (snapshot.tile_bounds_at(tile), snapshot.tile_owner_at(tile))
-    else {
-        return (Vec::new(), Vec::new(), (0, 0));
-    };
-    let base = bounds.start;
-    let parts = document.ledger.parts(owner, &With(Index::Brackets));
-    let links_from = parts
-        .iter()
-        .flat_map(|(at, part)| {
-            part.facts
-                .links_from
-                .iter()
-                .map(move |from| base + at + from)
-        })
-        .collect();
-    let brackets: Vec<Bracket> = parts
-        .iter()
-        .flat_map(|(at, part)| {
-            part.facts.brackets.iter().map(move |bracket| Bracket {
-                start: base + at + bracket.start,
-                end: base + at + bracket.end,
-                open: bracket.open,
-            })
-        })
-        .collect();
-    let (mut closes, mut opens) = (0, 0);
-    for bracket in &brackets {
-        if bracket.open {
-            opens += 1;
-        } else if opens > 0 {
-            opens -= 1;
-        } else {
-            closes += 1;
-        }
-    }
-    (brackets, links_from, (closes, opens))
-}
-
-/// The unresolved references whose brackets are in tile `tile`, and the
-/// last tile they reach. Brackets the parser marks `Unresolved` are
-/// balanced, but a reference can span lines, and a paragraph is a tile a
-/// line: tiles before are read while closing brackets lack openers, and
-/// tiles after while opening brackets lack closers. That reads as far as
-/// the bracket text spans, no farther.
-fn unresolved_in(document: &Document, tile: usize) -> (Vec<Reference>, usize) {
-    let snapshot = document.snapshot();
-    let (mut brackets, mut links_from, (mut closes, mut opens)) = brackets_of(document, tile);
-    let (mut first, mut last) = (tile, tile);
-    while closes > 0 && first > 0 {
-        first -= 1;
-        let (before, links, (c, o)) = brackets_of(document, first);
-        brackets.splice(0..0, before);
-        links_from.splice(0..0, links);
-        let met = o.min(closes);
-        closes = closes - met + c;
-        opens += o - met;
-    }
-    while opens > 0 && last + 1 < snapshot.tile_count() {
-        last += 1;
-        let (after, links, (c, o)) = brackets_of(document, last);
-        brackets.extend(after);
-        links_from.extend(links);
-        // Closers past what is open met openers of their own line.
-        opens = opens - c.min(opens) + o;
-    }
-    let found = paired(
-        brackets,
-        &links_from,
-        |at| image_at(snapshot, at),
-        |label| label_like(snapshot, label),
-    );
-    (found, last)
-}
-
-/// Whether the opening bracket at `at` opens an image: the delimiter of an
-/// image is `![`.
-fn image_at(snapshot: &Snapshot, at: usize) -> bool {
-    snapshot.slice(Bounds::new(at, at + 1)) == "!"
-}
-
-/// Whether `label` can be the label of a definition (`CommonMark` §4.7):
-/// not blank, at most 999 characters, and no bracket that no backslash
-/// escapes. Two pairs of brackets side by side whose second is no label are
-/// text. The text is read in place and only up to the first character that
-/// rules it out: nested brackets offer many long candidates.
-fn label_like(snapshot: &Snapshot, label: Bounds) -> bool {
-    const MOST: usize = 999;
-    // A character is at most four bytes.
-    if label.end - label.start > 4 * MOST {
-        return false;
-    }
-    let Ok(chunks) = snapshot.source_text().chunks(label) else {
-        return false;
-    };
-    let (mut escaped, mut count, mut blank) = (false, 0, true);
-    for c in chunks.flat_map(str::chars) {
-        if !escaped && matches!(c, '[' | ']') {
-            return false;
-        }
-        escaped = !escaped && c == '\\';
-        blank &= c.is_whitespace();
-        count += 1;
-        if count > MOST {
-            return false;
-        }
-    }
-    !blank
-}
-
-/// Every unresolved reference of the document, in source order. A tile
-/// that the references of a tile before reached was read with them.
+/// Every unresolved reference of the document, in source order: those
+/// that the core tells for each tile with an `Unresolved` bracket, each
+/// once, from the tile that it starts in.
 fn unresolved(document: &Document) -> Vec<Reference> {
     let snapshot = document.snapshot();
     let mut out = Vec::new();
-    let mut next = 0;
-    for (tile, _, _) in ordered(snapshot, document.ledger.owners(Index::Brackets)) {
-        if tile < next {
+    for (tile, start, _) in ordered(snapshot, document.ledger.owners(Index::Brackets)) {
+        let Some(bounds) = snapshot.tile_bounds_at(tile) else {
             continue;
-        }
-        let (found, last) = unresolved_in(document, tile);
-        out.extend(found);
-        next = last + 1;
+        };
+        out.extend(
+            snapshot
+                .unresolved_in(tile)
+                .into_iter()
+                .filter(|(whole, _)| start <= whole.start && whole.start < bounds.end)
+                .map(|(whole, label)| Reference { whole, label }),
+        );
     }
     out
 }
@@ -777,18 +665,10 @@ fn definition_of(document: &Document, target: &ResolvedRef) -> Option<Bounds> {
             part.facts
                 .definitions
                 .iter()
-                .find(|fact| names(snapshot, &fact.label, target))
+                .find(|fact| normalize_label(&fact.label) == target.label)
                 .map(|fact| Bounds::new(base + at + fact.start, base + at + fact.end))
         });
     found.or_else(|| snapshot.tile_bounds_at(tile))
-}
-
-/// Whether `label` resolves to the definition `target`: the same tile and
-/// the same normalized label.
-fn names(snapshot: &Snapshot, label: &str, target: &ResolvedRef) -> bool {
-    snapshot
-        .resolve_reference(label)
-        .is_some_and(|resolved| resolved.owner == target.owner && resolved.label == target.label)
 }
 
 /// Where the definition of the reference at `byte` is.
@@ -802,12 +682,13 @@ pub fn definition(document: &Document, uri: &str, byte: usize, unit: Unit) -> Op
     }))
 }
 
-/// The definition that `byte` is a usage or a definition of.
-fn target_at(document: &Document, byte: usize) -> Option<ResolvedRef> {
-    let snapshot = document.snapshot();
+/// The label that `byte` is a usage or a definition of, normalized: a
+/// usage whose label nothing defines has one too.
+fn label_key_at(document: &Document, byte: usize) -> Option<String> {
     if let Some(label) = label_at(document, byte) {
-        return snapshot.resolve_reference(&label);
+        return Some(normalize_label(&label));
     }
+    let snapshot = document.snapshot();
     let tile = snapshot.tile_at_byte(byte)?;
     let base = snapshot.tile_bounds_at(tile)?.start;
     let owner = snapshot.tile_owner_at(tile)?;
@@ -824,10 +705,13 @@ fn target_at(document: &Document, byte: usize) -> Option<ResolvedRef> {
         }),
         byte,
     )?;
-    snapshot.resolve_reference(label)
+    Some(normalize_label(label))
 }
 
-/// The usages of the definition at, or named at, `byte`.
+/// The usages of the label at, or defined at, `byte`: those of the
+/// definition that it names, or, where nothing defines it, the other
+/// references with that label. Labels are told apart by the core's own
+/// normalization (`session::normalize_label`), as definitions are matched.
 pub fn references(
     document: &Document,
     uri: &str,
@@ -837,27 +721,26 @@ pub fn references(
 ) -> Vec<Value> {
     let snapshot = document.snapshot();
     let text = snapshot.source_text();
-    let Some(target) = target_at(document, byte) else {
+    let Some(key) = label_key_at(document, byte) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     if declaration {
-        if let Some(bounds) = definition_of(document, &target) {
+        let target = snapshot.resolve_reference(&key);
+        if let Some(bounds) = target.and_then(|target| definition_of(document, &target)) {
             out.push(json!({ "uri": uri, "range": range(text, bounds, unit) }));
         }
     }
     // A link longer than a part is read as a share in each: one usage.
     let mut found: Vec<Bounds> = whole(each(document, Index::Labels, |facts| &facts.labels))
         .into_iter()
-        .filter(|(_, label)| names(snapshot, &label.label, &target))
+        .filter(|(_, label)| normalize_label(&label.label) == key)
         .map(|(bounds, _)| bounds)
         .collect();
-    // An unresolved reference resolves to nothing, unless the label of one
-    // is defined since the tile was read; `resolve_reference` tells.
     found.extend(
         unresolved(document)
             .into_iter()
-            .filter(|reference| names(snapshot, &snapshot.slice(reference.label), &target))
+            .filter(|reference| normalize_label(&snapshot.slice(reference.label)) == key)
             .map(|reference| reference.whole),
     );
     found.sort_unstable_by_key(|bounds| bounds.start);
@@ -877,7 +760,8 @@ fn token_at(tokens: &[Token], byte: usize) -> Option<usize> {
         .or_else(|| tokens.iter().position(|token| token.bounds.end == byte))
 }
 
-/// The delimiter at `byte` and the one it pairs with.
+/// The delimiter at `byte` and the one it pairs with: the core reads the
+/// part that holds each, never the whole tile (`Snapshot::partner_at`).
 fn pair_at(snapshot: &Snapshot, byte: usize) -> Option<(Bounds, Bounds)> {
     let tile = snapshot.tile_at_byte(byte)?;
     let tokens = snapshot.tile_tokens_in(tile, Bounds::new(byte, byte))?;
@@ -889,13 +773,8 @@ fn pair_at(snapshot: &Snapshot, byte: usize) -> Option<(Bounds, Bounds)> {
     match mark.partner? {
         Partner::Local(other) => Some((here, tokens.get(other as usize)?.bounds)),
         Partner::Apart | Partner::Container(_) => {
-            // The index of the delimiter among the tokens of its whole
-            // tile, which no part read tells (G1).
-            let whole = snapshot.tile_tokens(tile)?;
-            let index = whole.iter().position(|token| token.bounds == here)?;
-            let (far, other) = snapshot.partner_of(tile, u32::try_from(index).ok()?)?;
-            let far_tokens = snapshot.tile_tokens(far)?;
-            Some((here, far_tokens.get(other as usize)?.bounds))
+            let (_, other) = snapshot.partner_at(tile, here.start)?;
+            Some((here, other.bounds))
         }
     }
 }

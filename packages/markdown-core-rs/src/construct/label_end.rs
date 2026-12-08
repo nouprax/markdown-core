@@ -184,6 +184,7 @@ use crate::construct::parts;
 use crate::construct::parts::space_or_tab_eol::space_or_tab_eol;
 use crate::event::{Event, Kind, Name, Point};
 use crate::resolve::Name as ResolveName;
+use crate::session::tree::BareRole;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::{
@@ -900,6 +901,7 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
         }
     } else {
         tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
+        tokenizer.roles.insert(byte, close_role(&start));
         if resource && missed.is_some() {
             tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
         }
@@ -1785,6 +1787,16 @@ fn suffix_marker(events: &mut [Event], enter: usize) {
     }
 }
 
+/// What the `]` of a pair of brackets of no construct whose start is
+/// `start` is: a pair an inline note starts, or one around a link, is
+/// no link either ([`BareRole::Close`]).
+fn close_role(start: &LabelStart) -> BareRole {
+    BareRole::Close {
+        embed: start.kind == LabelKind::Image,
+        active: !start.inactive && !matches!(start.kind, LabelKind::Note | LabelKind::Footnote),
+    }
+}
+
 /// The bytes of a label start that are text when it is loose: all of it,
 /// but the caret of a footnote start, which is attention.
 fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
@@ -1806,6 +1818,19 @@ fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
     } else {
         name
     };
+    let role = if name == Name::MarkerUnresolvedClose {
+        close_role(start)
+    } else {
+        BareRole::Open {
+            plain: tokenizer.parse_state.bytes[from] == b'[',
+        }
+    };
+    if matches!(
+        name,
+        Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose
+    ) {
+        tokenizer.roles.insert(from, role);
+    }
     let enter = start.start.0;
     let exit = start.start.1;
     // The caret of a footnote start is text, where it may be attention.

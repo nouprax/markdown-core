@@ -13,6 +13,7 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
+pub use crate::util::classes::normalize_label;
 pub use drive::{ContainerOpener, NodeHead};
 use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
@@ -372,6 +373,31 @@ impl Snapshot {
     /// tile and an index among that tile's tokens.
     pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
         self.reader().partner_of(tile, token)
+    }
+
+    /// The token at `offset` of tile `tile`, preferring the one that
+    /// starts there, and the delimiter that it pairs with: its tile and
+    /// the token itself. Only the piece that holds each is read, where
+    /// [`Snapshot::partner_of`] takes the index of the token among those of
+    /// the whole tile. `O(log B + part)`.
+    pub fn partner_at(&self, tile: usize, offset: usize) -> Option<(usize, Token)> {
+        self.reader().partner_at(tile, offset)
+    }
+
+    /// The full and collapsed references (`[text][label]`, `[label][]`,
+    /// and those of images) that no definition resolves and that have
+    /// bytes in tile `tile`, in source order: each whole and its label, in
+    /// absolute UTF-8 bytes. Each is two pairs of brackets that the parser
+    /// read as `Unresolved`, side by side, that a definition of the label
+    /// would make a link or an image of; the parser recorded what tells
+    /// so, and no text is parsed again. `O(log B + pieces)` for a tile
+    /// with no such bracket; one whose brackets span lines reads the tiles
+    /// that they span.
+    pub fn unresolved_in(&self, tile: usize) -> Vec<(Bounds, Bounds)> {
+        let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
+        self.reader()
+            .unresolved_in(tile, footnotes)
+            .unwrap_or_default()
     }
 
     /// The whole of the container at index `depth` of

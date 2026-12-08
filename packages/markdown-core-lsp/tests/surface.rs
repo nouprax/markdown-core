@@ -31,6 +31,7 @@ const SESSION: &[&str] = &[
     "NodeHead",
     "ContainerOpener",
     "ResolvedRef",
+    "normalize_label",
     "DialectProfile",
     "ProfileChoice",
     "Base",

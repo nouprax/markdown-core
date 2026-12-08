@@ -1945,7 +1945,7 @@ fn sorts(scope: &Peers, low: Option<usize>, depth: usize) -> Option<DefRun> {
 pub(crate) struct Reader<'a> {
     pub(crate) tree: &'a TileTree,
     /// The text of the tiles: it tells where a line ends.
-    text: &'a TextStore,
+    pub(crate) text: &'a TextStore,
     /// Where the document's node ends.
     pub(crate) end: usize,
 }

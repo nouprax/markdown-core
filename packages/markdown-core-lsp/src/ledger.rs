@@ -53,7 +53,7 @@ impl Index {
             Self::Labels => !facts.labels.is_empty(),
             Self::Definitions => !facts.definitions.is_empty(),
             Self::Opens => !facts.opens.is_empty(),
-            Self::Brackets => !facts.brackets.is_empty() || !facts.links_from.is_empty(),
+            Self::Brackets => facts.has_unresolved,
         }
     }
 }

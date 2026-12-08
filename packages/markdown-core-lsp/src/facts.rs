@@ -6,7 +6,7 @@
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -298,21 +298,10 @@ pub struct Facts {
     /// Depths in `TileNodes::path` of the containers this part opens that
     /// may fold.
     pub opens: Vec<u16>,
-    /// The `Unresolved` brackets of the part. A full or collapsed reference
-    /// may span parts, so the brackets of a tile are paired when a request
-    /// comes ([`references`]), not per part.
-    pub brackets: Vec<Bracket>,
-    /// Where each link (not an embed) that starts in the part starts. Link
-    /// text holds no link, so brackets around one open no reference.
-    pub links_from: Vec<usize>,
-}
-
-/// An `Unresolved` bracket delimiter: its bytes in its part, and its side.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Bracket {
-    pub start: usize,
-    pub end: usize,
-    pub open: bool,
+    /// Whether the part has a bracket that the parser read as
+    /// `Unresolved`: the tile may hold a reference that no definition
+    /// resolves, which `Snapshot::unresolved_in` tells.
+    pub has_unresolved: bool,
 }
 
 /// A full (`[text][label]`) or collapsed (`[label][]`) reference that no
@@ -323,89 +312,6 @@ pub struct Reference {
     pub whole: Bounds,
     /// The label, between its brackets.
     pub label: Bounds,
-}
-
-/// The unresolved references that `brackets` (the `Unresolved` brackets of
-/// one tile, in source order, in absolute bytes) form. Brackets of a
-/// tile nest, so a stack pairs them; a pair followed at once by another is a
-/// reference, labelled by the second pair or, when that is empty, by the
-/// first, when `definable` says that label could be defined and the text
-/// of the first pair holds no link (`links_from`, absolute, or a reference
-/// formed inside it first) unless `image` says its bracket opens an image; a second pair that opens an image is
-/// no label. A pair whose
-/// label could not is left free to open a reference of its own
-/// (`[a][b[c]][d]` is the reference `[b[c]][d]`).
-pub fn references(
-    brackets: impl IntoIterator<Item = Bracket>,
-    links_from: &[usize],
-    image: impl Fn(usize) -> bool,
-    definable: impl Fn(Bounds) -> bool,
-) -> Vec<Reference> {
-    let mut open = Vec::new();
-    let mut pairs: Vec<(Bounds, Bounds)> = Vec::new();
-    for bracket in brackets {
-        let bounds = Bounds::new(bracket.start, bracket.end);
-        if bracket.open {
-            open.push(bounds);
-        } else if let Some(first) = open.pop() {
-            pairs.push((first, bounds));
-        }
-    }
-    pairs.sort_unstable_by_key(|(first, _)| first.start);
-    let mut out = Vec::new();
-    let mut used = vec![false; pairs.len()];
-    // A pair is read when its closing bracket is met, so an inner reference
-    // is formed before the pair around it, and the links it forms count as
-    // links in that pair's text.
-    let mut order: Vec<usize> = (0..pairs.len()).collect();
-    order.sort_unstable_by_key(|&at| pairs[at].1.start);
-    let mut formed = BTreeSet::new();
-    for at in order {
-        if used[at] {
-            continue;
-        }
-        let (first, close) = pairs[at];
-        let opens_image = image(first.start);
-        // Text that holds a link is no link text (`links_from` is sorted);
-        // the description of an image may hold one.
-        let after = links_from.partition_point(|&from| from < first.end);
-        let holds_link = links_from
-            .get(after)
-            .is_some_and(|&from| from < close.start)
-            || formed.range(first.end..close.start).next().is_some();
-        if holds_link && !opens_image {
-            continue;
-        }
-        // Openers are sorted and start apart: the one right after `close`
-        // is found by its start.
-        let Ok(next) = pairs.binary_search_by_key(&close.end, |(second, _)| second.start) else {
-            continue;
-        };
-        let (second, last) = pairs[next];
-        // `![` opens an image, never the label of a reference.
-        if image(second.start) {
-            continue;
-        }
-        let inner = Bounds::new(second.end, last.start);
-        let label = if inner.start == inner.end {
-            Bounds::new(first.end, close.start)
-        } else {
-            inner
-        };
-        if !definable(label) {
-            continue;
-        }
-        used[next] = true;
-        if !opens_image {
-            formed.insert(first.start);
-        }
-        out.push(Reference {
-            whole: Bounds::new(first.start, last.end),
-            label,
-        });
-    }
-    out.sort_unstable_by_key(|reference| reference.whole.start);
-    out
 }
 
 /// What a node or a container gives the tokens it owns.
@@ -504,9 +410,6 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                     token.bounds.start == node.span.start
                         && matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
                 });
-        if opens && matches!(node.kind, Kind::Link { .. } | Kind::CrossLink { .. }) {
-            facts.links_from.push(start);
-        }
         match &node.kind {
             Kind::Heading { level, .. } => {
                 own.heading = Some(facts.headings.len());
@@ -608,13 +511,7 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                     }
                     MarkState::Unresolved => {
                         modifiers |= modifier::UNRESOLVED;
-                        if mark.role != MarkRole::Inner {
-                            facts.brackets.push(Bracket {
-                                start,
-                                end,
-                                open: mark.role == MarkRole::Open,
-                            });
-                        }
+                        facts.has_unresolved |= mark.role != MarkRole::Inner;
                         None
                     }
                 };

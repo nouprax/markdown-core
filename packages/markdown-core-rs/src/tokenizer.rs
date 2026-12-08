@@ -16,6 +16,7 @@ use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
 use crate::session::index::DefKey;
 use crate::session::profile::{Feature, RuleId};
+use crate::session::tree::BareRole;
 use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
@@ -1150,6 +1151,10 @@ pub struct Tokenizer<'a> {
     /// they start: where they end and the name that tells what they could
     /// have been. The data construct reads each as an event of that name.
     pub marks: BTreeMap<usize, (usize, Name)>,
+    /// What each bracket of no construct that the text marked is, by where
+    /// it starts: the marker of each that the text holds in the end tells
+    /// it ([`crate::session::tree::BareBracket`]).
+    pub roles: BTreeMap<usize, BareRole>,
     /// The construct tried last, at the furthest start, that did not form.
     pub missed: Option<Missed>,
     /// The loose ends of the text read so far.
@@ -1304,6 +1309,7 @@ impl<'a> Tokenizer<'a> {
             asks: Vec::new(),
             lookups: 0,
             marks: BTreeMap::new(),
+            roles: BTreeMap::new(),
             missed: None,
             ends: SpanEnds::default(),
             miss: None,

@@ -31,7 +31,7 @@ The server may name these items and nothing else from `markdown_core`:
 | Module | Items |
 | --- | --- |
 | `markdown_core::ast` | `Node`, `Kind`, `Bounds`, `Destination` and the other plain AST types |
-| `markdown_core::session` | `Session`, `Snapshot`, `Edit`, `EditDiff`, `TileDelta`, `Cause`, `Causes`, `OwnerId`, `Revision`, `Unit`, `SessionError`, `SourceText`, `TextChunks`, `Token`, `Class`, `Mark`, `MarkRole`, `MarkState`, `Partner`, `TokenOwner`, `TileNodes`, `LeafPiece`, `NodeHead`, `ContainerOpener`, `ResolvedRef`, `DialectProfile`, `ProfileChoice`, `Base`, `Feature`, `FeatureSet`, `ProfileError` |
+| `markdown_core::session` | `Session`, `Snapshot`, `Edit`, `EditDiff`, `TileDelta`, `Cause`, `Causes`, `OwnerId`, `Revision`, `Unit`, `SessionError`, `SourceText`, `TextChunks`, `Token`, `Class`, `Mark`, `MarkRole`, `MarkState`, `Partner`, `TokenOwner`, `TileNodes`, `LeafPiece`, `NodeHead`, `ContainerOpener`, `ResolvedRef`, `normalize_label`, `DialectProfile`, `ProfileChoice`, `Base`, `Feature`, `FeatureSet`, `ProfileError` |
 
 Refused, although `pub`: the modules `session::{driver, tree, scope, sum,
 index, text, read, profile, features}` by path (their public items are
@@ -141,7 +141,7 @@ A part is read once, as `(TileNodes, Vec<Token>)`, and turned into one
 | --- | --- | --- |
 | `tokens: Vec<SemanticToken>` (bytes, type, modifiers) | each `Token`, typed by the kinds of the nodes and heads that own it | semantic tokens |
 | `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters, the fence of a `NodeHead` with `closed == false` | diagnostics |
-| `brackets: Vec<Bracket>` | `MarkState::Unresolved` brackets (`Open`, `Close`) | diagnostics, definition, references |
+| `has_unresolved: bool` | a `MarkState::Unresolved` bracket (`Open`, `Close`) in the part | the `Brackets` index: the tiles that `Snapshot::unresolved_in` is asked of |
 | `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the literals of the `Text`, `Code` and `Formula` nodes in it (escapes and entities resolved; a link's destination, title and label are not text) | document symbols, folding |
 | `links: Vec<LinkFact>` | `Link` / `Embed` nodes with a URL or a label (`Destination::Url`, `Destination::Reference`); a label is resolved through `resolve_reference` when the request comes | document links, hover |
 | `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label | definition, references |
@@ -158,21 +158,22 @@ ordinal). The modifiers add what the token is to its node (`delimiter`,
 emitted.
 
 An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
-may span parts: its text can be longer than a part. So a part keeps its
-`Unresolved` brackets alone, and a request pairs the brackets of a tile when
-it comes (`facts::references`): the brackets of a tile nest, so a stack pairs
-them, and a pair followed at once by another is a reference when its label could be
-defined (not blank, at most 999 characters, no unescaped bracket). The pairs are
-sorted by opener, so the pair right after a closer is found by binary search:
-pairing is `O(b log b)` for `b` brackets. A reference can also span lines,
-and a paragraph is a tile a line: since `Unresolved` brackets are balanced,
-the tiles before are read while closing brackets lack openers and the tiles
-after while opening brackets lack closers, so a request reads as far as the
-bracket text spans and no farther. A link longer than a part is read as
-a share in each part; a share that does not start with the link's opening
-bracket is marked `continued`, and `facts::whole` joins it to the share before
-it, so document links and references count one link once. What is reported
-does not depend on where the tile is cut.
+is the core's to tell: `Snapshot::unresolved_in(tile)` lists those with bytes
+in the tile, each whole and its label. The parser records, where it marks a
+bracket `Unresolved`, what the bracket is (an `[` that is plain or not, a `]`
+whose pair could be a link at all: no inline note, no footnote call, no pair
+around a link, which the driver tells across parts), and the core pairs
+those records when it is asked, with no node made and no text parsed again.
+The server keeps one bit a part, whether it has an `Unresolved` bracket, so a
+document-wide request asks only the tiles that have one, and counts each
+reference once, in the tile that it starts in. The answer is the parser's own:
+`tests/edits.rs` asserts that a reference is listed exactly when its brackets
+are `Unresolved` and a definition of its label makes a link or an image of
+it. A link longer than a part is read as a share in each part; a share that
+does not start with the link's opening bracket is marked `continued`, and
+`facts::whole` joins it to the share before it, so document links and
+references count one link once. What is reported does not depend on where
+the tile is cut.
 
 The ledger keeps one index per document-wide projection: the set of owners
 whose facts hold flags, brackets, headings, links, labels, definitions or
@@ -188,7 +189,7 @@ tiles with such facts, not `O(B)`.
 | `initialize` | `DialectProfile::from_choice`, `Feature::ALL` | — |
 | `didOpen` | `Session::open`, `tile_count`, `tile_owner_at`, `tile_nodes_in`, `tile_tokens_in` | `O(n)`, once |
 | `didChange` | `SourceText::{line_start, to_unit, to_byte}`, `Session::submit_edits`, `EditDiff`, `tile_index_of`, `tile_bounds_at`, `tile_nodes_in`, `tile_tokens_in` | `O(log n)` per change + the parts that `touched` names |
-| `publishDiagnostics` (after each change) | ledger, `tile_index_of`, `tile_bounds_at`, `resolve_reference`, `SourceText` | `O(F log n)` |
+| `publishDiagnostics` (after each change) | ledger, `tile_index_of`, `tile_bounds_at`, `unresolved_in`, `SourceText` | `O(F log n)`, and the pieces of the tiles with `Unresolved` brackets |
 | `semanticTokens/full` | ledger, `tile_owner_at`, `SourceText::{line_at, line_start, to_unit}` | `O(T log n)` for `T` tokens: the size of the answer |
 | `semanticTokens/full/delta` | the previous answer, kept per document | `O(T)` compare, one edit |
 | `semanticTokens/range` | `tile_at_byte`, the ledger | `O(log B + range)` |
@@ -197,8 +198,8 @@ tiles with such facts, not `O(B)`.
 | `documentLink` | ledger links | `O(L log n)` |
 | `hover` | `tile_at_byte`, `tile_nodes_in` (one part), `resolve_reference` | `O(log B + part)` |
 | `definition` | `tile_at_byte`, `tile_tokens_in` (one part), `resolve_reference`, `tile_index_of` | `O(log B + part)` |
-| `references` | ledger labels, `resolve_reference` | `O(U log n)` |
-| `documentHighlight` | `tile_at_byte`, `tile_tokens_in`, `partner_of` | `O(log B + part)`, or `O(tile)` when the partner is `Apart` (§6, G1) |
+| `references` | ledger labels, `unresolved_in`, `normalize_label`, `resolve_reference` | `O(U log n)`; a label nothing defines lists the references with that label |
+| `documentHighlight` | `tile_at_byte`, `tile_tokens_in`, `partner_at` | `O(log B + part)`: the part of each delimiter |
 | `linkedEditingRange` | as `documentHighlight`, for pairs whose two delimiters are the same text (`**`, `~~`, `` ` ``, fences) | as above |
 | `workspace/didChangeConfiguration` | `Session::set_profile` | whole document: the one fallback the session allows |
 
@@ -229,19 +230,19 @@ Diagnostics:
 ## 6. Gaps in the public interface
 
 Each gap is met with public items only; none is met by reaching into the
-crate.
+crate. G1, G2, G7 and G9 are closed in the core:
+`Snapshot::partner_at(tile, offset)` reads the part of each delimiter (G1),
+`session::normalize_label` is public (G2), the head row of a cut table is
+an opener whose end no piece reads (G7), and `Snapshot::unresolved_in` tells
+the unresolved references as the parser reads them (G9).
 
 | # | Gap | Effect on the server | Proposed public addition |
 | --- | --- | --- | --- |
-| G1 | `Partner::Local` indexes count among the tokens of the part that was read, but `partner_of(tile, token)` takes an index among the tokens of the whole tile, and no read tells how many tokens of the tile are before its part. | A highlight or linked edit on an `Apart` delimiter reads the whole tile to learn the index: `O(tile)` instead of `O(log B + part)`. | `TileNodes` (or the token read) reports the tile index of its first token, or `partner_of_at(tile, byte)`. |
-| G2 | No public label normalization (`normalize_label` is crate-private). | `references` groups usages by the definition `resolve_reference` names, which needs no normalization; usages that resolve to nothing are grouped by their exact text. | `session::normalize_label(&str) -> String`, or a `ResolvedRef` key for unresolved labels. |
 | G3 | Only `Reference` definitions resolve through the session (`resolve_reference`); footnotes, cross links and citations have no resolver. | `definition` and `references` cover link references, not footnotes. | `Snapshot::resolve_footnote(label)` with the same contract. |
 | G4 | `Unit` has `Utf8` and `Utf16`, not UTF-32. | The server does not offer `positionEncoding: utf-32` (allowed: UTF-16 is the mandatory default). | `Unit::Utf32` in `SourceText::to_unit` / `to_byte`. |
 | G5 | `Feature` has a code (`Feature::code`) but no public name. | Profile settings name features by the `Debug` text of `Feature`, which is the name in `docs/specs/features.json`, or by code. | `Feature::name()` and `Feature::from_name()`, generated from `features.json` like the code table. |
 | G6 | `SourceText` has `line_start` but not the end of a line before its break. | The server reads at most the two bytes before the next line start to find it. | `SourceText::line_end(line)`. |
-| G7 | An edit in the head row of a table lists the whole row as `touched`: the row is the opener of the table container, and an opener that is longer is another shape of the path. | Typing in the head row of a wide table reads the row, `O(row)` (`tests/locality.rs` asserts it, so the gate tightens when the core does). | Tell an opener that only moved or grew by the edit from one of another shape. |
-| G8 | A field of a container that every tile in it shows (the info string of a code block, the alignments of a table, whether a list is tight) lists each tile of the container with `Cause::Container`, and a tile listed must be read again. | Typing in the info string of a fenced block reads every line of the block, `O(block)` (asserted like G7). | Say in the `TileDelta` which depth's fields changed, so that a host that does not show them can skip the read. |
-| G9 | `MarkState::Unresolved` marks brackets that are balanced and found no resource or definition, but nothing says which of them the parser read as a full or collapsed reference whose label nothing defines. | The server rebuilds that from the brackets of a tile by the CommonMark rules: pairs side by side, a label that could be defined (not blank, at most 999 characters, no unescaped bracket), link text that holds no link, counting references formed inside it first (pairs are read in the order their closing brackets come), and a label pair that opens no image (`facts::references`). That is a second reading of link syntax, and every rule the parser has that the server does not repeat is a wrong diagnostic. | Mark the brackets of an undefined full or collapsed reference as their own state (for example `MarkState::Undefined`), or list such references with their label bounds in `TileNodes`. |
+| G8 | A field of a container that every tile in it shows (the info string of a code block, the alignments of a table, whether a list is tight) lists each tile of the container with `Cause::Container`, and a tile listed must be read again. | Typing in the info string of a fenced block reads every line of the block, `O(block)` (`tests/locality.rs` asserts it, so the gate tightens when the core does). | Say in the `TileDelta` which depth's fields changed, so that a host that does not show them can skip the read. |
 
 ### 6.1 The one change in the core: `touched` is exact for every part
 
@@ -254,15 +255,19 @@ block cut in parts (a paragraph that a line after it makes a setext heading),
 the column of the first cell of a part of a row (after a `|` is typed before
 it), and the fields of a citation that parts of its suffix hold.
 
-The core now widens `touched` over each part beside it that reads otherwise
-(`Finder::beside` in `session/driver.rs`, with `Reader::part_alike` in
-`session/read.rs`), up to the first part on each side that reads as it did.
-That is one general rule for every such field rather than a case for each.
-It reads the two parts beside `touched` in both snapshots, `O(part)`; parts
-that do read otherwise are the change itself. The core's diff check
-(`tests/diffs/mod.rs`, A2.1) now compares every part outside `touched`, and
-`a_paragraph_that_becomes_a_heading_reads_otherwise_whole` in `tests/edits.rs`
-is the setext case.
+The core tells those parts from the summaries of the tree, with no part
+read (L4 never calls L5): a piece is told by its own record, which now
+counts the cells before it in its row (`own_mark`), and by the containers
+around it (`Reader::around`), whose shells carry where each is so that a
+block cut in parts is compared at the same place on both sides (`shelled`).
+`touched` then spreads to the pieces whose text the change goes on into,
+found by the tails and heads of the piece and by the openers and closers of
+the summaries (spans, pairs and raw text), `O((1 + enter) log B)`. The core's
+diff check (`tests/diffs/mod.rs`, A2.1) compares every part outside
+`touched`, and `a_paragraph_that_becomes_a_heading_reads_otherwise_whole` in
+`tests/edits.rs` is the setext case. A citation cut in parts reads in each
+part with the fields of its group (`Node::tail_shell`, `Node::seal`), which
+`citations_read_in_parts_have_the_fields_of_their_group` asserts.
 
 ## 7. Acceptance criteria
 
@@ -281,8 +286,8 @@ Every criterion is a test in `packages/markdown-core-lsp/tests` and runs in CI.
 - S3 Locality (`tests/locality.rs`): typing one character at the start,
   middle and end of each shape reads at most 4 KiB through the tile readers
   (the server counts them), and the most of them does not grow from `N` to
-  `4N`. The two places that G7 and G8 name are asserted to grow, so that the
-  gate tightens when the core closes them.
+  `4N`. The place that G8 names is asserted to grow, so that the gate
+  tightens when the core closes it.
 - S4 Protocol (`tests/protocol.rs`): a framed session over in-memory pipes
   runs `initialize`, `didOpen`, `didChange` (incremental and full),
   every request of §4, `shutdown` and `exit`, with LSP error codes for

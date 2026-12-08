@@ -13,8 +13,9 @@ use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::text::TextStore;
 use markdown_core::session::{
-    parse_oneshot, Cause, DialectProfile, Edit, EditDiff, Feature, OwnerId, Position,
-    ProfileBuilder, Revision, Scope, Session, SessionError, Side, Snapshot, Unit,
+    parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature, MarkRole, MarkState,
+    OwnerId, Position, ProfileBuilder, Revision, Scope, Session, SessionError, Side, Snapshot,
+    Unit,
 };
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
@@ -5765,5 +5766,231 @@ fn a_fence_in_containers_is_looked_for_in_the_lines_that_tiles_hold() {
         ];
         check_trace(text, &steps, true)
             .unwrap_or_else(|(step, what)| panic!("{text:?} step {step}: {what}"));
+    }
+}
+
+/// The unresolved references of a text, as the parser itself tells them:
+/// each `[text][label]` or `[label][]` (or of an image) whose brackets the
+/// parser all read as `Unresolved`, and that a definition of the label,
+/// put before the text, makes a link or an image of.
+fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<(Bounds, Bounds)> {
+    let snapshot = Session::open(source, profile.clone())
+        .expect("open")
+        .snapshot();
+    let mut marks = vec![];
+    for tile in 0..snapshot.tile_count() {
+        for token in snapshot.tile_tokens(tile).expect("tokens") {
+            if let Class::Delimiter(mark) = token.class {
+                if mark.state == MarkState::Unresolved {
+                    marks.push((token.bounds, mark.role));
+                }
+            }
+        }
+    }
+    let opens: Vec<Bounds> = marks
+        .iter()
+        .filter(|(_, role)| *role == MarkRole::Open)
+        .map(|(bounds, _)| *bounds)
+        .collect();
+    let closes: Vec<Bounds> = marks
+        .iter()
+        .filter(|(_, role)| *role == MarkRole::Close)
+        .map(|(bounds, _)| *bounds)
+        .collect();
+    let mut out = vec![];
+    for first in &opens {
+        for middle in closes.iter().filter(|close| close.start >= first.end) {
+            let Some(second) = opens
+                .iter()
+                .find(|open| open.start == middle.end && source.as_bytes()[open.start] == b'[')
+            else {
+                continue;
+            };
+            for last in closes.iter().filter(|close| close.start >= second.end) {
+                let label = if second.end < last.start {
+                    Bounds::new(second.end, last.start)
+                } else {
+                    Bounds::new(first.end, middle.start)
+                };
+                let whole = Bounds::new(first.start, last.end);
+                // The definition goes before the text: a block that the
+                // text leaves open would hold it after.
+                let definition = format!(
+                    "[{}]: https://example.com\n\n",
+                    &source[label.start..label.end]
+                );
+                let defined = format!("{definition}{source}");
+                let shift = definition.len();
+                let tree = Session::open(&defined, profile.clone())
+                    .expect("open")
+                    .snapshot()
+                    .materialize_ast();
+                let mut formed = false;
+                let mut left = vec![&tree];
+                while let Some(node) = left.pop() {
+                    formed |= node.span == Bounds::new(whole.start + shift, whole.end + shift)
+                        && matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. });
+                    left.extend(node.owned());
+                }
+                if formed {
+                    out.push((whole, label));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(whole, _)| whole.start);
+    out.dedup();
+    out
+}
+
+/// The unresolved references that `snapshot` tells, each once, in source
+/// order.
+fn references_told(snapshot: &Snapshot) -> Vec<(Bounds, Bounds)> {
+    let mut out: Vec<(Bounds, Bounds)> = (0..snapshot.tile_count())
+        .flat_map(|tile| snapshot.unresolved_in(tile))
+        .collect();
+    out.sort_by_key(|(whole, _)| whole.start);
+    out.dedup();
+    out
+}
+
+#[test]
+fn unresolved_references_are_those_the_parser_reads() {
+    let far = words(300);
+    let sources = [
+        format!("[start {far} [inner](https://example.com) {far} end][undef]\n"),
+        format!("[start {far} end][undef] and [two {far}][]\n"),
+        "[a ^[[inner](https://example.com)]][undef]\n".to_owned(),
+        "^[   ][undef]\n".to_owned(),
+        "![alt [inner](https://example.com)][undef]\n".to_owned(),
+        "[a\nb][undef]\n".to_owned(),
+        "[a][un\ndef]\n".to_owned(),
+        "[label\n][]\n".to_owned(),
+        "[a][b] [c][] ![d][] ![e][f] [g] [h]\n".to_owned(),
+        "[a][b][c]\n".to_owned(),
+        "[x [a][b] y][c] [x ^[[a][b]] y][c]\n".to_owned(),
+        "[[a]][b]\n".to_owned(),
+        "[a\\]][b] [a][b\\]] [x][ ] [ ][]\n".to_owned(),
+        "[a][d]\n\n[d]: /u\n".to_owned(),
+        "[^x][y] [a ^[n] b][c]\n".to_owned(),
+        "> [a\n> b][c]\n\n- [d][\n  e]\n".to_owned(),
+        "| [a][b] | [c][] |\n| - | - |\n| [d][e] | x | [f][g] |\n".to_owned(),
+        format!("| a | b |\n| - | - |\n| {far} [x][y] | z | [p][q] |\n"),
+        "# [a][b]\n\n[c][d\n\ne]\n".to_owned(),
+        format!("[a][{}]\n", "x".repeat(1000)),
+    ];
+    for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
+        for source in &sources {
+            let snapshot = Session::open(source, profile.clone())
+                .expect("open")
+                .snapshot();
+            assert_eq!(
+                references_told(&snapshot),
+                references_as_parsed(source, &profile),
+                "{source:?}"
+            );
+            // Typed a byte at a time from the end, the text tells the same.
+            let mut session = Session::open("", profile.clone()).expect("open");
+            for (at, c) in source.char_indices() {
+                session
+                    .submit_edits(session.revision(), &[Edit::insert(at, c.to_string())])
+                    .expect("edit");
+            }
+            assert_eq!(
+                references_told(&session.snapshot()),
+                references_told(&snapshot),
+                "typed {source:?}"
+            );
+        }
+    }
+}
+
+/// Short texts of brackets and what is around them tell the unresolved
+/// references that the parser reads, in each profile.
+#[test]
+fn unresolved_references_of_bracket_soup_are_those_the_parser_reads() {
+    let alphabet: Vec<char> = env::var("SOUP_ALPHABET")
+        .unwrap_or_else(|_| "[]![]^a ]\n\\(x)[`".to_owned())
+        .chars()
+        .collect();
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let rounds = env::var("SOUP_ROUNDS").map_or(600, |count| count.parse().expect("a count"));
+    let most = env::var("SOUP_LENGTH").map_or(11, |count| count.parse().expect("a count"));
+    for _ in 0..rounds {
+        let mut source = String::new();
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let count = 4 + (seed % most) as usize;
+        for _ in 0..count {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            source.push(alphabet[(seed % alphabet.len() as u64) as usize]);
+        }
+        for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
+            let snapshot = Session::open(&source, profile.clone())
+                .expect("open")
+                .snapshot();
+            let told = references_told(&snapshot);
+            assert_eq!(told, references_as_parsed(&source, &profile), "{source:?}");
+            // Each byte taken out and put back, the text tells the same.
+            for (at, c) in source.char_indices() {
+                let mut session = Session::open(&source, profile.clone()).expect("open");
+                for edit in [
+                    Edit::delete(at, at + c.len_utf8()),
+                    Edit::insert(at, c.to_string()),
+                ] {
+                    session
+                        .submit_edits(session.revision(), &[edit])
+                        .expect("edit");
+                }
+                assert_eq!(
+                    references_told(&session.snapshot()),
+                    told,
+                    "{source:?} at {at}"
+                );
+            }
+        }
+    }
+}
+
+/// The partner that a place tells is the one that the index of its token
+/// among those of the whole tile tells.
+#[test]
+fn a_place_tells_the_partner_its_token_does() {
+    let far = words(400);
+    let sources = [
+        format!("**a {far} b** and `c {far} d`\n"),
+        format!("[x {far}](https://example.com) $$ {far} $$\n"),
+        format!("| a | b |\n| - | - |\n| *{far}* | `z` |\n"),
+        format!("> **a\n> {far}\n> b**\n\n```\ncode\n```\n"),
+        "# head {#id}\n\n- [a](b) ~~c~~\n".to_owned(),
+    ];
+    for source in &sources {
+        let snapshot = Session::open(source, DialectProfile::core())
+            .expect("open")
+            .snapshot();
+        let mut seen = 0;
+        for tile in 0..snapshot.tile_count() {
+            let tokens = snapshot.tile_tokens(tile).expect("tokens");
+            for (index, token) in tokens.iter().enumerate() {
+                let Class::Delimiter(_) = token.class else {
+                    continue;
+                };
+                let whole = snapshot
+                    .partner_of(tile, u32::try_from(index).expect("an index"))
+                    .map(|(other, at)| {
+                        let far = snapshot.tile_tokens(other).expect("tokens");
+                        (other, far[at as usize].bounds)
+                    });
+                let here = snapshot
+                    .partner_at(tile, token.bounds.start)
+                    .map(|(other, found)| (other, found.bounds));
+                assert_eq!(here, whole, "{source:?} at {:?}", token.bounds);
+                seen += usize::from(here.is_some());
+            }
+        }
+        assert!(seen > 0, "{source:?}");
     }
 }

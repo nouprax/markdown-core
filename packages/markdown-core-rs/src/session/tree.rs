@@ -401,6 +401,29 @@ pub enum TileItem {
     Close(CloseTail),
 }
 
+/// What a bracket of no construct is ([`BareBracket`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BareRole {
+    /// `plain` is true for `[` alone, false for `![` and `^[`.
+    Open { plain: bool },
+    /// The `]` of a pair: whether its `[` is that of an image, which may
+    /// hold a link, and whether the pair could be a link or an image at
+    /// all: an inline note or a footnote call is none, and neither is a
+    /// pair around a link. The driver tells a host the starts in hosts
+    /// before it as they are where the `]` is: a link that formed after a
+    /// start, with no note between, leaves it none.
+    Close { embed: bool, active: bool },
+}
+
+/// A bracket of the text that is of no construct, and balances
+/// ([`InlineData::bare`]): where it is, in the bytes of the tile, and what
+/// it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BareBracket {
+    pub span: Bounds,
+    pub role: BareRole,
+}
+
 /// Cached, position-independent inline parse artifact of one [`InlineHostSlot`].
 #[derive(Clone, Debug)]
 pub struct InlineData {
@@ -453,7 +476,14 @@ pub struct InlineData {
     /// run of another piece closes.
     pub(crate) halves: (usize, usize),
     /// What the bytes of the text show, whatever they are read as.
-    pub(crate) bare: u64,
+    pub(crate) shown: u64,
+    /// The brackets of the text that are of no construct, but balance:
+    /// those that two pairs side by side would make a reference of, were
+    /// the label defined (`Snapshot::unresolved_in`), in order.
+    pub(crate) bare: Vec<BareBracket>,
+    /// Where the inline notes of the text are, as much of each as the text
+    /// holds: a note walls a link in it off from the brackets around it.
+    pub(crate) notes: Vec<Bounds>,
     /// What raw text that is open before the text, and that it closes
     /// none of, holds of it ([`LexMode::held`]): each part, and what it
     /// is.

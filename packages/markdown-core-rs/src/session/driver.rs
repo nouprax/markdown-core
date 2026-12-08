@@ -17,9 +17,9 @@ use crate::session::profile::{DialectProfile, Feature};
 use crate::session::scope::{Balance, Bytes, Loose, Seals, SpanRun, Spans, TileStats, Width};
 use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
-    chain_break, hosted, Asked, BlockPiece, CheckpointState, ContainerFrame, InlineData,
-    InlineHostSlot, LeafLines, OpenHead, Prior, Run, Spot, TileItem, TileNode, TileRecord,
-    TileTree,
+    chain_break, hosted, Asked, BareBracket, BareRole, BlockPiece, CheckpointState, ContainerFrame,
+    InlineData, InlineHostSlot, LeafLines, OpenHead, Prior, Run, Spot, TileItem, TileNode,
+    TileRecord, TileTree,
 };
 use crate::session::{
     Cause, Causes, CommittedEdit, Counters, FallbackReason, HostId, OwnerId, Side, TileDelta,
@@ -501,7 +501,7 @@ impl Part<'_> {
 
     /// The pieces of the tile that hold bytes of `bounds`, which are in
     /// it: from the first to the last.
-    fn holding(&self, bounds: Bounds) -> Option<Bounds> {
+    fn snapped(&self, bounds: Bounds) -> Option<Bounds> {
         let last = self.pieces.end.checked_sub(1)?;
         let at = |offset: usize| {
             let (piece, _, _) = self.tree.tile_at_byte(offset)?;
@@ -654,6 +654,19 @@ fn unmapped(edits: &[CommittedEdit], at: usize) -> usize {
     out
 }
 
+/// A block cut in pieces of a tile, where it is from `base`, and what it
+/// is: where no piece of the tile is another, each such block is where it
+/// was, with the fields it had. Else the blocks that the pieces which are
+/// another meet are told by where the tile reads otherwise
+/// ([`Finder::pair`]).
+fn placed((bounds, shell): &(Bounds, Node), base: usize) -> (usize, usize, &Node) {
+    (
+        bounds.start.saturating_sub(base),
+        bounds.end.saturating_sub(base),
+        shell,
+    )
+}
+
 /// The causes that tell the tile at `was` of `old` from the tile at `now`
 /// of `new`, but for the text and for references, and whether the whole
 /// tile reads otherwise by them: not its pieces that are not as they were
@@ -748,17 +761,6 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
     };
     // A block that is cut in pieces has its fields in none of them: the
     // attributes that end a heading are of the node that the tile has.
-    // Where no piece of the tile is another, each such block is where it
-    // was, with the fields it had. Else the blocks that the pieces which
-    // are another meet are told by where the tile reads otherwise
-    // ([`Finder::pair`]).
-    let placed = |(bounds, shell): &(Bounds, Node), base: usize| {
-        (
-            bounds.start.saturating_sub(base),
-            bounds.end.saturating_sub(base),
-            shell.clone(),
-        )
-    };
     // Which blocks are cut in pieces is of how the tile is cut: where it
     // is cut otherwise, the pieces that are another read as they did.
     let shelled = cut
@@ -998,7 +1000,7 @@ impl Finder<'_> {
                 // A block is where its node is, and the part is of pieces.
                 Some((before, after)) => {
                     let part = shelled(part, (from, &before), (to, &after));
-                    rec.holding(part).unwrap_or(to)
+                    rec.snapped(part).unwrap_or(to)
                 }
                 None => part,
             };
@@ -8491,6 +8493,7 @@ fn run_inline_host(
     if let Some(last) = rel_pieces.last().filter(|_| sort != 0) {
         stops.push((last.end, sort));
     }
+    let mut roles = core::mem::take(&mut tok.roles);
     let mut sub_events = tok.events;
     let mut probed_defs = tok.probed_defs;
     let mut custom_tokens = tok.custom_tokens;
@@ -8500,7 +8503,7 @@ fn run_inline_host(
         &mut sub_events,
         &ps,
         &mut probed_defs,
-        &mut custom_tokens,
+        (&mut custom_tokens, &mut roles),
         &mut tallies,
     );
     let (failed_bytes, lookups) = tallies;
@@ -8513,12 +8516,15 @@ fn run_inline_host(
     counters.ref_lookups += lookups;
 
     let named = named(&sub_events, env.tile_bytes, &brackets.ids, halves.1);
+    let (spare, notes) = bare_of(&sub_events, &roles, rel_pieces);
 
     Arc::new(InlineData {
         sub_events,
         custom_tokens,
         probed_defs,
         named,
+        bare: spare,
+        notes,
         ends,
         stops,
         bars: bars.to_vec(),
@@ -8534,10 +8540,53 @@ fn run_inline_host(
         halves,
         brackets,
         // A bracket that raw text holds as written is the tail of no key.
-        bare: plain & !SpanEnds::KEY,
+        shown: plain & !SpanEnds::KEY,
         veil,
         written: bytes_mark,
     })
+}
+
+/// The brackets of no construct that `events` hold, each as `roles` tell
+/// it, and where the inline notes are that they hold, as much of each as
+/// the text of the pieces `rel_pieces` holds.
+fn bare_of(
+    events: &[Event],
+    roles: &BTreeMap<usize, BareRole>,
+    rel_pieces: &[Bounds],
+) -> (Vec<BareBracket>, Vec<Bounds>) {
+    let (mut bare, mut notes, mut open) = (vec![], vec![], vec![]);
+    let from = rel_pieces.first().map_or(0, |piece| piece.start);
+    let to = rel_pieces.last().map_or(0, |piece| piece.end);
+    for (index, event) in events.iter().enumerate() {
+        match (&event.kind, event.name) {
+            (EventKind::Enter, Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose) => {
+                let start = event.point.index;
+                let span = Bounds::new(start, events[index + 1].point.index);
+                let role = roles.get(&start).copied().unwrap_or(
+                    if event.name == Name::MarkerUnresolvedOpen {
+                        BareRole::Open {
+                            plain: span.end - span.start == 1,
+                        }
+                    } else {
+                        BareRole::Close {
+                            embed: false,
+                            active: false,
+                        }
+                    },
+                );
+                bare.push(BareBracket { span, role });
+            }
+            (EventKind::Enter, Name::Note) => open.push(event.point.index),
+            (EventKind::Exit, Name::Note) => {
+                let start = open.pop().unwrap_or(from);
+                notes.push(Bounds::new(start, event.point.index));
+            }
+            _ => {}
+        }
+    }
+    notes.extend(open.into_iter().map(|start| Bounds::new(start, to)));
+    notes.sort_by_key(|note| note.start);
+    (bare, notes)
 }
 
 /// The definitions that the links and the images of `events` are of: each
@@ -8597,11 +8646,18 @@ fn named(events: &[Event], bytes: &[u8], ids: &[(usize, String)], left: usize) -
     out
 }
 
+/// What the nested runs of a host add to it: its custom tokens, and what
+/// its brackets of no construct are.
+type Collected<'a> = (
+    &'a mut Vec<(usize, usize, String, bool)>,
+    &'a mut BTreeMap<usize, BareRole>,
+);
+
 fn resolve_nested_links(
     events: &mut Vec<Event>,
     ps: &ParseState,
     probed_defs: &mut Vec<DefKey>,
-    custom_tokens: &mut Vec<(usize, usize, String, bool)>,
+    (custom_tokens, roles): Collected<'_>,
     (failed_bytes, lookups): &mut (usize, usize),
 ) {
     loop {
@@ -8628,6 +8684,7 @@ fn resolve_nested_links(
                         }
                     }
                     custom_tokens.extend(sub_tok.custom_tokens);
+                    roles.extend(sub_tok.roles);
                     *failed_bytes += sub_tok.failed_bytes;
                     *lookups += sub_tok.lookups;
                     done = false;
@@ -8748,7 +8805,7 @@ fn compile_block_record(
         *bare = hosts
             .iter()
             .filter(|host| hosted(node, host))
-            .fold(shown, |bare, host| bare | host.data.bare);
+            .fold(shown, |bare, host| bare | host.data.shown);
         // The nodes that markers of other pieces open or close, and
         // what such a pair is told by: the line ending before a line that
         // goes on is whitespace of it, where the line starts in no raw

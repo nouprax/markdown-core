@@ -351,8 +351,9 @@ fn shortcuts_are_not_references_and_adjacent_pairs_are() {
                 .expect("a character")
         })
         .collect();
-    // `[a][b]`, `[c][]` and `[d][e]`; `[f]` is a shortcut.
-    assert_eq!(lines, [0, 7, 13]);
+    // `[a][b]`, `[c][]`, `[d][e]`, and `[e][f]`: a definition of `f`
+    // alone makes a link of `[e][f]`, as `[d][e]` is then none.
+    assert_eq!(lines, [0, 7, 13, 16]);
 }
 
 #[test]
@@ -602,4 +603,23 @@ fn nested_links_longer_than_a_part_keep_their_nesting() {
     ranges.sort_unstable();
     let line = u64::try_from(text.find('\n').expect("a line")).expect("short");
     assert_eq!(ranges, [(0, line), (1, line - 7)]);
+}
+
+#[test]
+fn unresolved_references_are_those_the_parser_reads() {
+    let far = "word ".repeat(300);
+    // Brackets around a link that is in another part hold no reference.
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&format!(
+        "[start {far} [inner](https://example.com) {far} end][undef]\n"
+    ));
+    assert_eq!(unresolved(&client), []);
+    // An inline note walls off the link in it.
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("[a ^[[inner](https://example.com)]][undef]\n");
+    assert_eq!(unresolved(&client), [(0, 42)]);
+    // A blank inline note is no link text.
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open("^[   ][undef]\n");
+    assert_eq!(unresolved(&client), []);
 }
