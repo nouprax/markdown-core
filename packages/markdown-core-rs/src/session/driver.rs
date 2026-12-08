@@ -4532,6 +4532,15 @@ fn unite(
         if !told.is_empty() {
             read.extend(told.iter().copied());
             passed = told;
+            // What a scan read ahead before a line was told is of the
+            // line as it was: each such tile is asked anew, and reads as
+            // one with what ties to it as the lines are told now.
+            passed.extend(
+                core::mem::take(&mut formed)
+                    .into_iter()
+                    .filter_map(|(tile, _)| state.tree.tile_at(tile))
+                    .map(|(at, _)| at),
+            );
             continue;
         }
         // A tile to read line by line again is read so first: what ties

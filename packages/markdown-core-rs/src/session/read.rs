@@ -493,13 +493,17 @@ impl Reader<'_> {
             })
         };
         // A construct is told by its first leaf: how the constructs of a
-        // tile are counted turns on how the tile is cut.
+        // tile are counted turns on how the tile is cut. A lone mark pairs
+        // with none, and tells none: the node that holds it is told by the
+        // nodes (a pipe that a row is cut after closes the cell before it,
+        // and opens the cell after it where the row reads on).
         let firsts = |list: &[Leaf]| -> Vec<Option<usize>> {
             let mut seen = std::collections::BTreeMap::new();
             list.iter()
                 .enumerate()
                 .map(|(index, leaf)| {
-                    (leaf.unit > 0).then(|| *seen.entry(leaf.unit).or_insert(index))
+                    (leaf.unit > 0 && leaf.name.sort() != Sort::Lone)
+                        .then(|| *seen.entry(leaf.unit).or_insert(index))
                 })
                 .collect()
         };

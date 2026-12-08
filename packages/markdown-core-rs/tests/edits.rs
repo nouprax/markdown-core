@@ -6191,3 +6191,50 @@ fn dollar_formulas_scan_for_their_closers() {
         }
     }
 }
+
+#[test]
+/// Seed 30426: a scan that read ahead before a line was told of the
+/// brackets around it is asked anew once it is: the `==` in the citation
+/// that `A[` opens ties no line after it.
+fn seed_30426_reads_ahead_anew_once_a_line_is_told() {
+    let step = [FuzzStep::Lone(Edit::replace(20, 22, "=="))];
+    check_trace("A[\n[](@x==]:éé\n-T} \n", &step, true)
+        .unwrap_or_else(|(step, what)| panic!("least step {step}: {what}"));
+    let init = "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n";
+    let steps = vec![ FuzzStep::Lone( Edit::replace(48, 48, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"), ), FuzzStep::Lone( Edit::replace(79, 80, "[x] "), ), FuzzStep::Dual( Edit::replace(12, 15, "["), Edit::replace(84, 84, " www.ex.am "), ), FuzzStep::Lone( Edit::replace(81, 81, "@k"), ), FuzzStep::Lone( Edit::replace(25, 28, "| a | b || d \\| e | f |\n"), ), FuzzStep::Lone( Edit::replace(77, 80, "|:-|-:|:-:|-|-|\n"), ), FuzzStep::Lone( Edit::replace(65, 65, "Term\n:   Def\n"), ), FuzzStep::Dual( Edit::replace(23, 26, "猫"), Edit::replace(90, 93, "[^fn]"), ), FuzzStep::Lone( Edit::replace(59, 62, "👨\u{200d}👩\u{200d}👧\u{200d}👦"), ), FuzzStep::Lone( Edit::replace(6, 6, "]{.c}"), ), FuzzStep::Lone( Edit::replace(149, 153, "👨\u{200d}👩\u{200d}👧\u{200d}👦"), ), FuzzStep::Lone( Edit::replace(102, 107, "'"), ), FuzzStep::Lone( Edit::replace(152, 170, "^["), ), FuzzStep::Dual( Edit::replace(8, 8, "\")"), Edit::replace(155, 158, "{.cls # anchor}"), ), FuzzStep::Lone( Edit::replace(38, 38, "<![CDATA["), ), FuzzStep::Lone( Edit::replace(149, 150, "http://"), ), FuzzStep::Lone( Edit::replace(145, 149, "|:-|-:|:-:|-|-|\n"), ), FuzzStep::Dual( Edit::replace(107, 108, "1,2,3,\"k\":4,"), Edit::replace(147, 150, "]"), ), FuzzStep::Lone( Edit::replace(0, 220, "\"):\\\\)]{\"@k}** |\n| - | - |\n|猫 | v2<![C> TA[ |\n::b[t](@ex.a==d]|20x30]:👨\u{200d}👩\u{200d}👧\u{200d}👦🦀`>Term1,2,3,\"k\":4,: '\n ``[ fn]\n[^fn]~~!<|:-|-:|:-:|-|1.|:]:|:-:|-|-|\np:/<!--(u \"👨\u{200d}^[-{.cls # anchor'|\")`- ``\n}\" "), ), FuzzStep::Dual( Edit::replace(20, 23, "[[Wiki|Alias]]"), Edit::replace(210, 213, "'"), ), FuzzStep::Lone( Edit::replace(97, 112, "$$\na=b\n$$\n"), ), FuzzStep::Dual( Edit::replace(105, 108, "-->"), Edit::replace(156, 159, "> "), ), FuzzStep::Lone( Edit::replace(123, 124, "]{.c}"), ), FuzzStep::Dual( Edit::replace(109, 112, "==="), Edit::replace(226, 228, "=="), ),];
+    for short in [false, true] {
+        check_trace(init, &steps, short)
+            .unwrap_or_else(|(step, what)| panic!("{short} step {step}: {what}"));
+    }
+}
+
+#[test]
+/// Seed 31118: a row cut after a pipe in `[[Wiki|Alias]]` reads as the
+/// row read whole: the pipe is a lone mark, which tells no construct.
+fn seed_31118_a_lone_pipe_tells_no_construct() {
+    let init = "*x ^[n w0 w919 w838 w757 w676 w595 w514 w433 w352 w271 w190 w109 w28 w947 w866 w785 w704 w623 w542 w461 w380 w299 w218 w137 w56 w975 w894 w813 w732 w651 w570 w489 w408 w327 w246 w165 w84 w3 w922 w841 w760 w679 w598 w517 w436 w355 w274 w193 w112 w31 w950 w869 w788 w707 w626 w545 w464 w383 w302 w221 w140 w59 w978 w897 w816 w735 w654 w573 w492 w411 w330 w249 w168 w87 w6 w925 w844 w763 w682 w601 w520 w439 w358 w277 w196 w115 w34 w953 w872 w791 w710 w629 w548 w467 w386 w305 w224 w143 w62 w981 w900 w819 w738 w657 w576 w495 w414 w333 w252 w171 w90 w9 w928 w847 w766 w685 w604 w523 w442 w361 w280 w199 w118 w37 w956 w875 w794 w713 w632 w551 w470 w389 w308 w227 w146 w65 w984 w903 w822 w741 w660 w579 w498 w417 w336 w255 w174 w93 w12 w931 w850 w769 w688 w607 w526 w445 w364 w283 w202 w121 w40 w959 w878 w797 w716 w635 w554 w473 w392 w311 w230 w149 w68 w987 w906 w825 w744 w663 w582 w501 w420 w339 w258 w177 w96 w15 w934 w853 w772 w691 w610 w529 w448 w367 w286 w205 w124 w43 w962 w881 w800 w719 w638 w557 w476 w395 w314 w233 w152 w71 w990 w909 w828 w747 w666 w585 w504 w423 w342 w261 w180 w99 w18 w937 w856 w775 w694 w613 w532 w451 w370 w289 w208 w127 w46 w965 w884 w803 w722 w641 w560 w479 w398 w317 w236 w155 w74 w993 w912 w831 w750 w669 w588 w507 w426 w345 w264 w183 w102 w21 w940 w859 w778 w697 w616 w535 w454 w373 w292 w211 w130 w49 w968 w887 w806 w725 w644 w563 w482 w401 w320 w239 w158 w77 w996 w915 w834 w753 w672 w591 w510 w429 w348 w267 w186 w105 w24 w943 w862 w781 w700 w619 w538 w457 w376 w295 w214 w133 w52 w971 w890 w809 w728 w647 w566 w485 w404 w323 w242 w161 w80 w999 w918 w837 w756 w675 w594 w513 w432 w351 w270 w189 w108 w27 w946 w865 w784 w703 w622 w541 w460 w379 w298 w217 w136 w55 w974 w893 w812 w731 w650 w569 w488 w407 w326 w245 w164 w83 w2 w921 w840 w759 w678 w597 w516 w435 w354 w273 w192 w111 w30 w949 w868 w787 w706 w625 w544 w463 w382 w301 w220 w139 w58 w977 w896 w815 w734 w653 w572 w491 w410 w329 w248 w167 w86 w5 w924 w843 w762 w681 w600 w519 w438 w357 w276 w195 w114 w33 w952 w871 w790 w709 w628 w547 w466 w385 w304 w223 w142 w61 w980 w899 w818 w737 w656 w575 w494 w413 w332 w251 w170 w89 w8 w927 w846 w765 w684 w603 w522 w441 w360 w279 w198 w117 w36 w955 w874 w793 w712 w631 w550 w469 w388 w307 w226 w145 w64 w983 w902 w821 w740 w659 w578 w497 w416 w335 w254 w173 w92 w11 w930 w849 w768 w687 w606 w525 w444 w363 w282 w201 w120 w39 w958 w877 w796 w715 w634 w553 w472 w391 w310 w229 w148 w67 w986 w905 w824 w743 w662 w581 w500 w419 w338 w257 w176 w95 w14 w933 w852 w771 w690 w609 w528 w447 w366 w285 w204 w123 w42 w961 w880 w799 w718 w637 w556 w475 w394 w313 w232 w151 w70 w989 w908 w827 w746 w665 w584 w503 w422 w341 w260 w179 w98 w17 w936 w855 w774 w693 w612 w531 w450 w369 w288 w207 w126 w45 w964 w883 w802 w721 w640 w559 w478 w397 w316 w235 w154 w73 w992 w911 w830 w749 w668 w587 w506 w425 w344 w263 w182 w101 w20 w939 w858 w777 w696 w615 w534 w453 w372 w291 w210 w129 w48 w967 w886 w805 w724 w643 w562 w481 w400 w319 w238 w157 w76 w995 w914 w833 w752 w671 w590 w509 w428 w347 w266 w185 w104 w23 w942 w861 w780 w699 w618 w537 w456 w375 w294 w213 w132 w51 w970 w889 w808 w727 w646 w565 w484 w403 w322 w241 w160 w79 w998 w917 w836 w755 w674 w593 w512 w431 w350 w269 w188 w107 w26 w945 w864 w783 w702 w621 w540 w459 w378 w297 w216 w135 w54 w973 w892 w811 w730 w649 w568 w487 w406 w325 w244 w163 w82 w1 w920 w839 w758 w677 w596 w515 w434 w353 w272 w191 w110 w29 w948 w867 w786 w705 w624 w543 w462 w381 w300 w219 w138 w57 w976 w895 w814 w733 w652 w571 w490 w409 w328 w247 w166 w85 w4 w923 w842 w761 w680 w599 w518 w437 w356 w275 w194 w113 w32 w951 w870 w789 w708 w627 w546 w465 w384 w303 w222 w141 w60 w979 w898 w817 w736 w655 w574 w493 w412 w331 w250 w169 w88 w7 w926 w845 w764 w683 w602 w521 w440 w359 w278 w197 w116 w35 w954 w873 w792 w711 w630 w549 w468 w387 w306 w225 w144 w63 w982 w901 w820 w739 w658 w577 w496 w415 w334 w253 w172 w91 w10 w929 w848 w767 w686 w605 w524 w443 w362 w281 w200 w119 w38 w957 w876 w795 w714 w633 w552 w471 w390 w309 w228 w147 w66 w985 w904 w823 w742 w661 w580 w499 w418 w337 w256 w175 w94 w13 w932 w851 w770 w689 w608 w527 w446 w365 w284 w203 w122 w41 w960 w879 w798 w717 w636 w555 w474 w393 w312 w231 w150 w69 w988 w907 w826 w745 w664 w583 w502 w421 w340 w259 w178 w97 w16 w935 w854 w773 w692 w611 w530 w449 w368 w287 w206 w125 w44 w963 w882 w801 w720 w639 w558 w477 w396 w315 w234 w153 w72 w991 w910 w829 w748 w667 w586 w505 w424 w343 w262 w181 www.ex.am d] e* [f\n";
+    let steps = vec![
+        FuzzStep::Lone(Edit::replace(313, 314, "]]>")),
+        FuzzStep::Lone(Edit::replace(876, 880, "===")),
+        FuzzStep::Dual(
+            Edit::replace(96, 99, "-->"),
+            Edit::replace(4365, 4368, "@k ["),
+        ),
+        FuzzStep::Dual(
+            Edit::replace(1363, 1366, "|:-|-:|:-:|-|-|\n"),
+            Edit::replace(2723, 2726, "mailto:"),
+        ),
+        FuzzStep::Lone(Edit::replace(1652, 1657, "mailto:")),
+        FuzzStep::Lone(Edit::replace(2610, 2612, "1,2,3,\"k\":4,")),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            42,
+            "| c1 | c2 |\n| - | - |\n| v1 |[[Wiki|Alias]]\n",
+        )),
+        FuzzStep::Lone(Edit::replace(37, 39, "> ")),
+    ];
+    for short in [false, true] {
+        check_trace(init, &steps, short)
+            .unwrap_or_else(|(step, what)| panic!("{short} step {step}: {what}"));
+    }
+}
