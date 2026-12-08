@@ -60,9 +60,19 @@ const ROW_BYTES: usize = 1024;
 /// looked at for a better one to cut it at: a tile of such a line has
 /// more than this much bytes, and about twice as much.
 const PROSE_SPAN: usize = 512;
-/// How much times `PROSE_SPAN` a piece of a line of a paragraph is at
-/// most, but for a word that is longer.
-const PIECE_SPANS: usize = 4;
+/// How much halves of `PROSE_SPAN` a piece of a line of a paragraph is
+/// at most, but for a word that is longer: the pieces of a long line are
+/// of a size, so that what reads one again costs about the same wherever
+/// it is. A line whose delimiters tell no best one is cut a span and a
+/// word on, and a piece of it can end at each place that it was cut
+/// before: more than a span and a word is between the least and the most.
+const PIECE_HALVES: usize = 5;
+
+/// How much bytes a piece of a line of a paragraph is at most, of the
+/// `span` that its cuts are looked for in ([`PIECE_HALVES`]).
+const fn most_piece(span: usize) -> usize {
+    span * PIECE_HALVES / 2
+}
 /// How much of a line is read to tell what it starts with.
 const PROBE_BYTES: usize = 256;
 
@@ -1813,7 +1823,7 @@ fn replace_tiles(
                     Some((pos_map.old_to_new(start, Side::Right), cut))
                 })
                 .skip_while(|(moved, _)| *moved <= cur_new_pos)
-                .take_while(|(moved, cut)| *cut && *moved <= cur_new_pos + PIECE_SPANS * span)
+                .take_while(|(moved, cut)| *cut && *moved <= cur_new_pos + most_piece(span))
                 .map(|(moved, _)| moved - cur_new_pos)
                 .collect();
             let raw = scan_tile_at(
@@ -6584,7 +6594,7 @@ fn scan_tile_once(
     let step = switches.window.unwrap_or(INIT_WIN_BYTES);
     let first = switches
         .window
-        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(PIECE_SPANS * span + 16));
+        .unwrap_or(INIT_WIN_BYTES.max(2 * per.1).max(most_piece(span) + 16));
     let mut win_aim = first;
     let mut window: Vec<u8> = Vec::new();
     let mut loaded_end = tile_start;
@@ -7524,7 +7534,7 @@ fn delimiter(window: &[u8], at: usize, whole: bool, fine: Fine) -> Result<Option
 /// than each that is no more than `span` bytes after it. The start of the
 /// line, and where it was cut before, are better than each delimiter, and
 /// so is its end: a piece of a line has more than `span` bytes. It has no
-/// more than `PIECE_SPANS` times as much: where no such delimiter is that
+/// more than [`most_piece`] of it: where no such delimiter is that
 /// near, the line is cut at the best one that is, the first of those as
 /// good, and where none is there at all, at the first one after: a word
 /// is in one piece, however long it is. Each part of the rule is of the
@@ -7567,7 +7577,7 @@ fn prose_cut(
         }
         // The piece, and the line ending after it when it is the last of
         // its line, would be more than the most a piece is.
-        if let Some((cut, _)) = best.filter(|_| at + 2 > from + PIECE_SPANS * span) {
+        if let Some((cut, _)) = best.filter(|_| at + 2 > from + most_piece(span)) {
             let held = held.filter(|held| *held > cut);
             return ProseCut::At((held.unwrap_or(cut), seen.max(at + 1)), cut);
         }
@@ -7606,7 +7616,7 @@ fn prose_cut(
             found = None;
         }
         if at > from + span && at > floor {
-            if found.is_none() && recent.front().is_none_or(|(_, least)| rank < *least) {
+            if found.is_none() && recent.front().is_some_and(|(_, least)| rank < *least) {
                 found = Some((at, rank));
             }
             if best.is_none_or(|(_, least)| rank < least) {
@@ -7806,7 +7816,7 @@ fn row_part(
     let Some((kept, span, floor, ends)) = words else {
         return row_cut(window, place, whole, fresh, per, usize::MAX);
     };
-    let (from, cells) = match row_cut(window, place, whole, fresh, per, PIECE_SPANS * span) {
+    let (from, cells) = match row_cut(window, place, whole, fresh, per, most_piece(span)) {
         RowCut::Text((from, cells, _)) => (from, cells),
         other => return other,
     };
