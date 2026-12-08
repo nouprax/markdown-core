@@ -1803,13 +1803,20 @@ fn suffix_marker(events: &mut [Event], enter: usize) {
 }
 
 /// What the `[` of a pair of brackets of no construct whose start is
-/// `start` is ([`BareRole::Open`]): `plain` where it is `[` alone.
+/// `start` is ([`BareRole::Open`]): `plain` where it is `[` alone. What
+/// a pair is, is of its start alone, whatever the piece of its `]` is.
 fn open_role(start: &LabelStart, plain: bool) -> BareRole {
     BareRole::Open {
         plain,
         embed: start.kind == LabelKind::Image,
-        link: !matches!(start.kind, LabelKind::Note | LabelKind::Footnote),
-        caret: start.kind == LabelKind::UndefinedFootnote,
+        link: start.kind != LabelKind::Note,
+        // A footnote start that is of a pair of no construct is one that
+        // no footnote is defined for: its `]` reads it as a link start,
+        // whatever piece that is in.
+        caret: matches!(
+            start.kind,
+            LabelKind::Footnote | LabelKind::UndefinedFootnote
+        ),
     }
 }
 

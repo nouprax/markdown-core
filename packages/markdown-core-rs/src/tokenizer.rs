@@ -903,13 +903,14 @@ impl SpanEnds {
         shows
     }
 
-    /// Whether `bytes` hold a `$` that could close a `$` formula: the last
-    /// of a run of an odd count of them, with no digit right after it, and
-    /// no whitespace right before it where it is the run alone. A backslash right before the
-    /// run could hold its first `$`, and the rest is the run then. The
-    /// bytes start a line, or where a line is cut, which no `$` is right
-    /// after: what is before them is whitespace, as a `$` formula reads
-    /// it.
+    /// Whether `bytes` hold a `$` that closes a `$` formula, as the body
+    /// of one reads them: a `\` holds the punctuation after it, so an odd
+    /// count of them right before a run of `$` holds its first; each `$`
+    /// of the run that is left but the last is the first of a pair; and
+    /// the last closes where no digit is after it, and no whitespace is
+    /// right before it where it is the run alone. The bytes start a line,
+    /// or where a line is cut, which no `$` is right after: what is before
+    /// them is whitespace, as a `$` formula reads it.
     fn closes_dollar(bytes: &[u8]) -> bool {
         let mut at = 0;
         while let Some(found) = bytes[at..].iter().position(|byte| *byte == b'$') {
@@ -919,19 +920,30 @@ impl SpanEnds {
                     .iter()
                     .take_while(|byte| **byte == b'$')
                     .count();
-            let white = start
-                .checked_sub(1)
-                .is_none_or(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
-            let number = bytes.get(end).is_some_and(u8::is_ascii_digit);
-            // Each `$` of the run but the last is the first of a pair, and
-            // whitespace is before the first alone.
-            let held = start > 0 && bytes[start - 1] == b'\\';
+            at = end;
+            if bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let slashes = bytes[..start]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count();
             let size = end - start;
-            let odd = (size % 2 == 1 && (size > 1 || !white)) || (held && size > 1);
-            if odd && !number {
+            let closes = if slashes % 2 == 1 {
+                // A `$` is right before the rest: no whitespace.
+                let left = size - 1;
+                left % 2 == 1
+            } else {
+                let white = slashes == 0
+                    && start
+                        .checked_sub(1)
+                        .is_none_or(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
+                size % 2 == 1 && (size > 1 || !white)
+            };
+            if closes {
                 return true;
             }
-            at = end;
         }
         false
     }

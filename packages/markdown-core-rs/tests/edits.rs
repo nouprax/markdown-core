@@ -5947,6 +5947,8 @@ fn unresolved_references_are_those_the_parser_reads() {
         "[a][^b]\n".to_owned(),
         "[^b][]\n".to_owned(),
         "[^ b][] [^ c] [d][^ e]\n".to_owned(),
+        // A footnote start whose `]` is on a line after it.
+        "\\(\n[^`x\n^][]^ ()!]^]".to_owned(),
         // A line ending and the indent after it are none of the size of
         // a label.
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(498)),
@@ -6306,5 +6308,44 @@ fn seed_31118_a_lone_pipe_tells_no_construct() {
     for short in [false, true] {
         check_trace(init, &steps, short)
             .unwrap_or_else(|(step, what)| panic!("{short} step {step}: {what}"));
+    }
+}
+
+/// Texts that the audit of the second round found read otherwise when cut
+/// into pieces read as one: each, cut short and as it is, reads as the
+/// parser reads it whole.
+#[test]
+fn cut_texts_read_as_the_parser_reads_them() {
+    let far = words(300);
+    let sources = [
+        // A `$` formula in more pieces keeps the backticks of each.
+        "$x\n`a`$\n".to_owned(),
+        format!("$x {far}`a`$\n"),
+        format!("$`a {far}`$ and $`b`$\n"),
+        // The suffix of a citation of a key on the line before is the
+        // citation's, with whitespace before its bracket.
+        "01234567890123456789 @k\n []".to_owned(),
+        format!("{} @k\n []\n", "word ".repeat(300)),
+        "@k\n\t[p. 1]\n".to_owned(),
+        // A domain whose label is long reads on where a piece is cut in it.
+        format!("http://{}_{}.b.c.com\n", "a".repeat(1200), "猫".repeat(500)),
+        format!("www.{}.{}_x.com\n", "a".repeat(1200), "猫".repeat(500)),
+        format!(
+            "{}@{}.{}.com\n",
+            "a".repeat(600),
+            "b".repeat(600),
+            "猫".repeat(500)
+        ),
+    ];
+    for source in &sources {
+        for short in [true, false] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                dump(&snapshot.materialize_ast(), source),
+                dump(&baseline_parse(source), source),
+                "{source:?} short {short}"
+            );
+            checks::check_nodes(source, &snapshot);
+        }
     }
 }

@@ -217,6 +217,11 @@ pub(crate) struct Seam {
     /// Where the whitespace starts that the lines before end with: a
     /// section of citations that ends where they do holds none of it.
     pub cut: usize,
+    /// The innermost node of text that ends in the lines has none of its
+    /// delimiters before them ([`TileRecord::mute`]): a citation of a key
+    /// before them goes on in them with the bracket of its suffix, which
+    /// is a byte of it.
+    pub muted: bool,
 }
 
 /// The nodes that the node of a text which is open at `depth` holds: the
@@ -275,7 +280,7 @@ pub(crate) fn fuse_lines(
                     (last.cites_mut(), &first.kind)
                 {
                     if let Some((first, others)) = more.split_first() {
-                        fuse_cites(citations, first, base, (seam.cut, text));
+                        fuse_cites(citations, first, base, (&seam, text));
                         citations.extend(others.iter().map(|node| clone_shifted(node, base).0));
                     }
                 }
@@ -354,7 +359,13 @@ pub(crate) fn fuse_tails(items: &mut Vec<Node>, tails: &[Node], end: usize) {
 /// byte of the citation, the part ended with the piece before, at `cut`;
 /// a bracket of the piece that opens an empty suffix is a byte of it. A citation with no
 /// key so far has its key and its suffix of `first`.
-fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (usize, &TextStore)) {
+fn fuse_cites(
+    citations: &mut [Node],
+    first: &Node,
+    base: usize,
+    (seam, text): (&Seam, &TextStore),
+) {
+    let cut = seam.cut;
     let Some(last) = citations.last_mut() else {
         return;
     };
@@ -380,11 +391,11 @@ fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (u
     }
     let had = last.has_key();
     // The bracket that opens the suffix of a key that a piece before has
-    // is a byte of the citation, empty as the suffix may be.
-    let opens = had
-        && !first.has_key()
-        && first.span.start < first.span.end
-        && text.byte_at(base + first.span.start) == Some(b'[');
+    // is a byte of the citation, empty as the suffix may be: the lines
+    // start in that citation, with none of its delimiters before, and
+    // hold some of it. Where they hold none, the bracket opens a section
+    // of its own.
+    let opens = had && !first.has_key() && first.span.start < first.span.end && seam.muted;
     let ended = !opens && first.lead_part().is_none_or(Vec::is_empty);
     if ended {
         if let Some(list) = last.part_mut(had) {
@@ -1275,6 +1286,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         tail,
                         spans,
                         rest,
+                        mute,
                         ..
                     },
             } => {
@@ -1300,6 +1312,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         text: *seam,
                         raw: Some(false),
                         cut: run.cut,
+                        muted: mute.0,
                     };
                     let content = core::slice::from_ref(&held);
                     sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
@@ -1316,6 +1329,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         text: *seam,
                         raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
                         cut: run.cut,
+                        muted: mute.0,
                     };
                     sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
                     run.open = run.open - closes + spans.opens as usize;

@@ -2713,6 +2713,7 @@ fn ask(
     // What is asked at the cut is what holds the last byte of the tile.
     let cut = start == rec.tile_bytes;
     let near = sort & (SpanEnds::WAITS | SpanEnds::MORE) != 0;
+    let raws = !near && sort & SpanEnds::RAWS != 0;
     let first = match lines.shower(tile, sort) {
         Some(shower) if !near => shower,
         None if !on => return Verdict::Kept(Asked::default()),
@@ -2781,12 +2782,21 @@ fn ask(
         // So does what reads on from the tile to the end of what was
         // read: it could go on in the text after that. What is asked at
         // the cut is that alone, whatever else the tile tries.
-        let reads = (on || cut) && crossed == Some(scratch.len());
-        if open && ((tried && !cut) || reads) {
-            for _ in 0..read.len() {
-                if !open {
-                    break;
-                }
+        // A construct that read to the end of what was read, and is cut
+        // there, reads on still, formed or not.
+        let reads = (on || cut)
+            && (crossed == Some(scratch.len()) || tok.ends.offers & SpanEnds::MORE != 0);
+        // Raw text that is open still reads on to the next line that shows
+        // what could close it, past the lines that show none: where none
+        // is after, it closes in none of them. What else reads on is read
+        // with as much of the tiles after again as were read.
+        let until = if raws {
+            lines.shower(first + read.len() - 1, sort)
+        } else {
+            Some(first + 2 * read.len() - 1)
+        };
+        if let Some(until) = until.filter(|_| open && ((tried && !cut) || reads)) {
+            while open && first + read.len() <= until {
                 let tail;
                 (open, tail) = append(state, first + read.len(), &mut scratch, &mut parts);
                 read.push(scratch.len());
@@ -4531,17 +4541,39 @@ fn unite(
         );
         if !told.is_empty() {
             read.extend(told.iter().copied());
+            let mut sorted = told.clone();
+            sorted.sort_unstable();
             passed = told;
             // What a scan read ahead before a line was told is of the
-            // line as it was: each such tile is asked anew, and reads as
-            // one with what ties to it as the lines are told now.
+            // line as it was, where it read a line that was told: each
+            // such tile is asked anew, and reads as one with what ties to
+            // it as the lines are told now. What read none of them stays.
+            let tree = &state.tree;
+            let reads_told = |(first, last): (usize, usize)| {
+                let from = tree.tile_at(first).map_or(0, |(at, _)| at);
+                let to = tree
+                    .tile_at(last)
+                    .map_or(usize::MAX, |(at, rec)| at + rec.tile_bytes);
+                let place = sorted.partition_point(|at| *at < from);
+                sorted.get(place).is_some_and(|at| *at < to)
+            };
+            let (asked, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut formed)
+                .into_iter()
+                .partition(|(_, wide)| reads_told(*wide));
+            formed = kept;
             passed.extend(
-                core::mem::take(&mut formed)
+                asked
                     .into_iter()
                     .filter_map(|(tile, _)| state.tree.tile_at(tile))
                     .map(|(at, _)| at),
             );
-            continue;
+            // A tile that read lines as one, and is stale now, is read line
+            // by line first: what is settled on it before that is not kept,
+            // and what was told is asked after that.
+            if stale.is_empty() {
+                continue;
+            }
+            retold.append(&mut passed);
         }
         // A tile to read line by line again is read so first: what ties
         // its lines, and ties lines to them, is told by each line alone.

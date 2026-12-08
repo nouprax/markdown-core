@@ -165,9 +165,14 @@ pub const ADDRESS: Starts = Starts::Bytes(b":");
 ///           ^
 /// ```
 fn address_start(tokenizer: &mut Tokenizer) -> State {
-    if tokenizer.current == Some(b':')
-        && address(tokenizer.parse_state.bytes, tokenizer.point.index + 1)
-    {
+    if tokenizer.current != Some(b':') {
+        return State::Nok;
+    }
+    let (found, read) = address(tokenizer.parse_state.bytes, tokenizer.point.index + 1);
+    // What is read of the address tells whether it is one: where the text
+    // is cut there, it reads on.
+    tokenizer.reads_to(read);
+    if found {
         tokenizer.enter(Name::Data);
         tokenizer.consume();
         tokenizer.exit(Name::Data);
@@ -179,14 +184,19 @@ fn address_start(tokenizer: &mut Tokenizer) -> State {
 
 /// Whether an email address, as the colon claims it, starts at `start`: a
 /// second `@` ends its domain (`:a@b.c@[]`), as it ends the one text links.
-fn address(bytes: &[u8], start: usize) -> bool {
+/// And where the bytes that tell it end.
+fn address(bytes: &[u8], start: usize) -> (bool, usize) {
     let mut at = start;
     while at < bytes.len()
         && matches!(bytes[at], b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z')
     {
         at += 1;
     }
-    at > start && bytes.get(at) == Some(&b'@') && domain(bytes, at + 1, false).is_some()
+    if at == start || bytes.get(at) != Some(&b'@') {
+        return (false, at);
+    }
+    let (end, read) = domain(bytes, at + 1, false);
+    (end.is_some(), read)
 }
 
 /// Whether a literal that could start here starts in an open label, where
@@ -435,7 +445,11 @@ fn www_prefix_after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn scan(tokenizer: &mut Tokenizer, short: bool) -> State {
     let start = tokenizer.point.index;
-    match domain_end(tokenizer.parse_state.bytes, start, short) {
+    let (end, read) = domain_end(tokenizer.parse_state.bytes, start, short);
+    // What is read of the domain tells whether it is one, and where it
+    // ends: where the text is cut there, it reads on.
+    tokenizer.reads_to(read);
+    match end {
         Some(end) => {
             tokenizer.check(
                 State::Next(StateName::AutolinkLiteral(Step::Take)),
@@ -532,11 +546,12 @@ fn take(tokenizer: &mut Tokenizer) -> State {
 /// it: past the first character, which the caller has matched, over host
 /// characters, `-`, `_`, `.` and a `\` with the byte after it. None when the
 /// first character is no host character, when an underscore is in one of
-/// its last two segments, or, unless `short`, when it has no dot.
-fn domain_end(bytes: &[u8], start: usize, short: bool) -> Option<usize> {
+/// its last two segments, or, unless `short`, when it has no dot. And
+/// where the bytes that tell it end: the byte that ends the scan is read.
+fn domain_end(bytes: &[u8], start: usize, short: bool) -> (Option<usize>, usize) {
     let first = width(bytes, start);
     if first == 0 {
-        return None;
+        return (None, start);
     }
     let mut index = start + first;
     let (mut dots, mut last, mut penult) = (0, false, false);
@@ -562,11 +577,12 @@ fn domain_end(bytes: &[u8], start: usize, short: bool) -> Option<usize> {
         }
         index += 1;
     }
-    if last || penult || (!short && dots == 0) {
+    let end = if last || penult || (!short && dots == 0) {
         None
     } else {
         Some(index)
-    }
+    };
+    (end, index)
 }
 
 /// The width of the host character at `index`, or 0 when it is none.
@@ -987,11 +1003,14 @@ fn peek_protocol(bytes: &[u8], min: usize, end: usize) -> (usize, Name) {
 fn peek_bytes_email_domain(bytes: &[u8], start: usize, xmpp: bool) -> Option<usize> {
     // A second `@` in the run makes it no address.
     // Source: <https://github.com/github/cmark-gfm/blob/ef1cfcb/extensions/autolink.c#L326>
-    domain(bytes, start, xmpp).filter(|end| bytes.get(*end) != Some(&b'@'))
+    domain(bytes, start, xmpp)
+        .0
+        .filter(|end| bytes.get(*end) != Some(&b'@'))
 }
 
-/// Move past an email domain, to the byte that ends it.
-fn domain(bytes: &[u8], start: usize, xmpp: bool) -> Option<usize> {
+/// Move past an email domain, to the byte that ends it. And where the
+/// bytes end that tell it.
+fn domain(bytes: &[u8], start: usize, xmpp: bool) -> (Option<usize>, usize) {
     let mut index = start;
     let mut dot = false;
 
@@ -1017,10 +1036,12 @@ fn domain(bytes: &[u8], start: usize, xmpp: bool) -> Option<usize> {
 
     // Domain must not be empty, must include a dot, and must end in alphabetical or `.`.
     // Source: <https://github.com/github/cmark-gfm/blob/ef1cfcb/extensions/autolink.c#L332>.
+    // The byte after a dot is read too.
+    let read = (index + 1).min(bytes.len());
     if index > start && dot && matches!(bytes[index - 1], b'.' | b'A'..=b'Z' | b'a'..=b'z') {
-        Some(index)
+        (Some(index), read)
     } else {
-        None
+        (None, read)
     }
 }
 
