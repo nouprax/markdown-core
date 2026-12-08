@@ -17,7 +17,7 @@
 
 use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{
-    Balance, Blocks, DefRun, Depths, LeftBorder, Peers, ScopeStats, Spans,
+    Balance, Blocks, DefRun, Depths, LeftBorder, Peers, Roots, ScopeStats, Spans,
 };
 use crate::session::sum::View;
 use crate::session::text::TextStore;
@@ -155,6 +155,19 @@ pub(crate) trait ScopeSink {
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
     /// it is to the scope it is in goes to `out`.
     fn push_peer(&mut self, head: Head, items: Vec<Self::Item>, out: &mut Vec<Self::Item>);
+
+    /// Whether the last of `items`, nodes of lines of a paragraph, is text
+    /// that the text after it could go on in.
+    fn tail_text(_items: &[Self::Item]) -> bool {
+        false
+    }
+
+    /// The pieces that the walk passed after `items` end in text, or not.
+    fn set_tail_text(_items: &mut [Self::Item], _text: bool) {}
+
+    /// `count` nodes of a head are in pieces that the walk passed: they
+    /// are counted, and none of `items`.
+    fn passed(&mut self, _count: usize) {}
 }
 
 /// The sink that makes the node of each container.
@@ -711,6 +724,9 @@ struct Run<'a, I> {
     /// Whether the stretch has each cell of the head row, when that row is
     /// in more than one piece and the node is its table.
     row: Option<bool>,
+    /// How much nodes right in its text are in pieces that the walk passed
+    /// by their summary ([`Roots`]): none of them is in `items`.
+    passed: usize,
 }
 
 impl<'a, I> Run<'a, I> {
@@ -734,6 +750,7 @@ impl<'a, I> Run<'a, I> {
             lead: 0,
             columns: None,
             row: None,
+            passed: 0,
         }
     }
 
@@ -921,10 +938,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         if stop <= from {
             return None;
         }
-        let (sum, text): (Peers, Spans) = tree.sum_as(from..stop);
+        let (sum, (text, roots)): (Peers, (Spans, Roots)) = tree.sum_as(from..stop);
         if sum.balance != Balance::default() {
             return None;
         }
+        let raw = tree.raw_at(from);
         debug_assert!(
             tree.records(from).take(stop - from).all(|rec| rec
                 .rel_items
@@ -962,6 +980,18 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             let reader = self.reader;
             // The nodes of the text that the pieces close and leave open.
             if let Some(run) = self.levels[depth].run.as_mut() {
+                // The nodes right in the text that the pieces hold: what
+                // they hold of a node that is open is none of them, and
+                // neither is a first node that goes on with the last.
+                if roots.live && run.open == roots.spans.closes as usize {
+                    let fused = run.open == 0
+                        && ((raw && roots.raw_in)
+                            || (!raw && S::tail_text(&run.items) && roots.text_in));
+                    run.passed += (roots.count - u32::from(fused)) as usize;
+                    if roots.spans.opens == 0 {
+                        S::set_tail_text(&mut run.items, roots.text_out);
+                    }
+                }
                 run.open =
                     run.open.saturating_sub(text.spans.closes as usize) + text.spans.opens as usize;
                 if let Some((_, _, node, open)) = last {
@@ -1824,7 +1854,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     },
                 ..
             }) => {
-                let count = run.items.len();
+                let count = run.passed + run.items.len();
+                self.sink.passed(run.passed);
                 out.append(&mut run.items);
                 self.levels[depth].heads += count;
                 return;
@@ -1869,8 +1900,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         }
         // The cells of a head row that is no node of the stretch are in
         // the head of the table, and the row is its head where it is one.
+        // A piece after the first of a title line that is cut in pieces
+        // holds the title of its callout, which is its head.
         let slot = match &kind {
-            Kind::Callout { .. } | Kind::DirectiveBlock { .. } => 1,
+            Kind::Callout { .. } => u32::from(local || heads == 0),
+            Kind::DirectiveBlock { .. } => 1,
             Kind::Table { .. } => u32::from(run.row != Some(false)),
             _ => 0,
         };
@@ -2620,6 +2654,8 @@ struct PathSink {
     heads: Vec<Head>,
     names: Vec<(String, Bounds)>,
     shells: Vec<(Bounds, Node)>,
+    /// How much nodes of heads are in pieces that the walk passed.
+    passed: usize,
 }
 
 impl ScopeSink for PathSink {
@@ -2675,6 +2711,20 @@ impl ScopeSink for PathSink {
             out.append(&mut items);
         }
     }
+
+    fn tail_text(items: &[Self::Item]) -> bool {
+        items.last().is_some_and(|item| item.1)
+    }
+
+    fn set_tail_text(items: &mut [Self::Item], text: bool) {
+        if let Some(last) = items.last_mut() {
+            last.1 = text;
+        }
+    }
+
+    fn passed(&mut self, count: usize) {
+        self.passed += count;
+    }
 }
 
 impl Reader<'_> {
@@ -2707,12 +2757,14 @@ impl Reader<'_> {
             heads: vec![],
             names: vec![],
             shells: vec![],
+            passed: 0,
         };
         let content = ScopeDriver::run(self, pieces, &mut sink);
         let PathSink {
             mut heads,
             names,
             mut shells,
+            passed,
         } = sink;
         // A block is listed after the blocks that it holds: in the order
         // of the text, each is found by where it starts.
@@ -2722,7 +2774,11 @@ impl Reader<'_> {
             .into_iter()
             .map(|(start, _, cut)| (start, cut))
             .collect();
-        set_openers(&mut heads, |at| nodes.get(at).map(|(start, _)| *start));
+        // The nodes of heads that were passed are counted, and are none of
+        // `nodes`.
+        set_openers(&mut heads, |at| {
+            nodes.get(at.checked_sub(passed)?).map(|(start, _)| *start)
+        });
         Around {
             heads,
             names,

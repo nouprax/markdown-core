@@ -713,25 +713,40 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
             old.reader.reads_as(there, &new.reader, here)
         };
     let pairs = || before.heads.iter().zip(&after.heads);
-    // A head is another where it starts otherwise in the tile. The head
-    // row of a table that is cut in pieces is the opener of the table,
-    // to the end of the row; but no piece of it reads where the row ends,
-    // so that is not of the table.
-    let cut_rows = left.pieces.len() > 1 && other.pieces.len() > 1;
+    // A head is another where its opener is another in the tile, wherever
+    // the tile is cut: the causes of a tile are of the tile alone.
     let opener = |head: &Head, base: usize| {
         head.shown.opener.map(|found| {
-            let row = cut_rows
-                && found.head_nodes == 1
-                && matches!(head.shown.shell.kind, Kind::Table { .. });
             (
                 found.bounds.start.saturating_sub(base),
-                (!row).then(|| found.bounds.end.saturating_sub(base)),
+                found.bounds.end.saturating_sub(base),
                 found.head_nodes,
             )
         })
     };
     let shape = before.heads.len() == after.heads.len()
         && pairs().all(|(one, two)| opener(one, from.start) == opener(two, to.start));
+    // Which pieces read otherwise is of the pieces. The opener of a table
+    // whose head row is cut in pieces goes to the end of the row, and that
+    // of a callout whose title line is, to the end of its title; but no
+    // piece of it after the first reads where it ends, nor how much nodes
+    // the title has, and the first is told by its own record.
+    let cut_rows = left.pieces.len() > 1 && other.pieces.len() > 1;
+    let part = |head: &Head, base: usize| {
+        head.shown.opener.map(|found| {
+            let row = matches!(head.shown.shell.kind, Kind::Table { .. }) && found.head_nodes == 1;
+            // The tile of the opener of a callout is its title line.
+            let title = matches!(head.shown.shell.kind, Kind::Callout { .. });
+            let alone = cut_rows && (row || title);
+            (
+                found.bounds.start.saturating_sub(base),
+                (!alone).then(|| found.bounds.end.saturating_sub(base)),
+                (!(cut_rows && title)).then_some(found.head_nodes),
+            )
+        })
+    };
+    let part_shape = before.heads.len() == after.heads.len()
+        && pairs().all(|(one, two)| part(one, from.start) == part(two, to.start));
     // What is of a container in the tile is as much of the tile, from where
     // to where: how many containers end in it is of this, and not of its
     // record.
@@ -795,16 +810,18 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
     {
         causes = causes.with(Cause::Structure);
     }
-    let fields = shape
-        && pairs().any(|(one, two)| {
-            // The fields of a head hold no node: each is told at once.
-            one.shown.shell.kind != two.shown.shell.kind
-                || one.shown.shell.anchor != two.shown.shell.anchor
-                || one.shown.shell.attributes != two.shown.shell.attributes
-                || one.shown.slot != two.shown.slot
-                || one.shown.offset != two.shown.offset
-                || one.shown.closed != two.shown.closed
-        });
+    let fielded = pairs().any(|(one, two)| {
+        // The fields of a head hold no node: each is told at once.
+        one.shown.shell.kind != two.shown.shell.kind
+            || one.shown.shell.anchor != two.shown.shell.anchor
+            || one.shown.shell.attributes != two.shown.shell.attributes
+            || one.shown.slot != two.shown.slot
+            || one.shown.offset != two.shown.offset
+            || one.shown.closed != two.shown.closed
+    });
+    // The fields of a head that is another are of the structure that it
+    // is, but each piece that shows them reads otherwise.
+    let fields = shape && fielded;
     if fields {
         causes = causes.with(Cause::Container);
     }
@@ -832,8 +849,8 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
             })
             .collect()
     };
-    let wide = fields
-        || !shape
+    let wide = fielded
+        || !part_shape
         || !shares
         || fences
         || shelled

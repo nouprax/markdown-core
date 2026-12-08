@@ -6349,3 +6349,59 @@ fn cut_texts_read_as_the_parser_reads_them() {
         }
     }
 }
+
+/// The causes of a tile are of the tile alone, however it is cut: a head
+/// row that is typed in while its delimiter row turns tells the same
+/// whether the row is one piece or more.
+#[test]
+fn the_causes_of_a_cut_head_row_are_those_of_a_whole_one() {
+    let causes = |len: usize, short: bool| {
+        let source = format!("| {} | b |\n| :- | :- |\n| v1 | v2 |\n", "a".repeat(len));
+        let rule = source.find(":-").expect("a delimiter");
+        let steps = [FuzzStep::Dual(
+            Edit::insert(2, "xx"),
+            Edit::replace(rule, rule + 2, "-:"),
+        )];
+        check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{len}: {what}"));
+        let mut session = open(&source, DialectProfile::core(), short);
+        let (_, diff) = session
+            .submit_edits(
+                session.revision(),
+                &[Edit::insert(2, "xx"), Edit::replace(rule, rule + 2, "-:")],
+            )
+            .expect("edit");
+        [Cause::Text, Cause::Structure, Cause::Container]
+            .map(|cause| diff.tiles[0].causes.has(cause))
+    };
+    for short in [false, true] {
+        assert_eq!(causes(10, short), causes(2500, short), "short {short}");
+    }
+}
+
+/// A title line of a callout that is cut in pieces: its pieces after the
+/// first hold the title, typing in one of them reads that piece alone,
+/// and the nodes of its title are counted wherever the line is cut.
+#[test]
+fn a_cut_title_line_of_a_callout_reads_as_a_whole_one() {
+    let far = words(300);
+    let source = format!("> [!NOTE]+ {far}abcde {far}\n> body\n");
+    let mid = source.find("abcde").expect("the mark");
+    for short in [false, true] {
+        let steps = [FuzzStep::Dual(
+            Edit::replace(9, 10, "-"),
+            Edit::replace(mid, mid + 5, "*abc*"),
+        )];
+        check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+    let source = format!("> [!NOTE] {}\n> body\n", "word ".repeat(1000));
+    let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+    let snapshot = session.snapshot();
+    let middle = Bounds::new(source.len() / 2, source.len() / 2);
+    let path = snapshot.tile_nodes_in(0, middle).expect("a part").path;
+    assert_eq!(path.last().map(|head| head.slot), Some(0), "{path:?}");
+    let (_, diff) = session
+        .submit_edits(session.revision(), &[Edit::insert(10, "x")])
+        .expect("edit");
+    let touched = diff.tiles[0].touched.expect("touched");
+    assert!(touched.end - touched.start < 2 << 10, "{touched:?}");
+}

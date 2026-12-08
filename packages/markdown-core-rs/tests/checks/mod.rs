@@ -47,7 +47,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
                 collapsed: folded,
                 ..
             },
-        ) => variant == other && collapsed == folded && head.slot == 1,
+        ) => variant == other && collapsed == folded && head.slot <= 1,
         (
             Kind::List {
                 flavor,
