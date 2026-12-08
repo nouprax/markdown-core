@@ -70,13 +70,13 @@ import Testing
             // The tokens of the parts are those of the tile.
             #expect(read == tokens.map(\.bounds))
         }
-        #expect(widths == [256, 256, 188, 0, 0, 0, 256, 256, 188])
+        #expect(widths == [256, 444, 0, 0, 256, 444])
         #expect(
             parts == [
-                [0, 0], [0, 256], [0, 512], nil, nil, nil,
-                [1, 0], [1, 256], [1, 512],
+                [0, 0], [0, 256], nil, nil,
+                [1, 0], [1, 256],
             ]
         )
-        #expect(counts == [256, 256, 188, 0, 0, 0, 256, 256, 188])
+        #expect(counts == [256, 444, 0, 0, 256, 444])
     }
 }

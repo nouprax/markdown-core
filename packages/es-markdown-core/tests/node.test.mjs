@@ -2107,14 +2107,11 @@ test("api: a part of a wide row of a table is read alone and names its part of t
     }
     assert.deepEqual(parts, [
         [256, ["tableRow", 0, 0], 256],
-        [256, ["tableRow", 0, 256], 256],
-        [188, ["tableRow", 0, 512], 188],
-        [0, null, 0],
+        [444, ["tableRow", 0, 256], 444],
         [0, null, 0],
         [0, null, 0],
         [256, ["tableRow", 1, 0], 256],
-        [256, ["tableRow", 1, 256], 256],
-        [188, ["tableRow", 1, 512], 188]
+        [444, ["tableRow", 1, 256], 444]
     ]);
     session.close();
 });

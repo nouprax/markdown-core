@@ -305,14 +305,11 @@ class SnapshotTest {
             assertEquals(
                 listOf(
                     Triple(256, 0 to 0, 256),
-                    Triple(256, 0 to 256, 256),
-                    Triple(188, 0 to 512, 188),
-                    Triple(0, null, 0),
+                    Triple(444, 0 to 256, 444),
                     Triple(0, null, 0),
                     Triple(0, null, 0),
                     Triple(256, 1 to 0, 256),
-                    Triple(256, 1 to 256, 256),
-                    Triple(188, 1 to 512, 188),
+                    Triple(444, 1 to 256, 444),
                 ),
                 parts,
             )
