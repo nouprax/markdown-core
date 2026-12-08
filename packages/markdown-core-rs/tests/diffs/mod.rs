@@ -28,6 +28,32 @@ struct Look {
     piece: Option<(Bounds, String)>,
     tokens: Vec<(Bounds, Class, TokenOwner)>,
     labels: Vec<String>,
+    /// Whether the tile is cut in more than one part.
+    cut: bool,
+}
+
+/// Where the heads of `look` start, as two tiles that are both cut are
+/// told apart by: the head row of a table that is cut in parts is the
+/// opener of the table to the end of the row, but no part of it reads
+/// where the row ends (`docs/architecture/language-server.md` G7).
+fn shape_of(look: &Look, cut: bool) -> Vec<Place> {
+    look.shape
+        .iter()
+        .zip(&look.heads)
+        .map(|(place, head)| {
+            place.map(|(bounds, nodes)| {
+                let row = cut && nodes == 1 && matches!(head.0, Kind::Table { .. });
+                (
+                    if row {
+                        Bounds::new(bounds.start, bounds.start)
+                    } else {
+                        bounds
+                    },
+                    nodes,
+                )
+            })
+        })
+        .collect()
 }
 
 fn local(bounds: Bounds, base: usize) -> Bounds {
@@ -100,6 +126,9 @@ fn look_in(snapshot: &Snapshot, tile: usize, bounds: Bounds) -> Look {
             .map(|token| (local(token.bounds, base), token.class, token.owner))
             .collect(),
         labels,
+        cut: snapshot
+            .tile_nodes_in(tile, Bounds::new(bounds.start, bounds.start))
+            .is_some_and(|first| first.bounds.end < bounds.end),
     }
 }
 
@@ -268,7 +297,8 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
             Some(at) => {
                 let before = look(old, at);
                 let mut expected = vec![];
-                let shape = before.shape == after.shape;
+                let cut = before.cut && after.cut;
+                let shape = shape_of(&before, cut) == shape_of(&after, cut);
                 if !shape
                     || before.size != after.size
                     || before.nodes != after.nodes
