@@ -6157,8 +6157,8 @@ fn a_bare_suffix_on_the_next_line_ends_its_citation() {
 /// A `$` formula is raw text that scans for its closer: the text after a
 /// line that it is open at the end of is read from the first that shows
 /// a `$` that could close it, and on where that one does not (fuzz seed
-/// 7604, least, and a `$` that a backslash holds, or that is right after
-/// a line ending).
+/// 7604, least, and a `$` that a backslash holds, that is right after a
+/// line ending, or that ends a run of three there, as in seed 859).
 #[test]
 fn dollar_formulas_scan_for_their_closers() {
     let mut cases: Vec<(String, Vec<FuzzStep>)> = vec![(
@@ -6174,7 +6174,7 @@ fn dollar_formulas_scan_for_their_closers() {
             FuzzStep::Lone(Edit::replace(6, 6, "@ex.am")),
         ],
     )];
-    for line in ["x\\$~ord ", "$~ord ", " $ ord ", "\\$$$ ord "] {
+    for line in ["x\\$~ord ", "$~ord ", " $ ord ", "\\$$$ ord ", "$$$ ord "] {
         cases.push((
             format!("$\")a=b\n{line}{}", "word ".repeat(300)),
             vec![

@@ -906,8 +906,8 @@ impl SpanEnds {
     }
 
     /// Whether `bytes` hold a `$` that could close a `$` formula: the last
-    /// of a run of an odd count of them, with no whitespace right before
-    /// the run and no digit right after it. A backslash right before the
+    /// of a run of an odd count of them, with no digit right after it, and
+    /// no whitespace right before it where it is the run alone. A backslash right before the
     /// run could hold its first `$`, and the rest is the run then. The
     /// bytes start a line, or where a line is cut, which no `$` is right
     /// after: what is before them is whitespace, as a `$` formula reads
@@ -925,9 +925,12 @@ impl SpanEnds {
                 .checked_sub(1)
                 .is_none_or(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
             let number = bytes.get(end).is_some_and(u8::is_ascii_digit);
+            // Each `$` of the run but the last is the first of a pair, and
+            // whitespace is before the first alone.
             let held = start > 0 && bytes[start - 1] == b'\\';
-            let odd = (end - start) % 2 == 1 || (held && end - start > 1);
-            if odd && !white && !number {
+            let size = end - start;
+            let odd = (size % 2 == 1 && (size > 1 || !white)) || (held && size > 1);
+            if odd && !number {
                 return true;
             }
             at = end;
