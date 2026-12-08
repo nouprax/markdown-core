@@ -350,8 +350,9 @@ pub(crate) fn fuse_tails(items: &mut Vec<Node>, tails: &[Node], end: usize) {
 
 /// Take `first`, what a piece that starts at `base` holds of the citation
 /// that is open at the end of `citations`, into that one. What the piece
-/// holds in the part that goes on was taken before: where it holds none,
-/// the part ended with the piece before, at `cut`. A citation with no
+/// holds in the part that goes on was taken before: where it holds no
+/// byte of the citation, the part ended with the piece before, at `cut`;
+/// a bracket of the piece that opens an empty suffix is a byte of it. A citation with no
 /// key so far has its key and its suffix of `first`.
 fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (usize, &TextStore)) {
     let Some(last) = citations.last_mut() else {
@@ -378,7 +379,13 @@ fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (u
         return;
     }
     let had = last.has_key();
-    let ended = first.lead_part().is_none_or(Vec::is_empty);
+    // The bracket that opens the suffix of a key that a piece before has
+    // is a byte of the citation, empty as the suffix may be.
+    let opens = had
+        && !first.has_key()
+        && first.span.start < first.span.end
+        && text.byte_at(base + first.span.start) == Some(b'[');
+    let ended = !opens && first.lead_part().is_none_or(Vec::is_empty);
     if ended {
         if let Some(list) = last.part_mut(had) {
             trim_to(list, cut, text);

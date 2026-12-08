@@ -6133,3 +6133,23 @@ fn least_traces_of_seeds_30360_and_30516() {
         }
     }
 }
+
+/// Fuzz seed 20126 (300 steps), least: a citation whose empty suffix is
+/// on the line after its key ends after the bracket that opens it.
+#[test]
+fn a_bare_suffix_on_the_next_line_ends_its_citation() {
+    for source in [
+        "@k\n[]",
+        "@k \n[]",
+        "::: box=@ex.am\n[]\\\\)]]>[-\\\":\n===",
+    ] {
+        for short in [false, true] {
+            let snapshot = open(source, DialectProfile::core(), short).snapshot();
+            assert_eq!(
+                snapshot.materialize_ast(),
+                baseline_parse(source),
+                "{source:?}"
+            );
+        }
+    }
+}
