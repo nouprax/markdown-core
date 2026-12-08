@@ -412,6 +412,15 @@ impl Snapshot {
         self.reader().unresolved_in(tile).unwrap_or_default()
     }
 
+    /// The unresolved references of tile `tile` ([`Snapshot::unresolved_in`])
+    /// that meet `part`, in absolute UTF-8 bytes in the tile: only the
+    /// pieces that hold the part are read, with those that the brackets
+    /// around it span. `O(log B + part)` where those are near, as the
+    /// readers of a part of a long line are ([`Snapshot::tile_nodes_in`]).
+    pub fn unresolved_at(&self, tile: usize, part: Bounds) -> Vec<UnresolvedReference> {
+        self.reader().unresolved_at(tile, part).unwrap_or_default()
+    }
+
     /// The tiles that the brackets of tile `tile` span, and every
     /// unresolved reference of those tiles ([`Snapshot::unresolved_in`]),
     /// in source order. Each bracket of those tiles pairs among them, so

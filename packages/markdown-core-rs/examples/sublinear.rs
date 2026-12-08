@@ -45,6 +45,9 @@ fn run_read(snapshot: &Snapshot, at: usize) -> usize {
     }
     let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
     sum += snapshot.tile_index_of(owner).expect("expected a tile");
+    for found in snapshot.unresolved_in(tile) {
+        sum += found.whole.end - found.whole.start + found.key.len();
+    }
     black_box(sum)
 }
 
@@ -72,6 +75,12 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     }
     if let Some((far, _)) = snapshot.partner_of(tile, black_box(token)) {
         sum += far;
+    }
+    if let Some((far, _)) = snapshot.partner_at(tile, black_box(at)) {
+        sum += far;
+    }
+    for found in snapshot.unresolved_at(tile, part) {
+        sum += found.whole.end - found.whole.start + found.key.len();
     }
     let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
     sum += snapshot.tile_index_of(owner).expect("expected a tile");

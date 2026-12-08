@@ -31,7 +31,7 @@ The server may name these items and nothing else from `markdown_core`:
 | Module | Items |
 | --- | --- |
 | `markdown_core::ast` | `Node`, `Kind`, `Bounds`, `Destination` and the other plain AST types |
-| `markdown_core::session` | `Session`, `Snapshot`, `Edit`, `EditDiff`, `TileDelta`, `Cause`, `Causes`, `OwnerId`, `Revision`, `Unit`, `SessionError`, `SourceText`, `TextChunks`, `Token`, `Class`, `Mark`, `MarkRole`, `MarkState`, `Partner`, `TokenOwner`, `TileNodes`, `LeafPiece`, `NodeHead`, `ContainerOpener`, `ResolvedRef`, `normalize_label`, `DialectProfile`, `ProfileChoice`, `Base`, `Feature`, `FeatureSet`, `ProfileError` |
+| `markdown_core::session` | `Session`, `Snapshot`, `Edit`, `EditDiff`, `TileDelta`, `Cause`, `Causes`, `OwnerId`, `Revision`, `Unit`, `SessionError`, `SourceText`, `TextChunks`, `Token`, `Class`, `Mark`, `MarkRole`, `MarkState`, `Partner`, `TokenOwner`, `TileNodes`, `LeafPiece`, `NodeHead`, `ContainerOpener`, `ResolvedRef`, `UnresolvedReference`, `normalize_label`, `DialectProfile`, `ProfileChoice`, `Base`, `Feature`, `FeatureSet`, `ProfileError` |
 
 Refused, although `pub`: the modules `session::{driver, tree, scope, sum,
 index, text, read, profile, features}` by path (their public items are
@@ -141,11 +141,11 @@ A part is read once, as `(TileNodes, Vec<Token>)`, and turned into one
 | --- | --- | --- |
 | `tokens: Vec<SemanticToken>` (bytes, type, modifiers) | each `Token`, typed by the kinds of the nodes and heads that own it | semantic tokens |
 | `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters, the fence of a `NodeHead` with `closed == false` | diagnostics |
-| `has_unresolved: bool` | a `MarkState::Unresolved` bracket (`Open`, `Close`) in the part | the `Brackets` index: the tiles that `Snapshot::unresolved_in` is asked of |
+| `has_unresolved: bool` | a `MarkState::Unresolved` bracket (`Open`, `Close`) in the part | the `Brackets` index: the tiles that a document-wide pass asks `Snapshot::unresolved_around` of |
 | `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the literals of the `Text`, `Code` and `Formula` nodes in it (escapes and entities resolved; a link's destination, title and label are not text) | document symbols, folding |
 | `links: Vec<LinkFact>` | `Link` / `Embed` nodes with a URL or a label (`Destination::Url`, `Destination::Reference`); a label is resolved through `resolve_reference` when the request comes | document links, hover |
 | `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label | definition, references |
-| `definitions: Vec<Bounds>` | `Reference` nodes | references, hover |
+| `definitions: Vec<DefinitionFact>` (bytes, label as written, destination, title) | `Reference` nodes | definition (the one whose `normalize_label(label)` is the target's), references, hover |
 | `opens: Vec<u16>` | heads of `path` with an `opener` | folding |
 
 The type of a token is the innermost categorised kind among the heads of
@@ -158,28 +158,42 @@ ordinal). The modifiers add what the token is to its node (`delimiter`,
 emitted.
 
 An unresolved full or collapsed reference (`[text][label]`, `[label][]`)
-is the core's to tell: `Snapshot::unresolved_in(tile)` lists those with bytes
-in the tile, each an `UnresolvedReference`: its whole, its label, and the key
-a definition names it by. The key is read as the parser reads a label: on lines
-in containers, with no container prefix (`> [a][b` and `> c]` is `b c`), so the
-server never slices the label again to match definitions and usages. The parser records, where it marks a
-bracket `Unresolved`, what the bracket is (an `[` that is plain or not, a `]`
-whose pair could be a link at all: no inline note, no footnote call, no pair
-around a link, which the driver tells across parts), and the core pairs
-those records when it is asked, with no node made and no text parsed again.
-The server keeps one bit a part, whether it has an `Unresolved` bracket, so a
-document-wide request asks only the tiles that have one.
-`Snapshot::unresolved_around(tile)` tells the run of tiles that the brackets
-of the tile span, in which each bracket pairs, and every reference of the
-run: a document-wide request asks one tile of each run and goes on after it,
-so that brackets spanning many lines are read once, not once a tile. The answer is the parser's own:
-`tests/edits.rs` asserts that a reference is listed exactly when its brackets
-are `Unresolved` and a definition of its label makes a link or an image of
-it. A link longer than a part is read as a share in each part; a share that
-does not start with the link's opening bracket is marked `continued`, and
-`facts::whole` joins it to the share before it, so document links and
-references count one link once. What is reported does not depend on where
-the tile is cut.
+is the core's to tell, with three queries that read the same records:
+
+- `Snapshot::unresolved_at(tile, part)`: those of the tile that meet `part`
+  (absolute bytes). The core reads the pieces that hold the part, those that
+  their brackets span, those of the pairs around them, and those of a pair
+  side by side with them (`[a]` and `[b]` across a cut), and no more:
+  `O(log B + part)` a level of pairs around the part, as the other readers of
+  a part of a long line are. Requests at one position use it.
+- `Snapshot::unresolved_in(tile)`: those with bytes in the tile, which
+  includes those whose brackets are on other lines around it (`[a][` and `]`
+  around a line `z`): `unresolved_at` over the whole tile.
+- `Snapshot::unresolved_around(tile)`: the run of tiles that the brackets of
+  the tile span, in which each bracket pairs, and every reference of the run.
+  A document-wide request asks one tile of each run with brackets (the
+  `Brackets` index) and goes on after it, so that brackets spanning many
+  lines are read once, not once a tile.
+
+Each is an `UnresolvedReference`: its whole, its label, and the key a
+definition names it by. The key is read as the parser reads a label: on lines
+in containers, with no container prefix (`> [a][b` and `> c]` is `b c`), so
+the server never slices the label again to match definitions and usages. The
+parser records, where it marks a bracket `Unresolved`, what the bracket is (an
+`[` that is plain or not, an image's, a footnote call's), and where an inline
+note opens and closes and a link forms, which wall pairs off; the tree sums
+those records (`Bares`: the brackets that find no partner in a stretch, and
+whether it has any), so a stretch with none is passed in `O(log B)`. The core
+pairs the records when it is asked, with no node made and no text parsed
+again. The answer is the parser's own: `tests/edits.rs` asserts, against an
+oracle that defines each label (`[ label]:`) and parses again, that a
+reference is listed exactly when a definition of its label makes a link or an
+image of it, and that every tile and every byte of it tells those of the
+document that meet it. A link longer than a part is read as a share in each
+part; a share that does not start with the link's opening bracket is marked
+`continued`, and `facts::whole` joins it to the share before it, so document
+links and references count one link once. What is reported does not depend
+on where the tile is cut.
 
 The ledger keeps one index per document-wide projection: the set of owners
 whose facts hold flags, brackets, headings, links, labels, definitions or
@@ -203,8 +217,8 @@ tiles with such facts, not `O(B)`.
 | `foldingRange` | ledger headings and opens, `container_bounds` | `O(F log n)` |
 | `documentLink` | ledger links | `O(L log n)` |
 | `hover` | `tile_at_byte`, `tile_nodes_in` (one part), `resolve_reference` | `O(log B + part)` |
-| `definition` | `tile_at_byte`, `tile_tokens_in` (one part), `resolve_reference`, `tile_index_of` | `O(log B + part)` |
-| `references` | ledger labels, `unresolved_in`, `normalize_label`, `resolve_reference` | `O(U log n)`; a label nothing defines lists the references with that label |
+| `definition` | `tile_at_byte`, ledger labels of the parts at the byte (`Meets`), `unresolved_at`, `resolve_reference`, `tile_index_of`, ledger definitions of the target tile | `O(log B + part)`: the innermost label wins; where a resolved link and an unresolved reference are both around the byte, one ledger query at the start of the unresolved one tells which holds the other |
+| `references` | as `definition` for the label at the byte (or the definition there), the `Labels` index, `unresolved_around` over the `Brackets` index, `normalize_label`, `resolve_reference` | `O(U log n)` for `U` tiles with labels or brackets; a label nothing defines lists the unresolved references with that key |
 | `documentHighlight` | `tile_at_byte`, `tile_tokens_in`, `partner_at` | `O(log B + part)`: the part of each delimiter |
 | `linkedEditingRange` | as `documentHighlight`, for pairs whose two delimiters are the same text (`**`, `~~`, `` ` ``, fences) | as above |
 | `workspace/didChangeConfiguration` | `Session::set_profile` | whole document: the one fallback the session allows |
@@ -239,8 +253,9 @@ Each gap is met with public items only; none is met by reaching into the
 crate. G1, G2, G7 and G9 are closed in the core:
 `Snapshot::partner_at(tile, offset)` reads the part of each delimiter (G1),
 `session::normalize_label` is public (G2), the head row of a cut table is
-an opener whose end no piece reads (G7), and `Snapshot::unresolved_in` tells
-the unresolved references as the parser reads them (G9).
+an opener whose end no piece reads (G7), and `Snapshot::unresolved_at`,
+`unresolved_in` and `unresolved_around` tell the unresolved references as the
+parser reads them (G9).
 
 | # | Gap | Effect on the server | Proposed public addition |
 | --- | --- | --- | --- |

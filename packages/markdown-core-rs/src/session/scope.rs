@@ -1520,7 +1520,7 @@ pub struct Bares {
     /// How much brackets of no construct it has.
     pub unresolved: u32,
     /// Whether it has a bracket of no construct, or one that walls them
-    /// off ([`BareRole`](crate::session::tree::BareRole)).
+    /// off: the `[` of an inline note or of a link that formed.
     pub marks: bool,
 }
 
@@ -1575,6 +1575,7 @@ impl View<TileStats> for Bares {
 /// its ends go on with what is around it. A walk that passes pieces of a
 /// line by their summary counts the nodes they hold of a title so.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Roots {
     /// Whether the stretch has lines of text: the default has none.
     pub live: bool,

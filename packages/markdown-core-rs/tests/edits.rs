@@ -5870,25 +5870,41 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<Unresolve
 }
 
 /// The unresolved references that `snapshot` tells, each once, in source
-/// order.
+/// order: those of a pass that asks one tile of each run of tiles that
+/// brackets span. Each tile tells those of them that have bytes in it, and
+/// each byte of a tile those of the tile that meet it.
 fn references_told(snapshot: &Snapshot) -> Vec<UnresolvedReference> {
-    let mut out: Vec<UnresolvedReference> = (0..snapshot.tile_count())
-        .flat_map(|tile| snapshot.unresolved_in(tile))
-        .collect();
-    out.sort_by_key(|found| found.whole.start);
-    out.dedup();
-    // A pass that asks one tile of each run of tiles that brackets span
-    // tells the same.
-    let (mut passed, mut runs) = (0, vec![]);
+    let (mut passed, mut out) = (0, vec![]);
     for tile in 0..snapshot.tile_count() {
         if tile >= passed {
             let (run, found) = snapshot.unresolved_around(tile);
             assert!(run.contains(&tile), "{run:?} holds {tile}");
             passed = run.end;
-            runs.extend(found);
+            out.extend(found);
         }
     }
-    assert_eq!(runs, out, "told by runs");
+    for tile in 0..snapshot.tile_count() {
+        let bounds = snapshot.tile_bounds_at(tile).expect("a tile");
+        let within: Vec<_> = out
+            .iter()
+            .filter(|found| found.whole.start < bounds.end && bounds.start < found.whole.end)
+            .cloned()
+            .collect();
+        assert_eq!(snapshot.unresolved_in(tile), within, "told by tile {tile}");
+        for at in bounds.start..bounds.end {
+            let part = Bounds::new(at, at + 1);
+            let meets: Vec<_> = within
+                .iter()
+                .filter(|found| found.whole.start <= part.end && part.start <= found.whole.end)
+                .cloned()
+                .collect();
+            assert_eq!(
+                snapshot.unresolved_at(tile, part),
+                meets,
+                "at {at} of tile {tile}"
+            );
+        }
+    }
     out
 }
 

@@ -407,6 +407,14 @@ pub const CASES: &[Case] = &[
     ("long-line-runs", 4_000, |n| {
         one_line(n, "*", "x* word", "\n\nafter\n")
     }),
+    // A line of references that no definition resolves.
+    ("long-line-unresolved", 4_000, |n| {
+        one_line(n, "", "[w][missing]", "\n\nafter\n")
+    }),
+    // A line that is one reference that no definition resolves.
+    ("long-link-unresolved", 4_000, |n| {
+        one_line(n, "[", "word", "][missing]\n\nafter\n")
+    }),
     // A line with no space in it: fields that commas part.
     ("long-solid", 4_000, |n| solid(n, "", ";k,", "\n\nafter\n")),
     // A line with no space in it: fields that semicolons part.
@@ -563,6 +571,8 @@ pub const SPREAD: &[&str] = &[
     "long-solid-wide",
     "long-solid-code",
     "long-solid-cell",
+    "long-line-unresolved",
+    "long-link-unresolved",
 ];
 
 /// Shapes of one line as long as the shape is big: a tile of it is the
@@ -586,6 +596,8 @@ pub const LINES: &[&str] = &[
     "long-solid-code",
     "long-solid-cell",
     "quoted-comment-line",
+    "long-line-unresolved",
+    "long-link-unresolved",
 ];
 
 /// How much places a shape of one long line is edited at.

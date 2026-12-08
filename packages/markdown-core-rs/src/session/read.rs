@@ -1062,6 +1062,7 @@ impl Reader<'_> {
 /// is that of an image, and whether the pair could be a link or an image
 /// at all ([`BareRole::Open`]).
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct BarePair {
     open: Bounds,
     plain: bool,
@@ -1302,10 +1303,7 @@ impl Reader<'_> {
         let pieces = self.pieces(tile)?;
         let (from, _) = self.tree.tile_at(pieces.start)?;
         let (end, rec) = self.tree.tile_at(pieces.end - 1)?;
-        let within = Bounds::new(from, end + rec.tile_bytes);
-        let (_, mut out) = self.unresolved_around(tile)?;
-        out.retain(|found| found.whole.start < within.end && within.start < found.whole.end);
-        Some(out)
+        self.unresolved_at(tile, Bounds::new(from, end + rec.tile_bytes))
     }
 
     /// The tiles that the brackets of `tile` span, and the unresolved
@@ -1326,29 +1324,118 @@ impl Reader<'_> {
     /// its label is none, and neither is one around a link but an image.
     /// So the pairs are read again for each label, with the others none.
     pub(crate) fn unresolved_around(&self, tile: usize) -> Option<Run> {
-        let mut pieces = self.pieces(tile)?;
+        let pieces = self.pieces(tile)?;
         let mut tiles = tile..tile + 1;
-        let mut sum: Bares = self.tree.sum_as(pieces.clone());
-        if sum.unresolved == 0 {
-            return Some((tiles, vec![]));
-        }
+        let pieces = self.balanced(pieces, false, |piece| {
+            let other = self.tree.tile_of(piece)?;
+            tiles = tiles.start.min(other)..tiles.end.max(other + 1);
+            self.pieces(other)
+        })?;
+        Some((tiles, self.unresolved_of(pieces)?))
+    }
+
+    /// The unresolved references of `tile` that meet `part`, which is in
+    /// it, in source order: those of [`Reader::unresolved_in`] that meet
+    /// it. The pieces that hold `part` are taken, with those that their
+    /// brackets span, those of the pairs around them, and those of pairs
+    /// side by side with them, and no more: `O(log B + part)` a level of
+    /// pairs around the part, and a piece with brackets that they hold.
+    pub(crate) fn unresolved_at(
+        &self,
+        tile: usize,
+        part: Bounds,
+    ) -> Option<Vec<UnresolvedReference>> {
+        let pieces = self.pieces_in(tile, part)?;
+        let tiles = self.pieces(tile)?;
+        let pieces = self.balanced(pieces, true, |piece| Some(piece..piece + 1))?;
+        let (from, _) = self.tree.tile_at(tiles.start)?;
+        let (last, rec) = self.tree.tile_at(tiles.end - 1)?;
+        let within = Bounds::new(from, last + rec.tile_bytes);
+        let mut out = self.unresolved_of(pieces)?;
+        out.retain(|found| {
+            found.whole.start < within.end
+                && within.start < found.whole.end
+                && found.whole.start <= part.end
+                && part.start <= found.whole.end
+        });
+        Some(out)
+    }
+
+    /// `pieces`, with those that `more` gives for each piece that a bracket
+    /// of theirs pairs in, till every bracket of no construct of them pairs
+    /// among them. The summary of the tree counts the brackets of each
+    /// stretch, and those that find no partner in it ([`Bares`]): the
+    /// pieces with none are passed (`O(log B)` a piece that has some).
+    /// With `beside`, the pairs around them are taken too, and a pair right
+    /// before or after them, which could be the label of a pair of theirs
+    /// or take one as its own: `O(log B)` a level of pairs around them.
+    fn balanced(
+        &self,
+        mut pieces: Range<usize>,
+        beside: bool,
+        mut more: impl FnMut(usize) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
         loop {
+            let sum: Bares = self.tree.sum_as(pieces.clone());
+            if sum.unresolved == 0 && !beside {
+                return Some(pieces);
+            }
             let piece = if sum.balance.closes > 0 {
                 self.tree.bare_back(pieces.start, sum.balance.closes)
             } else if sum.balance.opens > 0 {
                 self.tree.bare_ahead(pieces.end, sum.balance.opens)
+            } else if beside {
+                // A pair right beside them, or the nearest pair around
+                // them: each recorded bracket pairs, so the first `[`
+                // before them that they leave open holds them.
+                self.beside(&pieces)
+                    .or_else(|| self.tree.bare_back(pieces.start, 1))
             } else {
                 None
             };
             let Some(piece) = piece else {
-                break;
+                return Some(pieces);
             };
-            let other = self.tree.tile_of(piece)?;
-            let more = self.pieces(other)?;
-            tiles = tiles.start.min(other)..tiles.end.max(other + 1);
-            pieces = pieces.start.min(more.start)..pieces.end.max(more.end);
-            sum = self.tree.sum_as(pieces.clone());
+            let add = more(piece)?;
+            pieces = pieces.start.min(add.start)..pieces.end.max(add.end);
         }
+    }
+
+    /// The piece right before `pieces` or right after them whose bracket
+    /// is side by side with one of theirs: a `]` that ends where they
+    /// start and a `[` that their first bracket is, or a `]` that their
+    /// last bracket is and a `[` that starts where they end.
+    fn beside(&self, pieces: &Range<usize>) -> Option<usize> {
+        let (from, _) = self.tree.tile_at(pieces.start)?;
+        let (last, rec) = self.tree.tile_at(pieces.end - 1)?;
+        let to = last + rec.tile_bytes;
+        let bare = |piece: usize| self.bare_in(piece..piece + 1).unwrap_or_default();
+        let opens = |one: &BareBracket| matches!(one.role, BareRole::Open { .. });
+        let closes = |one: &BareBracket| one.role == BareRole::Close;
+        let before = pieces.start.checked_sub(1).filter(|before| {
+            bare(pieces.start)
+                .first()
+                .is_some_and(|one| one.span.start == from && opens(one))
+                && bare(*before)
+                    .last()
+                    .is_some_and(|one| one.span.end == from && closes(one))
+        });
+        before.or_else(|| {
+            let after = pieces.end;
+            (self.tree.tile_at(after).is_some()
+                && bare(pieces.end - 1)
+                    .last()
+                    .is_some_and(|one| one.span.end == to && closes(one))
+                && bare(after)
+                    .first()
+                    .is_some_and(|one| one.span.start == to && opens(one)))
+            .then_some(after)
+        })
+    }
+
+    /// The unresolved references of `pieces`, whose brackets of no
+    /// construct pair among them ([`Reader::balanced`]), in source order.
+    fn unresolved_of(&self, pieces: Range<usize>) -> Option<Vec<UnresolvedReference>> {
         let (last, rec) = self.tree.tile_at(pieces.end - 1)?;
         let end = last + rec.tile_bytes;
         let brackets = self.bare_in(pieces)?;
@@ -1401,7 +1488,7 @@ impl Reader<'_> {
             }
         }
         out.sort_by_key(|found| found.whole.start);
-        Some((tiles, out))
+        Some(out)
     }
 
     /// The text of `label`, as the parser reads a label: the bytes of the

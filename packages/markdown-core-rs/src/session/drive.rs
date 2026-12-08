@@ -984,10 +984,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 // they hold of a node that is open is none of them, and
                 // neither is a first node that goes on with the last.
                 if roots.live && run.open == roots.spans.closes as usize {
-                    let fused = run.open == 0
+                    let continues = run.open == 0
                         && ((raw && roots.raw_in)
                             || (!raw && S::tail_text(&run.items) && roots.text_in));
-                    run.passed += (roots.count - u32::from(fused)) as usize;
+                    run.passed += (roots.count - u32::from(continues)) as usize;
                     if roots.spans.opens == 0 {
                         S::set_tail_text(&mut run.items, roots.text_out);
                     }

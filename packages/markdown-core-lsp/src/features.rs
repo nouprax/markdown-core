@@ -607,27 +607,63 @@ fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<
     inner.map(|(_, item)| item).or(ending)
 }
 
-/// The label of the reference link around `byte`, from the ledger.
+/// The label of the innermost reference link around `byte`: the resolved
+/// one from the ledger, the unresolved one from the core, which reads the
+/// part at `byte` and the brackets around it. A tile with no bracket of
+/// its own can be in the label of one (`[a][` on a line before, `]` on a
+/// line after), so every tile asks. Links nest and never cross, so when
+/// both are around `byte` the resolved one holds the unresolved one
+/// exactly when it covers the first byte of it: one ledger query at that
+/// byte tells.
 fn label_at(document: &Document, byte: usize) -> Option<String> {
     let snapshot = document.snapshot();
     let tile = snapshot.tile_at_byte(byte)?;
-    let base = snapshot.tile_bounds_at(tile)?.start;
-    let owner = snapshot.tile_owner_at(tile)?;
-    let at = byte - base;
-    let parts = document.ledger.parts(owner, &Meets(at, at));
-    let linked = parts.iter().flat_map(|(start, part)| {
+    let resolved = around(linked(document, tile, byte), byte);
+    let open = snapshot
+        .unresolved_at(tile, Bounds::new(byte, byte))
+        .into_iter()
+        .map(|found| (found.whole, (found.whole, found.key)));
+    let bare = around(open, byte);
+    match (resolved, bare) {
+        (Some((_, key)), None) | (None, Some((_, key))) => Some(key),
+        (Some((_, key)), Some((whole, bare))) => {
+            let start = whole.start;
+            let first = snapshot.tile_at_byte(start)?;
+            let holds = linked(document, first, start).any(|(bounds, (continued, label))| {
+                label == key
+                    && (bounds.start < start || continued && bounds.start == start)
+                    && start < bounds.end
+            });
+            Some(if holds { bare } else { key })
+        }
+        (None, None) => None,
+    }
+}
+
+/// The resolved reference links of the parts of `tile` that meet `byte`,
+/// with absolute bounds of their share in the part, whether that share
+/// goes on from a part before, and their label.
+fn linked(
+    document: &Document,
+    tile: usize,
+    byte: usize,
+) -> impl Iterator<Item = (Bounds, (bool, String))> + '_ {
+    let snapshot = document.snapshot();
+    let base = snapshot
+        .tile_bounds_at(tile)
+        .map_or(0, |bounds| bounds.start);
+    let parts = snapshot.tile_owner_at(tile).map_or_else(Vec::new, |owner| {
+        let at = byte.saturating_sub(base);
+        document.ledger.parts(owner, &Meets(at, at))
+    });
+    parts.into_iter().flat_map(move |(start, part)| {
         part.facts.labels.iter().map(move |label| {
             (
                 Bounds::new(base + start + label.start, base + start + label.end),
-                label.label.clone(),
+                (label.continued, label.label.clone()),
             )
         })
-    });
-    let open = snapshot
-        .unresolved_in(tile)
-        .into_iter()
-        .map(|found| (found.whole, found.key));
-    around(linked.chain(open), byte)
+    })
 }
 
 /// Every unresolved reference of the document, in source order: the core

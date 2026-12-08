@@ -415,6 +415,56 @@ fn a_reference_image_in_a_reference_link_is_found_inside_a_long_text() {
 }
 
 #[test]
+fn a_missing_image_in_a_defined_link_is_the_label_inside_a_long_text() {
+    let words = "word ".repeat(1000);
+    let image = format!("![{words}][missing_img]");
+    let text = format!("[{image}][defined_outer]\n\n[defined_outer]: /o\n");
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let position = json!({ "textDocument": client.doc(), "position": client.position(2500) });
+    let found = client.result("textDocument/definition", position.clone());
+    assert!(
+        found.is_null(),
+        "the image is innermost and undefined: {found}"
+    );
+    let mut params = position;
+    params["context"] = json!({ "includeDeclaration": true });
+    let usages = client.result("textDocument/references", params);
+    let ranges: Vec<(u64, u64)> = usages
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| {
+            let at = |end: &str| each["range"][end]["character"].as_u64().expect("a number");
+            (at("start"), at("end"))
+        })
+        .collect();
+    let end = u64::try_from(1 + image.len()).expect("short");
+    assert_eq!(ranges, [(1, end)], "the usages of missing_img");
+}
+
+#[test]
+fn a_line_in_the_label_of_a_reference_is_of_that_reference() {
+    let text = "[a][\nz\n]\n";
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(text);
+    let at = text.find('z').expect("a label");
+    let mut params = json!({ "textDocument": client.doc(), "position": client.position(at) });
+    params["context"] = json!({ "includeDeclaration": true });
+    let usages = client.result("textDocument/references", params);
+    let lines: Vec<(u64, u64)> = usages
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| {
+            let at = |end: &str| each["range"][end]["line"].as_u64().expect("a number");
+            (at("start"), at("end"))
+        })
+        .collect();
+    assert_eq!(lines, [(0, 2)], "the usage of z: {usages}");
+}
+
+#[test]
 fn a_reference_whose_brackets_span_lines_is_reported_once() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[hello][mis\nsing]\n\n[one\ntwo\nthree][x] [y]\n");
