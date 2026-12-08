@@ -6153,3 +6153,41 @@ fn a_bare_suffix_on_the_next_line_ends_its_citation() {
         }
     }
 }
+
+/// A `$` formula is raw text that scans for its closer: the text after a
+/// line that it is open at the end of is read from the first that shows
+/// a `$` that could close it, and on where that one does not (fuzz seed
+/// 7604, least, and a `$` that a backslash holds, or that is right after
+/// a line ending).
+#[test]
+fn dollar_formulas_scan_for_their_closers() {
+    let mut cases: Vec<(String, Vec<FuzzStep>)> = vec![(
+        "word ".repeat(300),
+        vec![
+            FuzzStep::Dual(
+                Edit::replace(325, 328, "> "),
+                Edit::replace(1233, 1236, "\\\\[x\\\\]"),
+            ),
+            FuzzStep::Lone(Edit::replace(927, 932, "> [!note] Callout\n")),
+            FuzzStep::Lone(Edit::replace(0, 0, "$$\na=b\n$$\n")),
+            FuzzStep::Dual(Edit::replace(1, 3, "\")"), Edit::replace(8, 11, "~")),
+            FuzzStep::Lone(Edit::replace(6, 6, "@ex.am")),
+        ],
+    )];
+    for line in ["x\\$~ord ", "$~ord ", " $ ord ", "\\$$$ ord "] {
+        cases.push((
+            format!("$\")a=b\n{line}{}", "word ".repeat(300)),
+            vec![
+                FuzzStep::Lone(Edit::replace(6, 6, "@ex.am")),
+                FuzzStep::Lone(Edit::replace(0, 1, "")),
+                FuzzStep::Lone(Edit::replace(0, 0, "$")),
+            ],
+        ));
+    }
+    for (source, steps) in &cases {
+        for short in [false, true] {
+            check_trace(source, steps, short)
+                .unwrap_or_else(|(step, what)| panic!("{short} step {step}: {what}"));
+        }
+    }
+}

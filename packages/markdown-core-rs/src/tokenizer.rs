@@ -907,8 +907,11 @@ impl SpanEnds {
 
     /// Whether `bytes` hold a `$` that could close a `$` formula: the last
     /// of a run of an odd count of them, with no whitespace right before
-    /// the run and no digit right after it. What is before the bytes is no
-    /// whitespace here, so that they tell each `$` that could close.
+    /// the run and no digit right after it. A backslash right before the
+    /// run could hold its first `$`, and the rest is the run then. The
+    /// bytes start a line, or where a line is cut, which no `$` is right
+    /// after: what is before them is whitespace, as a `$` formula reads
+    /// it.
     fn closes_dollar(bytes: &[u8]) -> bool {
         let mut at = 0;
         while let Some(found) = bytes[at..].iter().position(|byte| *byte == b'$') {
@@ -920,9 +923,11 @@ impl SpanEnds {
                     .count();
             let white = start
                 .checked_sub(1)
-                .is_some_and(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
+                .is_none_or(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
             let number = bytes.get(end).is_some_and(u8::is_ascii_digit);
-            if (end - start) % 2 == 1 && !white && !number {
+            let held = start > 0 && bytes[start - 1] == b'\\';
+            let odd = (end - start) % 2 == 1 || (held && end - start > 1);
+            if odd && !white && !number {
                 return true;
             }
             at = end;
