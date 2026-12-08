@@ -396,6 +396,24 @@ fn mark(role: MarkRole, state: MarkState, partner: Option<Partner>) -> Class {
     })
 }
 
+/// What a leaf shows, from `base`: its place, its sort, and its name
+/// where it is a delimiter (a line that a leaf keeps as written shows the
+/// same whatever leaf that is, which is of the containers), and what of
+/// the block and of the containers it is in.
+type Shown = (usize, usize, (Sort, Option<Name>), bool, bool, u16);
+
+fn shown(leaf: &Leaf, base: usize) -> Shown {
+    let sort = leaf.name.sort();
+    (
+        leaf.bounds.start - base,
+        leaf.bounds.end - base,
+        (sort, (sort == Sort::Delimiter).then_some(leaf.name)),
+        leaf.block,
+        leaf.fence,
+        leaf.frames,
+    )
+}
+
 impl Reader<'_> {
     /// The leaf events of the stretch `pieces` of a tile, in source order:
     /// those of each piece, with text that a piece ends in and the next
@@ -455,7 +473,7 @@ impl Reader<'_> {
         other: &Reader<'_>,
         there: Range<usize>,
     ) -> bool {
-        if here.is_empty() || there.is_empty() {
+        if here.is_empty() || there.is_empty() || self.ends_apart(&here, other, &there) {
             return false;
         }
         let (Some(one), Some(two)) = (self.plan(here.clone()), other.plan(there.clone())) else {
@@ -486,20 +504,6 @@ impl Reader<'_> {
                 .collect()
         };
         let (ones, twos) = (firsts(&left), firsts(&right));
-        // What a leaf shows is told by its sort, and by its name where it
-        // is a delimiter: a line that a leaf keeps as written shows the
-        // same whatever leaf that is, which is of the containers.
-        let leaf = |leaf: &Leaf, base: usize| {
-            let sort = leaf.name.sort();
-            (
-                leaf.bounds.start - base,
-                leaf.bounds.end - base,
-                (sort, (sort == Sort::Delimiter).then_some(leaf.name)),
-                leaf.block,
-                leaf.fence,
-                leaf.frames,
-            )
-        };
         // The nodes of the tile that starts first are moved to the other.
         let moved = |nodes: &[Node], shift: usize| -> Vec<Node> {
             nodes
@@ -514,11 +518,79 @@ impl Reader<'_> {
             && left
                 .iter()
                 .zip(&right)
-                .all(|(one, two)| leaf(one, from) == leaf(two, to))
+                .all(|(one, two)| shown(one, from) == shown(two, to))
             && Node::alike(
                 moved(&one.nodes, to.saturating_sub(from)),
                 moved(&two.nodes, from.saturating_sub(to)),
             )
+    }
+
+    /// Whether the stretch `here` and the stretch `there` of `other` show
+    /// apart without reading the whole of either: in how long they are,
+    /// or in the leaves of their first pieces before either piece ends, or
+    /// in those of their last pieces after either starts. Two stretches
+    /// that do read apart however the rest is cut (`O(log B + piece)`).
+    /// The leaf that a piece ends in and the one it starts with are not
+    /// told: the piece beside may go on with it.
+    fn ends_apart(&self, here: &Range<usize>, other: &Reader<'_>, there: &Range<usize>) -> bool {
+        // Where piece `piece` is, and its leaves but those at the side
+        // that goes on into the stretch.
+        let piece = |reader: &Reader<'_>, piece: usize, last: bool| {
+            let (start, rec) = reader.tree.tile_at(piece)?;
+            let (mut list, _) = reader.leaves(piece..piece + 1)?;
+            if last {
+                list.reverse();
+            }
+            list.pop();
+            Some((Bounds::new(start, start + rec.tile_bytes), list))
+        };
+        let ends = |reader: &Reader<'_>, pieces: &Range<usize>| {
+            let (start, _) = reader.tree.tile_at(pieces.start)?;
+            let (from, rec) = reader.tree.tile_at(pieces.end - 1)?;
+            Some((start, from + rec.tile_bytes))
+        };
+        let (Some((from, one_end)), Some((to, two_end))) = (ends(self, here), ends(other, there))
+        else {
+            return false;
+        };
+        if one_end - from != two_end - to {
+            return true;
+        }
+        let side = |last: bool| {
+            let (Some((one, ones)), Some((two, twos))) = (
+                piece(self, if last { here.end - 1 } else { here.start }, last),
+                piece(other, if last { there.end - 1 } else { there.start }, last),
+            ) else {
+                return false;
+            };
+            // Each leaf is told from the end of the stretch that it is at.
+            let (most, one_base, two_base) = if last {
+                (
+                    (one_end - one.start).min(two_end - two.start),
+                    one_end,
+                    two_end,
+                )
+            } else {
+                ((one.end - from).min(two.end - to), from, to)
+            };
+            let told = |list: &[Leaf], base: usize| -> Vec<Shown> {
+                list.iter()
+                    .map(|leaf| {
+                        if last {
+                            let mut seen = shown(leaf, leaf.bounds.start);
+                            (seen.0, seen.1) = (base - leaf.bounds.end, base - leaf.bounds.start);
+                            seen
+                        } else {
+                            shown(leaf, base)
+                        }
+                    })
+                    .take_while(|seen| seen.1 < most)
+                    .collect()
+            };
+            let (ones, twos) = (told(&ones, one_base), told(&twos, two_base));
+            ones.iter().zip(&twos).any(|(one, two)| one != two)
+        };
+        side(false) || side(true)
     }
 
     /// The plan and the tokens of the stretch `pieces` of a tile.
