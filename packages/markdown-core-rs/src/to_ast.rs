@@ -1443,7 +1443,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn table_row(&mut self, index: usize, columns: usize) -> Node {
-        let (mut cells, _) = self.row_cells(index, (None, columns), false);
+        let (mut cells, _) = self.row_cells(index, (false, columns), false);
         // A absent cell takes the last byte of its row.
         let end = self.end(index);
         let start = end.saturating_sub(1).max(self.start(index));
@@ -1458,16 +1458,18 @@ impl<'a> Compiler<'a> {
     }
 
     /// The cells that the row at `index` has here, of a table of `columns`
-    /// columns. In a tile that starts in the row, `before` of its cells
+    /// columns. In a tile that starts in the row (`before`), cells of it
     /// are in tiles before, and the pipe before the tile opens the first
-    /// cell here. The row has no more cells than its table has columns.
+    /// cell here: each cell here is told, as the tile does not know how
+    /// much are before. Else the row has no more cells than its table has
+    /// columns.
     /// A tile that ends in the text of a cell (`cut`) has what is here of
     /// that cell as the last one, also when none of its text is: whether
     /// it is one of the cells of the row is told with them.
     fn row_cells(
         &mut self,
         index: usize,
-        (before, columns): (Option<usize>, usize),
+        (before, columns): (bool, usize),
         cut: bool,
     ) -> (Vec<Node>, bool) {
         let mut cells = vec![];
@@ -1494,8 +1496,8 @@ impl<'a> Compiler<'a> {
             let mut end = self.end(child);
             match dividers[..] {
                 // The pipe before the tile opens the cell.
-                [close, ..] if before.is_some() && cells.is_empty() => end = self.start(close),
-                [] if before.is_some() && cells.is_empty() => {}
+                [close, ..] if before && cells.is_empty() => end = self.start(close),
+                [] if before && cells.is_empty() => {}
                 [open, close, ..] => {
                     start = self.end(open);
                     end = self.start(close);
@@ -1512,7 +1514,7 @@ impl<'a> Compiler<'a> {
                 [] => {}
             }
             // A cell no divider opens starts after the whitespace before it.
-            if start == self.start(child) && !(before.is_some() && cells.is_empty()) {
+            if start == self.start(child) && !(before && cells.is_empty()) {
                 if let Some(&first) = parts.first() {
                     if self.name(first) == Name::SpaceOrTab && end > self.end(first) {
                         start = self.end(first);
@@ -1527,7 +1529,7 @@ impl<'a> Compiler<'a> {
                 self.span(start, end),
             ));
         }
-        let left = columns.saturating_sub(before.unwrap_or(0));
+        let left = if before { usize::MAX } else { columns };
         // The cell that the tile ends in starts after the pipe that
         // closes the last one here.
         let end = self.end(index);
@@ -2977,10 +2979,10 @@ pub(crate) fn compile_tile_items(
 
     let mut out: Vec<TileItem> = Vec::new();
     let mut tasks: Vec<SpineTask> = Vec::new();
-    // The row of a table that the tile starts in, and how much cells of
-    // it are before the tile: the first row here goes on with it.
+    // The row of a table that the tile starts in: the first row here goes
+    // on with it.
     let mut resumed_row = match input.entry_flow {
-        FlowState::TableRow { sort, cells, .. } => Some((sort, cells)),
+        FlowState::TableRow { sort, .. } => Some(sort),
         _ => None,
     };
 
@@ -3287,7 +3289,7 @@ impl Compiler<'_> {
         &mut self,
         index: usize,
         input: &TileCompileInput<'_>,
-        resumed: &mut Option<(RowSort, usize)>,
+        resumed: &mut Option<RowSort>,
         out: &mut Vec<TileItem>,
     ) {
         let mut count = entry_columns(input);
@@ -3310,7 +3312,7 @@ impl Compiler<'_> {
                 .map(|rule| rule_flows(&self.bytes[self.start(rule)..self.end(rule)]))
                 .unwrap_or_default()
                 .into();
-            if matches!(before, Some((RowSort::Rule, _))) {
+            if before == Some(RowSort::Rule) {
                 out.push(TileItem::Node(TileNode::TableRule {
                     rel_span: span,
                     flows,
@@ -3360,14 +3362,16 @@ impl Compiler<'_> {
 
     /// The items of the row at `index`: a node when the tile has the whole
     /// row, and else its cells in the row that opens or closes here.
-    /// `before` is the row that the tile starts in, when this is that row;
-    /// its table has `count` columns, and `head` tells that this is its
-    /// head row.
+    /// `before` is the row that the tile starts in, when this is that row:
+    /// how much cells of it are before is of the pieces before, so all of
+    /// its cells here are told, and the walk that makes the row keeps those
+    /// its table has a column for. Its table has `count` columns, and
+    /// `head` tells that this is its head row.
     fn row_items(
         &mut self,
         index: usize,
         input: &TileCompileInput<'_>,
-        (before, count): (Option<(RowSort, usize)>, usize),
+        (before, count): (Option<RowSort>, usize),
         head: bool,
         out: &mut Vec<TileItem>,
     ) {
@@ -3381,16 +3385,14 @@ impl Compiler<'_> {
             out.push(TileItem::Open(OpenHead::TableRow {
                 rel_start: self.lead(index),
                 head,
+                columns: count,
             }));
         }
-        let cells = before.map(|(_, cells)| cells);
         // The cell whose text the tile starts in, and the one whose text
         // it ends in: lines of a text leaf, as those of a paragraph are.
         let lead = before.is_some() && input.entry_flow.text();
         let cut = open && input.exit_flow.text();
-        let left = count.saturating_sub(cells.unwrap_or(0));
-        let (cells, tail) = self.row_cells(index, (cells, count), cut);
-        let absent = left - cells.len();
+        let (cells, tail) = self.row_cells(index, (before.is_some(), count), cut);
         let last = cells.len().checked_sub(1);
         for (at, node) in cells.into_iter().enumerate() {
             let resumed = lead && at == 0;
@@ -3422,7 +3424,6 @@ impl Compiler<'_> {
         if !open {
             out.push(TileItem::Close(CloseTail::TableRow {
                 rel_end: self.end(index),
-                absent,
             }));
         }
     }

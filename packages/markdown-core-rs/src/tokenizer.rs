@@ -100,8 +100,6 @@ pub enum FlowState {
         columns: usize,
         /// Which row it is.
         sort: RowSort,
-        /// How much cells the row has before the border.
-        cells: usize,
         /// Whether the border is in the text of a cell, which goes on
         /// after it: that cell is none of those before.
         text: bool,

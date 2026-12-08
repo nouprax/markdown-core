@@ -821,6 +821,8 @@ pub struct TileStats {
     /// The two are told to be the same: a stretch that starts in no
     /// lines of a paragraph reads the same wherever it starts.
     even: bool,
+    /// The cells of the row of a table that the stretch ends in.
+    pub row: RowCells,
 }
 
 impl TileStats {
@@ -1054,6 +1056,7 @@ impl TileStats {
             // after it.
             veil: if self.even { text } else { then(&self.veil) },
             even: self.even,
+            row: self.row.then(&right.row),
         }
     }
 }
@@ -1070,6 +1073,45 @@ impl View<TileStats> for Bytes {
 
     fn then(&self, right: &Self) -> Self {
         Self(self.0 + right.0)
+    }
+}
+
+/// The part of a summary that is of the rows of tables: how much cells of
+/// the row that the stretch ends in end in it, and whether that row starts
+/// in it. Of the pieces before a piece of a row, it tells the column of
+/// the first cell of that piece: no piece holds its place in its row, so a
+/// cell more or less before it reads no piece after it again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RowCells {
+    /// The cells.
+    pub cells: usize,
+    /// Whether the row starts in the stretch, or no row is open where the
+    /// stretch ends.
+    pub fresh: bool,
+}
+
+impl RowCells {
+    /// That of the stretch of `self` and then that of `right`.
+    #[must_use]
+    pub fn then(&self, right: &Self) -> Self {
+        if right.fresh {
+            *right
+        } else {
+            Self {
+                cells: self.cells + right.cells,
+                fresh: self.fresh,
+            }
+        }
+    }
+}
+
+impl View<TileStats> for RowCells {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        stats.row
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        RowCells::then(self, right)
     }
 }
 

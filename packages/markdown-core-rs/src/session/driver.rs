@@ -162,6 +162,8 @@ struct RawTile {
     /// Whether content in the tile could be read otherwise with more
     /// lines of it: no paragraph of it is cut then.
     unsettled: bool,
+    /// How much cells of a row that it is cut in end in it.
+    row_cells: usize,
 }
 
 /// Where a scan is told to end its tile.
@@ -422,11 +424,12 @@ impl<'a> Half<'a> {
         if veiled(&self.state.tree, piece) {
             return false;
         }
+        let room = self.state.tree.room(piece);
         self.state.tree.tile_at(piece).is_some_and(|(_, rec)| {
             rec.hosts
                 .iter()
                 .filter(|host| host.data.named.iter().any(&moved))
-                .any(|host| rec.lands(host))
+                .any(|host| rec.lands(host, room))
         })
     }
 }
@@ -1103,6 +1106,20 @@ impl Finder<'_> {
                     };
                     to = to.max(found.map_or(tile.end, |(piece, _)| (piece + 1).min(tile.end)));
                 }
+            }
+            // A piece of a row reads its cells in the columns that the
+            // cells before it tell ([`TileTree::cells_before`]): where
+            // those are another, the rest of the row reads otherwise, up
+            // to the end of its line.
+            let row = tree
+                .tile_at(last)
+                .filter(|(_, rec)| rec.entry_state.mid_row());
+            if let Some((start, _)) =
+                row.filter(|_| tree.cells_before(last) != old.tree.cells_before(back(last, true)))
+            {
+                let end = new.text.next_line_end(start);
+                let found = tree.tile_at_byte(end.max(start + 1) - 1);
+                to = to.max(found.map_or(tile.end, |(piece, ..)| (piece + 1).min(tile.end)));
             }
             if raw {
                 let sort = |reader: &Reader<'_>, piece: usize| {
@@ -2211,6 +2228,7 @@ fn replace_tiles(
                 ended_with_blank: pt.raw.ended_with_blank,
                 tail_blank_quotes: pt.raw.tail_blank_quotes,
                 built_at_eof: pt.raw.built_at_eof,
+                row_cells: pt.raw.row_cells,
                 defs: pt.raw.defs,
                 block_events: pt.raw.block_events,
                 hosts,
@@ -3930,6 +3948,7 @@ fn raise(
         ended_with_blank: raw.ended_with_blank,
         tail_blank_quotes: raw.tail_blank_quotes,
         built_at_eof: raw.built_at_eof,
+        row_cells: raw.row_cells,
         defs: raw.defs,
         block_events: raw.block_events,
         hosts,
@@ -5792,6 +5811,7 @@ fn rebuild_all_on_text(
             ended_with_blank: raw.ended_with_blank,
             tail_blank_quotes: raw.tail_blank_quotes,
             built_at_eof: raw.built_at_eof,
+            row_cells: raw.row_cells,
             defs: raw.defs,
             block_events: raw.block_events,
             hosts,
@@ -6669,23 +6689,15 @@ fn scan_tile_once(
             let words =
                 |sort: RowSort| (sort != RowSort::Rule).then_some((kept, span, floor, win_at_eof));
             if resumed {
-                let (cells, text, words) = match entry_state.flow {
-                    FlowState::TableRow {
-                        cells, text, sort, ..
-                    } => (cells, text, words(sort)),
-                    _ => (0, false, None),
+                // The cells before the piece are told by the pieces
+                // before it: the piece counts its own.
+                let (text, words) = match entry_state.flow {
+                    FlowState::TableRow { text, sort, .. } => (text, words(sort)),
+                    _ => (false, None),
                 };
                 // The cell whose text goes on here ends its tile.
                 let each = if text { (1, 0) } else { per };
-                match row_part(
-                    &window,
-                    (0, 0),
-                    whole,
-                    (cells, false),
-                    (each, kept),
-                    words,
-                    None,
-                ) {
+                match row_part(&window, (0, 0), whole, false, (each, kept), words, None) {
                     RowCut::At(found) => cut = Some((found, false)),
                     RowCut::Text(found) => cut = Some((found, true)),
                     RowCut::Wider => {
@@ -6792,7 +6804,7 @@ fn scan_tile_once(
                         &window,
                         (from, cur),
                         true,
-                        (0, true),
+                        true,
                         (per, kept),
                         words(sort),
                         fed,
@@ -7117,15 +7129,16 @@ fn scan_tile_once(
             .as_ref()
             .map_or(FlowState::Idle, |child| child.flow);
         let (exit_flow, keep_flow_open) =
-            if let (Some((cells, text)), FlowState::TableRow { columns, sort, .. }) =
+            if let (Some((_, text)), FlowState::TableRow { columns, sort, .. }) =
                 (cut_row, child_flow)
             {
-                // The row goes on after the cut.
+                // The row goes on after the cut. How much cells of it are
+                // before is told by the pieces before ([`TileRecord::row_cells`]),
+                // so that a piece reads the same wherever in its row it is.
                 (
                     FlowState::TableRow {
                         columns,
                         sort,
-                        cells,
                         text,
                     },
                     true,
@@ -7279,6 +7292,7 @@ fn scan_tile_once(
             raw_hosts,
             defs,
             unsettled,
+            row_cells: cut_row.map_or(0, |(cells, _)| cells),
         };
         return Scan::Tile(Box::new(raw), window);
     }
@@ -7673,9 +7687,10 @@ fn cell_key(window: &[u8], at: usize, end: usize, whole: bool) -> Option<u64> {
 /// Where the row of a table that goes on from `from`, in a tile or a line
 /// that starts at `start`, is cut: after the first pipe that is half of
 /// `per.1` bytes on and whose key is a multiple of `per.0` ([`cell_key`]),
-/// or is `per.1` bytes on, and has more of the row after it. `cells` cells of the row ended before
-/// `from`, and `fresh` tells that the row starts there: a pipe that starts
-/// it closes no cell. The line is `whole` in the window when its end is.
+/// or is `per.1` bytes on, and has more of the row after it. `fresh`
+/// tells that the row starts at `from`: a pipe that starts it closes no
+/// cell. The cells are counted from `from` on: those before are told by
+/// the pieces before ([`TileRecord::row_cells`]). The line is `whole` in the window when its end is.
 /// A cell before that pipe that is more than `most` bytes is cut in its
 /// text, and is told as [`RowCut::Text`], with where it starts; the row
 /// is cut at the pipe before it when cells of it ended after `from`.
@@ -7683,7 +7698,7 @@ fn row_cut(
     window: &[u8],
     (from, start): (usize, usize),
     whole: bool,
-    (mut cells, fresh): (usize, bool),
+    fresh: bool,
     (per, kept): ((usize, usize), &[usize]),
     most: usize,
 ) -> RowCut {
@@ -7696,7 +7711,7 @@ fn row_cut(
     // Whether the row has no more than spaces and tabs so far.
     let mut lead = fresh;
     // How much cells ended after `from`.
-    let mut here = 0;
+    let mut cells = 0;
     // The pipe with the least key so far that the row could be cut at: its
     // key, where it is, the cells before it, and how far was read.
     let mut best: Option<(u64, usize, usize, usize)> = None;
@@ -7709,7 +7724,7 @@ fn row_cut(
         // The pieces of a cell that is cut in its text are in tiles of
         // their own: the tile of the cells before it ends at its pipe.
         match window[at..stop].iter().position(|byte| !blank(byte)) {
-            Some(more) if stop - at > most && here > 0 => {
+            Some(more) if stop - at > most && cells > 0 => {
                 return RowCut::At((at, cells, at + more + 1));
             }
             Some(_) if stop - at > most => return RowCut::Text((at, cells, 0)),
@@ -7725,7 +7740,6 @@ fn row_cut(
         }
         lead = false;
         cells += 1;
-        here += 1;
         let size = at - start;
         if 2 * size < per.1 {
             continue;
@@ -7782,7 +7796,7 @@ fn row_part(
     window: &[u8],
     place: (usize, usize),
     whole: bool,
-    state: (usize, bool),
+    fresh: bool,
     (per, held): ((usize, usize), &[usize]),
     words: Option<(&[usize], usize, usize, bool)>,
     fed: Option<(usize, usize)>,
@@ -7790,9 +7804,9 @@ fn row_part(
     let per = (per, held);
     // The cells of a delimiter row hold no words.
     let Some((kept, span, floor, ends)) = words else {
-        return row_cut(window, place, whole, state, per, usize::MAX);
+        return row_cut(window, place, whole, fresh, per, usize::MAX);
     };
-    let (from, cells) = match row_cut(window, place, whole, state, per, PIECE_SPANS * span) {
+    let (from, cells) = match row_cut(window, place, whole, fresh, per, PIECE_SPANS * span) {
         RowCut::Text((from, cells, _)) => (from, cells),
         other => return other,
     };
@@ -7810,7 +7824,7 @@ fn row_part(
     match prose_cut(window, (from, floor), kept, (span, false), ends) {
         ProseCut::At((at, seen), _) if at >= read && at < end => RowCut::Text((at, cells, seen)),
         ProseCut::Wider => RowCut::Wider,
-        _ => row_cut(window, place, whole, state, per, usize::MAX),
+        _ => row_cut(window, place, whole, fresh, per, usize::MAX),
     }
 }
 

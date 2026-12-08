@@ -14,8 +14,8 @@ use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{
-    Balance, Blocks, BodyRun, Bytes, Depths, Peers, Seal, Seals, Side, TileStats, Tiles, TokenRun,
-    Tokens, Width,
+    Balance, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats, Tiles,
+    TokenRun, Tokens, Width,
 };
 use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use crate::session::text::TextStore;
@@ -163,27 +163,11 @@ impl CheckpointState {
         self.pos == LinePos::LineStart
     }
 
-    /// How much cells of the row that is open here ended before.
+    /// Whether a row of a table goes on here, in its line: a head row, a
+    /// delimiter row or a row of the body.
     #[must_use]
-    pub fn cells(&self) -> usize {
-        match self.flow {
-            FlowState::TableRow { cells, .. } if self.in_row() => cells,
-            _ => 0,
-        }
-    }
-
-    /// How much cells of the delimiter row that goes on here, in its
-    /// line, ended before.
-    #[must_use]
-    pub fn rule_cells(&self) -> usize {
-        match self.flow {
-            FlowState::TableRow {
-                sort: RowSort::Rule,
-                cells,
-                ..
-            } if self.pos == LinePos::MidLine => cells,
-            _ => 0,
-        }
+    pub fn mid_row(&self) -> bool {
+        self.pos == LinePos::MidLine && matches!(self.flow, FlowState::TableRow { .. })
     }
 
     /// How deep the scope here is: in each container that is open, and in
@@ -236,8 +220,13 @@ pub enum OpenHead {
         rel_min_end: usize,
     },
     /// A row of a table that is cut in its line: its cells are the nodes
-    /// in it. `head` tells that it is the head row of its table.
-    TableRow { rel_start: usize, head: bool },
+    /// in it. `head` tells that it is the head row of its table, which has
+    /// `columns` columns: the row has a cell for each, and no more.
+    TableRow {
+        rel_start: usize,
+        head: bool,
+        columns: usize,
+    },
 }
 
 /// Complete tile-relative block or sibling construct item inside the active container scope.
@@ -379,11 +368,10 @@ pub enum CloseTail {
     DefBody {
         rel_end: usize,
     },
-    /// The row is `absent` cells short of the columns of its table:
-    /// each is an empty cell at its last byte.
+    /// The row ends: a cell that it has no text for, of a column of its
+    /// table, is an empty cell at its last byte.
     TableRow {
         rel_end: usize,
-        absent: usize,
     },
 }
 
@@ -537,6 +525,10 @@ pub struct TileRecord {
     pub tail_blank_quotes: Option<u16>,
     /// True if this tile ends at document EOF and relied on EOF line-ending trimming.
     pub built_at_eof: bool,
+    /// How much cells of the row of a table that the piece is cut in end
+    /// in it: the cells of a row before a piece of it are summed up of
+    /// those of the pieces before ([`crate::session::scope::RowCells`]).
+    pub row_cells: usize,
     pub defs: Vec<DefRecord>,
     /// Unexpanded block-level event stream (tile-relative byte indices).
     pub(crate) block_events: Arc<Vec<Event>>,
@@ -562,15 +554,35 @@ impl TileRecord {
         self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
     }
 
+    /// The items of the piece, but for cells of the row that it starts in
+    /// that the table has no column for: `room` of its cells have one
+    /// ([`TileTree::room`]).
+    pub(crate) fn kept_items(&self, room: usize) -> impl Iterator<Item = &TileItem> {
+        let mut open = self.entry_state.in_row();
+        let mut cells = 0;
+        self.rel_items.iter().filter(move |item| match item {
+            TileItem::Close(_) if open => {
+                open = false;
+                true
+            }
+            TileItem::Node(_) if open => {
+                cells += 1;
+                cells <= room
+            }
+            _ => true,
+        })
+    }
+
     /// Whether the text that `host` reads is in a node of the piece: the
-    /// text of a cell that its table has no column for is in none.
+    /// text of a cell that its table has no column for is in none. `room`
+    /// cells of the row that the piece starts in have a column.
     #[must_use]
-    pub(crate) fn lands(&self, host: &InlineHostSlot) -> bool {
+    pub(crate) fn lands(&self, host: &InlineHostSlot, room: usize) -> bool {
         if !host.in_table_cell {
             return true;
         }
         let mut left: Vec<&Node> = Vec::new();
-        for item in self.rel_items.iter() {
+        for item in self.kept_items(room) {
             match item {
                 TileItem::Node(
                     TileNode::Block(node)
@@ -1487,6 +1499,12 @@ impl TileStats {
         };
         let mut all = end(false);
         all.veil = end(true).text;
+        // The cells of a row that goes on after the piece, which starts in
+        // it where it is open in none where the piece starts.
+        all.row = RowCells {
+            cells: rec.row_cells,
+            fresh: !rec.entry_state.mid_row(),
+        };
         all.told()
     }
 }
@@ -1547,6 +1565,34 @@ impl TileTree {
             None => 0,
         };
         Some(first..last + 1)
+    }
+
+    /// How much cells of the row that piece `piece` starts in, in its
+    /// line, end in the pieces before (`O(log B)`): the column of the
+    /// first cell of the piece. No piece holds it, so a cell more or less
+    /// before reads no piece after again.
+    #[must_use]
+    pub(crate) fn cells_before(&self, piece: usize) -> usize {
+        match self.tile_at(piece) {
+            Some((_, rec)) if rec.entry_state.mid_row() => self.sum_as::<RowCells>(0..piece).cells,
+            _ => 0,
+        }
+    }
+
+    /// How much cells of the row that piece `piece` starts in, in its
+    /// line, its table has a column for: those of the piece after them
+    /// are in no row (`O(log B)`). Of a piece that starts in no row, all.
+    #[must_use]
+    pub(crate) fn room(&self, piece: usize) -> usize {
+        match self.tile_at(piece) {
+            Some((_, rec)) if rec.entry_state.in_row() => match rec.entry_state.flow {
+                FlowState::TableRow { columns, .. } => {
+                    columns.saturating_sub(self.cells_before(piece))
+                }
+                _ => usize::MAX,
+            },
+            _ => usize::MAX,
+        }
     }
 
     /// What `V` makes of the pieces `pieces`, as they read from what the
@@ -2858,9 +2904,6 @@ impl Mark {
 fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     let mut mark = Mark(0xCBF2_9CE4_8422_2325);
     mark.size(rec.tile_bytes);
-    // The column that a piece of a row starts in is of the cells before
-    // it, and each cell of the piece tells it.
-    mark.size(rec.entry_state.cells());
     for (index, item) in rec.rel_items.iter().enumerate() {
         match item {
             TileItem::Node(TileNode::Leaf { node, .. }) if veiled == Some(index) => {
@@ -2898,11 +2941,6 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
             // field of the list, and where a container ends in the tile
             // is of the containers around it, which the walk tells: the
             // tile reads the same with each.
-            // But for the cells that a row is absent where it ends.
-            TileItem::Close(CloseTail::TableRow { absent, .. }) => {
-                mark.word(1);
-                mark.size(*absent);
-            }
             TileItem::ItemStep { .. } | TileItem::Close(_) => {}
             TileItem::Node(TileNode::Block(node)) => {
                 mark.word(2);
@@ -3029,10 +3067,15 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
-            TileItem::Open(OpenHead::TableRow { rel_start, head }) => {
+            TileItem::Open(OpenHead::TableRow {
+                rel_start,
+                head,
+                columns,
+            }) => {
                 mark.word(18);
                 mark.size(*rel_start);
                 mark.word(u64::from(*head));
+                mark.size(*columns);
             }
         }
     }

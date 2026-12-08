@@ -630,6 +630,18 @@ struct Frame<'a> {
     index: u32,
 }
 
+impl Frame<'_> {
+    /// How much cells of a row its table has a column for from the first
+    /// one in the stretch on: those after are of no column, and are in no
+    /// row.
+    fn room(&self) -> Option<usize> {
+        match self.head {
+            OpenHead::TableRow { columns, .. } => Some(columns.saturating_sub(self.index as usize)),
+            _ => None,
+        }
+    }
+}
+
 /// One `: ` of a definition, which waits for the end of its definition.
 struct Held<I> {
     spot: Spot,
@@ -1027,7 +1039,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         level.lead = false;
         // The cells of a row that are before the stretch.
         let index = match (head, self.reader.tree.tile_at(self.first)) {
-            (OpenHead::TableRow { .. }, Some((_, rec))) => narrow_wide(rec.entry_state.cells()),
+            (OpenHead::TableRow { .. }, Some(_)) => {
+                narrow_wide(self.reader.tree.cells_before(self.first))
+            }
             _ => 0,
         };
         let frame = Frame {
@@ -1345,14 +1359,17 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let Some(mut level) = self.levels.pop() else {
             return;
         };
-        // A row has a cell for each column of its table: a absent one
-        // takes its last byte.
-        if let CloseTail::TableRow { rel_end, absent } = tail {
+        // A row has a cell for each column of its table, and no more: a
+        // absent one takes its last byte.
+        if let (CloseTail::TableRow { rel_end }, Some(room)) =
+            (tail, level.frame.as_ref().and_then(Frame::room))
+        {
             let cell = Node::new(
                 Kind::TableCell { content: vec![] },
                 Bounds::new(rel_end.saturating_sub(1), *rel_end),
             );
-            for _ in 0..*absent {
+            level.items.truncate(room);
+            while level.items.len() < room {
                 level
                     .items
                     .push(place(self.sink, &mut self.cursor, &cell, base));
@@ -1429,7 +1446,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             OpenHead::TableRow {
                 rel_start,
                 head: leads,
+                ..
             } => {
+                let mut items = level.items;
+                items.truncate(frame.room().unwrap_or(usize::MAX));
                 let start = frame.base + rel_start;
                 // Whether the stretch has each cell of the row.
                 let whole = frame.local && end.is_some();
@@ -1460,9 +1480,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     run.span(0, usize::MAX);
                 } else {
                     let from = frame.index as usize;
-                    run.span(from, from + level.items.len());
+                    run.span(from, from + items.len());
                 }
-                self.sink.push_peer(head, level.items, &mut run.items);
+                self.sink.push_peer(head, items, &mut run.items);
             }
             OpenHead::Definition { rel_term, .. } => run.held.push(Held {
                 spot: frame.open,
@@ -2269,10 +2289,11 @@ impl<'a> Reader<'a> {
             return out;
         };
         let before = |piece: usize| {
-            self.tree
-                .tile_at(piece)
-                .filter(|_| piece > head)
-                .map_or(0, |(_, rec)| rec.entry_state.rule_cells())
+            if piece > head {
+                self.tree.cells_before(piece)
+            } else {
+                0
+            }
         };
         // The last piece that has no more than `from` cells before it.
         let (mut low, mut top) = (head, last);

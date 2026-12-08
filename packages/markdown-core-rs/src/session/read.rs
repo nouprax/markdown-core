@@ -1145,8 +1145,7 @@ impl Reader<'_> {
             // A row of a table has no cell past the columns of its head:
             // the text of one is in no node of the piece.
             let cells: Vec<&Node> = rec
-                .rel_items
-                .iter()
+                .kept_items(self.tree.room(piece))
                 .flat_map(|item| match item {
                     TileItem::Node(
                         TileNode::TableRow { node } | TileNode::TableStart { head: node, .. },
