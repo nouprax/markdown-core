@@ -710,6 +710,8 @@ pub struct Lex {
     /// How many of its lines were read as starting in raw text where
     /// none is open: each is read again as text.
     pub lost: u32,
+    /// The brackets of no construct of its text ([`Bares`]).
+    pub bares: Bares,
 }
 
 /// Which of two stretches side by side the loose ends of the least deep
@@ -764,6 +766,7 @@ impl Lex {
             tokens: self.tokens.combine(right.tokens),
             span: pick.of(self.span, right.span),
             lost: self.lost + right.lost,
+            bares: self.bares.then(&right.bares),
             open: right.open,
         }
     }
@@ -782,7 +785,7 @@ impl Lex {
 /// Two summaries are summed up where a node of the tree is built
 /// ([`TileStats::combine`]). A reader sums up the part that it reads
 /// ([`View`]): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
-/// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`].
+/// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`], [`Bares`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileStats {
     /// The bytes of the tiles that end in the stretch.
@@ -1490,6 +1493,52 @@ impl View<TileStats> for Spans {
             shared: self.shared.combine(right.shared),
             lost: self.lost + right.lost,
         }
+    }
+}
+
+/// The part of a summary that is of the brackets of no construct of the
+/// text of the stretch, and of the brackets of its inline notes, as it
+/// reads from what it starts in: how much there are, and those that find
+/// no partner in it. A reader passes a stretch with none by its summary,
+/// so that it reads the pieces that hold such brackets alone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bares {
+    pub count: u32,
+    /// The `]` that close brackets before the stretch, and the `[` that
+    /// it leaves open.
+    pub loose: Balance,
+}
+
+impl Bares {
+    /// That of one bracket: one that opens, or one that closes.
+    #[must_use]
+    pub fn one(opens: bool) -> Self {
+        Self {
+            count: 1,
+            loose: Balance {
+                closes: u32::from(!opens),
+                opens: u32::from(opens),
+            },
+        }
+    }
+
+    /// That of the stretch of `self` and then of `right`.
+    #[must_use]
+    pub fn then(&self, right: &Self) -> Self {
+        Self {
+            count: self.count + right.count,
+            loose: self.loose.combine(right.loose),
+        }
+    }
+}
+
+impl View<TileStats> for Bares {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        stats.lex(raw).bares
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Bares::then(self, right)
     }
 }
 

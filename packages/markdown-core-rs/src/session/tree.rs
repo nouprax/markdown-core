@@ -14,8 +14,8 @@ use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{
-    Balance, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats, Tiles,
-    TokenRun, Tokens, Width,
+    Balance, Bares, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats,
+    Tiles, TokenRun, Tokens, Width,
 };
 use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use crate::session::text::TextStore;
@@ -401,6 +401,10 @@ pub(crate) enum BareRole {
     /// before it as they are where the `]` is: a link that formed after a
     /// start, with no note between, leaves it none.
     Close { embed: bool, active: bool },
+    /// The `^[` of an inline note, in the text that opens it.
+    NoteOpen,
+    /// The `]` that closes an inline note.
+    NoteClose,
 }
 
 /// A bracket of the text that is of no construct, and balances
@@ -467,11 +471,11 @@ pub struct InlineData {
     pub(crate) shown: u64,
     /// The brackets of the text that are of no construct, but balance:
     /// those that two pairs side by side would make a reference of, were
-    /// the label defined (`Snapshot::unresolved_in`), in order.
+    /// the label defined (`Snapshot::unresolved_in`), and the brackets of
+    /// the inline notes, which wall a link in one off from the brackets
+    /// around it: in order, so that one stack pairs them all, over the
+    /// texts that they span.
     pub(crate) bare: Vec<BareBracket>,
-    /// Where the inline notes of the text are, as much of each as the text
-    /// holds: a note walls a link in it off from the brackets around it.
-    pub(crate) notes: Vec<Bounds>,
     /// What raw text that is open before the text, and that it closes
     /// none of, holds of it ([`LexMode::held`]): each part, and what it
     /// is.
@@ -1499,6 +1503,26 @@ impl TileStats {
         };
         let mut all = end(false);
         all.veil = end(true).text;
+        // The brackets of no construct of the hosts, but of the lines that
+        // raw text open where the piece starts holds as written, where the
+        // piece closes none of it.
+        let bares = |veiled: Option<&Node>| {
+            rec.hosts
+                .iter()
+                .filter(|host| !veiled.is_some_and(|node| hosted(node, host)))
+                .flat_map(|host| &host.data.bare)
+                .fold(Bares::default(), |sum, bracket| {
+                    sum.then(&Bares::one(matches!(
+                        bracket.role,
+                        BareRole::Open { .. } | BareRole::NoteOpen
+                    )))
+                })
+        };
+        all.text.bares = bares(None);
+        all.veil.bares = match rec.veiled() {
+            Some((_, node)) if all.veil.open => bares(Some(node)),
+            _ => all.text.bares,
+        };
         // The cells of a row that goes on after the piece, which starts in
         // it where it is open in none where the piece starts.
         all.row = RowCells {
@@ -1615,6 +1639,65 @@ impl TileTree {
             Walk::Pass
         });
         sum
+    }
+
+    /// The pieces of `pieces` whose text has brackets of no construct
+    /// ([`Bares`]), each with whether raw text is open where it starts: a
+    /// stretch with none is passed by its summary (`O(log B)` a piece).
+    #[must_use]
+    pub(crate) fn bare_pieces(&self, pieces: Range<usize>) -> Vec<(usize, bool)> {
+        let mut out = vec![];
+        self.tree.walk(pieces.start, &mut |visit| match visit {
+            Visit::Tree { first, .. } if first >= pieces.end => Walk::Stop,
+            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
+            Visit::Tree { .. } => Walk::Open,
+            Visit::Item { index, .. } if index >= pieces.end => Walk::Stop,
+            Visit::Item { item, index, flow } => {
+                if item.cached_stats.lex(flow).bares.count > 0 {
+                    out.push((index, flow));
+                }
+                Walk::Pass
+            }
+        });
+        out
+    }
+
+    /// The last piece before piece `before` whose text has brackets of no
+    /// construct ([`TileTree::bare_pieces`], `O(log B)`).
+    #[must_use]
+    pub(crate) fn bare_before(&self, before: usize) -> Option<usize> {
+        let mut found = None;
+        self.tree.walk_back(before, &mut |visit| match visit {
+            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
+            Visit::Tree { .. } => Walk::Open,
+            Visit::Item { item, index, flow } => {
+                if item.cached_stats.lex(flow).bares.count == 0 {
+                    return Walk::Pass;
+                }
+                found = Some(index);
+                Walk::Stop
+            }
+        });
+        found
+    }
+
+    /// The first piece from piece `from` on whose text has brackets of no
+    /// construct ([`TileTree::bare_pieces`], `O(log B)`).
+    #[must_use]
+    pub(crate) fn bare_after(&self, from: usize) -> Option<usize> {
+        let mut found = None;
+        self.tree.walk(from, &mut |visit| match visit {
+            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
+            Visit::Tree { .. } => Walk::Open,
+            Visit::Item { item, index, flow } => {
+                if item.cached_stats.lex(flow).bares.count == 0 {
+                    return Walk::Pass;
+                }
+                found = Some(index);
+                Walk::Stop
+            }
+        });
+        found
     }
 
     /// Whether raw text of a paragraph is open where piece `piece`

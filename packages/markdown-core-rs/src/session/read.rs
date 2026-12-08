@@ -11,7 +11,7 @@ use crate::session::drive::{
     fuse_lines, fuse_tails, nest, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver,
     ScopeSink, Seam,
 };
-use crate::session::scope::{Bytes, Lex, Spans, TokenRun, Tokens};
+use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{
     clone_shifted, hosted, BareBracket, BareRole, InlineHostSlot, Leaf, TileItem, TileNode,
@@ -1069,79 +1069,77 @@ struct BarePair {
     active: bool,
 }
 
-/// The brackets of no construct of a stretch of tiles, the inline notes
-/// that they hold, and how much of the brackets find no partner in it:
-/// `]` and `[`.
-#[derive(Default)]
-struct Bare {
-    brackets: Vec<BareBracket>,
-    notes: Vec<Bounds>,
-    /// The bytes of the text of the hosts, with no container prefix: a
-    /// label that spans lines is read in them alone, as the parser reads
-    /// it.
-    texts: Vec<Bounds>,
-    loose: (usize, usize),
-}
-
 /// A run of tiles that brackets span, and the unresolved references of
 /// it: each whole and its label ([`Reader::unresolved_around`]).
 type Run = (Range<usize>, Vec<UnresolvedReference>);
 
-impl Bare {
-    /// The pairs of the brackets, the inner first: each in the order of
-    /// its `]`, which is the order the parser tells them in.
-    fn pairs(&self) -> Vec<BarePair> {
-        let (mut out, mut open) = (vec![], vec![]);
-        for bracket in &self.brackets {
-            match bracket.role {
-                BareRole::Open { plain } => open.push((bracket.span, plain)),
-                BareRole::Close { embed, active } => {
-                    if let Some((start, plain)) = open.pop() {
-                        out.push(BarePair {
-                            open: start,
-                            plain,
-                            close: bracket.span,
-                            embed,
-                            active,
-                        });
-                    }
+/// The pairs of `brackets`, which are in order, the inner first: each in
+/// the order of its `]`, which is the order the parser tells them in. And
+/// the inline notes, from `^[` to `]`: one stack pairs the brackets of
+/// both, as they nest.
+fn bare_pairs(brackets: &[BareBracket]) -> (Vec<BarePair>, Vec<Bounds>) {
+    let (mut out, mut notes, mut open) = (vec![], vec![], vec![]);
+    for bracket in brackets {
+        match bracket.role {
+            BareRole::Open { .. } | BareRole::NoteOpen => open.push(*bracket),
+            BareRole::Close { embed, active } => {
+                if let Some(BareBracket {
+                    span,
+                    role: BareRole::Open { plain },
+                }) = open.pop()
+                {
+                    out.push(BarePair {
+                        open: span,
+                        plain,
+                        close: bracket.span,
+                        embed,
+                        active,
+                    });
+                }
+            }
+            BareRole::NoteClose => {
+                if let Some(BareBracket {
+                    span,
+                    role: BareRole::NoteOpen,
+                }) = open.pop()
+                {
+                    notes.push(Bounds::new(span.start, bracket.span.end));
                 }
             }
         }
-        out
     }
+    (out, notes)
+}
 
-    /// What tells whether a link that formed in the text of a pair walls
-    /// it off ([`Walls`]), over `pairs`.
-    fn walls(&self, pairs: &[BarePair]) -> Walls {
-        let mut starts: Vec<usize> = pairs.iter().map(|pair| pair.open.start).collect();
-        starts.sort_unstable();
-        let mut notes = self.notes.clone();
-        notes.sort_by_key(|note| (note.start, core::cmp::Reverse(note.end)));
-        // The innermost note that holds each start: notes nest, so the
-        // open ones are a stack.
-        let (mut open, mut next): (Vec<Bounds>, usize) = (vec![], 0);
-        let mut inner = Vec::with_capacity(starts.len());
-        for at in &starts {
-            while next < notes.len() && notes[next].start <= *at {
-                while open.last().is_some_and(|top| top.end <= notes[next].start) {
-                    open.pop();
-                }
-                open.push(notes[next]);
-                next += 1;
-            }
-            while open.last().is_some_and(|top| top.end <= *at) {
+/// What tells whether a link that formed in the text of a pair walls it
+/// off ([`Walls`]), over `pairs` and the inline notes `notes`.
+fn walls_of(pairs: &[BarePair], mut notes: Vec<Bounds>) -> Walls {
+    let mut starts: Vec<usize> = pairs.iter().map(|pair| pair.open.start).collect();
+    starts.sort_unstable();
+    notes.sort_by_key(|note| (note.start, core::cmp::Reverse(note.end)));
+    // The innermost note that holds each start: notes nest, so the open
+    // ones are a stack.
+    let (mut open, mut next): (Vec<Bounds>, usize) = (vec![], 0);
+    let mut inner = Vec::with_capacity(starts.len());
+    for at in &starts {
+        while next < notes.len() && notes[next].start <= *at {
+            while open.last().is_some_and(|top| top.end <= notes[next].start) {
                 open.pop();
             }
-            inner.push(open.last().copied());
+            open.push(notes[next]);
+            next += 1;
         }
-        let size = starts.len().next_power_of_two();
-        Walls {
-            starts,
-            inner,
-            size,
-            least: vec![usize::MAX; 2 * size],
+        while open.last().is_some_and(|top| top.end <= *at) {
+            open.pop();
         }
+        inner.push(open.last().copied());
+    }
+    let size = starts.len().next_power_of_two();
+    Walls {
+        starts,
+        inner,
+        size,
+        least: vec![usize::MAX; 2 * size],
     }
 }
 
@@ -1219,24 +1217,22 @@ struct Sense {
 }
 
 impl Reader<'_> {
-    /// The brackets of no construct of `tile`, and the inline notes of its
-    /// text, in the bytes of the document: what the hosts of its pieces
-    /// recorded, with no node made (`O(log B + pieces)`).
-    fn bare_of(&self, tile: usize) -> Option<Bare> {
-        let mut out = Bare::default();
-        let pieces = self.pieces(tile)?;
-        let mut raw = self.tree.raw_at(pieces.start);
-        for piece in pieces {
+    /// The brackets of no construct of the pieces `pieces`, and the
+    /// brackets of their inline notes, in the bytes of the document and in
+    /// order: what the hosts of the pieces recorded, with no node made.
+    /// The summary of the tree tells which pieces have any ([`Bares`]), so
+    /// the others are passed (`O(log B)` a piece that has).
+    fn bare_in(&self, pieces: Range<usize>) -> Option<Vec<BareBracket>> {
+        let mut out = vec![];
+        for (piece, raw) in self.tree.bare_pieces(pieces) {
             let (base, rec) = self.tree.tile_at(piece)?;
             // Raw text that is open where the piece starts, and that the
             // piece closes none of, holds the lines of its first leaf as
             // they are written: no bracket of theirs is one.
-            let seen = rec.cached_stats.lex(raw);
             let veiled = rec
                 .veiled()
-                .filter(|_| raw && seen.open)
+                .filter(|_| raw && rec.cached_stats.lex(raw).open)
                 .map(|(_, node)| node);
-            raw = seen.open;
             // A row of a table has no cell past the columns of its head:
             // the text of one is in no node of the piece.
             let cells: Vec<&Node> = rec
@@ -1255,58 +1251,32 @@ impl Reader<'_> {
                 !host.in_table_cell || cells.iter().any(|cell| hosted(cell, host))
             };
             for host in &rec.hosts {
-                if veiled.is_some_and(|node| hosted(node, host))
-                    || (!host.data.bare.is_empty() && !shown(host))
+                if host.data.bare.is_empty()
+                    || veiled.is_some_and(|node| hosted(node, host))
+                    || !shown(host)
                 {
                     continue;
                 }
-                let shift = |bounds: &Bounds| Bounds::new(base + bounds.start, base + bounds.end);
-                out.brackets
-                    .extend(host.data.bare.iter().map(|bracket| BareBracket {
-                        span: shift(&bracket.span),
-                        role: bracket.role,
-                    }));
-                out.notes.extend(host.data.notes.iter().map(shift));
-                out.texts.extend(host.rel_pieces.iter().map(shift));
+                out.extend(host.data.bare.iter().map(|bracket| BareBracket {
+                    span: Bounds::new(base + bracket.span.start, base + bracket.span.end),
+                    role: bracket.role,
+                }));
             }
         }
-        let (mut closes, mut opens) = (0, 0);
-        for bracket in &out.brackets {
-            match bracket.role {
-                BareRole::Open { .. } => opens += 1,
-                BareRole::Close { .. } if opens > 0 => opens -= 1,
-                BareRole::Close { .. } => closes += 1,
-            }
-        }
-        out.loose = (closes, opens);
         Some(out)
     }
 
     /// The full and collapsed references that no definition resolves and
     /// that have bytes in `tile`, each whole and its label, in source
     /// order: two pairs of brackets of no construct side by side that a
-    /// definition of the label would make a link or an image of.
-    ///
-    /// A tile whose text has no such bracket is told in `O(log B +
-    /// pieces)`. A pair can span lines, and a paragraph is a tile a line:
-    /// the tiles before are read while a `]` finds no `[`, and those after
-    /// while a `[` finds no `]`; the brackets balance in the text, so no
-    /// tile past what they span is read.
-    ///
-    /// A definition makes links of each reference with its label, as the
-    /// parser reads them, the inner first: one that a pair before took as
-    /// its label is none, and neither is one around a link but an image.
-    /// So the pairs are read again for each label, with the others none.
-    pub(crate) fn unresolved_in(
-        &self,
-        tile: usize,
-        footnotes: bool,
-    ) -> Option<Vec<UnresolvedReference>> {
+    /// definition of the label would make a link or an image of
+    /// ([`Reader::unresolved_around`]).
+    pub(crate) fn unresolved_in(&self, tile: usize) -> Option<Vec<UnresolvedReference>> {
         let pieces = self.pieces(tile)?;
         let (from, _) = self.tree.tile_at(pieces.start)?;
         let (end, rec) = self.tree.tile_at(pieces.end - 1)?;
         let within = Bounds::new(from, end + rec.tile_bytes);
-        let (_, mut out) = self.unresolved_around(tile, footnotes)?;
+        let (_, mut out) = self.unresolved_around(tile)?;
         out.retain(|found| found.whole.start < within.end && within.start < found.whole.end);
         Some(out)
     }
@@ -1315,51 +1285,47 @@ impl Reader<'_> {
     /// references of those tiles, in source order ([`Reader::unresolved_in`]):
     /// each bracket of those tiles pairs in them, so that the tiles of one
     /// such run tell the same and a pass over all of them reads each run once.
-    pub(crate) fn unresolved_around(&self, tile: usize, footnotes: bool) -> Option<Run> {
-        let mut bare = self.bare_of(tile)?;
-        if bare.brackets.is_empty() {
-            return Some((tile..tile + 1, vec![]));
+    ///
+    /// The summary of the tree counts the brackets of each stretch, and
+    /// those of them that find no partner in it ([`Bares`]): a tile with
+    /// none is told in `O(log B)`, and the run of one with some is found
+    /// and read in `O(log B)` a piece that has some. A pair can span lines,
+    /// and a paragraph is a tile a line: the tiles before are taken while a
+    /// `]` finds no `[`, and those after while a `[` finds no `]`; the
+    /// brackets of a text balance, so no tile past what they span is read.
+    ///
+    /// A definition makes links of each reference with its label, as the
+    /// parser reads them, the inner first: one that a pair before took as
+    /// its label is none, and neither is one around a link but an image.
+    /// So the pairs are read again for each label, with the others none.
+    pub(crate) fn unresolved_around(&self, tile: usize) -> Option<Run> {
+        let mut pieces = self.pieces(tile)?;
+        let mut tiles = tile..tile + 1;
+        let mut sum: Bares = self.tree.sum_as(pieces.clone());
+        if sum.count == 0 {
+            return Some((tiles, vec![]));
         }
-        let (mut first, mut last) = (tile, tile);
-        let count = self.tree.tile_count();
-        // The tiles before, the nearest first: laid before the tile once
-        // all are read.
-        let mut befores = vec![];
-        while bare.loose.0 > 0 && first > 0 {
-            first -= 1;
-            let before = self.bare_of(first)?;
-            let met = before.loose.1.min(bare.loose.0);
-            bare.loose = (
-                bare.loose.0 - met + before.loose.0,
-                bare.loose.1 + before.loose.1 - met,
-            );
-            befores.push(before);
+        loop {
+            let piece = if sum.loose.closes > 0 {
+                self.tree.bare_before(pieces.start)
+            } else if sum.loose.opens > 0 {
+                self.tree.bare_after(pieces.end)
+            } else {
+                None
+            };
+            let Some(piece) = piece else {
+                break;
+            };
+            let other = self.tree.tile_of(piece)?;
+            let more = self.pieces(other)?;
+            tiles = tiles.start.min(other)..tiles.end.max(other + 1);
+            pieces = pieces.start.min(more.start)..pieces.end.max(more.end);
+            sum = self.tree.sum_as(pieces.clone());
         }
-        if !befores.is_empty() {
-            let own = core::mem::take(&mut bare);
-            bare.loose = own.loose;
-            for before in befores.into_iter().rev().chain([own]) {
-                bare.brackets.extend(before.brackets);
-                bare.notes.extend(before.notes);
-                bare.texts.extend(before.texts);
-            }
-        }
-        while bare.loose.1 > 0 && last + 1 < count {
-            last += 1;
-            let after = self.bare_of(last)?;
-            let met = after.loose.0.min(bare.loose.1);
-            bare.loose = (
-                bare.loose.0 + after.loose.0 - met,
-                bare.loose.1 - met + after.loose.1,
-            );
-            bare.brackets.extend(after.brackets);
-            bare.notes.extend(after.notes);
-            bare.texts.extend(after.texts);
-        }
-        let pairs = bare.pairs();
-        bare.texts.sort_by_key(|text| text.start);
-        let senses = self.senses(&pairs, &bare.texts, footnotes);
-        let mut walls = bare.walls(&pairs);
+        let brackets = self.bare_in(pieces)?;
+        let (pairs, notes) = bare_pairs(&brackets);
+        let senses = self.senses(&pairs);
+        let mut walls = walls_of(&pairs, notes);
         // The pairs of each label, in the order of their `]`: a label is
         // read over its own pairs alone.
         let mut labels: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1406,17 +1372,42 @@ impl Reader<'_> {
             }
         }
         out.sort_by_key(|found| found.whole.start);
-        Some((first..last + 1, out))
+        Some((tiles, out))
     }
 
-    /// The text of `label`, as the parser reads a label: its bytes in
-    /// `texts`, the text of the hosts, and the line endings between them,
-    /// with no container prefix. `None` where it is longer than a label
-    /// can be; no more than that is read.
-    fn written(&self, label: Bounds, texts: &[Bounds]) -> Option<String> {
+    /// The text of `label`, as the parser reads a label: the bytes of the
+    /// text of the hosts of the pieces that hold it, and the line endings
+    /// between them, with no container prefix. `None` where it is longer
+    /// than a label can be: no more than that is read, so a few pieces
+    /// from the one that it starts in (`O(log B)` a piece).
+    fn written(&self, label: Bounds) -> Option<String> {
         // A character is at most four bytes.
         let most = 4 * LINK_REFERENCE_SIZE_MAX;
-        let from = texts.partition_point(|text| text.end <= label.start);
+        let (mut piece, _, _) = self.tree.tile_at_byte(label.start)?;
+        let mut texts = vec![];
+        let mut size = 0;
+        while let Some((base, rec)) = self.tree.tile_at(piece) {
+            if base >= label.end || size > most {
+                break;
+            }
+            for host in &rec.hosts {
+                for text in &host.rel_pieces {
+                    let text = Bounds::new(
+                        (base + text.start).max(label.start),
+                        (base + text.end).min(label.end),
+                    );
+                    if text.start < text.end {
+                        size += text.end - text.start;
+                        texts.push(text);
+                    }
+                }
+            }
+            piece += 1;
+        }
+        if size > most {
+            return None;
+        }
+        texts.sort_by_key(|text| text.start);
         let mut out = Vec::new();
         let mut at = label.start;
         // The bytes between two texts are a line ending and the prefix of
@@ -1425,21 +1416,15 @@ impl Reader<'_> {
             let bytes = self.text.bytes_on(at, end.min(at + 2));
             out.extend(bytes.take_while(|byte| matches!(byte, b'\n' | b'\r')));
         };
-        let within = texts[from..]
-            .iter()
-            .take_while(|text| text.start < label.end);
-        for text in within {
-            let (start, end) = (text.start.max(at), text.end.min(label.end));
-            if start > at {
-                ending(at, start, &mut out);
+        for text in texts {
+            if text.start > at {
+                ending(at, text.start, &mut out);
             }
-            if start < end {
-                if out.len() + end - start > most {
-                    return None;
-                }
-                self.text.read_into(Bounds::new(start, end), &mut out);
+            if text.start.max(at) < text.end {
+                self.text
+                    .read_into(Bounds::new(text.start.max(at), text.end), &mut out);
             }
-            at = at.max(end);
+            at = at.max(text.end);
         }
         if at < label.end {
             ending(at, label.end, &mut out);
@@ -1448,52 +1433,51 @@ impl Reader<'_> {
     }
 
     /// What each of `pairs` would be, were its label defined: none where
-    /// the label could be that of no definition.
-    fn senses(&self, pairs: &[BarePair], texts: &[Bounds], footnotes: bool) -> Vec<Option<Sense>> {
+    /// the label could be that of no definition. The text of each pair is
+    /// read once.
+    fn senses(&self, pairs: &[BarePair]) -> Vec<Option<Sense>> {
         let mut starts: Vec<usize> = (0..pairs.len()).collect();
         starts.sort_by_key(|index| pairs[*index].open.start);
         let inner = |pair: &BarePair| Bounds::new(pair.open.end, pair.close.start);
-        // The label of a pair: that of the pair after it, or its own,
-        // which a `[^` where footnotes are tells as `^` and its text with
-        // no whitespace before it, and a definition then names it only
-        // where that is the same.
-        let read = |label: Bounds, next: Option<usize>, own: bool| {
-            let text = self
-                .written(label, texts)
-                .filter(|text| definable(text, footnotes))?;
-            let key = normalize_label(&text);
-            let caret = text
-                .strip_prefix('^')
-                .filter(|_| own && footnotes)
-                .is_some_and(|rest| key != format!("^{}", normalize_label(rest)));
-            (!caret).then_some(Sense { key, label, next })
+        // The label of each pair, where it could be that of a definition.
+        let texts: Vec<Option<String>> = pairs
+            .iter()
+            .map(|pair| {
+                self.written(inner(pair))
+                    .filter(|text| definable(text))
+                    .map(|text| normalize_label(&text))
+            })
+            .collect();
+        let sense = |index: usize, next: Option<usize>| {
+            Some(Sense {
+                key: texts[index].clone()?,
+                label: inner(&pairs[index]),
+                next,
+            })
         };
         pairs
             .iter()
-            .map(|pair| {
+            .enumerate()
+            .map(|(index, pair)| {
                 // The pair right after it, when that is plain: its label,
                 // or that of the pair itself when it is empty.
                 let place =
-                    starts.partition_point(|index| pairs[*index].open.start < pair.close.end);
+                    starts.partition_point(|other| pairs[*other].open.start < pair.close.end);
                 let next = starts
                     .get(place)
                     .copied()
                     .filter(|next| pairs[*next].open.start == pair.close.end && pairs[*next].plain);
-                // A pair after it whose text is no label leaves it a
-                // shortcut one.
                 match next {
-                    Some(next)
-                        if pairs[next].open.end < pairs[next].close.start
-                            && self
-                                .written(inner(&pairs[next]), texts)
-                                .is_some_and(|text| definable(&text, footnotes)) =>
-                    {
-                        read(inner(&pairs[next]), Some(next), false)
-                    }
+                    // A pair after it whose text is no label leaves it a
+                    // shortcut one.
                     Some(next) if pairs[next].open.end < pairs[next].close.start => {
-                        read(inner(pair), None, true)
+                        if texts[next].is_some() {
+                            sense(next, Some(next))
+                        } else {
+                            sense(index, None)
+                        }
                     }
-                    next => read(inner(pair), next, true),
+                    next => sense(index, next),
                 }
             })
             .collect()
@@ -1518,18 +1502,16 @@ impl Reader<'_> {
     }
 }
 
-/// Whether `text` could be the label of a definition (`CommonMark` §4.7):
-/// not blank, at most [`LINK_REFERENCE_SIZE_MAX`] characters, no blank
-/// line, and no bracket that is not escaped. Where `footnotes` are
-/// defined, `^` and more with no whitespace is the label of a footnote.
-pub(crate) fn definable(text: &str, footnotes: bool) -> bool {
+/// Whether `text` could be the label of a definition (`CommonMark` §4.7),
+/// as the parser reads one (`parts::label`): not blank, at most
+/// [`LINK_REFERENCE_SIZE_MAX`] characters, of which a line ending and the
+/// spaces and tabs right after it are none, no blank line, no bracket that
+/// is not escaped, and no `\` at its end that would escape its `]`.
+pub(crate) fn definable(text: &str) -> bool {
     let (mut escaped, mut count, mut blank) = (false, 0, true);
-    // Whether the label is `^` and more, with no whitespace: that of a
-    // footnote, where footnotes are defined.
-    let mut caret = None;
     // Whether the line so far is blank, after a line ending in the label,
-    // and the character before.
-    let (mut line, mut before) = (None, '\0');
+    // whether it is at its start, and the character before.
+    let (mut line, mut lead, mut before) = (None, false, '\0');
     for c in text.chars() {
         if !escaped && matches!(c, '[' | ']') {
             return false;
@@ -1537,24 +1519,19 @@ pub(crate) fn definable(text: &str, footnotes: bool) -> bool {
         match c {
             '\n' if before == '\r' => {}
             '\n' | '\r' if line == Some(true) => return false,
-            '\n' | '\r' => line = Some(true),
-            ' ' | '\t' => {}
-            _ => line = Some(false),
+            '\n' | '\r' => (line, lead) = (Some(true), true),
+            ' ' | '\t' if lead => {}
+            ' ' | '\t' => count += 1,
+            _ => {
+                (line, lead, blank) = (Some(false), false, false);
+                count += 1;
+            }
         }
         before = c;
-        caret = match caret {
-            None => Some(c == '^'),
-            Some(true) => Some(!matches!(c, ' ' | '\t' | '\n' | '\r')),
-            Some(false) => Some(false),
-        };
         escaped = !escaped && c == '\\';
-        // Spaces, tabs and line endings alone are blank, as the parser
-        // reads a label (`parts::label`).
-        blank &= matches!(c, ' ' | '\t' | '\n' | '\r');
-        count += 1;
         if count > LINK_REFERENCE_SIZE_MAX {
             return false;
         }
     }
-    !blank && (!footnotes || caret != Some(true) || count <= 1)
+    !blank && !escaped
 }

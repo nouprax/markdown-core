@@ -8655,7 +8655,7 @@ fn run_inline_host(
     counters.ref_lookups += lookups;
 
     let named = named(&sub_events, env.tile_bytes, &brackets.ids, halves.1);
-    let (spare, notes) = bare_of(&sub_events, &roles, rel_pieces);
+    let spare = bare_of(&sub_events, &roles, rel_pieces);
 
     Arc::new(InlineData {
         sub_events,
@@ -8663,7 +8663,6 @@ fn run_inline_host(
         probed_defs,
         named,
         bare: spare,
-        notes,
         ends,
         stops,
         bars: bars.to_vec(),
@@ -8686,46 +8685,55 @@ fn run_inline_host(
 }
 
 /// The brackets of no construct that `events` hold, each as `roles` tell
-/// it, and where the inline notes are that they hold, as much of each as
-/// the text of the pieces `rel_pieces` holds.
+/// it, and the brackets of the inline notes that `roles` tell of, in the
+/// text of the pieces `rel_pieces`: in order.
 fn bare_of(
     events: &[Event],
     roles: &BTreeMap<usize, BareRole>,
     rel_pieces: &[Bounds],
-) -> (Vec<BareBracket>, Vec<Bounds>) {
-    let (mut bare, mut notes, mut open) = (vec![], vec![], vec![]);
-    let from = rel_pieces.first().map_or(0, |piece| piece.start);
-    let to = rel_pieces.last().map_or(0, |piece| piece.end);
+) -> Vec<BareBracket> {
+    let mut bare = vec![];
     for (index, event) in events.iter().enumerate() {
-        match (&event.kind, event.name) {
-            (EventKind::Enter, Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose) => {
-                let start = event.point.index;
-                let span = Bounds::new(start, events[index + 1].point.index);
-                let role = roles.get(&start).copied().unwrap_or(
-                    if event.name == Name::MarkerUnresolvedOpen {
-                        BareRole::Open {
-                            plain: span.end - span.start == 1,
-                        }
-                    } else {
-                        BareRole::Close {
-                            embed: false,
-                            active: false,
-                        }
-                    },
-                );
-                bare.push(BareBracket { span, role });
-            }
-            (EventKind::Enter, Name::Note) => open.push(event.point.index),
-            (EventKind::Exit, Name::Note) => {
-                let start = open.pop().unwrap_or(from);
-                notes.push(Bounds::new(start, event.point.index));
-            }
-            _ => {}
+        if event.kind == EventKind::Enter
+            && matches!(
+                event.name,
+                Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose
+            )
+        {
+            let start = event.point.index;
+            let span = Bounds::new(start, events[index + 1].point.index);
+            let role = roles
+                .get(&start)
+                .copied()
+                .filter(|role| !matches!(role, BareRole::NoteOpen | BareRole::NoteClose))
+                .unwrap_or(if event.name == Name::MarkerUnresolvedOpen {
+                    BareRole::Open {
+                        plain: span.end - span.start == 1,
+                    }
+                } else {
+                    BareRole::Close {
+                        embed: false,
+                        active: false,
+                    }
+                });
+            bare.push(BareBracket { span, role });
         }
     }
-    notes.extend(open.into_iter().map(|start| Bounds::new(start, to)));
-    notes.sort_by_key(|note| note.start);
-    (bare, notes)
+    let from = rel_pieces.first().map_or(0, |piece| piece.start);
+    let to = rel_pieces.last().map_or(0, |piece| piece.end);
+    for (at, role) in roles.range(from..to) {
+        let size = match role {
+            BareRole::NoteOpen => 2,
+            BareRole::NoteClose => 1,
+            _ => continue,
+        };
+        bare.push(BareBracket {
+            span: Bounds::new(*at, at + size),
+            role: *role,
+        });
+    }
+    bare.sort_by_key(|bracket| bracket.span.start);
+    bare
 }
 
 /// The definitions that the links and the images of `events` are of: each

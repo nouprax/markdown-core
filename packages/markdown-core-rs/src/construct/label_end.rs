@@ -781,6 +781,16 @@ fn ok(tokenizer: &mut Tokenizer, end: usize) -> State {
 fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
     // Remove the start.
     let label_start = tokenizer.labels.starts.pop().unwrap();
+    // The brackets of an inline note: its `]` here, and its `^[` where it
+    // is of this text ([`BareRole::NoteOpen`]).
+    if label_start.kind == LabelKind::Note {
+        let (_, byte) = tokenizer.labels.close;
+        tokenizer.roles.insert(byte, BareRole::NoteClose);
+        if label_start.outer.is_none() {
+            let at = tokenizer.events[label_start.start.0].point.index;
+            tokenizer.roles.insert(at, BareRole::NoteOpen);
+        }
+    }
 
     // If this is a link, we need to mark earlier link starts as no longer
     // viable for use (as they would otherwise contain a link).
@@ -1334,6 +1344,10 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 }
             }
             Some(Fate::Formed(kind)) => {
+                if *kind == LabelKind::Note {
+                    let at = tokenizer.events[start.start.0].point.index;
+                    tokenizer.roles.insert(at, BareRole::NoteOpen);
+                }
                 let point = tokenizer.events[end - 1].point.clone();
                 enter_label(tokenizer, *kind, start.start, true);
                 tokenizer.map.add(

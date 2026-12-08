@@ -5773,11 +5773,11 @@ fn a_fence_in_containers_is_looked_for_in_the_lines_that_tiles_hold() {
 /// each `[text][label]` or `[label][]` (or of an image) whose brackets the
 /// parser all read as `Unresolved`, and that a definition of the label,
 /// put before the text, makes a link or an image of.
-fn references_as_parsed(
-    source: &str,
-    profile: &DialectProfile,
-    told: &[UnresolvedReference],
-) -> Vec<UnresolvedReference> {
+///
+/// The definition is written from the text alone: the label as it is
+/// written, with no container prefix on its lines, after a space, which
+/// changes nothing of the label but that `[^` starts no footnote.
+fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<UnresolvedReference> {
     let snapshot = Session::open(source, profile.clone())
         .expect("open")
         .snapshot();
@@ -5817,20 +5817,22 @@ fn references_as_parsed(
                     Bounds::new(first.end, middle.start)
                 };
                 let whole = Bounds::new(first.start, last.end);
-                // The label as told is defined, where it is told: a label
-                // on lines in containers is read with no prefix, which the
-                // text as written has. The definition goes before the
-                // text: a block that the text leaves open would hold it
-                // after.
-                let found = told
-                    .iter()
-                    .find(|found| found.whole == whole && found.label == label);
-                let raw = &source[label.start..label.end];
-                let written = found
-                    .filter(|found| normalize_label(raw) != found.key)
-                    .map_or(raw, |found| found.key.as_str());
-                let key = normalize_label(written);
-                let definition = format!("[{written}]: https://example.com\n\n");
+                // A label on lines in containers is read with no prefix.
+                // The definition goes before the text: a block that the
+                // text leaves open would hold it after.
+                let mut written = String::new();
+                for (index, line) in source[label.start..label.end]
+                    .split_inclusive('\n')
+                    .enumerate()
+                {
+                    written.push_str(if index == 0 {
+                        line
+                    } else {
+                        line.trim_start_matches([' ', '\t', '>'])
+                    });
+                }
+                let key = normalize_label(&written);
+                let definition = format!("[ {written}]: https://example.com\n\n");
                 let defined = format!("{definition}{source}");
                 let shift = definition.len();
                 let tree = Session::open(&defined, profile.clone())
@@ -5923,6 +5925,19 @@ fn unresolved_references_are_those_the_parser_reads() {
         "- [a][b\n  c]\n".to_owned(),
         "[x ^[a] [b]][b] ".repeat(5),
         "[a][\u{a0}] [b][\u{3000}] [c][ \t]\n".to_owned(),
+        // An inline note on lines of its own walls off the link in it,
+        // and one around a start walls off none.
+        "[outer ^[\n[a][b]\n]][b]\n".to_owned(),
+        "^[[outer\n[a][b]][b]]\n".to_owned(),
+        format!("[outer ^[{far}\n[a][b] {far}\n]][b]\n"),
+        format!("^[[outer {far} [a][b]][b] {far}]\n"),
+        // A label of `^` and more, which `[ ^b]:` defines.
+        "[a][^b]\n".to_owned(),
+        "[^b][]\n".to_owned(),
+        // A line ending and the indent after it are none of the size of
+        // a label.
+        format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(498)),
+        format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(500)),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {
@@ -5930,11 +5945,7 @@ fn unresolved_references_are_those_the_parser_reads() {
                 .expect("open")
                 .snapshot();
             let told = references_told(&snapshot);
-            assert_eq!(
-                told,
-                references_as_parsed(source, &profile, &told),
-                "{source:?}"
-            );
+            assert_eq!(told, references_as_parsed(source, &profile), "{source:?}");
             // Typed a byte at a time from the end, the text tells the same.
             let mut session = Session::open("", profile.clone()).expect("open");
             for (at, c) in source.char_indices() {
@@ -5979,11 +5990,7 @@ fn unresolved_references_of_bracket_soup_are_those_the_parser_reads() {
                 .expect("open")
                 .snapshot();
             let told = references_told(&snapshot);
-            assert_eq!(
-                told,
-                references_as_parsed(&source, &profile, &told),
-                "{source:?}"
-            );
+            assert_eq!(told, references_as_parsed(&source, &profile), "{source:?}");
             // Each byte taken out and put back, the text tells the same.
             for (at, c) in source.char_indices() {
                 let mut session = Session::open(&source, profile.clone()).expect("open");

@@ -409,10 +409,7 @@ impl Snapshot {
     /// with no such bracket; one whose brackets span lines reads the tiles
     /// that they span.
     pub fn unresolved_in(&self, tile: usize) -> Vec<UnresolvedReference> {
-        let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
-        self.reader()
-            .unresolved_in(tile, footnotes)
-            .unwrap_or_default()
+        self.reader().unresolved_in(tile).unwrap_or_default()
     }
 
     /// The tiles that the brackets of tile `tile` span, and every
@@ -425,9 +422,8 @@ impl Snapshot {
         &self,
         tile: usize,
     ) -> (core::ops::Range<usize>, Vec<UnresolvedReference>) {
-        let footnotes = self.profile.has_rule(profile::RuleId::FOOTNOTE_DEF);
         self.reader()
-            .unresolved_around(tile, footnotes)
+            .unresolved_around(tile)
             .unwrap_or((tile..tile + 1, vec![]))
     }
 
