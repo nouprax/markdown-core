@@ -5994,3 +5994,142 @@ fn a_place_tells_the_partner_its_token_does() {
         assert!(seen > 0, "{source:?}");
     }
 }
+
+/// Fuzz seed 31030 (300 steps), shrunk: a tile after an edit that
+/// opens a processing instruction is one tile, before and after.
+#[test]
+fn seed_31030_keeps_a_tile_after_an_instruction() {
+    let far = words(900);
+    let init = format!("*x ^[n {far}www.ex.am d] e* [f\n");
+    let steps = [
+        FuzzStep::Lone(Edit::replace(3234, 3235, "%%comment%%")),
+        FuzzStep::Lone(Edit::replace(2616, 2618, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n")),
+        FuzzStep::Lone(Edit::replace(3115, 3116, "[t](u \"")),
+        FuzzStep::Dual(Edit::replace(1298, 1301, "@ex.am"), Edit::replace(3089, 3092, "```rust\n")),
+        FuzzStep::Lone(Edit::replace(3525, 3526, "http://")),
+        FuzzStep::Lone(Edit::replace(388, 393, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n")),
+        FuzzStep::Dual(Edit::replace(1789, 1792, "<![CDATA["), Edit::replace(4442, 4445, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Lone(Edit::replace(0, 317, "@[[Wik::~~~\n[embed.pn\"1. ~~box\ninnerabcd*hijklmnop$x==ex.amvwxyzABCDEFG| c1 | c2 |\n| - | - |\n🦀| v2 |\n]>ote]][id]labcdefghijklmnopqrstuvwxyzA@ex.amGHIJKLMNOPQ[x] UVWXYZ0123456789abcdefghijklout\nLMN```rust\nRSTUVWXYZ012http://56789👨\u{200d}👩\u{200d}👧\u{200d}[t](u \"b[ghi```\n\nAli\" ]]> ## ::: box\ninner\n:::\nd ~c}\n`][~")),
+        FuzzStep::Lone(Edit::replace(70, 75, "<?x")),
+
+    ];
+    check_trace(&init, &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// Fuzz seed 30360 (300 steps), shrunk: a line whose image opened on the
+/// line before reads alone once a blank line comes between them.
+#[test]
+fn seed_30360_reads_a_line_alone_after_a_blank_line_comes() {
+    let steps = [
+        FuzzStep::Lone(Edit::replace(0, 0, "mailto:")),
+        FuzzStep::Lone(Edit::replace(5, 6, "]{.c}")),
+        FuzzStep::Lone(Edit::replace(0, 0, "\\\\(")),
+        FuzzStep::Lone(Edit::replace(2, 4, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Dual(
+            Edit::replace(1, 3, "\n\n[id]: /url \"title\"\n\n"),
+            Edit::replace(10, 13, ":::box\ninner\n:::\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(
+            24,
+            28,
+            "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n",
+        )),
+        FuzzStep::Lone(Edit::replace(
+            51,
+            56,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+        )),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            0,
+            "]%@```r1. ![[embed][id]g]]am. ![[em[t](u \"pnTerm\n:   Def\n]]",
+        )),
+        FuzzStep::Lone(Edit::replace(12, 15, "\r\n")),
+        FuzzStep::Lone(Edit::replace(48, 48, "\n")),
+        FuzzStep::Lone(Edit::replace(11, 12, "---\n")),
+    ];
+    check_trace("", &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// Fuzz seed 30516 (300 steps), shrunk: a cut that raw text held, and
+/// holds no more, is in a topic that reads on past it.
+#[test]
+fn seed_30516_reads_as_it_is() {
+    let init = "word ".repeat(300);
+    let steps = [
+        FuzzStep::Lone(Edit::replace(788, 788, "@ex.am")),
+        FuzzStep::Lone(Edit::replace(1169, 1169, "?>")),
+        FuzzStep::Lone(Edit::replace(892, 896, "Term\n:   Def\n")),
+        FuzzStep::Dual(Edit::replace(44, 47, "👨\u{200d}👩\u{200d}👧\u{200d}👦"), Edit::replace(1022, 1025, "~~")),
+        FuzzStep::Lone(Edit::replace(311, 314, "\\\\[x\\\\]")),
+        FuzzStep::Dual(Edit::replace(90, 93, "%%comment%%"), Edit::replace(1008, 1011, "'")),
+        FuzzStep::Lone(Edit::replace(785, 786, "[[Wiki|Alias]]")),
+        FuzzStep::Lone(Edit::replace(1179, 1182, "1,2,3,\"k\":4,")),
+        FuzzStep::Lone(Edit::replace(242, 243, "$x+1$")),
+        FuzzStep::Lone(Edit::replace(1377, 1377, "猫")),
+        FuzzStep::Dual(Edit::replace(292, 295, "```\n\n"), Edit::replace(1401, 1404, "%%comment%%")),
+        FuzzStep::Lone(Edit::replace(568, 570, "#id#\n")),
+        FuzzStep::Lone(Edit::replace(1080, 1085, "\n\n[^fn]: note text\n\n")),
+        FuzzStep::Dual(Edit::replace(11, 18, "["), Edit::replace(34, 34, "\n\n[^fn]: note text\n\n")),
+        FuzzStep::Lone(Edit::replace(5, 8, "\n\n[^fn]: note text\n\n")),
+        FuzzStep::Lone(Edit::replace(46, 50, "mailto:")),
+        FuzzStep::Dual(Edit::replace(42, 43, "<?x"), Edit::replace(92, 92, "~")),
+        FuzzStep::Lone(Edit::replace(0, 107, "@\" am > `%%commen[t](u|:-|-:|:-:|-|-|\n\"t%%@a> [id] <![[em<?xed🦀.pn\\\\[x\\mailto: @b; $x+[x] $u ][id==```\n-->~")),
+        FuzzStep::Lone(Edit::replace(50, 50, "猫")),
+        FuzzStep::Lone(Edit::replace(0, 32, "```\n## Head {#id}\n\n")),
+        FuzzStep::Dual(Edit::replace(7, 7, "^["), Edit::replace(26, 29, "<![CDATA[")),
+        FuzzStep::Lone(Edit::replace(22, 26, "{.cls # anchor}")),
+        FuzzStep::Lone(Edit::replace(4, 9, "@ex.am")),
+        FuzzStep::Dual(Edit::replace(7, 10, "]"), Edit::replace(49, 50, "## Head {#id}\n")),
+        FuzzStep::Dual(Edit::replace(14, 17, "'"), Edit::replace(67, 67, "?>")),
+        FuzzStep::Lone(Edit::replace(3, 6, "1,2,3,\"k\":4,")),
+        FuzzStep::Dual(Edit::replace(13, 16, "](u)"), Edit::replace(47, 50, "++")),
+        FuzzStep::Lone(Edit::replace(22, 27, " www.ex.am ")),
+        FuzzStep::Lone(Edit::replace(22, 27, " ")),
+        FuzzStep::Lone(Edit::replace(38, 39, "|20x30]")),
+        FuzzStep::Lone(Edit::replace(73, 74, "[x] ")),
+        FuzzStep::Lone(Edit::replace(58, 60, "```\n\n")),
+        FuzzStep::Lone(Edit::replace(1, 1, "[[Wiki|Alias]]")),
+        FuzzStep::Dual(Edit::replace(45, 47, "[x] "), Edit::replace(85, 88, "===")),
+        FuzzStep::Lone(Edit::replace(30, 30, "![[embed.png]]")),
+        FuzzStep::Dual(Edit::replace(36, 39, "-->"), Edit::replace(86, 89, "|:-|-:|:-:|-|-|\n")),
+        FuzzStep::Lone(Edit::replace(68, 71, "👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+        FuzzStep::Lone(Edit::replace(18, 19, "$$\na=b\n$$\n")),
+        FuzzStep::Lone(Edit::replace(9, 9, "]")),
+        FuzzStep::Dual(Edit::replace(57, 59, "[x] "), Edit::replace(145, 148, "\\\\[x\\\\]")),
+        FuzzStep::Lone(Edit::replace(10, 15, "- ")),
+        FuzzStep::Lone(Edit::replace(59, 64, "::: box\ninner\n:::\n")),
+        FuzzStep::SwitchProfile(1),
+        FuzzStep::Lone(Edit::replace(22, 26, "`")),
+        FuzzStep::Lone(Edit::replace(44, 48, "> ```\n")),
+
+    ];
+    check_trace(&init, &steps, true).unwrap_or_else(|(step, what)| panic!("step {step}: {what}"));
+}
+
+/// The least traces of seeds 30360 and 30516: a line that a bracket on
+/// the line before told of it is read again once a blank line parts
+/// them, and a topic that a code span held, and holds no more, reads on
+/// past the cut in it.
+#[test]
+fn least_traces_of_seeds_30360_and_30516() {
+    let cases: [(&str, Vec<FuzzStep>); 2] = [
+        (
+            "a[\n]\n\n: x\n|",
+            vec![FuzzStep::Lone(Edit::replace(1, 2, "\n\n"))],
+        ),
+        (
+            "``2[x] s #👨👩``",
+            vec![
+                FuzzStep::SwitchProfile(1),
+                FuzzStep::Lone(Edit::replace(2, 2, "`")),
+            ],
+        ),
+    ];
+    for (source, steps) in &cases {
+        for short in [false, true] {
+            check_trace(source, steps, short)
+                .unwrap_or_else(|(step, what)| panic!("{source:?} step {step}: {what}"));
+        }
+    }
+}

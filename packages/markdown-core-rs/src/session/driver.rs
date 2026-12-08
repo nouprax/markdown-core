@@ -1952,39 +1952,22 @@ fn replace_tiles(
                 }
             }
 
-            // A tile that is read where one was keeps its owner: one that
-            // starts where a tile did is paired with it, the tiles between
-            // those are paired in order, and what is left over on one side
-            // is removed or inserted.
-            let mut pairs: Vec<Option<usize>> = vec![None; stretch.news.len()];
-            let mut old_at = 0;
-            for (pair, (t_start, _)) in pairs.iter_mut().zip(&stretch.news) {
-                let moved = |at: usize| pos_map.start_now(went[at].0);
-                while old_at < went.len() && moved(old_at) < *t_start {
-                    old_at += 1;
-                }
-                if old_at < went.len() && moved(old_at) == *t_start {
-                    *pair = Some(old_at);
-                    old_at += 1;
-                }
-            }
-            let mut old_at = 0;
-            for new_at in 0..pairs.len() {
-                if let Some(at) = pairs[new_at] {
-                    old_at = at + 1;
-                    continue;
-                }
-                let end = pairs[new_at..]
+            let pairs = pair_in_place(
+                &went
                     .iter()
-                    .flatten()
-                    .next()
-                    .copied()
-                    .unwrap_or(went.len());
-                if old_at < end {
-                    pairs[new_at] = Some(old_at);
-                    old_at += 1;
-                }
-            }
+                    .map(|(start, rec)| {
+                        Bounds::new(
+                            pos_map.start_now(*start),
+                            pos_map.old_to_new(start + rec.tile_bytes, Side::Left),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                &stretch
+                    .news
+                    .iter()
+                    .map(|(start, raw)| Bounds::new(*start, start + raw.tile_bytes))
+                    .collect::<Vec<_>>(),
+            );
             let mut paired = vec![false; went.len()];
             let mut kept_hosts = BTreeSet::new();
             let mut held_tiles = Vec::with_capacity(stretch.news.len());
@@ -2032,8 +2015,10 @@ fn replace_tiles(
                                 fp.start,
                                 rh.in_table_cell,
                             ))
-                            .filter(|(_, _, pieces, was)| {
-                                *pieces == rh.rel_pieces.as_slice() && *was == cut
+                            .filter(|(_, data, pieces, was)| {
+                                *pieces == rh.rel_pieces.as_slice()
+                                    && *was == cut
+                                    && Told::around(data).is_none()
                             })
                             .map(|(hid, data, _, _)| (hid, data))
                     } else {
@@ -3951,6 +3936,61 @@ fn raise(
     rec.summed()
 }
 
+/// Which of the tiles `was` (where each is now that the edits moved it)
+/// each of the tiles `now` read in their place is, in order: a tile that
+/// is read where one was keeps its owner. One that starts where a tile
+/// did is paired with it; between those, one that ends where a tile did
+/// (a tile that the bytes before it were taken from, or given to); the
+/// tiles between those are paired in order, and what is left over on one
+/// side is removed or inserted.
+fn pair_in_place(was: &[Bounds], now: &[Bounds]) -> Vec<Option<usize>> {
+    // For each tile of `now`, the tile of `was` that the next one paired
+    // is paired with: what is before it is all it may pair with.
+    let bars = |pairs: &[Option<usize>]| {
+        let mut bars = vec![was.len(); pairs.len()];
+        let mut bar = was.len();
+        for (at, pair) in pairs.iter().enumerate().rev() {
+            bar = pair.unwrap_or(bar);
+            bars[at] = bar;
+        }
+        bars
+    };
+    let mut pairs: Vec<Option<usize>> = vec![None; now.len()];
+    // Pair each tile with the first of `was` whose `side` meets its own,
+    // in order. Both are in order, so each walk is `O(was + now)`.
+    let meet = |pairs: &mut Vec<Option<usize>>, side: fn(&Bounds) -> usize| {
+        let bars = bars(pairs);
+        let (mut old, mut look) = (0, 0);
+        for (new, bounds) in now.iter().enumerate() {
+            if let Some(at) = pairs[new] {
+                old = at + 1;
+                continue;
+            }
+            look = look.max(old);
+            while look < bars[new] && side(&was[look]) < side(bounds) {
+                look += 1;
+            }
+            if look < bars[new] && side(&was[look]) == side(bounds) {
+                pairs[new] = Some(look);
+                old = look + 1;
+            }
+        }
+    };
+    meet(&mut pairs, |bounds| bounds.start);
+    meet(&mut pairs, |bounds| bounds.end);
+    let bars = bars(&pairs);
+    let mut old = 0;
+    for new in 0..pairs.len() {
+        if let Some(at) = pairs[new] {
+            old = at + 1;
+        } else if old < bars[new] {
+            pairs[new] = Some(old);
+            old += 1;
+        }
+    }
+    pairs
+}
+
 /// Lay `laid` in `state` where the tiles from `first` to before those
 /// that `rest` keeps were, with the tiles that `rest` read after them:
 /// each of those is a tile of an owner of its own. The tiles `went` were
@@ -3989,38 +4029,17 @@ fn mend(
             left.push((*from, rec));
         }
     }
-    // A tile that is read where one was keeps its owner: one that starts
-    // where a tile did is paired with it, the tiles between those are
-    // paired in order, and what is left over on one side is removed or
-    // inserted.
-    let mut pairs: Vec<Option<usize>> = vec![None; rest.raws.len()];
-    let mut old = 0;
-    for (pair, (at, _)) in pairs.iter_mut().zip(&rest.raws) {
-        while old < left.len() && left[old].0 < *at {
-            old += 1;
-        }
-        if old < left.len() && left[old].0 == *at {
-            *pair = Some(old);
-            old += 1;
-        }
-    }
-    let mut old = 0;
-    for new in 0..pairs.len() {
-        if let Some(at) = pairs[new] {
-            old = at + 1;
-            continue;
-        }
-        let end = pairs[new..]
+    let pairs = pair_in_place(
+        &left
             .iter()
-            .flatten()
-            .next()
-            .copied()
-            .unwrap_or(left.len());
-        if old < end {
-            pairs[new] = Some(old);
-            old += 1;
-        }
-    }
+            .map(|(start, rec)| Bounds::new(*start, start + rec.tile_bytes))
+            .collect::<Vec<_>>(),
+        &rest
+            .raws
+            .iter()
+            .map(|(start, raw)| Bounds::new(*start, start + raw.tile_bytes))
+            .collect::<Vec<_>>(),
+    );
     let mut owners: Vec<(OwnerId, OrderKey)> = Vec::with_capacity(pairs.len());
     for (((at, raw), order), pair) in rest.raws.iter().zip(orders).zip(&pairs) {
         let now = Bounds::new(*at, at + raw.tile_bytes);
@@ -8249,6 +8268,19 @@ impl<'a> Told<'a> {
         }
     }
 
+    /// Whether it tells nothing of the brackets around the text. A host
+    /// that was told of them is read again where its tile is read again:
+    /// the lines around it that told it may be no more, and no line tells
+    /// a host that no bracket ties to it.
+    fn is_none(&self) -> bool {
+        self.far.is_empty()
+            && self.lead.is_empty()
+            && self.fates.is_empty()
+            && self.tailed.is_none()
+            && self.floor.is_none()
+            && !self.linked
+    }
+
     /// What the host that read `data` was told of the brackets around
     /// it, and nothing else: what scans, and how the runs pair, is told
     /// by the text as it is read then.
@@ -8765,11 +8797,13 @@ fn compile_block_record(
             .iter()
             .filter(|host| hosted(node, host))
             .fold(SpanEnds::default(), |ends, host| ends.with(host.data.ends));
+        // What reads on at the end of a line is told too: it ties no line
+        // (no sort of ties holds it), but a line that raw text held, and
+        // holds no more, is settled by it ([`flip`]).
         *ends = own;
         if let Some(lines) = united {
             ends.shows |= lines.shows;
         }
-        ends.offers &= !SpanEnds::MORE;
         // Attributes that end the line of a heading are text where a
         // token of its text ends in them: what scans, or waits, at the
         // end of lines before them is asked of them with the text of
