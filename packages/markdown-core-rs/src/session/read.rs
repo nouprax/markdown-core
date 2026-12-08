@@ -1548,7 +1548,9 @@ pub(crate) fn definable(text: &str, footnotes: bool) -> bool {
             Some(false) => Some(false),
         };
         escaped = !escaped && c == '\\';
-        blank &= c.is_whitespace();
+        // Spaces, tabs and line endings alone are blank, as the parser
+        // reads a label (`parts::label`).
+        blank &= matches!(c, ' ' | '\t' | '\n' | '\r');
         count += 1;
         if count > LINK_REFERENCE_SIZE_MAX {
             return false;
