@@ -825,7 +825,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
     Apart {
         causes,
         wide,
-        shells: (!own).then(|| (before.shells, after.shells)),
+        shells: (!own).then_some((before.shells, after.shells)),
     }
 }
 
@@ -837,8 +837,11 @@ struct Apart {
     wide: bool,
     /// Where pieces of the tile are another: the blocks cut in pieces
     /// before and now, each with where it is.
-    shells: Option<(Vec<(Bounds, Node)>, Vec<(Bounds, Node)>)>,
+    shells: Option<(Shells, Shells)>,
 }
+
+/// The blocks cut in pieces of one side, each with where it is.
+type Shells = Vec<(Bounds, Node)>;
 
 /// A tile that a sweep walked: where it is, whose it is, and the tile of
 /// the other side that has its pieces, with where that is.

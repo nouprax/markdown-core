@@ -324,12 +324,50 @@ impl Node {
             citation.end = note_end(byte, citation.start, base + theirs.span.end);
             note.span.end = base + other.span.end;
         }
-        self.seal(tail);
+        // The citations were taken one by one (`fuse_cites`).
+        self.seal_fields(tail);
     }
 
     /// Take the fields that the end of this node of a text tells, of
-    /// `tail`, which ends as it does.
+    /// `tail`, which ends as it does: and of a group of citations, those
+    /// that its first citation tells the citation that the text before it
+    /// goes on in.
     pub(crate) fn seal(&mut self, tail: &Node) {
+        self.seal_fields(tail);
+        if let (Kind::Cite { citations }, Kind::Cite { citations: theirs }) =
+            (&mut self.kind, &tail.kind)
+        {
+            if let (Some(last), Some(first)) = (citations.last_mut(), theirs.first()) {
+                seal_citation(last, first);
+            }
+        }
+    }
+
+    /// Read the citations of this group as those of a bracket: no key in
+    /// it is an author in the text.
+    pub(crate) fn in_group(&mut self) {
+        let Kind::Cite { citations } = &mut self.kind else {
+            return;
+        };
+        for citation in citations {
+            if let Kind::Citation {
+                referent:
+                    Referent::Bib {
+                        key,
+                        mode: mode @ Mode::AuthorInText,
+                    },
+                ..
+            } = &mut citation.kind
+            {
+                if !key.is_empty() {
+                    *mode = Mode::Normal;
+                }
+            }
+        }
+    }
+
+    /// [`Node::seal`] but for the citations of a group.
+    fn seal_fields(&mut self, tail: &Node) {
         self.anchor.clone_from(&tail.anchor);
         self.attributes = tail.attributes.clone();
         match (&mut self.kind, &tail.kind) {
@@ -367,8 +405,21 @@ impl Node {
     }
 
     /// This node of a text with its fields and none of the nodes it
-    /// holds, at `span`: none of a node that holds no nodes.
+    /// holds, at `span`: none of a node that holds no nodes. The citation
+    /// of a group that it keeps is the one that the text after the node
+    /// starts goes on in, its last.
     pub(crate) fn shell(&self, span: Bounds) -> Option<Node> {
+        self.shell_of(span, false)
+    }
+
+    /// [`Node::shell`] of a node that the text before it is in: the
+    /// citation of a group that it keeps is the one that the text before
+    /// it ends in, its first.
+    pub(crate) fn tail_shell(&self, span: Bounds) -> Option<Node> {
+        self.shell_of(span, true)
+    }
+
+    fn shell_of(&self, span: Bounds, first: bool) -> Option<Node> {
         let kind = match &self.kind {
             Kind::Emphasis { .. } => Kind::Emphasis { content: vec![] },
             Kind::Strong { .. } => Kind::Strong { content: vec![] },
@@ -395,8 +446,13 @@ impl Node {
                 content: vec![],
             },
             Kind::Cite { citations } if self.note().is_none() => {
-                // The citation that the text after goes on in.
-                let Kind::Citation { referent, .. } = &citations.last()?.kind else {
+                // The citation that the text goes on in.
+                let citation = if first {
+                    citations.first()
+                } else {
+                    citations.last()
+                };
+                let Kind::Citation { referent, .. } = &citation?.kind else {
                     return None;
                 };
                 let referent = match referent {
@@ -873,5 +929,42 @@ pub(crate) fn note_end(byte: impl Fn(usize) -> Option<u8>, start: usize, end: us
         at
     } else {
         end
+    }
+}
+
+/// Take what the citation `first` that ends a group tells into `last`,
+/// the one of it that the text before goes on in, as the read of the
+/// whole group does (`fuse_cites`): the call of a footnote is its label
+/// whole, and a citation with no key so far has the key that ends it, no
+/// author in the text where the group goes on.
+fn seal_citation(last: &mut Node, first: &Node) {
+    let had = last.has_key();
+    match (&mut last.kind, &first.kind) {
+        (
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Label(label)),
+                ..
+            },
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Label(told)),
+                ..
+            },
+        ) => label.clone_from(told),
+        (
+            Kind::Citation { referent, .. },
+            Kind::Citation {
+                referent: Referent::Bib { key, mode },
+                ..
+            },
+        ) if !had && !key.is_empty() => {
+            *referent = Referent::Bib {
+                key: key.clone(),
+                mode: match mode {
+                    Mode::AuthorInText => Mode::Normal,
+                    other => *other,
+                },
+            };
+        }
+        _ => {}
     }
 }

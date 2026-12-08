@@ -2042,9 +2042,15 @@ impl<'a> Reader<'a> {
             else {
                 break;
             };
-            let Some((_, TileItem::Node(TileNode::Leaf { node, .. }))) = self.item(spot) else {
+            let Some((_, TileItem::Node(TileNode::Leaf { node, lines, .. }))) = self.item(spot)
+            else {
                 break;
             };
+            // A bracket of citations that goes on through the piece holds
+            // a key that it starts with as a citation of the group: no
+            // author in the text, as the read of the group tells
+            // (`fuse_cites`).
+            let floor = matches!(lines, LeafLines::Text { floor: true, .. });
             // The last nodes of the lines, each in the one before.
             let mut chain = vec![];
             let mut list = node.inner_lines();
@@ -2052,9 +2058,12 @@ impl<'a> Reader<'a> {
                 let Some(node) = list.and_then(|list| list.last()) else {
                     break;
                 };
-                let Some(shell) = node.shell(Bounds::new(start, start)) else {
+                let Some(mut shell) = node.shell(Bounds::new(start, start)) else {
                     break;
                 };
+                if floor && chain.is_empty() {
+                    shell.in_group();
+                }
                 chain.push(shell);
                 list = node.inner();
             }
@@ -2115,7 +2124,7 @@ impl<'a> Reader<'a> {
                 chain[start..end]
                     .iter()
                     .rev()
-                    .filter_map(|node| node.shell(Bounds::new(0, 0))),
+                    .filter_map(|node| node.tail_shell(Bounds::new(0, 0))),
             );
         }
         out

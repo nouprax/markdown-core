@@ -7,7 +7,7 @@
 //! - Stage 4: Deterministic local-edit bounds on `1k`/`10k`/`100k` short paragraphs,
 //!   Spec §7.2.G fault-switch failure proofs, and seeded random edit traces with shrinker.
 
-use markdown_core::ast::{Bounds, Kind, Node};
+use markdown_core::ast::{Bounds, Kind, Node, Referent};
 use markdown_core::dump::dump;
 use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
@@ -3748,6 +3748,87 @@ fn a_piece_that_turns_raw_is_told_no_bracket() {
             });
         }
     }
+}
+
+/// The citations of a group that a part of its tile holds, read alone,
+/// have the fields that the group gives them where the tile is read
+/// whole: a stretch with no key has the key that ends it, a key that a
+/// bracket going on through a part starts with is no author in the text,
+/// and the call of a footnote has its label in each part. An edit of a key
+/// or a label lists each part that holds a citation of it.
+#[test]
+fn citations_read_in_parts_have_the_fields_of_their_group() {
+    let far = words(900);
+    let cases: Vec<Marked<'_>> = vec![
+        (
+            format!("[@a, {far}; @b, {far}; @c, {far}]\n"),
+            vec![1, far.len() + 7],
+            vec![],
+        ),
+        (
+            format!("[see {far}@first; @second]\n"),
+            vec![5 + far.len()],
+            vec![],
+        ),
+        (
+            format!("[a w2 {far} @k [3 {far} w` {far} w3]] c\n"),
+            vec![7 + far.len()],
+            vec![],
+        ),
+        (
+            format!("[^fn]: n\n\n{far} w[^\nfn] m {far}\n"),
+            vec![],
+            vec![],
+        ),
+    ];
+    for (source, _, _) in &cases {
+        let snapshot = Session::open(source, DialectProfile::core())
+            .expect("open")
+            .snapshot();
+        for tile in 0..snapshot.tile_count() {
+            let whole = snapshot.tile_nodes(tile).expect("a tile");
+            let mut at = whole.bounds.start;
+            while at < whole.bounds.end {
+                let part = snapshot
+                    .tile_nodes_in(tile, Bounds::new(at, at))
+                    .expect("a part");
+                let theirs = referents(&whole.nodes);
+                for (span, referent) in referents(&part.nodes) {
+                    let found = theirs
+                        .iter()
+                        .find(|(other, _)| other.start <= span.start && span.start <= other.end)
+                        .or_else(|| {
+                            theirs
+                                .iter()
+                                .rev()
+                                .find(|(other, _)| other.start <= span.start)
+                        });
+                    assert_eq!(
+                        found.map(|(_, referent)| referent),
+                        Some(&referent),
+                        "the citation at {span:?} of {:?} in {:.40}",
+                        part.bounds,
+                        source
+                    );
+                }
+                at = part.bounds.end;
+            }
+        }
+    }
+    check_marks(&cases);
+}
+
+/// The citations of the groups of `nodes`, with where each is.
+fn referents(nodes: &[Node]) -> Vec<(Bounds, Referent)> {
+    let mut out = vec![];
+    let mut left: Vec<&Node> = nodes.iter().rev().collect();
+    while let Some(node) = left.pop() {
+        if let Kind::Citation { referent, .. } = &node.kind {
+            out.push((node.span, referent.clone()));
+        }
+        left.extend(node.owned().into_iter().rev());
+    }
+    out
 }
 
 /// A section of citations that ends with the piece before its key
