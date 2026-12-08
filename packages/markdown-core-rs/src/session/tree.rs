@@ -668,24 +668,7 @@ impl TileRecord {
     /// holds of the node of that raw text, from the start of the piece.
     pub(crate) fn veil(&self, opener: &TileRecord, base: usize, text: &TextStore) -> Option<Node> {
         let (_, lines) = self.veiled()?;
-        let mode = opener.raw_tail()?;
-        // The node of the raw text: the last of the text of `opener`, in
-        // each node that the text leaves open.
-        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = opener.rel_items.last() else {
-            return None;
-        };
-        let mut shell = match &node.kind {
-            Kind::Paragraph { content }
-            | Kind::Heading { content, .. }
-            | Kind::TableCell { content } => content.last()?,
-            _ => return None,
-        };
-        while !matches!(
-            shell.kind,
-            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
-        ) {
-            shell = shell.inner()?.last()?;
-        }
+        let (mode, shell) = opener.raw_shell()?;
         let parts: Vec<(Bounds, Option<String>)> = self
             .hosts
             .iter()
@@ -715,6 +698,52 @@ impl TileRecord {
                 .map_or(lines.span.end, |(bounds, _)| bounds.end),
         );
         Some(Node::new(kind, span))
+    }
+
+    /// The raw text that the text of the piece ends in, where it does,
+    /// and the node of it: the last of the text, in each node that the
+    /// text leaves open.
+    fn raw_shell(&self) -> Option<(LexMode, &Node)> {
+        let mode = self.raw_tail()?;
+        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = self.rel_items.last() else {
+            return None;
+        };
+        let mut shell = match &node.kind {
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content } => content.last()?,
+            _ => return None,
+        };
+        while !matches!(
+            shell.kind,
+            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
+        ) {
+            shell = shell.inner()?.last()?;
+        }
+        Some((mode, shell))
+    }
+
+    /// What the pieces that the raw text the piece ends in holds read of
+    /// it ([`TileRecord::veil`]): its sort, and the mode of a formula.
+    pub(crate) fn raw_sort(&self) -> Option<(LexMode, Kind)> {
+        let (mode, shell) = self.raw_shell()?;
+        let kind = match &shell.kind {
+            Kind::Code { .. } => Kind::Code {
+                literal: String::new(),
+            },
+            Kind::Comment { .. } => Kind::Comment {
+                literal: String::new(),
+            },
+            Kind::Html { .. } => Kind::Html {
+                literal: String::new(),
+            },
+            Kind::Formula { mode, .. } => Kind::Formula {
+                mode: *mode,
+                literal: String::new(),
+            },
+            _ => return None,
+        };
+        Some((mode, kind))
     }
 
     /// What the text of the piece ends in, where that is raw text.
@@ -2799,6 +2828,9 @@ impl Mark {
 fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     let mut mark = Mark(0xCBF2_9CE4_8422_2325);
     mark.size(rec.tile_bytes);
+    // The column that a piece of a row starts in is of the cells before
+    // it, and each cell of the piece tells it.
+    mark.size(rec.entry_state.cells());
     for (index, item) in rec.rel_items.iter().enumerate() {
         match item {
             TileItem::Node(TileNode::Leaf { node, .. }) if veiled == Some(index) => {

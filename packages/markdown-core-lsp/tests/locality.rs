@@ -16,9 +16,6 @@ const MOST: usize = 4 * 1024;
 /// (`docs/architecture/language-server.md` §6): typing there lists more
 /// than a part, so the server reads more.
 const GAPS: &[(&str, &str)] = &[
-    // G7: the head row of a table is the opener of the table: an edit in it
-    // lists the whole row.
-    ("wide-table", "G7"),
     // G8: the info string is a field of the code block that every line of
     // it shows: an edit in it lists each line.
     ("fenced-code", "G8"),

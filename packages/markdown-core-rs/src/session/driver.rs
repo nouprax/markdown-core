@@ -499,6 +499,19 @@ impl Part<'_> {
         self.span(self.pieces.start + start..self.pieces.start + end)
     }
 
+    /// The pieces of the tile that hold bytes of `bounds`, which are in
+    /// it: from the first to the last.
+    fn holding(&self, bounds: Bounds) -> Option<Bounds> {
+        let last = self.pieces.end.checked_sub(1)?;
+        let at = |offset: usize| {
+            let (piece, _, _) = self.tree.tile_at_byte(offset)?;
+            Some(piece.clamp(self.pieces.start, last))
+        };
+        let first = at(bounds.start)?;
+        let last = at(bounds.end.max(bounds.start + 1) - 1)?;
+        self.span(first..last + 1)
+    }
+
     /// The pieces of the tile, which is at `to`, that `bounds` meet or end
     /// at: from the first to the last.
     fn around(&self, bounds: Bounds, to: Bounds) -> Option<Bounds> {
@@ -530,6 +543,73 @@ fn hull(one: Option<Bounds>, other: Option<Bounds>) -> Option<Bounds> {
         )),
         (one, other) => one.or(other),
     }
+}
+
+/// The part of a tile that reads otherwise, from `part`, where it is at
+/// `to` and was at `from`, with each block cut in pieces (`after`, and
+/// `before` as it was) that holds a piece outside `part` and is not as it
+/// was. The bytes before `part` are as they were, from the start of the
+/// tile, and those after it from its end. A piece outside `part` reads
+/// the fields of the blocks that hold it and where those that start or
+/// end in it do: so a block that holds such a piece reads as it did where
+/// the block on the other side has its fields and has each end that is
+/// outside `part` where it was. An end that is in `part` is in no piece
+/// outside it, so where it is tells none of them.
+fn shelled(
+    mut part: Bounds,
+    (from, before): (Bounds, &[(Bounds, Node)]),
+    (to, after): (Bounds, &[(Bounds, Node)]),
+) -> Bounds {
+    let old = Bounds::new(
+        from.start + (part.start - to.start),
+        from.end - (to.end - part.end),
+    );
+    let new = part;
+    // Where a byte of one side is on the other, or none in its part.
+    let across = |pos: usize, (here, edited, there): (Bounds, Bounds, Bounds)| -> Option<usize> {
+        if pos < edited.start {
+            Some(there.start + (pos - here.start))
+        } else if pos >= edited.end {
+            Some(there.end - (here.end - pos))
+        } else {
+            None
+        }
+    };
+    let ends = |span: Bounds, side| (across(span.start, side), across(span.end, side));
+    let widen = |list: &[(Bounds, Node)], others: &[(Bounds, Node)], sides, back| {
+        let mut out = vec![];
+        for (span, shell) in list {
+            let (start, end) = ends(*span, sides);
+            let kept = (start.is_none() && end.is_none())
+                || others.iter().any(|(other, node)| {
+                    // The other block, where it would be on this side.
+                    let (one, two) = ends(*other, back);
+                    node == shell
+                        && one.is_some() == start.is_some()
+                        && two.is_some() == end.is_some()
+                        && start.is_none_or(|start| start == other.start)
+                        && end.is_none_or(|end| end == other.end)
+                });
+            if !kept {
+                // Where the block is, on the side of `to`.
+                out.push(if sides.0 == to {
+                    *span
+                } else {
+                    Bounds::new(start.unwrap_or(new.start), end.unwrap_or(new.end))
+                });
+            }
+        }
+        out
+    };
+    let forth = (to, new, from);
+    let back = (from, old, to);
+    for span in widen(after, before, forth, back)
+        .into_iter()
+        .chain(widen(before, after, back, forth))
+    {
+        part = Bounds::new(part.start.min(span.start), part.end.max(span.end));
+    }
+    part
 }
 
 fn meets_or_abuts(one: Bounds, other: Bounds) -> bool {
@@ -582,10 +662,10 @@ fn unmapped(edits: &[CommittedEdit], at: usize) -> usize {
 /// A tile reads as its own record says ([`TileRecord::mark`]) in the
 /// containers around it ([`Reader::around`]): no node and no token is made
 /// to tell two tiles apart.
-fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool) {
+fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> Apart {
     let mut causes = Causes::default();
     let (Some((from, left)), Some((to, other))) = (old.record(was), new.record(now)) else {
-        return (causes, false);
+        return Apart::default();
     };
     let around = |half: &Half<'_>, tile: usize| {
         half.reader
@@ -593,7 +673,7 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
             .map(|pieces| half.reader.around(pieces))
     };
     let (Some(before), Some(after)) = (around(old, was), around(new, now)) else {
-        return (causes, false);
+        return Apart::default();
     };
     // Two tiles that are cut otherwise are told apart by what they read
     // as: the pieces are not of what a tile is. Those of them that are as
@@ -605,12 +685,19 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
             old.reader.reads_as(there, &new.reader, here)
         };
     let pairs = || before.heads.iter().zip(&after.heads);
-    // A head is another where it starts otherwise in the tile.
+    // A head is another where it starts otherwise in the tile. The head
+    // row of a table that is cut in pieces is the opener of the table,
+    // to the end of the row; but no piece of it reads where the row ends,
+    // so that is not of the table.
+    let cut_rows = left.pieces.len() > 1 && other.pieces.len() > 1;
     let opener = |head: &Head, base: usize| {
         head.shown.opener.map(|found| {
+            let row = cut_rows
+                && found.head_nodes == 1
+                && matches!(head.shown.shell.kind, Kind::Table { .. });
             (
                 found.bounds.start.saturating_sub(base),
-                found.bounds.end.saturating_sub(base),
+                (!row).then(|| found.bounds.end.saturating_sub(base)),
                 found.head_nodes,
             )
         })
@@ -661,24 +748,26 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
     };
     // A block that is cut in pieces has its fields in none of them: the
     // attributes that end a heading are of the node that the tile has.
-    // A block that is whole in the tile before and after is the one block
-    // where it starts at the one place of it and is of the one kind:
-    // whether its lines go on in another tile is told with the nodes.
-    let shelled = {
-        let mut others = after.shells.as_slice();
-        before.shells.iter().any(|(one, shell)| {
-            let at = one.saturating_sub(from.start);
-            let place = |(two, _): &&(usize, Node)| two.saturating_sub(to.start);
-            others = &others[others.iter().take_while(|each| place(each) < at).count()..];
-            others
-                .iter()
-                .take_while(|each| place(each) == at)
-                .find(|(_, other)| {
-                    core::mem::discriminant(&other.kind) == core::mem::discriminant(&shell.kind)
-                })
-                .is_some_and(|(_, other)| shell != other)
-        })
+    // Where no piece of the tile is another, each such block is where it
+    // was, with the fields it had. Else the blocks that the pieces which
+    // are another meet are told by where the tile reads otherwise
+    // ([`Finder::pair`]).
+    let placed = |(bounds, shell): &(Bounds, Node), base: usize| {
+        (
+            bounds.start.saturating_sub(base),
+            bounds.end.saturating_sub(base),
+            shell.clone(),
+        )
     };
+    // Which blocks are cut in pieces is of how the tile is cut: where it
+    // is cut otherwise, the pieces that are another read as they did.
+    let shelled = cut
+        && own
+        && !before
+            .shells
+            .iter()
+            .map(|each| placed(each, from.start))
+            .eq(after.shells.iter().map(|each| placed(each, to.start)));
     if !own
         || !shape
         || !extents
@@ -733,7 +822,22 @@ fn told(old: &Half<'_>, was: usize, new: &Half<'_>, now: usize) -> (Causes, bool
         || shelled
         || ends(&before, from) != ends(&after, to)
         || (cut && own && nodes(&before, from.start) != nodes(&after, to.start));
-    (causes, wide)
+    Apart {
+        causes,
+        wide,
+        shells: (!own).then(|| (before.shells, after.shells)),
+    }
+}
+
+/// What tells two tiles apart ([`told`]).
+#[derive(Default)]
+struct Apart {
+    causes: Causes,
+    /// Whether the whole tile reads otherwise.
+    wide: bool,
+    /// Where pieces of the tile are another: the blocks cut in pieces
+    /// before and now, each with where it is.
+    shells: Option<(Vec<(Bounds, Node)>, Vec<(Bounds, Node)>)>,
 }
 
 /// A tile that a sweep walked: where it is, whose it is, and the tile of
@@ -859,7 +963,11 @@ impl Finder<'_> {
         else {
             return;
         };
-        let (mut causes, wide) = told(&self.old, was, &self.new, now);
+        let Apart {
+            mut causes,
+            wide,
+            shells,
+        } = told(&self.old, was, &self.new, now);
         if touched(self.edits, Some(from), Some(to)) {
             causes = causes.with(Cause::Text);
         }
@@ -883,7 +991,15 @@ impl Finder<'_> {
                 }
             }
             let part = hull(part, self.probed(&rec)).unwrap_or(to);
-            self.beside(was, from, now, to, part)
+            let part = match shells {
+                // A block is where its node is, and the part is of pieces.
+                Some((before, after)) => {
+                    let part = shelled(part, (from, &before), (to, &after));
+                    rec.holding(part).unwrap_or(to)
+                }
+                None => part,
+            };
+            self.spread(&left, &rec, part).unwrap_or(to)
         };
         self.list(TileDelta {
             owner: rec.owner(),
@@ -894,34 +1010,109 @@ impl Finder<'_> {
         });
     }
 
-    /// The part of tile `now` (at `to`, and at `from` as tile `was`
-    /// before) that reads otherwise, from `part`, which holds what the
-    /// edits met: with each part beside it that reads otherwise too. A
-    /// part has a copy of what it is of: the kind of a block that is cut
-    /// in parts, the column of the first cell of a row, the fields of a
-    /// citation. Where one of those is another, each part with a copy
-    /// reads otherwise, up to the first part on each side that reads as
-    /// it did.
-    fn beside(&self, was: usize, from: Bounds, now: usize, to: Bounds, mut part: Bounds) -> Bounds {
+    /// The part of a tile (`now`, which was `was`) that reads otherwise,
+    /// from `part`, with the pieces before and after it that read nodes
+    /// of the text which are open across its ends, where what they read
+    /// of those is another, and the pieces after it in raw text that it
+    /// opens, where that is of another sort. A piece reads the fields of
+    /// the nodes open where it starts of the pieces that opened them
+    /// ([`Reader::heads`]), and those of the nodes open where it ends of
+    /// the pieces that end them ([`Reader::tails`]): the summaries of the
+    /// pieces find each (`O(log B)`), and no node is made of a piece that
+    /// is not one of those that tell.
+    fn spread(&self, was: &Part<'_>, now: &Part<'_>, part: Bounds) -> Option<Bounds> {
         let (old, new) = (&self.old.reader, &self.new.reader);
-        while part.end < to.end {
-            let back = from.end - (to.end - part.end);
-            match new.part_alike(now, part.end, old, was, back) {
-                Some((_, true)) => break,
-                Some((next, false)) if next.end > part.end => part.end = next.end,
-                _ => return to,
+        let tree = &self.new.state.tree;
+        let tile = now.pieces.clone();
+        let (start, _) = tree.tile_at(tile.start)?;
+        let (mut first, _, _) = tree.tile_at_byte(part.start.max(start))?;
+        let (last, _, _) = tree.tile_at_byte(part.end.max(part.start + 1) - 1)?;
+        let mut last = (last + 1).min(tile.end);
+        first = first.clamp(tile.start, last - 1);
+        let back = |piece: usize, end: bool| {
+            if end {
+                was.pieces.end - (tile.end - piece)
+            } else {
+                was.pieces.start + (piece - tile.start)
             }
-        }
-        while part.start > to.start {
-            let at = part.start - 1;
-            let back = from.start + (at - to.start);
-            match new.part_alike(now, at, old, was, back) {
-                Some((_, true)) => break,
-                Some((next, false)) if next.start < part.start => part.start = next.start,
-                _ => return to,
+        };
+        // Which piece opens or ends a node that reads otherwise: the
+        // stretch of a citation where the fields of the group are as they
+        // were, and else the node.
+        let stretch = |one: Option<&Node>, two: Option<&Node>| {
+            matches!(
+                (one.map(|node| &node.kind), two.map(|node| &node.kind)),
+                (Some(Kind::Cite { .. }), Some(Kind::Cite { .. }))
+            ) && one.map(|node| (&node.anchor, &node.attributes))
+                == two.map(|node| (&node.anchor, &node.attributes))
+        };
+        while first > tile.start {
+            let enter = tree
+                .before::<Spans>(first)
+                .map_or(0, |(sum, _, _)| sum.spans.opens) as usize;
+            if enter == 0 {
+                break;
             }
+            let (ones, twos) = (
+                old.tails(back(first, false), enter),
+                new.tails(first, enter),
+            );
+            let mut to = first;
+            for level in 0..enter {
+                let (one, two) = (ones.get(level), twos.get(level));
+                if one == two {
+                    continue;
+                }
+                let found = if stretch(one, two) {
+                    new.span_opener(first, level)
+                } else {
+                    new.opener(first, level)
+                };
+                to = to.min(found.map_or(tile.start, |(piece, _)| piece.max(tile.start)));
+            }
+            if to == first {
+                break;
+            }
+            first = to;
         }
-        part
+        while last < tile.end {
+            let Some((sum, raw, _)) = tree.before::<Spans>(last) else {
+                break;
+            };
+            let exit = sum.spans.opens as usize;
+            let mut to = last;
+            if exit > 0 {
+                let (ones, twos) = (old.heads(back(last, true), 0), new.heads(last, 0));
+                for rank in 0..exit {
+                    let (one, two) = (ones.get(rank), twos.get(rank));
+                    if one == two {
+                        continue;
+                    }
+                    let level = exit - 1 - rank;
+                    let found = if stretch(one, two) {
+                        new.span_closer(last - 1, level)
+                    } else {
+                        new.closer(last - 1, level)
+                    };
+                    to = to.max(found.map_or(tile.end, |(piece, _)| (piece + 1).min(tile.end)));
+                }
+            }
+            if raw {
+                let sort = |reader: &Reader<'_>, piece: usize| {
+                    let opener = reader.raw_opener(piece)?;
+                    reader.tree.tile_at(opener)?.1.raw_sort()
+                };
+                if sort(old, back(last, true)) != sort(new, last) {
+                    let found = new.raw_closer(last - 1);
+                    to = to.max(found.map_or(tile.end, |piece| (piece + 1).min(tile.end)));
+                }
+            }
+            if to == last {
+                break;
+            }
+            last = to;
+        }
+        now.span(first..last)
     }
 
     /// The tiles of the other side that hold bytes of each of `tiles`,

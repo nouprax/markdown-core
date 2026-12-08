@@ -2126,6 +2126,35 @@ impl<'a> Reader<'a> {
     /// innermost first: and which of the nodes that the piece leaves open
     /// it is, the outermost first (`O(log B)` for each level).
     pub(crate) fn opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.open_in(piece, level, |stats| stats.paired)
+    }
+
+    /// The piece that closes the node of the text of a paragraph which
+    /// the piece `piece` leaves open, at `level` of those, the innermost
+    /// first: and which of the nodes that end in the piece it is, the
+    /// outermost first (`O(log B)` for each level).
+    pub(crate) fn closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.close_in(piece, level, |stats| stats.paired)
+    }
+
+    /// [`Reader::opener`] of a stretch of a node: a citation of a group
+    /// starts where the `;` before it is, and not where the group does.
+    pub(crate) fn span_opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.open_in(piece, level, |stats| stats.spans)
+    }
+
+    /// [`Reader::closer`] of a stretch of a node: a citation of a group
+    /// ends where the `;` after it is.
+    pub(crate) fn span_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.close_in(piece, level, |stats| stats.spans)
+    }
+
+    fn open_in(
+        &self,
+        piece: usize,
+        level: usize,
+        pick: fn(&Spans) -> Balance,
+    ) -> Option<(usize, usize)> {
         let from = Spot {
             tile: piece,
             item: 0,
@@ -2134,9 +2163,9 @@ impl<'a> Reader<'a> {
         loop {
             let run = self
                 .tree
-                .run_back(from, |stats: &Spans| (stats.paired.opens as usize) <= found);
+                .run_back(from, |stats: &Spans| (pick(stats).opens as usize) <= found);
             let (spot, own) = run.stop?;
-            let left = (own.paired.combine(run.stats.paired).opens as usize).checked_sub(found)?;
+            let left = (pick(&own).combine(pick(&run.stats)).opens as usize).checked_sub(found)?;
             if level < found + left {
                 return Some((spot.tile, left - 1 - (level - found)));
             }
@@ -2144,26 +2173,27 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The piece that closes the node of the text of a paragraph which
-    /// the piece `piece` leaves open, at `level` of those, the innermost
-    /// first: and which of the nodes that end in the piece it is, the
-    /// outermost first (`O(log B)` for each level).
-    pub(crate) fn closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+    fn close_in(
+        &self,
+        piece: usize,
+        level: usize,
+        pick: fn(&Spans) -> Balance,
+    ) -> Option<(usize, usize)> {
         let from = Spot {
             tile: piece + 1,
             item: 0,
         };
         let mut found = 0;
         loop {
-            let run = self.tree.run_ahead(from, |stats: &Spans| {
-                (stats.paired.closes as usize) <= found
-            });
+            let run = self
+                .tree
+                .run_ahead(from, |stats: &Spans| (pick(stats).closes as usize) <= found);
             let (spot, own) = run.stop?;
             // The piece ends first what the pieces before it opened.
-            let inner = own.paired.closes.min(run.stats.paired.opens) as usize;
-            let left = (run.stats.paired.combine(own.paired).closes as usize).checked_sub(found)?;
+            let inner = pick(&own).closes.min(pick(&run.stats).opens) as usize;
+            let left = (pick(&run.stats).combine(pick(&own)).closes as usize).checked_sub(found)?;
             if level < found + left {
-                let last = (own.paired.closes as usize).checked_sub(inner)?;
+                let last = (pick(&own).closes as usize).checked_sub(inner)?;
                 return last
                     .checked_sub(1 + level - found)
                     .map(|rank| (spot.tile, rank));
@@ -2497,9 +2527,9 @@ pub(crate) struct Around {
     /// where no block before it takes the identifier, and the lines of a
     /// paragraph are one where no line of it is in another tile.
     pub nodes: Vec<(usize, bool)>,
-    /// The fields of each such block, with where it starts: they are of
-    /// its last piece, and of the node that the tile has.
-    pub shells: Vec<(usize, Node)>,
+    /// The fields of each such block, with where it is: they are of its
+    /// last piece, and of the node that the tile has.
+    pub shells: Vec<(Bounds, Node)>,
 }
 
 /// Set where the opener of each of `heads`, which are a path, ends: at
@@ -2538,7 +2568,7 @@ struct PathSink {
     /// Innermost first.
     heads: Vec<Head>,
     names: Vec<(String, Bounds)>,
-    shells: Vec<(usize, Node)>,
+    shells: Vec<(Bounds, Node)>,
 }
 
 impl ScopeSink for PathSink {
@@ -2588,7 +2618,7 @@ impl ScopeSink for PathSink {
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
         if head.whole {
             out.push((head.bounds.start, false, true));
-            self.shells.push((head.bounds.start, head.shown.shell));
+            self.shells.push((head.bounds, head.shown.shell));
         } else {
             self.heads.push(head);
             out.append(&mut items);
@@ -2635,7 +2665,7 @@ impl Reader<'_> {
         } = sink;
         // A block is listed after the blocks that it holds: in the order
         // of the text, each is found by where it starts.
-        shells.sort_by_key(|(start, _)| *start);
+        shells.sort_by_key(|(bounds, _)| bounds.start);
         heads.reverse();
         let nodes: Vec<(usize, bool)> = content
             .into_iter()
