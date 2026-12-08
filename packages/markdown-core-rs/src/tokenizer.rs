@@ -1565,6 +1565,25 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// A construct is at a byte that tells where it ends: where that is
+    /// the end of a text that is cut in its line, what it is turns on the
+    /// text after. It reads on ([`SpanEnds::MORE`]), and the text after
+    /// is asked of it.
+    pub fn ends_here(&mut self) {
+        if self.current.is_none() {
+            self.reads_to(self.point.index);
+        }
+    }
+
+    /// A construct read the text up to `end` to tell what it is: where
+    /// that is the end of a text that is cut in its line, it reads on
+    /// ([`Tokenizer::ends_here`]).
+    pub fn reads_to(&mut self, end: usize) {
+        if self.seams.1 && end >= self.fed_end() {
+            self.ends.offers |= SpanEnds::MORE;
+        }
+    }
+
     /// The input ended where the construct that is tried could still
     /// form: the `State::Nok` to return for it.
     pub fn exhaust(&mut self) -> State {

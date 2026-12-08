@@ -8435,20 +8435,10 @@ fn run_inline_host(
             .filter(|_| whole)
             .unwrap_or_default(),
     };
-    // What ends where the tile was cut in the line, and is no plain text,
-    // could go on in the text after it: raw text does, and is told so.
     // A node that a run of the text after closes ends where the text
     // does, with no bytes: the text is what is before that.
     let halves = tok.halves;
     let written = tok.events.len() - halves.1;
-    if open
-        && lex.1 == LexMode::Text
-        && tok.events[..written]
-            .last()
-            .is_some_and(|event| event.name != Name::Data)
-    {
-        ends.offers |= SpanEnds::MORE;
-    }
     // What the bytes show, whatever they are read as, and what raw text
     // that they close none of holds of them: each piece but one that goes
     // on in its line starts a line.

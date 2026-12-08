@@ -128,6 +128,7 @@ fn marker_after(tokenizer: &mut Tokenizer) -> State {
         tokenizer.enter(Name::CitationKeyText);
         return State::Next(StateName::Citation(Step::Braced { depth: 0 }));
     }
+    tokenizer.ends_here();
     if key_width(tokenizer) == 0 {
         return State::Nok;
     }
@@ -205,6 +206,7 @@ fn joiner(tokenizer: &mut Tokenizer) -> State {
 ///          ^
 /// ```
 fn joiner_after(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.ends_here();
     if key_width(tokenizer) > 0 {
         State::Ok
     } else {
@@ -325,6 +327,9 @@ fn escaped(tokenizer: &Tokenizer) -> bool {
 ///         ^
 /// ```
 fn end(tokenizer: &mut Tokenizer) -> State {
+    // The key ends at the end of the text: where that is a cut, it goes
+    // on in the text after.
+    tokenizer.ends_here();
     tokenizer.exit(Name::CitationKeyText);
     tokenizer.exit(Name::CitationKey);
     State::Ok

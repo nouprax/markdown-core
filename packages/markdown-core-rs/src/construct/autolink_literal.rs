@@ -509,9 +509,7 @@ fn close(tokenizer: &mut Tokenizer, start: usize) -> State {
     tokenizer.mark = trail(bytes, start, end);
     // The extent ends where the text is cut in its line: it goes on in
     // the text after, and so may what it leaves as its trail.
-    if tokenizer.current.is_none() && tokenizer.seams.1 {
-        tokenizer.ends.offers |= SpanEnds::MORE;
-    }
+    tokenizer.ends_here();
     State::Ok
 }
 
