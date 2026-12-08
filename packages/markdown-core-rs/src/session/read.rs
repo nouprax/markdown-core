@@ -21,6 +21,7 @@ use crate::session::{SessionError, Unit};
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use core::ops::Range;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Borrowed, read-only access to the text of one snapshot, with every unit
 /// conversion (UTF-8 bytes, UTF-16 code units, lines).
@@ -1102,17 +1103,19 @@ impl Bare {
         out
     }
 
-    /// Whether `at`, which a link formed at, is in the text of `pair`,
-    /// and in no inline note of that text, which would wall it off: a
-    /// link holds no link.
-    fn holds(&self, pair: &BarePair, at: usize) -> bool {
+    /// Whether a link that formed at one of `formed` is in the text of
+    /// `pair`, and in no inline note of that text, which would wall it
+    /// off: a link holds no link. Only the links in the text are looked
+    /// at, the first that no note walls off ending the search.
+    fn walls(&self, pair: &BarePair, formed: &BTreeSet<usize>) -> bool {
         let inside =
             |bounds: Bounds| pair.open.end <= bounds.start && bounds.end <= pair.close.start;
-        inside(Bounds::new(at, at))
-            && !self
+        formed.range(pair.open.end..pair.close.start).any(|at| {
+            !self
                 .notes
                 .iter()
-                .any(|note| inside(*note) && note.start <= at && at < note.end)
+                .any(|note| inside(*note) && note.start <= *at && *at < note.end)
+        })
     }
 }
 
@@ -1244,36 +1247,40 @@ impl Reader<'_> {
         let within = Bounds::new(from, end + rec.tile_bytes);
         let pairs = bare.pairs();
         let senses = self.senses(&pairs, footnotes);
-        let mut labels: Vec<&str> = senses
-            .iter()
-            .flatten()
-            .map(|sense| sense.key.as_str())
-            .collect();
-        labels.sort_unstable();
-        labels.dedup();
+        // The pairs of each label, in the order of their `]`: a label is
+        // read over its own pairs alone.
+        let mut labels: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, sense) in senses.iter().enumerate() {
+            if let Some(sense) = sense {
+                labels.entry(sense.key.as_str()).or_default().push(index);
+            }
+        }
         let mut out = vec![];
-        for key in labels {
-            // The pairs that the label makes links of, the inner first.
-            let mut taken = vec![false; pairs.len()];
-            let mut formed: Vec<usize> = vec![];
-            for (index, pair) in pairs.iter().enumerate() {
-                let Some(sense) = senses[index].as_ref().filter(|sense| sense.key == key) else {
+        let mut taken = vec![false; pairs.len()];
+        for group in labels.values() {
+            // The pairs that the label makes links of, the inner first,
+            // by where each starts.
+            let mut formed: BTreeSet<usize> = BTreeSet::new();
+            let mut marked = vec![];
+            for index in group {
+                let (pair, Some(sense)) = (&pairs[*index], senses[*index].as_ref()) else {
                     continue;
                 };
-                if taken[index]
-                    || !pair.active
-                    || (!pair.embed && formed.iter().any(|at| bare.holds(pair, *at)))
-                {
+                if taken[*index] || !pair.active || (!pair.embed && bare.walls(pair, &formed)) {
                     continue;
                 }
-                formed.push(pair.open.start);
+                formed.insert(pair.open.start);
                 if let Some(next) = sense.next {
                     taken[next] = true;
+                    marked.push(next);
                     let whole = Bounds::new(pair.open.start, pairs[next].close.end);
                     if whole.start < within.end && within.start < whole.end {
                         out.push((whole, sense.label));
                     }
                 }
+            }
+            for next in marked {
+                taken[next] = false;
             }
         }
         out.sort_by_key(|(whole, _)| whole.start);
@@ -1313,9 +1320,17 @@ impl Reader<'_> {
                     .get(place)
                     .copied()
                     .filter(|next| pairs[*next].open.start == pair.close.end && pairs[*next].plain);
+                // A pair after it whose text is no label leaves it a
+                // shortcut one.
                 match next {
-                    Some(next) if pairs[next].open.end < pairs[next].close.start => {
+                    Some(next)
+                        if pairs[next].open.end < pairs[next].close.start
+                            && definable_label(self.text, inner(&pairs[next]), footnotes) =>
+                    {
                         read(inner(&pairs[next]), Some(next), false)
+                    }
+                    Some(next) if pairs[next].open.end < pairs[next].close.start => {
+                        read(inner(pair), None, true)
                     }
                     next => read(inner(pair), next, true),
                 }

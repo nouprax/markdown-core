@@ -5878,6 +5878,7 @@ fn unresolved_references_are_those_the_parser_reads() {
         format!("| a | b |\n| - | - |\n| {far} [x][y] | z | [p][q] |\n"),
         "# [a][b]\n\n[c][d\n\ne]\n".to_owned(),
         format!("[a][{}]\n", "x".repeat(1000)),
+        "[[a][ ]][a] [[b][ ]][c]\n".to_owned(),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {
