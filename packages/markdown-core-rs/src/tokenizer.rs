@@ -781,6 +781,7 @@ impl SpanEnds {
     pub const RAWS: u64 = (((1 << Self::TICKS) - 1) << 8)
         | Self::PERCENT
         | Self::DOLLARS
+        | Self::DOLLAR_CLOSE
         | Self::ROUND
         | Self::BRACKET
         | Self::CLOSE_COMMENT
@@ -796,6 +797,10 @@ impl SpanEnds {
     pub const DOLLARS: u64 = 1 << 34;
     pub const ROUND: u64 = 1 << 35;
     pub const BRACKET: u64 = 1 << 36;
+    /// What a `$` formula that the end of the text stopped scans for: a
+    /// `$` that closes one, not after whitespace, not before a digit, and
+    /// not the first of a pair, by the bytes right around it.
+    pub const DOLLAR_CLOSE: u64 = 1 << 42;
 
     /// What a title that `close` closes scans for.
     #[must_use]
@@ -894,7 +899,35 @@ impl SpanEnds {
                 _ => 0,
             };
         }
+        if shows & Self::DOLLAR != 0 && Self::closes_dollar(bytes) {
+            shows |= Self::DOLLAR_CLOSE;
+        }
         shows
+    }
+
+    /// Whether `bytes` hold a `$` that could close a `$` formula: the last
+    /// of a run of an odd count of them, with no whitespace right before
+    /// the run and no digit right after it. What is before the bytes is no
+    /// whitespace here, so that they tell each `$` that could close.
+    fn closes_dollar(bytes: &[u8]) -> bool {
+        let mut at = 0;
+        while let Some(found) = bytes[at..].iter().position(|byte| *byte == b'$') {
+            let start = at + found;
+            let end = start
+                + bytes[start..]
+                    .iter()
+                    .take_while(|byte| **byte == b'$')
+                    .count();
+            let white = start
+                .checked_sub(1)
+                .is_some_and(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
+            let number = bytes.get(end).is_some_and(u8::is_ascii_digit);
+            if (end - start) % 2 == 1 && !white && !number {
+                return true;
+            }
+            at = end;
+        }
+        false
     }
 
     /// What a construct that the end of the text stopped waits for, of
