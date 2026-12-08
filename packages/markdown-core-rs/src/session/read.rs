@@ -1059,14 +1059,16 @@ impl Reader<'_> {
 
 /// A pair of brackets of no construct ([`BareBracket`]), in the bytes of
 /// the document: its `[`, whether that is plain, its `]`, whether its `[`
-/// is that of an image, and whether the pair could be a link.
+/// is that of an image, and whether the pair could be a link or an image
+/// at all ([`BareRole::Open`]).
 #[derive(Clone, Copy)]
 struct BarePair {
     open: Bounds,
     plain: bool,
+    caret: bool,
     close: Bounds,
     embed: bool,
-    active: bool,
+    link: bool,
 }
 
 /// A run of tiles that brackets span, and the unresolved references of
@@ -1076,45 +1078,66 @@ type Run = (Range<usize>, Vec<UnresolvedReference>);
 /// The pairs of `brackets`, which are in order, the inner first: each in
 /// the order of its `]`, which is the order the parser tells them in. And
 /// the inline notes, from `^[` to `]`: one stack pairs the brackets of
-/// both, as they nest.
-fn bare_pairs(brackets: &[BareBracket]) -> (Vec<BarePair>, Vec<Bounds>) {
-    let (mut out, mut notes, mut open) = (vec![], vec![], vec![]);
+/// both, as they nest. And where the links that formed start. The brackets are those of a run whose brackets of
+/// no construct balance, which ends at `end`: a note may start before it,
+/// and its `]` is none then, or end after it, and it ends at `end` then.
+/// A note around a pair is no wall either way ([`Walls::block`]).
+fn bare_pairs(brackets: &[BareBracket], end: usize) -> (Vec<BarePair>, Vec<Bounds>, Vec<usize>) {
+    let (mut out, mut notes, mut open, mut links) = (vec![], vec![], vec![], vec![]);
     for bracket in brackets {
         match bracket.role {
             BareRole::Open { .. } | BareRole::NoteOpen => open.push(*bracket),
-            BareRole::Close { embed, active } => {
-                if let Some(BareBracket {
+            BareRole::Link => links.push(bracket.span.start),
+            BareRole::Close => {
+                if let Some(&BareBracket {
                     span,
-                    role: BareRole::Open { plain },
-                }) = open.pop()
+                    role:
+                        BareRole::Open {
+                            plain,
+                            embed,
+                            link,
+                            caret,
+                        },
+                }) = open.last()
                 {
+                    open.pop();
                     out.push(BarePair {
                         open: span,
                         plain,
+                        caret,
                         close: bracket.span,
                         embed,
-                        active,
+                        link,
                     });
                 }
             }
             BareRole::NoteClose => {
-                if let Some(BareBracket {
+                if let Some(&BareBracket {
                     span,
                     role: BareRole::NoteOpen,
-                }) = open.pop()
+                }) = open.last()
                 {
+                    open.pop();
                     notes.push(Bounds::new(span.start, bracket.span.end));
                 }
             }
         }
     }
-    (out, notes)
+    notes.extend(
+        open.into_iter()
+            .filter(|bracket| bracket.role == BareRole::NoteOpen)
+            .map(|bracket| Bounds::new(bracket.span.start, end)),
+    );
+    (out, notes, links)
 }
 
 /// What tells whether a link that formed in the text of a pair walls it
-/// off ([`Walls`]), over `pairs` and the inline notes `notes`.
-fn walls_of(pairs: &[BarePair], mut notes: Vec<Bounds>) -> Walls {
+/// off ([`Walls`]), over `pairs`, the inline notes `notes`, and the links
+/// that formed, which start at `links`: those are formed whatever is
+/// defined.
+fn walls_of(pairs: &[BarePair], mut notes: Vec<Bounds>, links: &[usize]) -> Walls {
     let mut starts: Vec<usize> = pairs.iter().map(|pair| pair.open.start).collect();
+    starts.extend(links);
     starts.sort_unstable();
     notes.sort_by_key(|note| (note.start, core::cmp::Reverse(note.end)));
     // The innermost note that holds each start: notes nest, so the open
@@ -1135,12 +1158,16 @@ fn walls_of(pairs: &[BarePair], mut notes: Vec<Bounds>) -> Walls {
         inner.push(open.last().copied());
     }
     let size = starts.len().next_power_of_two();
-    Walls {
+    let mut walls = Walls {
         starts,
         inner,
         size,
         least: vec![usize::MAX; 2 * size],
+    };
+    for at in links {
+        walls.set(*at, true);
     }
+    walls
 }
 
 /// The links that formed, by where each starts, and for each the start of
@@ -1302,14 +1329,14 @@ impl Reader<'_> {
         let mut pieces = self.pieces(tile)?;
         let mut tiles = tile..tile + 1;
         let mut sum: Bares = self.tree.sum_as(pieces.clone());
-        if sum.count == 0 {
+        if sum.unresolved == 0 {
             return Some((tiles, vec![]));
         }
         loop {
-            let piece = if sum.loose.closes > 0 {
-                self.tree.bare_before(pieces.start)
-            } else if sum.loose.opens > 0 {
-                self.tree.bare_after(pieces.end)
+            let piece = if sum.balance.closes > 0 {
+                self.tree.bare_back(pieces.start, sum.balance.closes)
+            } else if sum.balance.opens > 0 {
+                self.tree.bare_ahead(pieces.end, sum.balance.opens)
             } else {
                 None
             };
@@ -1322,10 +1349,12 @@ impl Reader<'_> {
             pieces = pieces.start.min(more.start)..pieces.end.max(more.end);
             sum = self.tree.sum_as(pieces.clone());
         }
+        let (last, rec) = self.tree.tile_at(pieces.end - 1)?;
+        let end = last + rec.tile_bytes;
         let brackets = self.bare_in(pieces)?;
-        let (pairs, notes) = bare_pairs(&brackets);
+        let (pairs, notes, links) = bare_pairs(&brackets, end);
         let senses = self.senses(&pairs);
-        let mut walls = walls_of(&pairs, notes);
+        let mut walls = walls_of(&pairs, notes, &links);
         // The pairs of each label, in the order of their `]`: a label is
         // read over its own pairs alone.
         let mut labels: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1345,7 +1374,7 @@ impl Reader<'_> {
                 let (pair, Some(sense)) = (&pairs[*index], senses[*index].as_ref()) else {
                     continue;
                 };
-                if taken[*index] || !pair.active || (!pair.embed && walls.block(pair)) {
+                if taken[*index] || !pair.link || (!pair.embed && walls.block(pair)) {
                     continue;
                 }
                 // A link holds images: only a link walls off those around.
@@ -1439,19 +1468,27 @@ impl Reader<'_> {
         let mut starts: Vec<usize> = (0..pairs.len()).collect();
         starts.sort_by_key(|index| pairs[*index].open.start);
         let inner = |pair: &BarePair| Bounds::new(pair.open.end, pair.close.start);
-        // The label of each pair, where it could be that of a definition.
+        // The text of each pair, where it could be the label of a
+        // definition.
         let texts: Vec<Option<String>> = pairs
             .iter()
-            .map(|pair| {
-                self.written(inner(pair))
-                    .filter(|text| definable(text))
-                    .map(|text| normalize_label(&text))
-            })
+            .map(|pair| self.written(inner(pair)).filter(|text| definable(text)))
             .collect();
-        let sense = |index: usize, next: Option<usize>| {
+        // The label of a pair: its own text, or that of the pair after it.
+        // The parser looks up the own text of a `[^` that starts no
+        // footnote call as `^` and the rest with no whitespace before it.
+        let sense = |index: usize, next: Option<usize>, own: bool| {
+            let at = next.filter(|_| !own).unwrap_or(index);
+            let text = texts[at].as_deref()?;
+            let key = match text.strip_prefix('^') {
+                Some(rest) if own && pairs[index].caret => {
+                    format!("^{}", normalize_label(rest))
+                }
+                _ => normalize_label(text),
+            };
             Some(Sense {
-                key: texts[index].clone()?,
-                label: inner(&pairs[index]),
+                key,
+                label: inner(&pairs[at]),
                 next,
             })
         };
@@ -1472,12 +1509,12 @@ impl Reader<'_> {
                     // shortcut one.
                     Some(next) if pairs[next].open.end < pairs[next].close.start => {
                         if texts[next].is_some() {
-                            sense(next, Some(next))
+                            sense(index, Some(next), false)
                         } else {
-                            sense(index, None)
+                            sense(index, None, true)
                         }
                     }
-                    next => sense(index, next),
+                    next => sense(index, next, true),
                 }
             })
             .collect()

@@ -8685,8 +8685,8 @@ fn run_inline_host(
 }
 
 /// The brackets of no construct that `events` hold, each as `roles` tell
-/// it, and the brackets of the inline notes that `roles` tell of, in the
-/// text of the pieces `rel_pieces`: in order.
+/// it, and the brackets that `roles` tell wall them off, of inline notes
+/// and of links, in the text of the pieces `rel_pieces`: in order.
 fn bare_of(
     events: &[Event],
     roles: &BTreeMap<usize, BareRole>,
@@ -8705,16 +8705,16 @@ fn bare_of(
             let role = roles
                 .get(&start)
                 .copied()
-                .filter(|role| !matches!(role, BareRole::NoteOpen | BareRole::NoteClose))
+                .filter(|role| matches!(role, BareRole::Open { .. } | BareRole::Close))
                 .unwrap_or(if event.name == Name::MarkerUnresolvedOpen {
                     BareRole::Open {
                         plain: span.end - span.start == 1,
+                        embed: false,
+                        link: false,
+                        caret: false,
                     }
                 } else {
-                    BareRole::Close {
-                        embed: false,
-                        active: false,
-                    }
+                    BareRole::Close
                 });
             bare.push(BareBracket { span, role });
         }
@@ -8724,7 +8724,7 @@ fn bare_of(
     for (at, role) in roles.range(from..to) {
         let size = match role {
             BareRole::NoteOpen => 2,
-            BareRole::NoteClose => 1,
+            BareRole::NoteClose | BareRole::Link => 1,
             _ => continue,
         };
         bare.push(BareBracket {

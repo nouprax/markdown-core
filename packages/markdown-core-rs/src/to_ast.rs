@@ -2197,8 +2197,9 @@ impl<'a> Compiler<'a> {
             (_, "\\\\[") => Form::Square,
             _ => Form::Dollar,
         };
-        body = formula_body(form, body);
-        if lead.is_none() && !tail {
+        let whole = lead.is_none() && !tail;
+        body = formula_body(form, body, whole);
+        if whole {
             formula_whole(&mut body);
         }
         Kind::Formula {
@@ -2630,11 +2631,14 @@ pub(crate) fn script_text(nodes: &mut [Node]) {
 const CODE_BREAK: char = ' ';
 const RAW_BREAK: char = '\n';
 
-/// What is here of the body of a formula of `form`: `$`...`$` loses its
-/// backticks, and the backslash forms unescape their closing bracket.
-fn formula_body(form: Form, body: String) -> String {
+/// What is here of the body of a formula of `form`: the backslash forms
+/// unescape their closing bracket, and `$`...`$` that is `whole` here,
+/// in one piece, loses its backticks. A part of one in more pieces keeps
+/// them: a formula that starts with a backtick is read in one piece, and
+/// a part whose ends are backticks is no such formula.
+fn formula_body(form: Form, body: String, whole: bool) -> String {
     match form {
-        Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
+        Form::Dollar if whole && body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
             body[1..body.len() - 1].to_string()
         }
         Form::Round => body.replace("\\)", ")"),
@@ -2682,7 +2686,7 @@ pub(crate) fn raw_held<'a>(
         (Kind::Html { .. }, _) => Some(Kind::Html { literal }),
         (Kind::Formula { mode, .. }, LexMode::Formula { form }) => Some(Kind::Formula {
             mode: *mode,
-            literal: formula_body(form, literal),
+            literal: formula_body(form, literal, false),
         }),
         _ => None,
     }

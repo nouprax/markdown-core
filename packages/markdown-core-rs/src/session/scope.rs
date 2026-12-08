@@ -766,7 +766,7 @@ impl Lex {
             tokens: self.tokens.combine(right.tokens),
             span: pick.of(self.span, right.span),
             lost: self.lost + right.lost,
-            bares: self.bares.then(&right.bares),
+            bares: self.bares.combine(right.bares),
             open: right.open,
         }
     }
@@ -1497,37 +1497,55 @@ impl View<TileStats> for Spans {
 }
 
 /// The part of a summary that is of the brackets of no construct of the
-/// text of the stretch, and of the brackets of its inline notes, as it
-/// reads from what it starts in: how much there are, and those that find
-/// no partner in it. A reader passes a stretch with none by its summary,
-/// so that it reads the pieces that hold such brackets alone.
+/// text of the stretch, as it reads from what it starts in: those of them
+/// that find no partner in it, how much there are, and whether it has any
+/// bracket of no construct or of an inline note. A reader passes a
+/// stretch with none by its summary, so that it reads the pieces that
+/// hold such brackets alone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Bares {
-    pub count: u32,
-    /// The `]` that close brackets before the stretch, and the `[` that
-    /// it leaves open.
-    pub loose: Balance,
+    /// The `]` that close a `[` before the stretch, and the `[` that it
+    /// leaves open: of no construct, and not of notes, which a note holds.
+    pub balance: Balance,
+    /// How much brackets of no construct it has.
+    pub unresolved: u32,
+    /// Whether it has a bracket of no construct, or one that walls them
+    /// off ([`BareRole`](crate::session::tree::BareRole)).
+    pub marks: bool,
 }
 
 impl Bares {
-    /// That of one bracket: one that opens, or one that closes.
+    /// That of one bracket of no construct: one that opens, or one that
+    /// closes.
     #[must_use]
     pub fn one(opens: bool) -> Self {
         Self {
-            count: 1,
-            loose: Balance {
+            balance: Balance {
                 closes: u32::from(!opens),
                 opens: u32::from(opens),
             },
+            unresolved: 1,
+            marks: true,
+        }
+    }
+
+    /// That of a bracket that walls brackets of no construct off: of an
+    /// inline note, or the `[` of a link.
+    #[must_use]
+    pub fn note() -> Self {
+        Self {
+            marks: true,
+            ..Self::default()
         }
     }
 
     /// That of the stretch of `self` and then of `right`.
     #[must_use]
-    pub fn then(&self, right: &Self) -> Self {
+    pub fn combine(self, right: Self) -> Self {
         Self {
-            count: self.count + right.count,
-            loose: self.loose.combine(right.loose),
+            balance: self.balance.combine(right.balance),
+            unresolved: self.unresolved + right.unresolved,
+            marks: self.marks || right.marks,
         }
     }
 }
@@ -1538,7 +1556,7 @@ impl View<TileStats> for Bares {
     }
 
     fn then(&self, right: &Self) -> Self {
-        Bares::then(self, right)
+        self.combine(*right)
     }
 }
 

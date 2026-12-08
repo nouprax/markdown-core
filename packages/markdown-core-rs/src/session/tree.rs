@@ -389,22 +389,34 @@ pub enum TileItem {
     Close(CloseTail),
 }
 
-/// What a bracket of no construct is ([`BareBracket`]).
+/// What a bracket of no construct is ([`BareBracket`]), or a bracket
+/// that walls such brackets off from each other. Each tells what is of
+/// itself alone, so that a bracket reads the same whatever the brackets
+/// of other tiles are: what a pair is, is told at its `[`, and whether a
+/// link formed in its text, by the [`BareRole::Link`] in it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BareRole {
-    /// `plain` is true for `[` alone, false for `![` and `^[`.
-    Open { plain: bool },
-    /// The `]` of a pair: whether its `[` is that of an image, which may
-    /// hold a link, and whether the pair could be a link or an image at
-    /// all: an inline note or a footnote call is none, and neither is a
-    /// pair around a link. The driver tells a host the starts in hosts
-    /// before it as they are where the `]` is: a link that formed after a
-    /// start, with no note between, leaves it none.
-    Close { embed: bool, active: bool },
+    /// The `[` of a pair: `plain` for `[` alone, not for `![` and `^[`;
+    /// `embed` for that of an image, which may hold a link; and `link`
+    /// where the pair could be a link or an image at all, which an inline
+    /// note or a footnote call is not; `caret` for the `[` of `[^` that
+    /// starts no footnote call, whose own label the parser looks up as
+    /// `^` and its text with no whitespace before it.
+    Open {
+        plain: bool,
+        embed: bool,
+        link: bool,
+        caret: bool,
+    },
+    /// The `]` of a pair.
+    Close,
     /// The `^[` of an inline note, in the text that opens it.
     NoteOpen,
     /// The `]` that closes an inline note.
     NoteClose,
+    /// The `[` of a link that formed, in the text that opens it: a pair
+    /// whose text holds it, and no inline note of that text, is no link.
+    Link,
 }
 
 /// A bracket of the text that is of no construct, and balances
@@ -1512,10 +1524,11 @@ impl TileStats {
                 .filter(|host| !veiled.is_some_and(|node| hosted(node, host)))
                 .flat_map(|host| &host.data.bare)
                 .fold(Bares::default(), |sum, bracket| {
-                    sum.then(&Bares::one(matches!(
-                        bracket.role,
-                        BareRole::Open { .. } | BareRole::NoteOpen
-                    )))
+                    sum.combine(match bracket.role {
+                        BareRole::Open { .. } => Bares::one(true),
+                        BareRole::Close => Bares::one(false),
+                        BareRole::NoteOpen | BareRole::NoteClose | BareRole::Link => Bares::note(),
+                    })
                 })
         };
         all.text.bares = bares(None);
@@ -1649,11 +1662,11 @@ impl TileTree {
         let mut out = vec![];
         self.tree.walk(pieces.start, &mut |visit| match visit {
             Visit::Tree { first, .. } if first >= pieces.end => Walk::Stop,
-            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
+            Visit::Tree { stats, flow, .. } if !stats.lex(flow).bares.marks => Walk::Pass,
             Visit::Tree { .. } => Walk::Open,
             Visit::Item { index, .. } if index >= pieces.end => Walk::Stop,
             Visit::Item { item, index, flow } => {
-                if item.cached_stats.lex(flow).bares.count > 0 {
+                if item.cached_stats.lex(flow).bares.marks {
                     out.push((index, flow));
                 }
                 Walk::Pass
@@ -1662,39 +1675,57 @@ impl TileTree {
         out
     }
 
-    /// The last piece before piece `before` whose text has brackets of no
-    /// construct ([`TileTree::bare_pieces`], `O(log B)`).
+    /// The last piece before piece `before` with which the pieces from
+    /// it to `before` leave `need` brackets of no construct open, or more
+    /// ([`Bares`]): what the `]` after `before` that close none in them
+    /// close. A stretch that leaves fewer open is passed by its summary
+    /// (`O(log B)`).
     #[must_use]
-    pub(crate) fn bare_before(&self, before: usize) -> Option<usize> {
-        let mut found = None;
-        self.tree.walk_back(before, &mut |visit| match visit {
-            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
-            Visit::Tree { .. } => Walk::Open,
-            Visit::Item { item, index, flow } => {
-                if item.cached_stats.lex(flow).bares.count == 0 {
-                    return Walk::Pass;
+    pub(crate) fn bare_back(&self, before: usize, need: u32) -> Option<usize> {
+        let (mut sum, mut found) = (Bares::default(), None);
+        self.tree.walk_back(before, &mut |visit| {
+            let (stats, flow, index) = match &visit {
+                Visit::Tree { stats, flow, .. } => (*stats, *flow, None),
+                Visit::Item { item, index, flow } => (&item.cached_stats, *flow, Some(*index)),
+            };
+            let next = Bares::of(stats, flow).combine(sum);
+            if next.balance.opens < need {
+                sum = next;
+                return Walk::Pass;
+            }
+            match index {
+                Some(index) => {
+                    found = Some(index);
+                    Walk::Stop
                 }
-                found = Some(index);
-                Walk::Stop
+                None => Walk::Open,
             }
         });
         found
     }
 
-    /// The first piece from piece `from` on whose text has brackets of no
-    /// construct ([`TileTree::bare_pieces`], `O(log B)`).
+    /// The first piece from piece `from` on with which the pieces from
+    /// `from` to it close `need` brackets of no construct of those before,
+    /// or more ([`TileTree::bare_back`], `O(log B)`).
     #[must_use]
-    pub(crate) fn bare_after(&self, from: usize) -> Option<usize> {
-        let mut found = None;
-        self.tree.walk(from, &mut |visit| match visit {
-            Visit::Tree { stats, flow, .. } if stats.lex(flow).bares.count == 0 => Walk::Pass,
-            Visit::Tree { .. } => Walk::Open,
-            Visit::Item { item, index, flow } => {
-                if item.cached_stats.lex(flow).bares.count == 0 {
-                    return Walk::Pass;
+    pub(crate) fn bare_ahead(&self, from: usize, need: u32) -> Option<usize> {
+        let (mut sum, mut found) = (Bares::default(), None);
+        self.tree.walk(from, &mut |visit| {
+            let (stats, flow, index) = match &visit {
+                Visit::Tree { stats, flow, .. } => (*stats, *flow, None),
+                Visit::Item { item, index, flow } => (&item.cached_stats, *flow, Some(*index)),
+            };
+            let next = sum.combine(Bares::of(stats, flow));
+            if next.balance.closes < need {
+                sum = next;
+                return Walk::Pass;
+            }
+            match index {
+                Some(index) => {
+                    found = Some(index);
+                    Walk::Stop
                 }
-                found = Some(index);
-                Walk::Stop
+                None => Walk::Open,
             }
         });
         found
@@ -3168,6 +3199,37 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     let veil = veiled.map(|_| LexMode::Comment);
     rec.leaves_in(0, veil, &mut Units::default(), &mut list);
     mark.leaves(&list);
+    // The brackets of no construct and of inline notes, of the text that
+    // the piece reads as text ([`Bares`]).
+    let held = veiled.and_then(|index| match rec.rel_items.get(index) {
+        Some(TileItem::Node(TileNode::Leaf { node, .. })) => Some(node),
+        _ => None,
+    });
+    for host in &rec.hosts {
+        if held.is_some_and(|node| hosted(node, host)) {
+            continue;
+        }
+        for bracket in &host.data.bare {
+            mark.bounds(bracket.span);
+            mark.word(match bracket.role {
+                BareRole::Open {
+                    plain,
+                    embed,
+                    link,
+                    caret,
+                } => {
+                    1 | u64::from(plain) << 4
+                        | u64::from(embed) << 5
+                        | u64::from(link) << 6
+                        | u64::from(caret) << 7
+                }
+                BareRole::Close => 2,
+                BareRole::NoteOpen => 3,
+                BareRole::NoteClose => 4,
+                BareRole::Link => 5,
+            });
+        }
+    }
     mark.0
 }
 

@@ -799,15 +799,12 @@ fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
     // An inline note holds its own links: they do not reach past it, and the
     // note is no link either.
     // A footnote call, a bracketed span and a citation are no links either.
-    if !matches!(
-        label_start.kind,
-        LabelKind::Image
-            | LabelKind::Footnote
-            | LabelKind::Note
-            | LabelKind::Span
-            | LabelKind::Group
-            | LabelKind::Tail { .. }
-    ) {
+    if walls(label_start.kind) {
+        // Where the link starts, in the text that opens it.
+        if label_start.outer.is_none() {
+            let at = tokenizer.events[label_start.start.0].point.index;
+            tokenizer.roles.insert(at, BareRole::Link);
+        }
         // The starts of text before this one that the text is not told
         // of are below those it is: the link leaves none of them one, down
         // to the innermost inline note, unless a note of this text holds
@@ -911,7 +908,7 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
         }
     } else {
         tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
-        tokenizer.roles.insert(byte, close_role(&start));
+        tokenizer.roles.insert(byte, BareRole::Close);
         if resource && missed.is_some() {
             tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
         }
@@ -1344,9 +1341,13 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 }
             }
             Some(Fate::Formed(kind)) => {
+                // An inline note or a link that ends in text after this
+                // one starts here.
+                let at = tokenizer.events[start.start.0].point.index;
                 if *kind == LabelKind::Note {
-                    let at = tokenizer.events[start.start.0].point.index;
                     tokenizer.roles.insert(at, BareRole::NoteOpen);
+                } else if walls(*kind) {
+                    tokenizer.roles.insert(at, BareRole::Link);
                 }
                 let point = tokenizer.events[end - 1].point.clone();
                 enter_label(tokenizer, *kind, start.start, true);
@@ -1801,14 +1802,30 @@ fn suffix_marker(events: &mut [Event], enter: usize) {
     }
 }
 
-/// What the `]` of a pair of brackets of no construct whose start is
-/// `start` is: a pair an inline note starts, or one around a link, is
-/// no link either ([`BareRole::Close`]).
-fn close_role(start: &LabelStart) -> BareRole {
-    BareRole::Close {
+/// What the `[` of a pair of brackets of no construct whose start is
+/// `start` is ([`BareRole::Open`]): `plain` where it is `[` alone.
+fn open_role(start: &LabelStart, plain: bool) -> BareRole {
+    BareRole::Open {
+        plain,
         embed: start.kind == LabelKind::Image,
-        active: !start.inactive && !matches!(start.kind, LabelKind::Note | LabelKind::Footnote),
+        link: !matches!(start.kind, LabelKind::Note | LabelKind::Footnote),
+        caret: start.kind == LabelKind::UndefinedFootnote,
     }
+}
+
+/// Whether a link of `kind` that formed leaves the starts before it no
+/// link: a link does, but an image, a footnote call, an inline note, a
+/// bracketed span and a citation do not.
+fn walls(kind: LabelKind) -> bool {
+    !matches!(
+        kind,
+        LabelKind::Image
+            | LabelKind::Footnote
+            | LabelKind::Note
+            | LabelKind::Span
+            | LabelKind::Group
+            | LabelKind::Tail { .. }
+    )
 }
 
 /// The bytes of a label start that are text when it is loose: all of it,
@@ -1833,11 +1850,9 @@ fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
         name
     };
     let role = if name == Name::MarkerUnresolvedClose {
-        close_role(start)
+        BareRole::Close
     } else {
-        BareRole::Open {
-            plain: tokenizer.parse_state.bytes[from] == b'[',
-        }
+        open_role(start, tokenizer.parse_state.bytes[from] == b'[')
     };
     if matches!(
         name,

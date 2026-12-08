@@ -5831,22 +5831,34 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<Unresolve
                         line.trim_start_matches([' ', '\t', '>'])
                     });
                 }
-                let key = normalize_label(&written);
-                let definition = format!("[ {written}]: https://example.com\n\n");
-                let defined = format!("{definition}{source}");
-                let shift = definition.len();
-                let tree = Session::open(&defined, profile.clone())
-                    .expect("open")
-                    .snapshot()
-                    .materialize_ast();
-                let mut formed = false;
-                let mut left = vec![&tree];
-                while let Some(node) = left.pop() {
-                    formed |= node.span == Bounds::new(whole.start + shift, whole.end + shift)
-                        && matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. });
-                    left.extend(node.owned());
+                // A `[^` that starts no footnote call is looked up as `^`
+                // and the rest with no whitespace before it, where its own
+                // text is the label: that is defined too.
+                let mut labels = vec![written.clone()];
+                if let Some(rest) = written.strip_prefix('^') {
+                    if label.start == first.end {
+                        labels.push(format!("^{}", rest.trim_start()));
+                    }
                 }
-                if formed {
+                let formed = labels.into_iter().find(|written| {
+                    let definition = format!("[ {written}]: https://example.com\n\n");
+                    let defined = format!("{definition}{source}");
+                    let shift = definition.len();
+                    let tree = Session::open(&defined, profile.clone())
+                        .expect("open")
+                        .snapshot()
+                        .materialize_ast();
+                    let mut formed = false;
+                    let mut left = vec![&tree];
+                    while let Some(node) = left.pop() {
+                        formed |= node.span == Bounds::new(whole.start + shift, whole.end + shift)
+                            && matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. });
+                        left.extend(node.owned());
+                    }
+                    formed
+                });
+                if let Some(written) = formed {
+                    let key = normalize_label(&written);
                     out.push(UnresolvedReference { whole, label, key });
                 }
             }
@@ -5934,6 +5946,7 @@ fn unresolved_references_are_those_the_parser_reads() {
         // A label of `^` and more, which `[ ^b]:` defines.
         "[a][^b]\n".to_owned(),
         "[^b][]\n".to_owned(),
+        "[^ b][] [^ c] [d][^ e]\n".to_owned(),
         // A line ending and the indent after it are none of the size of
         // a label.
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(498)),
