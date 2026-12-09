@@ -13,10 +13,7 @@ use crate::session::drive::{
 };
 use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::{
-    clone_shifted, hosted, BareBracket, BareRole, InlineHostSlot, Leaf, TileItem, TileNode,
-    TileRecord, Units,
-};
+use crate::session::tree::{clone_shifted, hosted, BareBracket, BareRole, Leaf, TileRecord, Units};
 use crate::session::{SessionError, Unit, UnresolvedReference};
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
@@ -1263,25 +1260,15 @@ impl Reader<'_> {
                 .map(|(_, node)| node);
             // A row of a table has no cell past the columns of its head:
             // the text of one is in no node of the piece.
-            let cells: Vec<&Node> = rec
-                .kept_items(self.tree.room(piece))
-                .flat_map(|item| match item {
-                    TileItem::Node(
-                        TileNode::TableRow { node } | TileNode::TableStart { head: node, .. },
-                    ) => node.owned(),
-                    TileItem::Node(TileNode::Block(node) | TileNode::Leaf { node, .. }) => {
-                        vec![node]
-                    }
-                    _ => vec![],
-                })
-                .collect();
-            let shown = |host: &InlineHostSlot| {
-                !host.in_table_cell || cells.iter().any(|cell| hosted(cell, host))
-            };
+            let room = rec
+                .hosts
+                .iter()
+                .any(|host| host.in_table_cell && !host.data.bare.is_empty())
+                .then(|| self.tree.room(piece));
             for host in &rec.hosts {
                 if host.data.bare.is_empty()
                     || veiled.is_some_and(|node| hosted(node, host))
-                    || !shown(host)
+                    || room.is_some_and(|room| !rec.lands(host, room))
                 {
                     continue;
                 }
@@ -1436,6 +1423,10 @@ impl Reader<'_> {
     /// The unresolved references of `pieces`, whose brackets of no
     /// construct pair among them ([`Reader::balanced`]), in source order.
     fn unresolved_of(&self, pieces: Range<usize>) -> Option<Vec<UnresolvedReference>> {
+        // A full or a collapsed reference is two pairs of brackets.
+        if self.tree.sum_as::<Bares>(pieces.clone()).unresolved < 4 {
+            return Some(vec![]);
+        }
         let (last, rec) = self.tree.tile_at(pieces.end - 1)?;
         let end = last + rec.tile_bytes;
         let brackets = self.bare_in(pieces)?;

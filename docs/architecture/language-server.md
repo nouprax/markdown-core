@@ -183,7 +183,11 @@ parser records, where it marks a bracket `Unresolved`, what the bracket is (an
 `[` that is plain or not, an image's, a footnote call's), and where an inline
 note opens and closes and a link forms, which wall pairs off; the tree sums
 those records (`Bares`: the brackets that find no partner in a stretch, and
-whether it has any), so a stretch with none is passed in `O(log B)`. The core
+whether it has any), so a stretch with none is passed in `O(log B)`, and so
+is one whose only marks are links that formed or inline notes where no `[` of
+no construct is open, as those wall off no pair (the sublinear gate reads the
+shape `long-links-unresolved`). A run with fewer than four brackets of no
+construct holds no reference and is answered from its summary. The core
 pairs the records when it is asked, with no node made and no text parsed
 again. The answer is the parser's own: `tests/edits.rs` asserts, against an
 oracle that defines each label (`[ label]:`) and parses again, that a

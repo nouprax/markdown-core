@@ -1660,15 +1660,28 @@ impl TileTree {
     #[must_use]
     pub(crate) fn bare_pieces(&self, pieces: Range<usize>) -> Vec<(usize, bool)> {
         let mut out = vec![];
+        // The `[` of no construct that the pieces so far leave open: a
+        // link or a note walls a pair off only in the text of one, so
+        // where none is open, a stretch with no bracket of no construct
+        // is passed whole.
+        let mut open = 0u32;
         self.tree.walk(pieces.start, &mut |visit| match visit {
             Visit::Tree { first, .. } if first >= pieces.end => Walk::Stop,
-            Visit::Tree { stats, flow, .. } if !stats.lex(flow).bares.marks => Walk::Pass,
-            Visit::Tree { .. } => Walk::Open,
+            Visit::Tree { stats, flow, .. } => {
+                let bares = stats.lex(flow).bares;
+                if !bares.marks || (open == 0 && bares.unresolved == 0) {
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
             Visit::Item { index, .. } if index >= pieces.end => Walk::Stop,
             Visit::Item { item, index, flow } => {
-                if item.cached_stats.lex(flow).bares.marks {
+                let bares = item.cached_stats.lex(flow).bares;
+                if bares.marks && (open > 0 || bares.unresolved > 0) {
                     out.push((index, flow));
                 }
+                open = open.saturating_sub(bares.balance.closes) + bares.balance.opens;
                 Walk::Pass
             }
         });

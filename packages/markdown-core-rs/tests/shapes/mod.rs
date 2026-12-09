@@ -415,6 +415,12 @@ pub const CASES: &[Case] = &[
     ("long-link-unresolved", 4_000, |n| {
         one_line(n, "[", "word", "][missing]\n\nafter\n")
     }),
+    // A line of links that formed, and one reference that no definition
+    // resolves at its end: the brackets of the links are walls of no
+    // pair, and a read passes them by their summary.
+    ("long-links-unresolved", 4_000, |n| {
+        one_line(n, "", "[w](/u)", " [a][undef]\n\nafter\n")
+    }),
     // A line with no space in it: fields that commas part.
     ("long-solid", 4_000, |n| solid(n, "", ";k,", "\n\nafter\n")),
     // A line with no space in it: fields that semicolons part.
@@ -573,6 +579,7 @@ pub const SPREAD: &[&str] = &[
     "long-solid-cell",
     "long-line-unresolved",
     "long-link-unresolved",
+    "long-links-unresolved",
 ];
 
 /// Shapes of one line as long as the shape is big: a tile of it is the
@@ -598,7 +605,14 @@ pub const LINES: &[&str] = &[
     "quoted-comment-line",
     "long-line-unresolved",
     "long-link-unresolved",
+    "long-links-unresolved",
 ];
+
+/// Shapes of one long line with few references that no definition
+/// resolves: the diagnostics of the line, every unresolved reference of
+/// the run of tiles that its brackets span, read in time of the pieces
+/// with brackets of no construct, and not of the line.
+pub const AROUND: &[&str] = &["long-link-unresolved", "long-links-unresolved"];
 
 /// How much places a shape of one long line is edited at.
 pub const SPREAD_EDITS: usize = 16;

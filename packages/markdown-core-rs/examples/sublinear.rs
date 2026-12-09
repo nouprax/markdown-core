@@ -19,7 +19,7 @@ use std::hint::black_box;
 
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
-use shapes::{edit_at, spread, BATCH, CASES, FIXED, LINES, LISTED, SCRIPT, SPREAD};
+use shapes::{edit_at, spread, AROUND, BATCH, CASES, FIXED, LINES, LISTED, SCRIPT, SPREAD};
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -84,6 +84,22 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     }
     let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
     sum += snapshot.tile_index_of(owner).expect("expected a tile");
+    black_box(sum)
+}
+
+/// The unresolved references of the run of tiles around the tile at
+/// `at`: what the diagnostics of a document ask of each tile with a
+/// bracket of no construct.
+#[inline(never)]
+fn run_read_around(snapshot: &Snapshot, at: usize) -> usize {
+    let tile = snapshot
+        .tile_at_byte(black_box(at))
+        .expect("expected a tile");
+    let (run, found) = snapshot.unresolved_around(tile);
+    let mut sum = run.end - run.start;
+    for found in found {
+        sum += found.whole.end - found.whole.start + found.key.len();
+    }
     black_box(sum)
 }
 
@@ -291,6 +307,9 @@ fn main() {
                     sum += run_read_part(black_box(&snapshot), *at, token);
                     if !LINES.contains(&name) {
                         sum += run_read(black_box(&snapshot), *at);
+                    }
+                    if AROUND.contains(&name) {
+                        sum += run_read_around(black_box(&snapshot), *at);
                     }
                 }
                 black_box(sum);
