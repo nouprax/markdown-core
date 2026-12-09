@@ -40,14 +40,37 @@ function installCmdlinePackage(sdkRoot, slot, revision, tools = ["sdkmanager", "
     return packageDir;
 }
 
-function runHelper(shell, script, env = {}) {
-    return spawnSync(shell, ["-e", "-u", "-c", `. "$1"; ${script}`, "sh", androidSdkHelper], {
-        encoding: "utf8",
-        env: {
-            ...process.env,
-            ...env
+function runCmdlineTool(shell, sdkDir, toolName, env = {}) {
+    return spawnSync(
+        shell,
+        [
+            "-e",
+            "-u",
+            "-c",
+            '. "$1"; sdk=sentinel; tool=keep; best_path=keep; resolved=$(android_cmdline_tool "$2" "$3"); printf "%s|%s|%s|%s\\n" "$resolved" "$sdk" "$tool" "$best_path"',
+            "sh",
+            androidSdkHelper,
+            sdkDir,
+            toolName
+        ],
+        {
+            encoding: "utf8",
+            env: {
+                ...process.env,
+                ...env
+            }
         }
-    });
+    );
+}
+
+function runEmulatorMemoryMb(apiLevel) {
+    return spawnSync(
+        "sh",
+        ["-e", "-u", "-c", '. "$1"; android_emulator_memory_mb "$2"', "sh", androidSdkHelper, apiLevel],
+        {
+            encoding: "utf8"
+        }
+    );
 }
 
 function createStagedAndroidArtifact(directory, sourceSha) {
@@ -176,17 +199,11 @@ test("android_cmdline_tool selects the highest Pkg.Revision across sh and bash",
         const newest = installCmdlinePackage(sdkRoot, "22.0", "22.0");
 
         for (const shell of ["sh", "bash"]) {
-            const result = runHelper(
-                shell,
-                `
-                sdk_var=sentinel
-                resolved=$(android_cmdline_tool ${JSON.stringify(sdkRoot)} avdmanager)
-                printf '%s|%s\\n' "$resolved" "$sdk_var"
-                `,
-                { PATH: "/usr/bin:/bin" }
-            );
+            const result = runCmdlineTool(shell, sdkRoot, "avdmanager", {
+                PATH: "/usr/bin:/bin"
+            });
             assert.equal(result.status, 0, result.stderr);
-            assert.equal(result.stdout.trim(), `${path.join(newest, "bin/avdmanager")}|sentinel`);
+            assert.equal(result.stdout.trim(), `${path.join(newest, "bin/avdmanager")}|sentinel|keep|keep`);
         }
     });
 });
@@ -197,18 +214,18 @@ test("android_cmdline_tool prefers latest when latest holds a newer or equal rev
         installCmdlinePackage(sdkRoot, "22.0", "22.0");
         const latestEqual = installCmdlinePackage(sdkRoot, "latest", "22.0");
 
-        const tieResult = runHelper("sh", `android_cmdline_tool ${JSON.stringify(sdkRoot)} sdkmanager`, {
+        const tieResult = runCmdlineTool("sh", sdkRoot, "sdkmanager", {
             PATH: "/usr/bin:/bin"
         });
         assert.equal(tieResult.status, 0, tieResult.stderr);
-        assert.equal(tieResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
+        assert.equal(tieResult.stdout.trim(), `${path.join(latestEqual, "bin/sdkmanager")}|sentinel|keep|keep`);
 
         installCmdlinePackage(sdkRoot, "latest", "24.0.1");
-        const newerResult = runHelper("sh", `android_cmdline_tool ${JSON.stringify(sdkRoot)} sdkmanager`, {
+        const newerResult = runCmdlineTool("sh", sdkRoot, "sdkmanager", {
             PATH: "/usr/bin:/bin"
         });
         assert.equal(newerResult.status, 0, newerResult.stderr);
-        assert.equal(newerResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
+        assert.equal(newerResult.stdout.trim(), `${path.join(latestEqual, "bin/sdkmanager")}|sentinel|keep|keep`);
     });
 });
 
@@ -219,13 +236,13 @@ test("android_cmdline_tool falls back to PATH only when cmdline-tools lacks the 
         const pathBin = path.join(directory, "path-bin");
         const pathTool = writeExecutable(path.join(pathBin, "sdkmanager"));
 
-        const fallback = runHelper("sh", `android_cmdline_tool ${JSON.stringify(emptySdk)} sdkmanager`, {
+        const fallback = runCmdlineTool("sh", emptySdk, "sdkmanager", {
             PATH: `${pathBin}:/usr/bin:/bin`
         });
         assert.equal(fallback.status, 0, fallback.stderr);
-        assert.equal(fallback.stdout.trim(), pathTool);
+        assert.equal(fallback.stdout.trim(), `${pathTool}|sentinel|keep|keep`);
 
-        const missing = runHelper("sh", `android_cmdline_tool ${JSON.stringify(emptySdk)} avdmanager`, {
+        const missing = runCmdlineTool("sh", emptySdk, "avdmanager", {
             PATH: `${pathBin}:/usr/bin:/bin`
         });
         assert.notEqual(missing.status, 0);
@@ -240,7 +257,7 @@ test("android_emulator_memory_mb keeps pre-API-28 kernels below the 3072 MiB x86
         ["28", "4096"],
         ["36", "4096"]
     ]) {
-        const result = runHelper("sh", `android_emulator_memory_mb ${api}`);
+        const result = runEmulatorMemoryMb(api);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout.trim(), expectedMb);
         if (Number(api) < 28) {
@@ -249,7 +266,7 @@ test("android_emulator_memory_mb keeps pre-API-28 kernels below the 3072 MiB x86
     }
 
     for (const invalid of ["", "abc", "24x"]) {
-        const result = runHelper("sh", `android_emulator_memory_mb ${JSON.stringify(invalid)}`);
+        const result = runEmulatorMemoryMb(invalid);
         assert.equal(result.status, 2);
     }
 });
