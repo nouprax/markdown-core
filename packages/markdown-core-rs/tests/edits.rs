@@ -6082,6 +6082,11 @@ fn unresolved_references_are_those_the_parser_reads() {
         format!("[{}\n   {}][]\n", "x".repeat(500), "x".repeat(495)),
         format!("[^   {}][]\n", "x".repeat(996)),
         format!("[^   {}][]\n", "x".repeat(997)),
+        // The size of a label is that of what is written: case folding
+        // makes the key of these longer than a label can be.
+        format!("[{}][]\n", "ß".repeat(500)),
+        format!("[^ {}][]\n", "ß".repeat(600)),
+        format!("[^ {}][]\n", "x".repeat(998)),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {

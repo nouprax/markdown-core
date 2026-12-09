@@ -15,7 +15,7 @@ use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, hosted, BareBracket, BareRole, Leaf, TileRecord, Units};
 use crate::session::{SessionError, Unit, UnresolvedReference};
-use crate::util::classes::normalize_label;
+use crate::util::classes::{normalize_label, whitespace};
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use core::ops::Range;
 use std::collections::BTreeMap;
@@ -1620,9 +1620,19 @@ impl Reader<'_> {
                     let text = self
                         .written(span, false)
                         .filter(|text| definable(text, false))?;
+                    // A definition of the key of a `[^` is one whose label
+                    // starts with whitespace and `^` (`[^` would start a
+                    // footnote): the shortest is ` ^` and the text with
+                    // its whitespace collapsed, which is at most as long as
+                    // the label can be. The size is that of what is
+                    // written: case folding can make the key longer.
                     let norm = normalize_label(&text);
-                    let key = if pair.caret { format!("^{norm}") } else { norm };
-                    (key.chars().count() <= LINK_REFERENCE_SIZE_MAX).then_some(key)
+                    if pair.caret {
+                        (2 + collapsed(&text) <= LINK_REFERENCE_SIZE_MAX)
+                            .then(|| format!("^{norm}"))
+                    } else {
+                        Some(norm)
+                    }
                 })
                 .clone()
         };
@@ -1674,6 +1684,22 @@ impl Reader<'_> {
         let (_, list) = self.read(far..far + 1)?;
         Some((other, list.get(slot)?.clone()))
     }
+}
+
+/// How much characters `text` is with each run of whitespace in it one
+/// space, and none at its ends: as long as the shortest label that is
+/// written as it is and normalizes as it does.
+fn collapsed(text: &str) -> usize {
+    let (mut count, mut space) = (0, false);
+    for c in text.chars() {
+        if whitespace(c) {
+            space = count > 0;
+        } else {
+            count += 1 + usize::from(space);
+            space = false;
+        }
+    }
+    count
 }
 
 /// Whether `text` could be the label of a definition (`CommonMark` §4.7),
