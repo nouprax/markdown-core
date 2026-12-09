@@ -65,3 +65,40 @@ pub fn normalize_label(value: &str) -> String {
     }
     result
 }
+
+/// How much characters the shortest text is whose reference-label normal
+/// form is `norm`, a normal form: a character of it is one, and so is a
+/// run of it that one character folds to (`ss`, which `ß` folds to). The
+/// least count over the ways to read `norm` as such runs (`O(n)` for the
+/// few folds to more than one character).
+#[must_use]
+pub fn shortest_label(norm: &str) -> usize {
+    let wide: Vec<&str> = FOLDS
+        .iter()
+        .filter_map(|entry| {
+            let offset = (((entry >> 17) & 0xFFF) * 2) as usize;
+            let size = (entry >> 29) as usize;
+            core::str::from_utf8(&FOLD_IMAGES[offset..offset + size]).ok()
+        })
+        .filter(|image| image.chars().nth(1).is_some())
+        .collect();
+    // The least count for each prefix of `norm`, by its end in bytes.
+    let mut least: Vec<(usize, usize)> = vec![(0, 0)];
+    for (at, char) in norm.char_indices() {
+        let end = at + char.len_utf8();
+        let mut best = least.last().map_or(0, |(_, count)| count + 1);
+        for image in &wide {
+            if let Some(start) = end.checked_sub(image.len()) {
+                if norm.is_char_boundary(start) && &norm[start..end] == *image {
+                    let found = least.partition_point(|(other, _)| *other < start);
+                    if let Some((_, count)) = least.get(found).filter(|(other, _)| *other == start)
+                    {
+                        best = best.min(count + 1);
+                    }
+                }
+            }
+        }
+        least.push((end, best));
+    }
+    least.last().map_or(0, |(_, count)| *count)
+}

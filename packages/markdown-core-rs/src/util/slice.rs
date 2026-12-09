@@ -2,6 +2,7 @@
 
 use crate::event::{Event, Kind, Name, Point};
 use crate::tokenizer::continues;
+use crate::util::classes::normalize_label;
 use crate::util::constant::TAB_SIZE;
 use core::str;
 use std::borrow::Cow;
@@ -16,6 +17,27 @@ use std::borrow::Cow;
 /// document is whole, they are its prefix events.
 pub fn label(bytes: &[u8], events: &[Event], from: usize, to: usize) -> String {
     String::from_utf8_lossy(&label_within(bytes, events, from, to, usize::MAX).0).into_owned()
+}
+
+/// The key of the label that the events `from..to` hold ([`label`]): its
+/// normal form, but where it is the label of a `[^` that starts no
+/// footnote call, whose `^` the parser puts first in it as an event of its
+/// own, and which is looked up as `^` and the rest with no whitespace
+/// before it, as `label_end::reference` asks for it.
+pub fn caret_label(bytes: &[u8], events: &[Event], from: usize, to: usize) -> String {
+    let raw = label(bytes, events, from, to);
+    let caret = events.get(from + 1).is_some_and(|event| {
+        event.kind == Kind::Enter
+            && event.name != Name::Data
+            && bytes.get(event.point.index) == Some(&b'^')
+            && events
+                .get(from + 2)
+                .is_some_and(|exit| exit.point.index == event.point.index + 1)
+    });
+    match raw.strip_prefix('^').filter(|_| caret) {
+        Some(rest) => format!("^{}", normalize_label(rest)),
+        None => normalize_label(&raw),
+    }
 }
 
 /// The bytes of the label the events `from..to` hold, as [`label`] writes

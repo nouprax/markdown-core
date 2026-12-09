@@ -36,7 +36,7 @@ use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::constant::TAB_SIZE;
 use crate::util::edit_map::EditMap;
 use crate::util::skip;
-use crate::util::slice::label;
+use crate::util::slice::{caret_label, label};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -8843,7 +8843,7 @@ fn named(events: &[Event], bytes: &[u8], ids: &[(usize, String)], left: usize) -
                 let end = events[to].point.index;
                 let told = ids.iter().find(|(at, _)| *at == end);
                 let id = told.map_or_else(
-                    || normalize_label(&label(bytes, events, from, to)),
+                    || caret_label(bytes, events, from, to),
                     |(_, id)| id.clone(),
                 );
                 let name = DefKey::LinkRef(id);

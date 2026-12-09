@@ -6002,7 +6002,14 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<Unresolve
                     }
                 }
                 let formed = labels.into_iter().find(|written| {
-                    let definition = format!("[ {written}]: https://example.com\n\n");
+                    // A line ending and an indent before the label are none of its
+                    // size, and keep a `^` that starts it from starting a
+                    // footnote; whitespace that starts the label is none of
+                    // its normal form.
+                    let definition = format!(
+                        "[\n {}]: https://example.com\n\n",
+                        written.trim_start_matches([' ', '\t', '\n', '\r'])
+                    );
                     let defined = format!("{definition}{source}");
                     let shift = definition.len();
                     let tree = Session::open(&defined, profile.clone())
@@ -6135,9 +6142,8 @@ fn unresolved_references_are_those_the_parser_reads() {
         "[[a](][a]\n".to_owned(),
         // Whitespace that starts a line of a label is none of its size.
         format!("[a][b\n{}c]\n", " ".repeat(5000)),
-        // The text of a collapsed reference counts every byte of it, the
-        // line endings and the indent too, and that of a `[^` that starts
-        // no footnote call counts with no `^`.
+        // A collapsed reference is defined where its written text fits a
+        // label, line endings and indents read as one space each.
         format!("[b\n{}c][]\n", " ".repeat(5000)),
         format!("[{}\n   {}][]\n", "x".repeat(500), "x".repeat(498)),
         format!("[{}\n   {}][]\n", "x".repeat(500), "x".repeat(495)),
@@ -6148,6 +6154,19 @@ fn unresolved_references_are_those_the_parser_reads() {
         format!("[{}][]\n", "ß".repeat(500)),
         format!("[^ {}][]\n", "ß".repeat(600)),
         format!("[^ {}][]\n", "x".repeat(998)),
+        // A `[^` with nothing after it is a label of `^`, which `[ ^]:`
+        // defines; the pair it closes walls the one around it.
+        "[^][]\n".to_owned(),
+        "[^  ][]\n".to_owned(),
+        "[outer [^][]][^]\n".to_owned(),
+        // A `^` and a label that only fits written on lines of its own.
+        format!("[^{}][]\n", "x".repeat(998)),
+        // A label whose key folds longer than what is written.
+        format!("[^ss{}][]\n", "x".repeat(996)),
+        format!("[^ß{}][]\n", "x".repeat(996)),
+        // A shortcut pair whose attributes end an inner link still walls
+        // the pair around it.
+        "[outer [a][b]{.cls}][a]\n".to_owned(),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {
@@ -6757,5 +6776,31 @@ fn a_braced_key_reads_over_a_cut() {
     ];
     for short in [false, true] {
         check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+}
+
+/// A `[^ a][]` is the label `^a`, the same that `[ ^a]:` defines: a new
+/// target of that definition lists the tile of the reference as one whose
+/// definition changed.
+#[test]
+fn a_caret_label_with_a_space_is_the_one_its_definition_names() {
+    for short in [false, true] {
+        let source = "[ ^a]: /url1\n\n[^ a][]\n";
+        let mut session = open(source, DialectProfile::core(), short);
+        let at = source.find("url1").expect("the target");
+        let (snapshot, diff) = session
+            .submit_edits(session.revision(), &[Edit::replace(at, at + 4, "url2")])
+            .expect("edit");
+        let use_at = source.find("[^ a]").expect("the use");
+        assert!(snapshot.tile_count() >= 2, "short {short}");
+        let listed = diff.tiles.iter().any(|tile| {
+            tile.causes.has(Cause::Reference)
+                && tile
+                    .after
+                    .is_some_and(|after| after.start <= use_at && use_at < after.end)
+        });
+        assert!(listed, "short {short}: {:?}", diff.tiles);
+        let check = [FuzzStep::Lone(Edit::replace(at, at + 4, "url2"))];
+        check_trace(source, &check, short).unwrap_or_else(|(_, what)| panic!("{what}"));
     }
 }

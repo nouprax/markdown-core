@@ -24,10 +24,10 @@ use crate::session::tree::{
 use crate::tokenizer::{Container, FlowState, LexMode, LineLeaf, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
-    classes::{normalize_label, whitespace},
+    classes::whitespace,
     infer::{filled as infer_filled, list_item_loose, list_loose, table_align},
     properties,
-    slice::{label, Position, Slice},
+    slice::{caret_label, Position, Slice},
 };
 use core::str;
 use std::collections::HashMap;
@@ -360,7 +360,7 @@ impl<'a> Compiler<'a> {
         let end = self.end(index);
         match self.labels.iter().find(|(at, _)| *at == end) {
             Some((_, id)) => id.clone(),
-            None => normalize_label(&label(self.bytes, self.events, index, self.exits[index])),
+            None => caret_label(self.bytes, self.events, index, self.exits[index]),
         }
     }
 

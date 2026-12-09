@@ -15,7 +15,7 @@ use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{clone_shifted, hosted, BareBracket, BareRole, Leaf, TileRecord, Units};
 use crate::session::{SessionError, Unit, UnresolvedReference};
-use crate::util::classes::{normalize_label, whitespace};
+use crate::util::classes::{normalize_label, shortest_label};
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use core::ops::Range;
 use std::collections::BTreeMap;
@@ -1584,6 +1584,47 @@ impl Reader<'_> {
         String::from_utf8(out).ok()
     }
 
+    /// Whether a label that could be that of a definition starts at
+    /// `open` (`parts::label`): a `[`, and a `]` after it with no bracket
+    /// between that is not escaped, no more than a label can hold before
+    /// it, and no blank line. Only those bytes are read.
+    fn has_label_at(&self, open: usize) -> bool {
+        if self.text.bytes_on(open, open + 1).next() != Some(b'[') {
+            return false;
+        }
+        let most = 4 * LINK_REFERENCE_SIZE_MAX;
+        let (mut escaped, mut seen, mut blank) = (false, 0, false);
+        let end = self.text.len_bytes();
+        let (mut at, mut before) = (open + 1, b'[');
+        for byte in self.text.bytes_on(open + 1, end) {
+            match byte {
+                b'[' if !escaped => return false,
+                b']' if !escaped => {
+                    return self
+                        .written(Bounds::new(open + 1, at), true)
+                        .is_some_and(|text| definable(&text, true, false));
+                }
+                // A line ending after a line of whitespace alone ends the
+                // paragraph.
+                b'\n' if before == b'\r' => {}
+                b'\n' | b'\r' if blank => return false,
+                b'\n' | b'\r' => blank = true,
+                b' ' | b'\t' => {}
+                _ => {
+                    blank = false;
+                    seen += 1;
+                    if seen > most {
+                        return false;
+                    }
+                }
+            }
+            escaped = !escaped && byte == b'\\';
+            before = byte;
+            at += 1;
+        }
+        false
+    }
+
     /// What each of `pairs` would be, were its label defined: none where
     /// the label could be that of no definition. Each pair is read at most
     /// once in each role that it plays: as the label of the pair before it
@@ -1599,7 +1640,7 @@ impl Reader<'_> {
             labels[at]
                 .get_or_insert_with(|| {
                     self.written(inner(&pairs[at]), true)
-                        .filter(|text| definable(text, true))
+                        .filter(|text| definable(text, true, false))
                         .map(|text| normalize_label(&text))
                 })
                 .clone()
@@ -1617,22 +1658,21 @@ impl Reader<'_> {
                         (pair.open.end + usize::from(pair.caret)).min(pair.close.start),
                         pair.close.start,
                     );
+                    // The text after a `^` can be blank: the key is `^`.
                     let text = self
                         .written(span, false)
-                        .filter(|text| definable(text, false))?;
-                    // A definition of the key of a `[^` is one whose label
-                    // starts with whitespace and `^` (`[^` would start a
-                    // footnote): the shortest is ` ^` and the text with
-                    // its whitespace collapsed, which is at most as long as
-                    // the label can be. The size is that of what is
-                    // written: case folding can make the key longer.
+                        .filter(|text| definable(text, false, pair.caret))?;
                     let norm = normalize_label(&text);
-                    if pair.caret {
-                        (2 + collapsed(&text) <= LINK_REFERENCE_SIZE_MAX)
-                            .then(|| format!("^{norm}"))
-                    } else {
-                        Some(norm)
+                    if !pair.caret {
+                        return Some(norm);
                     }
+                    // A definition of the key of a `[^` has a label that
+                    // does not start with `[^`, which would start a
+                    // footnote: a line ending and an indent before the `^`
+                    // are none of its size (`parts::label`), and the rest
+                    // is the shortest text that normalizes as this one
+                    // does: folds can make it shorter than the text.
+                    (shortest_label(&norm) < LINK_REFERENCE_SIZE_MAX).then(|| format!("^{norm}"))
                 })
                 .clone()
         };
@@ -1648,6 +1688,14 @@ impl Reader<'_> {
             let full = next
                 .filter(|next| pairs[*next].open.end < pairs[*next].close.start)
                 .and_then(|next| Some((next, label_key(next)?)));
+            // A label right after it that is of a construct which formed
+            // (a span, a citation, a footnote call) leaves it no reference
+            // at all: the parser reads that label, and takes none of
+            // these (`label_end::reference_shortcut`).
+            if next.is_none() && self.has_label_at(pair.close.end) {
+                out.push(None);
+                continue;
+            }
             // A pair after it whose text is no label leaves it a shortcut
             // one.
             let sense = match full {
@@ -1686,30 +1734,15 @@ impl Reader<'_> {
     }
 }
 
-/// How much characters `text` is with each run of whitespace in it one
-/// space, and none at its ends: as long as the shortest label that is
-/// written as it is and normalizes as it does.
-fn collapsed(text: &str) -> usize {
-    let (mut count, mut space) = (0, false);
-    for c in text.chars() {
-        if whitespace(c) {
-            space = count > 0;
-        } else {
-            count += 1 + usize::from(space);
-            space = false;
-        }
-    }
-    count
-}
-
 /// Whether `text` could be the label of a definition (`CommonMark` §4.7),
 /// as the parser reads one: not blank, at most [`LINK_REFERENCE_SIZE_MAX`]
 /// characters, no blank line, no bracket that is not escaped, and no `\`
 /// at its end that would escape its `]`. Where `skip_indent`, a line
 /// ending and the spaces and tabs right after it are none of the
 /// characters, as `parts::label` counts them; else they are, as the text
-/// of a collapsed or shortcut reference counts.
-pub(crate) fn definable(text: &str, skip_indent: bool) -> bool {
+/// of a collapsed or shortcut reference counts. Where `allow_blank`, a
+/// blank text is one: that after the `^` of a `[^`, whose key is `^`.
+pub(crate) fn definable(text: &str, skip_indent: bool, allow_blank: bool) -> bool {
     let (mut escaped, mut count, mut blank) = (false, 0, true);
     // Whether the line so far is blank, after a line ending in the label,
     // whether it is at its start, and the character before.
@@ -1738,5 +1771,5 @@ pub(crate) fn definable(text: &str, skip_indent: bool) -> bool {
             return false;
         }
     }
-    !blank && !escaped
+    (allow_blank || !blank) && !escaped
 }

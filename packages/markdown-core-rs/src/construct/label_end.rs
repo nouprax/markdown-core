@@ -488,11 +488,8 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
         });
         // The label of the link that it could be is its text from the
         // `^` on, which is looked up with none of the whitespace after
-        // the `^`.
-        let shown = id
-            .is_some()
-            .then(|| normalize_label(&format!("^{}", String::from_utf8_lossy(body))));
-        tell(tokenizer, &shown);
+        // the `^` (`slice::caret_label`).
+        tell(tokenizer, &id);
     }
 
     // The content turns on the definition only where a step below reads
