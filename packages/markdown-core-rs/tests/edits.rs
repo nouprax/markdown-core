@@ -5999,6 +5999,14 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<Unresolve
                 if let Some(rest) = written.strip_prefix('^') {
                     if label.start == first.end {
                         labels.push(format!("^{}", rest.trim_start()));
+                        // The shortest such label writes each run of
+                        // whitespace in it as a line ending, which is none
+                        // of its size.
+                        let lines: Vec<&str> = rest
+                            .split([' ', '\t', '\n', '\r'])
+                            .filter(|word| !word.is_empty())
+                            .collect();
+                        labels.push(format!("^{}", lines.join("\n")));
                     }
                 }
                 let formed = labels.into_iter().find(|written| {
@@ -6154,6 +6162,11 @@ fn unresolved_references_are_those_the_parser_reads() {
         format!("[{}][]\n", "ß".repeat(500)),
         format!("[^ {}][]\n", "ß".repeat(600)),
         format!("[^ {}][]\n", "x".repeat(998)),
+        // A space of a `[^` label can be a line ending in its definition,
+        // which is none of its size.
+        format!("[^{}\n{}][]\n", "x".repeat(499), "x".repeat(499)),
+        format!("[^{} {}][]\n", "x".repeat(499), "x".repeat(499)),
+        format!("[^{} {}][]\n", "x".repeat(499), "x".repeat(500)),
         // A `[^` with nothing after it is a label of `^`, which `[ ^]:`
         // defines; the pair it closes walls the one around it.
         "[^][]\n".to_owned(),
