@@ -13,6 +13,7 @@ pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
+pub use crate::util::classes::normalize_label;
 pub use drive::{ContainerOpener, NodeHead};
 use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
@@ -216,8 +217,9 @@ pub struct TileDelta {
     pub before: Option<Bounds>,
     /// Where the tile is; `None` for a removed tile.
     pub after: Option<Bounds>,
-    /// The part of `after` that reads otherwise: what is before it in the
-    /// tile and what is after it is as it was, moved. It is the whole tile,
+    /// The part of `after` that reads otherwise: each part of the tile
+    /// before it and after it reads as it did, moved (its bytes, tokens,
+    /// path and nodes). It is the whole tile,
     /// or a part of a long line of it, which
     /// [`Snapshot::tile_nodes_in`] and [`Snapshot::tile_tokens_in`] read
     /// alone. `None` for a removed tile.
@@ -261,6 +263,21 @@ pub struct ResolvedRef {
     pub label: String,
     pub destination: String,
     pub title: Option<String>,
+}
+
+/// A full or collapsed reference that no definition resolves
+/// ([`Snapshot::unresolved_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedReference {
+    /// The reference, from its first `[` to its last `]`, in absolute
+    /// UTF-8 bytes.
+    pub whole: Bounds,
+    /// Its label, between the brackets, in absolute UTF-8 bytes: on
+    /// lines in containers, that holds their prefixes too.
+    pub label: Bounds,
+    /// The label as a definition names it ([`normalize_label`] of its
+    /// text with no container prefix), as the parser looks it up.
+    pub key: String,
 }
 
 /// Immutable, `Send + Sync` document revision snapshot.
@@ -371,6 +388,52 @@ impl Snapshot {
     /// tile and an index among that tile's tokens.
     pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)> {
         self.reader().partner_of(tile, token)
+    }
+
+    /// The token at `offset` of tile `tile`, preferring the one that
+    /// starts there, and the delimiter that it pairs with: its tile and
+    /// the token itself. Only the piece that holds each is read, where
+    /// [`Snapshot::partner_of`] takes the index of the token among those of
+    /// the whole tile. `O(log B + part)`.
+    pub fn partner_at(&self, tile: usize, offset: usize) -> Option<(usize, Token)> {
+        self.reader().partner_at(tile, offset)
+    }
+
+    /// The full and collapsed references (`[text][label]`, `[label][]`,
+    /// and those of images) that no definition resolves and that have
+    /// bytes in tile `tile`, in source order: each whole, its label, in
+    /// absolute UTF-8 bytes, and the label as a definition names it. Each is two pairs of brackets that the parser
+    /// read as `Unresolved`, side by side, that a definition of the label
+    /// would make a link or an image of; the parser recorded what tells
+    /// so, and no text is parsed again. `O(log B + pieces)` for a tile
+    /// with no such bracket; one whose brackets span lines reads the tiles
+    /// that they span.
+    pub fn unresolved_in(&self, tile: usize) -> Vec<UnresolvedReference> {
+        self.reader().unresolved_in(tile).unwrap_or_default()
+    }
+
+    /// The unresolved references of tile `tile` ([`Snapshot::unresolved_in`])
+    /// that meet `part`, in absolute UTF-8 bytes in the tile: only the
+    /// pieces that hold the part are read, with those that the brackets
+    /// around it span. `O(log B + part)` where those are near, as the
+    /// readers of a part of a long line are ([`Snapshot::tile_nodes_in`]).
+    pub fn unresolved_at(&self, tile: usize, part: Bounds) -> Vec<UnresolvedReference> {
+        self.reader().unresolved_at(tile, part).unwrap_or_default()
+    }
+
+    /// The tiles that the brackets of tile `tile` span, and every
+    /// unresolved reference of those tiles ([`Snapshot::unresolved_in`]),
+    /// in source order. Each bracket of those tiles pairs among them, so
+    /// that no reference of a tile among them is past them: a pass over
+    /// the tiles of the document asks one tile of each run and goes on
+    /// after the run, reading each bracket once.
+    pub fn unresolved_around(
+        &self,
+        tile: usize,
+    ) -> (core::ops::Range<usize>, Vec<UnresolvedReference>) {
+        self.reader()
+            .unresolved_around(tile)
+            .unwrap_or((tile..tile + 1, vec![]))
     }
 
     /// The whole of the container at index `depth` of

@@ -115,9 +115,11 @@ fn imports(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// The layer modules of `src/session/`, by file, and the import paths each
-/// one is forbidden: imports go down the layer table of §1 only.
+/// The layer modules of `src/session/`, and the canonical AST below them
+/// all, by file, and the import paths each one is forbidden: imports go
+/// down the layer table of §1 only, and a path written in place is one.
 ///
+/// - `ast` is the data model at the bottom: it reaches no other module.
 /// - `text` (L0) knows no syntax: nothing of the parser, the block tree, the
 ///   relation index, the driver or the readers.
 /// - `tree` (L1, L2) and `index` (L3) are below the driver and the readers.
@@ -126,6 +128,22 @@ fn imports(text: &str) -> Vec<(usize, String)> {
 /// - `driver` (L4) is never reachable from a reader, and never reaches one.
 /// - `read` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
 const FORBIDDEN: &[(&str, &[&str])] = &[
+    (
+        "ast.rs",
+        &[
+            "crate::to_ast",
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
     (
         "session/text.rs",
         &[

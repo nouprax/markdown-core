@@ -14,8 +14,8 @@ use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{
-    Balance, Blocks, BodyRun, Bytes, Depths, Peers, Seal, Seals, Side, TileStats, Tiles, TokenRun,
-    Tokens, Width,
+    Balance, Bares, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats,
+    Tiles, TokenRun, Tokens, Width,
 };
 use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use crate::session::text::TextStore;
@@ -163,27 +163,11 @@ impl CheckpointState {
         self.pos == LinePos::LineStart
     }
 
-    /// How much cells of the row that is open here ended before.
+    /// Whether a row of a table goes on here, in its line: a head row, a
+    /// delimiter row or a row of the body.
     #[must_use]
-    pub fn cells(&self) -> usize {
-        match self.flow {
-            FlowState::TableRow { cells, .. } if self.in_row() => cells,
-            _ => 0,
-        }
-    }
-
-    /// How much cells of the delimiter row that goes on here, in its
-    /// line, ended before.
-    #[must_use]
-    pub fn rule_cells(&self) -> usize {
-        match self.flow {
-            FlowState::TableRow {
-                sort: RowSort::Rule,
-                cells,
-                ..
-            } if self.pos == LinePos::MidLine => cells,
-            _ => 0,
-        }
+    pub fn mid_row(&self) -> bool {
+        self.pos == LinePos::MidLine && matches!(self.flow, FlowState::TableRow { .. })
     }
 
     /// How deep the scope here is: in each container that is open, and in
@@ -236,8 +220,13 @@ pub enum OpenHead {
         rel_min_end: usize,
     },
     /// A row of a table that is cut in its line: its cells are the nodes
-    /// in it. `head` tells that it is the head row of its table.
-    TableRow { rel_start: usize, head: bool },
+    /// in it. `head` tells that it is the head row of its table, which has
+    /// `columns` columns: the row has a cell for each, and no more.
+    TableRow {
+        rel_start: usize,
+        head: bool,
+        columns: usize,
+    },
 }
 
 /// Complete tile-relative block or sibling construct item inside the active container scope.
@@ -379,11 +368,10 @@ pub enum CloseTail {
     DefBody {
         rel_end: usize,
     },
-    /// The row is `absent` cells short of the columns of its table:
-    /// each is an empty cell at its last byte.
+    /// The row ends: a cell that it has no text for, of a column of its
+    /// table, is an empty cell at its last byte.
     TableRow {
         rel_end: usize,
-        absent: usize,
     },
 }
 
@@ -399,6 +387,45 @@ pub enum TileItem {
         has_blank: bool,
     },
     Close(CloseTail),
+}
+
+/// What a bracket of no construct is ([`BareBracket`]), or a bracket
+/// that walls such brackets off from each other. Each tells what is of
+/// itself alone, so that a bracket reads the same whatever the brackets
+/// of other tiles are: what a pair is, is told at its `[`, and whether a
+/// link formed in its text, by the [`BareRole::Link`] in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BareRole {
+    /// The `[` of a pair: `plain` for `[` alone, not for `![` and `^[`;
+    /// `embed` for that of an image, which may hold a link; and `link`
+    /// where the pair could be a link or an image at all, which an inline
+    /// note or a footnote call is not; `caret` for the `[` of `[^` that
+    /// starts no footnote call, whose own label the parser looks up as
+    /// `^` and its text with no whitespace before it.
+    Open {
+        plain: bool,
+        embed: bool,
+        link: bool,
+        caret: bool,
+    },
+    /// The `]` of a pair.
+    Close,
+    /// The `^[` of an inline note, in the text that opens it.
+    NoteOpen,
+    /// The `]` that closes an inline note.
+    NoteClose,
+    /// The `[` of a link that formed, in the text that opens it: a pair
+    /// whose text holds it, and no inline note of that text, is no link.
+    Link,
+}
+
+/// A bracket of the text that is of no construct, and balances
+/// ([`InlineData::bare`]): where it is, in the bytes of the tile, and what
+/// it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BareBracket {
+    pub span: Bounds,
+    pub role: BareRole,
 }
 
 /// Cached, position-independent inline parse artifact of one [`InlineHostSlot`].
@@ -453,7 +480,14 @@ pub struct InlineData {
     /// run of another piece closes.
     pub(crate) halves: (usize, usize),
     /// What the bytes of the text show, whatever they are read as.
-    pub(crate) bare: u64,
+    pub(crate) shown: u64,
+    /// The brackets of the text that are of no construct, but balance:
+    /// those that two pairs side by side would make a reference of, were
+    /// the label defined (`Snapshot::unresolved_in`), and the brackets of
+    /// the inline notes, which wall a link in one off from the brackets
+    /// around it: in order, so that one stack pairs them all, over the
+    /// texts that they span.
+    pub(crate) bare: Vec<BareBracket>,
     /// What raw text that is open before the text, and that it closes
     /// none of, holds of it ([`LexMode::held`]): each part, and what it
     /// is.
@@ -507,6 +541,10 @@ pub struct TileRecord {
     pub tail_blank_quotes: Option<u16>,
     /// True if this tile ends at document EOF and relied on EOF line-ending trimming.
     pub built_at_eof: bool,
+    /// How much cells of the row of a table that the piece is cut in end
+    /// in it: the cells of a row before a piece of it are summed up of
+    /// those of the pieces before ([`crate::session::scope::RowCells`]).
+    pub row_cells: usize,
     pub defs: Vec<DefRecord>,
     /// Unexpanded block-level event stream (tile-relative byte indices).
     pub(crate) block_events: Arc<Vec<Event>>,
@@ -532,15 +570,35 @@ impl TileRecord {
         self.exit_state.ends_tile() && !self.cached_stats.flows(raw)
     }
 
+    /// The items of the piece, but for cells of the row that it starts in
+    /// that the table has no column for: `room` of its cells have one
+    /// ([`TileTree::room`]).
+    pub(crate) fn kept_items(&self, room: usize) -> impl Iterator<Item = &TileItem> {
+        let mut open = self.entry_state.in_row();
+        let mut cells = 0;
+        self.rel_items.iter().filter(move |item| match item {
+            TileItem::Close(_) if open => {
+                open = false;
+                true
+            }
+            TileItem::Node(_) if open => {
+                cells += 1;
+                cells <= room
+            }
+            _ => true,
+        })
+    }
+
     /// Whether the text that `host` reads is in a node of the piece: the
-    /// text of a cell that its table has no column for is in none.
+    /// text of a cell that its table has no column for is in none. `room`
+    /// cells of the row that the piece starts in have a column.
     #[must_use]
-    pub(crate) fn lands(&self, host: &InlineHostSlot) -> bool {
+    pub(crate) fn lands(&self, host: &InlineHostSlot, room: usize) -> bool {
         if !host.in_table_cell {
             return true;
         }
         let mut left: Vec<&Node> = Vec::new();
-        for item in self.rel_items.iter() {
+        for item in self.kept_items(room) {
             match item {
                 TileItem::Node(
                     TileNode::Block(node)
@@ -668,24 +726,7 @@ impl TileRecord {
     /// holds of the node of that raw text, from the start of the piece.
     pub(crate) fn veil(&self, opener: &TileRecord, base: usize, text: &TextStore) -> Option<Node> {
         let (_, lines) = self.veiled()?;
-        let mode = opener.raw_tail()?;
-        // The node of the raw text: the last of the text of `opener`, in
-        // each node that the text leaves open.
-        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = opener.rel_items.last() else {
-            return None;
-        };
-        let mut shell = match &node.kind {
-            Kind::Paragraph { content }
-            | Kind::Heading { content, .. }
-            | Kind::TableCell { content } => content.last()?,
-            _ => return None,
-        };
-        while !matches!(
-            shell.kind,
-            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
-        ) {
-            shell = shell.inner()?.last()?;
-        }
+        let (mode, shell) = opener.raw_shell()?;
         let parts: Vec<(Bounds, Option<String>)> = self
             .hosts
             .iter()
@@ -715,6 +756,52 @@ impl TileRecord {
                 .map_or(lines.span.end, |(bounds, _)| bounds.end),
         );
         Some(Node::new(kind, span))
+    }
+
+    /// The raw text that the text of the piece ends in, where it does,
+    /// and the node of it: the last of the text, in each node that the
+    /// text leaves open.
+    fn raw_shell(&self) -> Option<(LexMode, &Node)> {
+        let mode = self.raw_tail()?;
+        let Some(TileItem::Node(TileNode::Leaf { node, .. })) = self.rel_items.last() else {
+            return None;
+        };
+        let mut shell = match &node.kind {
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content } => content.last()?,
+            _ => return None,
+        };
+        while !matches!(
+            shell.kind,
+            Kind::Code { .. } | Kind::Comment { .. } | Kind::Html { .. } | Kind::Formula { .. }
+        ) {
+            shell = shell.inner()?.last()?;
+        }
+        Some((mode, shell))
+    }
+
+    /// What the pieces that the raw text the piece ends in holds read of
+    /// it ([`TileRecord::veil`]): its sort, and the mode of a formula.
+    pub(crate) fn raw_sort(&self) -> Option<(LexMode, Kind)> {
+        let (mode, shell) = self.raw_shell()?;
+        let kind = match &shell.kind {
+            Kind::Code { .. } => Kind::Code {
+                literal: String::new(),
+            },
+            Kind::Comment { .. } => Kind::Comment {
+                literal: String::new(),
+            },
+            Kind::Html { .. } => Kind::Html {
+                literal: String::new(),
+            },
+            Kind::Formula { mode, .. } => Kind::Formula {
+                mode: *mode,
+                literal: String::new(),
+            },
+            _ => return None,
+        };
+        Some((mode, kind))
     }
 
     /// What the text of the piece ends in, where that is raw text.
@@ -1428,6 +1515,33 @@ impl TileStats {
         };
         let mut all = end(false);
         all.veil = end(true).text;
+        // The brackets of no construct of the hosts, but of the lines that
+        // raw text open where the piece starts holds as written, where the
+        // piece closes none of it.
+        let bares = |veiled: Option<&Node>| {
+            rec.hosts
+                .iter()
+                .filter(|host| !veiled.is_some_and(|node| hosted(node, host)))
+                .flat_map(|host| &host.data.bare)
+                .fold(Bares::default(), |sum, bracket| {
+                    sum.combine(match bracket.role {
+                        BareRole::Open { .. } => Bares::one(true),
+                        BareRole::Close => Bares::one(false),
+                        BareRole::NoteOpen | BareRole::NoteClose | BareRole::Link => Bares::note(),
+                    })
+                })
+        };
+        all.text.bares = bares(None);
+        all.veil.bares = match rec.veiled() {
+            Some((_, node)) if all.veil.open => bares(Some(node)),
+            _ => all.text.bares,
+        };
+        // The cells of a row that goes on after the piece, which starts in
+        // it where it is open in none where the piece starts.
+        all.row = RowCells {
+            cells: rec.row_cells,
+            fresh: !rec.entry_state.mid_row(),
+        };
         all.told()
     }
 }
@@ -1490,6 +1604,34 @@ impl TileTree {
         Some(first..last + 1)
     }
 
+    /// How much cells of the row that piece `piece` starts in, in its
+    /// line, end in the pieces before (`O(log B)`): the column of the
+    /// first cell of the piece. No piece holds it, so a cell more or less
+    /// before reads no piece after again.
+    #[must_use]
+    pub(crate) fn cells_before(&self, piece: usize) -> usize {
+        match self.tile_at(piece) {
+            Some((_, rec)) if rec.entry_state.mid_row() => self.sum_as::<RowCells>(0..piece).cells,
+            _ => 0,
+        }
+    }
+
+    /// How much cells of the row that piece `piece` starts in, in its
+    /// line, its table has a column for: those of the piece after them
+    /// are in no row (`O(log B)`). Of a piece that starts in no row, all.
+    #[must_use]
+    pub(crate) fn room(&self, piece: usize) -> usize {
+        match self.tile_at(piece) {
+            Some((_, rec)) if rec.entry_state.in_row() => match rec.entry_state.flow {
+                FlowState::TableRow { columns, .. } => {
+                    columns.saturating_sub(self.cells_before(piece))
+                }
+                _ => usize::MAX,
+            },
+            _ => usize::MAX,
+        }
+    }
+
     /// What `V` makes of the pieces `pieces`, as they read from what the
     /// first of them starts in (`O(log B)`).
     #[must_use]
@@ -1510,6 +1652,96 @@ impl TileTree {
             Walk::Pass
         });
         sum
+    }
+
+    /// The pieces of `pieces` whose text has brackets of no construct
+    /// ([`Bares`]), each with whether raw text is open where it starts: a
+    /// stretch with none is passed by its summary (`O(log B)` a piece).
+    #[must_use]
+    pub(crate) fn bare_pieces(&self, pieces: Range<usize>) -> Vec<(usize, bool)> {
+        let mut out = vec![];
+        // The `[` of no construct that the pieces so far leave open: a
+        // link or a note walls a pair off only in the text of one, so
+        // where none is open, a stretch with no bracket of no construct
+        // is passed whole.
+        let mut open = 0u32;
+        self.tree.walk(pieces.start, &mut |visit| match visit {
+            Visit::Tree { first, .. } if first >= pieces.end => Walk::Stop,
+            Visit::Tree { stats, flow, .. } => {
+                let bares = stats.lex(flow).bares;
+                if !bares.marks || (open == 0 && bares.unresolved == 0) {
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { index, .. } if index >= pieces.end => Walk::Stop,
+            Visit::Item { item, index, flow } => {
+                let bares = item.cached_stats.lex(flow).bares;
+                if bares.marks && (open > 0 || bares.unresolved > 0) {
+                    out.push((index, flow));
+                }
+                open = open.saturating_sub(bares.balance.closes) + bares.balance.opens;
+                Walk::Pass
+            }
+        });
+        out
+    }
+
+    /// The last piece before piece `before` with which the pieces from
+    /// it to `before` leave `need` brackets of no construct open, or more
+    /// ([`Bares`]): what the `]` after `before` that close none in them
+    /// close. A stretch that leaves fewer open is passed by its summary
+    /// (`O(log B)`).
+    #[must_use]
+    pub(crate) fn bare_back(&self, before: usize, need: u32) -> Option<usize> {
+        let (mut sum, mut found) = (Bares::default(), None);
+        self.tree.walk_back(before, &mut |visit| {
+            let (stats, flow, index) = match &visit {
+                Visit::Tree { stats, flow, .. } => (*stats, *flow, None),
+                Visit::Item { item, index, flow } => (&item.cached_stats, *flow, Some(*index)),
+            };
+            let next = Bares::of(stats, flow).combine(sum);
+            if next.balance.opens < need {
+                sum = next;
+                return Walk::Pass;
+            }
+            match index {
+                Some(index) => {
+                    found = Some(index);
+                    Walk::Stop
+                }
+                None => Walk::Open,
+            }
+        });
+        found
+    }
+
+    /// The first piece from piece `from` on with which the pieces from
+    /// `from` to it close `need` brackets of no construct of those before,
+    /// or more ([`TileTree::bare_back`], `O(log B)`).
+    #[must_use]
+    pub(crate) fn bare_ahead(&self, from: usize, need: u32) -> Option<usize> {
+        let (mut sum, mut found) = (Bares::default(), None);
+        self.tree.walk(from, &mut |visit| {
+            let (stats, flow, index) = match &visit {
+                Visit::Tree { stats, flow, .. } => (*stats, *flow, None),
+                Visit::Item { item, index, flow } => (&item.cached_stats, *flow, Some(*index)),
+            };
+            let next = sum.combine(Bares::of(stats, flow));
+            if next.balance.closes < need {
+                sum = next;
+                return Walk::Pass;
+            }
+            match index {
+                Some(index) => {
+                    found = Some(index);
+                    Walk::Stop
+                }
+                None => Walk::Open,
+            }
+        });
+        found
     }
 
     /// Whether raw text of a paragraph is open where piece `piece`
@@ -2836,11 +3068,6 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
             // field of the list, and where a container ends in the tile
             // is of the containers around it, which the walk tells: the
             // tile reads the same with each.
-            // But for the cells that a row is absent where it ends.
-            TileItem::Close(CloseTail::TableRow { absent, .. }) => {
-                mark.word(1);
-                mark.size(*absent);
-            }
             TileItem::ItemStep { .. } | TileItem::Close(_) => {}
             TileItem::Node(TileNode::Block(node)) => {
                 mark.word(2);
@@ -2967,10 +3194,15 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
                 mark.nodes(rel_term);
             }
             TileItem::Open(OpenHead::PeerDefBody { .. }) => mark.word(16),
-            TileItem::Open(OpenHead::TableRow { rel_start, head }) => {
+            TileItem::Open(OpenHead::TableRow {
+                rel_start,
+                head,
+                columns,
+            }) => {
                 mark.word(18);
                 mark.size(*rel_start);
                 mark.word(u64::from(*head));
+                mark.size(*columns);
             }
         }
     }

@@ -710,6 +710,10 @@ pub struct Lex {
     /// How many of its lines were read as starting in raw text where
     /// none is open: each is read again as text.
     pub lost: u32,
+    /// The brackets of no construct of its text ([`Bares`]).
+    pub bares: Bares,
+    /// The nodes right in the text of its lines ([`Roots`]).
+    pub roots: Roots,
 }
 
 /// Which of two stretches side by side the loose ends of the least deep
@@ -764,6 +768,8 @@ impl Lex {
             tokens: self.tokens.combine(right.tokens),
             span: pick.of(self.span, right.span),
             lost: self.lost + right.lost,
+            bares: self.bares.combine(right.bares),
+            roots: self.roots.combine(right.roots),
             open: right.open,
         }
     }
@@ -782,7 +788,7 @@ impl Lex {
 /// Two summaries are summed up where a node of the tree is built
 /// ([`TileStats::combine`]). A reader sums up the part that it reads
 /// ([`View`]): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
-/// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`].
+/// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`], [`Bares`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileStats {
     /// The bytes of the tiles that end in the stretch.
@@ -821,6 +827,8 @@ pub struct TileStats {
     /// The two are told to be the same: a stretch that starts in no
     /// lines of a paragraph reads the same wherever it starts.
     even: bool,
+    /// The cells of the row of a table that the stretch ends in.
+    pub row: RowCells,
 }
 
 impl TileStats {
@@ -915,6 +923,7 @@ impl TileStats {
                 out.scope = ScopeStats::of_node(node);
                 out.first_anchor_end = anchor_end(item);
                 if let TileNode::Leaf {
+                    node: leaf,
                     resumed,
                     open,
                     lines:
@@ -950,6 +959,11 @@ impl TileStats {
                         },
                         lost: u32::from(*lead),
                         open: *tail,
+                        roots: Roots::of_lines(
+                            leaf.inner_lines().map_or(&[][..], Vec::as_slice),
+                            (*spans, *shared),
+                            *resumed,
+                        ),
                         ..Lex::default()
                     };
                     out.veil = if *resumed && !*lead {
@@ -972,6 +986,7 @@ impl TileStats {
                                 tail_whole: *open,
                             },
                             open: true,
+                            roots: Roots::held(),
                             ..Lex::default()
                         }
                     } else {
@@ -1054,6 +1069,7 @@ impl TileStats {
             // after it.
             veil: if self.even { text } else { then(&self.veil) },
             even: self.even,
+            row: self.row.then(&right.row),
         }
     }
 }
@@ -1070,6 +1086,45 @@ impl View<TileStats> for Bytes {
 
     fn then(&self, right: &Self) -> Self {
         Self(self.0 + right.0)
+    }
+}
+
+/// The part of a summary that is of the rows of tables: how much cells of
+/// the row that the stretch ends in end in it, and whether that row starts
+/// in it. Of the pieces before a piece of a row, it tells the column of
+/// the first cell of that piece: no piece holds its place in its row, so a
+/// cell more or less before it reads no piece after it again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RowCells {
+    /// The cells.
+    pub cells: usize,
+    /// Whether the row starts in the stretch, or no row is open where the
+    /// stretch ends.
+    pub fresh: bool,
+}
+
+impl RowCells {
+    /// That of the stretch of `self` and then that of `right`.
+    #[must_use]
+    pub fn then(&self, right: &Self) -> Self {
+        if right.fresh {
+            *right
+        } else {
+            Self {
+                cells: self.cells + right.cells,
+                fresh: self.fresh,
+            }
+        }
+    }
+}
+
+impl View<TileStats> for RowCells {
+    fn of(stats: &TileStats, _: bool) -> Self {
+        stats.row
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        RowCells::then(self, right)
     }
 }
 
@@ -1451,6 +1506,215 @@ impl View<TileStats> for Spans {
     }
 }
 
+/// The part of a summary that is of the brackets of no construct of the
+/// text of the stretch, as it reads from what it starts in: those of them
+/// that find no partner in it, how much there are, and whether it has any
+/// bracket of no construct or of an inline note. A reader passes a
+/// stretch with none by its summary, so that it reads the pieces that
+/// hold such brackets alone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Bares {
+    /// The `]` that close a `[` before the stretch, and the `[` that it
+    /// leaves open: of no construct, and not of notes, which a note holds.
+    pub balance: Balance,
+    /// How much brackets of no construct it has.
+    pub unresolved: u32,
+    /// Whether it has a bracket of no construct, or one that walls them
+    /// off: the `[` of an inline note or of a link that formed.
+    pub marks: bool,
+}
+
+impl Bares {
+    /// That of one bracket of no construct: one that opens, or one that
+    /// closes.
+    #[must_use]
+    pub fn one(opens: bool) -> Self {
+        Self {
+            balance: Balance {
+                closes: u32::from(!opens),
+                opens: u32::from(opens),
+            },
+            unresolved: 1,
+            marks: true,
+        }
+    }
+
+    /// That of a bracket that walls brackets of no construct off: of an
+    /// inline note, or the `[` of a link.
+    #[must_use]
+    pub fn note() -> Self {
+        Self {
+            marks: true,
+            ..Self::default()
+        }
+    }
+
+    /// That of the stretch of `self` and then of `right`.
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        Self {
+            balance: self.balance.combine(right.balance),
+            unresolved: self.unresolved + right.unresolved,
+            marks: self.marks || right.marks,
+        }
+    }
+}
+
+impl View<TileStats> for Bares {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        stats.lex(raw).bares
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        self.combine(*right)
+    }
+}
+
+/// The nodes right in the text of the lines of a stretch, at the least
+/// depth of the nodes of that text in it: how much start there, and how
+/// its ends go on with what is around it. A walk that passes pieces of a
+/// line by their summary counts the nodes they hold of a title so.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Roots {
+    /// Whether the stretch has lines of text: the default has none.
+    pub live: bool,
+    /// The nodes of the text that it closes and opens.
+    pub spans: Balance,
+    /// How much nodes start at its least depth: not one that a node
+    /// before it goes on in.
+    pub count: u32,
+    /// Where it closes none: whether its first node goes on with raw
+    /// text that is open before it, or with text before it.
+    pub raw_in: bool,
+    pub text_in: bool,
+    /// Where it opens none: whether it leaves raw text open, or ends in
+    /// text.
+    pub raw_out: bool,
+    pub text_out: bool,
+}
+
+impl Roots {
+    /// That of lines of a paragraph whose nodes in the piece are
+    /// `content`, which close and open `spans` of those of the text and
+    /// `shared` of its raw text, and go on from the piece before where
+    /// `resumed`.
+    #[must_use]
+    pub fn of_lines(content: &[Node], (spans, shared): (Balance, Balance), resumed: bool) -> Self {
+        if content.is_empty() && spans == Balance::default() && shared == Balance::default() {
+            return Self::default();
+        }
+        let text =
+            |node: Option<&Node>| node.is_some_and(|node| matches!(node.kind, Kind::Text { .. }));
+        let skip = u32::from(spans.closes > 0);
+        Self {
+            live: true,
+            spans,
+            count: u32::try_from(content.len())
+                .unwrap_or(u32::MAX)
+                .saturating_sub(skip),
+            raw_in: spans.closes == 0 && shared.closes > 0,
+            text_in: resumed && spans.closes == 0 && shared.closes == 0 && text(content.first()),
+            raw_out: spans.opens == 0 && shared.opens > 0,
+            text_out: spans.opens == 0 && shared.opens == 0 && text(content.last()),
+        }
+    }
+
+    /// That of lines that raw text open before them holds as written: of
+    /// the one node of that raw text.
+    #[must_use]
+    pub fn held() -> Self {
+        Self {
+            live: true,
+            count: 1,
+            raw_in: true,
+            raw_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// That of the stretch of `self` and then of `right`.
+    #[must_use]
+    pub fn combine(self, right: Self) -> Self {
+        if !self.live {
+            return right;
+        }
+        if !right.live {
+            return self;
+        }
+        let spans = self.spans.combine(right.spans);
+        match self.spans.opens.cmp(&right.spans.closes) {
+            // `right` is in a node that `self` leaves open.
+            core::cmp::Ordering::Greater => Self {
+                spans,
+                raw_out: false,
+                text_out: false,
+                ..self
+            },
+            // `right` closes what `self` leaves open, and more.
+            core::cmp::Ordering::Less => Self {
+                spans,
+                raw_in: false,
+                text_in: false,
+                ..right
+            },
+            // A side with no node at the least depth is passed through:
+            // what goes on over it goes on from the other side's end.
+            core::cmp::Ordering::Equal if self.count == 0 || right.count == 0 => Self {
+                live: true,
+                spans,
+                count: self.count + right.count,
+                raw_in: if self.count == 0 {
+                    self.raw_in && right.raw_in
+                } else {
+                    self.raw_in
+                },
+                text_in: if self.count == 0 {
+                    self.text_in && right.text_in
+                } else {
+                    self.text_in
+                },
+                raw_out: if right.count == 0 {
+                    self.raw_out && right.raw_out
+                } else {
+                    right.raw_out
+                },
+                text_out: if right.count == 0 {
+                    self.text_out && right.text_out
+                } else {
+                    right.text_out
+                },
+            },
+            core::cmp::Ordering::Equal => {
+                // A node that goes on over the seam is counted once, on
+                // the left; at the least depth, a node of the left goes
+                // on with the first of the right where they fuse.
+                let fused = self.spans.opens == 0
+                    && ((self.raw_out && right.raw_in) || (self.text_out && right.text_in));
+                Self {
+                    live: true,
+                    spans,
+                    count: self.count + right.count - u32::from(fused),
+                    raw_in: self.raw_in,
+                    text_in: self.text_in,
+                    raw_out: right.raw_out,
+                    text_out: right.text_out,
+                }
+            }
+        }
+    }
+}
+
+impl View<TileStats> for Roots {
+    fn of(stats: &TileStats, raw: bool) -> Self {
+        stats.lex(raw).roots
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        self.combine(*right)
+    }
+}
+
 /// The part of a summary that counts tiles, as the stretch reads from
 /// what it starts in: the pieces that end a tile, where no node of the
 /// text that the stretch closes or leaves open is open.
@@ -1629,6 +1893,13 @@ mod tests {
         }
         out.push(format!("{line}\n"));
         out.push(format!("> {line}\n> - {line}\n\n%%{line}\n"));
+        // Brackets that no definition resolves, walled by notes and links,
+        // on lines and pieces of their own; and a row wider than a piece,
+        // whose cells go on from a piece into the next.
+        let words = "[a][undef] ^[note [b][c] word] [d\ne][f] [g](u) [h ".repeat(40);
+        out.push(format!("{words}\ni][j]\n\n> [k\n> l][m]\n"));
+        let row = "| cell ".repeat(300);
+        out.push(format!("| a | b |\n| - | - |\n{row}|\n| x `y | z` |\n"));
         out
     }
 
@@ -1705,7 +1976,22 @@ mod tests {
         check::<Tiles>(&all);
         check::<Tokens>(&all);
         check::<Seals>(&all);
+        assert!(all.iter().any(|stats| stats.text.bares.unresolved > 0));
+        assert!(all.iter().any(|stats| stats.text.bares.marks));
+        assert!(all.iter().any(|stats| stats.text.bares.balance.closes > 0));
+        assert!(all.iter().any(|stats| stats.text.bares.balance.opens > 0));
+        assert!(all.iter().any(|stats| stats.text.roots.count > 1));
+        assert!(all.iter().any(|stats| stats.veil.roots != stats.text.roots));
+        assert!(all
+            .iter()
+            .any(|stats| stats.row.cells > 0 && !stats.row.fresh));
+        assert!(all
+            .iter()
+            .any(|stats| stats.row.cells > 0 && stats.row.fresh));
         check::<Loose>(&all);
+        check::<Bares>(&all);
+        check::<Roots>(&all);
+        check::<RowCells>(&all);
         check::<(Peers, Spans)>(&all);
     }
 

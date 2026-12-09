@@ -329,10 +329,14 @@ container in two, the tiles of the part whose fields are as they were are
 each looked at with what is around them still.
 
 `touched` is inside `after` and is read alone (`tile_nodes_in(tile, touched)`
-returns exactly it). What the tile holds before it and after it has the bytes
-and the tokens it had, shifted (but for where a partner is, which is
-counted in the read a token is of), so an edit in a line of any length costs the
-host the part and not the line. It is the whole of `after` for a tile that
+returns exactly it). Each part of the tile before it and after it reads as it
+did, shifted: its bytes, its tokens, its path and its nodes, so a host that
+keeps what it read of each part reads none of them again, and an edit in a
+line of any length costs the host the part and not the line. A part copies
+fields of nodes around it (the kind of a block cut in parts, the column of
+the first cell of a part of a row, the fields of a citation), so where one of
+those is another, `touched` holds each part that shows it
+([language server](language-server.md) §6.1). It is the whole of `after` for a tile that
 came, and wherever a change is not of one place in the tile (a `Container`
 field, another shape of the path, the block the line is of).
 

@@ -9,8 +9,8 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    note_end, Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode,
-    Node, Note, Placement, Record, Referent, Status,
+    code_whole, formula_whole, note_end, Attributes, Bounds, Delimiter, Destination, Dimensions,
+    Flavor, Flow, Kind, Mode, Node, Note, Placement, Record, Referent, Status,
 };
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
@@ -24,10 +24,10 @@ use crate::session::tree::{
 use crate::tokenizer::{Container, FlowState, LexMode, LineLeaf, RowSort, SpanEnds};
 use crate::util::{
     character_reference::{decode as decode_character_reference, decode_at},
-    classes::{normalize_label, whitespace},
+    classes::whitespace,
     infer::{filled as infer_filled, list_item_loose, list_loose, table_align},
     properties,
-    slice::{label, Position, Slice},
+    slice::{caret_label, Position, Slice},
 };
 use core::str;
 use std::collections::HashMap;
@@ -360,7 +360,7 @@ impl<'a> Compiler<'a> {
         let end = self.end(index);
         match self.labels.iter().find(|(at, _)| *at == end) {
             Some((_, id)) => id.clone(),
-            None => normalize_label(&label(self.bytes, self.events, index, self.exits[index])),
+            None => caret_label(self.bytes, self.events, index, self.exits[index]),
         }
     }
 
@@ -1443,7 +1443,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn table_row(&mut self, index: usize, columns: usize) -> Node {
-        let (mut cells, _) = self.row_cells(index, (None, columns), false);
+        let (mut cells, _) = self.row_cells(index, (false, columns), false);
         // A absent cell takes the last byte of its row.
         let end = self.end(index);
         let start = end.saturating_sub(1).max(self.start(index));
@@ -1458,16 +1458,18 @@ impl<'a> Compiler<'a> {
     }
 
     /// The cells that the row at `index` has here, of a table of `columns`
-    /// columns. In a tile that starts in the row, `before` of its cells
+    /// columns. In a tile that starts in the row (`before`), cells of it
     /// are in tiles before, and the pipe before the tile opens the first
-    /// cell here. The row has no more cells than its table has columns.
+    /// cell here: each cell here is told, as the tile does not know how
+    /// much are before. Else the row has no more cells than its table has
+    /// columns.
     /// A tile that ends in the text of a cell (`cut`) has what is here of
     /// that cell as the last one, also when none of its text is: whether
     /// it is one of the cells of the row is told with them.
     fn row_cells(
         &mut self,
         index: usize,
-        (before, columns): (Option<usize>, usize),
+        (before, columns): (bool, usize),
         cut: bool,
     ) -> (Vec<Node>, bool) {
         let mut cells = vec![];
@@ -1494,8 +1496,8 @@ impl<'a> Compiler<'a> {
             let mut end = self.end(child);
             match dividers[..] {
                 // The pipe before the tile opens the cell.
-                [close, ..] if before.is_some() && cells.is_empty() => end = self.start(close),
-                [] if before.is_some() && cells.is_empty() => {}
+                [close, ..] if before && cells.is_empty() => end = self.start(close),
+                [] if before && cells.is_empty() => {}
                 [open, close, ..] => {
                     start = self.end(open);
                     end = self.start(close);
@@ -1512,7 +1514,7 @@ impl<'a> Compiler<'a> {
                 [] => {}
             }
             // A cell no divider opens starts after the whitespace before it.
-            if start == self.start(child) && !(before.is_some() && cells.is_empty()) {
+            if start == self.start(child) && !(before && cells.is_empty()) {
                 if let Some(&first) = parts.first() {
                     if self.name(first) == Name::SpaceOrTab && end > self.end(first) {
                         start = self.end(first);
@@ -1527,7 +1529,7 @@ impl<'a> Compiler<'a> {
                 self.span(start, end),
             ));
         }
-        let left = columns.saturating_sub(before.unwrap_or(0));
+        let left = if before { usize::MAX } else { columns };
         // The cell that the tile ends in starts after the pipe that
         // closes the last one here.
         let end = self.end(index);
@@ -2195,8 +2197,9 @@ impl<'a> Compiler<'a> {
             (_, "\\\\[") => Form::Square,
             _ => Form::Dollar,
         };
-        body = formula_body(form, body);
-        if lead.is_none() && !tail {
+        let whole = lead.is_none() && !tail;
+        body = formula_body(form, body, whole);
+        if whole {
             formula_whole(&mut body);
         }
         Kind::Formula {
@@ -2628,11 +2631,14 @@ pub(crate) fn script_text(nodes: &mut [Node]) {
 const CODE_BREAK: char = ' ';
 const RAW_BREAK: char = '\n';
 
-/// What is here of the body of a formula of `form`: `$`...`$` loses its
-/// backticks, and the backslash forms unescape their closing bracket.
-fn formula_body(form: Form, body: String) -> String {
+/// What is here of the body of a formula of `form`: the backslash forms
+/// unescape their closing bracket, and `$`...`$` that is `whole` here,
+/// in one piece, loses its backticks. A part of one in more pieces keeps
+/// them: a formula that starts with a backtick is read in one piece, and
+/// a part whose ends are backticks is no such formula.
+fn formula_body(form: Form, body: String, whole: bool) -> String {
     match form {
-        Form::Dollar if body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
+        Form::Dollar if whole && body.len() > 1 && body.starts_with('`') && body.ends_with('`') => {
             body[1..body.len() - 1].to_string()
         }
         Form::Round => body.replace("\\)", ")"),
@@ -2680,39 +2686,9 @@ pub(crate) fn raw_held<'a>(
         (Kind::Html { .. }, _) => Some(Kind::Html { literal }),
         (Kind::Formula { mode, .. }, LexMode::Formula { form }) => Some(Kind::Formula {
             mode: *mode,
-            literal: formula_body(form, literal),
+            literal: formula_body(form, literal, false),
         }),
         _ => None,
-    }
-}
-
-/// The literal of a code span, of all that is between its sequences: a
-/// space at each end is the sequences', where there is other than spaces.
-pub(crate) fn code_whole(literal: &mut String) {
-    let bytes = literal.as_bytes();
-    if bytes.len() > 2
-        && bytes[0] == b' '
-        && bytes[bytes.len() - 1] == b' '
-        && !bytes.iter().all(|byte| *byte == b' ')
-    {
-        literal.pop();
-        literal.remove(0);
-    }
-}
-
-/// The literal of a formula, of all that is between its sequences: one
-/// space or line ending is off each end, when both ends have one and the
-/// body is not all of them.
-pub(crate) fn formula_whole(literal: &mut String) {
-    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
-    let bytes = literal.as_bytes();
-    if bytes.len() > 1
-        && pad(bytes[0])
-        && pad(bytes[bytes.len() - 1])
-        && !bytes.iter().all(|byte| pad(*byte))
-    {
-        literal.pop();
-        literal.remove(0);
     }
 }
 
@@ -2977,10 +2953,10 @@ pub(crate) fn compile_tile_items(
 
     let mut out: Vec<TileItem> = Vec::new();
     let mut tasks: Vec<SpineTask> = Vec::new();
-    // The row of a table that the tile starts in, and how much cells of
-    // it are before the tile: the first row here goes on with it.
+    // The row of a table that the tile starts in: the first row here goes
+    // on with it.
     let mut resumed_row = match input.entry_flow {
-        FlowState::TableRow { sort, cells, .. } => Some((sort, cells)),
+        FlowState::TableRow { sort, .. } => Some(sort),
         _ => None,
     };
 
@@ -3287,7 +3263,7 @@ impl Compiler<'_> {
         &mut self,
         index: usize,
         input: &TileCompileInput<'_>,
-        resumed: &mut Option<(RowSort, usize)>,
+        resumed: &mut Option<RowSort>,
         out: &mut Vec<TileItem>,
     ) {
         let mut count = entry_columns(input);
@@ -3310,7 +3286,7 @@ impl Compiler<'_> {
                 .map(|rule| rule_flows(&self.bytes[self.start(rule)..self.end(rule)]))
                 .unwrap_or_default()
                 .into();
-            if matches!(before, Some((RowSort::Rule, _))) {
+            if before == Some(RowSort::Rule) {
                 out.push(TileItem::Node(TileNode::TableRule {
                     rel_span: span,
                     flows,
@@ -3360,14 +3336,16 @@ impl Compiler<'_> {
 
     /// The items of the row at `index`: a node when the tile has the whole
     /// row, and else its cells in the row that opens or closes here.
-    /// `before` is the row that the tile starts in, when this is that row;
-    /// its table has `count` columns, and `head` tells that this is its
-    /// head row.
+    /// `before` is the row that the tile starts in, when this is that row:
+    /// how much cells of it are before is of the pieces before, so all of
+    /// its cells here are told, and the walk that makes the row keeps those
+    /// its table has a column for. Its table has `count` columns, and
+    /// `head` tells that this is its head row.
     fn row_items(
         &mut self,
         index: usize,
         input: &TileCompileInput<'_>,
-        (before, count): (Option<(RowSort, usize)>, usize),
+        (before, count): (Option<RowSort>, usize),
         head: bool,
         out: &mut Vec<TileItem>,
     ) {
@@ -3381,16 +3359,14 @@ impl Compiler<'_> {
             out.push(TileItem::Open(OpenHead::TableRow {
                 rel_start: self.lead(index),
                 head,
+                columns: count,
             }));
         }
-        let cells = before.map(|(_, cells)| cells);
         // The cell whose text the tile starts in, and the one whose text
         // it ends in: lines of a text leaf, as those of a paragraph are.
         let lead = before.is_some() && input.entry_flow.text();
         let cut = open && input.exit_flow.text();
-        let left = count.saturating_sub(cells.unwrap_or(0));
-        let (cells, tail) = self.row_cells(index, (cells, count), cut);
-        let absent = left - cells.len();
+        let (cells, tail) = self.row_cells(index, (before.is_some(), count), cut);
         let last = cells.len().checked_sub(1);
         for (at, node) in cells.into_iter().enumerate() {
             let resumed = lead && at == 0;
@@ -3422,7 +3398,6 @@ impl Compiler<'_> {
         if !open {
             out.push(TileItem::Close(CloseTail::TableRow {
                 rel_end: self.end(index),
-                absent,
             }));
         }
     }

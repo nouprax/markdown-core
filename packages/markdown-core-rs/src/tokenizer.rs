@@ -16,6 +16,7 @@ use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
 use crate::session::index::DefKey;
 use crate::session::profile::{Feature, RuleId};
+use crate::session::tree::BareRole;
 use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
 
@@ -99,8 +100,6 @@ pub enum FlowState {
         columns: usize,
         /// Which row it is.
         sort: RowSort,
-        /// How much cells the row has before the border.
-        cells: usize,
         /// Whether the border is in the text of a cell, which goes on
         /// after it: that cell is none of those before.
         text: bool,
@@ -780,6 +779,7 @@ impl SpanEnds {
     pub const RAWS: u64 = (((1 << Self::TICKS) - 1) << 8)
         | Self::PERCENT
         | Self::DOLLARS
+        | Self::DOLLAR_CLOSE
         | Self::ROUND
         | Self::BRACKET
         | Self::CLOSE_COMMENT
@@ -795,6 +795,10 @@ impl SpanEnds {
     pub const DOLLARS: u64 = 1 << 34;
     pub const ROUND: u64 = 1 << 35;
     pub const BRACKET: u64 = 1 << 36;
+    /// What a `$` formula that the end of the text stopped scans for: a
+    /// `$` that closes one, not after whitespace, not before a digit, and
+    /// not the first of a pair, by the bytes right around it.
+    pub const DOLLAR_CLOSE: u64 = 1 << 42;
 
     /// What a title that `close` closes scans for.
     #[must_use]
@@ -893,7 +897,55 @@ impl SpanEnds {
                 _ => 0,
             };
         }
+        if shows & Self::DOLLAR != 0 && Self::closes_dollar(bytes) {
+            shows |= Self::DOLLAR_CLOSE;
+        }
         shows
+    }
+
+    /// Whether `bytes` hold a `$` that closes a `$` formula, as the body
+    /// of one reads them: a `\` holds the punctuation after it, so an odd
+    /// count of them right before a run of `$` holds its first; each `$`
+    /// of the run that is left but the last is the first of a pair; and
+    /// the last closes where no digit is after it, and no whitespace is
+    /// right before it where it is the run alone. The bytes start a line,
+    /// or where a line is cut, which no `$` is right after: what is before
+    /// them is whitespace, as a `$` formula reads it.
+    fn closes_dollar(bytes: &[u8]) -> bool {
+        let mut at = 0;
+        while let Some(found) = bytes[at..].iter().position(|byte| *byte == b'$') {
+            let start = at + found;
+            let end = start
+                + bytes[start..]
+                    .iter()
+                    .take_while(|byte| **byte == b'$')
+                    .count();
+            at = end;
+            if bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let slashes = bytes[..start]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count();
+            let size = end - start;
+            let closes = if slashes % 2 == 1 {
+                // A `$` is right before the rest: no whitespace.
+                let left = size - 1;
+                left % 2 == 1
+            } else {
+                let white = slashes == 0
+                    && start
+                        .checked_sub(1)
+                        .is_none_or(|before| matches!(bytes[before], b'\t' | b'\n' | b'\r' | b' '));
+                size % 2 == 1 && (size > 1 || !white)
+            };
+            if closes {
+                return true;
+            }
+        }
+        false
     }
 
     /// What a construct that the end of the text stopped waits for, of
@@ -1150,6 +1202,10 @@ pub struct Tokenizer<'a> {
     /// they start: where they end and the name that tells what they could
     /// have been. The data construct reads each as an event of that name.
     pub marks: BTreeMap<usize, (usize, Name)>,
+    /// What each bracket of no construct that the text marked is, by where
+    /// it starts: the marker of each that the text holds in the end tells
+    /// it ([`crate::session::tree::BareBracket`]).
+    pub roles: BTreeMap<usize, BareRole>,
     /// The construct tried last, at the furthest start, that did not form.
     pub missed: Option<Missed>,
     /// The loose ends of the text read so far.
@@ -1304,6 +1360,7 @@ impl<'a> Tokenizer<'a> {
             asks: Vec::new(),
             lookups: 0,
             marks: BTreeMap::new(),
+            roles: BTreeMap::new(),
             missed: None,
             ends: SpanEnds::default(),
             miss: None,
@@ -1556,6 +1613,25 @@ impl<'a> Tokenizer<'a> {
             {
                 attempt.opener = Some(end);
             }
+        }
+    }
+
+    /// A construct is at a byte that tells where it ends: where that is
+    /// the end of a text that is cut in its line, what it is turns on the
+    /// text after. It reads on ([`SpanEnds::MORE`]), and the text after
+    /// is asked of it.
+    pub fn ends_here(&mut self) {
+        if self.current.is_none() {
+            self.reads_to(self.point.index);
+        }
+    }
+
+    /// A construct read the text up to `end` to tell what it is: where
+    /// that is the end of a text that is cut in its line, it reads on
+    /// ([`Tokenizer::ends_here`]).
+    pub fn reads_to(&mut self, end: usize) {
+        if self.seams.1 && end >= self.fed_end() {
+            self.ends.offers |= SpanEnds::MORE;
         }
     }
 

@@ -35,8 +35,19 @@ fn local(bounds: Bounds, base: usize) -> Bounds {
 }
 
 fn look(snapshot: &Snapshot, tile: usize) -> Look {
-    let nodes = snapshot.tile_nodes(tile).expect("expected a tile");
-    let tokens = snapshot.tile_tokens(tile).expect("expected a tile");
+    let bounds = snapshot.tile_bounds_at(tile).expect("expected a tile");
+    look_in(snapshot, tile, bounds)
+}
+
+/// What the part of `tile` that holds `bounds` reads as, with offsets from
+/// the start of the part.
+fn look_in(snapshot: &Snapshot, tile: usize, bounds: Bounds) -> Look {
+    let nodes = snapshot
+        .tile_nodes_in(tile, bounds)
+        .expect("expected a part");
+    let tokens = snapshot
+        .tile_tokens_in(tile, bounds)
+        .expect("expected a part");
     let base = nodes.bounds.start;
     let mut labels = vec![];
     let mut list = nodes.nodes;
@@ -156,6 +167,19 @@ fn check_part(
         Bounds::new(part.end, after.end),
     );
     for (one, two) in [first, last] {
+        // Each part of the tile there reads as it did, moved: a host that
+        // keeps what it read of a part reads none of them again.
+        let mut at = two.start;
+        while at < two.end {
+            let now_part = look_in(new, now, Bounds::new(at, at));
+            let back = one.start + (at - two.start);
+            assert_eq!(
+                look_in(old, was, Bounds::new(back, back)),
+                now_part,
+                "{tile:?}: the part at {at} outside its part reads otherwise in {source:?}"
+            );
+            at += now_part.size;
+        }
         assert_eq!(
             clip(old, was, one, one.start),
             clip(new, now, two, two.start),
