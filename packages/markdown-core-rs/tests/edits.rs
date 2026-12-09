@@ -5254,6 +5254,61 @@ fn a_cell_is_cut_in_its_text() {
     }
 }
 
+/// A cell of a row cut in its text holds its inline nodes whole in each
+/// part, as a line of a paragraph does: a link, an emphasis and a
+/// citation that span pieces of the cell read in every part as they do in
+/// the whole tile, and an edit of the destination in a later piece tells
+/// the piece that the link opens in.
+#[test]
+fn a_construct_that_spans_pieces_of_a_cell_reads_whole_in_each_part() {
+    let source = format!(
+        "| a | b |\n| - | - |\n| [{}](https://example.com/1) *{}* @smith [p. 1] |\n",
+        "word ".repeat(250),
+        "word ".repeat(250),
+    );
+    let session = open(&source, DialectProfile::core(), false);
+    let snapshot = session.snapshot();
+    assert!(snapshot.piece_count() > 3, "{}", snapshot.piece_count());
+    assert_eq!(snapshot.materialize_ast(), baseline_parse(&source));
+    checks::check_nodes(&source, &snapshot);
+    checks::check_tokens(&source, &snapshot);
+    let url = source.find("https://").expect("the url");
+    let open = source.find("[word").expect("the link");
+    let tile = snapshot.tile_at_byte(url).expect("the tile");
+    let part = snapshot
+        .tile_nodes_in(tile, Bounds::new(url, url))
+        .expect("a part");
+    let mut left: Vec<&Node> = part.nodes.iter().collect();
+    left.extend(part.path.iter().map(|head| &head.shell));
+    let mut found = false;
+    while let Some(node) = left.pop() {
+        if let Kind::Link { .. } = &node.kind {
+            assert!(format!("{node:?}").contains("example.com/1"), "{node:?}");
+            found = true;
+        }
+        left.extend(node.owned());
+    }
+    assert!(found, "{part:?}");
+    let mut session = session;
+    let (_, diff) = session
+        .submit_edits(session.revision(), &[Edit::replace(url + 8, url + 15, "example.org")])
+        .expect("edit");
+    let touched = diff
+        .tiles
+        .iter()
+        .find_map(|tile| tile.touched)
+        .expect("touched");
+    assert!(touched.start <= open && touched.end > url, "{diff:?}");
+    let steps = [
+        FuzzStep::Lone(Edit::replace(url + 8, url + 15, "example.org")),
+        FuzzStep::Lone(Edit::insert(open + 1, "*")),
+        FuzzStep::Lone(Edit::insert(source.len() - 4, "\n")),
+    ];
+    for short in [false, true] {
+        check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+}
+
 /// What a line asks of the text far after where it starts, the text is
 /// asked again after an edit there, and the piece that asked is read
 /// again where the text tells otherwise: a head row of a table asks the

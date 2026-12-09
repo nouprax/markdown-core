@@ -270,10 +270,13 @@ impl Node {
         }
     }
 
-    /// The nodes that these lines of a paragraph or a heading hold.
+    /// The nodes that these lines of a paragraph, a heading or a cell of
+    /// a row hold: the text that a cut piece holds a part of.
     pub(crate) fn inner_lines(&self) -> Option<&Vec<Node>> {
         match &self.kind {
-            Kind::Paragraph { content } | Kind::Heading { content, .. } => Some(content),
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content } => Some(content),
             _ => None,
         }
     }
