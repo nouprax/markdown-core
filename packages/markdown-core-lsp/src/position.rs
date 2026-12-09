@@ -39,7 +39,7 @@ pub fn to_byte(text: SourceText<'_>, position: Position, unit: Unit) -> usize {
     let end = line_end(text, position.line);
     let start_unit = text.to_unit(start, unit).expect("a line start");
     let end_unit = text.to_unit(end, unit).expect("a line end");
-    let target = (start_unit + position.character).min(end_unit);
+    let target = start_unit.saturating_add(position.character).min(end_unit);
     // An offset inside a surrogate pair is the start of the pair.
     text.to_byte(target, unit)
         .or_else(|_| text.to_byte(target - 1, unit))

@@ -25,7 +25,7 @@ use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
     TileRecord, TileTree,
 };
-use crate::to_ast::{code_whole, comment_whole, formula_whole, metadata_whole, script_text};
+use crate::to_ast::{comment_whole, metadata_whole, script_text};
 use core::ops::Range;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
@@ -500,24 +500,8 @@ fn trim_to(nodes: &mut Vec<Node>, cut: usize, text: &TextStore) {
 /// what the pieces before hold of it. `whole` tells that it ends here:
 /// what comes after its closer is then of the node.
 fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
-    match (&mut last.kind, &rel.kind) {
-        (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
-            value.push_str(more);
-            if whole {
-                code_whole(value);
-            }
-        }
-        (Kind::Comment { literal: value }, Kind::Comment { literal: more })
-        | (Kind::Html { literal: value }, Kind::Html { literal: more }) => {
-            value.push_str(more);
-        }
-        (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
-            value.push_str(more);
-            if whole {
-                formula_whole(value);
-            }
-        }
-        _ => return,
+    if !last.kind.fuse_raw(&rel.kind, whole) {
+        return;
     }
     last.span.end = base + rel.span.end;
     if whole {

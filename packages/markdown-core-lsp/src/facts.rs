@@ -177,16 +177,44 @@ pub struct Flag {
 }
 
 /// A heading, or the share of one that a part holds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HeadingFact {
     pub level: u8,
+    /// From the first byte of the heading in this part to the last: of its
+    /// opener and of the tokens it owns, so no container prefix before it
+    /// and no blank line after it. A share that holds none of it has its
+    /// start past its end.
     pub start: usize,
     pub end: usize,
-    /// The text it shows (the literals of its inline nodes), in this part.
-    pub text: String,
+    /// The text it shows in this part, in order.
+    pub text: Vec<Shown>,
     /// This part goes on with a heading that an earlier part of the tile
     /// opened.
     pub continued: bool,
+}
+
+/// A stretch of the text a heading shows: the literals of its inline
+/// nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown {
+    Text(String),
+    /// The share of a code span or a formula that a cut parts: a raw text
+    /// whose padding comes off its ends only once it is whole
+    /// ([`Kind::fuse_raw`]). `open` and `close` are as [`LinkFact`]'s.
+    Raw {
+        kind: Kind,
+        open: bool,
+        close: bool,
+    },
+}
+
+impl HeadingFact {
+    fn show(&mut self, text: &str) {
+        match self.text.last_mut() {
+            Some(Shown::Text(last)) => last.push_str(text),
+            _ => self.text.push(Shown::Text(text.to_owned())),
+        }
+    }
 }
 
 /// A link or an embed with a URL, or with the label of a definition.
@@ -320,7 +348,7 @@ pub struct DefinitionFact {
 }
 
 /// Everything the server shows of one part.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     pub tokens: Vec<SemanticToken>,
     pub flags: Vec<Flag>,
@@ -343,6 +371,9 @@ struct Frame {
     category: Option<Category>,
     outer: u32,
     heading: Option<usize>,
+    /// The node or container is a block that a fence closes, which can
+    /// be missing: its opening fence is unclosed where no fence closes it.
+    fenced: bool,
 }
 
 impl Frame {
@@ -350,6 +381,7 @@ impl Frame {
         category: None,
         outer: 0,
         heading: None,
+        fenced: false,
     };
 
     fn inner(self, kind: &Kind) -> Self {
@@ -358,8 +390,12 @@ impl Frame {
                 category: Some(category),
                 outer: self.outer | self.category.map_or(0, Category::style),
                 heading: self.heading,
+                fenced: fenced(kind),
             },
-            None => self,
+            None => Self {
+                fenced: fenced(kind),
+                ..self
+            },
         }
     }
 }
@@ -396,18 +432,12 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
     // Frames of the containers of the path, outermost first.
     let mut heads = Vec::with_capacity(nodes.path.len());
     let mut frame = Frame::ROOT;
-    let mut open_fences = Vec::new();
     for (depth, head) in nodes.path.iter().enumerate() {
         frame = head_frame(frame, head, nodes.bounds, base, &mut facts);
         heads.push(frame);
         let depth = u16::try_from(depth).expect("a path deeper than u16");
-        if head.opener.is_some() {
-            if folds(&head.shell.kind) {
-                facts.opens.push(depth);
-            }
-            if fenced(&head.shell.kind) && !head.closed {
-                open_fences.push(TokenOwner::Container(depth));
-            }
+        if head.opener.is_some() && folds(&head.shell.kind) {
+            facts.opens.push(depth);
         }
     }
 
@@ -418,22 +448,21 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         let ordinal = u32::try_from(frames.len()).expect("more nodes than u32");
         let mut own = outer.inner(&node.kind);
         let (start, end) = rel(node.span);
-        // A link starts with its opening bracket; a share of one that starts
-        // with anything else goes on from a part before.
-        // Only links ask, and tokens are in source order: a binary search,
-        // not a scan for each node.
-        let linked = matches!(
-            node.kind,
-            Kind::Link { .. } | Kind::Embed { .. } | Kind::CrossLink { .. }
-        );
-        // The opening delimiter is the link's own: a share that goes on with
+        // A link, a code span or a formula starts with its opening
+        // delimiter; a share of one that starts with anything else goes on
+        // from a part before. Only these ask, and tokens are in source
+        // order: a binary search, not a scan for each node.
+        let raw = matches!(node.kind, Kind::Code { .. } | Kind::Formula { .. });
+        let linked = matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. });
+        let shared = linked || raw;
+        // The opening delimiter is the node's own: a share that goes on with
         // a child that opens (`*world*`) starts with the child's.
         let mark_of = |token: &Token, role: MarkRole| {
             token.owner == TokenOwner::Node(ordinal)
                 && matches!(token.class, Class::Delimiter(mark) if mark.role == role)
         };
         let at_start = tokens.partition_point(|token| token.bounds.start < node.span.start);
-        let opens = linked
+        let opens = shared
             && tokens[at_start..]
                 .iter()
                 .take_while(|token| token.bounds.start == node.span.start)
@@ -445,7 +474,7 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             .iter()
             .all(|token| matches!(token.class, Class::Prefix | Class::Space));
         let cut = tokens.partition_point(|token| token.bounds.start < node.span.end);
-        let closes = linked
+        let closes = shared
             && tokens[..cut]
                 .iter()
                 .rev()
@@ -460,13 +489,11 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                     level: *level,
                     start,
                     end,
-                    text: String::new(),
+                    text: vec![],
                     continued: false,
                 });
             }
-            Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. }
-                if !matches!(dest, Destination::Cross { .. }) =>
-            {
+            Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. } => {
                 if let Destination::Reference(label) = dest {
                     facts.labels.push(LabelFact {
                         start,
@@ -495,9 +522,25 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             // The text a heading shows is the text of its inline nodes, as
             // the parser read it: escapes and entities resolved, and no
             // destination, title or label of a link.
-            Kind::Text { literal } | Kind::Code { literal } | Kind::Formula { literal, .. } => {
+            Kind::Text { literal } => {
                 if let Some(index) = own.heading {
-                    facts.headings[index].text.push_str(literal);
+                    facts.headings[index].show(literal);
+                }
+            }
+            // A code span or a formula that a cut parts is whole only once
+            // each share of it is read.
+            Kind::Code { literal } | Kind::Formula { literal, .. } => {
+                if let Some(index) = own.heading {
+                    let heading = &mut facts.headings[index];
+                    if open && close {
+                        heading.show(literal);
+                    } else {
+                        heading.text.push(Shown::Raw {
+                            kind: node.kind.clone(),
+                            open,
+                            close,
+                        });
+                    }
                 }
             }
             // A cross link is a leaf: it shows its label, or else its
@@ -505,24 +548,19 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             Kind::CrossLink { dest, label } | Kind::CrossEmbed { dest, label, .. } => {
                 if let Some(index) = own.heading {
                     let shown = label.clone().unwrap_or_else(|| destination_text(dest));
-                    facts.headings[index].text.push_str(&shown);
+                    facts.headings[index].show(&shown);
                 }
             }
             // A topic is a leaf: it shows its name after its `#`.
             Kind::Topic { name } => {
                 if let Some(index) = own.heading {
-                    let text = &mut facts.headings[index].text;
-                    text.push('#');
-                    text.push_str(name);
+                    facts.headings[index].show(&format!("#{name}"));
                 }
             }
             Kind::SoftBreak | Kind::LineBreak => {
                 if let Some(index) = own.heading {
-                    facts.headings[index].text.push(' ');
+                    facts.headings[index].show(" ");
                 }
-            }
-            Kind::CodeBlock { closed: false, .. } if fenced(&node.kind) => {
-                open_fences.push(TokenOwner::Node(ordinal));
             }
             _ => {}
         }
@@ -539,6 +577,16 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             TokenOwner::Tile => Frame::ROOT,
         };
         let (start, end) = rel(token.bounds);
+        if token.class == Class::Space {
+            continue;
+        }
+        // What a heading owns widens it: whitespace at its ends is not of
+        // it.
+        if let Some(index) = at.heading {
+            let heading = &mut facts.headings[index];
+            heading.start = heading.start.min(start);
+            heading.end = heading.end.max(end);
+        }
         let mut modifiers = at.outer;
         match token.class {
             Class::Space => continue,
@@ -553,6 +601,11 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                 modifiers |= modifier::DELIMITER;
                 let flag = match mark.state {
                     MarkState::Paired => None,
+                    // The opening fence of a block that no fence closes.
+                    MarkState::Unclosed if at.fenced => {
+                        modifiers |= modifier::UNCLOSED;
+                        Some(FlagCode::UnclosedFence)
+                    }
                     MarkState::Unclosed => {
                         modifiers |= modifier::UNCLOSED;
                         Some(FlagCode::UnclosedDelimiter)
@@ -570,14 +623,6 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                 if let Some(code) = flag {
                     facts.flags.push(Flag { start, end, code });
                 }
-                if let Some(place) = open_fences.iter().position(|owner| *owner == token.owner) {
-                    open_fences.remove(place);
-                    facts.flags.push(Flag {
-                        start,
-                        end,
-                        code: FlagCode::UnclosedFence,
-                    });
-                }
             }
         }
         facts.tokens.push(SemanticToken {
@@ -588,7 +633,6 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         });
     }
 
-    facts.flags.sort_by_key(|flag| (flag.start, flag.end));
     facts
 }
 
@@ -603,12 +647,19 @@ fn head_frame(
 ) -> Frame {
     let mut frame = outer.inner(&head.shell.kind);
     if let Kind::Heading { level, .. } = head.shell.kind {
+        // The tokens it owns in the part widen it from where it opens; one
+        // that goes on from a part before is none of this part until they
+        // do (its start past its end).
+        let (start, end) = head.opener.map_or((part.end - base, 0), |opener| {
+            let at = opener.bounds.start - base;
+            (at, at)
+        });
         frame.heading = Some(facts.headings.len());
         facts.headings.push(HeadingFact {
             level,
-            start: 0,
-            end: part.end - base,
-            text: String::new(),
+            start,
+            end,
+            text: vec![],
             continued: head.opener.is_none(),
         });
     }

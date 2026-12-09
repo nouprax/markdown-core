@@ -48,3 +48,16 @@ fn positions_past_an_end_are_clamped() {
     // Past the last line: the end of the text.
     assert_eq!(to_byte(source, at(9, 0), Unit::Utf8), text.len());
 }
+
+/// A character past any end is the end of its line, not an overflow.
+#[test]
+fn a_far_character_is_the_end_of_its_line() {
+    let text = "first\nsecond\nthird";
+    let session = Session::open(text, DialectProfile::core()).expect("opens");
+    let snapshot = session.snapshot();
+    let source = snapshot.source_text();
+    for unit in [Unit::Utf8, Unit::Utf16] {
+        assert_eq!(to_byte(source, at(1, usize::MAX), unit), 12, "{unit:?}");
+        assert_eq!(to_byte(source, at(2, usize::MAX), unit), text.len());
+    }
+}

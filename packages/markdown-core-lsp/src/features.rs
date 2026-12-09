@@ -3,10 +3,12 @@
 //! document and writes nothing.
 
 use crate::document::Document;
-use crate::facts::{destination_text, whole, FlagCode, SemanticToken};
-use crate::ledger::{All, Index, Meets, With};
+use crate::facts::{
+    destination_text, whole, DefinitionFact, FlagCode, LinkFact, SemanticToken, Shown,
+};
+use crate::ledger::{All, Index, Meets, Part, With};
 use crate::position::{line_end, to_position, to_range, Position};
-use markdown_core::ast::{Bounds, Destination, Kind, Node};
+use markdown_core::ast::{Bounds, Destination, Kind};
 use markdown_core::session::{
     normalize_label, Class, OwnerId, Partner, ResolvedRef, Snapshot, SourceText, Token, Unit,
     UnresolvedReference,
@@ -253,19 +255,49 @@ struct Heading {
 
 fn headings(document: &Document) -> Vec<Heading> {
     let mut out: Vec<Heading> = Vec::new();
+    // The code span or formula that the shares so far hold of, until its
+    // last share makes it whole.
+    let mut raw: Option<Kind> = None;
     for (base, fact) in each(document, Index::Headings, |facts| &facts.headings) {
-        let bounds = Bounds::new(base + fact.start, base + fact.end);
-        match out.last_mut() {
+        let held = fact.start <= fact.end;
+        let bounds = Bounds::new(base + fact.start, base + fact.end.max(fact.start));
+        let heading = match out.last_mut() {
             Some(last) if fact.continued => {
-                last.bounds.end = bounds.end;
-                last.text.push_str(&fact.text);
+                if held {
+                    last.bounds.end = last.bounds.end.max(bounds.end);
+                }
+                last
             }
-            _ => out.push(Heading {
-                level: fact.level,
-                bounds,
-                section: 0,
-                text: fact.text.clone(),
-            }),
+            _ => {
+                raw = None;
+                out.push(Heading {
+                    level: fact.level,
+                    bounds,
+                    section: 0,
+                    text: String::new(),
+                });
+                out.last_mut().expect("a heading")
+            }
+        };
+        for shown in &fact.text {
+            match shown {
+                Shown::Text(text) => heading.text.push_str(text),
+                Shown::Raw { kind, open, close } => {
+                    match raw.as_mut() {
+                        Some(was) if !open => {
+                            was.fuse_raw(kind, *close);
+                        }
+                        _ => raw = Some(kind.clone()),
+                    }
+                    if *close {
+                        if let Some(Kind::Code { literal } | Kind::Formula { literal, .. }) =
+                            raw.take()
+                        {
+                            heading.text.push_str(&literal);
+                        }
+                    }
+                }
+            }
         }
     }
     let len = document.snapshot().len_bytes();
@@ -534,45 +566,47 @@ pub fn links(document: &Document, uri: &str, unit: Unit) -> Vec<Value> {
 
 // Requests at a position.
 
-/// The innermost node of `nodes` around `byte` that `wanted` takes.
-fn innermost<'a>(
-    nodes: &'a [Node],
-    byte: usize,
-    wanted: &impl Fn(&Kind) -> bool,
-) -> Option<&'a Node> {
-    let mut found = None;
-    let mut level: Vec<&Node> = nodes.iter().collect();
-    while let Some(node) = level
-        .iter()
-        .find(|node| node.span.start <= byte && byte < node.span.end.max(node.span.start + 1))
-        .copied()
-    {
-        if wanted(&node.kind) {
-            found = Some(node);
-        }
-        level = node.owned();
-    }
-    found
-}
-
-/// The hover of a link, an embed or a reference definition at `byte`.
+/// The hover of a link, an embed or a reference definition at `byte`,
+/// read from the ledger. The range is that of the whole link: a link that
+/// goes on past the part at `byte` is followed through the parts before
+/// and after it to where it opens and closes (`O(log P + K)` for a link of
+/// `K` parts).
 pub fn hover(document: &Document, byte: usize, unit: Unit) -> Option<Value> {
     let snapshot = document.snapshot();
     let tile = snapshot.tile_at_byte(byte)?;
-    let read = snapshot.tile_nodes_in(tile, Bounds::new(byte, byte))?;
-    let found = innermost(&read.nodes, byte, &|kind| {
-        matches!(
-            kind,
-            Kind::Link { .. } | Kind::Embed { .. } | Kind::Reference { .. }
-        )
-    })?;
-    let (dest, caption) = match &found.kind {
-        Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. } => {
-            resolved(snapshot, dest, title.as_ref())
-                .unwrap_or_else(|| (destination_text(dest), title.clone()))
+    let parts = parts_at(
+        document,
+        tile,
+        byte.checked_sub(snapshot.tile_bounds_at(tile)?.start)?,
+    );
+    let found = around(
+        parts.iter().flat_map(|part| {
+            let links = part
+                .part
+                .facts
+                .links
+                .iter()
+                .enumerate()
+                .map(|(index, fact)| {
+                    let bounds = Bounds::new(part.start + fact.start, part.start + fact.end);
+                    (bounds, Hovered::Link(part.clone(), index))
+                });
+            let definitions = part.part.facts.definitions.iter().map(|fact| {
+                let bounds = Bounds::new(part.start + fact.start, part.start + fact.end);
+                (bounds, Hovered::Definition(bounds, fact))
+            });
+            links.chain(definitions)
+        }),
+        byte,
+    )?;
+    let (bounds, dest, caption) = match found.1 {
+        Hovered::Link(at, index) => {
+            let fact = &at.part.facts.links[index];
+            let (dest, caption) = resolved(snapshot, &fact.destination, fact.title.as_ref())
+                .unwrap_or_else(|| (destination_text(&fact.destination), fact.title.clone()));
+            (link_bounds(document, &at, index), dest, caption)
         }
-        Kind::Reference { dest, title, .. } => (destination_text(dest), title.clone()),
-        _ => return None,
+        Hovered::Definition(bounds, fact) => (bounds, fact.destination.clone(), fact.title.clone()),
     };
     let mut value = format!("`{dest}`");
     if let Some(caption) = caption {
@@ -581,43 +615,161 @@ pub fn hover(document: &Document, byte: usize, unit: Unit) -> Option<Value> {
     }
     Some(json!({
         "contents": { "kind": "markdown", "value": value },
-        "range": range(snapshot.source_text(), found.span, unit),
+        "range": range(snapshot.source_text(), bounds, unit),
     }))
 }
 
-/// The item of `items` (bounds, item) around `at`: the innermost one that
-/// holds it (a reference image can be inside a reference link), or else one
-/// that ends at it. Two links can touch, and the byte where one ends is the
-/// first byte of the other. Items come outer first (facts are read in tree
-/// order), so of two that hold `at` with the same bounds, which happens when
-/// both are clipped to a part inside them, the later is the inner.
-fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<T> {
-    let mut inner: Option<(usize, T)> = None;
-    let mut ending = None;
-    for (bounds, item) in items {
-        let width = bounds.end - bounds.start;
-        if bounds.start <= at && at < bounds.end {
-            if inner.as_ref().is_none_or(|(was, _)| width <= *was) {
-                inner = Some((width, item));
-            }
-        } else if bounds.end == at && ending.is_none() {
-            ending = Some(item);
+/// What a hover is of: the share of a link in a part, by its place in
+/// the links of the part, or a definition with its absolute bounds.
+enum Hovered<'a> {
+    Link(At<'a>, usize),
+    Definition(Bounds, &'a DefinitionFact),
+}
+
+/// A part of the ledger where it is: its tile and its absolute start.
+#[derive(Clone)]
+struct At<'a> {
+    tile: usize,
+    start: usize,
+    part: &'a Part,
+}
+
+/// The parts of `tile` that meet `at`, relative to the tile, ends included.
+fn parts_at(document: &Document, tile: usize, at: usize) -> Vec<At<'_>> {
+    let snapshot = document.snapshot();
+    let (Some(owner), Some(bounds)) = (snapshot.tile_owner_at(tile), snapshot.tile_bounds_at(tile))
+    else {
+        return vec![];
+    };
+    document
+        .ledger
+        .parts(owner, &Meets(at, at))
+        .into_iter()
+        .map(|(start, part)| At {
+            tile,
+            start: bounds.start + start,
+            part,
+        })
+        .collect()
+}
+
+/// The part before `at`: in its tile, or the last of the tile before.
+fn part_before<'a>(document: &'a Document, at: &At<'a>) -> Option<At<'a>> {
+    let base = document.snapshot().tile_bounds_at(at.tile)?.start;
+    if at.start > base {
+        return parts_at(document, at.tile, at.start - base)
+            .into_iter()
+            .find(|part| part.start < at.start);
+    }
+    let tile = at.tile.checked_sub(1)?;
+    let bounds = document.snapshot().tile_bounds_at(tile)?;
+    parts_at(document, tile, bounds.end - bounds.start).pop()
+}
+
+/// The part after `at`: in its tile, or the first of the tile after.
+fn part_after<'a>(document: &'a Document, at: &At<'a>) -> Option<At<'a>> {
+    let end = at.start + at.part.len;
+    let bounds = document.snapshot().tile_bounds_at(at.tile)?;
+    if end < bounds.end {
+        return parts_at(document, at.tile, end - bounds.start)
+            .into_iter()
+            .find(|part| part.start >= end);
+    }
+    parts_at(document, at.tile + 1, 0).into_iter().next()
+}
+
+/// Which link of `before` each link of `after` that goes on from it joins,
+/// by their places in the links of their parts, as [`whole`] joins them:
+/// the links that `before` leaves open and those that `after` does not
+/// open, outer first, each of the second joining the first of those left
+/// of the first that names the same target.
+fn joins(before: &[LinkFact], after: &[LinkFact]) -> Vec<(usize, usize)> {
+    let left: Vec<usize> = (0..before.len()).filter(|&at| !before[at].close).collect();
+    let mut cursor = 0;
+    let mut out = vec![];
+    for (index, share) in after.iter().enumerate().filter(|(_, share)| !share.open) {
+        if let Some(found) = left[cursor..]
+            .iter()
+            .position(|&at| before[at].destination == share.destination)
+        {
+            out.push((left[cursor + found], index));
+            cursor += found + 1;
         }
     }
-    inner.map(|(_, item)| item).or(ending)
+    out
+}
+
+/// The whole of the link whose share in `at` is its link `index`.
+fn link_bounds(document: &Document, at: &At<'_>, index: usize) -> Bounds {
+    let fact = &at.part.facts.links[index];
+    let mut bounds = Bounds::new(at.start + fact.start, at.start + fact.end);
+    let (mut here, mut place) = (at.clone(), index);
+    while !here.part.facts.links[place].open {
+        let Some(before) = part_before(document, &here) else {
+            break;
+        };
+        let joined = joins(&before.part.facts.links, &here.part.facts.links);
+        let Some(&(from, _)) = joined.iter().find(|(_, to)| *to == place) else {
+            break;
+        };
+        bounds.start = before.start + before.part.facts.links[from].start;
+        (here, place) = (before, from);
+    }
+    let (mut here, mut place) = (at.clone(), index);
+    while !here.part.facts.links[place].close {
+        let Some(after) = part_after(document, &here) else {
+            break;
+        };
+        let joined = joins(&here.part.facts.links, &after.part.facts.links);
+        let Some(&(_, to)) = joined.iter().find(|(from, _)| *from == place) else {
+            break;
+        };
+        bounds.end = after.start + after.part.facts.links[to].end;
+        (here, place) = (after, to);
+    }
+    bounds
+}
+
+/// The item of `items` (bounds, item) around `at`, and whether it holds
+/// `at`: the innermost one that holds it (a reference image can be inside
+/// a reference link), or else the innermost one that ends at it. Two links
+/// can touch, and the byte where one ends is the first byte of the other.
+/// Items come outer first (facts are read in tree order), so of two with
+/// the same bounds, which happens when both are clipped to a part inside
+/// them, the later is the inner.
+fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<(bool, T)> {
+    let mut inner: Option<(usize, T)> = None;
+    let mut ending: Option<(usize, T)> = None;
+    for (bounds, item) in items {
+        let width = bounds.end - bounds.start;
+        let slot = if bounds.start <= at && at < bounds.end {
+            &mut inner
+        } else if bounds.end == at {
+            &mut ending
+        } else {
+            continue;
+        };
+        if slot.as_ref().is_none_or(|(was, _)| width <= *was) {
+            *slot = Some((width, item));
+        }
+    }
+    inner
+        .map(|(_, item)| (true, item))
+        .or_else(|| ending.map(|(_, item)| (false, item)))
 }
 
 /// The label of the innermost reference link around `byte`: the resolved
 /// one from the ledger, the unresolved one from the core, which reads the
 /// part at `byte` and the brackets around it. A tile with no bracket of
 /// its own can be in the label of one (`[a][` on a line before, `]` on a
-/// line after), so every tile asks. Links nest and never cross, so when
-/// both are around `byte` the one that starts later is the inner: where
-/// the resolved one opens in its part, the starts tell; where it goes on
-/// from a part before and the unresolved one starts before that part
-/// too, the resolved links that go on through the part at `byte` are
-/// those around its first byte that go on past their part, and the
-/// resolved one holds it exactly when all of those that it is in do.
+/// line after), so every tile asks. A link that holds `byte` is around it
+/// before one that only ends at it. Links nest and never cross, so when
+/// both are around `byte` in the same way the one that starts later is
+/// the inner: where the resolved one opens in its part, the starts tell;
+/// where it goes on from a part before and the unresolved one starts
+/// before that part too, the resolved links that go on through the part
+/// at `byte` are those around it that go on past their part, and the
+/// resolved one is inner exactly when all of those that it is in do.
 fn label_at(document: &Document, byte: usize) -> Option<String> {
     let snapshot = document.snapshot();
     let tile = snapshot.tile_at_byte(byte)?;
@@ -631,10 +783,12 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
         .map(|found| (found.whole, (found.whole, found.key)));
     let bare = around(open, byte);
     match (resolved, bare) {
-        (Some(share), None) => Some(share.label),
-        (None, Some((_, key))) => Some(key),
-        (Some(share), Some((whole, bare))) => {
-            let inner = if share.open {
+        (Some((_, share)), None) => Some(share.label),
+        (None, Some((_, (_, key)))) => Some(key),
+        (Some((holds, share)), Some((bare_holds, (whole, bare)))) => {
+            let inner = if holds != bare_holds {
+                holds
+            } else if share.open {
                 share.bounds.start > whole.start
             } else if whole.start >= share.part {
                 false
@@ -647,7 +801,7 @@ fn label_at(document: &Document, byte: usize) -> Option<String> {
                         other.part == share.part
                             && !other.open
                             && other.bounds.start <= byte
-                            && byte < other.bounds.end
+                            && (byte < other.bounds.end || (!holds && other.bounds.end == byte))
                     })
                     .count();
                 let start = whole.start;
@@ -774,7 +928,7 @@ fn label_key_at(document: &Document, byte: usize) -> Option<String> {
         }),
         byte,
     )?;
-    Some(normalize_label(label))
+    Some(normalize_label(label.1))
 }
 
 /// The usages of the label at, or defined at, `byte`: those of the

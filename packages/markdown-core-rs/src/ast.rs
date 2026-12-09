@@ -633,6 +633,35 @@ impl Node {
 }
 
 impl Kind {
+    /// Take `more`, the raw text of the next share of a node of this kind
+    /// that a cut between reads parts (a code span, a formula, a comment,
+    /// HTML), into this one. `whole` tells that `more` is its last share:
+    /// a code span or a formula then takes the padding off its ends, as one
+    /// read whole does. False, and nothing taken, where `more` is of
+    /// another kind or this is no raw text.
+    pub fn fuse_raw(&mut self, more: &Kind, whole: bool) -> bool {
+        match (self, more) {
+            (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
+                value.push_str(more);
+                if whole {
+                    crate::to_ast::code_whole(value);
+                }
+            }
+            (Kind::Comment { literal: value }, Kind::Comment { literal: more })
+            | (Kind::Html { literal: value }, Kind::Html { literal: more }) => {
+                value.push_str(more);
+            }
+            (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
+                value.push_str(more);
+                if whole {
+                    crate::to_ast::formula_whole(value);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Call `visit` on each node this node owns, in canonical walk order.
     fn each_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Node)) {
         match self {

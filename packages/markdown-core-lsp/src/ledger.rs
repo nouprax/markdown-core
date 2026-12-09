@@ -16,7 +16,7 @@ use markdown_core::session::{EditDiff, OwnerId, Snapshot};
 use std::collections::{HashMap, HashSet};
 
 /// The facts of one part of a tile.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub len: usize,
     pub facts: Facts,

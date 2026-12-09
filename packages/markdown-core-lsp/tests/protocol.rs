@@ -768,3 +768,176 @@ fn unresolved_references_are_those_the_parser_reads() {
     client.open("^[   ][undef]\n");
     assert_eq!(unresolved(&client), []);
 }
+
+/// What a position in a reference is in: a link that holds the position
+/// is meant before one that only ends at it, on one line as on many.
+#[test]
+fn a_link_that_holds_a_position_is_meant_before_one_that_ends_at_it() {
+    let text = "![[a][undef]][defined]\n\n[defined]: https://example.com\n";
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(text);
+    let found = client.result(
+        "textDocument/definition",
+        json!({ "textDocument": client.doc(), "position": client.position(12) }),
+    );
+    assert_eq!(found["range"]["start"]["line"], 2, "{found}");
+    let pad = "word ".repeat(300);
+    for text in [
+        "[![a][defined]][undef]\n\n[defined]: https://example.com\n".to_owned(),
+        format!("[![a {pad}\nb][defined]][undef]\n\n[defined]: https://example.com\n"),
+    ] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(&text);
+        let at = text.find("][undef]").expect("the end of the label");
+        let found = client.result(
+            "textDocument/definition",
+            json!({ "textDocument": client.doc(), "position": client.position(at) }),
+        );
+        assert!(found.is_null(), "{text:?}: {found}");
+        let used = client.result(
+            "textDocument/references",
+            json!({
+                "textDocument": client.doc(),
+                "position": client.position(at),
+                "context": { "includeDeclaration": false },
+            }),
+        );
+        let used = used.as_array().expect("a list");
+        assert_eq!(used.len(), 1, "{text:?}: {used:?}");
+        assert_eq!(used[0]["range"]["start"]["character"], 0, "{text:?}");
+    }
+}
+
+fn codes(client: &Client) -> Vec<String> {
+    client
+        .diagnostics()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|each| each["code"].as_str().expect("a code").to_owned())
+        .collect()
+}
+
+/// The opening fence of a block that no fence closes is one unclosed
+/// fence, and no unclosed delimiter beside it.
+#[test]
+fn an_unclosed_fence_is_reported_once() {
+    for text in ["$$\n", "$$\nx\n", "```rust\nx\n", ":::note\n"] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(text);
+        assert_eq!(codes(&client), ["unclosed-fence"], "{text:?}");
+    }
+}
+
+/// The range of a heading is from its opener to the end of what it owns:
+/// no container prefix before it and no blank line after it, however long
+/// it is.
+#[test]
+fn a_heading_range_is_the_heading_alone() {
+    let long = "word ".repeat(300);
+    for (text, end) in [
+        ("> # Short\n\n\nNext\n".to_owned(), (0, 9)),
+        (format!("> # {long}\n\n\nNext\n"), (0, 4 + long.len() - 1)),
+        ("> First\n> Second\n> ===\n\n\nNext\n".to_owned(), (2, 5)),
+    ] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(&text);
+        let symbols = client.result(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": client.doc() }),
+        );
+        let range = &symbols[0]["selectionRange"];
+        assert_eq!(
+            range["start"],
+            json!({ "line": 0, "character": 2 }),
+            "{text:?}"
+        );
+        assert_eq!(
+            range["end"],
+            json!({ "line": end.0, "character": end.1 }),
+            "{text:?}"
+        );
+    }
+}
+
+/// A code span or a formula that a cut parts shows as one read whole: the
+/// padding comes off its ends once.
+#[test]
+fn a_heading_name_holds_a_long_code_span_as_a_whole_one() {
+    let long = "word ".repeat(300);
+    for (open, close) in [("`", "`"), ("$$", "$$")] {
+        let text = format!("# pre {open} {long}{close} post\n");
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(&text);
+        let symbols = client.result(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": client.doc() }),
+        );
+        assert_eq!(
+            symbols[0]["name"],
+            format!("pre {} post", long.trim_end()),
+            "{open}"
+        );
+    }
+}
+
+/// The range of a hover is the whole link, however much parts and lines
+/// it spans.
+#[test]
+fn a_hover_is_over_the_whole_link() {
+    let long = "word ".repeat(500);
+    let line = "word ".repeat(300);
+    for text in [
+        format!("[{long}](https://example.com)\n"),
+        format!("[{line}\nsecond](https://example.com)\n"),
+        format!("> [{line}\n> second](https://example.com)\n"),
+        "a [b](https://example.com) c\n".to_owned(),
+    ] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(&text);
+        let start = text.find('[').expect("a link");
+        let end = text.find(".com)").expect("a target") + 5;
+        let expected = (client.position(start), client.position(end));
+        for at in [
+            start,
+            start + 1,
+            text.find("word")
+                .map_or(start + 2, |at| at + 600)
+                .min(end - 1),
+            end - 2,
+        ] {
+            let found = client.result(
+                "textDocument/hover",
+                json!({ "textDocument": client.doc(), "position": client.position(at) }),
+            );
+            assert_eq!(found["contents"]["value"], "`https://example.com`");
+            assert_eq!(
+                (
+                    found["range"]["start"].clone(),
+                    found["range"]["end"].clone()
+                ),
+                expected,
+                "{at} in {:?}",
+                &text[..20]
+            );
+        }
+    }
+}
+
+/// Headers that end without a length, or input that ends in them, are no
+/// message.
+#[test]
+fn headers_without_a_length_are_invalid() {
+    for bytes in [
+        &b"Content-Type: x\r\n\r\n{}"[..],
+        &b"\r\n{}"[..],
+        &b"Content-Length: 2\r\n"[..],
+        &b"Content-Type: x"[..],
+    ] {
+        let mut input = Cursor::new(bytes.to_vec());
+        let error = transport::read(&mut input).expect_err("no message");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{bytes:?}");
+    }
+    let mut input = Cursor::new(Vec::new());
+    assert!(transport::read(&mut input).expect("reads").is_none());
+}
