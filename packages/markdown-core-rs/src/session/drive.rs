@@ -1916,6 +1916,12 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
         );
         let all = leaf && run.ends == (true, true);
+        // A row holds cells, a column each: a cell that the stretch has a
+        // share of is a node of the row, whose span is that share (from
+        // its pipe where the cell starts in the stretch, to its end where
+        // it ends there), as a node of the text that a part is cut in is.
+        let cell = matches!(kind, Kind::TableCell { .. });
+        let extent = run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor));
         let head = Head {
             shown: NodeHead {
                 slot,
@@ -1927,8 +1933,23 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     local.then(|| opener(start, narrow_wide(heads))),
                 )
             },
-            bounds: whole.bounds,
-            extent: run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor)),
+            bounds: if all || !cell {
+                whole.bounds
+            } else {
+                Bounds::new(
+                    if run.ends.0 {
+                        whole.bounds.start
+                    } else {
+                        extent.start
+                    },
+                    if run.ends.1 {
+                        whole.bounds.end
+                    } else {
+                        extent.end
+                    },
+                )
+            },
+            extent,
             frame,
             literal: if strips && all {
                 run.literal.map(comment_whole)
@@ -1936,7 +1957,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 run.literal
             },
             lead: run.lead.max(if local { heads } else { 0 }),
-            whole: all,
+            whole: all || cell,
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -2825,8 +2846,11 @@ impl ScopeSink for PathSink {
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
         if head.whole {
+            // A cell is a node of its row, and no shell of a path.
             out.push((head.bounds.start, false, true));
-            self.shells.push((head.bounds, head.shown.shell));
+            if !matches!(head.shown.shell.kind, Kind::TableCell { .. }) {
+                self.shells.push((head.bounds, head.shown.shell));
+            }
         } else {
             self.heads.push(head);
             out.append(&mut items);

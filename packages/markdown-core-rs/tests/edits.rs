@@ -5284,6 +5284,67 @@ fn a_pair_before_a_suffix_cut_at_the_end_lists_no_line_before_it() {
     }
 }
 
+/// A row holds cells, a column each, in every part of it: a cell that a
+/// part has a share of is a node of the row there, with the inline nodes
+/// of that share, and the table shows the columns of those cells alone.
+/// So it is with one column, with three, with a cell past the columns of
+/// the head, and with a head row that is cut.
+#[test]
+fn a_part_of_a_row_holds_its_cells_as_nodes() {
+    let words = "word ".repeat(300);
+    let cases = [
+        (format!("| a |\n| - |\n| `x` *y* **{words}** |\n"), 1),
+        (
+            format!("| a | b | c |\n| :- | :-: | -: |\n| `x` *y* **{words}** | 2 | 3 |\n"),
+            1,
+        ),
+        (
+            format!("| a |\n| - |\n| ok | {} |\n", "excess ".repeat(300)),
+            0,
+        ),
+        (
+            format!("| `x` *y* **{words}** | b |\n| - | - |\n| c | d |\n"),
+            1,
+        ),
+    ];
+    for (source, cells) in cases {
+        for short in [false, true] {
+            let snapshot = open(&source, DialectProfile::core(), short).snapshot();
+            assert_eq!(snapshot.materialize_ast(), baseline_parse(&source));
+            checks::check_nodes(&source, &snapshot);
+            checks::check_tokens(&source, &snapshot);
+            let at = source
+                .find("`x`")
+                .or_else(|| source.find("excess"))
+                .expect("a cell")
+                + 1;
+            let tile = snapshot.tile_at_byte(at).expect("the tile");
+            let part = snapshot
+                .tile_nodes_in(tile, Bounds::new(at, at))
+                .expect("a part");
+            assert!(
+                matches!(
+                    part.path.last().map(|head| &head.shell.kind),
+                    Some(Kind::TableRow { .. })
+                ),
+                "{source:?}: {part:?}"
+            );
+            assert_eq!(part.nodes.len(), cells, "{source:?}: {part:?}");
+            if cells == 1 {
+                assert!(matches!(part.nodes[0].kind, Kind::TableCell { .. }));
+                let shown = format!("{:?}", part.nodes[0]);
+                assert!(shown.contains("Emphasis"), "{source:?}: {shown}");
+                let Some(Kind::Table { columns, .. }) =
+                    part.path.first().map(|head| &head.shell.kind)
+                else {
+                    panic!("{source:?}: {part:?}");
+                };
+                assert_eq!(columns.len(), 1, "{source:?}: {part:?}");
+            }
+        }
+    }
+}
+
 /// A cell of a row cut in its text holds its inline nodes whole in each
 /// part, as a line of a paragraph does: a link, an emphasis and a
 /// citation that span pieces of the cell read in every part as they do in
