@@ -5,7 +5,8 @@
 .idea/runConfigurations/*
 !.idea/runConfigurations/All_Kotlin_tests.xml
 .tools/
-.vscode/
+.vscode/*
+!.vscode/settings.json
 *.iml
 *.py[cod]
 *.swp

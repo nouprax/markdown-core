@@ -1,0 +1,6 @@
+{
+    "rust-analyzer.linkedProjects": [
+        "packages/markdown-core-rs/Cargo.toml",
+        "packages/markdown-core-rs/fuzz/Cargo.toml"
+    ]
+}

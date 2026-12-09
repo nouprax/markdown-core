@@ -114,7 +114,7 @@ if [ "$physical" = true ]; then
     generated=$(find . -type d \
         \( -name .build -o -name .cxx -o -name .gradle \
         -o -name .kotlin -o -name .pnpm-store -o -name .swiftpm -o -name .tools \
-        -o -name .vscode -o -name build -o -name DerivedData -o -name dist \
+        -o -name build -o -name DerivedData -o -name dist \
         -o -name node_modules -o -name target \) \
         -not -path './.git/*' -not -path './scripts/build' -prune -print | sort)
     if [ -n "$generated" ]; then
@@ -122,14 +122,15 @@ if [ "$physical" = true ]; then
         fail "generated, cache, dependency, or IDE directories remain"
     fi
 
-    idea_residue=$(
+    # .idea and .vscode may hold only their tracked, shared files.
+    ide_residue=$(
         {
-            git ls-files --others --exclude-standard -- .idea
-            git ls-files --others --ignored --exclude-standard -- .idea
+            git ls-files --others --exclude-standard -- .idea .vscode
+            git ls-files --others --ignored --exclude-standard -- .idea .vscode
         } | sort -u
     )
-    if [ -n "$idea_residue" ]; then
-        printf '%s\n' "$idea_residue" >&2
+    if [ -n "$ide_residue" ]; then
+        printf '%s\n' "$ide_residue" >&2
         fail "untracked or ignored IDE state remains"
     fi
 
