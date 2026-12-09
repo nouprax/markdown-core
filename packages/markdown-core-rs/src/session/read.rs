@@ -1294,18 +1294,6 @@ impl Reader<'_> {
         Some(out)
     }
 
-    /// The brackets of no construct of `tile`, with what each is
-    /// ([`Snapshot::tile_bare_at`]).
-    pub(crate) fn bare_of_tile(&self, tile: usize) -> Option<Vec<(Bounds, String)>> {
-        let brackets = self.bare_in(self.pieces(tile)?)?;
-        Some(
-            brackets
-                .into_iter()
-                .map(|bracket| (bracket.span, format!("{:?}", bracket.role)))
-                .collect(),
-        )
-    }
-
     /// The full and collapsed references that no definition resolves and
     /// that have bytes in `tile`, each whole and its label, in source
     /// order: two pairs of brackets of no construct side by side that a

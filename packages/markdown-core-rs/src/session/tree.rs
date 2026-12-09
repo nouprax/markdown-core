@@ -3199,37 +3199,6 @@ fn own_mark(rec: &TileRecord, veiled: Option<usize>) -> u64 {
     let veil = veiled.map(|_| LexMode::Comment);
     rec.leaves_in(0, veil, &mut Units::default(), &mut list);
     mark.leaves(&list);
-    // The brackets of no construct and of inline notes, of the text that
-    // the piece reads as text ([`Bares`]).
-    let held = veiled.and_then(|index| match rec.rel_items.get(index) {
-        Some(TileItem::Node(TileNode::Leaf { node, .. })) => Some(node),
-        _ => None,
-    });
-    for host in &rec.hosts {
-        if held.is_some_and(|node| hosted(node, host)) {
-            continue;
-        }
-        for bracket in &host.data.bare {
-            mark.bounds(bracket.span);
-            mark.word(match bracket.role {
-                BareRole::Open {
-                    plain,
-                    embed,
-                    link,
-                    caret,
-                } => {
-                    1 | u64::from(plain) << 4
-                        | u64::from(embed) << 5
-                        | u64::from(link) << 6
-                        | u64::from(caret) << 7
-                }
-                BareRole::Close => 2,
-                BareRole::NoteOpen => 3,
-                BareRole::NoteClose => 4,
-                BareRole::Link => 5,
-            });
-        }
-    }
     mark.0
 }
 

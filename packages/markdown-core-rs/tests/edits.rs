@@ -5254,6 +5254,36 @@ fn a_cell_is_cut_in_its_text() {
     }
 }
 
+/// Whether a `[` pairs with a `]` before a suffix that the end of the
+/// text stops is a fact of the brackets of no construct, not of the
+/// tokens or nodes of the tile: closing `[ ...` with `](` at the end of
+/// the text reads the line before as it read, and the diff does not list
+/// it.
+#[test]
+fn a_pair_before_a_suffix_cut_by_the_end_lists_no_line_before_it() {
+    let source = format!("[ {}\na", "word ".repeat(250));
+    for short in [false, true] {
+        let mut session = open(&source, DialectProfile::core(), short);
+        let before = session.snapshot();
+        let (after, diff) = session
+            .submit_edits(before.revision(), &[Edit::insert(source.len(), "](")])
+            .expect("edit");
+        let text = format!("{source}](");
+        diffs::check_diff(&text, &before, &after, &diff);
+        assert!(after.unresolved_in(0).is_empty());
+        let first = after.tile_owner_at(0);
+        let edited = after
+            .tile_at_byte(source.len())
+            .and_then(|tile| after.tile_owner_at(tile));
+        if first != edited {
+            assert!(
+                diff.tiles.iter().all(|tile| Some(tile.owner) != first),
+                "{diff:?}"
+            );
+        }
+    }
+}
+
 /// A cell of a row cut in its text holds its inline nodes whole in each
 /// part, as a line of a paragraph does: a link, an emphasis and a
 /// citation that span pieces of the cell read in every part as they do in
@@ -5262,7 +5292,8 @@ fn a_cell_is_cut_in_its_text() {
 #[test]
 fn a_construct_that_spans_pieces_of_a_cell_reads_whole_in_each_part() {
     let source = format!(
-        "| a | b |\n| - | - |\n| [{}](https://example.com/1) *{}* @smith [p. 1] |\n",
+        "| a | b |\n| - | - |\n| [{}](https://example.com/1) *{}* @smith [p. 1 {}] |\n",
+        "word ".repeat(250),
         "word ".repeat(250),
         "word ".repeat(250),
     );

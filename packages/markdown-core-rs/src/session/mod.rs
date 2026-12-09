@@ -484,15 +484,6 @@ impl Snapshot {
         Some(Bounds::new(start, start + rec.tile_bytes))
     }
 
-    /// The brackets of no construct of tile `tile` that the core keeps
-    /// for [`Snapshot::unresolved_in`], in absolute UTF-8 bytes, each with
-    /// what it is: a tile whose own reading is as it was may be listed for
-    /// these alone, as whether a `[` pairs is not in its tokens.
-    #[doc(hidden)]
-    pub fn tile_bare_at(&self, tile: usize) -> Vec<(Bounds, String)> {
-        self.reader().bare_of_tile(tile).unwrap_or_default()
-    }
-
     /// Absolute UTF-8 byte [`Bounds`] of syntax tile `tile_index`, computed in `O(log B)`.
     pub fn tile_bounds_at(&self, tile_index: usize) -> Option<Bounds> {
         let tree = &self.state.tree;
