@@ -612,42 +612,75 @@ fn around<T>(items: impl IntoIterator<Item = (Bounds, T)>, at: usize) -> Option<
 /// part at `byte` and the brackets around it. A tile with no bracket of
 /// its own can be in the label of one (`[a][` on a line before, `]` on a
 /// line after), so every tile asks. Links nest and never cross, so when
-/// both are around `byte` the resolved one holds the unresolved one
-/// exactly when it covers the first byte of it: one ledger query at that
-/// byte tells.
+/// both are around `byte` the one that starts later is the inner: where
+/// the resolved one opens in its part, the starts tell; where it goes on
+/// from a part before and the unresolved one starts before that part
+/// too, the resolved links that go on through the part at `byte` are
+/// those around its first byte that go on past their part, and the
+/// resolved one holds it exactly when all of those that it is in do.
 fn label_at(document: &Document, byte: usize) -> Option<String> {
     let snapshot = document.snapshot();
     let tile = snapshot.tile_at_byte(byte)?;
-    let resolved = around(linked(document, tile, byte), byte);
+    let resolved = around(
+        linked(document, tile, byte).map(|share| (share.bounds, share)),
+        byte,
+    );
     let open = snapshot
         .unresolved_at(tile, Bounds::new(byte, byte))
         .into_iter()
         .map(|found| (found.whole, (found.whole, found.key)));
     let bare = around(open, byte);
     match (resolved, bare) {
-        (Some((_, key)), None) | (None, Some((_, key))) => Some(key),
-        (Some((_, key)), Some((whole, bare))) => {
-            let start = whole.start;
-            let first = snapshot.tile_at_byte(start)?;
-            let holds = linked(document, first, start).any(|(bounds, (continued, label))| {
-                label == key
-                    && (bounds.start < start || continued && bounds.start == start)
-                    && start < bounds.end
-            });
-            Some(if holds { bare } else { key })
+        (Some(share), None) => Some(share.label),
+        (None, Some((_, key))) => Some(key),
+        (Some(share), Some((whole, bare))) => {
+            let inner = if share.open {
+                share.bounds.start > whole.start
+            } else if whole.start >= share.part {
+                false
+            } else {
+                // How deep the resolved one is in those that go on to the
+                // part at `byte`, and how much of them hold the first byte
+                // of the unresolved one.
+                let here = linked(document, tile, byte)
+                    .filter(|other| {
+                        other.part == share.part
+                            && !other.open
+                            && other.bounds.start <= byte
+                            && byte < other.bounds.end
+                    })
+                    .count();
+                let start = whole.start;
+                let first = snapshot.tile_at_byte(start)?;
+                let there = linked(document, first, start)
+                    .filter(|other| {
+                        !other.close
+                            && (!other.open || other.bounds.start < start)
+                            && start < other.bounds.end
+                    })
+                    .count();
+                there < here
+            };
+            Some(if inner { share.label } else { bare })
         }
         (None, None) => None,
     }
 }
 
+/// The share in a part of a resolved reference link ([`linked`]).
+struct Linked {
+    /// The absolute start of the part.
+    part: usize,
+    /// The absolute bounds of the share.
+    bounds: Bounds,
+    open: bool,
+    close: bool,
+    label: String,
+}
+
 /// The resolved reference links of the parts of `tile` that meet `byte`,
-/// with absolute bounds of their share in the part, whether that share
-/// goes on from a part before, and their label.
-fn linked(
-    document: &Document,
-    tile: usize,
-    byte: usize,
-) -> impl Iterator<Item = (Bounds, (bool, String))> + '_ {
+/// each as its share in the part.
+fn linked(document: &Document, tile: usize, byte: usize) -> impl Iterator<Item = Linked> + '_ {
     let snapshot = document.snapshot();
     let base = snapshot
         .tile_bounds_at(tile)
@@ -657,11 +690,12 @@ fn linked(
         document.ledger.parts(owner, &Meets(at, at))
     });
     parts.into_iter().flat_map(move |(start, part)| {
-        part.facts.labels.iter().map(move |label| {
-            (
-                Bounds::new(base + start + label.start, base + start + label.end),
-                (label.continued, label.label.clone()),
-            )
+        part.facts.labels.iter().map(move |label| Linked {
+            part: base + start,
+            bounds: Bounds::new(base + start + label.start, base + start + label.end),
+            open: label.open,
+            close: label.close,
+            label: label.label.clone(),
         })
     })
 }

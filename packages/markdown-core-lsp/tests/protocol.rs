@@ -469,6 +469,60 @@ fn a_missing_image_in_a_defined_link_is_the_label_inside_a_long_text() {
 }
 
 #[test]
+fn a_defined_link_in_a_missing_image_in_a_link_of_the_same_label_is_its_own() {
+    let words = "word ".repeat(1000);
+    for (text, near) in [
+        (
+            "[![before ![hit][defined] after][missing_img]][defined]\n\n[defined]: https://example.com\n"
+                .to_owned(),
+            "hit",
+        ),
+        // The defined image goes on from a part before, and so does the
+        // missing one around it.
+        (
+            format!("[![before ![hit {words}x][defined] after][missing_img]][defined]\n\n[defined]: https://example.com\n"),
+            "x]",
+        ),
+    ] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(&text);
+        let at = text.find(near).expect("the byte");
+        let found = client.result(
+            "textDocument/definition",
+            json!({ "textDocument": client.doc(), "position": client.position(at) }),
+        );
+        assert_eq!(found["range"]["start"]["line"], 2, "{found}");
+    }
+}
+
+#[test]
+fn a_link_on_lines_of_a_quote_is_one_link_and_one_usage() {
+    let text = format!(
+        "> [a {}\n> b][def]\n\n[def]: https://example.com\n",
+        "word ".repeat(250)
+    );
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(links.as_array().expect("a list").len(), 1, "{links}");
+    let definition = text.rfind("[def]").expect("a definition");
+    let usages = client.result(
+        "textDocument/references",
+        json!({
+            "textDocument": client.doc(),
+            "position": client.position(definition + 1),
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    assert_eq!(usages.as_array().expect("a list").len(), 1, "{usages}");
+    assert_eq!(usages[0]["range"]["start"]["line"], 0);
+    assert_eq!(usages[0]["range"]["end"]["line"], 1);
+}
+
+#[test]
 fn a_line_in_the_label_of_a_reference_is_of_that_reference() {
     let text = "[a][\nz\n]\n";
     let mut client = Client::new(Encoding::Utf8, json!({}));

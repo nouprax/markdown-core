@@ -190,9 +190,13 @@ oracle that defines each label (`[ label]:`) and parses again, that a
 reference is listed exactly when a definition of its label makes a link or an
 image of it, and that every tile and every byte of it tells those of the
 document that meet it. A link longer than a part is read as a share in each
-part; a share that does not start with the link's opening bracket is marked
-`continued`, and `facts::whole` joins it to the share before it, so document
-links and references count one link once. What is reported does not depend
+part. Each share tells whether the link opens in its part (it holds the
+link's own opening bracket, or text of the part comes before it) and whether
+it closes there (it holds the closing bracket, or ends before the part does).
+`facts::whole` reads the parts in order: the shares that a part does not open
+join, outer before inner, the links that the part before leaves open, whatever
+is between them (a container prefix, an indent), so document links and
+references count one link once, in `O(N)`. What is reported does not depend
 on where the tile is cut.
 
 The ledger keeps one index per document-wide projection: the set of owners
@@ -217,7 +221,7 @@ tiles with such facts, not `O(B)`.
 | `foldingRange` | ledger headings and opens, `container_bounds` | `O(F log n)` |
 | `documentLink` | ledger links | `O(L log n)` |
 | `hover` | `tile_at_byte`, `tile_nodes_in` (one part), `resolve_reference` | `O(log B + part)` |
-| `definition` | `tile_at_byte`, ledger labels of the parts at the byte (`Meets`), `unresolved_at`, `resolve_reference`, `tile_index_of`, ledger definitions of the target tile | `O(log B + part)`: the innermost label wins; where a resolved link and an unresolved reference are both around the byte, one ledger query at the start of the unresolved one tells which holds the other |
+| `definition` | `tile_at_byte`, ledger labels of the parts at the byte (`Meets`), `unresolved_at`, `resolve_reference`, `tile_index_of`, ledger definitions of the target tile | `O(log B + part)`: the innermost label wins. Where a resolved link and an unresolved reference are both around the byte, the later start is the inner: when the resolved one opens in its part the starts tell with no query; when it goes on from a part before that the unresolved one also starts before, one ledger query at the start of the unresolved one counts the resolved links that hold that byte and go on past their part, and links nest, so the resolved one holds the unresolved one exactly when that count is at least its depth at the byte |
 | `references` | as `definition` for the label at the byte (or the definition there), the `Labels` index, `unresolved_around` over the `Brackets` index, `normalize_label`, `resolve_reference` | `O(U log n)` for `U` tiles with labels or brackets; a label nothing defines lists the unresolved references with that key |
 | `documentHighlight` | `tile_at_byte`, `tile_tokens_in`, `partner_at` | `O(log B + part)`: the part of each delimiter |
 | `linkedEditingRange` | as `documentHighlight`, for pairs whose two delimiters are the same text (`**`, `~~`, `` ` ``, fences) | as above |

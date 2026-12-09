@@ -6,7 +6,6 @@
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
 use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
-use std::collections::HashMap;
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -195,9 +194,15 @@ pub struct HeadingFact {
 pub struct LinkFact {
     pub start: usize,
     pub end: usize,
-    /// The part holds the rest of a link that an earlier part starts: the
-    /// link is longer than a part, and the two are one ([`whole`]).
-    pub continued: bool,
+    /// The link opens in this part: the share holds its opening bracket,
+    /// or text of the part comes before it. A share that does not goes on
+    /// with a link that an earlier part opens: the link is longer than a
+    /// part, and the shares are one ([`whole`]).
+    pub open: bool,
+    /// The link closes in this part: the share holds its closing bracket,
+    /// or ends before the part does. One that does not goes on in the next
+    /// part.
+    pub close: bool,
     pub destination: Destination,
     pub title: Option<String>,
 }
@@ -210,14 +215,19 @@ pub struct LabelFact {
     pub start: usize,
     pub end: usize,
     pub label: String,
-    /// As [`LinkFact::continued`].
-    pub continued: bool,
+    /// As [`LinkFact::open`].
+    pub open: bool,
+    /// As [`LinkFact::close`].
+    pub close: bool,
 }
 
 /// What a link fact is, to tell the shares of one link from two links.
 pub trait Share {
     fn bounds(&self) -> (usize, usize);
-    fn continued(&self) -> bool;
+    /// The link opens in the part of this share ([`LinkFact::open`]).
+    fn open(&self) -> bool;
+    /// The link closes in the part of this share ([`LinkFact::close`]).
+    fn close(&self) -> bool;
     /// The share `other`, which follows this one, is of the same link.
     fn same(&self, other: &Self) -> bool;
 }
@@ -226,8 +236,11 @@ impl Share for LinkFact {
     fn bounds(&self) -> (usize, usize) {
         (self.start, self.end)
     }
-    fn continued(&self) -> bool {
-        self.continued
+    fn open(&self) -> bool {
+        self.open
+    }
+    fn close(&self) -> bool {
+        self.close
     }
     fn same(&self, other: &Self) -> bool {
         self.destination == other.destination
@@ -238,8 +251,11 @@ impl Share for LabelFact {
     fn bounds(&self) -> (usize, usize) {
         (self.start, self.end)
     }
-    fn continued(&self) -> bool {
-        self.continued
+    fn open(&self) -> bool {
+        self.open
+    }
+    fn close(&self) -> bool {
+        self.close
     }
     fn same(&self, other: &Self) -> bool {
         self.label == other.label
@@ -247,31 +263,48 @@ impl Share for LabelFact {
 }
 
 /// The links of `shares` (in source order, each with the absolute start of
-/// its part) as wholes, in absolute bytes: a share that continues a link
-/// joins the share before it that ends where it starts and names the same
-/// target. A link longer than a part is read as a share in each part.
+/// its part) as wholes, in absolute bytes. A part holds its shares outer
+/// before inner, and the shares that it does not open go on, outer before
+/// inner, with those that the part before leaves open: each joins the
+/// first of those left that names the same target, whatever is between
+/// the two (a container prefix, an indent). A link longer than a part is
+/// read as a share in each part (`O(N)`).
 pub fn whole<T: Share>(shares: Vec<(usize, &T)>) -> Vec<(Bounds, &T)> {
     let mut out: Vec<(Bounds, &T)> = Vec::with_capacity(shares.len());
-    // The links that end at a byte, outermost first: the shares a part
-    // holds come outer before inner, and so do the shares that go on in the
-    // next part, so the first continuation joins the outermost link.
-    let mut ending: HashMap<usize, Vec<usize>> = HashMap::new();
+    // The links that the part before leaves open, outer first, and those
+    // that this part does.
+    let (mut active, mut next): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let (mut part, mut cursor) = (None, 0);
     for (base, share) in shares {
+        if part != Some(base) {
+            if part.is_some() {
+                active = core::mem::take(&mut next);
+                cursor = 0;
+            }
+            part = Some(base);
+        }
         let (start, end) = share.bounds();
         let bounds = Bounds::new(base + start, base + end);
-        if share.continued() {
-            let earlier = ending.get_mut(&bounds.start).and_then(|open| {
-                let at = open.iter().position(|&at| out[at].1.same(share))?;
-                Some(open.remove(at))
-            });
-            if let Some(at) = earlier {
-                out[at].0.end = bounds.end;
-                ending.entry(bounds.end).or_default().push(at);
-                continue;
-            }
+        let joined = if share.open() {
+            None
+        } else {
+            active[cursor..]
+                .iter()
+                .position(|&at| out[at].1.same(share))
+                .map(|found| {
+                    let at = active[cursor + found];
+                    cursor += found + 1;
+                    out[at].0.end = bounds.end;
+                    at
+                })
+        };
+        let at = joined.unwrap_or_else(|| {
+            out.push((bounds, share));
+            out.len() - 1
+        });
+        if !share.close() {
+            next.push(at);
         }
-        ending.entry(bounds.end).or_default().push(out.len());
-        out.push((bounds, share));
     }
     out
 }
@@ -395,14 +428,31 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         );
         // The opening delimiter is the link's own: a share that goes on with
         // a child that opens (`*world*`) starts with the child's.
+        let mark_of = |token: &Token, role: MarkRole| {
+            token.owner == TokenOwner::Node(ordinal)
+                && matches!(token.class, Class::Delimiter(mark) if mark.role == role)
+        };
+        let at_start = tokens.partition_point(|token| token.bounds.start < node.span.start);
         let opens = linked
-            && tokens[tokens.partition_point(|token| token.bounds.start < node.span.start)..]
+            && tokens[at_start..]
                 .iter()
                 .take_while(|token| token.bounds.start == node.span.start)
-                .any(|token| {
-                    token.owner == TokenOwner::Node(ordinal)
-                        && matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
-                });
+                .any(|token| mark_of(token, MarkRole::Open));
+        // A share that goes on from a part before is the first text of its
+        // part: only the prefixes of its containers and whitespace come
+        // before it.
+        let first = tokens[..at_start]
+            .iter()
+            .all(|token| matches!(token.class, Class::Prefix | Class::Space));
+        let cut = tokens.partition_point(|token| token.bounds.start < node.span.end);
+        let closes = linked
+            && tokens[..cut]
+                .iter()
+                .rev()
+                .take_while(|token| token.bounds.end >= node.span.end)
+                .any(|token| token.bounds.end == node.span.end && mark_of(token, MarkRole::Close));
+        // A share that goes on in the next part runs to the end of this one.
+        let (open, close) = (opens || !first, closes || node.span.end < nodes.bounds.end);
         match &node.kind {
             Kind::Heading { level, .. } => {
                 own.heading = Some(facts.headings.len());
@@ -417,19 +467,20 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             Kind::Link { dest, title, .. } | Kind::Embed { dest, title, .. }
                 if !matches!(dest, Destination::Cross { .. }) =>
             {
-                let continued = node.span.start == base && !opens;
                 if let Destination::Reference(label) = dest {
                     facts.labels.push(LabelFact {
                         start,
                         end,
                         label: label.clone(),
-                        continued,
+                        open,
+                        close,
                     });
                 }
                 facts.links.push(LinkFact {
                     start,
                     end,
-                    continued,
+                    open,
+                    close,
                     destination: dest.clone(),
                     title: title.clone(),
                 });
