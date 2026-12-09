@@ -10,8 +10,8 @@ alone. The design, the interface it uses and the gaps in that interface are in
 ## Build and run
 
 ```sh
-cargo build --release --locked --manifest-path packages/markdown-core-lsp/Cargo.toml
-packages/markdown-core-lsp/target/release/markdown-core-lsp
+cargo build --release --locked -p markdown-core-lsp
+target/release/markdown-core-lsp
 ```
 
 The server reads framed JSON-RPC messages on stdin and writes them on stdout.
@@ -40,5 +40,5 @@ The dialect is the Markdown Core profile unless the client names another, in
 ## Tests
 
 ```sh
-cargo test --locked --manifest-path packages/markdown-core-lsp/Cargo.toml
+cargo test --locked -p markdown-core-lsp
 ```

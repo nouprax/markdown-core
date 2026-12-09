@@ -303,7 +303,7 @@ check_swift() {
 check_rust() {
     before=$failures
     require_command rustup || return 0
-    # The toolchain packages/markdown-core-rs/rust-toolchain.toml pins.
+    # The toolchain the root rust-toolchain.toml pins.
     version=$(rustup run "$RUST_VERSION" rustc --version 2>/dev/null) || version=
     case "$version" in
         "rustc $RUST_VERSION "*) ;;

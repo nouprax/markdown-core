@@ -64,8 +64,8 @@
         "test:swift-ios-simulator": "scripts/shared/run-swift-ios-tests.sh MarkdownCoreTests",
         "test:swift-macos": "CLANG_MODULE_CACHE_PATH=build/swift-module-cache swift test --disable-sandbox --filter '^MarkdownCoreTests\\.' && CLANG_MODULE_CACHE_PATH=build/swift-module-cache swift test --disable-sandbox --package-path packages/swift-markdown-core/Tests/Consumer",
         "verify": "pnpm run format:check && pnpm run lint && pnpm run check:contracts && pnpm run check:gradle-model && pnpm run release:check-version && pnpm run audit:repository && pnpm run audit:ci && pnpm run audit:tests && pnpm run audit:surface && pnpm run audit:node-kinds && pnpm run audit:ast-projections && pnpm run audit:packages",
-        "build:rust": "cd packages/markdown-core-rs && cargo build --locked --release",
-        "test:rust": "cd packages/markdown-core-rs && cargo test --locked"
+        "build:rust": "cargo build --locked --release",
+        "test:rust": "cargo test --locked"
     },
     "devDependencies": {
         "@eslint/js": "10.0.1",

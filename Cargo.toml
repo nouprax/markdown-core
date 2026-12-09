@@ -1,0 +1,11 @@
+# The repository's Cargo workspace, so that cargo, rust-analyzer and any
+# editor opened at the repository root find the Rust crates under packages/.
+# The lock file and rust-toolchain.toml live beside this file.
+#
+# The fuzz crate stays a workspace of its own (its manifest declares one) so
+# its fuzzing dependencies stay out of this lock file; build it by its own
+# manifest.
+[workspace]
+members = ["packages/markdown-core-lsp", "packages/markdown-core-rs"]
+exclude = ["packages/markdown-core-rs/fuzz"]
+resolver = "2"

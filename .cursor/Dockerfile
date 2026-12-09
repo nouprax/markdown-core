@@ -73,7 +73,7 @@ ENV JAVA_HOME=/opt/jdk-26
 ENV ANDROID_HOME=/opt/android-sdk
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
 # rustup, with no toolchain: the `install` phase installs the toolchain
-# packages/markdown-core-rs/rust-toolchain.toml pins, with every target a
+# the repository root rust-toolchain.toml pins, with every target a
 # binding builds.
 ENV RUSTUP_HOME=/opt/rustup
 ENV CARGO_HOME=/opt/cargo
