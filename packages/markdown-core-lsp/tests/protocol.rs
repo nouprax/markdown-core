@@ -279,6 +279,31 @@ fn an_unresolved_reference_is_reported_whatever_parts_it_spans() {
 }
 
 #[test]
+fn a_link_whose_share_starts_with_emphasis_is_one_usage() {
+    let words = "word ".repeat(300);
+    let text = format!("[{words}\n*world* {words}][a]\n\n[a]: /u\n");
+    let mut client = Client::new(Encoding::Utf8, json!({}));
+    client.open(&text);
+    let definition = text.rfind("[a]").expect("a definition");
+    let usages = client.result(
+        "textDocument/references",
+        json!({
+            "textDocument": client.doc(),
+            "position": client.position(definition + 1),
+            "context": { "includeDeclaration": false },
+        }),
+    );
+    assert_eq!(usages.as_array().expect("a list").len(), 1, "{usages}");
+    assert_eq!(usages[0]["range"]["start"]["line"], 0);
+    assert_eq!(usages[0]["range"]["end"]["line"], 1);
+    let links = client.result(
+        "textDocument/documentLink",
+        json!({ "textDocument": client.doc() }),
+    );
+    assert_eq!(links.as_array().expect("a list").len(), 1, "{links}");
+}
+
+#[test]
 fn a_network_path_link_keeps_its_authority() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](//example.com/a/../b?q=c/../d)\n");

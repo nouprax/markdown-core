@@ -393,11 +393,14 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
             node.kind,
             Kind::Link { .. } | Kind::Embed { .. } | Kind::CrossLink { .. }
         );
+        // The opening delimiter is the link's own: a share that goes on with
+        // a child that opens (`*world*`) starts with the child's.
         let opens = linked
-            && tokens
-                .get(tokens.partition_point(|token| token.bounds.start < node.span.start))
-                .is_some_and(|token| {
-                    token.bounds.start == node.span.start
+            && tokens[tokens.partition_point(|token| token.bounds.start < node.span.start)..]
+                .iter()
+                .take_while(|token| token.bounds.start == node.span.start)
+                .any(|token| {
+                    token.owner == TokenOwner::Node(ordinal)
                         && matches!(token.class, Class::Delimiter(mark) if mark.role == MarkRole::Open)
                 });
         match &node.kind {
