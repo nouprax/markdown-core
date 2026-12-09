@@ -1508,13 +1508,14 @@ impl Reader<'_> {
             }
             for host in &rec.hosts {
                 for text in &host.rel_pieces {
-                    let text = Bounds::new(
+                    // A text of the piece outside the label meets none of it.
+                    let (start, end) = (
                         (base + text.start).max(label.start),
                         (base + text.end).min(label.end),
                     );
-                    if text.start < text.end {
-                        size += text.end - text.start;
-                        texts.push(text);
+                    if start < end {
+                        size += end - start;
+                        texts.push(Bounds::new(start, end));
                     }
                 }
             }
