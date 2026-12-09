@@ -124,6 +124,7 @@ fn start(tokenizer: &mut Tokenizer) -> State {
 ///        ^
 /// ```
 fn open(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.ends_here();
     if at(tokenizer).0 == Part::None {
         State::Nok
     } else {
@@ -185,6 +186,7 @@ fn slash_check(tokenizer: &mut Tokenizer) -> State {
 
 /// After a `/`, in the check.
 fn slash_after(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.ends_here();
     if at(tokenizer).0 == Part::None {
         State::Nok
     } else {
@@ -205,6 +207,9 @@ fn slash(tokenizer: &mut Tokenizer, word: bool) -> State {
 ///         ^
 /// ```
 fn end(tokenizer: &mut Tokenizer, word: bool) -> State {
+    // The name ends at the end of the text: where that is a cut, it goes
+    // on in the text after.
+    tokenizer.ends_here();
     if !word || tokenizer.current == Some(b'#') {
         State::Nok
     } else if tokenizer.current == Some(b':') {

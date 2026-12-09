@@ -285,7 +285,6 @@ fn start(tokenizer: &mut Tokenizer) -> State {
     tokenizer.flow = FlowState::TableRow {
         columns,
         sort: RowSort::Head,
-        cells: 0,
         text: false,
     };
     tokenizer.enter(Name::TableHead);
@@ -475,7 +474,6 @@ fn body_start(tokenizer: &mut Tokenizer) -> State {
     tokenizer.flow = FlowState::TableRow {
         columns,
         sort: RowSort::Body,
-        cells: 0,
         text: false,
     };
     tokenizer.enter(Name::TableRow);
@@ -606,7 +604,6 @@ fn row_end(tokenizer: &mut Tokenizer) -> State {
     tokenizer.flow = FlowState::TableRow {
         columns,
         sort: RowSort::Rule,
-        cells: 0,
         text: false,
     };
     State::Next(StateName::Table(Step::Rule))

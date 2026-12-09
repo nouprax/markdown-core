@@ -70,6 +70,9 @@ fn name_start(tokenizer: &mut Tokenizer) -> State {
 ///         ^
 /// ```
 fn name(tokenizer: &mut Tokenizer) -> State {
+    // The name ends at the end of the text: where that is a cut, it goes
+    // on in the text after.
+    tokenizer.ends_here();
     if name_end(tokenizer.current) {
         tokenizer.exit(Name::DirectiveNameText);
         State::Ok

@@ -128,6 +128,7 @@ fn marker_after(tokenizer: &mut Tokenizer) -> State {
         tokenizer.enter(Name::CitationKeyText);
         return State::Next(StateName::Citation(Step::Braced { depth: 0 }));
     }
+    tokenizer.ends_here();
     if key_width(tokenizer) == 0 {
         return State::Nok;
     }
@@ -205,6 +206,7 @@ fn joiner(tokenizer: &mut Tokenizer) -> State {
 ///          ^
 /// ```
 fn joiner_after(tokenizer: &mut Tokenizer) -> State {
+    tokenizer.ends_here();
     if key_width(tokenizer) > 0 {
         State::Ok
     } else {
@@ -222,7 +224,13 @@ fn joiner_after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn braced(tokenizer: &mut Tokenizer, depth: usize) -> State {
     match tokenizer.current {
-        None | Some(b'\t' | b'\n' | b'\r' | b' ') => State::Nok,
+        // The end of the text could be before the `}`: more text could
+        // close the key.
+        None => {
+            tokenizer.ends_here();
+            State::Nok
+        }
+        Some(b'\t' | b'\n' | b'\r' | b' ') => State::Nok,
         // An empty pair of braces holds no key.
         Some(b'}') if tokenizer.previous == Some(b'{') => State::Nok,
         Some(b'}') if depth == 0 => {
@@ -325,6 +333,9 @@ fn escaped(tokenizer: &Tokenizer) -> bool {
 ///         ^
 /// ```
 fn end(tokenizer: &mut Tokenizer) -> State {
+    // The key ends at the end of the text: where that is a cut, it goes
+    // on in the text after.
+    tokenizer.ends_here();
     tokenizer.exit(Name::CitationKeyText);
     tokenizer.exit(Name::CitationKey);
     State::Ok

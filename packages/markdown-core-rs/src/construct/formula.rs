@@ -70,11 +70,13 @@ pub enum Form {
 
 impl Form {
     /// What a body of this form scans for, when no construct is a part of
-    /// it and its closer alone ends it: a `$` body ends by what is around
-    /// its closer too, and is read with the text that could hold one.
-    fn closer(self) -> Option<u64> {
+    /// it and its closer alone ends it: a `$` closer is told by the bytes
+    /// right around it ([`SpanEnds::lexical`]), but where the body starts
+    /// with a backtick, which the closer of it ends with: such a body is
+    /// read with the text that could hold one (`tick`).
+    fn closer(self, tick: bool) -> Option<u64> {
         match self {
-            Form::Dollar => None,
+            Form::Dollar => (!tick).then_some(SpanEnds::DOLLAR_CLOSE),
             Form::Dollars => Some(SpanEnds::DOLLARS),
             Form::Round => Some(SpanEnds::ROUND),
             Form::Square => Some(SpanEnds::BRACKET),
@@ -266,7 +268,7 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
     // it starts with a backtick: a body that reaches the end with no closer
     // tells each later one with the same form.
     if seen.size == 0 && tokenizer.scan(key(form, tokenizer.current == Some(b'`'))) {
-        return stopped(tokenizer, form);
+        return stopped(tokenizer, form, tokenizer.current == Some(b'`'));
     }
     let special = match tokenizer.current {
         None | Some(b'\n' | b'\\') => true,
@@ -292,13 +294,14 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
         None => {
             // The text ended with the formula open: it goes on in the
             // text after, or waits for a closer.
-            if form.closer().is_some() && tokenizer.share(Name::Formula, LexMode::Formula { form })
+            if form.closer(seen.tick).is_some()
+                && tokenizer.share(Name::Formula, LexMode::Formula { form })
             {
                 tokenizer.exit(Name::Formula);
                 return State::Ok;
             }
             tokenizer.barren(key(form, seen.tick), Miss::Exhausted);
-            stopped(tokenizer, form)
+            stopped(tokenizer, form, seen.tick)
         }
         Some(b'\n') => {
             tokenizer.enter(Name::LineEnding);
@@ -320,7 +323,10 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
             // A `$` closer is not after whitespace; at the first one, a body
             // that starts with a backtick ends with another one, or the
             // formula is none.
-            if form == Form::Dollars || !white(tokenizer.previous) {
+            // The start of the text is that of a line, or a cut, which no
+            // `$` is right after: what is before is whitespace.
+            if form == Form::Dollars || !(tokenizer.previous.is_none() || white(tokenizer.previous))
+            {
                 let wrapped = form == Form::Dollars
                     || !seen.tick
                     || (seen.size > 1 && tokenizer.previous == Some(b'`'));
@@ -342,8 +348,8 @@ fn body(tokenizer: &mut Tokenizer, form: Form, seen: Seen, open: bool) -> State 
 }
 
 /// The `State::Nok` of a body of `form` that the end of the text stopped.
-fn stopped(tokenizer: &mut Tokenizer, form: Form) -> State {
-    match form.closer() {
+fn stopped(tokenizer: &mut Tokenizer, form: Form, tick: bool) -> State {
+    match form.closer(tick) {
         Some(sort) => tokenizer.exhaust_in(sort),
         None => tokenizer.exhaust(),
     }

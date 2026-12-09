@@ -63,6 +63,20 @@ impl ParseState<'_> {
         }
     }
 
+    /// The bytes from `from` to `to`, of the window and on past it: what
+    /// reads bytes one after another past the window reads them so, at
+    /// the cost of a byte in the window each, where [`at`][Self::at] seeks
+    /// the text for each.
+    pub fn bytes_on(&self, from: usize, to: usize) -> impl Iterator<Item = u8> + '_ {
+        let size = self.bytes.len();
+        let near = &self.bytes[from.min(size)..to.min(size).max(from.min(size))];
+        let past = self
+            .store
+            .filter(|_| to > size)
+            .map(|(store, base)| store.bytes_on(base + from.max(size), base + to));
+        near.iter().copied().chain(past.into_iter().flatten())
+    }
+
     /// Where the line that holds the byte at `index` ends, before its
     /// line ending: in the window when the line ends there.
     pub fn line_end(&self, index: usize) -> usize {
@@ -152,10 +166,10 @@ impl ParseState<'_> {
     pub fn indent(&self, point: &Point, end: usize) -> (usize, usize) {
         let mut index = point.index;
         let mut column = point.column;
-        while index < end {
-            match self.at(index) {
-                Some(b' ') => column += 1,
-                Some(b'\t') => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
+        for byte in self.bytes_on(point.index, end) {
+            match byte {
+                b' ' => column += 1,
+                b'\t' => column = ((column - 1) / TAB_SIZE + 1) * TAB_SIZE + 1,
                 _ => break,
             }
             index += 1;

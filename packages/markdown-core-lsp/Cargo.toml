@@ -1,0 +1,17 @@
+[package]
+name = "markdown-core-lsp"
+description = "Language server for Markdown Core, built on the parser's public incremental session"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+repository = "https://github.com/nouprax/markdown-core"
+rust-version = "1.88"
+
+[dependencies]
+markdown-core = { path = "../markdown-core-rs" }
+serde_json = "1"
+
+[[bin]]
+name = "markdown-core-lsp"
+path = "src/main.rs"

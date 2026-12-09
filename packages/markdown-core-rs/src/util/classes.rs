@@ -65,3 +65,82 @@ pub fn normalize_label(value: &str) -> String {
     }
     result
 }
+
+/// Whether the fold `entry` of `FOLDS` folds to more than one character:
+/// its image is longer than its first character.
+const fn folds_wide(entry: u32) -> bool {
+    let offset = (((entry >> 17) & 0xFFF) * 2) as usize;
+    let size = (entry >> 29) as usize;
+    let lead = FOLD_IMAGES[offset];
+    let first = if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    };
+    first < size
+}
+
+/// How much folds of `FOLDS` fold to more than one character.
+const fn wide_count() -> usize {
+    let (mut at, mut count) = (0, 0);
+    while at < FOLDS.len() {
+        if folds_wide(FOLDS[at]) {
+            count += 1;
+        }
+        at += 1;
+    }
+    count
+}
+
+/// The folds of `FOLDS` to more than one character (`ß` to `ss`), read
+/// out of the tables once, when the crate is built.
+static WIDE_FOLDS: [u32; wide_count()] = {
+    let mut out = [0; wide_count()];
+    let (mut at, mut next) = (0, 0);
+    while at < FOLDS.len() {
+        if folds_wide(FOLDS[at]) {
+            out[next] = FOLDS[at];
+            next += 1;
+        }
+        at += 1;
+    }
+    out
+};
+
+/// How much characters the shortest text is that a definition can write
+/// as its label and whose reference-label normal form is `norm`, a normal
+/// form: a character of it is one, and so is a run of it that one
+/// character folds to (`ss`, which `ß` folds to). A space of it is none:
+/// a definition can write it as a line ending, which `parts::label` does
+/// not count. The least count over the ways to read `norm` as such runs
+/// (`O(n)` for the few folds to more than one character, none of which
+/// holds a space).
+#[must_use]
+pub fn shortest_label(norm: &str) -> usize {
+    // The least count for each prefix of `norm`, by its end in bytes.
+    let mut least: Vec<(usize, usize)> = vec![(0, 0)];
+    for (at, char) in norm.char_indices() {
+        let end = at + char.len_utf8();
+        let step = usize::from(char != ' ');
+        let mut best = least.last().map_or(0, |(_, count)| count + step);
+        for entry in &WIDE_FOLDS {
+            let offset = (((entry >> 17) & 0xFFF) * 2) as usize;
+            let image = &FOLD_IMAGES[offset..offset + (entry >> 29) as usize];
+            if let Some(start) = end.checked_sub(image.len()) {
+                if &norm.as_bytes()[start..end] == image {
+                    let found = least.partition_point(|(other, _)| *other < start);
+                    if let Some((_, count)) = least.get(found).filter(|(other, _)| *other == start)
+                    {
+                        best = best.min(count + 1);
+                    }
+                }
+            }
+        }
+        least.push((end, best));
+    }
+    least.last().map_or(0, |(_, count)| *count)
+}

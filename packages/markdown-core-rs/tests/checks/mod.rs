@@ -47,7 +47,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
                 collapsed: folded,
                 ..
             },
-        ) => variant == other && collapsed == folded && head.slot == 1,
+        ) => variant == other && collapsed == folded && head.slot <= 1,
         (
             Kind::List {
                 flavor,
@@ -501,6 +501,13 @@ fn check_parts(
             .tile_tokens_in(tile, Bounds::new(all.start - 1, all.start))
             .is_none());
     }
+    // The nodes of the tile by their ordinal, in pre-order.
+    let mut flat: Vec<&Node> = vec![];
+    let mut left: Vec<&Node> = whole.nodes.iter().rev().collect();
+    while let Some(node) = left.pop() {
+        flat.push(node);
+        left.extend(node.owned().into_iter().rev());
+    }
     let mut at = all.start;
     let mut before: Option<Bounds> = None;
     while at < all.end {
@@ -520,6 +527,56 @@ fn check_parts(
             "tokens of {part:?} of tile {tile} in {source:?}"
         );
         check_pairs(source, &list, part, tokens);
+        // A token of a node of the tile is of a node of the part too: what
+        // the part holds of an inline node or a cell is a node of it, not a
+        // container. Only a node that the path of the part heads is one.
+        // Whitespace that starts a line of the part is before the share of
+        // a node that goes on there.
+        for token in tokens {
+            let TokenOwner::Node(ordinal) = token.owner else {
+                continue;
+            };
+            let kind = flat.get(ordinal as usize).map(|node| &node.kind);
+            let headed = nodes.path.iter().any(|head| {
+                kind.is_some_and(|kind| {
+                    core::mem::discriminant(kind) == core::mem::discriminant(&head.shell.kind)
+                })
+            });
+            if token.bounds.start < part.start
+                || token.bounds.end > part.end
+                || headed
+                || source[token.bounds.start..token.bounds.end]
+                    .trim()
+                    .is_empty()
+            {
+                continue;
+            }
+            let found = list
+                .iter()
+                .find(|other| other.bounds == token.bounds)
+                .map(|other| other.owner);
+            assert!(
+                matches!(found, Some(TokenOwner::Node(_))),
+                "owner of {token:?} in {part:?} of tile {tile} in {source:?}: {found:?}"
+            );
+        }
+        // A token that a node or a container of the tile owns is owned in
+        // each part that has a share of it: the rest of a line that a cut
+        // parts is of what the line is of.
+        for token in tokens {
+            if token.owner == TokenOwner::Tile {
+                continue;
+            }
+            for other in list.iter().filter(|other| {
+                other.bounds.start < token.bounds.end && token.bounds.start < other.bounds.end
+            }) {
+                assert_ne!(
+                    other.owner,
+                    TokenOwner::Tile,
+                    "owner of {other:?} in {part:?} of tile {tile} in {source:?}, of {token:?}"
+                );
+            }
+        }
         assert_eq!(
             list.first().map(|token| token.bounds.start),
             Some(part.start)

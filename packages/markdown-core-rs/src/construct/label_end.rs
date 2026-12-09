@@ -184,6 +184,7 @@ use crate::construct::parts;
 use crate::construct::parts::space_or_tab_eol::space_or_tab_eol;
 use crate::event::{Event, Kind, Name, Point};
 use crate::resolve::Name as ResolveName;
+use crate::session::tree::BareRole;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::{
@@ -487,11 +488,8 @@ fn reference(tokenizer: &mut Tokenizer, end: usize) -> State {
         });
         // The label of the link that it could be is its text from the
         // `^` on, which is looked up with none of the whitespace after
-        // the `^`.
-        let shown = id
-            .is_some()
-            .then(|| normalize_label(&format!("^{}", String::from_utf8_lossy(body))));
-        tell(tokenizer, &shown);
+        // the `^` (`slice::caret_label`).
+        tell(tokenizer, &id);
     }
 
     // The content turns on the definition only where a step below reads
@@ -780,6 +778,16 @@ fn ok(tokenizer: &mut Tokenizer, end: usize) -> State {
 fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
     // Remove the start.
     let label_start = tokenizer.labels.starts.pop().unwrap();
+    // The brackets of an inline note: its `]` here, and its `^[` where it
+    // is of this text ([`BareRole::NoteOpen`]).
+    if label_start.kind == LabelKind::Note {
+        let (_, byte) = tokenizer.labels.close;
+        tokenizer.roles.insert(byte, BareRole::NoteClose);
+        if label_start.outer.is_none() {
+            let at = tokenizer.events[label_start.start.0].point.index;
+            tokenizer.roles.insert(at, BareRole::NoteOpen);
+        }
+    }
 
     // If this is a link, we need to mark earlier link starts as no longer
     // viable for use (as they would otherwise contain a link).
@@ -788,15 +796,12 @@ fn done(tokenizer: &mut Tokenizer, end: usize) -> State {
     // An inline note holds its own links: they do not reach past it, and the
     // note is no link either.
     // A footnote call, a bracketed span and a citation are no links either.
-    if !matches!(
-        label_start.kind,
-        LabelKind::Image
-            | LabelKind::Footnote
-            | LabelKind::Note
-            | LabelKind::Span
-            | LabelKind::Group
-            | LabelKind::Tail { .. }
-    ) {
+    if walls(label_start.kind) {
+        // Where the link starts, in the text that opens it.
+        if label_start.outer.is_none() {
+            let at = tokenizer.events[label_start.start.0].point.index;
+            tokenizer.roles.insert(at, BareRole::Link);
+        }
         // The starts of text before this one that the text is not told
         // of are below those it is: the link leaves none of them one, down
         // to the innermost inline note, unless a note of this text holds
@@ -895,11 +900,15 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
             byte + 1 + usize::from(opens),
             Name::MarkerUnclosedInner,
         );
+        // The brackets pair, and a definition of their text makes a link
+        // of them whatever the end of the text stopped after them.
+        tokenizer.roles.insert(byte, BareRole::Close);
         for at in quotes {
             tokenizer.mark(at, at + 1, Name::MarkerUnclosedInner);
         }
     } else {
         tokenizer.mark(byte, byte + 1, Name::MarkerUnresolvedClose);
+        tokenizer.roles.insert(byte, BareRole::Close);
         if resource && missed.is_some() {
             tokenizer.mark(byte + 1, byte + 2, Name::MarkerLiteral);
         }
@@ -1332,6 +1341,14 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 }
             }
             Some(Fate::Formed(kind)) => {
+                // An inline note or a link that ends in text after this
+                // one starts here.
+                let at = tokenizer.events[start.start.0].point.index;
+                if *kind == LabelKind::Note {
+                    tokenizer.roles.insert(at, BareRole::NoteOpen);
+                } else if walls(*kind) {
+                    tokenizer.roles.insert(at, BareRole::Link);
+                }
                 let point = tokenizer.events[end - 1].point.clone();
                 enter_label(tokenizer, *kind, start.start, true);
                 tokenizer.map.add(
@@ -1345,21 +1362,21 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 );
                 tokenizer.halves.1 += 3;
             }
-            Some(Fate::Shut(name)) => texts.push((start, *name)),
-            None => texts.push((start, Name::MarkerUnclosed)),
+            Some(Fate::Shut(name)) => texts.push((start, *name, true)),
+            None => texts.push((start, Name::MarkerUnclosed, false)),
         }
     }
     if let Some(part) = far.next() {
         citation::insert(tokenizer, part, &labels, &enters);
     }
-    for (start, name) in texts {
-        mark_as_text(tokenizer, start, name);
+    for (start, name, paired) in texts {
+        mark_as_text(tokenizer, start, name, paired);
     }
     for start in &dropped {
-        mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen);
+        mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen, true);
     }
     for (start, name) in tokenizer.labels.loose.split_off(0) {
-        mark_as_text(tokenizer, &start, name);
+        mark_as_text(tokenizer, &start, name, true);
     }
     tokenizer.labels.shut.clear();
 
@@ -1785,6 +1802,39 @@ fn suffix_marker(events: &mut [Event], enter: usize) {
     }
 }
 
+/// What the `[` of a pair of brackets of no construct whose start is
+/// `start` is ([`BareRole::Open`]): `plain` where it is `[` alone. What
+/// a pair is, is of its start alone, whatever the piece of its `]` is.
+fn open_role(start: &LabelStart, plain: bool) -> BareRole {
+    BareRole::Open {
+        plain,
+        embed: start.kind == LabelKind::Image,
+        link: start.kind != LabelKind::Note,
+        // A footnote start that is of a pair of no construct is one that
+        // no footnote is defined for: its `]` reads it as a link start,
+        // whatever piece that is in.
+        caret: matches!(
+            start.kind,
+            LabelKind::Footnote | LabelKind::UndefinedFootnote
+        ),
+    }
+}
+
+/// Whether a link of `kind` that formed leaves the starts before it no
+/// link: a link does, but an image, a footnote call, an inline note, a
+/// bracketed span and a citation do not.
+fn walls(kind: LabelKind) -> bool {
+    !matches!(
+        kind,
+        LabelKind::Image
+            | LabelKind::Footnote
+            | LabelKind::Note
+            | LabelKind::Span
+            | LabelKind::Group
+            | LabelKind::Tail { .. }
+    )
+}
+
 /// The bytes of a label start that are text when it is loose: all of it,
 /// but the caret of a footnote start, which is attention.
 fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
@@ -1798,14 +1848,28 @@ fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
 }
 
 /// Make the loose label start `start` text: a marker named `name`, which
-/// tells what it could have been.
-fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
+/// tells what it could have been. A start that a `]` `paired` with is
+/// told as a bracket of no construct ([`BareRole`]), whether what came
+/// after the `]` was unresolved or stopped by the end of the text.
+fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name, paired: bool) {
     let (from, _) = start_bounds(&tokenizer.events, start);
     let name = if tokenizer.parse_state.bytes[from] == b']' {
         Name::MarkerUnresolvedClose
     } else {
         name
     };
+    let role = if name == Name::MarkerUnresolvedClose {
+        BareRole::Close
+    } else {
+        open_role(start, tokenizer.parse_state.bytes[from] == b'[')
+    };
+    if matches!(
+        name,
+        Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose
+    ) || (paired && name == Name::MarkerUnclosed)
+    {
+        tokenizer.roles.insert(from, role);
+    }
     let enter = start.start.0;
     let exit = start.start.1;
     // The caret of a footnote start is text, where it may be attention.

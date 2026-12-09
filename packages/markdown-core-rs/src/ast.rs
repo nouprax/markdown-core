@@ -270,10 +270,13 @@ impl Node {
         }
     }
 
-    /// The nodes that these lines of a paragraph or a heading hold.
+    /// The nodes that these lines of a paragraph, a heading or a cell of
+    /// a row hold: the text that a cut piece holds a part of.
     pub(crate) fn inner_lines(&self) -> Option<&Vec<Node>> {
         match &self.kind {
-            Kind::Paragraph { content } | Kind::Heading { content, .. } => Some(content),
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::TableCell { content } => Some(content),
             _ => None,
         }
     }
@@ -324,12 +327,136 @@ impl Node {
             citation.end = note_end(byte, citation.start, base + theirs.span.end);
             note.span.end = base + other.span.end;
         }
-        self.seal(tail);
+        // The citations were taken one by one (`fuse_cites`).
+        self.seal_fields(tail);
     }
 
     /// Take the fields that the end of this node of a text tells, of
-    /// `tail`, which ends as it does.
+    /// `tail`, which ends as it does: and of a group of citations, those
+    /// that its first citation tells the citation that the text before it
+    /// goes on in.
     pub(crate) fn seal(&mut self, tail: &Node) {
+        self.seal_fields(tail);
+        if let (Kind::Cite { citations }, Kind::Cite { citations: theirs }) =
+            (&mut self.kind, &tail.kind)
+        {
+            if let (Some(last), Some(first)) = (citations.last_mut(), theirs.first()) {
+                seal_citation(last, first);
+            }
+        }
+    }
+
+    /// Whether this is a bracket of citations whose last citation is of
+    /// an author in the text with no key here.
+    pub(crate) fn lone_author(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.last().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    key,
+                    mode: Mode::AuthorInText,
+                },
+                ..
+            }) if key.is_empty()
+        )
+    }
+
+    /// Whether this is a bracket of citations that opened past a key: its
+    /// first citation is of an author in the text with no key here, which
+    /// the text before holds ([`Node::lone_author`] of its first).
+    pub(crate) fn past_cite(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.first().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    key,
+                    mode: Mode::AuthorInText,
+                },
+                ..
+            }) if key.is_empty()
+        )
+    }
+
+    /// The innermost bracket of citations that the text of this node ends
+    /// in: the deepest down the last nodes, each in the one before (a
+    /// note or the suffix of a citation can end in a bracket of its own).
+    pub(crate) fn last_cite(&self) -> Option<&Self> {
+        let mut at = self.inner_lines()?.last()?;
+        let mut found = None;
+        loop {
+            if matches!(at.kind, Kind::Cite { .. }) {
+                found = Some(at);
+            }
+            let Some(next) = at.inner().and_then(|nodes| nodes.last()) else {
+                return found;
+            };
+            at = next;
+        }
+    }
+
+    /// Whether this is a bracket of citations whose last citation is of
+    /// an author in the text.
+    pub(crate) fn of_author(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.last().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    mode: Mode::AuthorInText,
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// Give the last citation of this bracket the key `key`, of an author
+    /// in the text ([`Node::lone_author`]).
+    pub(crate) fn lend_key(&mut self, key: String) {
+        if let Kind::Cite { citations } = &mut self.kind {
+            if let Some(Kind::Citation {
+                referent: Referent::Bib { key: own, .. },
+                ..
+            }) = citations.last_mut().map(|citation| &mut citation.kind)
+            {
+                *own = key;
+            }
+        }
+    }
+
+    /// Read the citations of this group as those of a bracket: no key in
+    /// it is an author in the text.
+    pub(crate) fn in_group(&mut self) {
+        let Kind::Cite { citations } = &mut self.kind else {
+            return;
+        };
+        for citation in citations {
+            if let Kind::Citation {
+                referent:
+                    Referent::Bib {
+                        key,
+                        mode: mode @ Mode::AuthorInText,
+                    },
+                ..
+            } = &mut citation.kind
+            {
+                if !key.is_empty() {
+                    *mode = Mode::Normal;
+                }
+            }
+        }
+    }
+
+    /// [`Node::seal`] but for the citations of a group.
+    fn seal_fields(&mut self, tail: &Node) {
         self.anchor.clone_from(&tail.anchor);
         self.attributes = tail.attributes.clone();
         match (&mut self.kind, &tail.kind) {
@@ -367,8 +494,21 @@ impl Node {
     }
 
     /// This node of a text with its fields and none of the nodes it
-    /// holds, at `span`: none of a node that holds no nodes.
+    /// holds, at `span`: none of a node that holds no nodes. The citation
+    /// of a group that it keeps is the one that the text after the node
+    /// starts goes on in, its last.
     pub(crate) fn shell(&self, span: Bounds) -> Option<Node> {
+        self.shell_of(span, false)
+    }
+
+    /// [`Node::shell`] of a node that the text before it is in: the
+    /// citation of a group that it keeps is the one that the text before
+    /// it ends in, its first.
+    pub(crate) fn tail_shell(&self, span: Bounds) -> Option<Node> {
+        self.shell_of(span, true)
+    }
+
+    fn shell_of(&self, span: Bounds, first: bool) -> Option<Node> {
         let kind = match &self.kind {
             Kind::Emphasis { .. } => Kind::Emphasis { content: vec![] },
             Kind::Strong { .. } => Kind::Strong { content: vec![] },
@@ -395,8 +535,13 @@ impl Node {
                 content: vec![],
             },
             Kind::Cite { citations } if self.note().is_none() => {
-                // The citation that the text after goes on in.
-                let Kind::Citation { referent, .. } = &citations.last()?.kind else {
+                // The citation that the text goes on in.
+                let citation = if first {
+                    citations.first()
+                } else {
+                    citations.last()
+                };
+                let Kind::Citation { referent, .. } = &citation?.kind else {
                     return None;
                 };
                 let referent = match referent {
@@ -488,6 +633,35 @@ impl Node {
 }
 
 impl Kind {
+    /// Take `more`, the raw text of the next share of a node of this kind
+    /// that a cut between reads parts (a code span, a formula, a comment,
+    /// HTML), into this one. `whole` tells that `more` is its last share:
+    /// a code span or a formula then takes the padding off its ends, as one
+    /// read whole does. False, and nothing taken, where `more` is of
+    /// another kind or this is no raw text.
+    pub fn fuse_raw(&mut self, more: &Kind, whole: bool) -> bool {
+        match (self, more) {
+            (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
+                value.push_str(more);
+                if whole {
+                    code_whole(value);
+                }
+            }
+            (Kind::Comment { literal: value }, Kind::Comment { literal: more })
+            | (Kind::Html { literal: value }, Kind::Html { literal: more }) => {
+                value.push_str(more);
+            }
+            (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
+                value.push_str(more);
+                if whole {
+                    formula_whole(value);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Call `visit` on each node this node owns, in canonical walk order.
     fn each_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Node)) {
         match self {
@@ -873,5 +1047,72 @@ pub(crate) fn note_end(byte: impl Fn(usize) -> Option<u8>, start: usize, end: us
         at
     } else {
         end
+    }
+}
+
+/// Take what the citation `first` that ends a group tells into `last`,
+/// the one of it that the text before goes on in, as the read of the
+/// whole group does (`fuse_cites`): the call of a footnote is its label
+/// whole, and a citation with no key so far has the key that ends it, no
+/// author in the text where the group goes on.
+fn seal_citation(last: &mut Node, first: &Node) {
+    let had = last.has_key();
+    match (&mut last.kind, &first.kind) {
+        (
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Label(label)),
+                ..
+            },
+            Kind::Citation {
+                referent: Referent::Footnote(Note::Label(told)),
+                ..
+            },
+        ) => label.clone_from(told),
+        (
+            Kind::Citation { referent, .. },
+            Kind::Citation {
+                referent: Referent::Bib { key, mode },
+                ..
+            },
+        ) if !had && !key.is_empty() => {
+            *referent = Referent::Bib {
+                key: key.clone(),
+                mode: match mode {
+                    Mode::AuthorInText => Mode::Normal,
+                    other => *other,
+                },
+            };
+        }
+        _ => {}
+    }
+}
+
+/// The literal of a code span, of all that is between its sequences: a
+/// space at each end is the sequences', where there is other than spaces.
+pub(crate) fn code_whole(literal: &mut String) {
+    let bytes = literal.as_bytes();
+    if bytes.len() > 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|byte| *byte == b' ')
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
+/// The literal of a formula, of all that is between its sequences: one
+/// space or line ending is off each end, when both ends have one and the
+/// body is not all of them.
+pub(crate) fn formula_whole(literal: &mut String) {
+    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
+    let bytes = literal.as_bytes();
+    if bytes.len() > 1
+        && pad(bytes[0])
+        && pad(bytes[bytes.len() - 1])
+        && !bytes.iter().all(|byte| pad(*byte))
+    {
+        literal.pop();
+        literal.remove(0);
     }
 }

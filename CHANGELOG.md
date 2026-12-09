@@ -5,6 +5,16 @@ Versioning for source packages and public API behavior.
 
 ## 3.0.0 - unreleased
 
+- A language server, `packages/markdown-core-lsp` (`markdown-core-lsp` over
+  stdio, LSP 3.17), built only from the public Rust session: incremental
+  `didChange`, semantic tokens (full, delta, range), diagnostics, document
+  symbols, folding ranges, document links, hover, definition and references
+  of link references, highlights and linked editing of paired delimiters, and
+  dialect profiles from the client's settings
+  (`docs/architecture/language-server.md`). `TileDelta::touched` now holds
+  every part of a tile that reads otherwise, so each part outside it reads as
+  it did.
+
 - One Rust parser (`packages/markdown-core-rs`) replaces the C engine. Swift,
   Kotlin and ES decode the one message it produces; the C library, its CMake
   package, CLI, header and pkg-config files are no longer published. Each node

@@ -195,6 +195,7 @@ fn probe_custom_at_slot(tokenizer: &mut Tokenizer, slot: usize, ok: StateName) -
         match func(&tokenizer.parse_state.bytes[..limit], start_idx) {
             Ok(matched) => {
                 tokenizer.note_seen(matched.read_end);
+                tokenizer.reads_to(matched.read_end);
                 let end_idx = start_idx + matched.consumed;
                 if matched.consumed > 0 && end_idx <= limit {
                     tokenizer.enter(Name::CustomToken);
@@ -212,6 +213,7 @@ fn probe_custom_at_slot(tokenizer: &mut Tokenizer, slot: usize, ok: StateName) -
             }
             Err(horizon) => {
                 tokenizer.note_seen(horizon);
+                tokenizer.reads_to(horizon);
             }
         }
     }

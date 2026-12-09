@@ -6,6 +6,6 @@
 # its fuzzing dependencies stay out of this lock file; build it by its own
 # manifest.
 [workspace]
-members = ["packages/markdown-core-rs"]
+members = ["packages/markdown-core-lsp", "packages/markdown-core-rs"]
 exclude = ["packages/markdown-core-rs/fuzz"]
 resolver = "2"

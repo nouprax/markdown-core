@@ -17,7 +17,7 @@
 
 use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{
-    Balance, Blocks, DefRun, Depths, LeftBorder, Peers, ScopeStats, Spans,
+    Balance, Blocks, DefRun, Depths, LeftBorder, Peers, Roots, ScopeStats, Spans,
 };
 use crate::session::sum::View;
 use crate::session::text::TextStore;
@@ -25,7 +25,7 @@ use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
     TileRecord, TileTree,
 };
-use crate::to_ast::{code_whole, comment_whole, formula_whole, metadata_whole, script_text};
+use crate::to_ast::{comment_whole, metadata_whole, script_text};
 use core::ops::Range;
 
 const BLOCK_WHITESPACE: &[char] = &[' ', '\t', '\n', '\r'];
@@ -155,6 +155,19 @@ pub(crate) trait ScopeSink {
     /// ([`ContainerOpener::head_nodes`]), then those of its content. What
     /// it is to the scope it is in goes to `out`.
     fn push_peer(&mut self, head: Head, items: Vec<Self::Item>, out: &mut Vec<Self::Item>);
+
+    /// Whether the last of `items`, nodes of lines of a paragraph, is text
+    /// that the text after it could go on in.
+    fn tail_text(_items: &[Self::Item]) -> bool {
+        false
+    }
+
+    /// The pieces that the walk passed after `items` end in text, or not.
+    fn set_tail_text(_items: &mut [Self::Item], _text: bool) {}
+
+    /// `count` nodes of a head are in pieces that the walk passed: they
+    /// are counted, and none of `items`.
+    fn passed(&mut self, _count: usize) {}
 }
 
 /// The sink that makes the node of each container.
@@ -217,6 +230,11 @@ pub(crate) struct Seam {
     /// Where the whitespace starts that the lines before end with: a
     /// section of citations that ends where they do holds none of it.
     pub cut: usize,
+    /// The innermost node of text that ends in the lines has none of its
+    /// delimiters before them ([`TileRecord::mute`]): a citation of a key
+    /// before them goes on in them with the bracket of its suffix, which
+    /// is a byte of it.
+    pub muted: bool,
 }
 
 /// The nodes that the node of a text which is open at `depth` holds: the
@@ -275,7 +293,7 @@ pub(crate) fn fuse_lines(
                     (last.cites_mut(), &first.kind)
                 {
                     if let Some((first, others)) = more.split_first() {
-                        fuse_cites(citations, first, base, (seam.cut, text));
+                        fuse_cites(citations, first, base, (&seam, text));
                         citations.extend(others.iter().map(|node| clone_shifted(node, base).0));
                     }
                 }
@@ -350,10 +368,17 @@ pub(crate) fn fuse_tails(items: &mut Vec<Node>, tails: &[Node], end: usize) {
 
 /// Take `first`, what a piece that starts at `base` holds of the citation
 /// that is open at the end of `citations`, into that one. What the piece
-/// holds in the part that goes on was taken before: where it holds none,
-/// the part ended with the piece before, at `cut`. A citation with no
+/// holds in the part that goes on was taken before: where it holds no
+/// byte of the citation, the part ended with the piece before, at `cut`;
+/// a bracket of the piece that opens an empty suffix is a byte of it. A citation with no
 /// key so far has its key and its suffix of `first`.
-fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (usize, &TextStore)) {
+fn fuse_cites(
+    citations: &mut [Node],
+    first: &Node,
+    base: usize,
+    (seam, text): (&Seam, &TextStore),
+) {
+    let cut = seam.cut;
     let Some(last) = citations.last_mut() else {
         return;
     };
@@ -378,7 +403,13 @@ fn fuse_cites(citations: &mut [Node], first: &Node, base: usize, (cut, text): (u
         return;
     }
     let had = last.has_key();
-    let ended = first.lead_part().is_none_or(Vec::is_empty);
+    // The bracket that opens the suffix of a key that a piece before has
+    // is a byte of the citation, empty as the suffix may be: the lines
+    // start in that citation, with none of its delimiters before, and
+    // hold some of it. Where they hold none, the bracket opens a section
+    // of its own.
+    let opens = had && !first.has_key() && first.span.start < first.span.end && seam.muted;
+    let ended = !opens && first.lead_part().is_none_or(Vec::is_empty);
     if ended {
         if let Some(list) = last.part_mut(had) {
             trim_to(list, cut, text);
@@ -469,24 +500,8 @@ fn trim_to(nodes: &mut Vec<Node>, cut: usize, text: &TextStore) {
 /// what the pieces before hold of it. `whole` tells that it ends here:
 /// what comes after its closer is then of the node.
 fn fuse_raw(last: &mut Node, rel: &Node, base: usize, whole: bool) {
-    match (&mut last.kind, &rel.kind) {
-        (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
-            value.push_str(more);
-            if whole {
-                code_whole(value);
-            }
-        }
-        (Kind::Comment { literal: value }, Kind::Comment { literal: more })
-        | (Kind::Html { literal: value }, Kind::Html { literal: more }) => {
-            value.push_str(more);
-        }
-        (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
-            value.push_str(more);
-            if whole {
-                formula_whole(value);
-            }
-        }
-        _ => return,
+    if !last.kind.fuse_raw(&rel.kind, whole) {
+        return;
     }
     last.span.end = base + rel.span.end;
     if whole {
@@ -623,6 +638,18 @@ struct Frame<'a> {
     index: u32,
 }
 
+impl Frame<'_> {
+    /// How much cells of a row its table has a column for from the first
+    /// one in the stretch on: those after are of no column, and are in no
+    /// row.
+    fn room(&self) -> Option<usize> {
+        match self.head {
+            OpenHead::TableRow { columns, .. } => Some(columns.saturating_sub(self.index as usize)),
+            _ => None,
+        }
+    }
+}
+
 /// One `: ` of a definition, which waits for the end of its definition.
 struct Held<I> {
     spot: Spot,
@@ -681,6 +708,9 @@ struct Run<'a, I> {
     /// Whether the stretch has each cell of the head row, when that row is
     /// in more than one piece and the node is its table.
     row: Option<bool>,
+    /// How much nodes right in its text are in pieces that the walk passed
+    /// by their summary ([`Roots`]): none of them is in `items`.
+    passed: usize,
 }
 
 impl<'a, I> Run<'a, I> {
@@ -704,6 +734,7 @@ impl<'a, I> Run<'a, I> {
             lead: 0,
             columns: None,
             row: None,
+            passed: 0,
         }
     }
 
@@ -778,7 +809,8 @@ pub(crate) struct ScopeDriver<'a, 'b, S: ScopeSink> {
     /// The first tile of the stretch, and the tile past its last.
     first: usize,
     past: usize,
-    /// Where the stretch ends.
+    /// Where the stretch starts and ends.
+    onset: usize,
     stop: usize,
     levels: Vec<Level<'a, S::Item>>,
     /// Where the last item ended.
@@ -808,6 +840,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             sink,
             first: tiles.start,
             past: tiles.end,
+            onset: start,
             stop,
             levels: vec![Level::new(None, tiles.start > 0)],
             cursor: start,
@@ -891,10 +924,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         if stop <= from {
             return None;
         }
-        let (sum, text): (Peers, Spans) = tree.sum_as(from..stop);
+        let (sum, (text, roots)): (Peers, (Spans, Roots)) = tree.sum_as(from..stop);
         if sum.balance != Balance::default() {
             return None;
         }
+        let raw = tree.raw_at(from);
         debug_assert!(
             tree.records(from).take(stop - from).all(|rec| rec
                 .rel_items
@@ -932,6 +966,20 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             let reader = self.reader;
             // The nodes of the text that the pieces close and leave open.
             if let Some(run) = self.levels[depth].run.as_mut() {
+                // The nodes right in the text that the pieces hold: what
+                // they hold of a node that is open is none of them, and
+                // neither is a first node that goes on with the last.
+                if roots.live && run.open == roots.spans.closes as usize {
+                    // Only a node of the pieces can go on with the last.
+                    let continues = run.open == 0
+                        && roots.count > 0
+                        && ((raw && roots.raw_in)
+                            || (!raw && S::tail_text(&run.items) && roots.text_in));
+                    run.passed += (roots.count - u32::from(continues)) as usize;
+                    if roots.spans.opens == 0 {
+                        S::set_tail_text(&mut run.items, roots.text_out);
+                    }
+                }
                 run.open =
                     run.open.saturating_sub(text.spans.closes as usize) + text.spans.opens as usize;
                 if let Some((_, _, node, open)) = last {
@@ -1020,7 +1068,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         level.lead = false;
         // The cells of a row that are before the stretch.
         let index = match (head, self.reader.tree.tile_at(self.first)) {
-            (OpenHead::TableRow { .. }, Some((_, rec))) => narrow_wide(rec.entry_state.cells()),
+            (OpenHead::TableRow { .. }, Some(_)) => {
+                narrow_wide(self.reader.tree.cells_before(self.first))
+            }
             _ => 0,
         };
         let frame = Frame {
@@ -1254,6 +1304,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         tail,
                         spans,
                         rest,
+                        mute,
                         ..
                     },
             } => {
@@ -1279,6 +1330,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         text: *seam,
                         raw: Some(false),
                         cut: run.cut,
+                        muted: mute.0,
                     };
                     let content = core::slice::from_ref(&held);
                     sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
@@ -1295,6 +1347,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                         text: *seam,
                         raw: lead.then_some(!(*tail && closes == 0 && content.len() == 1)),
                         cut: run.cut,
+                        muted: mute.0,
                     };
                     sink.lines(&mut run.items, run.open, content, seam, base, reader.text);
                     run.open = run.open - closes + spans.opens as usize;
@@ -1338,14 +1391,17 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let Some(mut level) = self.levels.pop() else {
             return;
         };
-        // A row has a cell for each column of its table: a absent one
-        // takes its last byte.
-        if let CloseTail::TableRow { rel_end, absent } = tail {
+        // A row has a cell for each column of its table, and no more: a
+        // absent one takes its last byte.
+        if let (CloseTail::TableRow { rel_end }, Some(room)) =
+            (tail, level.frame.as_ref().and_then(Frame::room))
+        {
             let cell = Node::new(
                 Kind::TableCell { content: vec![] },
                 Bounds::new(rel_end.saturating_sub(1), *rel_end),
             );
-            for _ in 0..*absent {
+            level.items.truncate(room);
+            while level.items.len() < room {
                 level
                     .items
                     .push(place(self.sink, &mut self.cursor, &cell, base));
@@ -1422,7 +1478,10 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             OpenHead::TableRow {
                 rel_start,
                 head: leads,
+                ..
             } => {
+                let mut items = level.items;
+                items.truncate(frame.room().unwrap_or(usize::MAX));
                 let start = frame.base + rel_start;
                 // Whether the stretch has each cell of the row.
                 let whole = frame.local && end.is_some();
@@ -1453,9 +1512,9 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     run.span(0, usize::MAX);
                 } else {
                     let from = frame.index as usize;
-                    run.span(from, from + level.items.len());
+                    run.span(from, from + items.len());
                 }
-                self.sink.push_peer(head, level.items, &mut run.items);
+                self.sink.push_peer(head, items, &mut run.items);
             }
             OpenHead::Definition { rel_term, .. } => run.held.push(Held {
                 spot: frame.open,
@@ -1783,7 +1842,8 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     },
                 ..
             }) => {
-                let count = run.items.len();
+                let count = run.passed + run.items.len();
+                self.sink.passed(run.passed);
                 out.append(&mut run.items);
                 self.levels[depth].heads += count;
                 return;
@@ -1828,8 +1888,11 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         }
         // The cells of a head row that is no node of the stretch are in
         // the head of the table, and the row is its head where it is one.
+        // A piece after the first of a title line that is cut in pieces
+        // holds the title of its callout, which is its head.
         let slot = match &kind {
-            Kind::Callout { .. } | Kind::DirectiveBlock { .. } => 1,
+            Kind::Callout { .. } => u32::from(local || heads == 0),
+            Kind::DirectiveBlock { .. } => 1,
             Kind::Table { .. } => u32::from(run.row != Some(false)),
             _ => 0,
         };
@@ -1839,6 +1902,22 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             Kind::CodeBlock { .. } | Kind::FormulaBlock { .. } | Kind::DirectiveBlock { .. }
         );
         let all = leaf && run.ends == (true, true);
+        // A row holds cells, a column each: a cell that the stretch has a
+        // share of is a node of the row, whose span is that share (from
+        // its pipe where the cell starts in the stretch, to its end where
+        // it ends there), as a node of the text that a part is cut in is.
+        let cell = matches!(kind, Kind::TableCell { .. });
+        let extent = run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor));
+        // A node that goes on from before the stretch has the stretch from
+        // its start, as a container that is open there does: what is
+        // before its first item there is of it (the rest of a line of raw
+        // text that a cut parts), but for the prefixes of the containers
+        // around it.
+        let extent = if run.ends.0 {
+            extent
+        } else {
+            Bounds::new(extent.start.min(self.onset), extent.end)
+        };
         let head = Head {
             shown: NodeHead {
                 slot,
@@ -1850,8 +1929,23 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     local.then(|| opener(start, narrow_wide(heads))),
                 )
             },
-            bounds: whole.bounds,
-            extent: run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor)),
+            bounds: if all || !cell {
+                whole.bounds
+            } else {
+                Bounds::new(
+                    if run.ends.0 {
+                        whole.bounds.start
+                    } else {
+                        extent.start
+                    },
+                    if run.ends.1 {
+                        whole.bounds.end
+                    } else {
+                        extent.end
+                    },
+                )
+            },
+            extent,
             frame,
             literal: if strips && all {
                 run.literal.map(comment_whole)
@@ -1859,7 +1953,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                 run.literal
             },
             lead: run.lead.max(if local { heads } else { 0 }),
-            whole: all,
+            whole: all || cell,
         };
         self.sink.push_peer(head, run.items, out);
     }
@@ -1945,7 +2039,7 @@ fn sorts(scope: &Peers, low: Option<usize>, depth: usize) -> Option<DefRun> {
 pub(crate) struct Reader<'a> {
     pub(crate) tree: &'a TileTree,
     /// The text of the tiles: it tells where a line ends.
-    text: &'a TextStore,
+    pub(crate) text: &'a TextStore,
     /// Where the document's node ends.
     pub(crate) end: usize,
 }
@@ -2042,9 +2136,25 @@ impl<'a> Reader<'a> {
             else {
                 break;
             };
-            let Some((_, TileItem::Node(TileNode::Leaf { node, .. }))) = self.item(spot) else {
+            let Some((_, TileItem::Node(TileNode::Leaf { node, lines, .. }))) = self.item(spot)
+            else {
                 break;
             };
+            // A bracket of citations that goes on through the piece holds
+            // a key that it starts with as a citation of the group: no
+            // author in the text, as the read of the group tells
+            // (`fuse_cites`).
+            let floor = matches!(lines, LeafLines::Text { floor: true, .. });
+            // A suffix of a key on the lines before the piece has none of
+            // its delimiters there: the citation is of that key, which
+            // the piece before tells.
+            let mute = matches!(
+                lines,
+                LeafLines::Text {
+                    mute: (true, _),
+                    ..
+                }
+            );
             // The last nodes of the lines, each in the one before.
             let mut chain = vec![];
             let mut list = node.inner_lines();
@@ -2052,9 +2162,17 @@ impl<'a> Reader<'a> {
                 let Some(node) = list.and_then(|list| list.last()) else {
                     break;
                 };
-                let Some(shell) = node.shell(Bounds::new(start, start)) else {
+                let Some(mut shell) = node.shell(Bounds::new(start, start)) else {
                     break;
                 };
+                if floor && chain.is_empty() {
+                    shell.in_group();
+                }
+                if mute && chain.is_empty() && shell.lone_author() {
+                    if let Some(key) = self.key_before(spot.tile) {
+                        shell.lend_key(key);
+                    }
+                }
                 chain.push(shell);
                 list = node.inner();
             }
@@ -2065,6 +2183,26 @@ impl<'a> Reader<'a> {
         }
         out.reverse();
         out
+    }
+
+    /// The key of the citation of an author in the text that the text of
+    /// the piece before `piece` ends in: the suffix of that key goes on in
+    /// `piece`, which holds none of its delimiters (`O(log B)`).
+    fn key_before(&self, piece: usize) -> Option<String> {
+        let leaf = self.text_leaf(piece.checked_sub(1)?, true)?;
+        let Kind::Cite { citations } = &leaf.node.last_cite()?.kind else {
+            return None;
+        };
+        citations
+            .iter()
+            .rev()
+            .find_map(|citation| match &citation.kind {
+                Kind::Citation {
+                    referent: Referent::Bib { key, .. },
+                    ..
+                } if !key.is_empty() => Some(key.clone()),
+                _ => None,
+            })
     }
 
     /// What the pieces from `piece` on hold of the `count` nodes of the
@@ -2115,7 +2253,7 @@ impl<'a> Reader<'a> {
                 chain[start..end]
                     .iter()
                     .rev()
-                    .filter_map(|node| node.shell(Bounds::new(0, 0))),
+                    .filter_map(|node| node.tail_shell(Bounds::new(0, 0))),
             );
         }
         out
@@ -2126,6 +2264,131 @@ impl<'a> Reader<'a> {
     /// innermost first: and which of the nodes that the piece leaves open
     /// it is, the outermost first (`O(log B)` for each level).
     pub(crate) fn opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.open_in(piece, level, |stats| stats.paired)
+    }
+
+    /// The piece that closes the node of the text of a paragraph which
+    /// the piece `piece` leaves open, at `level` of those, the innermost
+    /// first: and which of the nodes that end in the piece it is, the
+    /// outermost first (`O(log B)` for each level).
+    pub(crate) fn closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.close_in(piece, level, |stats| stats.paired)
+    }
+
+    /// [`Reader::opener`] of a stretch of a node: a citation of a group
+    /// starts where the `;` before it is, and not where the group does.
+    pub(crate) fn span_opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.open_in(piece, level, |stats| stats.spans)
+    }
+
+    /// [`Reader::closer`] of a stretch of a node: a citation of a group
+    /// ends where the `;` after it is.
+    pub(crate) fn span_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        self.close_in(piece, level, |stats| stats.spans)
+    }
+
+    /// The piece that opens the whole of the node of the text of a
+    /// paragraph which is open where the piece `piece` starts, at `level`
+    /// of those by [`Spans::spans`], the innermost first. A piece that
+    /// goes on in a group through lines starts and ends a stretch of it,
+    /// and none of it by [`Spans::paired`]; one that holds none of the
+    /// delimiters of the cite of a key before it (`mute`) starts it again
+    /// there, and the `[` after the key opens it past the key. So the
+    /// levels by `spans` are those by `paired` and the muted one, and two
+    /// queries at most find it (`O(log B)`).
+    pub(crate) fn whole_opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let muted = self.muted_in(piece);
+        if muted && level == 0 {
+            return self.span_opener(piece, 0);
+        }
+        let (open, rank) = self.opener(piece, level - usize::from(muted))?;
+        if rank == 0 && self.past_cite_open(open).0 {
+            return self.span_opener(open, 0);
+        }
+        Some((open, rank))
+    }
+
+    /// The piece that closes the whole of the node of the text of a
+    /// paragraph which the piece `piece` leaves open, at `level` of those
+    /// by [`Spans::spans`] ([`Reader::whole_opener`]): the cite of a key
+    /// that `piece` ends in goes on in the bracket that the next piece
+    /// opens past it, which is the outermost that that piece leaves open
+    /// where it does not end there.
+    pub(crate) fn whole_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+        let muted = self.muted_in(piece + 1);
+        if muted && level == 0 {
+            let (held, opens) = self.past_cite_open(piece + 1);
+            if held && opens > 0 {
+                return self.closer(piece + 1, opens - 1);
+            }
+            return Some((piece + 1, 0));
+        }
+        self.closer(piece, level - usize::from(muted))
+    }
+
+    /// The lines of text of a leaf that the piece `piece` holds, where it
+    /// holds such ([`LeafLines::Text`]): its last where `last`, which ends
+    /// the piece, else its first, which the piece resumes.
+    fn text_leaf(&self, piece: usize, last: bool) -> Option<TextLeaf<'_>> {
+        let (_, rec) = self.tree.tile_at(piece)?;
+        let pick = |item: &'a TileItem| match item {
+            TileItem::Node(TileNode::Leaf {
+                node,
+                resumed,
+                lines:
+                    LeafLines::Text {
+                        spans, floor, mute, ..
+                    },
+                ..
+            }) => Some(TextLeaf {
+                node,
+                resumed: *resumed,
+                spans: *spans,
+                floor: *floor,
+                mute: *mute,
+            }),
+            _ => None,
+        };
+        if last {
+            rec.rel_items.iter().rev().find_map(pick)
+        } else {
+            rec.rel_items.iter().find_map(pick)
+        }
+    }
+
+    /// Whether the text of the piece `piece` holds none of the delimiters
+    /// of the innermost node that ends in it: the cite of a key before.
+    fn muted_in(&self, piece: usize) -> bool {
+        self.text_leaf(piece, false)
+            .is_some_and(|leaf| leaf.resumed && leaf.mute.0)
+    }
+
+    /// Whether the piece `piece`, which holds none of the delimiters of
+    /// the cite of a key before it, leaves open the bracket that it opens
+    /// past that key; and how much nodes it leaves open by
+    /// [`Spans::paired`], of which that bracket is the outermost.
+    fn past_cite_open(&self, piece: usize) -> (bool, usize) {
+        let Some(leaf) = self.text_leaf(piece, false) else {
+            return (false, 0);
+        };
+        let opens = leaf.spans.opens - u32::from(leaf.floor) - u32::from(leaf.mute.1);
+        // The bracket opens at the start of the piece, right in its text.
+        let held = leaf.resumed
+            && leaf.mute.0
+            && leaf
+                .node
+                .inner_lines()
+                .and_then(|nodes| nodes.last())
+                .is_some_and(Node::past_cite);
+        (held, opens as usize)
+    }
+
+    fn open_in(
+        &self,
+        piece: usize,
+        level: usize,
+        pick: fn(&Spans) -> Balance,
+    ) -> Option<(usize, usize)> {
         let from = Spot {
             tile: piece,
             item: 0,
@@ -2134,9 +2397,9 @@ impl<'a> Reader<'a> {
         loop {
             let run = self
                 .tree
-                .run_back(from, |stats: &Spans| (stats.paired.opens as usize) <= found);
+                .run_back(from, |stats: &Spans| (pick(stats).opens as usize) <= found);
             let (spot, own) = run.stop?;
-            let left = (own.paired.combine(run.stats.paired).opens as usize).checked_sub(found)?;
+            let left = (pick(&own).combine(pick(&run.stats)).opens as usize).checked_sub(found)?;
             if level < found + left {
                 return Some((spot.tile, left - 1 - (level - found)));
             }
@@ -2144,26 +2407,27 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The piece that closes the node of the text of a paragraph which
-    /// the piece `piece` leaves open, at `level` of those, the innermost
-    /// first: and which of the nodes that end in the piece it is, the
-    /// outermost first (`O(log B)` for each level).
-    pub(crate) fn closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
+    fn close_in(
+        &self,
+        piece: usize,
+        level: usize,
+        pick: fn(&Spans) -> Balance,
+    ) -> Option<(usize, usize)> {
         let from = Spot {
             tile: piece + 1,
             item: 0,
         };
         let mut found = 0;
         loop {
-            let run = self.tree.run_ahead(from, |stats: &Spans| {
-                (stats.paired.closes as usize) <= found
-            });
+            let run = self
+                .tree
+                .run_ahead(from, |stats: &Spans| (pick(stats).closes as usize) <= found);
             let (spot, own) = run.stop?;
             // The piece ends first what the pieces before it opened.
-            let inner = own.paired.closes.min(run.stats.paired.opens) as usize;
-            let left = (run.stats.paired.combine(own.paired).closes as usize).checked_sub(found)?;
+            let inner = pick(&own).closes.min(pick(&run.stats).opens) as usize;
+            let left = (pick(&run.stats).combine(pick(&own)).closes as usize).checked_sub(found)?;
             if level < found + left {
-                let last = (own.paired.closes as usize).checked_sub(inner)?;
+                let last = (pick(&own).closes as usize).checked_sub(inner)?;
                 return last
                     .checked_sub(1 + level - found)
                     .map(|rank| (spot.tile, rank));
@@ -2223,10 +2487,11 @@ impl<'a> Reader<'a> {
             return out;
         };
         let before = |piece: usize| {
-            self.tree
-                .tile_at(piece)
-                .filter(|_| piece > head)
-                .map_or(0, |(_, rec)| rec.entry_state.rule_cells())
+            if piece > head {
+                self.tree.cells_before(piece)
+            } else {
+                0
+            }
         };
         // The last piece that has no more than `from` cells before it.
         let (mut low, mut top) = (head, last);
@@ -2497,9 +2762,9 @@ pub(crate) struct Around {
     /// where no block before it takes the identifier, and the lines of a
     /// paragraph are one where no line of it is in another tile.
     pub nodes: Vec<(usize, bool)>,
-    /// The fields of each such block, with where it starts: they are of
-    /// its last piece, and of the node that the tile has.
-    pub shells: Vec<(usize, Node)>,
+    /// The fields of each such block, with where it is: they are of its
+    /// last piece, and of the node that the tile has.
+    pub shells: Vec<(Bounds, Node)>,
 }
 
 /// Set where the opener of each of `heads`, which are a path, ends: at
@@ -2538,7 +2803,9 @@ struct PathSink {
     /// Innermost first.
     heads: Vec<Head>,
     names: Vec<(String, Bounds)>,
-    shells: Vec<(usize, Node)>,
+    shells: Vec<(Bounds, Node)>,
+    /// How much nodes of heads are in pieces that the walk passed.
+    passed: usize,
 }
 
 impl ScopeSink for PathSink {
@@ -2587,12 +2854,29 @@ impl ScopeSink for PathSink {
 
     fn push_peer(&mut self, head: Head, mut items: Vec<Self::Item>, out: &mut Vec<Self::Item>) {
         if head.whole {
+            // A cell is a node of its row, and no shell of a path.
             out.push((head.bounds.start, false, true));
-            self.shells.push((head.bounds.start, head.shown.shell));
+            if !matches!(head.shown.shell.kind, Kind::TableCell { .. }) {
+                self.shells.push((head.bounds, head.shown.shell));
+            }
         } else {
             self.heads.push(head);
             out.append(&mut items);
         }
+    }
+
+    fn tail_text(items: &[Self::Item]) -> bool {
+        items.last().is_some_and(|item| item.1)
+    }
+
+    fn set_tail_text(items: &mut [Self::Item], text: bool) {
+        if let Some(last) = items.last_mut() {
+            last.1 = text;
+        }
+    }
+
+    fn passed(&mut self, count: usize) {
+        self.passed += count;
     }
 }
 
@@ -2626,22 +2910,28 @@ impl Reader<'_> {
             heads: vec![],
             names: vec![],
             shells: vec![],
+            passed: 0,
         };
         let content = ScopeDriver::run(self, pieces, &mut sink);
         let PathSink {
             mut heads,
             names,
             mut shells,
+            passed,
         } = sink;
         // A block is listed after the blocks that it holds: in the order
         // of the text, each is found by where it starts.
-        shells.sort_by_key(|(start, _)| *start);
+        shells.sort_by_key(|(bounds, _)| bounds.start);
         heads.reverse();
         let nodes: Vec<(usize, bool)> = content
             .into_iter()
             .map(|(start, _, cut)| (start, cut))
             .collect();
-        set_openers(&mut heads, |at| nodes.get(at).map(|(start, _)| *start));
+        // The nodes of heads that were passed are counted, and are none of
+        // `nodes`.
+        set_openers(&mut heads, |at| {
+            nodes.get(at.checked_sub(passed)?).map(|(start, _)| *start)
+        });
         Around {
             heads,
             names,
@@ -2649,4 +2939,16 @@ impl Reader<'_> {
             shells,
         }
     }
+}
+
+/// The lines of text of a leaf that a piece holds ([`LeafLines::Text`]):
+/// the leaf, whether the piece resumes it, and how the nodes of its text
+/// end and are left open.
+#[derive(Clone, Copy)]
+struct TextLeaf<'a> {
+    node: &'a Node,
+    resumed: bool,
+    spans: Balance,
+    floor: bool,
+    mute: (bool, bool),
 }
