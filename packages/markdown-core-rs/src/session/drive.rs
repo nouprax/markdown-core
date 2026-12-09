@@ -2172,16 +2172,8 @@ impl<'a> Reader<'a> {
     /// the piece before `piece` ends in: the suffix of that key goes on in
     /// `piece`, which holds none of its delimiters (`O(log B)`).
     fn key_before(&self, piece: usize) -> Option<String> {
-        let (_, rec) = self.tree.tile_at(piece.checked_sub(1)?)?;
-        let node = rec.rel_items.iter().rev().find_map(|item| match item {
-            TileItem::Node(TileNode::Leaf {
-                node,
-                lines: LeafLines::Text { .. },
-                ..
-            }) => Some(node),
-            _ => None,
-        })?;
-        let Kind::Cite { citations } = &node.inner_lines()?.last()?.kind else {
+        let leaf = self.text_leaf(piece.checked_sub(1)?)?;
+        let Kind::Cite { citations } = &leaf.node.last_cite()?.kind else {
             return None;
         };
         citations
@@ -2280,56 +2272,86 @@ impl<'a> Reader<'a> {
 
     /// The piece that opens the whole of the node of the text of a
     /// paragraph which is open where the piece `piece` starts, at `level`
-    /// of those by [`Spans::spans`], the innermost first: where a piece
-    /// starts it again at a seam of its own (a group that goes on through
-    /// lines, or the suffix of a key before it), the node goes on from
-    /// the node before, and that is asked in turn (`O(log B)` a step).
+    /// of those by [`Spans::spans`], the innermost first. A piece that
+    /// goes on in a group through lines starts and ends a stretch of it,
+    /// and none of it by [`Spans::paired`]; one that holds none of the
+    /// delimiters of the cite of a key before it (`mute`) starts it again
+    /// there, and the `[` after the key opens it past the key. So the
+    /// levels by `spans` are those by `paired` and the muted one, and two
+    /// queries at most find it (`O(log B)`).
     pub(crate) fn whole_opener(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
-        let mut found = self.span_opener(piece, level)?;
-        while self.seamed(found.0) {
-            match self.span_opener(found.0, 0) {
-                Some(more) if more.0 < found.0 => found = more,
-                _ => break,
-            }
+        let muted = self.muted_in(piece);
+        if muted && level == 0 {
+            return self.span_opener(piece, 0);
         }
-        Some(found)
+        let (open, rank) = self.opener(piece, level - usize::from(muted))?;
+        if rank == 0 && self.past_cite_open(open).0 {
+            return self.span_opener(open, 0);
+        }
+        Some((open, rank))
     }
 
     /// The piece that closes the whole of the node of the text of a
     /// paragraph which the piece `piece` leaves open, at `level` of those
-    /// by [`Spans::spans`] ([`Reader::whole_opener`]).
+    /// by [`Spans::spans`] ([`Reader::whole_opener`]): the cite of a key
+    /// that `piece` ends in goes on in the bracket that the next piece
+    /// opens past it, which is the outermost that that piece leaves open
+    /// where it does not end there.
     pub(crate) fn whole_closer(&self, piece: usize, level: usize) -> Option<(usize, usize)> {
-        let mut found = self.span_closer(piece, level)?;
-        while self.seamed(found.0 + 1) {
-            match self.span_closer(found.0 + 1, 0) {
-                Some(more) if more.0 > found.0 => found = more,
-                _ => break,
+        let muted = self.muted_in(piece + 1);
+        if muted && level == 0 {
+            let (held, opens) = self.past_cite_open(piece + 1);
+            if held && opens > 0 {
+                return self.closer(piece + 1, opens - 1);
             }
+            return Some((piece + 1, 0));
         }
-        Some(found)
+        self.closer(piece, level - usize::from(muted))
     }
 
-    /// Whether the text of the piece `piece` starts the innermost node of
-    /// the text before it again at a seam: it holds none of its delimiters
-    /// before (`mute`), or it is a group that goes on through lines
-    /// (`floor`).
-    fn seamed(&self, piece: usize) -> bool {
-        self.tree.tile_at(piece).is_some_and(|(_, rec)| {
-            rec.rel_items.iter().any(|item| {
-                matches!(
-                    item,
-                    TileItem::Node(TileNode::Leaf {
-                        resumed: true,
-                        lines: LeafLines::Text { floor: true, .. }
-                            | LeafLines::Text {
-                                mute: (true, _),
-                                ..
-                            },
-                        ..
-                    })
-                )
-            })
+    /// The lines of text of a leaf that the piece `piece` holds, where it
+    /// holds such ([`LeafLines::Text`]).
+    fn text_leaf(&self, piece: usize) -> Option<TextLeaf<'_>> {
+        let (_, rec) = self.tree.tile_at(piece)?;
+        rec.rel_items.iter().rev().find_map(|item| match item {
+            TileItem::Node(TileNode::Leaf {
+                node,
+                resumed,
+                lines:
+                    LeafLines::Text {
+                        spans, floor, mute, ..
+                    },
+                ..
+            }) => Some(TextLeaf {
+                node,
+                resumed: *resumed,
+                spans: *spans,
+                floor: *floor,
+                mute: *mute,
+            }),
+            _ => None,
         })
+    }
+
+    /// Whether the text of the piece `piece` holds none of the delimiters
+    /// of the innermost node that ends in it: the cite of a key before.
+    fn muted_in(&self, piece: usize) -> bool {
+        self.text_leaf(piece)
+            .is_some_and(|leaf| leaf.resumed && leaf.mute.0)
+    }
+
+    /// Whether the piece `piece`, which holds none of the delimiters of
+    /// the cite of a key before it, leaves open the bracket that it opens
+    /// past that key; and how much nodes it leaves open by
+    /// [`Spans::paired`], of which that bracket is the outermost.
+    fn past_cite_open(&self, piece: usize) -> (bool, usize) {
+        let Some(leaf) = self.text_leaf(piece) else {
+            return (false, 0);
+        };
+        let opens = leaf.spans.opens - u32::from(leaf.floor) - u32::from(leaf.mute.1);
+        let held =
+            leaf.resumed && leaf.mute.0 && leaf.node.last_cite().is_some_and(Node::past_cite);
+        (held, opens as usize)
     }
 
     fn open_in(
@@ -2885,4 +2907,16 @@ impl Reader<'_> {
             shells,
         }
     }
+}
+
+/// The lines of text of a leaf that a piece holds ([`LeafLines::Text`]):
+/// the leaf, whether the piece resumes it, and how the nodes of its text
+/// end and are left open.
+#[derive(Clone, Copy)]
+struct TextLeaf<'a> {
+    node: &'a Node,
+    resumed: bool,
+    spans: Balance,
+    floor: bool,
+    mute: (bool, bool),
 }

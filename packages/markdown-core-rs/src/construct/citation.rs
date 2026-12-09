@@ -224,7 +224,13 @@ fn joiner_after(tokenizer: &mut Tokenizer) -> State {
 /// ```
 fn braced(tokenizer: &mut Tokenizer, depth: usize) -> State {
     match tokenizer.current {
-        None | Some(b'\t' | b'\n' | b'\r' | b' ') => State::Nok,
+        // The end of the text could be before the `}`: more text could
+        // close the key.
+        None => {
+            tokenizer.ends_here();
+            State::Nok
+        }
+        Some(b'\t' | b'\n' | b'\r' | b' ') => State::Nok,
         // An empty pair of braces holds no key.
         Some(b'}') if tokenizer.previous == Some(b'{') => State::Nok,
         Some(b'}') if depth == 0 => {

@@ -364,6 +364,35 @@ impl Node {
         )
     }
 
+    /// Whether this is a bracket of citations that opened past a key: its
+    /// first citation is of an author in the text with no key here, which
+    /// the text before holds ([`Node::lone_author`] of its first).
+    pub(crate) fn past_cite(&self) -> bool {
+        let Kind::Cite { citations } = &self.kind else {
+            return false;
+        };
+        matches!(
+            citations.first().map(|citation| &citation.kind),
+            Some(Kind::Citation {
+                referent: Referent::Bib {
+                    key,
+                    mode: Mode::AuthorInText,
+                },
+                ..
+            }) if key.is_empty()
+        )
+    }
+
+    /// The innermost bracket of citations that the text of this node ends
+    /// in: down the last nodes, each in the one before.
+    pub(crate) fn last_cite(&self) -> Option<&Self> {
+        let mut at = self.inner_lines()?.last()?;
+        while !matches!(at.kind, Kind::Cite { .. }) {
+            at = at.inner()?.last()?;
+        }
+        Some(at)
+    }
+
     /// Whether this is a bracket of citations whose last citation is of
     /// an author in the text.
     pub(crate) fn of_author(&self) -> bool {

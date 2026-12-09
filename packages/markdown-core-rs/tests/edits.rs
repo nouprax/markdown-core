@@ -5260,7 +5260,7 @@ fn a_cell_is_cut_in_its_text() {
 /// the text reads the line before as it read, and the diff does not list
 /// it.
 #[test]
-fn a_pair_before_a_suffix_cut_by_the_end_lists_no_line_before_it() {
+fn a_pair_before_a_suffix_cut_at_the_end_lists_no_line_before_it() {
     let source = format!("[ {}\na", "word ".repeat(250));
     for short in [false, true] {
         let mut session = open(&source, DialectProfile::core(), short);
@@ -6537,54 +6537,112 @@ fn a_cut_title_line_of_a_callout_reads_as_a_whole_one() {
 
 /// A citation of an author in the text whose suffix goes on over lines:
 /// the part of each line holds the key, and a key that turns touches
-/// each line of the citation.
+/// each line of the citation. So it is where the citation is in an
+/// emphasis that the lines are of.
 #[test]
 fn a_suffix_on_lines_after_its_key_is_of_that_key() {
-    let source = "@smith\n[p. 1\ny]\n";
-    let mut session = Session::open(source, DialectProfile::core()).expect("open");
-    let snapshot = session.snapshot();
-    let whole = snapshot.tile_nodes(0).expect("the tile");
-    for at in [0, 7, 13] {
-        let part = snapshot
-            .tile_nodes_in(0, Bounds::new(at, at))
-            .expect("a part");
-        let cite = |nodes: &[Node]| {
-            let mut left: Vec<&Node> = nodes.iter().collect();
+    for (source, key) in [("@smith\n[p. 1\ny]\n", 1), ("*@smith\n[p. 1\ny]*\n", 2)] {
+        let mut session = Session::open(source, DialectProfile::core()).expect("open");
+        let snapshot = session.snapshot();
+        let whole = snapshot.tile_nodes(0).expect("the tile");
+        let lines: Vec<usize> = source
+            .match_indices('\n')
+            .map(|(at, _)| at + 1)
+            .filter(|at| *at < source.len())
+            .collect();
+        for at in [0].into_iter().chain(lines) {
+            let part = snapshot
+                .tile_nodes_in(0, Bounds::new(at, at))
+                .expect("a part");
+            let cite = |nodes: &[Node]| {
+                let mut left: Vec<&Node> = nodes.iter().collect();
+                while let Some(node) = left.pop() {
+                    if let Kind::Citation { referent, .. } = &node.kind {
+                        return Some(format!("{referent:?}"));
+                    }
+                    left.extend(node.owned());
+                }
+                None
+            };
+            let heads: Vec<String> = part
+                .path
+                .iter()
+                .map(|head| format!("{:?}", head.shell.kind))
+                .collect();
+            assert!(
+                cite(&part.nodes)
+                    .or_else(|| heads.iter().find(|head| head.contains("Cite")).cloned())
+                    .is_some_and(|found| found.contains("smith")),
+                "{source:?} {at}: {part:?}"
+            );
+            // No part puts the suffix of the key in its prefix.
+            let mut left: Vec<&Node> = part.nodes.iter().collect();
             while let Some(node) = left.pop() {
-                if let Kind::Citation { referent, .. } = &node.kind {
-                    return Some(format!("{referent:?}"));
+                if let Kind::Citation { prefix, .. } = &node.kind {
+                    assert!(prefix.is_empty(), "{source:?} {at}: {part:?}");
                 }
                 left.extend(node.owned());
             }
-            None
-        };
-        let heads: Vec<String> = part
-            .path
-            .iter()
-            .map(|head| format!("{:?}", head.shell.kind))
-            .collect();
-        assert!(
-            cite(&part.nodes)
-                .or_else(|| heads.iter().find(|head| head.contains("Cite")).cloned())
-                .is_some_and(|found| found.contains("smith")),
-            "{at}: {part:?}"
+        }
+        assert!(!whole.nodes.is_empty());
+        let edit = Edit::replace(key, key + 5, "jones");
+        let (_, diff) = session
+            .submit_edits(session.revision(), std::slice::from_ref(&edit))
+            .expect("edit");
+        assert_eq!(
+            diff.tiles[0].touched,
+            Some(Bounds::new(0, source.len())),
+            "{source:?} {diff:?}"
         );
-        // No part puts the suffix of the key in its prefix.
-        let mut left: Vec<&Node> = part.nodes.iter().collect();
-        while let Some(node) = left.pop() {
-            if let Kind::Citation { prefix, .. } = &node.kind {
-                assert!(prefix.is_empty(), "{at}: {part:?}");
-            }
-            left.extend(node.owned());
+        let steps = [FuzzStep::Lone(edit)];
+        for short in [false, true] {
+            check_trace(source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
         }
     }
-    assert!(!whole.nodes.is_empty());
+}
+
+/// A link in a group of citations that goes on through lines is a node
+/// of the pieces that hold it: an edit of its destination touches those,
+/// and not the piece that opens the group.
+#[test]
+fn a_link_in_a_group_of_citations_touches_its_own_pieces() {
+    let far = "word ".repeat(300);
+    let source = &format!("[@a {far};\n@b [hello {far}\nworld](url1)]\n");
+    let mut session = Session::open(source, DialectProfile::core()).expect("open");
+    assert!(session.snapshot().piece_count() > 3);
+    let at = source.find("url1").expect("the url");
+    let edit = Edit::replace(at + 3, at + 4, "2");
     let (_, diff) = session
-        .submit_edits(session.revision(), &[Edit::replace(1, 6, "jones")])
+        .submit_edits(session.revision(), std::slice::from_ref(&edit))
         .expect("edit");
-    assert_eq!(diff.tiles[0].touched, Some(Bounds::new(0, 16)), "{diff:?}");
-    let steps = [FuzzStep::Lone(Edit::replace(1, 6, "jones"))];
+    let touched = diff.tiles[0].touched.expect("touched");
+    assert_eq!(
+        touched.start,
+        source.find("@b").expect("the key"),
+        "{diff:?}"
+    );
+    let steps = [FuzzStep::Lone(edit)];
     for short in [false, true] {
         check_trace(source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+}
+
+/// A braced key that a cut could fall in: the end of the text of a piece
+/// could be before the `}`, so the key reads on over it, as the whole
+/// text reads it.
+#[test]
+fn a_braced_key_reads_over_a_cut() {
+    let source = format!("@{{{},\"{}\"}}\n", "a".repeat(1200), "猫".repeat(500));
+    let session = Session::open(&source, DialectProfile::core()).expect("open");
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.materialize_ast(), baseline_parse(&source));
+    checks::check_nodes(&source, &snapshot);
+    let steps = [
+        FuzzStep::Lone(Edit::insert(source.len() - 2, "x")),
+        FuzzStep::Lone(Edit::delete(source.len() - 2, source.len() - 1)),
+        FuzzStep::Lone(Edit::insert(source.len() - 1, "}")),
+    ];
+    for short in [false, true] {
+        check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
     }
 }
