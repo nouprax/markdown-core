@@ -20,7 +20,7 @@ that source of truth. The versions below were reviewed on 2026-11-22.
 | Node.js / pnpm | 26.12.1 / 11.28.7 | Exact local, CI, and cloud-image versions |
 | Maven | 3.9.16 | Maven 3 GA line; Maven 4 remains prerelease |
 | SwiftLint | 0.65.1 | Release assets are selected per host and verified by SHA-256 |
-| Rust (rustc, rustfmt, clippy) | 1.97.0 | `packages/markdown-core-rs/rust-toolchain.toml` pins the toolchain that builds, formats and lints the parser for every target (wasm32 for ES, Android ABIs, Apple and Linux hosts); the crate itself supports Rust 1.88 (`rust-version`) |
+| Rust (rustc, rustfmt, clippy) | 1.97.0 | `rust-toolchain.toml` at the repository root pins the toolchain that builds, formats and lints the parser for every target (wasm32 for ES, Android ABIs, Apple and Linux hosts); the crate itself supports Rust 1.88 (`rust-version`) |
 
 Android API 37 is still a preview SDK, so the production contract remains API
 36. Preview SDKs and release candidates are not adopted merely because they

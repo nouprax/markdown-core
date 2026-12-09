@@ -2,8 +2,7 @@
 set -eu
 
 # Clippy (the crate denies clippy::pedantic in src/lib.rs) and rustdoc, with
-# warnings as errors, from the toolchain packages/markdown-core-rs/
-# rust-toolchain.toml pins.
-cd packages/markdown-core-rs
-cargo clippy --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+# warnings as errors, over every crate of the root Cargo workspace, from the
+# toolchain the root rust-toolchain.toml pins.
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

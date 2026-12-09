@@ -179,6 +179,6 @@ expect_equal "SwiftLint runner" "$swiftlint_version" \
     "$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' scripts/tools/lint-swift.sh)"
 
 expect_equal "Rust toolchain" "$rust_version" \
-    "$(sed -n 's/^channel = "\([^"]*\)"/\1/p' packages/markdown-core-rs/rust-toolchain.toml)"
+    "$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
 
 printf 'Toolchain declarations are consistent (Swift %s, iOS/macOS 26).\n' "$swift_version"

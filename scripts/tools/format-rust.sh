@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# rustfmt from the toolchain packages/markdown-core-rs/rust-toolchain.toml
-# pins, with the repository's rustfmt.toml. The fuzz crate is a workspace of
-# its own, so it is formatted by its own manifest.
+# rustfmt from the toolchain the root rust-toolchain.toml pins, with the
+# repository's rustfmt.toml, over every crate of the root Cargo workspace. The
+# fuzz crate is a workspace of its own, so it is formatted by its own manifest.
 case "${1:-}" in
     --check)
         cargo_fmt_args="--all --check"
@@ -17,8 +17,7 @@ case "${1:-}" in
         ;;
 esac
 
-cd packages/markdown-core-rs
 # shellcheck disable=SC2086
 cargo fmt $cargo_fmt_args
 # shellcheck disable=SC2086
-cargo fmt --manifest-path fuzz/Cargo.toml $cargo_fmt_args
+cargo fmt --manifest-path packages/markdown-core-rs/fuzz/Cargo.toml $cargo_fmt_args

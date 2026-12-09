@@ -31,7 +31,8 @@ add_custom_command(
     COMMAND cargo rustc --release --lib --crate-type staticlib --target ${MARKDOWN_CORE_TRIPLE}
             --target-dir "${MARKDOWN_CORE_RUST_TARGET}"
     WORKING_DIRECTORY "${MARKDOWN_CORE_CRATE}"
-    DEPENDS ${MARKDOWN_CORE_RUST_SOURCES} "${MARKDOWN_CORE_CRATE}/Cargo.toml" "${MARKDOWN_CORE_CRATE}/Cargo.lock"
+    DEPENDS ${MARKDOWN_CORE_RUST_SOURCES} "${MARKDOWN_CORE_CRATE}/Cargo.toml" "${MARKDOWN_CORE_ROOT}/Cargo.toml"
+            "${MARKDOWN_CORE_ROOT}/Cargo.lock"
     COMMENT "Building the parser for ${MARKDOWN_CORE_TRIPLE}"
     VERBATIM)
 add_custom_target(markdown_core_parser DEPENDS "${MARKDOWN_CORE_PARSER}")

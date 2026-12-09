@@ -17,7 +17,7 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const crate = join(repo, "packages/markdown-core-rs");
-const target = process.env.CARGO_TARGET_DIR ?? join(crate, "target");
+const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 const LIMIT = 4.5;
 
 execFileSync("cargo", ["build", "--release", "--quiet", "--example", "linear", "--target-dir", target], {

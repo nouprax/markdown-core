@@ -261,7 +261,8 @@ fun rustStaticLibrary(triple: String): TaskProvider<Exec> =
     rustStaticLibraries.getOrPut(triple) {
         val words = triple.split('-', '_').joinToString("") { it.replaceFirstChar(Char::uppercase) }
         tasks.register<Exec>("buildParser$words") {
-            inputs.files(rustCrate.files("Cargo.toml", "Cargo.lock"))
+            inputs.files(rustCrate.file("Cargo.toml"))
+            inputs.files(repositoryRoot.files("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"))
             inputs.dir(rustCrate.dir("src"))
             outputs.file(rustTargetDirectory.map { it.file("$triple/release/libmarkdown_core.a") })
             workingDir(rustCrate.asFile)
