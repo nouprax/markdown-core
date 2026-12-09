@@ -30,7 +30,7 @@ The server may name these items and nothing else from `markdown_core`:
 
 | Module | Items |
 | --- | --- |
-| `markdown_core::ast` | `Node`, `Kind`, `Bounds`, `Destination` and the other plain AST types |
+| `markdown_core::ast` | `Node`, `Kind`, `Bounds`, `Destination` and the other plain AST types; `Kind::fuse_raw`, which takes the next share of a code span, formula, comment or HTML that a cut parts, and takes the padding off a code span or formula once its last share is in (the rule the core fuses shares by) |
 | `markdown_core::session` | `Session`, `Snapshot`, `Edit`, `EditDiff`, `TileDelta`, `Cause`, `Causes`, `OwnerId`, `Revision`, `Unit`, `SessionError`, `SourceText`, `TextChunks`, `Token`, `Class`, `Mark`, `MarkRole`, `MarkState`, `Partner`, `TokenOwner`, `TileNodes`, `LeafPiece`, `NodeHead`, `ContainerOpener`, `ResolvedRef`, `UnresolvedReference`, `normalize_label`, `DialectProfile`, `ProfileChoice`, `Base`, `Feature`, `FeatureSet`, `ProfileError` |
 
 Refused, although `pub`: the modules `session::{driver, tree, scope, sum,

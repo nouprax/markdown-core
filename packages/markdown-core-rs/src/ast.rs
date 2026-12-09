@@ -644,7 +644,7 @@ impl Kind {
             (Kind::Code { literal: value }, Kind::Code { literal: more }) => {
                 value.push_str(more);
                 if whole {
-                    crate::to_ast::code_whole(value);
+                    code_whole(value);
                 }
             }
             (Kind::Comment { literal: value }, Kind::Comment { literal: more })
@@ -654,7 +654,7 @@ impl Kind {
             (Kind::Formula { literal: value, .. }, Kind::Formula { literal: more, .. }) => {
                 value.push_str(more);
                 if whole {
-                    crate::to_ast::formula_whole(value);
+                    formula_whole(value);
                 }
             }
             _ => return false,
@@ -1084,5 +1084,35 @@ fn seal_citation(last: &mut Node, first: &Node) {
             };
         }
         _ => {}
+    }
+}
+
+/// The literal of a code span, of all that is between its sequences: a
+/// space at each end is the sequences', where there is other than spaces.
+pub(crate) fn code_whole(literal: &mut String) {
+    let bytes = literal.as_bytes();
+    if bytes.len() > 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|byte| *byte == b' ')
+    {
+        literal.pop();
+        literal.remove(0);
+    }
+}
+
+/// The literal of a formula, of all that is between its sequences: one
+/// space or line ending is off each end, when both ends have one and the
+/// body is not all of them.
+pub(crate) fn formula_whole(literal: &mut String) {
+    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
+    let bytes = literal.as_bytes();
+    if bytes.len() > 1
+        && pad(bytes[0])
+        && pad(bytes[bytes.len() - 1])
+        && !bytes.iter().all(|byte| pad(*byte))
+    {
+        literal.pop();
+        literal.remove(0);
     }
 }

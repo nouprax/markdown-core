@@ -931,8 +931,8 @@ fn a_hover_is_over_the_whole_link() {
     }
 }
 
-/// Headers that end without a length, or input that ends in them, are no
-/// message.
+/// Headers that end without a length, input that ends in them, a header
+/// line with no `:`, and a length past the most are no message.
 #[test]
 fn headers_without_a_length_are_invalid() {
     for bytes in [
@@ -940,6 +940,10 @@ fn headers_without_a_length_are_invalid() {
         &b"\r\n{}"[..],
         &b"Content-Length: 2\r\n"[..],
         &b"Content-Type: x"[..],
+        &b"Content-Length 2\r\n\r\n{}"[..],
+        &b"garbage\r\nContent-Length: 2\r\n\r\n{}"[..],
+        &b"Content-Length: 99999999999\r\n\r\n{}"[..],
+        &b"Content-Length: 18446744073709551615\r\n\r\n{}"[..],
     ] {
         let mut input = Cursor::new(bytes.to_vec());
         let error = transport::read(&mut input).expect_err("no message");

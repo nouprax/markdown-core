@@ -9,8 +9,8 @@
 //! its first byte that is no prefix of the containers around it.
 
 use crate::ast::{
-    note_end, Attributes, Bounds, Delimiter, Destination, Dimensions, Flavor, Flow, Kind, Mode,
-    Node, Note, Placement, Record, Referent, Status,
+    code_whole, formula_whole, note_end, Attributes, Bounds, Delimiter, Destination, Dimensions,
+    Flavor, Flow, Kind, Mode, Node, Note, Placement, Record, Referent, Status,
 };
 use crate::construct::formula::Form;
 use crate::construct::html_flow;
@@ -2689,36 +2689,6 @@ pub(crate) fn raw_held<'a>(
             literal: formula_body(form, literal, false),
         }),
         _ => None,
-    }
-}
-
-/// The literal of a code span, of all that is between its sequences: a
-/// space at each end is the sequences', where there is other than spaces.
-pub(crate) fn code_whole(literal: &mut String) {
-    let bytes = literal.as_bytes();
-    if bytes.len() > 2
-        && bytes[0] == b' '
-        && bytes[bytes.len() - 1] == b' '
-        && !bytes.iter().all(|byte| *byte == b' ')
-    {
-        literal.pop();
-        literal.remove(0);
-    }
-}
-
-/// The literal of a formula, of all that is between its sequences: one
-/// space or line ending is off each end, when both ends have one and the
-/// body is not all of them.
-pub(crate) fn formula_whole(literal: &mut String) {
-    let pad = |byte: u8| matches!(byte, b' ' | b'\n' | b'\r');
-    let bytes = literal.as_bytes();
-    if bytes.len() > 1
-        && pad(bytes[0])
-        && pad(bytes[bytes.len() - 1])
-        && !bytes.iter().all(|byte| pad(*byte))
-    {
-        literal.pop();
-        literal.remove(0);
     }
 }
 

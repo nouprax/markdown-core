@@ -188,8 +188,9 @@ pub struct HeadingFact {
     pub end: usize,
     /// The text it shows in this part, in order.
     pub text: Vec<Shown>,
-    /// This part goes on with a heading that an earlier part of the tile
-    /// opened.
+    /// This part goes on with a heading that an earlier part opened: of
+    /// its tile, or of a tile before (the lines of a setext heading are
+    /// tiles of their own).
     pub continued: bool,
 }
 
@@ -411,15 +412,13 @@ fn fenced(kind: &Kind) -> bool {
     )
 }
 
-/// Whether a container of `kind` folds when it opens in a part.
+/// Whether a container of `kind` folds when it opens in a part. A path
+/// holds containers and the leaves and rows that a cut parts: a cell, a
+/// directive label and the nodes of text are always nodes of a part.
 fn folds(kind: &Kind) -> bool {
     !matches!(
         kind,
-        Kind::Paragraph { .. }
-            | Kind::Heading { .. }
-            | Kind::TableRow { .. }
-            | Kind::TableCell { .. }
-            | Kind::DirectiveLabel { .. }
+        Kind::Paragraph { .. } | Kind::Heading { .. } | Kind::TableRow { .. }
     )
 }
 

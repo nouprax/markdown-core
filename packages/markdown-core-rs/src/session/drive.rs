@@ -810,7 +810,7 @@ pub(crate) struct ScopeDriver<'a, 'b, S: ScopeSink> {
     first: usize,
     past: usize,
     /// Where the stretch starts and ends.
-    begin: usize,
+    onset: usize,
     stop: usize,
     levels: Vec<Level<'a, S::Item>>,
     /// Where the last item ended.
@@ -840,7 +840,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             sink,
             first: tiles.start,
             past: tiles.end,
-            begin: start,
+            onset: start,
             stop,
             levels: vec![Level::new(None, tiles.start > 0)],
             cursor: start,
@@ -1916,7 +1916,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         let extent = if run.ends.0 {
             extent
         } else {
-            Bounds::new(extent.start.min(self.begin), extent.end)
+            Bounds::new(extent.start.min(self.onset), extent.end)
         };
         let head = Head {
             shown: NodeHead {
