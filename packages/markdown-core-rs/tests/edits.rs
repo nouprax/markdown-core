@@ -6167,6 +6167,16 @@ fn unresolved_references_are_those_the_parser_reads() {
         format!("[^{}\n{}][]\n", "x".repeat(499), "x".repeat(499)),
         format!("[^{} {}][]\n", "x".repeat(499), "x".repeat(499)),
         format!("[^{} {}][]\n", "x".repeat(499), "x".repeat(500)),
+        // A label after a pair is read as the parser reads it: in the text
+        // of its host, with no container prefix, and not past the end of
+        // that text.
+        format!(
+            "> > > > > [outer [a][c\n{}> > > > > c]{{.cls}}][a]\n",
+            "> > > > > c\n".repeat(700)
+        ),
+        "> [a][b\n>\n> c]\n".to_owned(),
+        "> [o [a][b]\n>\n> [c]][d]\n".to_owned(),
+        "| [o [a][b] | [c]][d] |\n| - | - |\n".to_owned(),
         // A `[^` with nothing after it is a label of `^`, which `[ ^]:`
         // defines; the pair it closes walls the one around it.
         "[^][]\n".to_owned(),

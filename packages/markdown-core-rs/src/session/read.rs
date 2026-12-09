@@ -13,7 +13,10 @@ use crate::session::drive::{
 };
 use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
 use crate::session::text::{TextChunks, TextStore};
-use crate::session::tree::{clone_shifted, hosted, BareBracket, BareRole, Leaf, TileRecord, Units};
+use crate::session::tree::{
+    clone_shifted, hosted, BareBracket, BareRole, Leaf, LeafLines, TileItem, TileNode, TileRecord,
+    Units,
+};
 use crate::session::{SessionError, Unit, UnresolvedReference};
 use crate::util::classes::{normalize_label, shortest_label};
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
@@ -1482,147 +1485,148 @@ impl Reader<'_> {
         Some(out)
     }
 
-    /// The text of `label`, as the parser reads a label: the bytes of the
-    /// text of the hosts of the pieces that hold it, and the line endings
-    /// between them, with no container prefix. `None` where it is longer
-    /// than a label can be. The parser reads a label in two ways, and
-    /// `skip_indent` tells which: the label of a full reference
-    /// (`parts::label`) counts no line ending and none of the spaces and
-    /// tabs that start a line after one, and only the whitespace that
-    /// starts its lines is read past the bound then; the text of a
-    /// collapsed or shortcut reference (`label_end::reference`) counts
-    /// every byte of it. No more than that is read: a few pieces from the
-    /// one that it starts in (`O(log B)` a piece).
-    fn written(&self, label: Bounds, skip_indent: bool) -> Option<String> {
+    /// The text of a label, as the parser reads one (`parts::label`,
+    /// `label_end::reference`): the bytes of the text of the one inline
+    /// host that holds `anchor`, from `from` on, through the pieces that
+    /// its text goes on in, with the line endings of its lines and no
+    /// container prefix. It ends at `until`, or, with no `until`, at the
+    /// first `]` that is not escaped, and is `None` at a `[` that is not
+    /// escaped before that, at a blank line, where the text of the host
+    /// ends first, or where it is longer than a label can be. The parser
+    /// counts a label in two ways, and `skip_indent` tells which: the
+    /// label of a full reference or of a definition counts no line ending
+    /// and none of the spaces and tabs that start a line after one; the
+    /// text of a collapsed or shortcut reference counts every byte. Only
+    /// what it counts, and the whitespace that starts its lines, is read:
+    /// a few pieces from the one that it starts in (`O(log B)` a piece).
+    fn read_label(
+        &self,
+        anchor: usize,
+        from: usize,
+        until: Option<usize>,
+        skip_indent: bool,
+    ) -> Option<String> {
+        if until == Some(from) {
+            return Some(String::new());
+        }
         // A character is at most four bytes.
         let most = 4 * LINK_REFERENCE_SIZE_MAX;
-        let (mut piece, _, _) = self.tree.tile_at_byte(label.start)?;
-        let mut texts = vec![];
-        let (mut size, mut last, mut fresh) = (0, label.start, false);
-        while let Some((base, rec)) = self.tree.tile_at(piece) {
-            if base >= label.end || size > most {
-                break;
-            }
-            let from = texts.len();
-            for host in &rec.hosts {
-                for text in &host.rel_pieces {
-                    // A text of the piece outside the label meets none of it.
-                    let (start, end) = (
-                        (base + text.start).max(label.start),
-                        (base + text.end).min(label.end),
-                    );
-                    if start < end {
-                        texts.push(Bounds::new(start, end));
-                    }
-                }
-            }
-            texts[from..].sort_by_key(|text| text.start);
-            for text in &texts[from..] {
-                if !skip_indent {
-                    // Every byte counts: those of the text, and the line
-                    // ending between it and the text before.
-                    if text.start > last && last > label.start {
-                        size += self
-                            .text
-                            .bytes_on(last, text.start.min(last + 2))
-                            .take_while(|byte| matches!(byte, b'\n' | b'\r'))
-                            .count();
-                    }
-                    size += text.end - text.start;
-                    last = last.max(text.end);
+        let (mut piece, mut base, mut rec) = self.tree.tile_at_byte(anchor)?;
+        let rel = anchor - base;
+        let mut host = rec.hosts.iter().find(|host| {
+            host.rel_pieces
+                .first()
+                .zip(host.rel_pieces.last())
+                .is_some_and(|(first, last)| first.start <= rel && rel <= last.end)
+        })?;
+        let mut out = Vec::new();
+        let (mut escaped, mut lead, mut blank, mut before) = (false, false, false, 0u8);
+        let mut counted = 0usize;
+        // Where the text read so far ends.
+        let mut last = from;
+        loop {
+            for part in &host.rel_pieces {
+                let (start, end) = (base + part.start, base + part.end);
+                if end <= from {
+                    last = last.max(end);
                     continue;
                 }
-                // A text is of one line: the line ending at its end, and
-                // the spaces and tabs that start a line, in as much pieces
-                // as they take, are none of the label's size. Only those
-                // bytes are read.
-                fresh |= text.start > last;
-                let lead = if fresh {
-                    self.text
-                        .bytes_on(text.start, text.end)
-                        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-                        .count()
-                } else {
-                    0
-                };
+                // The bytes between two texts of the host are the line
+                // ending of the one before, where it does not hold it,
+                // and the prefix of the next line.
+                let start = start.max(from);
+                let stop = until.map_or(start, |until| start.min(until));
                 let ending = self
                     .text
-                    .bytes_on(text.end.saturating_sub(2).max(text.start + lead), text.end)
-                    .filter(|byte| matches!(byte, b'\n' | b'\r'))
-                    .count();
-                fresh = lead == text.end - text.start || ending > 0;
-                size += text.end - text.start - lead - ending;
-                last = last.max(text.end);
+                    .bytes_on(last, stop.min(last + 2))
+                    .take_while(|byte| matches!(byte, b'\n' | b'\r'));
+                let end = until.map_or(end, |until| end.min(until));
+                for byte in ending.chain(self.text.bytes_on(start, end)) {
+                    match byte {
+                        b'\n' if before == b'\r' => {}
+                        b'\n' | b'\r' if blank => return None,
+                        b'\n' | b'\r' => (blank, lead) = (true, true),
+                        b' ' | b'\t' if lead && skip_indent => {
+                            out.push(byte);
+                            before = byte;
+                            escaped = false;
+                            continue;
+                        }
+                        b'[' if until.is_none() && !escaped => return None,
+                        b']' if until.is_none() && !escaped => {
+                            return String::from_utf8(out).ok();
+                        }
+                        _ => (blank, lead) = (false, false),
+                    }
+                    if !(skip_indent && matches!(byte, b'\n' | b'\r')) {
+                        counted += 1;
+                        if counted > most {
+                            return None;
+                        }
+                    }
+                    out.push(byte);
+                    escaped = !escaped && byte == b'\\';
+                    before = byte;
+                }
+                last = end;
+                if until.is_some_and(|until| end >= until) {
+                    return String::from_utf8(out).ok();
+                }
+            }
+            // The text of the host goes on in the next piece: the text of
+            // a leaf that is open past it, or a line that the end of the
+            // piece cuts.
+            let piece_end = base + rec.tile_bytes;
+            let open = rec.rel_items.iter().any(|item| {
+                matches!(
+                    item,
+                    TileItem::Node(TileNode::Leaf {
+                        node,
+                        open: true,
+                        lines: LeafLines::Text { .. },
+                        ..
+                    }) if hosted(node, host)
+                )
+            });
+            let cut = last == piece_end;
+            if !open && !cut {
+                break;
             }
             piece += 1;
+            let (next_base, next) = self.tree.tile_at(piece)?;
+            let resumed = next.rel_items.iter().find_map(|item| match item {
+                TileItem::Node(TileNode::Leaf {
+                    node,
+                    resumed: true,
+                    lines: LeafLines::Text { .. },
+                    ..
+                }) => Some(node),
+                _ => None,
+            });
+            host = next.hosts.iter().find(|one| match resumed {
+                Some(node) if open => hosted(node, one),
+                _ => one.rel_pieces.first().is_some_and(|first| first.start == 0),
+            })?;
+            (base, rec) = (next_base, next);
         }
-        if size > most {
-            return None;
-        }
-        texts.sort_by_key(|text| text.start);
-        let mut out = Vec::new();
-        let mut at = label.start;
-        // The bytes between two texts are a line ending and the prefix of
-        // the next line: the line ending is the label's.
-        let ending = |at: usize, end: usize, out: &mut Vec<u8>| {
-            let bytes = self.text.bytes_on(at, end.min(at + 2));
-            out.extend(bytes.take_while(|byte| matches!(byte, b'\n' | b'\r')));
-        };
-        for text in texts {
-            if text.start > at {
-                ending(at, text.start, &mut out);
-            }
-            if text.start.max(at) < text.end {
-                self.text
-                    .read_into(Bounds::new(text.start.max(at), text.end), &mut out);
-            }
-            at = at.max(text.end);
-        }
-        if at < label.end {
-            ending(at, label.end, &mut out);
-        }
-        String::from_utf8(out).ok()
+        // The text of the host ended first: a label that is asked to end
+        // past it reads to where it ends.
+        until.and_then(|_| String::from_utf8(out).ok())
+    }
+
+    /// The text of `label` as the parser reads it ([`Reader::read_label`]).
+    fn written(&self, label: Bounds, skip_indent: bool) -> Option<String> {
+        self.read_label(label.start, label.start, Some(label.end), skip_indent)
     }
 
     /// Whether a label that could be that of a definition starts at
-    /// `open` (`parts::label`): a `[`, and a `]` after it with no bracket
-    /// between that is not escaped, no more than a label can hold before
-    /// it, and no blank line. Only those bytes are read.
+    /// `open` (`parts::label`): a `[`, and a `]` after it in the text of
+    /// its host ([`Reader::read_label`]).
     fn has_label_at(&self, open: usize) -> bool {
-        if self.text.bytes_on(open, open + 1).next() != Some(b'[') {
-            return false;
-        }
-        let most = 4 * LINK_REFERENCE_SIZE_MAX;
-        let (mut escaped, mut seen, mut blank) = (false, 0, false);
-        let end = self.text.len_bytes();
-        let (mut at, mut before) = (open + 1, b'[');
-        for byte in self.text.bytes_on(open + 1, end) {
-            match byte {
-                b'[' if !escaped => return false,
-                b']' if !escaped => {
-                    return self
-                        .written(Bounds::new(open + 1, at), true)
-                        .is_some_and(|text| definable(&text, true, false));
-                }
-                // A line ending after a line of whitespace alone ends the
-                // paragraph.
-                b'\n' if before == b'\r' => {}
-                b'\n' | b'\r' if blank => return false,
-                b'\n' | b'\r' => blank = true,
-                b' ' | b'\t' => {}
-                _ => {
-                    blank = false;
-                    seen += 1;
-                    if seen > most {
-                        return false;
-                    }
-                }
-            }
-            escaped = !escaped && byte == b'\\';
-            before = byte;
-            at += 1;
-        }
-        false
+        self.text.bytes_on(open, open + 1).next() == Some(b'[')
+            && self
+                .read_label(open, open + 1, None, true)
+                .is_some_and(|text| definable(&text, true, false))
     }
 
     /// What each of `pairs` would be, were its label defined: none where
