@@ -560,6 +560,23 @@ fn check_parts(
                 "owner of {token:?} in {part:?} of tile {tile} in {source:?}: {found:?}"
             );
         }
+        // A token that a node or a container of the tile owns is owned in
+        // each part that has a share of it: the rest of a line that a cut
+        // parts is of what the line is of.
+        for token in tokens {
+            if token.owner == TokenOwner::Tile {
+                continue;
+            }
+            for other in list.iter().filter(|other| {
+                other.bounds.start < token.bounds.end && token.bounds.start < other.bounds.end
+            }) {
+                assert_ne!(
+                    other.owner,
+                    TokenOwner::Tile,
+                    "owner of {other:?} in {part:?} of tile {tile} in {source:?}, of {token:?}"
+                );
+            }
+        }
         assert_eq!(
             list.first().map(|token| token.bounds.start),
             Some(part.start)

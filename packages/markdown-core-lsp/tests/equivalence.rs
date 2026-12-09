@@ -150,9 +150,10 @@ fn a_profile_switch_equals_a_fresh_open_with_that_profile() {
 /// What the server shows of a document does not depend on where its tiles
 /// are cut: a document read in short parts (a line of a paragraph looked
 /// at a few bytes around a delimiter, rows of a table a few cells a tile,
-/// small first windows) shows the same symbols, links, diagnostics, and
-/// the same hover, definition and references at each position, as the
-/// document read in parts of its usual size.
+/// small first windows) shows the same semantic tokens, folding ranges,
+/// symbols, links and diagnostics, and the same hover, definition,
+/// references, highlights and linked editing ranges at each position, as
+/// the document read in parts of its usual size.
 #[test]
 fn what_is_shown_does_not_depend_on_where_parts_are_cut() {
     let pad = "word ".repeat(300);
@@ -181,6 +182,17 @@ fn what_is_shown_does_not_depend_on_where_parts_are_cut() {
             "unclosed",
             format!("*a {pad} **b {pad}\n\n```rust\n{pad}\n"),
         ),
+        ("trailing-spaces", "# word1 word2 word3   \n".to_owned()),
+        ("blank-heading", "#   \n\n\n".to_owned()),
+        ("setext-spaces", "One\n===   \n".to_owned()),
+        (
+            "raw-shares",
+            format!("# `{pad} end1` middle `start2 {pad}`\n"),
+        ),
+        (
+            "pairs",
+            format!("**{pad}** and ~~{pad}~~ and `{pad}`\n\n```\n{pad}\n```\n"),
+        ),
     ] {
         texts.push((name.to_owned(), text));
     }
@@ -206,6 +218,16 @@ fn what_is_shown_does_not_depend_on_where_parts_are_cut() {
                 .sum::<usize>()
         };
         assert!(more(&short) >= more(&usual), "{name}: parts");
+        assert_eq!(
+            features::semantic_tokens(&short, unit, None),
+            features::semantic_tokens(&usual, unit, None),
+            "{name}: semantic tokens"
+        );
+        assert_eq!(
+            features::folding(&short),
+            features::folding(&usual),
+            "{name}: folding"
+        );
         assert_eq!(
             features::symbols(&short, unit),
             features::symbols(&usual, unit),
@@ -239,6 +261,16 @@ fn what_is_shown_does_not_depend_on_where_parts_are_cut() {
                 features::references(&short, URI, byte, true, unit),
                 features::references(&usual, URI, byte, true, unit),
                 "{name}: references at {byte}"
+            );
+            assert_eq!(
+                features::highlights(&short, byte, unit),
+                features::highlights(&usual, byte, unit),
+                "{name}: highlights at {byte}"
+            );
+            assert_eq!(
+                features::linked_editing(&short, byte, unit),
+                features::linked_editing(&usual, byte, unit),
+                "{name}: linked editing at {byte}"
             );
         }
     }

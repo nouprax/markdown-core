@@ -486,10 +486,12 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         match &node.kind {
             Kind::Heading { level, .. } => {
                 own.heading = Some(facts.headings.len());
+                // As a heading that a cut parts: what it owns widens it
+                // from where it starts.
                 facts.headings.push(HeadingFact {
                     level: *level,
                     start,
-                    end,
+                    end: start,
                     text: vec![],
                     continued: false,
                 });

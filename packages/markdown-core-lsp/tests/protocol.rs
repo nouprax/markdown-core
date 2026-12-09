@@ -843,6 +843,9 @@ fn a_heading_range_is_the_heading_alone() {
         ("> # Short\n\n\nNext\n".to_owned(), (0, 9)),
         (format!("> # {long}\n\n\nNext\n"), (0, 4 + long.len() - 1)),
         ("> First\n> Second\n> ===\n\n\nNext\n".to_owned(), (2, 5)),
+        ("> # word1 word2 word3   \n".to_owned(), (0, 21)),
+        ("> #   \n\n\n".to_owned(), (0, 3)),
+        ("> One\n> ===   \n".to_owned(), (1, 5)),
     ] {
         let mut client = Client::new(Encoding::Utf8, json!({}));
         client.open(&text);

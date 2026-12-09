@@ -809,7 +809,8 @@ pub(crate) struct ScopeDriver<'a, 'b, S: ScopeSink> {
     /// The first tile of the stretch, and the tile past its last.
     first: usize,
     past: usize,
-    /// Where the stretch ends.
+    /// Where the stretch starts and ends.
+    begin: usize,
     stop: usize,
     levels: Vec<Level<'a, S::Item>>,
     /// Where the last item ended.
@@ -839,6 +840,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             sink,
             first: tiles.start,
             past: tiles.end,
+            begin: start,
             stop,
             levels: vec![Level::new(None, tiles.start > 0)],
             cursor: start,
@@ -1906,6 +1908,16 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
         // it ends there), as a node of the text that a part is cut in is.
         let cell = matches!(kind, Kind::TableCell { .. });
         let extent = run.extent.unwrap_or(Bounds::new(self.cursor, self.cursor));
+        // A node that goes on from before the stretch has the stretch from
+        // its start, as a container that is open there does: what is
+        // before its first item there is of it (the rest of a line of raw
+        // text that a cut parts), but for the prefixes of the containers
+        // around it.
+        let extent = if run.ends.0 {
+            extent
+        } else {
+            Bounds::new(extent.start.min(self.begin), extent.end)
+        };
         let head = Head {
             shown: NodeHead {
                 slot,
