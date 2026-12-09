@@ -1658,6 +1658,33 @@ impl Roots {
                 text_in: false,
                 ..right
             },
+            // A side with no node at the least depth is passed through:
+            // what goes on over it goes on from the other side's end.
+            core::cmp::Ordering::Equal if self.count == 0 || right.count == 0 => Self {
+                live: true,
+                spans,
+                count: self.count + right.count,
+                raw_in: if self.count == 0 {
+                    self.raw_in && right.raw_in
+                } else {
+                    self.raw_in
+                },
+                text_in: if self.count == 0 {
+                    self.text_in && right.text_in
+                } else {
+                    self.text_in
+                },
+                raw_out: if right.count == 0 {
+                    self.raw_out && right.raw_out
+                } else {
+                    right.raw_out
+                },
+                text_out: if right.count == 0 {
+                    self.text_out && right.text_out
+                } else {
+                    right.text_out
+                },
+            },
             core::cmp::Ordering::Equal => {
                 // A node that goes on over the seam is counted once, on
                 // the left; at the least depth, a node of the left goes
