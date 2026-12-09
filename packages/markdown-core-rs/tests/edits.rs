@@ -6667,6 +6667,53 @@ fn a_suffix_on_lines_after_its_key_is_of_that_key() {
     }
 }
 
+/// The key that a suffix on lines after it is of is that of the innermost
+/// citation that the text before ends in: one in an inline note, or in
+/// the suffix of a citation of a group, and not the outer one.
+#[test]
+fn a_suffix_after_a_key_is_of_the_innermost_citation() {
+    let pad = "word ".repeat(200);
+    for (source, key, other) in [
+        (
+            format!("^[{pad} @smith\n[p. 1 {pad}\nend]]\n"),
+            "smith",
+            None,
+        ),
+        (
+            format!("[@outer, cf. {pad} @jones\n[p. 1 {pad}\nend]; @second]\n"),
+            "jones",
+            Some("outer"),
+        ),
+    ] {
+        let mut session = Session::open(&source, DialectProfile::core()).expect("open");
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.materialize_ast(), baseline_parse(&source));
+        checks::check_nodes(&source, &snapshot);
+        let at = source.find("end]").expect("the end");
+        let tile = snapshot.tile_at_byte(at).expect("the tile");
+        let part = snapshot
+            .tile_nodes_in(tile, Bounds::new(at, at))
+            .expect("a part");
+        let shown = format!("{part:?}");
+        assert!(shown.contains(&format!("key: \"{key}\"")), "{shown}");
+        if let Some(other) = other {
+            let lent = shown.matches(&format!("key: \"{other}\"")).count();
+            assert_eq!(lent, 1, "{shown}");
+        }
+        let start = source.find(key).expect("the key");
+        let edit = Edit::replace(start, start + key.len(), "allen");
+        let (_, diff) = session
+            .submit_edits(session.revision(), std::slice::from_ref(&edit))
+            .expect("edit");
+        let touched = diff.tiles[0].touched.expect("touched");
+        assert!(touched.end > at, "{diff:?}");
+        let steps = [FuzzStep::Lone(edit)];
+        for short in [false, true] {
+            check_trace(&source, &steps, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+        }
+    }
+}
+
 /// A link in a group of citations that goes on through lines is a node
 /// of the pieces that hold it: an edit of its destination touches those,
 /// and not the piece that opens the group.

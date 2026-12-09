@@ -2193,7 +2193,7 @@ impl<'a> Reader<'a> {
     /// the piece before `piece` ends in: the suffix of that key goes on in
     /// `piece`, which holds none of its delimiters (`O(log B)`).
     fn key_before(&self, piece: usize) -> Option<String> {
-        let leaf = self.text_leaf(piece.checked_sub(1)?)?;
+        let leaf = self.text_leaf(piece.checked_sub(1)?, true)?;
         let Kind::Cite { citations } = &leaf.node.last_cite()?.kind else {
             return None;
         };
@@ -2331,10 +2331,11 @@ impl<'a> Reader<'a> {
     }
 
     /// The lines of text of a leaf that the piece `piece` holds, where it
-    /// holds such ([`LeafLines::Text`]).
-    fn text_leaf(&self, piece: usize) -> Option<TextLeaf<'_>> {
+    /// holds such ([`LeafLines::Text`]): its last where `last`, which ends
+    /// the piece, else its first, which the piece resumes.
+    fn text_leaf(&self, piece: usize, last: bool) -> Option<TextLeaf<'_>> {
         let (_, rec) = self.tree.tile_at(piece)?;
-        rec.rel_items.iter().rev().find_map(|item| match item {
+        let pick = |item: &'a TileItem| match item {
             TileItem::Node(TileNode::Leaf {
                 node,
                 resumed,
@@ -2351,13 +2352,18 @@ impl<'a> Reader<'a> {
                 mute: *mute,
             }),
             _ => None,
-        })
+        };
+        if last {
+            rec.rel_items.iter().rev().find_map(pick)
+        } else {
+            rec.rel_items.iter().find_map(pick)
+        }
     }
 
     /// Whether the text of the piece `piece` holds none of the delimiters
     /// of the innermost node that ends in it: the cite of a key before.
     fn muted_in(&self, piece: usize) -> bool {
-        self.text_leaf(piece)
+        self.text_leaf(piece, false)
             .is_some_and(|leaf| leaf.resumed && leaf.mute.0)
     }
 
@@ -2366,12 +2372,18 @@ impl<'a> Reader<'a> {
     /// past that key; and how much nodes it leaves open by
     /// [`Spans::paired`], of which that bracket is the outermost.
     fn past_cite_open(&self, piece: usize) -> (bool, usize) {
-        let Some(leaf) = self.text_leaf(piece) else {
+        let Some(leaf) = self.text_leaf(piece, false) else {
             return (false, 0);
         };
         let opens = leaf.spans.opens - u32::from(leaf.floor) - u32::from(leaf.mute.1);
-        let held =
-            leaf.resumed && leaf.mute.0 && leaf.node.last_cite().is_some_and(Node::past_cite);
+        // The bracket opens at the start of the piece, right in its text.
+        let held = leaf.resumed
+            && leaf.mute.0
+            && leaf
+                .node
+                .inner_lines()
+                .and_then(|nodes| nodes.last())
+                .is_some_and(Node::past_cite);
         (held, opens as usize)
     }
 

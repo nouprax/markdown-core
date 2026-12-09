@@ -384,13 +384,20 @@ impl Node {
     }
 
     /// The innermost bracket of citations that the text of this node ends
-    /// in: down the last nodes, each in the one before.
+    /// in: the deepest down the last nodes, each in the one before (a
+    /// note or the suffix of a citation can end in a bracket of its own).
     pub(crate) fn last_cite(&self) -> Option<&Self> {
         let mut at = self.inner_lines()?.last()?;
-        while !matches!(at.kind, Kind::Cite { .. }) {
-            at = at.inner()?.last()?;
+        let mut found = None;
+        loop {
+            if matches!(at.kind, Kind::Cite { .. }) {
+                found = Some(at);
+            }
+            let Some(next) = at.inner().and_then(|nodes| nodes.last()) else {
+                return found;
+            };
+            at = next;
         }
-        Some(at)
     }
 
     /// Whether this is a bracket of citations whose last citation is of
