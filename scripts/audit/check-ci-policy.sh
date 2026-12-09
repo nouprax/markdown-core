@@ -74,7 +74,7 @@ for required in \
     fi
 done
 
-node --test scripts/shared/tests/ci-changes.test.mjs
+node --test scripts/shared/tests/ci-changes.test.mjs scripts/shared/tests/android-sdk.test.mjs
 
 for adapter in \
     es \

@@ -25,7 +25,7 @@ kotlin {
 
 JVM-only Gradle and Maven consumers can use
 `com.nouprax:kotlin-markdown-core-jvm:3.0.0`. Published targets are Android API
-21 or later, JVM 17, macOS arm64, and Linux x64.
+24 or later, JVM 17, macOS arm64, and Linux x64.
 
 Every `>` container is a `Callout`. An opening `[!type]` line stores the type
 as written in `variant`; optional `+` and `-` set `collapsed` to false and true.

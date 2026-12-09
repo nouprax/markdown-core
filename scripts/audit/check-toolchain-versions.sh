@@ -157,6 +157,8 @@ grep -Fq "minSdk = $android_min_sdk" packages/kotlin-markdown-core/consumers/and
     || fail "the Android consumer sample does not use minSdk $android_min_sdk"
 grep -Fq "Android API $android_min_sdk " README.md \
     || fail "README does not state the Android API $android_min_sdk floor"
+tr '\n' ' ' < packages/kotlin-markdown-core/README.md | grep -Fq "Android API $android_min_sdk or later" \
+    || fail "packages/kotlin-markdown-core/README.md does not state the Android API $android_min_sdk floor"
 grep -Eq "^[[:space:]]+- api: $android_min_sdk\$" .github/workflows/ci.yml \
     || fail "CI has no Android emulator leg at the API $android_min_sdk floor"
 
