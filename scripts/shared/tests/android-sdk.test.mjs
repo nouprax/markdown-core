@@ -5,10 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
-const repositoryRoot = path.resolve(import.meta.dirname, "../../..");
-const androidSdkTool = path.join(repositoryRoot, "scripts/shared/android-sdk.sh");
-const androidTestRunner = path.join(repositoryRoot, "scripts/shared/run-kotlin-android-test-artifact.sh");
+const repositoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
+const systemPath = "/usr/bin:/bin";
 
 function withTempDir(callback) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "markdown-core-android-sdk-"));
@@ -40,13 +40,11 @@ function installCmdlinePackage(sdkRoot, slot, revision, tools = ["sdkmanager", "
     return packageDir;
 }
 
-function queryAndroidSdk(args, env = {}) {
-    return spawnSync(androidSdkTool, args, {
+function queryAndroidSdk(args, env = { PATH: systemPath }) {
+    return spawnSync("./scripts/shared/android-sdk.sh", args, {
+        cwd: repositoryRoot,
         encoding: "utf8",
-        env: {
-            ...process.env,
-            ...env
-        }
+        env
     });
 }
 
@@ -77,7 +75,13 @@ function createStagedAndroidArtifact(directory, sourceSha) {
 
 function createStubbedAndroidSdk(directory) {
     const sdkRoot = path.join(directory, "android sdk");
+    const hostBin = path.join(directory, "host-bin");
     const logFile = path.join(directory, "invocations.log");
+
+    // Stock macOS does not ship GNU coreutils `timeout`; provide a hermetic
+    // test-local shim so `run-kotlin-android-test-artifact.sh` runs identically
+    // on macOS and Linux without inheriting ambient host PATH entries.
+    writeExecutable(path.join(hostBin, "timeout"), '#!/bin/sh\nshift\nexec "$@"\n');
 
     // Preinstalled stale `latest` (12.0) that fails closed if selected over `22.0`.
     const staleDir = installCmdlinePackage(sdkRoot, "latest", "12.0", []);
@@ -165,7 +169,7 @@ esac
 `
     );
 
-    return { sdkRoot, logFile };
+    return { sdkRoot, hostBin, logFile };
 }
 
 test("cmdline-tool selects the highest Pkg.Revision across side-by-side SDK layouts", () => {
@@ -176,9 +180,7 @@ test("cmdline-tool selects the highest Pkg.Revision across side-by-side SDK layo
         installCmdlinePackage(sdkRoot, "unversioned", null);
         const newest = installCmdlinePackage(sdkRoot, "22.0", "22.0");
 
-        const result = queryAndroidSdk(["cmdline-tool", sdkRoot, "avdmanager"], {
-            PATH: "/usr/bin:/bin"
-        });
+        const result = queryAndroidSdk(["cmdline-tool", sdkRoot, "avdmanager"]);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout.trim(), path.join(newest, "bin/avdmanager"));
     });
@@ -190,16 +192,12 @@ test("cmdline-tool prefers latest when latest holds a newer or equal revision", 
         installCmdlinePackage(sdkRoot, "22.0", "22.0");
         const latestEqual = installCmdlinePackage(sdkRoot, "latest", "22.0");
 
-        const tieResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"], {
-            PATH: "/usr/bin:/bin"
-        });
+        const tieResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"]);
         assert.equal(tieResult.status, 0, tieResult.stderr);
         assert.equal(tieResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
 
         installCmdlinePackage(sdkRoot, "latest", "24.0.1");
-        const newerResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"], {
-            PATH: "/usr/bin:/bin"
-        });
+        const newerResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"]);
         assert.equal(newerResult.status, 0, newerResult.stderr);
         assert.equal(newerResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
     });
@@ -211,15 +209,16 @@ test("cmdline-tool falls back to PATH only when cmdline-tools lacks the binary a
         fs.mkdirSync(emptySdk, { recursive: true });
         const pathBin = path.join(directory, "path-bin");
         const pathTool = writeExecutable(path.join(pathBin, "sdkmanager"));
+        const isolatedPath = [pathBin, systemPath].join(path.delimiter);
 
         const fallback = queryAndroidSdk(["cmdline-tool", emptySdk, "sdkmanager"], {
-            PATH: `${pathBin}:/usr/bin:/bin`
+            PATH: isolatedPath
         });
         assert.equal(fallback.status, 0, fallback.stderr);
         assert.equal(fallback.stdout.trim(), pathTool);
 
         const missing = queryAndroidSdk(["cmdline-tool", emptySdk, "avdmanager"], {
-            PATH: `${pathBin}:/usr/bin:/bin`
+            PATH: isolatedPath
         });
         assert.equal(missing.status, 1);
         assert.equal(missing.stdout, "");
@@ -257,23 +256,33 @@ test("emulator-memory-mb keeps pre-API-28 kernels below the 3072 MiB x86 PCI hol
 });
 
 test("run-kotlin-android-test-artifact selects newer avdmanager and sizes RAM per API envelope", () => {
-    const sourceSha = execFileSync("git", ["-C", repositoryRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repositoryRoot,
+        encoding: "utf8",
+        env: { PATH: systemPath, GIT_CONFIG_NOSYSTEM: "1" }
+    }).trim();
 
     withTempDir((directory) => {
         const artifactDir = createStagedAndroidArtifact(directory, sourceSha);
-        const { sdkRoot, logFile } = createStubbedAndroidSdk(directory);
+        const { sdkRoot, hostBin, logFile } = createStubbedAndroidSdk(directory);
         const runnerTemp = path.join(directory, "runner-temp");
+        const runnerEnv = {
+            PATH: [hostBin, systemPath].join(path.delimiter),
+            ANDROID_HOME: sdkRoot,
+            GITHUB_SHA: sourceSha,
+            RUNNER_TEMP: runnerTemp,
+            STUB_LOG: logFile
+        };
 
-        const api24Run = spawnSync(androidTestRunner, [artifactDir, "correctness", "4k", "24"], {
-            encoding: "utf8",
-            env: {
-                ...process.env,
-                ANDROID_HOME: sdkRoot,
-                GITHUB_SHA: sourceSha,
-                RUNNER_TEMP: runnerTemp,
-                STUB_LOG: logFile
+        const api24Run = spawnSync(
+            "./scripts/shared/run-kotlin-android-test-artifact.sh",
+            [artifactDir, "correctness", "4k", "24"],
+            {
+                cwd: repositoryRoot,
+                encoding: "utf8",
+                env: runnerEnv
             }
-        });
+        );
         assert.equal(api24Run.status, 0, api24Run.stderr);
         const api24Log = fs.readFileSync(logFile, "utf8");
         assert.match(api24Log, /avdmanager create avd .* --package system-images;android-24;google_apis;x86_64 /);
@@ -281,31 +290,30 @@ test("run-kotlin-android-test-artifact selects newer avdmanager and sizes RAM pe
         assert.match(api24Log, /-e notClass com\.nouprax\.markdown\.core\.AstTest/);
 
         fs.writeFileSync(logFile, "");
-        const api36Run = spawnSync(androidTestRunner, [artifactDir, "conformance", "16k", "36"], {
-            encoding: "utf8",
-            env: {
-                ...process.env,
-                ANDROID_HOME: sdkRoot,
-                GITHUB_SHA: sourceSha,
-                RUNNER_TEMP: runnerTemp,
-                STUB_LOG: logFile
+        const api36Run = spawnSync(
+            "./scripts/shared/run-kotlin-android-test-artifact.sh",
+            [artifactDir, "conformance", "16k", "36"],
+            {
+                cwd: repositoryRoot,
+                encoding: "utf8",
+                env: runnerEnv
             }
-        });
+        );
         assert.equal(api36Run.status, 0, api36Run.stderr);
         const api36Log = fs.readFileSync(logFile, "utf8");
         assert.match(api36Log, /avdmanager create avd .* --package system-images;android-36;google_apis_ps16k;x86_64 /);
         assert.match(api36Log, /emulator @markdown-core-api36-16k-.* -port 5554 -memory 4096 -accel on/);
         assert.match(api36Log, /-e class com\.nouprax\.markdown\.core\.AstTest/);
 
-        const rejected16k = spawnSync(androidTestRunner, [artifactDir, "correctness", "16k", "24"], {
-            encoding: "utf8",
-            env: {
-                ...process.env,
-                ANDROID_HOME: sdkRoot,
-                GITHUB_SHA: sourceSha,
-                RUNNER_TEMP: runnerTemp
+        const rejected16k = spawnSync(
+            "./scripts/shared/run-kotlin-android-test-artifact.sh",
+            [artifactDir, "correctness", "16k", "24"],
+            {
+                cwd: repositoryRoot,
+                encoding: "utf8",
+                env: runnerEnv
             }
-        });
+        );
         assert.equal(rejected16k.status, 2);
     });
 });
