@@ -84,6 +84,7 @@ for adapter in \
     test -x "scripts/shared/run-${adapter}-test-artifact.sh"
 done
 test -x scripts/build/create-kotlin-android-tests.sh
+test -x scripts/shared/android-sdk.sh
 test -x scripts/shared/run-kotlin-android-test-artifact.sh
 test -x scripts/tools/prepare-swift-ios-simulator.sh
 for platform in es kotlin swift; do

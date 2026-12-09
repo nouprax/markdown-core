@@ -1,12 +1,16 @@
-# Shared Android SDK command-line tool resolution and emulator hardware
-# envelope helpers, sourced by POSIX sh (`scripts/tools/setup-environment.sh`)
-# and bash (`scripts/shared/run-kotlin-android-test-artifact.sh`) callers.
-#
-# This file is sourced, never executed. Callers run under `set -eu` or
-# `set -euo pipefail`; every helper runs in a subshell so temporary variables
-# never leak into caller state.
+#!/bin/sh
+set -eu
 
-android_revision_prefers() {
+# Shared Android SDK command-line tool resolution and emulator hardware
+# envelope query tool used by `scripts/tools/setup-environment.sh` and
+# `scripts/shared/run-kotlin-android-test-artifact.sh`.
+
+usage() {
+    echo "usage: $0 cmdline-tool <sdk-dir> <tool-name> | emulator-memory-mb <api-level>" >&2
+    exit 2
+}
+
+revision_prefers() {
     awk -v cand="$1" -v cand_latest="$2" -v best="$3" -v best_latest="$4" 'BEGIN {
         n1 = split(cand, a, /[^0-9]+/)
         n2 = split(best, b, /[^0-9]+/)
@@ -22,7 +26,7 @@ android_revision_prefers() {
     }'
 }
 
-# android_cmdline_tool <sdk-dir> <tool-name>
+# cmdline-tool <sdk-dir> <tool-name>
 # Resolve <tool-name> (for example `sdkmanager` or `avdmanager`) to the newest
 # Command-line Tools revision installed under <sdk-dir>/cmdline-tools, reading
 # `Pkg.Revision` from each package's `source.properties`. GitHub-hosted runners
@@ -31,9 +35,12 @@ android_revision_prefers() {
 # replacing `latest`; comparing `Pkg.Revision` selects the newer package in
 # both layouts instead of mixing SDK XML schema versions. Falls back to `PATH`
 # only when <sdk-dir>/cmdline-tools has no executable <tool-name>.
-android_cmdline_tool() (
-    sdk=${1:-}
-    tool=${2:?tool name is required}
+resolve_cmdline_tool() {
+    [ "$#" -eq 2 ] || usage
+    sdk=$1
+    tool=$2
+    [ -n "$tool" ] || usage
+
     best_path=
     best_revision=
     best_is_latest=0
@@ -54,7 +61,7 @@ android_cmdline_tool() (
             if [ "$(basename "$package_dir")" = latest ]; then
                 is_latest=1
             fi
-            if [ -z "$best_path" ] || android_revision_prefers \
+            if [ -z "$best_path" ] || revision_prefers \
                 "$revision" "$is_latest" "$best_revision" "$best_is_latest"; then
                 best_path=$candidate
                 best_revision=$revision
@@ -74,9 +81,9 @@ android_cmdline_tool() (
         return 0
     fi
     return 1
-)
+}
 
-# android_emulator_memory_mb <api-level>
+# emulator-memory-mb <api-level>
 # Guest RAM size in MiB for an Android Emulator instance at <api-level>.
 #
 # QEMU's x86 `pc` (i440fx) machine starts its 32-bit PCI MMIO hole at 3072 MiB
@@ -88,8 +95,9 @@ android_cmdline_tool() (
 # Keeping API < 28 at 2048 MiB keeps all guest RAM below the PCI hole while
 # giving modern 64-bit images (such as API 36 16 KB) 4096 MiB so lmkd does not
 # kill large-document correctness suites.
-android_emulator_memory_mb() (
-    api=${1:-}
+emulator_memory_mb() {
+    [ "$#" -eq 1 ] || usage
+    api=$1
     case "$api" in
         '' | *[!0-9]*)
             echo "invalid Android API level: $api" >&2
@@ -101,4 +109,19 @@ android_emulator_memory_mb() (
     else
         printf '4096\n'
     fi
-)
+}
+
+[ "$#" -ge 1 ] || usage
+subcommand=$1
+shift
+case "$subcommand" in
+    cmdline-tool)
+        resolve_cmdline_tool "$@"
+        ;;
+    emulator-memory-mb)
+        emulator_memory_mb "$@"
+        ;;
+    *)
+        usage
+        ;;
+esac

@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../../..");
-const androidSdkHelper = path.join(repositoryRoot, "scripts/shared/android-sdk.sh");
+const androidSdkTool = path.join(repositoryRoot, "scripts/shared/android-sdk.sh");
 const androidTestRunner = path.join(repositoryRoot, "scripts/shared/run-kotlin-android-test-artifact.sh");
 
 function withTempDir(callback) {
@@ -40,37 +40,14 @@ function installCmdlinePackage(sdkRoot, slot, revision, tools = ["sdkmanager", "
     return packageDir;
 }
 
-function runCmdlineTool(shell, sdkDir, toolName, env = {}) {
-    return spawnSync(
-        shell,
-        [
-            "-e",
-            "-u",
-            "-c",
-            '. "$1"; sdk=sentinel; tool=keep; best_path=keep; resolved=$(android_cmdline_tool "$2" "$3"); printf "%s|%s|%s|%s\\n" "$resolved" "$sdk" "$tool" "$best_path"',
-            "sh",
-            androidSdkHelper,
-            sdkDir,
-            toolName
-        ],
-        {
-            encoding: "utf8",
-            env: {
-                ...process.env,
-                ...env
-            }
+function queryAndroidSdk(args, env = {}) {
+    return spawnSync(androidSdkTool, args, {
+        encoding: "utf8",
+        env: {
+            ...process.env,
+            ...env
         }
-    );
-}
-
-function runEmulatorMemoryMb(apiLevel) {
-    return spawnSync(
-        "sh",
-        ["-e", "-u", "-c", '. "$1"; android_emulator_memory_mb "$2"', "sh", androidSdkHelper, apiLevel],
-        {
-            encoding: "utf8"
-        }
-    );
+    });
 }
 
 function createStagedAndroidArtifact(directory, sourceSha) {
@@ -191,73 +168,72 @@ esac
     return { sdkRoot, logFile };
 }
 
-test("android_cmdline_tool selects the highest Pkg.Revision across sh and bash", () => {
+test("cmdline-tool selects the highest Pkg.Revision across side-by-side SDK layouts", () => {
     withTempDir((directory) => {
         const sdkRoot = path.join(directory, "sdk with spaces");
         installCmdlinePackage(sdkRoot, "latest", "12.0");
         installCmdlinePackage(sdkRoot, "9.0", "9.0");
+        installCmdlinePackage(sdkRoot, "unversioned", null);
         const newest = installCmdlinePackage(sdkRoot, "22.0", "22.0");
 
-        for (const shell of ["sh", "bash"]) {
-            const result = runCmdlineTool(shell, sdkRoot, "avdmanager", {
-                PATH: "/usr/bin:/bin"
-            });
-            assert.equal(result.status, 0, result.stderr);
-            assert.equal(result.stdout.trim(), `${path.join(newest, "bin/avdmanager")}|sentinel|keep|keep`);
-        }
+        const result = queryAndroidSdk(["cmdline-tool", sdkRoot, "avdmanager"], {
+            PATH: "/usr/bin:/bin"
+        });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), path.join(newest, "bin/avdmanager"));
     });
 });
 
-test("android_cmdline_tool prefers latest when latest holds a newer or equal revision", () => {
+test("cmdline-tool prefers latest when latest holds a newer or equal revision", () => {
     withTempDir((directory) => {
         const sdkRoot = path.join(directory, "sdk");
         installCmdlinePackage(sdkRoot, "22.0", "22.0");
         const latestEqual = installCmdlinePackage(sdkRoot, "latest", "22.0");
 
-        const tieResult = runCmdlineTool("sh", sdkRoot, "sdkmanager", {
+        const tieResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"], {
             PATH: "/usr/bin:/bin"
         });
         assert.equal(tieResult.status, 0, tieResult.stderr);
-        assert.equal(tieResult.stdout.trim(), `${path.join(latestEqual, "bin/sdkmanager")}|sentinel|keep|keep`);
+        assert.equal(tieResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
 
         installCmdlinePackage(sdkRoot, "latest", "24.0.1");
-        const newerResult = runCmdlineTool("sh", sdkRoot, "sdkmanager", {
+        const newerResult = queryAndroidSdk(["cmdline-tool", sdkRoot, "sdkmanager"], {
             PATH: "/usr/bin:/bin"
         });
         assert.equal(newerResult.status, 0, newerResult.stderr);
-        assert.equal(newerResult.stdout.trim(), `${path.join(latestEqual, "bin/sdkmanager")}|sentinel|keep|keep`);
+        assert.equal(newerResult.stdout.trim(), path.join(latestEqual, "bin/sdkmanager"));
     });
 });
 
-test("android_cmdline_tool falls back to PATH only when cmdline-tools lacks the binary and fails closed when absent", () => {
+test("cmdline-tool falls back to PATH only when cmdline-tools lacks the binary and fails closed when absent", () => {
     withTempDir((directory) => {
         const emptySdk = path.join(directory, "empty-sdk");
         fs.mkdirSync(emptySdk, { recursive: true });
         const pathBin = path.join(directory, "path-bin");
         const pathTool = writeExecutable(path.join(pathBin, "sdkmanager"));
 
-        const fallback = runCmdlineTool("sh", emptySdk, "sdkmanager", {
+        const fallback = queryAndroidSdk(["cmdline-tool", emptySdk, "sdkmanager"], {
             PATH: `${pathBin}:/usr/bin:/bin`
         });
         assert.equal(fallback.status, 0, fallback.stderr);
-        assert.equal(fallback.stdout.trim(), `${pathTool}|sentinel|keep|keep`);
+        assert.equal(fallback.stdout.trim(), pathTool);
 
-        const missing = runCmdlineTool("sh", emptySdk, "avdmanager", {
+        const missing = queryAndroidSdk(["cmdline-tool", emptySdk, "avdmanager"], {
             PATH: `${pathBin}:/usr/bin:/bin`
         });
-        assert.notEqual(missing.status, 0);
+        assert.equal(missing.status, 1);
         assert.equal(missing.stdout, "");
     });
 });
 
-test("android_emulator_memory_mb keeps pre-API-28 kernels below the 3072 MiB x86 PCI hole and gives modern images 4096 MiB", () => {
+test("emulator-memory-mb keeps pre-API-28 kernels below the 3072 MiB x86 PCI hole and gives modern images 4096 MiB", () => {
     for (const [api, expectedMb] of [
         ["24", "2048"],
         ["27", "2048"],
         ["28", "4096"],
         ["36", "4096"]
     ]) {
-        const result = runEmulatorMemoryMb(api);
+        const result = queryAndroidSdk(["emulator-memory-mb", api]);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout.trim(), expectedMb);
         if (Number(api) < 28) {
@@ -265,8 +241,17 @@ test("android_emulator_memory_mb keeps pre-API-28 kernels below the 3072 MiB x86
         }
     }
 
-    for (const invalid of ["", "abc", "24x"]) {
-        const result = runEmulatorMemoryMb(invalid);
+    for (const invalidArgs of [
+        [],
+        ["unknown"],
+        ["cmdline-tool"],
+        ["cmdline-tool", "/tmp", ""],
+        ["emulator-memory-mb"],
+        ["emulator-memory-mb", ""],
+        ["emulator-memory-mb", "abc"],
+        ["emulator-memory-mb", "24x"]
+    ]) {
+        const result = queryAndroidSdk(invalidArgs);
         assert.equal(result.status, 2);
     }
 });
@@ -279,7 +264,7 @@ test("run-kotlin-android-test-artifact selects newer avdmanager and sizes RAM pe
         const { sdkRoot, logFile } = createStubbedAndroidSdk(directory);
         const runnerTemp = path.join(directory, "runner-temp");
 
-        const api24Run = spawnSync("bash", [androidTestRunner, artifactDir, "correctness", "4k", "24"], {
+        const api24Run = spawnSync(androidTestRunner, [artifactDir, "correctness", "4k", "24"], {
             encoding: "utf8",
             env: {
                 ...process.env,
@@ -296,7 +281,7 @@ test("run-kotlin-android-test-artifact selects newer avdmanager and sizes RAM pe
         assert.match(api24Log, /-e notClass com\.nouprax\.markdown\.core\.AstTest/);
 
         fs.writeFileSync(logFile, "");
-        const api36Run = spawnSync("bash", [androidTestRunner, artifactDir, "conformance", "16k", "36"], {
+        const api36Run = spawnSync(androidTestRunner, [artifactDir, "conformance", "16k", "36"], {
             encoding: "utf8",
             env: {
                 ...process.env,
@@ -312,7 +297,7 @@ test("run-kotlin-android-test-artifact selects newer avdmanager and sizes RAM pe
         assert.match(api36Log, /emulator @markdown-core-api36-16k-.* -port 5554 -memory 4096 -accel on/);
         assert.match(api36Log, /-e class com\.nouprax\.markdown\.core\.AstTest/);
 
-        const rejected16k = spawnSync("bash", [androidTestRunner, artifactDir, "correctness", "16k", "24"], {
+        const rejected16k = spawnSync(androidTestRunner, [artifactDir, "correctness", "16k", "24"], {
             encoding: "utf8",
             env: {
                 ...process.env,

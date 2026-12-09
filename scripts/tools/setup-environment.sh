@@ -3,7 +3,6 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
-. "$root/scripts/shared/android-sdk.sh"
 
 NODE_VERSION=26.12.1
 PNPM_VERSION=11.28.7
@@ -371,7 +370,7 @@ install_android() {
         && [ -d "$sdk/ndk/$ANDROID_NDK_VERSION" ]; then
         return
     fi
-    manager=$(android_cmdline_tool "$sdk" sdkmanager || true)
+    manager=$("$root/scripts/shared/android-sdk.sh" cmdline-tool "$sdk" sdkmanager || true)
     [ -n "$manager" ] || {
         fail "sdkmanager is not available under $sdk"
         return
@@ -416,7 +415,7 @@ install_android_emulator() {
         && [ -d "$sdk/system-images/$ANDROID_PLATFORM/google_apis_ps16k/$abi" ]; then
         return
     fi
-    manager=$(android_cmdline_tool "$sdk" sdkmanager || true)
+    manager=$("$root/scripts/shared/android-sdk.sh" cmdline-tool "$sdk" sdkmanager || true)
     [ -n "$manager" ] || {
         fail "sdkmanager is not available"
         return
