@@ -28,6 +28,9 @@ struct Look {
     piece: Option<(Bounds, String)>,
     tokens: Vec<(Bounds, Class, TokenOwner)>,
     labels: Vec<String>,
+    /// The brackets of no construct that the core keeps: whether a `[`
+    /// pairs is not in its token (`[a](` at the end of the text).
+    bare: Vec<(Bounds, String)>,
 }
 
 fn local(bounds: Bounds, base: usize) -> Bounds {
@@ -98,6 +101,12 @@ fn look_in(snapshot: &Snapshot, tile: usize, bounds: Bounds) -> Look {
         tokens: tokens
             .iter()
             .map(|token| (local(token.bounds, base), token.class, token.owner))
+            .collect(),
+        bare: snapshot
+            .tile_bare_at(tile)
+            .into_iter()
+            .filter(|(at, _)| nodes.bounds.start <= at.start && at.end <= nodes.bounds.end)
+            .map(|(at, role)| (local(at, base), role))
             .collect(),
         labels,
     }
@@ -274,6 +283,7 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
                     || before.nodes != after.nodes
                     || before.piece != after.piece
                     || before.tokens != after.tokens
+                    || before.bare != after.bare
                 {
                     expected.push(Cause::Structure);
                 }

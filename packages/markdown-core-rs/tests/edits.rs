@@ -5784,9 +5784,20 @@ fn references_as_parsed(source: &str, profile: &DialectProfile) -> Vec<Unresolve
     let mut marks = vec![];
     for tile in 0..snapshot.tile_count() {
         for token in snapshot.tile_tokens(tile).expect("tokens") {
+            // Brackets that the end of the text stopped after are
+            // candidates too: a definition may make a link of them.
             if let Class::Delimiter(mark) = token.class {
-                if mark.state == MarkState::Unresolved {
-                    marks.push((token.bounds, mark.role));
+                let at = token.bounds.start;
+                let bracket = matches!(source.as_bytes()[at], b'[' | b']' | b'!' | b'^');
+                if mark.state == MarkState::Unresolved
+                    || (mark.state == MarkState::Unclosed && bracket)
+                {
+                    // The `]` of such a pair is inner to what it waits for.
+                    if source.as_bytes()[at] == b']' {
+                        marks.push((Bounds::new(at, at + 1), MarkRole::Close));
+                    } else {
+                        marks.push((token.bounds, mark.role));
+                    }
                 }
             }
         }
@@ -5969,6 +5980,9 @@ fn unresolved_references_are_those_the_parser_reads() {
         // a label.
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(498)),
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(500)),
+        // A shortcut pair whose resource suffix is unclosed walls a pair
+        // around it.
+        "[[a](][a]\n".to_owned(),
         // Whitespace that starts a line of a label is none of its size.
         format!("[a][b\n{}c]\n", " ".repeat(5000)),
     ];

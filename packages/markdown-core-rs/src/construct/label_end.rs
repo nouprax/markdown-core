@@ -903,6 +903,9 @@ fn nok(tokenizer: &mut Tokenizer) -> State {
             byte + 1 + usize::from(opens),
             Name::MarkerUnclosedInner,
         );
+        // The brackets pair, and a definition of their text makes a link
+        // of them whatever the end of the text stopped after them.
+        tokenizer.roles.insert(byte, BareRole::Close);
         for at in quotes {
             tokenizer.mark(at, at + 1, Name::MarkerUnclosedInner);
         }
@@ -1362,21 +1365,21 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                 );
                 tokenizer.halves.1 += 3;
             }
-            Some(Fate::Shut(name)) => texts.push((start, *name)),
-            None => texts.push((start, Name::MarkerUnclosed)),
+            Some(Fate::Shut(name)) => texts.push((start, *name, true)),
+            None => texts.push((start, Name::MarkerUnclosed, false)),
         }
     }
     if let Some(part) = far.next() {
         citation::insert(tokenizer, part, &labels, &enters);
     }
-    for (start, name) in texts {
-        mark_as_text(tokenizer, start, name);
+    for (start, name, paired) in texts {
+        mark_as_text(tokenizer, start, name, paired);
     }
     for start in &dropped {
-        mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen);
+        mark_as_text(tokenizer, start, Name::MarkerUnresolvedOpen, true);
     }
     for (start, name) in tokenizer.labels.loose.split_off(0) {
-        mark_as_text(tokenizer, &start, name);
+        mark_as_text(tokenizer, &start, name, true);
     }
     tokenizer.labels.shut.clear();
 
@@ -1848,8 +1851,10 @@ fn start_bounds(events: &[Event], start: &LabelStart) -> (usize, usize) {
 }
 
 /// Make the loose label start `start` text: a marker named `name`, which
-/// tells what it could have been.
-fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
+/// tells what it could have been. A start that a `]` `paired` with is
+/// told as a bracket of no construct ([`BareRole`]), whether what came
+/// after the `]` was unresolved or stopped by the end of the text.
+fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name, paired: bool) {
     let (from, _) = start_bounds(&tokenizer.events, start);
     let name = if tokenizer.parse_state.bytes[from] == b']' {
         Name::MarkerUnresolvedClose
@@ -1864,7 +1869,8 @@ fn mark_as_text(tokenizer: &mut Tokenizer, start: &LabelStart, name: Name) {
     if matches!(
         name,
         Name::MarkerUnresolvedOpen | Name::MarkerUnresolvedClose
-    ) {
+    ) || (paired && name == Name::MarkerUnclosed)
+    {
         tokenizer.roles.insert(from, role);
     }
     let enter = start.start.0;

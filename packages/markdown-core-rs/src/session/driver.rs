@@ -8775,12 +8775,22 @@ fn bare_of(
     }
     let from = rel_pieces.first().map_or(0, |piece| piece.start);
     let to = rel_pieces.last().map_or(0, |piece| piece.end);
+    let marked = bare.len();
     for (at, role) in roles.range(from..to) {
         let size = match role {
             BareRole::NoteOpen => 2,
-            BareRole::NoteClose | BareRole::Link => 1,
-            _ => continue,
+            BareRole::Open { plain, .. } => 2 - usize::from(*plain),
+            BareRole::NoteClose | BareRole::Link | BareRole::Close => 1,
         };
+        // The brackets of a pair whose `]` the end of the text stopped
+        // after have no `Unresolved` marker: their role alone tells them.
+        if matches!(role, BareRole::Open { .. } | BareRole::Close)
+            && bare[..marked]
+                .get(bare[..marked].partition_point(|bracket| bracket.span.start < *at))
+                .is_some_and(|bracket| bracket.span.start == *at)
+        {
+            continue;
+        }
         bare.push(BareBracket {
             span: Bounds::new(*at, at + size),
             role: *role,
