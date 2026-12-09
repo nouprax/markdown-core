@@ -5322,7 +5322,10 @@ fn a_construct_that_spans_pieces_of_a_cell_reads_whole_in_each_part() {
     assert!(found, "{part:?}");
     let mut session = session;
     let (_, diff) = session
-        .submit_edits(session.revision(), &[Edit::replace(url + 8, url + 15, "example.org")])
+        .submit_edits(
+            session.revision(),
+            &[Edit::replace(url + 8, url + 15, "example.org")],
+        )
         .expect("edit");
     let touched = diff
         .tiles
@@ -6071,6 +6074,14 @@ fn unresolved_references_are_those_the_parser_reads() {
         "[[a](][a]\n".to_owned(),
         // Whitespace that starts a line of a label is none of its size.
         format!("[a][b\n{}c]\n", " ".repeat(5000)),
+        // The text of a collapsed reference counts every byte of it, the
+        // line endings and the indent too, and that of a `[^` that starts
+        // no footnote call counts with no `^`.
+        format!("[b\n{}c][]\n", " ".repeat(5000)),
+        format!("[{}\n   {}][]\n", "x".repeat(500), "x".repeat(498)),
+        format!("[{}\n   {}][]\n", "x".repeat(500), "x".repeat(495)),
+        format!("[^   {}][]\n", "x".repeat(996)),
+        format!("[^   {}][]\n", "x".repeat(997)),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {

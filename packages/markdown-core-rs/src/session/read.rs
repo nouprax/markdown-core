@@ -1494,12 +1494,15 @@ impl Reader<'_> {
     /// The text of `label`, as the parser reads a label: the bytes of the
     /// text of the hosts of the pieces that hold it, and the line endings
     /// between them, with no container prefix. `None` where it is longer
-    /// than a label can be: what the parser counts of it is bounded (a
-    /// line ending and the spaces and tabs after it are none of it), and
-    /// no more than that is read, but for the whitespace that starts its
-    /// lines: a few pieces from the one that it starts in (`O(log B)` a
-    /// piece).
-    fn written(&self, label: Bounds) -> Option<String> {
+    /// than a label can be. The parser reads a label in two ways, and
+    /// `skip_indent` tells which: the label of a full reference
+    /// (`parts::label`) counts no line ending and none of the spaces and
+    /// tabs that start a line after one, and only the whitespace that
+    /// starts its lines is read past the bound then; the text of a
+    /// collapsed or shortcut reference (`label_end::reference`) counts
+    /// every byte of it. No more than that is read: a few pieces from the
+    /// one that it starts in (`O(log B)` a piece).
+    fn written(&self, label: Bounds, skip_indent: bool) -> Option<String> {
         // A character is at most four bytes.
         let most = 4 * LINK_REFERENCE_SIZE_MAX;
         let (mut piece, _, _) = self.tree.tile_at_byte(label.start)?;
@@ -1524,6 +1527,20 @@ impl Reader<'_> {
             }
             texts[from..].sort_by_key(|text| text.start);
             for text in &texts[from..] {
+                if !skip_indent {
+                    // Every byte counts: those of the text, and the line
+                    // ending between it and the text before.
+                    if text.start > last && last > label.start {
+                        size += self
+                            .text
+                            .bytes_on(last, text.start.min(last + 2))
+                            .take_while(|byte| matches!(byte, b'\n' | b'\r'))
+                            .count();
+                    }
+                    size += text.end - text.start;
+                    last = last.max(text.end);
+                    continue;
+                }
                 // A text is of one line: the line ending at its end, and
                 // the spaces and tabs that start a line, in as much pieces
                 // as they take, are none of the label's size. Only those
@@ -1577,62 +1594,76 @@ impl Reader<'_> {
     }
 
     /// What each of `pairs` would be, were its label defined: none where
-    /// the label could be that of no definition. The text of each pair is
-    /// read once.
+    /// the label could be that of no definition. Each pair is read at most
+    /// once in each role that it plays: as the label of the pair before it
+    /// and as its own.
     fn senses(&self, pairs: &[BarePair]) -> Vec<Option<Sense>> {
         let mut starts: Vec<usize> = (0..pairs.len()).collect();
         starts.sort_by_key(|index| pairs[*index].open.start);
         let inner = |pair: &BarePair| Bounds::new(pair.open.end, pair.close.start);
-        // The text of each pair, where it could be the label of a
-        // definition.
-        let texts: Vec<Option<String>> = pairs
-            .iter()
-            .map(|pair| self.written(inner(pair)).filter(|text| definable(text)))
-            .collect();
-        // The label of a pair: its own text, or that of the pair after it.
-        // The parser looks up the own text of a `[^` that starts no
-        // footnote call as `^` and the rest with no whitespace before it.
-        let sense = |index: usize, next: Option<usize>, own: bool| {
-            let at = next.filter(|_| !own).unwrap_or(index);
-            let text = texts[at].as_deref()?;
-            let key = match text.strip_prefix('^') {
-                Some(rest) if own && pairs[index].caret => {
-                    format!("^{}", normalize_label(rest))
-                }
-                _ => normalize_label(text),
-            };
-            Some(Sense {
-                key,
-                label: inner(&pairs[at]),
-                next,
-            })
+        // The key of a pair as the label of a full reference: its text,
+        // where that could be the label of a definition (`parts::label`).
+        let mut labels: Vec<Option<Option<String>>> = vec![None; pairs.len()];
+        let mut label_key = |at: usize| {
+            labels[at]
+                .get_or_insert_with(|| {
+                    self.written(inner(&pairs[at]), true)
+                        .filter(|text| definable(text, true))
+                        .map(|text| normalize_label(&text))
+                })
+                .clone()
         };
-        pairs
-            .iter()
-            .enumerate()
-            .map(|(index, pair)| {
-                // The pair right after it, when that is plain: its label,
-                // or that of the pair itself when it is empty.
-                let place =
-                    starts.partition_point(|other| pairs[*other].open.start < pair.close.end);
-                let next = starts
-                    .get(place)
-                    .copied()
-                    .filter(|next| pairs[*next].open.start == pair.close.end && pairs[*next].plain);
-                match next {
-                    // A pair after it whose text is no label leaves it a
-                    // shortcut one.
-                    Some(next) if pairs[next].open.end < pairs[next].close.start => {
-                        if texts[next].is_some() {
-                            sense(index, Some(next), false)
-                        } else {
-                            sense(index, None, true)
-                        }
-                    }
-                    next => sense(index, next, true),
-                }
-            })
-            .collect()
+        // The key of a pair as the text of a collapsed or shortcut
+        // reference (`label_end::reference`): every byte of it counts, and
+        // that of a `[^` that starts no footnote call is looked up as `^`
+        // and the rest, which counts with no `^`.
+        let mut owns: Vec<Option<Option<String>>> = vec![None; pairs.len()];
+        let mut own_key = |at: usize| {
+            owns[at]
+                .get_or_insert_with(|| {
+                    let pair = &pairs[at];
+                    let span = Bounds::new(
+                        (pair.open.end + usize::from(pair.caret)).min(pair.close.start),
+                        pair.close.start,
+                    );
+                    let text = self
+                        .written(span, false)
+                        .filter(|text| definable(text, false))?;
+                    let norm = normalize_label(&text);
+                    let key = if pair.caret { format!("^{norm}") } else { norm };
+                    (key.chars().count() <= LINK_REFERENCE_SIZE_MAX).then_some(key)
+                })
+                .clone()
+        };
+        let mut out = Vec::with_capacity(pairs.len());
+        for (index, pair) in pairs.iter().enumerate() {
+            // The pair right after it, when that is plain: its label, or
+            // the text of the pair itself when it is empty.
+            let place = starts.partition_point(|other| pairs[*other].open.start < pair.close.end);
+            let next = starts
+                .get(place)
+                .copied()
+                .filter(|next| pairs[*next].open.start == pair.close.end && pairs[*next].plain);
+            let full = next
+                .filter(|next| pairs[*next].open.end < pairs[*next].close.start)
+                .and_then(|next| Some((next, label_key(next)?)));
+            // A pair after it whose text is no label leaves it a shortcut
+            // one.
+            let sense = match full {
+                Some((at, key)) => Some(Sense {
+                    key,
+                    label: inner(&pairs[at]),
+                    next,
+                }),
+                None => own_key(index).map(|key| Sense {
+                    key,
+                    label: inner(pair),
+                    next: next.filter(|next| pairs[*next].open.end == pairs[*next].close.start),
+                }),
+            };
+            out.push(sense);
+        }
+        out
     }
 
     /// The token at `offset` of `tile`, preferring the one that starts
@@ -1655,11 +1686,13 @@ impl Reader<'_> {
 }
 
 /// Whether `text` could be the label of a definition (`CommonMark` §4.7),
-/// as the parser reads one (`parts::label`): not blank, at most
-/// [`LINK_REFERENCE_SIZE_MAX`] characters, of which a line ending and the
-/// spaces and tabs right after it are none, no blank line, no bracket that
-/// is not escaped, and no `\` at its end that would escape its `]`.
-pub(crate) fn definable(text: &str) -> bool {
+/// as the parser reads one: not blank, at most [`LINK_REFERENCE_SIZE_MAX`]
+/// characters, no blank line, no bracket that is not escaped, and no `\`
+/// at its end that would escape its `]`. Where `skip_indent`, a line
+/// ending and the spaces and tabs right after it are none of the
+/// characters, as `parts::label` counts them; else they are, as the text
+/// of a collapsed or shortcut reference counts.
+pub(crate) fn definable(text: &str, skip_indent: bool) -> bool {
     let (mut escaped, mut count, mut blank) = (false, 0, true);
     // Whether the line so far is blank, after a line ending in the label,
     // whether it is at its start, and the character before.
@@ -1669,10 +1702,13 @@ pub(crate) fn definable(text: &str) -> bool {
             return false;
         }
         match c {
-            '\n' if before == '\r' => {}
+            '\n' if before == '\r' => count += usize::from(!skip_indent),
             '\n' | '\r' if line == Some(true) => return false,
-            '\n' | '\r' => (line, lead) = (Some(true), true),
-            ' ' | '\t' if lead => {}
+            '\n' | '\r' => {
+                (line, lead) = (Some(true), true);
+                count += usize::from(!skip_indent);
+            }
+            ' ' | '\t' if lead => count += usize::from(!skip_indent),
             ' ' | '\t' => count += 1,
             _ => {
                 (line, lead, blank) = (Some(false), false, false);
