@@ -1494,18 +1494,22 @@ impl Reader<'_> {
     /// The text of `label`, as the parser reads a label: the bytes of the
     /// text of the hosts of the pieces that hold it, and the line endings
     /// between them, with no container prefix. `None` where it is longer
-    /// than a label can be: no more than that is read, so a few pieces
-    /// from the one that it starts in (`O(log B)` a piece).
+    /// than a label can be: what the parser counts of it is bounded (a
+    /// line ending and the spaces and tabs after it are none of it), and
+    /// no more than that is read, but for the whitespace that starts its
+    /// lines: a few pieces from the one that it starts in (`O(log B)` a
+    /// piece).
     fn written(&self, label: Bounds) -> Option<String> {
         // A character is at most four bytes.
         let most = 4 * LINK_REFERENCE_SIZE_MAX;
         let (mut piece, _, _) = self.tree.tile_at_byte(label.start)?;
         let mut texts = vec![];
-        let mut size = 0;
+        let (mut size, mut last, mut fresh) = (0, label.start, false);
         while let Some((base, rec)) = self.tree.tile_at(piece) {
             if base >= label.end || size > most {
                 break;
             }
+            let from = texts.len();
             for host in &rec.hosts {
                 for text in &host.rel_pieces {
                     // A text of the piece outside the label meets none of it.
@@ -1514,10 +1518,33 @@ impl Reader<'_> {
                         (base + text.end).min(label.end),
                     );
                     if start < end {
-                        size += end - start;
                         texts.push(Bounds::new(start, end));
                     }
                 }
+            }
+            texts[from..].sort_by_key(|text| text.start);
+            for text in &texts[from..] {
+                // A text is of one line: the line ending at its end, and
+                // the spaces and tabs that start a line, in as much pieces
+                // as they take, are none of the label's size. Only those
+                // bytes are read.
+                fresh |= text.start > last;
+                let lead = if fresh {
+                    self.text
+                        .bytes_on(text.start, text.end)
+                        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                        .count()
+                } else {
+                    0
+                };
+                let ending = self
+                    .text
+                    .bytes_on(text.end.saturating_sub(2).max(text.start + lead), text.end)
+                    .filter(|byte| matches!(byte, b'\n' | b'\r'))
+                    .count();
+                fresh = lead == text.end - text.start || ending > 0;
+                size += text.end - text.start - lead - ending;
+                last = last.max(text.end);
             }
             piece += 1;
         }

@@ -5969,6 +5969,8 @@ fn unresolved_references_are_those_the_parser_reads() {
         // a label.
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(498)),
         format!("[a][{}\n   {}]\n", "x".repeat(500), "x".repeat(500)),
+        // Whitespace that starts a line of a label is none of its size.
+        format!("[a][b\n{}c]\n", " ".repeat(5000)),
     ];
     for profile in [DialectProfile::core(), DialectProfile::commonmark()] {
         for source in &sources {
