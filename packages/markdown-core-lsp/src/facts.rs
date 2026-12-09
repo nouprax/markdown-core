@@ -508,6 +508,14 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
                     facts.headings[index].text.push_str(&shown);
                 }
             }
+            // A topic is a leaf: it shows its name after its `#`.
+            Kind::Topic { name } => {
+                if let Some(index) = own.heading {
+                    let text = &mut facts.headings[index].text;
+                    text.push('#');
+                    text.push_str(name);
+                }
+            }
             Kind::SoftBreak | Kind::LineBreak => {
                 if let Some(index) = own.heading {
                     facts.headings[index].text.push(' ');

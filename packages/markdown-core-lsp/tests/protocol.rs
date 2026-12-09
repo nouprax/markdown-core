@@ -611,6 +611,22 @@ fn a_heading_name_reads_escapes_entities_and_code() {
 }
 
 #[test]
+fn a_heading_name_holds_its_topics() {
+    for (text, name) in [
+        ("# #world\n", "#world"),
+        ("# hello #world\n", "hello #world"),
+    ] {
+        let mut client = Client::new(Encoding::Utf8, json!({}));
+        client.open(text);
+        let symbols = client.result(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": client.doc() }),
+        );
+        assert_eq!(symbols[0]["name"], name, "{text:?}");
+    }
+}
+
+#[test]
 fn a_link_target_is_a_uri() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
     client.open("[x](<my file.md>) [y](<https://example.com/a b%20c>) [z](./é.md)\n");
