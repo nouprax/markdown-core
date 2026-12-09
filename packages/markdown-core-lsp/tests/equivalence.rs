@@ -5,7 +5,8 @@
 mod common;
 
 use common::{random_edit, shapes, Client, Encoding, Seeded, URI};
-use markdown_core::session::{Base, DialectProfile, ProfileChoice, Snapshot, Unit};
+use markdown_core::session::driver::FaultSwitch;
+use markdown_core::session::{Base, DialectProfile, ProfileChoice, Session, Snapshot, Unit};
 use markdown_core_lsp::document::Document;
 use markdown_core_lsp::features;
 use markdown_core_lsp::ledger::{All, Part};
@@ -141,6 +142,103 @@ fn a_profile_switch_equals_a_fresh_open_with_that_profile() {
                 Unit::Utf16,
                 commonmark(),
                 &format!("{name} switched, step {step}"),
+            );
+        }
+    }
+}
+
+/// What the server shows of a document does not depend on where its tiles
+/// are cut: a document read in short parts (a line of a paragraph looked
+/// at a few bytes around a delimiter, rows of a table a few cells a tile,
+/// small first windows) shows the same symbols, links, diagnostics, and
+/// the same hover, definition and references at each position, as the
+/// document read in parts of its usual size.
+#[test]
+fn what_is_shown_does_not_depend_on_where_parts_are_cut() {
+    let pad = "word ".repeat(300);
+    let mut texts: Vec<(String, String)> = shapes(12)
+        .into_iter()
+        .map(|(name, text)| (name.to_owned(), text))
+        .collect();
+    for (name, text) in [
+        (
+            "long-link",
+            format!("a [{pad}](https://example.com \"T\") b\n"),
+        ),
+        (
+            "long-reference",
+            format!("[x {pad}\nsecond][d] and [d] and [u][undef]\n\n[d]: /target \"T\"\n"),
+        ),
+        (
+            "nested",
+            format!("[![{pad}][same]][same] [![a {pad}\nb][d]][undef]\n\n[same]: /a\n[d]: /d\n"),
+        ),
+        (
+            "long-heading",
+            format!("> # pre ` {pad}` and $$ {pad}$$ [h]({pad})\n\n\nNext\n\n[h]: /h\n"),
+        ),
+        (
+            "unclosed",
+            format!("*a {pad} **b {pad}\n\n```rust\n{pad}\n"),
+        ),
+    ] {
+        texts.push((name.to_owned(), text));
+    }
+    let unit = Unit::Utf16;
+    for (name, text) in texts {
+        let usual = Document::open(&text, DialectProfile::core(), 0).expect("opens");
+        let switches = FaultSwitch {
+            row_tile: Some((2, 16)),
+            prose_span: Some(4),
+            window: Some(24),
+            ..FaultSwitch::default()
+        };
+        let session =
+            Session::open_with_switches(&text, DialectProfile::core(), Unit::Utf8, switches)
+                .expect("opens");
+        let short = Document::of(session, 0);
+        let more = |document: &Document| {
+            (0..document.snapshot().tile_count())
+                .map(|tile| {
+                    let owner = document.snapshot().tile_owner_at(tile).expect("an owner");
+                    document.ledger.parts(owner, &All).len()
+                })
+                .sum::<usize>()
+        };
+        assert!(more(&short) >= more(&usual), "{name}: parts");
+        assert_eq!(
+            features::symbols(&short, unit),
+            features::symbols(&usual, unit),
+            "{name}: symbols"
+        );
+        assert_eq!(
+            features::links(&short, URI, unit),
+            features::links(&usual, URI, unit),
+            "{name}: links"
+        );
+        assert_eq!(
+            features::diagnostics(&short, unit),
+            features::diagnostics(&usual, unit),
+            "{name}: diagnostics"
+        );
+        for byte in (0..=text.len())
+            .step_by(7)
+            .filter(|&at| text.is_char_boundary(at))
+        {
+            assert_eq!(
+                features::hover(&short, byte, unit),
+                features::hover(&usual, byte, unit),
+                "{name}: hover at {byte}"
+            );
+            assert_eq!(
+                features::definition(&short, URI, byte, unit),
+                features::definition(&usual, URI, byte, unit),
+                "{name}: definition at {byte}"
+            );
+            assert_eq!(
+                features::references(&short, URI, byte, true, unit),
+                features::references(&usual, URI, byte, true, unit),
+                "{name}: references at {byte}"
             );
         }
     }

@@ -140,10 +140,10 @@ A part is read once, as `(TileNodes, Vec<Token>)`, and turned into one
 | Fact | From | Used by |
 | --- | --- | --- |
 | `tokens: Vec<SemanticToken>` (bytes, type, modifiers) | each `Token`, typed by the kinds of the nodes and heads that own it | semantic tokens |
-| `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters, the fence of a `NodeHead` with `closed == false` | diagnostics |
+| `flags: Vec<Flag>` | `MarkState::{Unclosed, Unmatched}` delimiters; an `Unclosed` delimiter of a fenced block (a fenced `CodeBlock`, a `FormulaBlock`, a `DirectiveBlock`, as a node or a head of `path`) is its unclosed fence, one flag | diagnostics |
 | `has_unresolved: bool` | a `MarkState::Unresolved` bracket (`Open`, `Close`) in the part | the `Brackets` index: the tiles that a document-wide pass asks `Snapshot::unresolved_around` of |
-| `headings: Vec<HeadingFact>` | a `Heading` node, or a `Heading` head of a cut heading, and the literals of the `Text`, `Code` and `Formula` nodes in it (escapes and entities resolved; a link's destination, title and label are not text) | document symbols, folding |
-| `links: Vec<LinkFact>` | `Link` / `Embed` nodes with a URL or a label (`Destination::Url`, `Destination::Reference`); a label is resolved through `resolve_reference` when the request comes | document links, hover |
+| `headings: Vec<HeadingFact>` (bytes from its opener to the last token it owns, and the text it shows) | a `Heading` node, or a `Heading` head of a cut heading, and what its inline nodes show: the literals of `Text`, `Code` and `Formula` (escapes and entities resolved; a code span or formula cut in parts is a `Shown::Raw` share, fused by `Kind::fuse_raw` once whole), the label or else the target of a `CrossLink` / `CrossEmbed`, `#` and the name of a `Topic`, and a space for a `SoftBreak` / `LineBreak` (a link's destination, title and label are not text) | document symbols, folding |
+| `links: Vec<LinkFact>` | every `Link` / `Embed` node (`Destination::Url`, `Destination::Reference`, `Destination::Cross`); a label is resolved through `resolve_reference` when the request comes, and a cross destination is no document link | document links, hover (the whole link, followed through the parts it spans) |
 | `labels: Vec<LabelFact>` | `Link` / `Embed` nodes whose destination is a label | definition, references |
 | `definitions: Vec<DefinitionFact>` (bytes, label as written, destination, title) | `Reference` nodes | definition (the one whose `normalize_label(label)` is the target's), references, hover |
 | `opens: Vec<u16>` | heads of `path` with an `opener` | folding |
@@ -224,8 +224,8 @@ tiles with such facts, not `O(B)`.
 | `documentSymbol` | ledger headings, `tile_index_of`, `tile_bounds_at` | `O(H log n)` |
 | `foldingRange` | ledger headings and opens, `container_bounds` | `O(F log n)` |
 | `documentLink` | ledger links | `O(L log n)` |
-| `hover` | `tile_at_byte`, `tile_nodes_in` (one part), `resolve_reference` | `O(log B + part)` |
-| `definition` | `tile_at_byte`, ledger labels of the parts at the byte (`Meets`), `unresolved_at`, `resolve_reference`, `tile_index_of`, ledger definitions of the target tile | `O(log B + part)`: the innermost label wins. Where a resolved link and an unresolved reference are both around the byte, the later start is the inner: when the resolved one opens in its part the starts tell with no query; when it goes on from a part before that the unresolved one also starts before, one ledger query at the start of the unresolved one counts the resolved links that hold that byte and go on past their part, and links nest, so the resolved one holds the unresolved one exactly when that count is at least its depth at the byte |
+| `hover` | `tile_at_byte`, the ledger parts that meet the position (links, definitions), the parts before and after through which the link goes on, `resolve_reference` | `O(log B + log P + K)` for a link of `K` parts |
+| `definition` | `tile_at_byte`, ledger labels of the parts at the byte (`Meets`), `unresolved_at`, `resolve_reference`, `tile_index_of`, ledger definitions of the target tile | `O(log B + part)`: the innermost label wins, and a link that holds the byte wins over one that only ends at it. Where a resolved link and an unresolved reference are both around the byte in the same way, the later start is the inner: when the resolved one opens in its part the starts tell with no query; when it goes on from a part before that the unresolved one also starts before, one ledger query at the start of the unresolved one counts the resolved links that hold that byte and go on past their part, and links nest, so the resolved one holds the unresolved one exactly when that count is at least its depth at the byte |
 | `references` | as `definition` for the label at the byte (or the definition there), the `Labels` index, `unresolved_around` over the `Brackets` index, `normalize_label`, `resolve_reference` | `O(U log n)` for `U` tiles with labels or brackets; a label nothing defines lists the unresolved references with that key |
 | `documentHighlight` | `tile_at_byte`, `tile_tokens_in`, `partner_at` | `O(log B + part)`: the part of each delimiter |
 | `linkedEditingRange` | as `documentHighlight`, for pairs whose two delimiters are the same text (`**`, `~~`, `` ` ``, fences) | as above |
@@ -236,8 +236,8 @@ Diagnostics:
 | Code | Severity | When |
 | --- | --- | --- |
 | `unresolved-reference` | Warning | a full (`[text][label]`) or collapsed (`[label][]`) reference whose label no definition names. A shortcut `[label]` is ordinary text when nothing defines it, so it is not reported. |
-| `unclosed-fence` | Warning | a fenced code block, formula block or directive whose `NodeHead::closed` is `false`, reported at its opening fence |
-| `unclosed-delimiter` | Hint | a delimiter with `MarkState::Unclosed` |
+| `unclosed-fence` | Warning | a fenced code block, formula block or directive that no fence closes: its opening fence, a delimiter with `MarkState::Unclosed` that the block owns |
+| `unclosed-delimiter` | Hint | any other delimiter with `MarkState::Unclosed` |
 | `unmatched-delimiter` | Hint | a delimiter with `MarkState::Unmatched` |
 
 ## 5. Coordinates
@@ -307,11 +307,16 @@ Every criterion is a test in `packages/markdown-core-lsp/tests` and runs in CI.
 - S2 Equivalence (`tests/equivalence.rs`): for each shape of
   [editor integration §7](editor-integration.md#7-acceptance-criteria) that
   the server reads (paragraphs, long-paragraph, long-line, tight-list,
-  nested-list, callout-blocks, table-rows, wide-table, fenced-code,
+  headings, nested-list, callout-blocks, table-rows, wide-table, fenced-code,
   footnote-blocks, definition-blocks, remote-reference, cjk-paragraphs) and
   for seeded random edits sent as LSP changes in UTF-8 and UTF-16, after every
-  change the ledger, the semantic tokens, the diagnostics, the symbols and the
-  folding ranges equal those of a document opened fresh on the same text.
+  change the ledger, the semantic tokens, the diagnostics, the symbols, the
+  folding ranges and the document links (`textDocument/documentLink`) equal
+  those of a document opened fresh on the same text. What the server shows
+  does not depend on where tiles are cut: each shape and long-line documents
+  read in short parts show the same symbols, document links and
+  diagnostics, and the same hover, definition and references at each
+  position, as read in parts of the usual size.
 - S3 Locality (`tests/locality.rs`): typing one character at the start,
   middle and end of each shape reads at most 4 KiB through the tile readers
   (the server counts them), and the most of them does not grow from `N` to

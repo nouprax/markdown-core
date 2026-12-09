@@ -517,7 +517,7 @@ impl TextStore {
     }
 
     /// The byte chunks of `[start, end)`, clamped to the text, without any check.
-    pub(crate) fn raw_chunks(&self, start: usize, end: usize) -> TextChunks<'_> {
+    fn raw_chunks(&self, start: usize, end: usize) -> TextChunks<'_> {
         let len = self.len_bytes();
         TextChunks::new(&self.tree, start.min(len), end.min(len))
     }

@@ -25,16 +25,20 @@ impl Document {
     ///
     /// The session's error, if it refuses to open.
     pub fn open(text: &str, profile: DialectProfile, version: i64) -> Result<Self, SessionError> {
-        let session = Session::open(text, profile)?;
+        Ok(Self::of(Session::open(text, profile)?, version))
+    }
+
+    /// The document of an open `session`.
+    pub fn of(session: Session, version: i64) -> Self {
         let snapshot = session.snapshot();
         let ledger = Ledger::open(&snapshot);
-        Ok(Self {
+        Self {
             session,
             snapshot,
             ledger,
             version,
             tokens: None,
-        })
+        }
     }
 
     /// The snapshot of the last committed revision.

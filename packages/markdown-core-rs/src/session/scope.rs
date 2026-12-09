@@ -1893,6 +1893,13 @@ mod tests {
         }
         out.push(format!("{line}\n"));
         out.push(format!("> {line}\n> - {line}\n\n%%{line}\n"));
+        // Brackets that no definition resolves, walled by notes and links,
+        // on lines and pieces of their own; and a row wider than a piece,
+        // whose cells go on from a piece into the next.
+        let words = "[a][undef] ^[note [b][c] word] [d\ne][f] [g](u) [h ".repeat(40);
+        out.push(format!("{words}\ni][j]\n\n> [k\n> l][m]\n"));
+        let row = "| cell ".repeat(300);
+        out.push(format!("| a | b |\n| - | - |\n{row}|\n| x `y | z` |\n"));
         out
     }
 
@@ -1969,7 +1976,22 @@ mod tests {
         check::<Tiles>(&all);
         check::<Tokens>(&all);
         check::<Seals>(&all);
+        assert!(all.iter().any(|stats| stats.text.bares.unresolved > 0));
+        assert!(all.iter().any(|stats| stats.text.bares.marks));
+        assert!(all.iter().any(|stats| stats.text.bares.balance.closes > 0));
+        assert!(all.iter().any(|stats| stats.text.bares.balance.opens > 0));
+        assert!(all.iter().any(|stats| stats.text.roots.count > 1));
+        assert!(all.iter().any(|stats| stats.veil.roots != stats.text.roots));
+        assert!(all
+            .iter()
+            .any(|stats| stats.row.cells > 0 && !stats.row.fresh));
+        assert!(all
+            .iter()
+            .any(|stats| stats.row.cells > 0 && stats.row.fresh));
         check::<Loose>(&all);
+        check::<Bares>(&all);
+        check::<Roots>(&all);
+        check::<RowCells>(&all);
         check::<(Peers, Spans)>(&all);
     }
 

@@ -361,7 +361,8 @@ pub struct Facts {
     pub opens: Vec<u16>,
     /// Whether the part has a bracket that the parser read as
     /// `Unresolved`: the tile may hold a reference that no definition
-    /// resolves, which `Snapshot::unresolved_in` tells.
+    /// resolves, which `Snapshot::unresolved_around` tells for the run of
+    /// tiles it is in (and `Snapshot::unresolved_at` for a position).
     pub has_unresolved: bool,
 }
 
