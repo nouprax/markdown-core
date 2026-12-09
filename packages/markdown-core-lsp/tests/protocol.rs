@@ -629,7 +629,9 @@ fn a_heading_name_holds_its_topics() {
 #[test]
 fn a_link_target_is_a_uri() {
     let mut client = Client::new(Encoding::Utf8, json!({}));
-    client.open("[x](<my file.md>) [y](<https://example.com/a b%20c>) [z](./é.md)\n");
+    client.open(
+        "[x](<my file.md>) [y](<https://example.com/a b%20c>) [z](./é.md) [w](100%.md) [v](a%2g%4)\n",
+    );
     let links = client.result(
         "textDocument/documentLink",
         json!({ "textDocument": client.doc() }),
@@ -645,7 +647,9 @@ fn a_link_target_is_a_uri() {
         [
             "file:///notes/my%20file.md",
             "https://example.com/a%20b%20c",
-            "file:///notes/%C3%A9.md"
+            "file:///notes/%C3%A9.md",
+            "file:///notes/100%25.md",
+            "file:///notes/a%252g%254"
         ]
     );
 }

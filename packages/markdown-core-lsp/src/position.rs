@@ -40,9 +40,12 @@ pub fn to_byte(text: SourceText<'_>, position: Position, unit: Unit) -> usize {
     let start_unit = text.to_unit(start, unit).expect("a line start");
     let end_unit = text.to_unit(end, unit).expect("a line end");
     let target = start_unit.saturating_add(position.character).min(end_unit);
-    // An offset inside a surrogate pair is the start of the pair.
-    text.to_byte(target, unit)
-        .or_else(|_| text.to_byte(target - 1, unit))
+    // An offset inside a character (a surrogate pair, or the bytes of a
+    // UTF-8 sequence) is the start of the character: the line start is
+    // one, so the walk ends.
+    (start_unit..=target)
+        .rev()
+        .find_map(|at| text.to_byte(at, unit).ok())
         .expect("an offset of the line")
 }
 

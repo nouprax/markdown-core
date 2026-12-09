@@ -454,11 +454,20 @@ fn target(uri: &str, destination: &str) -> Option<String> {
 }
 
 /// `text` with each byte that a URI cannot hold as it is percent-encoded
-/// (RFC 3986 §2): `%` stays, as it starts an escape already there.
+/// (RFC 3986 §2): a `%` that starts an escape already there (two hex
+/// digits after it) stays, and any other is encoded.
 fn encoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let escape = |at: usize| {
+        bytes.get(at + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(at + 2).is_some_and(u8::is_ascii_hexdigit)
+    };
     let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte) {
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_alphanumeric()
+            || b"-._~:/?#[]@!$&'()*+,;=".contains(&byte)
+            || (byte == b'%' && escape(at))
+        {
             out.push(char::from(byte));
         } else {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";

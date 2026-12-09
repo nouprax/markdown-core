@@ -61,3 +61,20 @@ fn a_far_character_is_the_end_of_its_line() {
         assert_eq!(to_byte(source, at(2, usize::MAX), unit), text.len());
     }
 }
+
+/// A UTF-8 offset inside a character is the start of the character.
+#[test]
+fn an_offset_inside_a_character_is_its_start() {
+    let text = "😀\nab";
+    let session = Session::open(text, DialectProfile::core()).expect("opens");
+    let snapshot = session.snapshot();
+    let source = snapshot.source_text();
+    for character in 0..4 {
+        assert_eq!(
+            to_byte(source, at(0, character), Unit::Utf8),
+            0,
+            "{character}"
+        );
+    }
+    assert_eq!(to_byte(source, at(0, 1), Unit::Utf16), 0);
+}
