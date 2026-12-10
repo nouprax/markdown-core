@@ -388,7 +388,7 @@ fn parse_resource_suffix(
         return Ok((String::new(), None, (pos + 1) - start));
     }
 
-    let (dest, after_dest) = match scan_destination(store, pos, limit, true, true) {
+    let (dest, after_dest) = match scan_destination(store, pos, limit, true) {
         Ok(pair) => pair,
         Err(Miss::Exhausted { read_to }) => return Err(read_to.saturating_sub(start)),
         Err(Miss::Refused { at }) => return Err((at + 1).min(limit).saturating_sub(start)),

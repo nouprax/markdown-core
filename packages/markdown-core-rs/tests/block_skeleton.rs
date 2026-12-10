@@ -297,6 +297,27 @@ fn scheduler_invariants_hold() {
         "\\\\``*x*`",
         "```\\``x`",
         "```\\\\``x`",
+        // 8. Per-host barren watermark isolation across paragraphs/headings/table cells
+        "$a\n\n$x$",
+        "$`a\n\n$`x`$",
+        "\\(a\n\n\\(x\\)",
+        "\\[a\n\n\\[x\\]",
+        "<!A\n\n<!B>",
+        // 9. Reference-definition raw destinations with unmatched vs balanced/escaped `)`
+        "[a]\n\n[a]: u)",
+        "[a]\n\n[a]: )",
+        "[a]\n\n[a]: u(v))",
+        "[a]\n\n[a]: u(v)",
+        "[a]\n\n[a]: u\\)",
+        // 10. Braced citation keys with matched opaque spans containing whitespace
+        "@{`a} `}",
+        "@{`a}`}",
+        "@{\\``a}`}",
+        "@{<!--a} -->}",
+        "@{<!--a}-->}",
+        "@{<?a} ?>}",
+        "@{<![CDATA[a} ]]>}",
+        "@{<!A} >}",
     ];
 
     for source in cases {

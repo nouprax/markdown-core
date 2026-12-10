@@ -671,6 +671,7 @@ impl<'a> Kernel<'a> {
     ) -> KernelPieceOut {
         let hosts = core::mem::take(&mut self.queued_hosts);
         for (host_id, host_span, holes) in hosts {
+            self.barren.clear();
             let mut inline_out: InlineHostOut = run_inline_host_with_cuts(
                 self.text,
                 self.table,

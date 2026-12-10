@@ -966,6 +966,19 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "- * a\n\n  + b\n",
         "-     code\n\n  para\n",
         "- [^1]: note\n\n  para\n",
+        "$a\n\n$x$",
+        "$`a\n\n$`x`$",
+        "<!A\n\n<!B>",
+        "[a]\n\n[a]: u)",
+        "[a]\n\n[a]: u(v))",
+        "[a]\n\n[a]: u(v)",
+        "@{`a} `}",
+        "@{`a}`}",
+        "@{\\``a}`}",
+        "@{<!--a} -->}",
+        "@{<?a} ?>}",
+        "@{<![CDATA[a} ]]>}",
+        "@{<!A} >}",
     ];
 
     for (idx, md) in cases.iter().enumerate() {

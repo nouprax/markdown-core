@@ -64,10 +64,21 @@ const fn is_bare_joiner(byte: u8) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OpaqueInBrace {
+    Unmatched,
+    Matched(usize),
+    RefusedAt(usize),
+}
+
 fn probe_opaque_code_in_brace(
     probe: &InlineProbe<'_, '_>,
     mut cur: RopeCursor<'_>,
-) -> Option<usize> {
+    prev_code: u8,
+) -> OpaqueInBrace {
+    if prev_code == b'`' {
+        return OpaqueInBrace::Unmatched;
+    }
     let start = cur.pos();
     while cur.peek() == Some(b'`') {
         cur.step(1);
@@ -75,31 +86,36 @@ fn probe_opaque_code_in_brace(
     let open_end = cur.pos();
     let ticks = open_end - start;
     if ticks == 0 {
-        return None;
+        return OpaqueInBrace::Unmatched;
     }
-    let close = probe
+    let Some(close) = probe
         .ahead
-        .find_tick_run(open_end, ticks, probe.host_bounds.end)?;
+        .find_tick_run(open_end, ticks, probe.host_bounds.end)
+    else {
+        return OpaqueInBrace::Unmatched;
+    };
     let mut check = probe.cursor;
     check.advance_to(start);
     while check.pos() < close.end {
         if matches!(check.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            return None;
+            return OpaqueInBrace::RefusedAt(check.pos() + 1);
         }
         check.step(1);
     }
-    Some(close.end)
+    OpaqueInBrace::Matched(close.end)
 }
 
 fn probe_opaque_chevron_in_brace(
     probe: &InlineProbe<'_, '_>,
     cur: RopeCursor<'_>,
-) -> Option<usize> {
+) -> OpaqueInBrace {
     let start = cur.pos();
     if cur.peek() != Some(b'<') {
-        return None;
+        return OpaqueInBrace::Unmatched;
     }
-    let second = cur.peek_rel(1)?;
+    let Some(second) = cur.peek_rel(1) else {
+        return OpaqueInBrace::Unmatched;
+    };
     let end_opt = if second == b'?' {
         probe
             .ahead
@@ -220,15 +236,17 @@ fn probe_opaque_chevron_in_brace(
         }
     };
 
-    let end = end_opt?;
+    let Some(end) = end_opt else {
+        return OpaqueInBrace::Unmatched;
+    };
     let mut check = cur;
     while check.pos() < end {
         if matches!(check.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            return None;
+            return OpaqueInBrace::RefusedAt(check.pos() + 1);
         }
         check.step(1);
     }
-    Some(end)
+    OpaqueInBrace::Matched(end)
 }
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
@@ -311,24 +329,41 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             }
             if slash_run.is_multiple_of(2) {
                 if b == b'`' {
-                    if let Some(op_end) = probe_opaque_code_in_brace(probe, cur) {
-                        cur.advance_to(op_end);
-                        slash_run = 0;
-                        prev_byte = b'`';
-                        continue;
+                    match probe_opaque_code_in_brace(probe, cur, prev_byte) {
+                        OpaqueInBrace::Matched(op_end) => {
+                            cur.advance_to(op_end);
+                            slash_run = 0;
+                            prev_byte = b'`';
+                            continue;
+                        }
+                        OpaqueInBrace::RefusedAt(err_at) => {
+                            return InlineOutcome::Miss(Miss::Refused {
+                                at: err_at.min(probe.host_bounds.end),
+                            });
+                        }
+                        OpaqueInBrace::Unmatched => {
+                            while cur.peek() == Some(b'`') {
+                                cur.step(1);
+                            }
+                            slash_run = 0;
+                            prev_byte = b'`';
+                            continue;
+                        }
                     }
-                    while cur.peek() == Some(b'`') {
-                        cur.step(1);
-                    }
-                    slash_run = 0;
-                    prev_byte = b'`';
-                    continue;
                 } else if b == b'<' {
-                    if let Some(op_end) = probe_opaque_chevron_in_brace(probe, cur) {
-                        cur.advance_to(op_end);
-                        slash_run = 0;
-                        prev_byte = b'>';
-                        continue;
+                    match probe_opaque_chevron_in_brace(probe, cur) {
+                        OpaqueInBrace::Matched(op_end) => {
+                            cur.advance_to(op_end);
+                            slash_run = 0;
+                            prev_byte = b'>';
+                            continue;
+                        }
+                        OpaqueInBrace::RefusedAt(err_at) => {
+                            return InlineOutcome::Miss(Miss::Refused {
+                                at: err_at.min(probe.host_bounds.end),
+                            });
+                        }
+                        OpaqueInBrace::Unmatched => {}
                     }
                 }
             }

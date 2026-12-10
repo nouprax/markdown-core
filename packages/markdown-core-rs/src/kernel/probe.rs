@@ -858,12 +858,14 @@ impl InlineProbe<'_, '_> {
 
     #[inline]
     pub fn is_mode_barren(&self, sub_mode: u8, from: usize) -> bool {
-        self.barren.is_mode_barren(self.rule, sub_mode, from)
+        self.barren
+            .is_mode_barren(self.rule, sub_mode, from, self.host_bounds.end)
     }
 
     #[inline]
     pub fn mark_mode_barren(&mut self, sub_mode: u8, from: usize) {
-        self.barren.mark_mode_barren(self.rule, sub_mode, from);
+        self.barren
+            .mark_mode_barren(self.rule, sub_mode, from, self.host_bounds.end);
     }
 
     pub fn emit_leaf(&mut self, bounds: Bounds, tag: RecTag, flag: u8, rule_or_depth: u16) {
@@ -1121,7 +1123,7 @@ impl core::fmt::Debug for ElementSpec {
 #[derive(Clone, Debug, Default)]
 pub struct BarrenCache {
     entries: std::collections::HashMap<(u16, usize), Miss>,
-    modes: std::collections::HashMap<(u16, u8), usize>,
+    modes: std::collections::HashMap<(u16, u8), (usize, usize)>,
 }
 
 impl BarrenCache {
@@ -1142,15 +1144,24 @@ impl BarrenCache {
         self.entries.insert((rule.0, offset), miss);
     }
 
-    pub fn is_mode_barren(&self, rule: RuleId, sub_mode: u8, from: usize) -> bool {
+    pub fn is_mode_barren(&self, rule: RuleId, sub_mode: u8, from: usize, until: usize) -> bool {
         self.modes
             .get(&(rule.0, sub_mode))
-            .is_some_and(|&earliest| from >= earliest)
+            .is_some_and(|&(earliest, searched_until)| {
+                from >= earliest && from <= searched_until && until <= searched_until
+            })
     }
 
-    pub fn mark_mode_barren(&mut self, rule: RuleId, sub_mode: u8, from: usize) {
-        let slot = self.modes.entry((rule.0, sub_mode)).or_insert(usize::MAX);
-        *slot = (*slot).min(from);
+    pub fn mark_mode_barren(&mut self, rule: RuleId, sub_mode: u8, from: usize, until: usize) {
+        let slot = self
+            .modes
+            .entry((rule.0, sub_mode))
+            .or_insert((usize::MAX, until));
+        if slot.1 == until {
+            slot.0 = slot.0.min(from);
+        } else {
+            *slot = (from, until);
+        }
     }
 }
 

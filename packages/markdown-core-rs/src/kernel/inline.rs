@@ -901,6 +901,7 @@ pub fn run_inline_host_with_cuts(
     (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
     barren: &mut BarrenCache,
 ) -> InlineHostOut {
+    barren.clear();
     if host.start >= host.end {
         return InlineHostOut {
             max_read_to: host.end,

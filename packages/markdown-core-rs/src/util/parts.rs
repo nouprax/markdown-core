@@ -649,7 +649,6 @@ pub fn scan_destination(
     start: usize,
     limit: usize,
     allow_vacant_raw: bool,
-    stop_at_paren: bool,
 ) -> Result<(String, usize), Miss> {
     let mut cur = store.cursor_in(Bounds::new(start, limit));
     if cur.peek() == Some(b'<') {
@@ -687,7 +686,7 @@ pub fn scan_destination(
             }
             break;
         }
-        if b <= 0x1F || b == 0x7F {
+        if matches!(b, 0x01..=0x1F | 0x7F) {
             return Err(Miss::Refused { at: pos });
         }
         if b == b'(' {
@@ -698,14 +697,10 @@ pub fn scan_destination(
             cur.step(1);
         } else if b == b')' {
             if parens == 0 {
-                if stop_at_paren {
-                    break;
-                }
-                cur.step(1);
-            } else {
-                parens -= 1;
-                cur.step(1);
+                break;
             }
+            parens -= 1;
+            cur.step(1);
         } else {
             cur.step(1);
         }
@@ -1458,7 +1453,7 @@ pub fn scan_reference_def(
 
     let (dest_pos, _, _) = skip_ws_max_one_eol(store, pos, limit, holes);
     let dest_was_bracketed = store.byte_at(dest_pos) == Some(b'<');
-    let (destination, after_dest) = scan_destination(store, dest_pos, limit, false, false)?;
+    let (destination, after_dest) = scan_destination(store, dest_pos, limit, false)?;
     let dest_bounds = Bounds::new(dest_pos, after_dest);
     let mut max_read = after_dest;
 
