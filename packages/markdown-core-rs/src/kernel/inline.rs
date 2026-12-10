@@ -2549,7 +2549,7 @@ fn finish_inline_pass_core(
                     if bounds.start < pair_open_start {
                         out.events.push(DraftEvent::Leaf {
                             bounds: Bounds::new(bounds.start, pair_open_start),
-                            tag: RecTag::LITERAL,
+                            tag: RecTag::CONTENT,
                             flag: 0,
                             rule_or_depth: rule.0,
                             text_slot: NONE_LINK,

@@ -1444,9 +1444,8 @@ fn assemble_inline_content(
                 if leaf.tag == RecTag::LITERAL
                     && matches!(
                         RuleId(leaf.rule_or_depth),
-                        RuleId::LINK_START | RuleId::IMAGE_START
+                        RuleId::LINK_START | RuleId::IMAGE_START | RuleId::SPAN_PAIR
                     )
-                    && store.byte_at(leaf.bounds.start) != Some(b'!')
                 {
                     continue;
                 }

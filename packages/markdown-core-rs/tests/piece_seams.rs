@@ -1016,6 +1016,13 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "@{<b x=\"}\">}",
         "@{`a`{k=\"}\"}}",
         "@{<https://a.b>{k=\"}\"}}",
+        "[a](!x)",
+        "![a](!x)",
+        "[!id]: /u\n\n[x][!id] ![y][!id]",
+        "![@a]",
+        "![a]{.c}",
+        "[outer ![@a]](!u)",
+        "[outer ![a]{.c}](!u)",
     ];
 
     for (idx, md) in cases.iter().enumerate() {

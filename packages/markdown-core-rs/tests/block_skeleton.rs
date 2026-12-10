@@ -343,6 +343,14 @@ fn scheduler_invariants_hold() {
         "@{<b x=\"}\">}",
         "@{`a`{k=\"}\"}}",
         "@{<https://a.b>{k=\"}\"}}",
+        // 14. Resource destinations and reference IDs starting with `!` vs retained `![` prefixes
+        "[a](!x)",
+        "![a](!x)",
+        "[!id]: /u\n\n[x][!id] ![y][!id]",
+        "![@a]",
+        "![a]{.c}",
+        "[outer ![@a]](!u)",
+        "[outer ![a]{.c}](!u)",
     ];
 
     for source in cases {
