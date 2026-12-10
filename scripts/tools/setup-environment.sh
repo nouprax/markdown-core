@@ -172,19 +172,6 @@ android_home() {
     fi
 }
 
-sdkmanager_path() {
-    sdk=$1
-    for candidate in \
-        "$sdk/cmdline-tools/latest/bin/sdkmanager" \
-        "$sdk/cmdline-tools/bin/sdkmanager" \
-        "$sdk/tools/bin/sdkmanager"; do
-        [ -x "$candidate" ] && {
-            printf '%s\n' "$candidate"
-            return 0
-        }
-    done
-    command -v sdkmanager 2>/dev/null || true
-}
 
 check_core() {
     before=$failures
@@ -383,7 +370,7 @@ install_android() {
         && [ -d "$sdk/ndk/$ANDROID_NDK_VERSION" ]; then
         return
     fi
-    manager=$(sdkmanager_path "$sdk")
+    manager=$("$root/scripts/shared/android-sdk.sh" cmdline-tool "$sdk" sdkmanager || true)
     [ -n "$manager" ] || {
         fail "sdkmanager is not available under $sdk"
         return
@@ -428,7 +415,7 @@ install_android_emulator() {
         && [ -d "$sdk/system-images/$ANDROID_PLATFORM/google_apis_ps16k/$abi" ]; then
         return
     fi
-    manager=$(sdkmanager_path "$sdk")
+    manager=$("$root/scripts/shared/android-sdk.sh" cmdline-tool "$sdk" sdkmanager || true)
     [ -n "$manager" ] || {
         fail "sdkmanager is not available"
         return

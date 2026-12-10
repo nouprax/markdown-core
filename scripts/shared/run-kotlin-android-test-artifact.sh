@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-. "$(dirname "${BASH_SOURCE[0]}")/artifact.sh"
+script_dir=$(dirname "${BASH_SOURCE[0]}")
+. "$script_dir/artifact.sh"
 artifact_dir=${1:-}
 suite=${2:-}
 page_size=${3:-}
@@ -48,7 +49,11 @@ apk="$artifact_dir/kotlin-markdown-core-androidTest.apk"
 test -f "$apk"
 
 : "${ANDROID_HOME:?ANDROID_HOME must point to the Android SDK}"
-avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+avdmanager=$("$script_dir/android-sdk.sh" cmdline-tool "$ANDROID_HOME" avdmanager || true)
+if [ -z "$avdmanager" ]; then
+    echo "avdmanager is not available under $ANDROID_HOME" >&2
+    exit 1
+fi
 emulator="$ANDROID_HOME/emulator/emulator"
 adb="$ANDROID_HOME/platform-tools/adb"
 for tool in "$avdmanager" "$emulator" "$adb"; do
@@ -123,9 +128,10 @@ if ! "$emulator" -list-avds | grep -Fxq "$avd_name"; then
     exit 1
 fi
 
+memory_mb=$("$script_dir/android-sdk.sh" emulator-memory-mb "$api")
 "$emulator" "@$avd_name" \
     -port 5554 \
-    -memory 4096 \
+    -memory "$memory_mb" \
     -accel on \
     -gpu swiftshader \
     -no-audio \
