@@ -5,7 +5,7 @@ use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, NONE_
 use crate::kernel::probe::{
     ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
-use crate::util::parts::decode_refs_str;
+use crate::util::parts::{decode_refs_str, match_autolink_kind};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::AUTOLINK,
@@ -35,70 +35,6 @@ pub const SPEC: ElementSpec = ElementSpec {
         command: None,
     },
 };
-
-fn is_valid_uri_autolink(bytes: &[u8]) -> bool {
-    let Some(colon) = bytes.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    if !(2..=32).contains(&colon) || !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..colon]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
-
-const fn is_email_atext(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-                | b'.'
-                | b'-'
-        )
-}
-
-fn is_valid_email_autolink(bytes: &[u8]) -> bool {
-    let Some(at) = bytes.iter().position(|&b| b == b'@') else {
-        return false;
-    };
-    if at == 0 || at + 1 >= bytes.len() {
-        return false;
-    }
-    if !bytes[..at].iter().all(|&b| is_email_atext(b)) {
-        return false;
-    }
-    let domain = &bytes[at + 1..];
-    for label in domain.split(|&b| b == b'.') {
-        if label.is_empty()
-            || label.len() > 63
-            || !label[0].is_ascii_alphanumeric()
-            || !label[label.len() - 1].is_ascii_alphanumeric()
-            || !label
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
-    }
-    true
-}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
@@ -134,11 +70,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         cur.step(1);
     }
 
-    let is_email = if is_valid_uri_autolink(&raw) {
-        false
-    } else if is_valid_email_autolink(&raw) {
-        true
-    } else {
+    let Some(is_email) = match_autolink_kind(&raw) else {
         return InlineOutcome::Miss(Miss::Refused { at: stop_pos + 1 });
     };
 

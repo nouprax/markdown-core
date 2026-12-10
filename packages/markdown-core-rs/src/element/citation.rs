@@ -10,6 +10,7 @@ use crate::kernel::probe::{
 use crate::text::RopeCursor;
 use crate::util::classes::{classes, LETTER, NUMBER};
 use crate::util::constant::HTML_CDATA_PREFIX;
+use crate::util::parts::{match_autolink_kind, scan_attributes, scan_html_tag_alone};
 
 pub const INLINE_SPEC: ElementSpec = ElementSpec {
     id: RuleId::CITATION_INLINE,
@@ -71,6 +72,30 @@ enum OpaqueInBrace {
     RefusedAt(usize),
 }
 
+fn extend_with_inline_attrs(probe: &InlineProbe<'_, '_>, end: usize) -> usize {
+    let store = probe.cursor.store();
+    if probe.has_feature(Feature::Attributes)
+        && end < probe.host_bounds.end
+        && store.byte_at(end) == Some(b'{')
+    {
+        if let Ok(parsed) = scan_attributes(store, end, probe.host_bounds.end, false) {
+            return parsed.end_pos;
+        }
+    }
+    end
+}
+
+fn finish_opaque_span(cur: RopeCursor<'_>, end: usize) -> OpaqueInBrace {
+    let mut check = cur;
+    while check.pos() < end {
+        if matches!(check.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            return OpaqueInBrace::RefusedAt(check.pos() + 1);
+        }
+        check.step(1);
+    }
+    OpaqueInBrace::Matched(end)
+}
+
 fn probe_opaque_code_in_brace(
     probe: &InlineProbe<'_, '_>,
     mut cur: RopeCursor<'_>,
@@ -80,6 +105,7 @@ fn probe_opaque_code_in_brace(
         return OpaqueInBrace::Unmatched;
     }
     let start = cur.pos();
+    let base = cur;
     while cur.peek() == Some(b'`') {
         cur.step(1);
     }
@@ -94,15 +120,30 @@ fn probe_opaque_code_in_brace(
     else {
         return OpaqueInBrace::Unmatched;
     };
-    let mut check = probe.cursor;
-    check.advance_to(start);
-    while check.pos() < close.end {
-        if matches!(check.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            return OpaqueInBrace::RefusedAt(check.pos() + 1);
-        }
-        check.step(1);
+    let full_end = extend_with_inline_attrs(probe, close.end);
+    finish_opaque_span(base, full_end)
+}
+
+fn probe_autolink_in_brace(probe: &InlineProbe<'_, '_>, cur: RopeCursor<'_>) -> Option<usize> {
+    let start = cur.pos();
+    let inner_start = start + 1;
+    let (stop_pos, stop_byte) = probe
+        .ahead
+        .find_autolink_stop(inner_start, probe.host_bounds.end)?;
+    if stop_byte != b'>' {
+        return None;
     }
-    OpaqueInBrace::Matched(close.end)
+    let mut raw = Vec::with_capacity(stop_pos - inner_start);
+    let mut scan_cur = cur;
+    scan_cur.advance_to(inner_start);
+    while scan_cur.pos() < stop_pos {
+        if let Some(b) = scan_cur.peek() {
+            raw.push(b);
+        }
+        scan_cur.step(1);
+    }
+    match_autolink_kind(&raw)?;
+    Some(extend_with_inline_attrs(probe, stop_pos + 1))
 }
 
 fn probe_opaque_chevron_in_brace(
@@ -116,7 +157,7 @@ fn probe_opaque_chevron_in_brace(
     let Some(second) = cur.peek_rel(1) else {
         return OpaqueInBrace::Unmatched;
     };
-    let end_opt = if second == b'?' {
+    let html_end_opt = if second == b'?' {
         probe
             .ahead
             .find_raw_close(start + 2, RAW_CLOSE_HTML_PI, probe.host_bounds.end)
@@ -172,81 +213,13 @@ fn probe_opaque_chevron_in_brace(
             _ => None,
         }
     } else {
-        // Single-line no-whitespace HTML tag or autolink `<...>`
-        let mut d = cur;
-        d.step(1);
-        let closing = d.peek() == Some(b'/');
-        if closing {
-            d.step(1);
-        }
-        if d.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
-            let mut found = None;
-            while let Some(b) = d.peek() {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<') {
-                    break;
-                }
-                d.step(1);
-                if b == b'>' {
-                    found = Some(d.pos());
-                    break;
-                }
-            }
-            // Validate either as HTML tag (`</name>` / `<name>` / `<name/>`) or URI/email autolink!
-            found.filter(|&stop| {
-                let mut v = cur;
-                v.step(1);
-                let mut raw = Vec::with_capacity(stop - start - 2);
-                while v.pos() + 1 < stop {
-                    if let Some(b) = v.peek() {
-                        raw.push(b);
-                    }
-                    v.step(1);
-                }
-                if closing {
-                    !raw.is_empty()
-                        && raw[0] == b'/'
-                        && raw.len() > 1
-                        && raw[1].is_ascii_alphabetic()
-                        && raw[2..]
-                            .iter()
-                            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                } else {
-                    let tag_slice = raw.strip_suffix(b"/").unwrap_or(&raw);
-                    let is_tag = !tag_slice.is_empty()
-                        && tag_slice[0].is_ascii_alphabetic()
-                        && tag_slice[1..]
-                            .iter()
-                            .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
-                    let is_uri = raw.iter().position(|&b| b == b':').is_some_and(|c| {
-                        (2..=32).contains(&c)
-                            && raw[0].is_ascii_alphabetic()
-                            && raw[1..c].iter().all(|b| {
-                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
-                            })
-                    });
-                    let is_mail = raw
-                        .iter()
-                        .position(|&b| b == b'@')
-                        .is_some_and(|at| at > 0 && at + 1 < raw.len());
-                    is_tag || is_uri || is_mail
-                }
-            })
-        } else {
-            None
-        }
+        scan_html_tag_alone(cur.store(), start, probe.host_bounds.end).ok()
     };
 
-    let Some(end) = end_opt else {
+    let Some(end) = html_end_opt.or_else(|| probe_autolink_in_brace(probe, cur)) else {
         return OpaqueInBrace::Unmatched;
     };
-    let mut check = cur;
-    while check.pos() < end {
-        if matches!(check.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            return OpaqueInBrace::RefusedAt(check.pos() + 1);
-        }
-        check.step(1);
-    }
-    OpaqueInBrace::Matched(end)
+    finish_opaque_span(cur, end)
 }
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {

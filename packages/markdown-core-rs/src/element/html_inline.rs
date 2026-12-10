@@ -6,8 +6,8 @@ use crate::kernel::inline::{RAW_CLOSE_HTML_CDATA, RAW_CLOSE_HTML_COMMENT, RAW_CL
 use crate::kernel::probe::{
     ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
-use crate::text::RopeCursor;
 use crate::util::constant::HTML_CDATA_PREFIX;
+use crate::util::parts::scan_html_tag_alone;
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::HTML_INLINE,
@@ -36,122 +36,6 @@ pub const SPEC: ElementSpec = ElementSpec {
         command: None,
     },
 };
-
-fn scan_inline_open_or_close_tag(mut cur: RopeCursor<'_>) -> Result<usize, Miss> {
-    let start = cur.pos();
-    if cur.peek() != Some(b'<') {
-        return Err(Miss::Refused { at: start + 1 });
-    }
-    cur.step(1);
-    let closing = cur.peek() == Some(b'/');
-    if closing {
-        cur.step(1);
-    }
-    let Some(first) = cur.peek() else {
-        return Err(Miss::Exhausted { read_to: cur.pos() });
-    };
-    if !first.is_ascii_alphabetic() {
-        return Err(Miss::Refused { at: cur.pos() + 1 });
-    }
-    cur.step(1);
-    while cur
-        .peek()
-        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        cur.step(1);
-    }
-
-    if closing {
-        while matches!(cur.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            cur.step(1);
-        }
-        return match cur.peek() {
-            None => Err(Miss::Exhausted { read_to: cur.pos() }),
-            Some(b'>') => Ok(cur.pos() + 1),
-            _ => Err(Miss::Refused { at: cur.pos() + 1 }),
-        };
-    }
-
-    loop {
-        let mut saw_ws = false;
-        while matches!(cur.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            saw_ws = true;
-            cur.step(1);
-        }
-        match cur.peek() {
-            None => return Err(Miss::Exhausted { read_to: cur.pos() }),
-            Some(b'>') => return Ok(cur.pos() + 1),
-            Some(b'/') => {
-                cur.step(1);
-                return match cur.peek() {
-                    None => Err(Miss::Exhausted { read_to: cur.pos() }),
-                    Some(b'>') => Ok(cur.pos() + 1),
-                    _ => Err(Miss::Refused { at: cur.pos() + 1 }),
-                };
-            }
-            Some(nb) if saw_ws && (nb.is_ascii_alphabetic() || matches!(nb, b'_' | b':')) => {
-                cur.step(1);
-                while cur.peek().is_some_and(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-')
-                }) {
-                    cur.step(1);
-                }
-                let saved = cur;
-                while matches!(cur.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    cur.step(1);
-                }
-                if cur.peek() == Some(b'=') {
-                    cur.step(1);
-                    while matches!(cur.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                        cur.step(1);
-                    }
-                    match cur.peek() {
-                        None => return Err(Miss::Exhausted { read_to: cur.pos() }),
-                        Some(q @ (b'"' | b'\'')) => {
-                            cur.step(1);
-                            let mut closed = false;
-                            while let Some(qb) = cur.peek() {
-                                cur.step(1);
-                                if qb == q {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                            if !closed {
-                                return Err(Miss::Exhausted { read_to: cur.pos() });
-                            }
-                        }
-                        Some(b'=' | b'<' | b'>' | b'`') => {
-                            return Err(Miss::Refused { at: cur.pos() + 1 });
-                        }
-                        Some(_) => {
-                            while let Some(ub) = cur.peek() {
-                                if matches!(
-                                    ub,
-                                    b' ' | b'\t'
-                                        | b'\r'
-                                        | b'\n'
-                                        | b'"'
-                                        | b'\''
-                                        | b'='
-                                        | b'<'
-                                        | b'>'
-                                        | b'`'
-                                ) {
-                                    break;
-                                }
-                                cur.step(1);
-                            }
-                        }
-                    }
-                } else {
-                    cur = saved;
-                }
-            }
-            _ => return Err(Miss::Refused { at: cur.pos() + 1 }),
-        }
-    }
-}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
@@ -370,7 +254,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     // 3. Open or close tag (`<tag ...>` / `</tag>`)
-    match scan_inline_open_or_close_tag(cur) {
+    match scan_html_tag_alone(cur.store(), pos, probe.host_bounds.end) {
         Ok(end) => {
             probe.emit_content(Bounds::new(pos, end), false);
             InlineOutcome::Atom {
@@ -385,6 +269,9 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                 },
             }
         }
+        Err(Miss::Refused { at }) => InlineOutcome::Miss(Miss::Refused {
+            at: (at + 1).min(probe.host_bounds.end),
+        }),
         Err(miss) => InlineOutcome::Miss(miss),
     }
 }

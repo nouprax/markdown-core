@@ -1009,6 +1009,13 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "$$$x$",
         "\\$$x$",
         "$$a\\$$$x$",
+        "@{<1}@b>}",
+        "@{<+a}@b-1.c>}",
+        "@{<a@b}>}",
+        "@{<https://a.b/c}d>}",
+        "@{<b x=\"}\">}",
+        "@{`a`{k=\"}\"}}",
+        "@{<https://a.b>{k=\"}\"}}",
     ];
 
     for (idx, md) in cases.iter().enumerate() {

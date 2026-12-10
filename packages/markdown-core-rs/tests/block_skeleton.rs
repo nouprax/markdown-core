@@ -331,6 +331,18 @@ fn scheduler_invariants_hold() {
         "$$$x$",
         "\\$$x$",
         "$$a\\$$$x$",
+        // 13. Shared autolink, HTML tag, and trailing attribute recognition inside braced citations
+        "@{<1}@b>}",
+        "@{<+a}@b-1.c>}",
+        "@{<a@b}>}",
+        "@{<a@b..c>}",
+        "@{<https://a.b/c}d>}",
+        "@{<b>}",
+        "@{<b/>}",
+        "@{</b>}",
+        "@{<b x=\"}\">}",
+        "@{`a`{k=\"}\"}}",
+        "@{<https://a.b>{k=\"}\"}}",
     ];
 
     for source in cases {

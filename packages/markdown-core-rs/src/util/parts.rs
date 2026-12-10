@@ -11,8 +11,9 @@ use crate::contract::Miss;
 use crate::text::TextStore;
 use crate::util::character_reference::decode_at;
 use crate::util::constant::{
-    HTML_BLOCK_NAMES, HTML_CDATA_PREFIX, HTML_RAW_NAMES, HTML_RAW_SIZE_MAX,
-    LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX, TAB_SIZE,
+    AUTOLINK_DOMAIN_SIZE_MAX, AUTOLINK_SCHEME_SIZE_MAX, HTML_BLOCK_NAMES, HTML_CDATA_PREFIX,
+    HTML_RAW_NAMES, HTML_RAW_SIZE_MAX, LINK_REFERENCE_SIZE_MAX, RESOURCE_DESTINATION_BALANCE_MAX,
+    TAB_SIZE,
 };
 
 /// Tab-stop-aware cursor position on a single line, tracking `0..=3` virtual
@@ -1835,5 +1836,83 @@ pub fn script_nbsp_in_nodes(nodes: &mut [Node]) {
             crate::ast::Kind::Footnote { .. } => {}
             _ => stack.extend(node.owned_mut()),
         }
+    }
+}
+
+/// Returns whether `bytes` (inside `<...>`) is a valid `CommonMark` URI autolink.
+pub fn is_valid_uri_autolink(bytes: &[u8]) -> bool {
+    let Some(colon) = bytes.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if !(2..=AUTOLINK_SCHEME_SIZE_MAX).contains(&colon) || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes[1..colon]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+const fn is_email_atext(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'/'
+                | b'='
+                | b'?'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+                | b'~'
+                | b'.'
+                | b'-'
+        )
+}
+
+/// Returns whether `bytes` (inside `<...>`) is a valid `CommonMark` email autolink.
+pub fn is_valid_email_autolink(bytes: &[u8]) -> bool {
+    let Some(at) = bytes.iter().position(|&b| b == b'@') else {
+        return false;
+    };
+    if at == 0 || at + 1 >= bytes.len() {
+        return false;
+    }
+    if !bytes[..at].iter().all(|&b| is_email_atext(b)) {
+        return false;
+    }
+    let domain = &bytes[at + 1..];
+    for label in domain.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > AUTOLINK_DOMAIN_SIZE_MAX
+            || !label[0].is_ascii_alphanumeric()
+            || !label[label.len() - 1].is_ascii_alphanumeric()
+            || !label
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classifies `bytes` (inside `<...>` after `find_autolink_stop` stops at `>`)
+/// as `Some(false)` for a URI autolink, `Some(true)` for an email autolink, or `None`.
+pub fn match_autolink_kind(bytes: &[u8]) -> Option<bool> {
+    if is_valid_uri_autolink(bytes) {
+        Some(false)
+    } else if is_valid_email_autolink(bytes) {
+        Some(true)
+    } else {
+        None
     }
 }
