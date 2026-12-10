@@ -527,6 +527,11 @@ pub struct DelimState {
 pub struct BraFlow {
     pub text_entry_and_exit: bool,
     pub has_unmatched_ket_past_popped: bool,
+    /// True when the subtree scanned a protocol/`www.` autolink candidate or `]` inside a URL
+    /// extent while `below` was non-empty (`autolink_literal.rs::turns`), requiring `below`'s
+    /// `(in_label, has_any_bra)` 2-bit state to match `recorded_bra_ctx` to skip.
+    pub depends_on_bra_ctx: bool,
+    pub recorded_bra_ctx: u8,
     pub popped_bras: u32,
 }
 
@@ -557,11 +562,13 @@ pub trait SpanOps {
     fn find_esc_close(&self, from: usize, mode: u8, entry_escaped: bool, host_end: usize) -> Option<Bounds>;
     /// Earliest unescaped raw-destination stop enforcing `RESOURCE_DESTINATION_BALANCE_MAX = 32`.
     fn find_raw_dest_stop(&self, from: usize, entry_escaped: bool, host_end: usize) -> Result<usize, Miss>;
+    /// Cross-piece GFM protocol/`www.` URL extent, `(paren_open, paren_close)` balance, and `trail` peel.
+    fn find_url_extent(&self, from: usize, stop_on_ket: bool, host_end: usize) -> UrlExtent;
     /// Stage-A resume at earliest text-dirty piece via `O(log P * log K)` prefix `(popped_bras, pushed_bras)` composition.
     fn load_bra_state(&self, host: Bounds) -> (usize, BraState);
     /// Stage-A `O(log K)` `SumTree<BraEntry>` subtree skip (`concat_bra(below, &S.pushed_bras)`, zero rebasing).
     fn step_kept_bra_subtree(&self, at: usize, host_end: usize, state: &mut BraState) -> Option<usize>;
-    /// Stage-B resume at earliest `delim_dirty` piece via `O(log P * log K)` prefix `(popped_delims, pushed_delims)` composition.
+    /// Stage-B resume at earliest Stage-B-dirty piece via `O(log P * log K)` prefix `(popped_delims, pushed_delims)` composition.
     fn load_delim_state(&self, host: Bounds, from: usize) -> DelimState;
     /// Stage-B `O(log K)` `SumTree<DelimEntry>` subtree skip (`concat_delim(below, &S.pushed_delims)`, zero deferred closers!).
     fn step_kept_delim_subtree(&self, at: usize, host_end: usize, state: &mut DelimState) -> Option<usize>;
@@ -844,16 +851,16 @@ impl Kernel<'_> {
         }
 
         // 6. FlowLeaf dispatch:
-        //    - If `is_lazy`: `prose_open = true`, `prior_peer = None` (`FoldPrior` impossible!).
-        //      Only a non-fallback `Claim` interrupts and closes `Prose` + `stack[matched_depth..]`;
-        //      otherwise the line appends lazily to `Prose` inside `stack[0..stack.len()]`.
-        //    - Else (`matched_depth == stack.len()`): `prior_peer = self.prior_peer_at(matched_depth)`,
-        //      allowing `FoldPrior` (Setext `===`/`---`, `#id#`, `{attrs}`) or `Claim`.
+        //    - Whenever `prose_open` holds (both ordinary full-depth continuation `foo\nbar` /
+        //      `> foo\n> bar` where `!is_lazy`, and lazy continuation `> foo\nbar` where `is_lazy`),
+        //      reaching the terminal `Paragraph` fallback (`self.is_prose_fallback(rule)`) appends
+        //      the line to the open `FlowKind::Prose` host instead of closing and splitting it!
+        //    - `prior_peer` is `Some` iff `!is_lazy && !pierced` (`FoldPrior` impossible on lazy lines).
         let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
         let prior_peer = (!is_lazy && !pierced).then(|| self.prior_peer_at(matched_depth)).flatten();
         match self.dispatch_flow_leaf(&mut cur, line, matched_depth, prose_open, prior_peer) {
-            FlowPick::Claim { rule, next_pos, state, flow } if is_lazy && self.is_prose_fallback(rule) => {
-                self.append_lazy_prose_line(cur.pos(), line.end);
+            FlowPick::Claim { rule, .. } if prose_open && self.is_prose_fallback(rule) => {
+                self.append_prose_line(cur.pos(), line.end);
             }
             FlowPick::Claim { next_pos, state, flow, .. } => {
                 self.close_active_leaf(cur.pos());
@@ -1277,14 +1284,24 @@ pub struct ContainerDelta {
        `<https://example.com/a\>`) use escape-insensitive `AutolinkClose`
        recording earliest `b'>' | b'<' | b' ' | 0x00..=0x1F | 0x7F` (plus email
        domain class bits).
-   - **Escape-Parity Mode Summaries (`[EscCloseStats; 2]` & `[RawDestStats; 2]`)**:
-     For modes where `\` escapes delimiters (`Formula` `$`/`$$`/`\)`,
-     `LinkTitle`, `AttrBlock`, and raw link destinations), each piece stores a
-     2-state transition indexed by `entry_escaped: bool` tracking
-     `exit_odd_backslash: bool`, seam byte fusion (`$`|`$`, `\`|`)`), and for
-     `[RawDestStats; 2]` `RESOURCE_DESTINATION_BALANCE_MAX = 32`
-     (`util/constant.rs:235`).
-3. **Two-Stage Coordinate-Free `BraStack` -> `DelimStack` Pairing (Zero Deferred Closers, Unconditional Idempotent `LinkBarrier`, and Strict `O(log B)` on `*a [` + `b* ` × `K` & `*a` × `K` + `[` + `b*` × `K`)**:
+   - **Escape-Parity & GFM URL-Extent Summaries (`[EscCloseStats; 2]`, `[RawDestStats; 2]`, & `[UrlStats; 2]`)**:
+     - For modes where `\` escapes delimiters (`Formula` `$`/`$$`/`\)`,
+       `LinkTitle`, `AttrBlock`, and raw link destinations), each piece stores a
+       2-state transition indexed by `entry_escaped: bool` tracking
+       `exit_odd_backslash: bool`, seam byte fusion (`$`|`$`, `\`|`)`), and for
+       `[RawDestStats; 2]` `RESOURCE_DESTINATION_BALANCE_MAX = 32`
+       (`util/constant.rs:235`).
+     - For GFM protocol (`http://`, `https://`, `ftp://`) and `www.` autolink
+       literals—which can span multiple `1 KiB` pieces when an unbroken URL
+       exceeds `LEAF_MAX` (`driver.rs::prose_cut` `Fine::Inert`, e.g. `3,000`-byte
+       URLs or `www.a.com/(x` || `)`)—`[UrlStats; 2]` summarizes earliest
+       whitespace / `<`, earliest unescaped `]`, `(paren_open, paren_close)`
+       balance, and trailing `autolink_delim` runs so `SpanOps::find_url_extent`
+       resolves `domain_end` and `trail` across pieces in `O(log P)` and records
+       cross-piece `read_to` / `leads` dependencies (editing `)` in Piece 1 of
+       `www.a.com/(x` || `)` or the char before `www.` in Piece 0 wakes the URL
+       atom cleanly!).
+3. **Two-Stage Coordinate-Free `BraStack` -> `DelimStack` Pairing (Zero Deferred Closers, Stage-A Protocol/`www.` Literals, Unconditional Idempotent `LinkBarrier`, and Strict `O(log B)` on `*a [` + `b* ` × `K` & `*a` × `K` + `[` + `b*` × `K`)**:
    - **Root structural insight (why unformed `[` must never enter the delimiter stack)**:
      In CommonMark §6.2–§6.3 (`resolve.rs`: `Name::Label` -> `Name::Attention` ->
      `Name::Text`), **attention delimiters (`*`, `_`, `~~`, `~`, `^`, `==`, `++`)
@@ -1296,13 +1313,25 @@ pub struct ContainerDelta {
      closers and degrading to `O(K log K)` per keystroke!). Separating `Phase::Bracket`
      and `Phase::Delimiter` into two `O(log B + |Δpieces|)` tree-transfer passes
      eliminates deferred closers completely:
-     1. **Stage A — Lexical Atoms & Bracket Pass (`BraState`, `SumTree<BraEntry>`)**:
+     1. **Stage A — Lexical Atoms (Including Protocol/`www.` Literals) & Bracket Pass (`BraState`, `SumTree<BraEntry>`)**:
         - Resumes at earliest text-dirty piece via `ahead.load_bra_state(host)`
           (`O(log P * log K)` prefix `(popped_bras, pushed_bras)` composition)
-          and skips untouched subtrees via `ahead.step_kept_bra_subtree`.
-        - Scans lexical atoms, candidate `DelimRun`s, and brackets (`[`, `![`,
-          `[^`, `^[`, `[@` ... `]`), skipping hidden `(dest "title")` / `[ref]` /
-          `{attrs}` suffixes on `PairVerdict::Paired`.
+          and skips untouched subtrees via `ahead.step_kept_bra_subtree`
+          (verifying `S.bra_flow.recorded_bra_ctx` when `depends_on_bra_ctx` is
+          set).
+        - Scans lexical atoms—**explicitly including `http://` / `https://` /
+          `ftp://` / `www.` autolink literals and `:` email-prefix claims**
+          (`autolink_literal.rs:167, 248, 348`)! Because protocol and `www.`
+          literals run in Stage A via `SpanOps::find_url_extent` (honoring
+          `!bra_state.in_label()` suppression inside open non-note `[` labels and
+          stopping at unescaped `]` whenever `bra_count > 0` inside `^[...`),
+          they consume interior `*` / `_` into the URL atom *before* Stage B
+          attention pairing (`see https://a.com/*x* y` ->
+          `Link("https://a.com/*x")` + `Text("* y")`, `www.a.com/*b* c` ->
+          `Link("http://www.a.com/*b")` + `Text("* c")`)!
+        - Scans candidate `DelimRun`s and brackets (`[`, `![`, `[^`, `^[`, `[@`
+          ... `]`), skipping hidden `(dest "title")` / `[ref]` / `{attrs}`
+          suffixes on `PairVerdict::Paired`.
         - **Unconditional idempotent `LinkBarrier` (independent of `below`)**:
           Whenever a `Link` forms, Stage A **unconditionally** pushes
           `BraEntry::LinkBarrier` onto `before_bra` (with `concat_bra` collapsing
@@ -1321,15 +1350,17 @@ pub struct ContainerDelta {
         - Replays cached `DelimRun`s + confirmed `FormedBracket` boundaries from
           the earliest Stage-B-dirty piece, skipping untouched subtrees via
           `ahead.step_kept_delim_subtree` (`O(log K)` `Arc::ptr_eq` + structural
-          match on `S.popped_delims` and
-          `!can_pair_delim_masks(below.top_open_mask, S.exposed_delim_close_mask)`).
+          match on `S.popped_delims`,
+          `!can_pair_delim_masks(below.top_open_mask, S.exposed_delim_close_mask)`,
+          **and** `!can_pair_word_masks(below.top_word_open_mask, S.exposed_word_close_mask)`).
         - `ScopeFloor` is pushed **only** at a confirmed cross-piece
-          `FormedScopeOpen` (resetting `DelimStats.top_open_mask` to `0`) and
-          popped via `split_last_scope_floor` at its `FormedScopeClose`
-          (discarding any unclosed inner `Delim`s); same-piece `FormedBracket`s
-          pair their interior `DelimRun`s on an isolated local stack, and visible
-          whitespace pushes idempotent `WordBreak` (`WordBreak * WordBreak =
-          WordBreak`) to bound `Inner::Word` (`~` / `^`).
+          `FormedScopeOpen` (resetting `DelimStats.top_open_mask` and
+          `top_word_open_mask` to `0`) and popped via `split_last_scope_floor` at
+          its `FormedScopeClose` (discarding any unclosed inner `Delim`s);
+          same-piece `FormedBracket`s pair their interior `DelimRun`s on an
+          isolated local stack, and visible whitespace pushes idempotent
+          `WordBreak` (`WordBreak * WordBreak = WordBreak`) to bound
+          `Inner::Word` (`~` / `^`).
         - Because unclosed `[` and failed `[...]` are **absent** from Stage B,
           **every `can_close` delimiter pairs or drops immediately online** above
           `top_scope_floor` in `O(log K)` with **zero** deferred closers and
@@ -1349,10 +1380,14 @@ pub struct ContainerDelta {
           - `deferred-closers-nested` (`*a ` × `K` + `[ ` + `b* ` × `K`): `[`
             unformed -> `(popped_delims, pushed_delims)` + `CrossMate` reuse skips
             untouched subtrees in **`O(log B)`** across BOF, midpoint, and EOF!
-     3. **Stage C — Per-Piece `PostText` (`autolink_literal`)**:
-        Runs on plain-text spans of changed pieces outside enclosing `Link`
-        scopes (`text.rs:194`), never consuming delimiters already paired in
-        Stage B (`*https://example.com*`).
+     3. **Stage C — Cross-Seam Email `PostText` (`autolink_literal.rs::resolve`)**:
+        Whereas protocol and `www.` URLs are Stage-A lexical atoms, **email**
+        autolink literals (`a@b.c`, `mailto:a@b.c`, `xmpp:a@b.c/x`, `\_@b.c` per
+        `autolink_literal.rs:76–83, 648`) run after Stage B over maximal
+        contiguous `{Text, Escape, CharRef}` runs outside enclosing `Link`s—expanding
+        across piece seams whenever a `{Text, Escape, CharRef}` run touches a
+        piece border (`leads` / `trails` in `autolink_literal.rs:753–780`, e.g.
+        `user` || `@example.com`) and updating every piece spanned by that run!
 
 ```rust
 // packages/markdown-core-rs/src/kernel/inline.rs (unified two-stage L2 inline engine)
@@ -1367,7 +1402,8 @@ impl Kernel<'_> {
     }
 
     pub fn run_inline_host(&mut self, host: Bounds, in_cell: bool, ahead: SpanAhead<'_>) {
-        // Stage A: lexical atoms + bracket resolution (`SumTree<BraEntry>`).
+        // Stage A: lexical atoms (including cross-piece `http://`/`https://`/`ftp://`/`www.` URLs)
+        // + bracket resolution (`SumTree<BraEntry>`).
         let (bra_start, entry_bras) = ahead.load_bra_state(host);
         self.bra_state = entry_bras;
         let mut delim_start = bra_start;
@@ -1422,7 +1458,7 @@ impl Kernel<'_> {
         delim_start = delim_start.min(self.detach_stale_cross_brackets());
 
         // Stage B: online attention pairing over confirmed `FormedBracket` scopes (`SumTree<DelimEntry>`,
-        // ZERO deferred closers!) + Stage C per-piece `PostText` outside formed `Link`s.
+        // ZERO deferred closers!) + Stage C cross-seam email `PostText` outside formed `Link`s.
         self.delim_state = ahead.load_delim_state(host, delim_start);
         let mut pos = delim_start;
         while pos < host.end {
@@ -1430,9 +1466,10 @@ impl Kernel<'_> {
                 pos = next_pos;
                 continue;
             }
-            pos = self.pair_piece_delims_and_post_text(pos, host.end);
+            pos = self.pair_piece_delims(pos, host.end);
         }
         self.detach_stale_cross_delims();
+        self.scan_post_emails(host);
     }
 }
 ```
@@ -1757,14 +1794,19 @@ pub enum RichFormatCommand {
    - Property-tests associativity `combine(combine(A, B), C) == combine(A, combine(B, C))`
      and identity laws for every piece summary (`TickRunStats`,
      `RawUnescapedClose`, `AutolinkClose`, `[EscCloseStats; 2]`,
-     `[RawDestStats; 2]`, `(popped_bras, pushed_bras)` + `BraFlow` with
-     idempotent `LinkBarrier`, `(popped_delims, pushed_delims)` + `DelimFlow`
-     with idempotent `WordBreak`, `RowCells`, `PeerTail`, `CloserMask`) across
-     split multi-byte delimiters (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`,
-     `\|)`, `\` + `>`, `#` + `://`, and odd/even trailing backslashes).
+     `[RawDestStats; 2]`, `[UrlStats; 2]`, `(popped_bras, pushed_bras)` +
+     `BraFlow` with idempotent `LinkBarrier`, `(popped_delims, pushed_delims)` +
+     `DelimFlow` with idempotent `WordBreak`, `RowCells`, `PeerTail`,
+     `CloserMask`) across split multi-byte delimiters (`--|>`, `-|->`, `?|>`,
+     `]]|>`, `%|%`, `$|$`, `\|)`, `\` + `>`, `#` + `://`, `www.a.com/(x` + `)`,
+     and odd/even trailing backslashes).
    - Forces piece cuts at **every UTF-8 char boundary** (exhaustive 2-cut and
-     3-cut sweeps on adversarial seam fixtures including `_a [*b_ c*`,
-     `_a [*b_ c*]`, `_a [*b_ c*](/url)`, `*x [a*b* c]`, `*x [a*b* c](/url)`,
+     3-cut sweeps on adversarial seam fixtures including `foo\nbar`,
+     `> foo\n> bar`, `see https://a.com/*x* y`, `see https://a.com/_x_ y`,
+     `www.a.com/*b* c`, `www.a.com/(x` || `)` with `)` edits, `3,000`-byte
+     unbroken URLs, `[https://a.com`, `^[https://a.com]`, `\_@b.c`,
+     `user` || `@example.com`, `_a [*b_ c*`, `_a [*b_ c*]`,
+     `_a [*b_ c*](/url)`, `*x [a*b* c]`, `*x [a*b* c](/url)`,
      `**x [*a**b* c*`, `xa**b** c` -> `**xa**b** c`, `Z [x` || `](u)` || `](v)`
      with BOF `[` insert/delete, `[a [b](c)] [d](e)`, `[outer [a [b](c)]](u)`,
      `#a#b`, `#https://example.com`, `#https:/` -> `#https://x`, `#a/`, `#1·2`,
