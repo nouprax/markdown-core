@@ -512,6 +512,9 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "[[a]]",
         "[[doc#head^id|label]]",
         "[@a; @b]",
+        "~[@a; @b]~",
+        "~[see @a]~",
+        "![x](a@b.cd)",
         ":name[a]{.c}",
         "#a#b",
         "#https://example.com",
@@ -1030,6 +1033,15 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "![^[[a](v)]](u)",
         "[^[[a](v)]](u)",
         "^[![a](u)]",
+        "![x](/u \"a@b.cd\")",
+        "[a@b.cd]: /u\n\n![x][a@b.cd]",
+        "![a@b.cd](u@v.wx \"p@q.rs\")",
+        "![![a@b.cd](d@e.fg) h@i.jk](l@m.no)",
+        "~[@a ;@b]~",
+        "~[@a]~",
+        "~[@a;@b]~",
+        "a^[@a; @b]^",
+        "a^[@a;@b]^",
     ];
 
     for (idx, md) in cases.iter().enumerate() {

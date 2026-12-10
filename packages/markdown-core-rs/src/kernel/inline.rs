@@ -8,9 +8,9 @@ use super::pair::{
     DELIM_MIN_TWO, DELIM_WORD_INNER, GROUP_SUPERSCRIPT,
 };
 use super::probe::{
-    BarrenCache, BraFlow, BraState, DefLookup, DelimFlow, DelimState, DraftEvent, ElemState,
-    EmailStats, InlineOutcome, InlineProbe, InlineSink, Miss, PairCheck, PairToken, PairVerdict,
-    SpanAhead, SpanOps, StackBra, StackDelim, UrlExtent,
+    BarrenCache, BraFlow, BraState, DefLookup, DelimEntry, DelimFlow, DelimState, DraftEvent,
+    ElemState, EmailStats, InlineOutcome, InlineProbe, InlineSink, Miss, PairCheck, PairToken,
+    PairVerdict, SpanAhead, SpanOps, StackBra, StackDelim, UrlExtent,
 };
 use super::seam::{delim_prefix_item_count, BraTransfer, DelimTransfer, SliceAhead};
 use super::table::PhaseTable;
@@ -2205,11 +2205,7 @@ fn finish_inline_pass_core(
                         .last()
                         .is_some_and(|s| s.is_cite_sec && s.unpaired_bra_depth == 0)
                 {
-                    if let Some((before_floor, owner, ord, _)) =
-                        split_last_scope_floor(&delim_state.entries)
-                    {
-                        delim_state.entries = push_scope_floor(&before_floor, owner, ord);
-                    }
+                    delim_state.entries = reset_top_scope_floor(&delim_state.entries);
                     if let Some(top) = active_scopes.last_mut() {
                         top.seen_sec_key = false;
                     }
@@ -2237,11 +2233,7 @@ fn finish_inline_pass_core(
                         s.is_cite_sec && s.unpaired_bra_depth == 0 && !s.seen_sec_key
                     })
                 {
-                    if let Some((before_floor, owner, ord, _)) =
-                        split_last_scope_floor(&delim_state.entries)
-                    {
-                        delim_state.entries = push_scope_floor(&before_floor, owner, ord);
-                    }
+                    delim_state.entries = reset_top_scope_floor(&delim_state.entries);
                     if let Some(top) = active_scopes.last_mut() {
                         top.seen_sec_key = true;
                     }
@@ -2709,9 +2701,7 @@ fn compute_piece_decoded_email_stats(
                 tag,
                 rule_or_depth,
                 ..
-            } if *tag == RecTag::delimiter(MarkRole::Close, MarkState::Paired)
-                && *rule_or_depth == RuleId::IMAGE_START.0 =>
-            {
+            } if is_embed_label_end(*tag, *rule_or_depth) => {
                 if let Some((_, ref mut was_opaque)) = opaque_stack
                     .iter_mut()
                     .rev()
@@ -3014,6 +3004,27 @@ fn is_opaque_email_state(state: ElemState) -> bool {
     ) || (state.rule == RuleId::CITATION_INLINE && (state.flag & 0xFF) < 5)
 }
 
+fn reset_top_scope_floor(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
+    if let Some((before_floor, owner, ord, inner_wb)) = split_last_scope_floor(tree) {
+        let reset = push_scope_floor(&before_floor, owner, ord);
+        if inner_wb {
+            push_idempotent_word_break(&reset)
+        } else {
+            reset
+        }
+    } else {
+        tree.clone()
+    }
+}
+
+fn is_embed_label_end(tag: RecTag, rule_or_depth: u16) -> bool {
+    rule_or_depth == RuleId::IMAGE_START.0
+        && matches!(
+            tag.as_delimiter(),
+            Some((MarkRole::Inner | MarkRole::Close, MarkState::Paired))
+        )
+}
+
 /// Decodes post-Stage-B `{Content, Literal/Unclosed/Unmatched Delimiter, CharEscape, CharReference}`
 /// runs outside formed `Link`s and non-prose inline atoms, computes [`EmailStats`], and wraps valid
 /// GFM email addresses in `RuleId::EMAIL_AUTOLINK` without mutating unrelated tokens.
@@ -3063,9 +3074,7 @@ fn resolve_email_autolinks(
             }
             DraftEvent::Leaf {
                 tag, rule_or_depth, ..
-            } if *tag == RecTag::delimiter(MarkRole::Close, MarkState::Paired)
-                && *rule_or_depth == RuleId::IMAGE_START.0 =>
-            {
+            } if is_embed_label_end(*tag, *rule_or_depth) => {
                 if let Some((_, ref mut was_opaque)) = opaque_stack
                     .iter_mut()
                     .rev()

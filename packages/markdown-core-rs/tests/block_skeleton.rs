@@ -359,6 +359,20 @@ fn scheduler_invariants_hold() {
         "![^[[a](v)]](u)",
         "[^[[a](v)]](u)",
         "^[![a](u)]",
+        // 16. Image destination/title/reference email opacity and nested image alt email recognition
+        "![x](a@b.cd)",
+        "![x](/u \"a@b.cd\")",
+        "[a@b.cd]: /u\n\n![x][a@b.cd]",
+        "![a@b.cd](u@v.wx \"p@q.rs\")",
+        "![![a@b.cd](d@e.fg) h@i.jk](l@m.no)",
+        // 17. Word-break preservation across citation section key and semicolon delimiter resets
+        "~[@a; @b]~",
+        "~[@a ;@b]~",
+        "~[see @a]~",
+        "~[@a]~",
+        "~[@a;@b]~",
+        "a^[@a; @b]^",
+        "a^[@a;@b]^",
     ];
 
     for source in cases {
