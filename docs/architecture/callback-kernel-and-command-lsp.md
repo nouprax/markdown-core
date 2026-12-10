@@ -462,7 +462,7 @@ impl ByteMask {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StackBra {
     pub piece_owner: OwnerId,
-    pub local_ord: u16,
+    pub local_ord: u32,
     pub rule: RuleId,
     pub token: PairToken,
 }
@@ -478,12 +478,13 @@ pub enum BraEntry {
     LinkBarrier,
 }
 
-/// Coordinate-free open attention delimiter payload (zero deferred closers!).
+/// Coordinate-free open attention delimiter payload (`rem_len: usize` preserves unrestricted
+/// marker-run lengths `>= 65,536` without truncation or saturation; zero deferred closers!).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StackDelim {
     pub piece_owner: OwnerId,
-    pub local_ord: u16,
-    pub rem_len: u16,
+    pub local_ord: u32,
+    pub rem_len: usize,
     pub token: PairToken,
 }
 
@@ -495,7 +496,7 @@ pub struct StackDelim {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DelimEntry {
     Delim(StackDelim),
-    ScopeFloor { piece_owner: OwnerId, local_ord: u16 },
+    ScopeFloor { piece_owner: OwnerId, local_ord: u32 },
     WordBreak,
 }
 
@@ -504,11 +505,11 @@ pub enum DelimEntry {
 /// into `EditDiff::tiles` in `O(log B)` whenever a cross-piece pair forms, breaks, or evicts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CrossMate {
-    pub local_ord: u16,
+    pub local_ord: u32,
     pub mate_owner: OwnerId,
-    pub mate_ord: u16,
+    pub mate_ord: u32,
     pub rule: RuleId,
-    pub used_len: u16,
+    pub used_len: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -548,9 +549,11 @@ pub struct DelimFlow {
     pub exposed_word_close_mask: u32,
 }
 
-/// Associative Stage-C seam-bounded email run summary (`autolink_literal.rs:753-780`):
-/// tracks unbroken email-character prefixes/suffixes (`[A-Za-z0-9+._-:/@]`) and `@` presence
-/// so `10,000`-line plain-text paragraphs and `50 KiB` unbroken `@`-free words run in `O(log P)`.
+/// Associative Stage-C seam-bounded email run summary (`autolink_literal.rs:724-736, 753-780`):
+/// computed over the **decoded** post-Stage-B `{Text, CharacterEscape, CharacterReference}` atom
+/// stream (so `a&#64;b.c`, `a&#x40;b.c`, and `a\@b.c` decode to `@` and set `has_at = true` while
+/// retaining whole-atom source span mappings), keeping `10,000`-line plain-text paragraphs and
+/// `50 KiB` unbroken `@`-free words in strict `O(log P)`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EmailStats {
     pub all_email_chars: bool,
@@ -688,6 +691,7 @@ pub enum InlineOutcome {
     },
     Candidate {
         next_pos: usize,
+        read_to: usize,
         token: PairToken,
     },
     Miss(Miss),
@@ -699,15 +703,15 @@ pub struct PairToken {
     pub group: u8,
     pub can_open: bool,
     pub can_close: bool,
-    pub run_len: u16,
+    pub run_len: usize,
     pub flag: u16,
 }
 
 pub enum PairVerdict {
     Paired {
         state: ElemState,
-        open_take: u16,
-        close_take: u16,
+        open_take: usize,
+        close_take: usize,
         suffix_end: Option<usize>,
     },
     Unresolved {
@@ -1346,9 +1350,14 @@ pub struct ContainerDelta {
           attention pairing (`see https://a.com/*x* y` ->
           `Link("https://a.com/*x")` + `Text("* y")`, `www.a.com/*b* c` ->
           `Link("http://www.a.com/*b")` + `Text("* c")`)!
-        - Scans candidate `DelimRun`s and brackets (`[`, `![`, `[^`, `^[`, `[@`
-          ... `]`), skipping hidden `(dest "title")` / `[ref]` / `{attrs}`
-          suffixes on `PairVerdict::Paired`.
+        - Scans candidate `DelimRun`s—reading each maximal contiguous marker run
+          across `RopeCursor` with unrestricted `usize` `PairToken::run_len` and
+          `StackDelim::rem_len` (recording right-flank `read_to` so even a
+          `65,536`-asterisk run spanning `64` pieces preserves exact repeated
+          pairing and rule-of-3 modulo arithmetic without truncation or
+          saturation!)—and brackets (`[`, `![`, `[^`, `^[`, `[@` ... `]`),
+          skipping hidden `(dest "title")` / `[ref]` / `{attrs}` suffixes on
+          `PairVerdict::Paired`.
         - **Unconditional idempotent `LinkBarrier` & exact propagation across
           `Image` / `Span` / `Citation` vs `InlineNote` (`label_end.rs:234–240,
           796–822`)**:
@@ -1405,26 +1414,29 @@ pub struct ContainerDelta {
           - `deferred-closers-nested` (`*a ` × `K` + `[ ` + `b* ` × `K`): `[`
             unformed -> `(popped_delims, pushed_delims)` + `CrossMate` reuse skips
             untouched subtrees in **`O(log B)`** across BOF, midpoint, and EOF!
-     3. **Stage C — `EmailStats`-Bounded Email `PostText` (`scan_touched_emails`, Strict `O(log B)`)**:
-        - **Never scans the whole `host` or arbitrary `{Text}` spans**: emails
-          cannot cross whitespace or non-email punctuation, and cannot form
-          without an `@` scalar (`autolink_literal.rs:753–780, 898`).
+     3. **Stage C — Decoded `EmailStats`-Bounded Email `PostText` (`scan_touched_emails`, Strict `O(log B)`)**:
+        - **Computed over decoded `{Text, Escape, CharRef}` atoms (`autolink_literal.rs:724–736, 799–814`)**:
+          Each piece's `EmailStats` (`all_email_chars`, `lead_email_len`,
+          `tail_email_len`, `lead_has_at`, `tail_has_at`, `has_at`) summarizes
+          the **decoded** post-Stage-B text stream (decoding `\x` -> `x` and
+          `&#64;` / `&#x40;` -> `@` while preserving whole-atom source span
+          boundaries, so `a&#64;b.c` and `a\@b.c` set `has_at = true` and emit
+          `mailto:a@b.c` identically to `specs/fixtures/regression.txt`!).
         - `scan_touched_emails` inspects **only** pieces touched in Stage A or B
           (plus `EmailStats.has_at` pieces whose enclosing `Link` status flipped
           when a cross-piece `Link` formed or broke, pruned via `TileTree` in
           `O(log P)` per `@`-bearing piece):
-          - Interior email-char runs of a touched piece are scanned locally only
-            when `run_has_at` is true.
+          - Interior decoded email-char runs of a touched piece are scanned
+            locally only when `run_has_at` is true.
           - Seam-touching boundary runs query `TileTree`'s associative
-            `EmailStats` (`all_email_chars`, `lead_email_len`, `tail_email_len`,
-            `lead_has_at`, `tail_has_at`, `has_at`) in **`O(log P)`** to locate
-            the enclosing unbroken email-char word `[word_start .. word_end)` and
-            expand across the seam **if and only if** `word_has_at` holds in old
-            or new state—so both a `10,000`-line plain-text paragraph
+            `EmailStats` in **`O(log P)`** to locate the enclosing unbroken
+            decoded email-char word `[word_start .. word_end)` and expand across
+            the seam **if and only if** `word_has_at` holds in old or new
+            state—so both a `10,000`-line plain-text paragraph
             (`long-paragraph-with-email`) and a `50 KiB` unbroken `@`-free word
             (`long-unbroken-word-no-at`) visit **zero** untouched neighbor pieces
-            and run in **`O(log B)`**, while `user` || `@example.com` fuses and
-            updates both seam pieces cleanly!
+            and run in **`O(log B)`**, while `user` || `@example.com` and `a` ||
+            `&#64;b.c` fuse and update spanned seam pieces cleanly!
 
 ```rust
 // packages/markdown-core-rs/src/kernel/inline.rs (unified two-stage L2 inline engine)
@@ -1838,11 +1850,12 @@ pub enum RichFormatCommand {
      `(popped_delims, pushed_delims)` + `DelimFlow` with idempotent `WordBreak`,
      `RowCells`, `PeerTail`, `CloserMask`) across split multi-byte delimiters
      (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`, `\|)`, `\` + `>`, `#` +
-     `://`, `www.a.com/(x` + `)`, `user` + `@example.com`, and odd/even
-     trailing backslashes).
+     `://`, `www.a.com/(x` + `)`, `user` + `@example.com`, `a` + `&#64;b.c`,
+     and odd/even trailing backslashes).
    - Forces piece cuts at **every UTF-8 char boundary** (exhaustive 2-cut and
      3-cut sweeps on adversarial seam fixtures including `[![a [b](c)](d)](e)`,
-     `[outer [[b](c)]{.cls}](e)`, `[x ^[a [b](c)]](e)`,
+     `[outer [[b](c)]{.cls}](e)`, `[x ^[a [b](c)]](e)`, `a&#64;b.c`,
+     `a&#x40;b.c`, `a\@b.c`, `65,536`-asterisk `***...***x***...***` runs,
      `see ` || `https://a.com x` with BOF `[` insert/delete, `foo\nbar`,
      `> foo\n> bar`, `see https://a.com/*x* y`, `see https://a.com/_x_ y`,
      `www.a.com/*b* c`, `www.a.com/(x` || `)` with `)` edits, `3,000`-byte
