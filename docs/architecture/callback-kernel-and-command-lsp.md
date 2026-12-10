@@ -81,7 +81,7 @@ algorithmic, and functional gaps** grouped into three categories.
 
 | ID | Edit Scenario | Exact Code Evidence | Complexity Defect & Gate Status |
 | --- | --- | --- | --- |
-| `G-PERF-1` | **Repeated front (BOF) or same-gap insertions** | `OrderKey(Vec<u64>)` (`session/index.rs:16–148`) starts with step `1 << 24` in one `u64` limb. After ~40–64 repeated insertions before tile 0 (BOF typing/pasting lines) or at the same cursor, `midpoint_same_len` (`index.rs:102–120`) appends a new `u64` limb onto `Vec<u64>`. `K` local line insertions grow keys to `O(K)` limbs, cloned across `DefMap` forward/reverse `BTreeMap`/`BTreeSet`s (`index.rs:341–405`). | Degrades from `O(log B)` to **`O(K log B)`** comparisons and heap `Vec<u64>` allocations under sustained local typing at BOF or one paragraph gap. |
+| `G-PERF-1` | **Repeated front (BOF) / same-gap insertions and duplicate-definition edits** | 1. `OrderKey(Vec<u64>)` (`session/index.rs:16–148`) starts at `1 << 24` in one unsigned `u64` limb; after ~24–64 repeated BOF or midpoint insertions, `OrderKey::between` (`index.rs:50–75, 106–113`) appends new `u64` limbs (`O(K)` key length after `K` local insertions).<br>2. `DefSlot` (`session/index.rs:250–254`) stores `candidates: Vec<((OrderKey, u32), Candidate)>` and `dependents: Vec<HostId>` as flat vectors, shifting and cloning `Θ(c)` entries whenever a label has `c = Θ(B)` duplicate definitions. | Degrades to **`O(K log B)`** under sustained BOF/same-gap typing and **`Θ(B)`** vector shifts/clones on duplicate-label edits. |
 | `G-PERF-2` | **Container header, attribute, list-tightness, table-alignment, and `#id#` edits** | Editing fenced code info/attributes (` ```rust ` -> ` ```ts `), callout type/attributes (`> [!NOTE]` -> `> [!TIP]`), list tight/loose blank line, table delimiter alignment (`:-` -> `-:`), or trailing `#id#` triggers `Finder::reach` -> `Finder::sweep` (`session/driver.rs:1272–1447`) across **every enclosed tile** `first..=last` to emit `Cause::Container`. When `cast.is_empty()` (`driver.rs:1432–1437`, e.g. `#id#` attachment), `sweep` invokes `Reader::around` (`O(log B)`) per tile. | **`O(B_container)` to `O(B_container log B)`** in core and **`O(B_container)`** part re-reads in `markdown-core-lsp` (`language-server.md` `G8`). Masked in `check-rust-sublinear.mjs:18, 92–95` by subtracting `PER_TILE = 1200` instructions per listed tile (`LISTED`). |
 | `G-PERF-3` | **Wide-table pipe (`\|`) edits in head, delimiter, or body rows** | 1. Head/delimiter `\|` edit changes `columns` inside `FlowState::Table { columns }` (`session/tree.rs:88`), invalidating `entry_state` on **all body rows** (`O(B_table)` full re-tokenization; untested in `CASES`).<br>2. Body row `\|` edit shifts `cells_before` baked into `own_mark` on every subsequent piece of the row (`Finder::spread`, `driver.rs:1146–1155`), widening `touched` to the row end. | **`O(B_table)`** on head/delimiter column-count edits; **`O(row_pieces)`** on body-row pipe edits (`wide-table-pipe` only tests 1,000 cells ≈ 10 tiles, hiding linear scaling inside `1.5×`). |
 | `G-PERF-4` | **Multi-line inline spans (`Hull::bond`), loose-end paragraphs (`couple`), and long URLs/titles/attributes** | 1. `bond` (`driver.rs:4168–4278`) physically merges `K` line tiles into one monolithic `TileRecord` when `<...>`, `[a](url\n...)`, or `{#id\n.cls}` crosses lines; any edit inside runs `part` (`4303–4405`), doubling `ask` (`2711–2892`), and re-bonds all `K` lines (`O(bytes_in_hull)`).<br>2. `couple` (`brackets` at `driver.rs:5117–5197`) loops `paired` up to `hosts.len() + 1` passes across `tied` paragraph lines (`O(K^2)` worst case when `K` lines hold unmatched `[`).<br>3. `LexMode::veil` (`driver.rs:2553–2706`) only covers raw code/formula/comment/HTML `> 16 KiB`; a `40 KiB` link destination, title, or `{...}` attribute span has no veil and rescans `O(span_bytes)` via doubling `scratch: Vec<u8>`. | **`O(bytes_in_hull)`**, **`O(K^2)`** worst-case bracket coupling across multi-line paragraphs with loose ends, and **`O(span_bytes)`** on long non-raw inline constructs. |
@@ -643,26 +643,43 @@ Look at what `topic.rs` did **not** touch:
 Every single bottleneck identified in `G-PERF-1..8` is solved by fixing the
 underlying data model rather than adding special-case branches:
 
-#### 2.3.1 Eliminate `OrderKey(Vec<u64>)` via `OwnerId`-Keyed `RelationIndex` (`G-PERF-1`)
+#### 2.3.1 Two-Level De-Amortized `OrderStamp` and Persistent `CandidateTree` (`G-PERF-1`)
 
-- **Root cause**: `OrderKey(Vec<u64>)` tried to encode total document order into
-  standalone heap vectors, growing to `O(K)` limbs under repeated BOF or
-  same-gap insertions.
-- **Model fix**:
-  - `TileTree` (`SumTree<PieceRecord>`) maintains an intrusive persistent
-    `OwnerDirectory` (`PersistentMap<OwnerId, TreeLoc>` or parent-linked B-tree
-    rank lookup) resolving `OwnerId -> start_byte` and `OwnerId -> tile_index` in
-    strict **`O(log B)`** with fixed 8-byte `OwnerId(u64)` keys.
-  - `RelationIndex` stores `BTreeMap<DefKey, SmallVec<[(OwnerId, u16, DefRecord); 1]>>`
-    and `dependents: BTreeMap<DefKey, BTreeSet<OwnerId>>`.
-  - When a `DefKey` has 1 candidate (99.9%+ of labels), winner selection is
-    **`O(1)`** with zero tree queries. When `c >= 2` duplicate definitions exist
-    for the same normalized label, the earliest winner is chosen by comparing
-    `(tree.owner_start_byte(owner), local_ord)` across only those `c` candidates
-    in **`O(c log B)`**.
-  - **Invariant**: Repeatedly inserting 100,000 lines at byte `0` (BOF), in the
-    middle, or at EOF uses fixed 8-byte `OwnerId(u64)` keys everywhere—**zero**
-    limb growth, **zero** `Vec<u64>` allocations.
+- **Root cause**: `OrderKey(Vec<u64>)` grew to `O(K)` limbs under repeated BOF or
+  same-gap insertions, while `DefSlot.candidates: Vec<...>` (`session/index.rs:252`)
+  shifted `Θ(c)` items linearly when `c = Θ(B)` duplicate definitions shared one
+  normalized label (and scanning all `c` candidates via `TileTree` lookups would
+  cost `Θ(B log B)` on duplicate-winner deletion).
+- **Model fix (one general algorithm, zero cardinality branches, strict worst-case `O(log B)`)**:
+  - Partition `TileTree` leaves into contiguous buckets (`BucketId(u32)`, size
+    `16..=64` pieces) backed by a persistent radix-64 vector
+    `BucketTags: PersistentRadixVec<u128>` (`O(1)` lookup in `<= 3` array loads,
+    `Send + Sync`, zero interior mutability):
+    - Each piece carries a fixed-size `OrderStamp { bucket: BucketId, local_tag: u64 }`
+      (`12` bytes, `Copy`, zero heap limbs). Within a bucket of `<= 64` pieces,
+      `local_tag` steps by `1 << 56`. When a bucket exceeds `64` pieces after
+      repeated insertions at BOF or any midpoint `(A, B)`, it splits into two
+      `32`-piece buckets (`<= 64` local entries refreshed in `O(log B)`), and
+      one new `BucketId` enters `BucketTags`.
+    - `BucketTags` maintains `u128` upper tags via Willard/Bender de-amortized
+      weight-balanced tag maintenance, advancing at most `O(log B)` `u128`
+      slots in `BucketTags` per bucket split without touching untouched
+      `CandidateTree` nodes (since candidates store `BucketId`, not raw `u128`
+      tags).
+    - Comparing any two `OrderStamp`s `(b1, l1)` and `(b2, l2)` is **strict
+      `O(1)`**: `l1.cmp(&l2)` when `b1 == b2`, else
+      `bucket_tags.get(b1).cmp(&bucket_tags.get(b2))`.
+  - In `RelationIndex`, every `DefSlot` stores `candidates` as an order-aware
+    persistent balanced B-tree `CandidateTree` ordered by `(OrderStamp, local_ord: u16)`
+    (using `BucketTags` for `O(1)` node comparisons) with its leftmost leaf
+    cached as `winner` at the subtree root, and stores `dependents` as a
+    persistent balanced B-tree over `OwnerId`:
+    - Inserting or removing any candidate—including deleting or replacing the
+      winning definition among `c = Θ(B)` duplicate `[dup]:` definitions—runs
+      one uniform persistent B-tree update in **strict worst-case `O(log c) <= O(log B)`**
+      with **zero** single-candidate special-case branches.
+    - Reading the winning definition is **`O(1)`** from the `CandidateTree` root
+      summary for every cardinality `c >= 1`.
 
 #### 2.3.2 Separate `ContainerDelta` from `TileDelta` (`G-PERF-2` & `G8` Closed, `LISTED` Deleted)
 
@@ -734,20 +751,46 @@ pub struct ContainerDelta {
    piece `q > p` shifts implicitly in `TileTree` in `O(log P)` without touching
    suffix pieces!
 
-#### 2.3.4 Uniform Multi-Piece `LexState` Transducer & `O(d + log K)` Tree Pairing (`G-PERF-4`)
+#### 2.3.4 Parameterized Multi-Piece Span Summaries, Two-View Veiling, & `O(d + log K)` Tree Pairing (`G-PERF-4`)
 
 1. **Delete physical `Hull::bond` and `TileRecord::alone`**: Every piece in
    `TileTree` remains `512..=2048` bytes regardless of whether an inline
    construct spans 2 lines or 50,000 bytes.
-2. **Generalize `LexState` across all multi-piece inline continuations**:
-   Extend the finite `LexState` state set from `{Text, Code(n), Formula(form),
-   Comment, Html(kind)}` to include `{LinkDest(parens_depth, angle),
-   LinkTitle(quote), AttrBlock, AutolinkAngle}`. Each piece summarizes a small
-   finite-state transition table `LexTransducer: [LexExit; LEX_STATES]` in
-   `TileStats` (composing via function composition `(f ∘ g)[s] = g[f[s]]` in
-   `O(|LEX_STATES|)` = `O(1)` per B-tree internal node!). Opening or closing any
-   construct—even around a 100 KiB URL or attribute block—updates `TileTree`
-   internal summaries in `O(log B)` without re-scanning interior pieces.
+2. **Parameterized closer-location monoids + two-view interior veiling (zero delimiter-length truncation)**:
+   Because CommonMark §6.1 backtick code spans accept an **unrestricted** run
+   length `n: usize` (`raw_text::sequence_open`) and raw link destinations count
+   balanced unescaped parentheses up to `LINK_DESTINATION_BALANCE_MAX = 32`
+   (`parts/destination.rs`), multi-piece inline continuations cannot be flattened
+   into a naive fixed `[LexExit; K]` state array without truncating valid syntax.
+   Instead, `TileStats` combines three `O(1)`-composable associative summaries
+   with the two-view `(normal_view, veiled_view)` projection:
+   - **Unrestricted backtick runs (`Code { len: usize }`)**:
+     - Boundary run fusion `(lead_ticks: u32, tail_ticks: u32, all_ticks: bool)`
+       composes maximal backtick runs that straddle piece cuts in `O(1)`.
+     - Exact bitmap `ticks_1_to_64: u64` in `TileStats` (`O(1)` bitwise OR)
+       locates the first maximal backtick run of exact length `n <= 64` via
+       `TileTree::run_ahead` in `O(log B)`.
+     - Sparse order-indexed `LargeTickIndex` (`PersistentBTree<usize, OrderSet>`
+       using §2.3.1's `OrderStamp` for maximal runs with `n > 64`, of which at
+       most `N / 65` can exist in `N` bytes) locates the first exact-length
+       `n > 64` closing run via `O(log B)` successor search—preserving exact
+       CommonMark behavior for arbitrary `usize` backtick lengths while keeping
+       `TileStats::combine` strictly `O(1)`.
+   - **Parenthesis-balanced destinations & fixed-closer spans (`LinkDest`,
+     `LinkTitle`, `AttrBlock`, `AutolinkAngle`, `Formula`, `Comment`, `Html`)**:
+     - `RawDestScan` summarizes `(first_stop_rel: Option<u32>, paren_balance: Balance, max_open_excess: u32)`
+       over unescaped `(`, `)`, space, and ASCII control in `O(1)` (`Balance::combine`,
+       enforcing `LINK_DESTINATION_BALANCE_MAX = 32`).
+     - `StopByteMask: u32` summarizes unescaped closing and rejecting markers
+       (`>`, `"`, `'`, `)`, `}`, `\n`, `$`, `$$`, `\)`, `%%`, `-->`, `?>`, `]]>`)
+       to locate the closing or rejecting piece via `TileTree::run_ahead` in
+       `O(log B)`.
+   - **Two-view interior projection**: Once the opening piece `p` and closing
+     piece `q` of any multi-piece inline span are paired in `O(log B)`, every
+     strictly interior piece `(p + 1 .. q - 1)` is never re-tokenized when the
+     opener or closer edits; root-to-leaf readers select its pre-summarized
+     `veiled_view` (raw literal content, or string-escape-aware content for
+     destinations/titles) in `O(1)` per skipped subtree.
 3. **Tree-guided `O(d + log K)` delimiter/bracket pairing**: Replace the
    `O(K^2)` `brackets` loop over all `hosts` in a `K`-line paragraph with a
    monoid stack reduction (`BracketBalance` + `DelimiterSummary` in `TileStats`)
@@ -1002,7 +1045,7 @@ batch AST discarded unfinished tokens, our single-tape incremental `Snapshot`
 | LSP 3.17 Capability | Backing `Snapshot` / `DocState` Mechanism | Asymptotic Complexity |
 | --- | --- | --- |
 | `didOpen` / `didChange` | `Session::open` / `Session::submit_edits` + `DocState::apply(&diff)` + `publishDiagnostics` + `publishRichFormatting` | `O(log N + touched_pieces)` per edit |
-| `semanticTokens/{full, full/delta, range}` | Per-piece relative token cache stored in `DocState` + `SumTree` token-count monoid (`u32 * 5` count per piece); `full/delta` diffs **only** tiles in `EditDiff::tiles`! Standard LSP `SemanticTokenTypes` legend with rich `SemanticTokenModifiers`. | `full/delta`: **`O(changed_pieces + log B)`** (eliminates `O(T log N)` whole-doc re-encode!); `range`: `O(log B + range)` |
+| `semanticTokens/{full, full/delta, range}` | Order-aware persistent `SumTree<PieceTokenSlice>` in `DocState`: each non-empty piece stores `head_token` (piece-relative offset/len/type/modifiers), `tail_token_rel` (piece-relative offset of its last emitted token), and `interior_u32s: Arc<[u32]>` (tokens `1..m` encoded strictly relative to the preceding token *within the same piece*, invariant under external edits!), with subtree summary `{ emitted_u32s, non_empty_pieces }`. On `full/delta`, for each dirty interval (including edits or deletions in **tokenless** pieces!), `DocState` locates via `non_empty_pieces > 0` in `O(log B)` both the preceding non-empty piece `P_pred` and the **first untouched successor non-empty piece `P_succ`**, recomputing touched pieces plus **`P_succ`'s 5-`u32` seam header `[deltaLine, deltaStartChar, ...]`** relative to the new end token before `P_succ` while reusing `P_succ.interior_u32s` untouched. Standard LSP `SemanticTokenTypes` legend with rich `SemanticTokenModifiers`. | `full/delta`: **`O((1 + |intervals|) log N + changed_pieces)`** (exact across successor seams & tokenless-piece edits; eliminates `O(T log N)` whole-doc re-encode!); `range`: `O(log B + range)` |
 | `textDocument/completion` & `resolve` | `Snapshot::context_at` + `Snapshot::spell_slot` + `DocState` declaration index + host-fed workspace/bibliography index | `O(log B + piece + candidates)` |
 | `definition`, `declaration`, `references` | `Snapshot::resolve_dest` + `DocState` symbol tables across **all 7 linkable namespaces**: `[ref]`, `[^footnote]`, `#heading-anchor` / `{#id}`, `#block-id#`, `[[CrossLink#Heading^block]]`, `[@cite]` / `(@specimen)`, `#topic` | `definition`: `O(log B + piece)`; `references`: `O(U log B)` |
 | `prepareRename` & `rename` | Resolves symbol under cursor across all 7 namespaces, validates new name via `ElementSpec::spell` across every usage site (preserving case-folding / reference normalization), returns atomic `WorkspaceEdit` | `O(U log B)` |
@@ -1061,8 +1104,8 @@ module and enforces every invariant mechanically in CI:
 | `src/state.rs` (`state::Name` mutual construct steps) & `src/choice.rs` hardcoded index maps | `DialectProfile::phase_table` (`PhaseTable` compiled from `ElementSpec` DAG). |
 | `src/tokenizer.rs` (65+ syntax-specific fields) & `src/event.rs` (~235 untyped `Event` tags) | Stateless `RopeCursor` + `Kernel` + 16-byte `TapeRec` + element-private `ElemState`. |
 | `src/to_ast.rs` dual compilers (`Compiler` `L80–2780` + `compile_tile_items` `L2783–3928`) | `ElementSpec::semantic.lower` over `TapeRec` (`session/drive.rs`). |
-| `TileRecord::{block_events, rel_items, alone}` & `InlineData::sub_events` & `Hull::bond` | Single `PieceRecord { tape: Arc<[TapeRec]>, aux: Arc<TapeAux>, ... }` + `LexTransducer` monoid. |
-| `OrderKey(Vec<u64>)` (`session/index.rs:16–148`) | Fixed 8-byte `OwnerId(u64)` + `TileTree` `O(log B)` owner-offset lookup. |
+| `TileRecord::{block_events, rel_items, alone}` & `InlineData::sub_events` & `Hull::bond` | Single `PieceRecord { tape: Arc<[TapeRec]>, aux: Arc<TapeAux>, ... }` + parameterized closer monoids (`ticks_1_to_64`, `LargeTickIndex`, `RawDestScan`, `StopByteMask`) & two-view veiling. |
+| `OrderKey(Vec<u64>)` & flat `DefSlot::{candidates, dependents}: Vec<...>` (`session/index.rs:16–148, 250–254`) | Fixed 12-byte `OrderStamp { bucket: BucketId, local_tag: u64 }` + de-amortized `BucketTags` + persistent balanced `CandidateTree` (`O(log B)` worst-case, zero cardinality branches). |
 | `Finder::sweep` (`O(B_container)`), `PER_TILE = 1200` / `LISTED` in `check-rust-sublinear.mjs`, and `G8` exception in `markdown-core-lsp/tests/locality.rs` | `EditDiff::containers: Vec<ContainerDelta>` (`O(changed_containers)`). |
 | Manual share stitchers in `markdown-core-lsp` (`facts::whole`, token-probing, `features::joins`, `features::label_at`) | `Snapshot::tile_read_in` (`TilePart` with core-computed `WholeConstruct` bounds). |
 
@@ -1082,15 +1125,21 @@ module and enforces every invariant mechanically in CI:
    - `LISTED` and `PER_TILE` are removed (`WIDE_RATIO_MAX = 1.5` at `10×` size
      for **every** shape without instruction subtraction).
    - New mandatory shapes added at `"start"`, `"middle"`, and `"end"`:
-     - `repeated-bof-insert` (256 sequential insertions at byte `0` proving
-       zero `OrderKey` degradation);
+     - `repeated-bof-insert` and `repeated-midpoint-insert` (256 sequential
+       insertions at byte `0` and at one interior midpoint `(A, B)`, proving
+       zero `OrderStamp` degradation);
+     - `duplicate-def-winner-edit` (`N` duplicate `[dup]: /url_i` definitions,
+       deleting, inserting, and modifying the winning definition with `0` and
+       `1` dependent references, proving strict `O(log B)` `CandidateTree`
+       updates with zero cardinality fast-path reliance);
      - `fenced-info-edit` (editing ` ```rust ` -> ` ```ts ` on a `10,000`-line
        fenced block);
      - `callout-header-edit` and `trailing-anchor-attach` (`#id#` on a
        `10,000`-line list/callout);
      - `wide-table-head-pipe` and `wide-table-body-pipe` at `40,000` cells;
-     - `long-dest-line` and `long-attr-line` (`40,000`-byte link URL and
-       attribute block);
+     - `long-dest-line`, `long-attr-line`, and `long-wide-backtick-code`
+       (`40,000`-byte link URL, attribute block, and `> 64`-backtick inline code
+       span opener/closer edits);
      - `loose-end-paragraph` (`10,000`-line paragraph with unmatched `[` / `*`
        lines);
      - `eof-append-under-unclosed` (appending at EOF after unclosed `> %%` and
