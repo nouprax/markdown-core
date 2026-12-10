@@ -279,6 +279,24 @@ fn scheduler_invariants_hold() {
         "- <pre>\n  ",
         "  $$\n  ",
         "> $$\n>",
+        // 6. Grouped-block list looseness (`DefinitionList`, nested `List`, `CODE_INDENTED`)
+        "- term\n\n  : x\n",
+        "- term\n  : x\n\n  : z\n",
+        "- term1\n  : x\n\n  term2\n  : z\n",
+        "- term\n  : x\n\n  para\n",
+        "- term\n  : x\n\n- item2\n",
+        "- * a\n\n  + b\n",
+        "-     code\n\n  para\n",
+        "-     code\n\n- item2\n",
+        "-     code\n- item2\n",
+        "- [^1]: note\n\n  para\n",
+        "- [^1]: note\n\n- item2\n",
+        // 7. Inline code spans immediately following escaped backticks vs unescaped runs
+        "\\``x`",
+        "\\``*x*`",
+        "\\\\``*x*`",
+        "```\\``x`",
+        "```\\\\``x`",
     ];
 
     for source in cases {
@@ -287,5 +305,39 @@ fn scheduler_invariants_hold() {
         let out = parse_with_kernel(source, &table);
         let actual = markdown_core::dump::dump(&out.root, source);
         assert_eq!(actual, expected, "mismatch on invariant source: {source:?}");
+    }
+
+    // CommonMark §5.3: a blank line between items of a nested sublist makes
+    // only the nested sublist loose; the outer list item directly contains
+    // a single `List` block, so the outer list remains tight.
+    for source in ["- * a\n\n  * b\n", "- * a\n\n  * b\n- c\n"] {
+        let out = parse_with_kernel(source, &table);
+        let markdown_core::ast::Kind::Document { ref content, .. } = out.root.kind else {
+            panic!("expected Document root for {source:?}");
+        };
+        let markdown_core::ast::Kind::List {
+            tight: outer_tight,
+            ref items,
+            ..
+        } = content[0].kind
+        else {
+            panic!("expected outer List for {source:?}");
+        };
+        assert!(outer_tight, "outer list must remain tight for {source:?}");
+        let markdown_core::ast::Kind::ListItem {
+            content: ref item_blocks,
+            ..
+        } = items[0].kind
+        else {
+            panic!("expected outer ListItem for {source:?}");
+        };
+        assert_eq!(item_blocks.len(), 1);
+        let markdown_core::ast::Kind::List {
+            tight: inner_tight, ..
+        } = item_blocks[0].kind
+        else {
+            panic!("expected inner List for {source:?}");
+        };
+        assert!(!inner_tight, "inner list must be loose for {source:?}");
     }
 }

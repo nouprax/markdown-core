@@ -391,11 +391,14 @@ impl TapeWalker {
         }
 
         let _ = root_leaves;
-        let (metadata, content) =
+        let seq =
             assemble_block_sequence(store, &holes, doc_len, doc_len, &mut root_children, None);
         let doc_span_end = strip_line_end(store, Bounds::new(0, doc_len));
         let root = Node::new(
-            Kind::Document { metadata, content },
+            Kind::Document {
+                metadata: seq.metadata,
+                content: seq.content,
+            },
             Bounds::new(0, doc_span_end),
         );
         (root, tokens)
@@ -1918,6 +1921,18 @@ fn finish_block_frame(
                 raw_bounds.end
             }
             .max(first_code_start);
+            let code_no_eol = (state.word_b as usize)
+                .max(raw_bounds.start)
+                .min(raw_bounds.end);
+            let code_line_end = store.next_line_end(code_no_eol).min(doc_len);
+            let code_tail_blank = if code_line_end < doc_len && raw_bounds.end >= code_line_end {
+                Some(strip_line_end(
+                    store,
+                    Bounds::new(code_line_end, raw_bounds.end),
+                ))
+            } else {
+                None
+            };
             let span = leaf_span(first_code_start, code_end, holes);
             let node = Node::new(
                 Kind::CodeBlock {
@@ -1929,7 +1944,10 @@ fn finish_block_frame(
                 },
                 span,
             );
-            simple_built_node(rule, state, raw_bounds, node)
+            let mut built = simple_built_node(rule, state, raw_bounds, node);
+            built.item_has_tail_blank = code_tail_blank.is_some();
+            built.tail_blank_end = code_tail_blank;
+            built
         }
         RuleId::RAW_FLOW => {
             let closed = (state.flag & 1) != 0;
@@ -2101,7 +2119,7 @@ fn finish_block_frame(
                 }
             }
             let closed = (state.flag & 1) != 0;
-            let (_, content) = assemble_block_sequence(
+            let seq = assemble_block_sequence(
                 store,
                 holes,
                 doc_len,
@@ -2109,6 +2127,7 @@ fn finish_block_frame(
                 &mut body_children,
                 None,
             );
+            let content = seq.content;
             let end_pos = if closed {
                 raw_bounds.end
             } else {
@@ -2153,7 +2172,7 @@ fn finish_block_frame(
                     body_children.push(c);
                 }
             }
-            let (_, content) = assemble_block_sequence(
+            let seq = assemble_block_sequence(
                 store,
                 holes,
                 doc_len,
@@ -2161,6 +2180,7 @@ fn finish_block_frame(
                 &mut body_children,
                 None,
             );
+            let content = seq.content;
             let mut quote_end = raw_bounds.end;
             if quote_end > lead_start && quote_end == doc_len {
                 if quote_end >= 2
@@ -2205,14 +2225,7 @@ fn finish_block_frame(
             let label = (state.aux != NONE_LINK)
                 .then(|| aux.texts.get(state.aux as usize).map(ToString::to_string))
                 .flatten();
-            let last_blank_no_eol = frame.children.last().and_then(|c| {
-                if c.rule == RuleId::BLANK_LINE {
-                    Some(strip_line_end(store, c.raw_bounds))
-                } else {
-                    c.tail_blank_end
-                }
-            });
-            let (_, content) = assemble_block_sequence(
+            let seq = assemble_block_sequence(
                 store,
                 holes,
                 doc_len,
@@ -2220,6 +2233,8 @@ fn finish_block_frame(
                 &mut frame.children,
                 None,
             );
+            let content = seq.content;
+            let last_blank_no_eol = seq.tail_blank_end;
             let base_end = match (content.last(), last_blank_no_eol) {
                 (_, Some(bno)) => bno,
                 (Some(last_n), None) => last_n.span.end,
@@ -2231,7 +2246,6 @@ fn finish_block_frame(
                 Bounds::new(lead_start, fn_end.max(lead_start)),
             );
             let mut built = simple_built_node(rule, state, raw_bounds, node);
-            built.item_has_tail_blank = last_blank_no_eol.is_some();
             built.tail_blank_end = last_blank_no_eol;
             built
         }
@@ -2253,36 +2267,8 @@ fn finish_block_frame(
                 }
             }
 
-            let mut seen_blank_after_open = false;
-            let mut inner_loose = false;
-            for c in &body_children {
-                if c.rule == RuleId::BLANK_LINE {
-                    if c.raw_bounds.start >= open_line_end {
-                        seen_blank_after_open = true;
-                    }
-                } else {
-                    if seen_blank_after_open {
-                        inner_loose = true;
-                    }
-                    if c.item_has_tail_blank {
-                        seen_blank_after_open = true;
-                    }
-                }
-            }
-            let tail_blank = body_children.last().is_some_and(|c| {
-                (c.rule == RuleId::BLANK_LINE && c.raw_bounds.start >= open_line_end)
-                    || c.item_has_tail_blank
-            });
-            let last_blank_no_eol = body_children
-                .iter()
-                .rev()
-                .take_while(|c| c.rule == RuleId::BLANK_LINE)
-                .next()
-                .map(|c| strip_line_end(store, c.raw_bounds))
-                .or_else(|| body_children.last().and_then(|c| c.tail_blank_end));
-
             let mut item_anchor: Option<String> = None;
-            let (_, content) = assemble_block_sequence(
+            let seq = assemble_block_sequence(
                 store,
                 holes,
                 doc_len,
@@ -2290,6 +2276,10 @@ fn finish_block_frame(
                 &mut body_children,
                 Some((open_line_end, &mut item_anchor)),
             );
+            let content = seq.content;
+            let inner_loose = seq.has_inner_loose;
+            let tail_blank = seq.has_tail_blank;
+            let last_blank_no_eol = seq.tail_blank_end;
 
             let item_end = if content.is_empty() {
                 strip_line_end(
@@ -2375,7 +2365,7 @@ fn finish_block_frame(
             } else {
                 colon_at
             };
-            let (_, content) = assemble_block_sequence(
+            let seq = assemble_block_sequence(
                 store,
                 holes,
                 doc_len,
@@ -2383,6 +2373,7 @@ fn finish_block_frame(
                 &mut frame.children,
                 None,
             );
+            let content = seq.content;
             let body_end = content
                 .last()
                 .map_or(after_colon_ws, |n| n.span.end.max(after_colon_ws));
@@ -2571,6 +2562,14 @@ fn build_html_flow_literal(
     literal
 }
 
+struct BlockSeqOut {
+    metadata: Option<Box<Node>>,
+    content: Vec<Node>,
+    has_inner_loose: bool,
+    has_tail_blank: bool,
+    tail_blank_end: Option<usize>,
+}
+
 #[allow(clippy::too_many_lines)]
 fn assemble_block_sequence(
     store: &TextStore,
@@ -2579,11 +2578,16 @@ fn assemble_block_sequence(
     seq_limit: usize,
     children: &mut [BuiltChild],
     mut item_first_line_hook: Option<(usize, &mut Option<String>)>,
-) -> (Option<Box<Node>>, Vec<Node>) {
+) -> BlockSeqOut {
+    let item_open_line_end = item_first_line_hook.as_ref().map_or(0, |(ole, _)| *ole);
     let mut metadata: Option<Box<Node>> = None;
     let mut out: Vec<Node> = Vec::new();
     let mut out_had_tail_blank = false;
     let mut can_extend_blank_tail = false;
+    let mut seen_blank_after_open = false;
+    let mut inner_loose = false;
+    let mut tail_blank = false;
+    let mut last_blank_no_eol: Option<usize> = None;
     let mut idx = 0usize;
     let mut saw_first_non_blank = false;
 
@@ -2605,6 +2609,11 @@ fn assemble_block_sequence(
                     }
                 }
             }
+            if children[idx].raw_bounds.start >= item_open_line_end {
+                seen_blank_after_open = true;
+                tail_blank = true;
+            }
+            last_blank_no_eol = Some(blank_no_eol);
             out_had_tail_blank = true;
             idx += 1;
             continue;
@@ -2614,6 +2623,8 @@ fn assemble_block_sequence(
             if let Some(node) = children[idx].node.take() {
                 metadata = Some(Box::new(node));
             }
+            tail_blank = false;
+            last_blank_no_eol = None;
             out_had_tail_blank = false;
             can_extend_blank_tail = false;
             idx += 1;
@@ -2621,6 +2632,9 @@ fn assemble_block_sequence(
         }
 
         if cur_rule == RuleId::BLOCK_IDENTIFIER {
+            if seen_blank_after_open {
+                inner_loose = true;
+            }
             let (tok_bounds, id_val) = children[idx]
                 .block_id
                 .take()
@@ -2637,6 +2651,8 @@ fn assemble_block_sequence(
                             },
                             leaf_span(tok_bounds.start, line_raw_end, holes),
                         ));
+                        tail_blank = false;
+                        last_blank_no_eol = None;
                         out_had_tail_blank = false;
                         can_extend_blank_tail = true;
                         idx += 1;
@@ -2669,6 +2685,8 @@ fn assemble_block_sequence(
                 ));
                 can_extend_blank_tail = true;
             }
+            tail_blank = false;
+            last_blank_no_eol = None;
             out_had_tail_blank = false;
             idx += 1;
             continue;
@@ -2690,6 +2708,9 @@ fn assemble_block_sequence(
                 {
                     **item_anc = Some(id_val);
                     if let Some(mut p_node) = children[idx].node.take() {
+                        if seen_blank_after_open {
+                            inner_loose = true;
+                        }
                         if p_node.anchor.is_none() {
                             if let Kind::Paragraph { ref mut content } = p_node.kind {
                                 content.clear();
@@ -2697,6 +2718,12 @@ fn assemble_block_sequence(
                         }
                         p_node.anchor = None;
                         out.push(p_node);
+                        let end_has_blank = children[idx].item_has_tail_blank;
+                        if end_has_blank {
+                            seen_blank_after_open = true;
+                        }
+                        tail_blank = end_has_blank;
+                        last_blank_no_eol = children[idx].tail_blank_end;
                         out_had_tail_blank = false;
                         can_extend_blank_tail = true;
                         idx += 1;
@@ -2802,12 +2829,17 @@ fn assemble_block_sequence(
             }
 
             if !definitions.is_empty() {
+                if seen_blank_after_open {
+                    inner_loose = true;
+                }
                 let dl_start = definitions.first().map_or(0, Node::start);
                 let dl_end = definitions.last().map_or(dl_start, Node::end);
                 out.push(Node::new(
                     Kind::DefinitionList { definitions },
                     Bounds::new(dl_start, dl_end.max(dl_start)),
                 ));
+                tail_blank = false;
+                last_blank_no_eol = children[scan - 1].tail_blank_end;
                 out_had_tail_blank = false;
                 can_extend_blank_tail = true;
                 idx = scan;
@@ -2816,6 +2848,9 @@ fn assemble_block_sequence(
         }
 
         if cur_rule == RuleId::LIST_ITEM {
+            if seen_blank_after_open {
+                inner_loose = true;
+            }
             let marker = (children[idx].state.flag >> 8) as u8;
             let first_state = children[idx].state;
             let mut items: Vec<Node> = Vec::new();
@@ -2917,21 +2952,42 @@ fn assemble_block_sequence(
                 },
                 Bounds::new(list_start, list_end.max(list_start)),
             ));
+            let end_has_blank = children[scan - 1].item_has_tail_blank;
+            if end_has_blank {
+                seen_blank_after_open = true;
+            }
+            tail_blank = end_has_blank;
+            last_blank_no_eol = children[scan - 1].tail_blank_end;
             out_had_tail_blank = false;
             can_extend_blank_tail = true;
             idx = scan;
             continue;
         }
 
+        if seen_blank_after_open {
+            inner_loose = true;
+        }
         if let Some(node) = children[idx].node.take() {
             out.push(node);
             can_extend_blank_tail = true;
         }
+        let end_has_blank = children[idx].item_has_tail_blank;
+        if end_has_blank {
+            seen_blank_after_open = true;
+        }
+        tail_blank = end_has_blank;
+        last_blank_no_eol = children[idx].tail_blank_end;
         out_had_tail_blank = false;
         idx += 1;
     }
 
-    (metadata, out)
+    BlockSeqOut {
+        metadata,
+        content: out,
+        has_inner_loose: inner_loose,
+        has_tail_blank: tail_blank,
+        tail_blank_end: last_blank_no_eol,
+    }
 }
 
 fn blank_line_before(store: &TextStore, at: usize) -> bool {

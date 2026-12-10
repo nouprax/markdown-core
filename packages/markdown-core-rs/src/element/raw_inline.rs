@@ -48,8 +48,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
     // An unclosed backtick run is literal as a whole (`CommonMark` §6.1): a suffix of
-    // an already-rejected backtick run cannot open a narrower code span.
-    if pos > probe.host_bounds.start && cur.store().byte_at(pos - 1) == Some(b'`') {
+    // an already-rejected backtick run cannot open a narrower code span, unless the
+    // preceding backtick was consumed by a character escape (`\``).
+    if pos > probe.host_bounds.start
+        && cur.store().byte_at(pos - 1) == Some(b'`')
+        && probe.prev_atom != Some(RuleId::CHAR_ESCAPE)
+    {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
         });

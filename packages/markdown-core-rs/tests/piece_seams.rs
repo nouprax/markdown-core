@@ -957,6 +957,15 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "- ```\n  ",
         "> <pre>\n>",
         "[ref]: /u\n\n[outer [@a [ref]]](v) [@a [ref]] [@a [p. 4]] [@a; [@b]]",
+        "\\``x`",
+        "\\``*x*`",
+        "\\\\``*x*`",
+        "```\\``x`",
+        "- term\n\n  : x\n",
+        "- term\n  : x\n\n  para\n",
+        "- * a\n\n  + b\n",
+        "-     code\n\n  para\n",
+        "- [^1]: note\n\n  para\n",
     ];
 
     for (idx, md) in cases.iter().enumerate() {
@@ -965,6 +974,20 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         let ref_dump = markdown_core::dump::dump(&markdown_core::parse(md), md);
         assert_eq!(unsplit_dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
 
+        let borders: Vec<usize> = md
+            .char_indices()
+            .map(|(i, _)| i)
+            .filter(|&i| i > 0 && i < md.len())
+            .collect();
+        for &cut in &borders {
+            let cuts = [0usize, cut, md.len()];
+            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+        }
+    }
+
+    for md in ["- * a\n\n  * b\n", "- * a\n\n  * b\n- c\n"] {
+        let unsplit = parse_with_kernel(md, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
         let borders: Vec<usize> = md
             .char_indices()
             .map(|(i, _)| i)
