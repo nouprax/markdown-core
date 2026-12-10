@@ -120,25 +120,26 @@ algorithmic, and functional gaps** grouped into three categories.
 > (zero word segments containing `g`, `j`, or `y` outside the `STANDARD` and
 > `OUTSIDE` allowlists) and `packages/markdown-core-rs/tests/modules.rs` (zero
 > interior mutability, strictly acyclic downward module imports, UTF-16/UTF-32
-> arithmetic isolated to `session::text`).
+> arithmetic isolated to `crate::text`).
 
 ### 2.1 Eight-Tier Acyclic Single-Writer Ownership DAG
 
-To guarantee **zero dependency cycles** (`Axiom 4`), shared leaf vocabulary
-types sit at `L0` (`contract` + `ast`) and the callback descriptor types
-(`ElementSpec`, `BlockProbe`, `InlineProbe`, `PhaseTable`) sit in `L2`
-(`kernel`), while `L3` (`element::*`) depends downward on `L0..L2` and `L4`
-(`session::profile`) compiles `element::ALL` into `PhaseTable` before handing
-`&PhaseTable` to `kernel::run`:
+To guarantee **zero dependency cycles** (`Axiom 4`) and **zero namespace
+exceptions** in `tests/modules.rs`, shared leaf vocabulary types sit at `L0`
+(`ast`, `contract`), pure syntax-blind text/tree primitives sit at top-level
+`L1` (`text`, `sum`, `util`—with `session` re-exporting `{SourceText, TextEdit,
+Unit}` for public API stability), and callback/navigator traits (`ElementSpec`,
+`BlockProbe`, `InlineProbe`, `SpanAhead`, `PhaseTable`) sit in `L2` (`kernel`),
+so `L0`–`L3` forbid `crate::session` unconditionally:
 
 ```mermaid
 flowchart TD
-    L0["L0 Vocabulary & AST (ast, contract)<br/>Node, Kind, Bounds, RuleId, Phase, Feature,<br/>ByteMask, MarkRole, MarkState, DefKey, DefRecord, ElemState, TapeRec"]
-    L1["L1 Text (session::text)<br/>TextStore (512..=2048 B leaves), PositionMap, RopeCursor,<br/>LineScan, RowScan, UTF-8/16/32 conversions"]
-    L2["L2 Kernel (kernel::*)<br/>ElementSpec trait/hooks, PhaseTable, BlockProbe, InlineProbe,<br/>PairArena, BarrenCache, TapeBuilder (sole scheduler & sole TapeRec writer)"]
+    L0["L0 Vocabulary & AST (ast, contract)<br/>Node, Kind, Bounds, RuleId, Phase, Feature,<br/>MarkRole, MarkState, DefKey, DefRecord, ElemState, TapeRec, TapeAux"]
+    L1["L1 Text & SumTree Primitives (text, sum, util)<br/>TextStore (512..=2048 B leaves), SumTree, PositionMap, RopeCursor,<br/>LineScan, RowScan, CloserMask, UTF-8/16/32 conversions"]
+    L2["L2 Kernel (kernel::{probe, table, pair, inline, run})<br/>ElementSpec, SpanAhead, PhaseTable, BlockProbe, InlineProbe,<br/>unified inline cursor & pairing, BarrenCache, TapeBuilder (sole scheduler & TapeRec writer)"]
     L3["L3 Elements (element::*)<br/>Isolated stateless ElementSpec implementations + element::ALL"]
-    L4["L4 Persistent Session State (session::{profile, tree, scope, index, driver})<br/>DialectProfile, SumTree&lt;PieceRecord&gt;, RelationIndex, Snapshot, EditDiff"]
-    L5["L5 Pure Readers & Planners (session::{read, context, command, format})<br/>TapeWalker, TilePart, WholeConstruct, CursorContext, EditPlan, Formatter"]
+    L4["L4 Persistent Session State (session::{profile, tree, scope, index, driver})<br/>DialectProfile, TileTree (impl SpanAhead), RelationIndex, Snapshot, EditDiff"]
+    L5["L5 Pure Readers & Planners (session::{read, context, command, format}, dump)<br/>TapeWalker, TilePart, WholeConstruct, CursorContext, EditPlan, Formatter"]
     L6["L6 Parser Wire/FFI Edge (wire, ffi)<br/>MCB4 codec & parser C ABI / WASM exports"]
     L7["L7 Command-LSP Crate (markdown-core-lsp)<br/>Zero-I/O LspEngine (public markdown_core::{ast, session} only) + stdio CLI & LSP C/WASM ABI"]
 
@@ -165,11 +166,11 @@ flowchart TD
 
 | Tier | Module Path | Sole Writer Of | Allowed Internal Imports (`tests/modules.rs` `FORBIDDEN` Gate) | Hard Prohibitions |
 | --- | --- | --- | --- | --- |
-| **L0** | `ast`, `contract` | Pure value types (`Node`, `TapeRec`, `ElemState`, `RuleId`, `Phase`, `Feature`, `MarkRole`, `MarkState`, `DefKey`, `DefRecord`, `Miss`) | `ast` (`contract` may import `ast`; `ast` imports nothing in crate) | Zero upward imports to `util`, `session`, `kernel`, `element`, `wire`, `ffi`. |
-| **L1** | `session::text`, `session::sum`, `util` | `TextStore` (`512..=2048` B leaves), `PositionMap`, `TextStats`, `RopeCursor` | `L0` (`ast`, `contract`), `session::sum`, `util` | Zero syntax awareness; `session::text` is the sole module performing UTF-16/UTF-32 code-unit math. |
-| **L2** | `kernel::*` (`probe`, `table`, `pair`, `run`) | `PhaseTable`, `PairArena`, `BarrenCache`, `TapeBuilder` -> `Arc<[TapeRec]>` | `L0`, `L1` | **Never** imports `element::*` or `session::{profile, tree, scope, index, driver, read, context, command, format}`, `wire`, `ffi`. Receives `&PhaseTable` and `&dyn DefLookup` as parameters. |
-| **L3** | `element::*` | Nothing persistent (returns `Copy` `ElemState` and `ProbeOutcome` / `InlineOutcome` to `L2`) | `L0`, `L1` (`RopeCursor`, `util`), `L2` (`kernel::probe`) | **Never** imports sibling `element::<other>` modules (except `element/mod.rs` assembling `ALL`), **never** imports `session::*`, `wire`, or `ffi`. |
-| **L4** | `session::{profile, tree, scope, index, driver}` | `DialectProfile`, `PieceRecord`, `TileTree`, `RelationIndex`, `DriverState`, `Snapshot`, `EditDiff` | `L0`–`L3` | Never imports `L5` (`read`, `context`, `command`, `format`) or `L6` (`wire`, `ffi`). |
+| **L0** | `ast`, `contract` | Pure value types (`Node`, `TapeRec`, `TapeAux`, `ElemState`, `RuleId`, `Phase`, `Feature`, `MarkRole`, `MarkState`, `DefKey`, `DefRecord`, `Miss`, closer monoid records) | `ast` (`contract` may import `ast`; `ast` imports nothing in crate) | Zero upward imports to `text`, `sum`, `util`, `kernel`, `element`, `session`, `wire`, `ffi`. |
+| **L1** | `text`, `sum`, `util` | `TextStore` (`512..=2048` B leaves), `SumTree`, `PositionMap`, `TextStats`, `RopeCursor` | `L0` (`ast`, `contract`), `sum`, `util` | Zero syntax awareness; `src/text.rs` is the sole module performing UTF-16/UTF-32 code-unit math (`session` only `pub use`s `{SourceText, TextEdit, Unit}`). |
+| **L2** | `kernel::*` (`probe`, `table`, `pair`, `inline`, `run`) | `PhaseTable`, unified inline stack (`DelimNode` / `BracketOpen`), `BarrenCache`, `TapeBuilder` -> `(Arc<[TapeRec]>, Arc<TapeAux>)` | `L0`, `L1` (`text`, `sum`, `util`) | **Never** imports `element::*`, `session::*`, `wire`, or `ffi`. Receives `&PhaseTable`, `DefLookup<'_>`, and `SpanAhead<'_>` (`SpanOps`) as parameters. |
+| **L3** | `element::*` | Nothing persistent (returns `Copy` `ElemState` and `ProbeOutcome` / `InlineOutcome` to `L2`) | `L0`, `L1` (`text::RopeCursor`, `util`), `L2` (`kernel::probe`) | **Never** imports sibling `element::<other>` modules (except `element/mod.rs` assembling `ALL`), **never** imports `session::*`, `wire`, or `ffi` (zero exceptions). |
+| **L4** | `session::{profile, tree, scope, index, driver}` | `DialectProfile`, `PieceRecord`, `TileTree` (`impl SpanAhead`), `RelationIndex`, `DriverState`, `Snapshot`, `EditDiff` | `L0`–`L3` | Never imports `L5` (`read`, `context`, `command`, `format`) or `L6` (`wire`, `ffi`). Zero inline/block grammar rules in `driver`. |
 | **L5** | `session::{read, context, command, format}`, `dump` | Nothing persistent (pure projections over `&Snapshot`) | `L0`–`L2`, `L4` read-only fields (`DriverState`, `DialectProfile::spec_of`), **never** `session::driver` transaction writers or `L6` | Zero mutation, zero parse-counter increments, zero interior mutability. |
 | **L6** | `wire`, `ffi` | `MCB4` buffers and C ABI handles for `markdown-core` | `L0`, `L1` (`SourceText`), `L4` (`Session`), `L5` | Zero syntax logic or manual UTF-16/UTF-32 arithmetic. |
 | **L7** | `packages/markdown-core-lsp` | `LspEngine`, `DocState`, stdio JSON-RPC framing, and `markdown_core_lsp.h` FFI | Public `markdown_core::{ast, session}` items allowlisted in `tests/surface.rs` (`L0` + `L5` re-exports **only**—never `markdown_core::{wire, ffi}`) | Zero regexes, zero manual multi-part share stitchers, zero `pub(crate)` or `#[doc(hidden)]` access, zero file/network I/O inside `LspEngine`. |
@@ -178,22 +179,21 @@ flowchart TD
 
 ### 2.2 Core–Element Callback Protocol and Exact 16-Byte `TapeRec` Blueprint
 
-#### 2.2.1 Exact 16-Byte `TapeRec` and `ElemState` (`src/contract.rs`)
+#### 2.2.1 Exact 16-Byte `TapeRec`, `ElemState`, `TapeAux`, and Cross-Piece `FoldPrior` Storage (`src/contract.rs`)
 
-Both `TextStore` leaf chunks (`session/text.rs:20–22`: `LEAF_MIN = 512`,
-`LEAF_AIM = 1024`, `LEAF_MAX = 2048`) and syntax `PieceRecord` cuts use the
-**same uniform `512..=2048` UTF-8 byte envelope** (exceeded only by an
-indivisible atomic token such as an unbroken word or uncut atomic line header).
+Both `TextStore` leaf chunks (`text.rs`: `LEAF_MIN = 512`, `LEAF_AIM = 1024`,
+`LEAF_MAX = 2048`) and syntax `PieceRecord` cuts use the **same uniform
+`512..=2048` UTF-8 byte envelope** (exceeded only by an indivisible atomic token
+such as an unbroken word or uncut atomic line header).
 
-Every `PieceRecord` stores **one packed relative tape** `Arc<[TapeRec]>` plus a
-side-table `Arc<TapeAux>` for decoded strings/attributes. Both `TapeRec` and
-`ElemState` are `#[repr(C)]` and compile-time asserted to **exact 16 bytes**
-(replacing `HEAD`'s 64-byte `event::Event` × 2 copies + `TileItem`):
+Every `PieceRecord` stores **one immutable packed relative tape**
+`Arc<[TapeRec]>` plus an immutable side-table `Arc<TapeAux>`. Both `TapeRec` and
+`ElemState` are `#[repr(C)]` and compile-time asserted to **exact 16 bytes**:
 
 ```rust
 // packages/markdown-core-rs/src/contract.rs
 
-use crate::ast::Bounds;
+use crate::ast::{Attributes, Bounds};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RuleId(pub u16);
@@ -234,20 +234,26 @@ pub struct ElemState {
     pub flag: u16,     // 2B (offset 2)
     pub word_a: u32,   // 4B (offset 4)
     pub word_b: u32,   // 4B (offset 8)
-    pub aux: u32,      // 4B (offset 12): index into `TapeAux` (`u32::MAX` when unused)
+    pub aux: u32,      // 4B (offset 12): index into `TapeAux` texts/attrs (`u32::MAX` when unused)
 }
 
 const _: () = assert!(core::mem::size_of::<ElemState>() == 16);
 
+/// Flag bit on `RecTag::Exit`: `Exit` carries a cross-piece `FoldPrior` `updated_prior` in `TapeAux::states[link]`.
+pub const EXIT_FOLDED: u8 = 1;
+
 /// Packed `u8` tag inside `TapeRec`:
-/// - `0`: `Enter` (`rule_or_depth = RuleId.0`, `link = mate Exit index or u32::MAX`)
-/// - `1`: `Exit`  (`rule_or_depth = RuleId.0`, `link = mate Enter index or u32::MAX`)
-/// - `2`: `Content` (`flag & 1 = has_escapes`, `link = TapeAux unescaped index or u32::MAX`)
+/// - `0`: `Enter` (`rule_or_depth = RuleId.0`, `link = state_slot` into `TapeAux::states`
+///   and parallel `TapeAux::mates` holding local mate `Exit` tape index or `u32::MAX` if cross-piece)
+/// - `1`: `Exit`  (`rule_or_depth = RuleId.0`; if `flag & EXIT_FOLDED == 0`, `link = local mate Enter`
+///   tape index or `u32::MAX`; if `flag & EXIT_FOLDED != 0`, `link = state_slot` in `TapeAux::states`
+///   storing cross-piece `FoldPrior::updated_prior`)
+/// - `2`: `Content` (`flag & 1 = has_escapes`, `link = TapeAux::texts` slot or `u32::MAX`)
 /// - `3`: `Prefix`  (`rule_or_depth = enclosing container depth`)
 /// - `4`: `Space`   (`flag & 1 = is_line_break`)
 /// - `5`: `Literal` (refused marker bytes)
 /// - `16..=27`: `Delimiter` (`16 + (role as u8) * 4 + (state as u8)`,
-///   `rule_or_depth = owning RuleId.0`, `link = local mate index or u32::MAX`)
+///   `rule_or_depth = owning RuleId.0`, `link = local mate Delimiter tape index or u32::MAX`)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecTag(pub u8);
 
@@ -257,13 +263,26 @@ pub struct RecTag(pub u8);
 pub struct TapeRec {
     pub rel_start: u32,     // 4B (offset 0): piece-relative start byte
     pub rel_end: u32,       // 4B (offset 4): piece-relative end byte
-    pub link: u32,          // 4B (offset 8): mate record index or `TapeAux` slot (`u32::MAX` if none)
+    pub link: u32,          // 4B (offset 8): `TapeAux` slot or local mate index (`u32::MAX` if none)
     pub tag: RecTag,        // 1B (offset 12): `Enter`, `Exit`, or lossless `Leaf` kind
     pub flag: u8,           // 1B (offset 13): construct/leaf bitflags
     pub rule_or_depth: u16, // 2B (offset 14): `RuleId.0` or container `depth`
 }
 
 const _: () = assert!(core::mem::size_of::<TapeRec>() == 16);
+
+/// Per-piece immutable side table referenced by `TapeRec.link` and `ElemState.aux`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TapeAux {
+    /// Complete 16-byte `ElemState` for every `RecTag::Enter` (and cross-piece `EXIT_FOLDED` `Exit`).
+    pub states: Box<[ElemState]>,
+    /// Parallel to `states`: local mate `Exit` tape index for each `Enter` (`u32::MAX` when cross-piece).
+    pub mates: Box<[u32]>,
+    /// Unescaped text slices, fence info strings, labels, and anchors.
+    pub texts: Box<[Box<str>]>,
+    /// Parsed `ast::Attributes` tables.
+    pub attrs: Box<[Attributes]>,
+}
 
 /// Uniform failure classification for `MarkState` (`Unclosed` vs `Literal`) and `BarrenCache`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -291,10 +310,40 @@ pub struct DefRecord {
 }
 ```
 
-#### 2.2.2 Zero-Copy `RopeCursor` (`src/session/text.rs`, `L1`)
+- **How `SemanticHooks::lower` and cross-piece `FoldPrior` read/write `ElemState` without mutating earlier pieces**:
+  1. **Every `Enter` owns a full 16-byte `ElemState`**: `rec.link` indexes
+     `aux.states[rec.link as usize]` (full `ElemState`, including `ElemState.aux`
+     into `aux.texts` / `aux.attrs`) and `aux.mates[rec.link as usize]` (local
+     mate `Exit` tape index in `O(1)`).
+  2. **Same-piece `FoldPrior`**: When `prior_peer`'s `Enter` resides in the
+     current piece's active `TapeBuilder`, `TapeBuilder` overwrites
+     `states[enter_slot] = updated_prior` in place before sealing `Arc<TapeAux>`.
+  3. **Cross-piece `FoldPrior` (earlier pieces remain 100% immutable)**: When
+     `prior_peer` opened in an earlier piece, the folding piece emits
+     `RecTag::Exit` with `flag = EXIT_FOLDED` and `link = fold_slot`
+     (`aux.states[fold_slot] = updated_prior`), and publishes a right-wins
+     `PeerTail` summary into `TileTree`'s associative `Peers` monoid
+     (`session/scope.rs`). When `TapeWalker` (`L5`) lowers any piece of a
+     multi-piece block or container run in `O(log B)`, it queries the run's
+     effective state `whole_peer_tail.unwrap_or(opener_enter_state)`.
+  4. **Exact `EditDiff` reporting for cross-piece `FoldPrior`**:
+     - If `updated_prior.rule != opener_state.rule` (specifically Setext
+       `Paragraph <-> Heading` promotion/demotion, which changes the block's AST
+       `Kind` family and every interior token's semantic category from `TEXT` to
+       `HEADING`), all `P_para` tiles of that multi-tile paragraph change their
+       tile-local projection and are reported in `EditDiff::tiles`
+       (`O(log B + P_para)`, output-sensitive).
+     - If `updated_prior.rule == opener_state.rule` (standalone `#id#` or
+       `{attrs}` attaching/detaching on an enclosing `List`, `Callout`, `Table`,
+       or multi-tile `Paragraph`, or editing `===` <-> `---` on an existing
+       Setext `Heading`), only the edited tail tile enters `EditDiff::tiles`
+       while the run's shell update emits **one** `ContainerDelta` in `O(log B)`
+       (§2.3.2).
+
+#### 2.2.2 Zero-Copy `RopeCursor` (`src/text.rs`, `L1`)
 
 ```rust
-// packages/markdown-core-rs/src/session/text.rs (RopeCursor excerpt)
+// packages/markdown-core-rs/src/text.rs (RopeCursor excerpt)
 
 use crate::ast::Bounds;
 use crate::util::line::{Line, LineScan};
@@ -304,7 +353,7 @@ use crate::util::row::RowScan;
 /// Fast-path byte peeks read from `chunk: &'a [u8]` in `O(1)` without copying windows.
 #[derive(Clone, Copy, Debug)]
 pub struct RopeCursor<'a> {
-    store: &'a super::text::TextStore,
+    store: &'a TextStore,
     chunk: &'a [u8],
     chunk_base: usize,
     pos: usize,
@@ -380,7 +429,7 @@ use crate::ast::{Bounds, Kind, Node};
 use crate::contract::{
     DefKey, DefRecord, ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId,
 };
-use crate::session::text::RopeCursor;
+use crate::text::RopeCursor;
 
 /// 256-bit starter byte mask (`4 * u64`, `Copy`, `const`-constructible).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +456,23 @@ impl ByteMask {
     }
 }
 
+/// Pure `L2` multi-piece closer & seam seeker implemented by `TileTree` (`L4`) in production
+/// and by `SliceAhead` in Stage 3 cut-invariance tests—wrapped in a `Copy` `SpanAhead<'a>`
+/// function-pointer handle (`SpanAhead::of::<S: SpanOps>(&s)`) so static `ElementSpec`
+/// callbacks stay concrete (`fn(&mut InlineProbe)`) without `L2`/`L3` ever importing `L4`.
+pub trait SpanOps {
+    /// Earliest maximal backtick run of exact length `open_ticks` in `[from..host_end)`.
+    fn find_tick_run(&self, from: usize, open_ticks: usize, host_end: usize) -> Option<Bounds>;
+    /// Earliest escape-insensitive multi-byte raw closer (`-->`, `?>`, `]]>`, `%%`).
+    fn find_raw_close(&self, from: usize, kind: u8, host_end: usize) -> Option<Bounds>;
+    /// Earliest escape-insensitive autolink delimiter (`>`, `<`, space, ASCII control).
+    fn find_autolink_stop(&self, from: usize, host_end: usize) -> Option<(usize, u8)>;
+    /// Earliest unescaped closer under backslash-parity tracking (`Formula`, `LinkTitle`, `Attrs`).
+    fn find_esc_close(&self, from: usize, mode: u8, entry_escaped: bool, host_end: usize) -> Option<Bounds>;
+    /// Earliest unescaped raw-destination stop enforcing `RESOURCE_DESTINATION_BALANCE_MAX = 32`.
+    fn find_raw_dest_stop(&self, from: usize, entry_escaped: bool, host_end: usize) -> Result<usize, Miss>;
+}
+
 /// General continuation class managed by `Kernel` across lines and pieces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlowKind {
@@ -429,10 +495,11 @@ pub struct BlockProbe<'a, 'b> {
     pub line_bounds: Bounds,
     pub indent_cols: usize,
     pub at_doc_start: bool,
-    /// True when an open `FlowKind::Prose` leaf at the active or lazy-inner depth
-    /// must be interrupted for a new block/container to start on this line.
+    /// True when an open `FlowKind::Prose` leaf (either at `matched_depth` or inside
+    /// unmatched containers on a lazy candidate line) must be interrupted to open here.
     pub prose_open: bool,
-    /// Immediately preceding peer block in the current container scope, if open or anchorable.
+    /// Immediately preceding peer construct at `matched_depth` **if and only if**
+    /// `!is_lazy && !pierced` (`None` on lazy or container-pierced lines!).
     pub prior_peer: Option<ElemState>,
     pub containers: &'b [ElemState],
     sink: &'b mut ClaimSink,
@@ -462,7 +529,7 @@ pub enum ProbeOutcome {
         flow: FlowKind,
     },
     /// Consumes `[probe.cursor.pos()..next_pos)` to transform or fold metadata into
-    /// `probe.prior_peer` (uniformly covering Setext heading promotion, `#id#`, block `{attrs}`).
+    /// `probe.prior_peer` (valid **only** when `probe.prior_peer.is_some()`—never on lazy lines!).
     FoldPrior {
         next_pos: usize,
         read_to: usize,
@@ -493,6 +560,7 @@ pub struct InlineProbe<'a, 'b> {
     pub host_bounds: Bounds,
     pub in_table_cell: bool,
     pub prev_scalar: Option<char>,
+    pub ahead: SpanAhead<'b>,
     sink: &'b mut InlineSink,
 }
 
@@ -561,27 +629,131 @@ pub struct ElementSpec {
 }
 ```
 
-**General Lazy-Continuation Protocol in `Kernel::step_line` (`L2`)**:
-1. **Prefix Continuation (`0..stack.len()`)**: For each open container `d` from
-   outermost to innermost, invoke `cont(probe, stack[d])`. `Continue` advances
-   `cursor` and increments `matched_depth`; `Close` consumes the closing fence
-   (e.g. `:::`), closes `stack[d..]`, and finishes the line; `End` stops at
-   `matched_depth < stack.len()`.
-2. **Piercing vs. Lazy Prose Continuation (`matched_depth < stack.len()`)**:
-   - If the active leaf inside `stack.last()` is **not** `FlowKind::Prose` (e.g.
-     it is `Idle` or a concrete `FlowKind::RawLeaf` / `TableRows`), close
-     unmatched containers `stack[matched_depth..]` immediately and run
-     `Phase::Container` + `Phase::FlowLeaf` dispatch at `matched_depth`.
-   - If `FlowKind::Prose` **is** open at `stack.last()` (CommonMark §5.1 / §5.2
-     lazy candidate): probe `Phase::Container` and non-prose `Phase::FlowLeaf`
-     rules at `matched_depth` (and container closers/interrupters at
-     intermediate depths `matched_depth..stack.len()`) with
-     `probe.prose_open = true`. If any rule returns `Claim` or `FoldPrior`
-     (other than the terminal `Paragraph` fallback or `BlankLine` closing prose),
-     close `stack[matched_depth..]` and commit that interrupting construct;
-     otherwise (non-blank line claimed only by prose fallback), **keep
-     `stack[0..stack.len()]` open** and append the line's host slice to the open
-     `Prose` leaf with zero `Prefix` tokens for the omitted container markers.
+**Exact `Kernel::step_line` Protocol (`L2` — Lazy Continuation, `FoldPrior`, `BlankLine`, and Intermediate Closers)**:
+
+The general invariant eliminating every construct-specific special case (such as
+CommonMark Example 93 `> foo\n---` -> `BlockQuote(Paragraph("foo"))` +
+`ThematicBreak`, CommonMark Example 63 `> foo\n===` ->
+`BlockQuote(Paragraph("foo\n==="))`, and lazy `#id#` / `{attrs}` lines) is:
+- **`FoldPrior` requires an active peer at the matched container depth**:
+  `probe.prior_peer` is populated **if and only if `!is_lazy && !pierced`**
+  (`matched_depth == stack.len()`). Whenever `matched_depth < stack.len()` (a
+  lazy candidate line) or a new container pierced on this line (`pierced ==
+  true`), `probe.prior_peer` is **`None`**, so every `FoldPrior` construct
+  (`heading_setext`, `block_id`, trailing `{attrs}`) uniformly returns `Miss`,
+  and **only an interrupting `ProbeOutcome::Claim`** (excluding `BlankLine` and
+  the terminal `Paragraph` fallback) can interrupt the lazy `Prose` leaf!
+- **Blank lines never lazily continue `Prose`**: Before lazy flow probing, a
+  blank line at `cursor` unconditionally closes `active_leaf` (if `Prose` or
+  blank-terminated `RawLeaf`/`TableRows`), closes unmatched `stack[matched_depth..]`,
+  marks any enclosing `List` frame loose when followed by further content, and
+  emits the blank line.
+- **Intermediate container closers (`ContOutcome::Close` at `d < stack.len()`)**:
+  During Step 1 prefix matching (or at `matched_depth` when an outer fenced
+  container `:::` sees its closing fence while inner containers did not match),
+  `Close` at depth `d` first closes `active_leaf` and all inner containers
+  `stack[d + 1..]` (innermost-out), consumes the closing fence line, and then
+  closes `stack[d]`.
+
+```rust
+// packages/markdown-core-rs/src/kernel/run.rs (Kernel::step_line core algorithm)
+
+impl Kernel<'_> {
+    pub fn step_line(&mut self, line: Bounds) {
+        let mut cur = self.text.cursor_in(line);
+        let mut matched_depth = 0usize;
+
+        // 1. Existing container prefix continuation & intermediate fence closers (`0..stack.len()`).
+        while matched_depth < self.stack.len() {
+            let frame = self.stack[matched_depth];
+            match self.call_cont(&mut cur, line, matched_depth, frame) {
+                ContOutcome::Continue { next_pos, state } => {
+                    cur.advance_to(next_pos);
+                    self.stack[matched_depth] = state;
+                    matched_depth += 1;
+                }
+                ContOutcome::Close { next_pos, state } => {
+                    self.close_active_leaf(cur.pos());
+                    self.close_containers_from(matched_depth + 1, cur.pos());
+                    cur.advance_to(next_pos);
+                    self.stack[matched_depth] = state;
+                    self.close_containers_from(matched_depth, next_pos);
+                    self.peer_at_depth.truncate(matched_depth);
+                    return;
+                }
+                ContOutcome::End { .. } => break,
+            }
+        }
+
+        // 2. New container piercing (`Phase::Container`), unless all existing prefixes matched
+        //    and a concrete `FlowKind::RawLeaf` owns the interior lines.
+        let concrete_raw = matched_depth == self.stack.len()
+            && matches!(self.active_flow(), Some(FlowKind::RawLeaf { .. }));
+        let mut pierced = false;
+        if !concrete_raw {
+            let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
+            while let Some((next_pos, state, flow)) =
+                self.probe_open_container(&mut cur, line, matched_depth, prose_open && !pierced)
+            {
+                if !pierced {
+                    self.close_active_leaf(cur.pos());
+                    self.close_containers_from(matched_depth, cur.pos());
+                    pierced = true;
+                }
+                cur.advance_to(next_pos);
+                self.open_container(state, flow);
+                matched_depth += 1;
+            }
+        }
+
+        // 3. Unmatched non-prose close & unconditional BlankLine handling.
+        let mut is_lazy = !pierced && matched_depth < self.stack.len();
+        if is_lazy && !matches!(self.active_flow(), Some(FlowKind::Prose)) {
+            self.close_active_leaf(cur.pos());
+            self.close_containers_from(matched_depth, cur.pos());
+            is_lazy = false;
+        }
+        if is_blank_rest(cur) {
+            self.close_active_leaf(cur.pos());
+            if matched_depth < self.stack.len() {
+                self.close_containers_from(matched_depth, cur.pos());
+            }
+            self.note_blank_line_at(matched_depth, line);
+            return;
+        }
+
+        // 4. Active non-prose multi-line leaf continuation (`RawLeaf` / `TableRows`) at full depth.
+        if !is_lazy && !pierced && self.step_active_non_prose_leaf(&mut cur, line) {
+            return;
+        }
+
+        // 5. FlowLeaf dispatch:
+        //    - If `is_lazy`: `prose_open = true`, `prior_peer = None` (`FoldPrior` impossible!).
+        //      Only a non-fallback `Claim` interrupts and closes `Prose` + `stack[matched_depth..]`;
+        //      otherwise the line appends lazily to `Prose` inside `stack[0..stack.len()]`.
+        //    - Else (`matched_depth == stack.len()`): `prior_peer = self.prior_peer_at(matched_depth)`,
+        //      allowing `FoldPrior` (Setext `===`/`---`, `#id#`, `{attrs}`) or `Claim`.
+        let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
+        let prior_peer = (!is_lazy && !pierced).then(|| self.prior_peer_at(matched_depth)).flatten();
+        match self.dispatch_flow_leaf(&mut cur, line, matched_depth, prose_open, prior_peer) {
+            FlowPick::Claim { rule, next_pos, state, flow } if is_lazy && self.is_prose_fallback(rule) => {
+                self.append_lazy_prose_line(cur.pos(), line.end);
+            }
+            FlowPick::Claim { next_pos, state, flow, .. } => {
+                self.close_active_leaf(cur.pos());
+                if is_lazy {
+                    self.close_containers_from(matched_depth, cur.pos());
+                }
+                self.commit_flow_claim(next_pos, line.end, state, flow);
+            }
+            FlowPick::FoldPrior { next_pos, updated_prior, close_prior } => {
+                debug_assert!(!is_lazy && !pierced && prior_peer.is_some());
+                self.commit_fold_prior(matched_depth, next_pos, updated_prior, close_prior);
+            }
+        }
+    }
+}
+```
 
 #### 2.2.4 Example Element Implementation & Honest Extensibility Touchpoint Contract
 
@@ -750,7 +922,7 @@ pub const SPEC: ElementSpec = ElementSpec {
        O(log B)`** with **zero** single-candidate branches; reading the winner
        is **`O(1)`** from the root summary.
 
-#### 2.3.2 Separate `ContainerDelta` from `TileDelta` (`G-PERF-2` & `G8` Closed, `LISTED` Deleted)
+#### 2.3.2 Separate `ContainerDelta` from `TileDelta` & Updated `A2.1` / `check_part` Contract (`G-PERF-2` & `G8` Closed, `LISTED` Deleted)
 
 - **Exact boundary of `ContainerDelta`**:
   `ContainerDelta` represents changes strictly to an enclosing container's
@@ -765,21 +937,41 @@ pub const SPEC: ElementSpec = ElementSpec {
   4. `Table` delimiter alignment-only flip (`:-` -> `-:` with **`columns.len()`
      unchanged**: `TableRow` has only `cells`, and `TableCell` has only
      `content`—neither carries column alignment!);
-  5. Standalone `#id#` `AnchorLine` attaching to or detaching from an enclosing
-     `List`, `Callout`, or `Table`.
+  5. Standalone `#id#` `AnchorLine` (or trailing `{attrs}`) attaching to or
+     detaching from an enclosing `List`, `Callout`, `Table`, or multi-tile
+     `Paragraph` (`updated_prior.rule == opener_state.rule`; §2.2.1).
 
 ```rust
 // packages/markdown-core-rs/src/session/mod.rs
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Cause {
+    Text = 1,
+    Structure = 2,
+    Reference = 4,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TileDelta {
+    pub owner: OwnerId,
+    pub before: Option<Bounds>,
+    pub after: Option<Bounds>,
+    /// Sorted, disjoint, non-empty part-aligned `Bounds` inside `after` whose own
+    /// read output changed (empty when `after` is `None`; `[after]` when whole tile changed).
+    pub touched_parts: Box<[Bounds]>,
+    pub causes: Causes,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditDiff {
     pub base_revision: Revision,
     pub new_revision: Revision,
     pub text_edits: Vec<CommittedEdit>,
-    /// Tiles whose own bytes, tokens, inline/row structure, or resolved reference target changed.
+    /// Tiles whose own bytes, tokens, inline/row structure, or resolved reference changed.
     pub tiles: Vec<TileDelta>,
-    /// Enclosing containers whose inherited `NodeHead.shell` changed while interior tiles'
-    /// own `nodes`, `piece`, and `tokens` stayed invariant (`O(changed_containers)`).
+    /// Surviving enclosing containers whose inherited `NodeHead.shell` changed while
+    /// interior tiles' own `nodes`, `piece`, and `tokens` stayed invariant (`O(changed_containers)`).
     pub containers: Vec<ContainerDelta>,
 }
 
@@ -792,121 +984,221 @@ pub struct ContainerDelta {
 }
 ```
 
-- **Consumer & complexity impact**:
-  - `Snapshot::tile_read_in` computes `path: Vec<NodeHead>` in `O(log B)` from
-    `TileTree` summaries, so any interior read immediately reflects the updated
-    `NodeHead.shell`.
-  - `markdown-core-lsp`'s `DocState` stores piece-own facts independently of
-    enclosing `CodeBlock.info`, `List.tight`, or `Table.columns` alignments, so
-    `G8` costs `O(1)` container updates; UI hosts redraw only visible lines
-    intersecting `ContainerDelta.bounds` (`O(viewport)`).
+- **Synchronized `A2.1` & `check_part` Diff Contract (`docs/architecture/editor-integration.md` §4.1–§4.2 & `tests/diffs/mod.rs`)**:
+  - `Cause::Container` is **deleted** from `Cause` so `EditDiff::tiles` and
+    `EditDiff::containers` form an orthogonal, non-overlapping partition:
+    - **`A2.1-Tile` (`check_diff`)**: `diff.tiles` is complete and tight for
+      **tile-own** changes (`Cause::Text`, `Cause::Structure` comparing
+      tile-own `size`, `shape`, innermost cut-leaf state, `nodes`, `piece`, and
+      `tokens`, and `Cause::Reference`). Untouched interior tiles whose only
+      difference is an inherited enclosing `NodeHead.shell` field are **never**
+      listed in `diff.tiles`.
+    - **`A2.1-Container` (`check_diff`)**: `diff.containers` is complete and
+      tight for surviving enclosing containers: for every surviving tile `T` and
+      enclosing depth `d`, `old_path[d].shell != new_path[d].shell` holds **if
+      and only if** either `T` is in `diff.tiles` (`Cause::Structure`) or
+      `diff.containers` lists `(opener_owner, d)` enclosing `T`.
+    - **`check_part` over `touched_parts`**: Every interval of `after \
+      touched_parts` partitions cleanly into parts whose **part-local** reading
+      (`size`, `shape`, `nodes`, `piece`, `tokens`, `labels`, and cut-leaf head)
+      equals its shifted pre-edit reading in `old`.
+  - `markdown-core-lsp`'s `Ledger` caches strictly part-own `Facts` (keyed by
+    tile `OwnerId` and treap relative byte offsets, splitting/re-filling only
+    `delta.touched_parts` in `O(|touched_parts| log P)`), while container-level
+    symbol/folding headers update in `O(|diff.containers|)` (`G8` closed).
   - `Finder::sweep`, `LISTED`, and `PER_TILE = 1200` in
     `check-rust-sublinear.mjs` are **completely deleted**.
 
-#### 2.3.3 Wide-Table Alignment, Body-Pipe, and Column-Count Semantics (`G-PERF-3`)
+#### 2.3.3 Wide-Table Alignment, Ordinal-Free Body-Pipe Edits, and Column-Count Semantics (`G-PERF-3`)
 
 1. **Alignment-only edits (`old_cols == new_cols`)**: Emits one `ContainerDelta`
    (`ShellFields::COLUMNS`) in **`O(log B)`** with zero body-row re-reads (§2.3.2).
-2. **Body-row pipe (`|`) edits (`wide-table-body-pipe`)**: `PieceRecord` stores
-   authored cells relative to the piece (`closed_cells: u32` summed in
-   `PieceStats`), not `cells_before`. Inserting or deleting `|` inside piece `p`
-   of a 40,000-cell row re-tokenizes **only piece `p`** (plus at most the single
-   piece crossing the `table_cols` truncation boundary if the row had `>=
-   table_cols` cells); `NodeHead.offset` (`Some(col_idx)`) of untouched suffix
-   pieces is derived on demand in `O(log P)` from `PieceStats.closed_cells`, and
-   shift-only suffix pieces are not re-tokenized.
+2. **Ordinal-free `NodeHead` & `O(log B)` Body-Row Pipe (`|`) Edits (`wide-table-body-pipe`)**:
+   - **Root conflict resolved (`editor-integration.md` §4.2)**: Just as
+     `NodeHead` intentionally omits a `ListItem`'s ordinal index in its `List` so
+     inserting one item never invalidates every subsequent item's `NodeHead`,
+     **`NodeHead` is made strictly ordinal-free for table rows too**:
+     - `NodeHead.offset` is removed from `NodeHead`, and `Kind::Table` inside
+       `NodeHead.shell` carries `columns: Vec::new()` (just as `head` and `rows`
+       are empty in a shell, preventing `tile_read_in` from copying `40,000`
+       `Flow` entries on a `1 KiB` part read and keeping untouched suffix parts
+       100% bit-for-bit invariant when `|` is typed earlier in the row!).
+     - Consumers that need a cell or part's current `0`-based column index and
+       column alignments query `Snapshot::cell_column_at(tile, byte) ->
+       Option<u32>` (`O(log P)`) and `Snapshot::part_table_columns(tile, bounds)
+       -> Option<(u32, Vec<Flow>)>` (`O(log B + part)`), derived directly from
+       `PieceStats.closed_cells` and the delimiter row's pieces (while whole-AST
+       `Snapshot::materialize_ast()` continues to populate full
+       `Kind::Table { columns, head, rows }` per `canonical-ast.json`).
+   - **Exact `touched_parts` under GFM excess-cell truncation**: Inserting or
+     deleting `|` inside piece `p` of a `40,000`-cell row re-tokenizes **only
+     piece `p`** and, if the row crosses the `table_cols` truncation boundary
+     (e.g. a full `40,000`-cell row gaining a `40,001`-st cell whose rightmost
+     cell `#40,000` in piece `p_trunc` is now truncated), updates **at most one**
+     truncation-boundary piece `p_trunc` located in `O(log P)` via
+     `PieceStats.closed_cells`. `TileDelta.touched_parts` holds those **`<= 2`
+     disjoint part bounds** (`[part_p]` or `[part_p, part_trunc]`), so all `~198`
+     untouched middle parts satisfy `check_part` identically, `Session::submit_edits`
+     runs in **`O(log B)`**, and `Ledger::apply` in `markdown-core-lsp` re-reads
+     at most `2` parts (`O(log P)`)!
 3. **Header / delimiter column-count changes (`old_cols != new_cols`)**:
    Per GFM §4.10 (`construct/table.rs:47–50`), changing `columns.len()` alters
-   every body row's canonical `TableRow.cells` (truncating excess cells and
-   dropping their inline AST/reference probes, or padding missing cells with
-   empty `TableCell`s). Consequently, `|Δpieces| = Θ(B_table)`: **every body row
-   genuinely changes its projected `TileNodes` and is reported in
-   `EditDiff::tiles`**. Storing authored cell boundaries per piece avoids
-   re-scanning unchanged cell text within `min(old_cols, new_cols)`, while the
-   transaction's diff emission is output-sensitive **`O(log B + B_table)`** (gated
-   under the normalized output-sensitive bound in §2.5.2, never hidden behind a
-   fake `ContainerDelta`).
+   every body row's canonical `TableRow.cells` (truncating excess cells or
+   padding missing cells with empty `TableCell`s). Consequently, `|Δpieces| =
+   Θ(B_table)`: **every body row genuinely changes its projected `TileNodes` and
+   is reported in `EditDiff::tiles`** in output-sensitive **`O(log B + B_table)`**
+   (gated under the normalized output-sensitive bound in §2.5.2).
 
-#### 2.3.4 Two-Stage Inline Pairing, Exact Seam Monoids, and Output-Sensitive Cascades (`G-PERF-4`)
+#### 2.3.4 One Unified `L2` Inline Cursor & Pairing Engine (`Kernel::run_inline_host`), `SpanAhead`, and Output-Sensitive Cascades (`G-PERF-4`)
 
-1. **Honest Output-Sensitive Bound for Left-to-Right Cascades**:
-   In Markdown, toggling a leading backtick on `` `a` `b` `c` ... `` (or a
-   leading `*` or `[`) flips the opener/closer parity of all `K` subsequent
-   constructs in that paragraph (`|Δtokens| = Θ(K)`, `|Δpieces| = Θ(P)`). No
-   exact incremental parser can emit `Θ(P)` changed tiles in `O(log B)` time.
-   The general inline complexity invariant is therefore **`O(log B + |Δpieces|)`**:
-   - Edits whose semantic change is confined to `O(1)` pieces (including typing
-     inside or toggling delimiters around a 100 KiB veiled span in `flip:long-line`,
-     or editing inside a multi-line paragraph with static unmatched brackets)
-     touch `|Δpieces| = O(1)` and run in **`O(log B)`**.
-   - Cascading edits (`toggle-leading-backtick`) touch `|Δpieces| = Θ(P)` and do
-     `O(1)` bounded work per genuinely changed piece.
-2. **Delete `Hull::bond` / `TileRecord::alone` via Exact Seam-Fusing Closer Monoids**:
-   Every piece remains `512..=2048` bytes. Multi-piece spans locate their exact
-   closing or rejecting piece via `TileTree::run_ahead` in `O(log P)` using
-   mode-specific associative summaries (never one shared escape-blind byte mask):
+1. **Single Pairing & Cursor Algorithm in `L2` (`src/kernel/inline.rs`) — Zero Dual Mechanisms**:
+   There is **one and only one** inline lexical & pairing algorithm in the entire
+   codebase: `Kernel::run_inline_host` in `L2` (`src/kernel/inline.rs`). Both a
+   single-piece heading and a `10,000`-piece paragraph execute this exact same
+   function:
+   - **Clean DAG boundary via `SpanAhead<'_>` (`SpanOps`)**: `L3` inline elements
+     (`raw_inline.rs`, `autolink.rs`, `html_inline.rs`, `formula.rs`,
+     `comment.rs`, `bracket.rs`, `attributes.rs`) own 100% of construct syntax
+     and call `probe.ahead` (`SpanAhead<'_>`, defined in `L2`) to locate
+     multi-piece closers or resource suffixes in `O(log P)`. `L4` (`TileTree` /
+     `session::driver`) implements `SpanOps` over persistent `TileStats`
+     monoids without encoding any Markdown grammar, and `L2`/`L3` never import
+     `L4`.
+   - **Honest Output-Sensitive Complexity `O(log B + |Δpieces|)`**:
+     Edits confined to `O(1)` changed pieces (typing inside or toggling
+     delimiters around a 100 KiB veiled span, or editing inside a `10,000`-line
+     paragraph with static unmatched `[` and `*`) touch `|Δpieces| = O(1)` and
+     run in **`O(log B)`**; cascading parity flips (`toggle-leading-backtick`,
+     `toggle-leading-emphasis`) do `O(1)` work per genuinely changed piece.
+2. **Delete `Hull::bond` / `TileRecord::alone` via Mode-Exact Seam-Fusing Closer Monoids**:
+   Every piece remains `512..=2048` bytes. `TileTree`'s `SpanAhead`
+   implementation composes five associative mode-specific summaries in `O(1)` per
+   tree node:
    - **Exact Maximal Backtick-Run Monoid (`TickRunStats`, unrestricted `usize`)**:
      Separates boundary fragments (`all_ticks: bool`, `lead_ticks: u32`,
      `tail_ticks: u32`) from **strictly interior** maximal runs
      (`inner_small: u64` for exact lengths `1..=64`, `inner_max_large: u32` for
-     lengths `> 64`):
-     - On `combine(L, R)` when `!L.all_ticks && !R.all_ticks`, only the newly
-       sealed boundary run `seam = L.tail_ticks + R.lead_ticks` is inserted into
-       `inner_small` (if `1..=64`) or `inner_max_large` (if `> 64`); `L.lead_ticks`
-       and `R.tail_ticks` remain boundary runs until sealed by non-backtick
-       neighbors or host BOF/EOF. Boundary fragments **never** pollute
-       `inner_small`, eliminating false-positive `O(P)` closer probes, while
-       sealed runs `> 64` are indexed in `LargeTickIndex` (`SumTree<OrderKey>`)
-       for exact `O(log B)` lookup at any `usize` backtick length.
-   - **Unescaped Multi-Byte Raw Closers (`RawUnescapedClose`)**:
-     For `HtmlComment` (`-->`), `HtmlPi` (`?>`), `HtmlCdata` (`]]>`), and
-     `Comment` (`%%`)—where `\` is **not** an escape—each piece summarizes
-     `(lead_bytes: [u8; 2], tail_bytes: [u8; 2], len: u32, inner_found: u8)`.
-     `combine(L, R)` checks cross-seam completions (`--` + `>`, `-` + `->`, `?`
-     + `>`, `]]` + `>`, `]` + `]>`, `%` + `%`) in `O(1)`.
+     lengths `> 64`): on `combine(L, R)` when `!L.all_ticks && !R.all_ticks`,
+     only the newly sealed `seam = L.tail_ticks + R.lead_ticks` enters
+     `inner_small` / `inner_max_large`, so unsealed boundary fragments never
+     cause false-positive `O(P)` probes, and runs `> 64` use `LargeTickIndex`
+     (`SumTree<OrderKey>`) for `O(log B)` lookup at any `usize` length.
+   - **Escape-Insensitive Raw & Autolink Closers (`RawUnescapedClose` & `AutolinkClose`)**:
+     - `HtmlComment` (`-->`), `HtmlPi` (`?>`), `HtmlCdata` (`]]>`), and
+       `Comment` (`%%`) track `(lead_bytes: [u8; 2], tail_bytes: [u8; 2], len:
+       u32, inner_found: u8)` to fuse cross-seam closers in `O(1)`.
+     - Angle autolinks (`AutolinkAngle`, CommonMark §6.4 /
+       `construct/autolink.rs::url_inside`, where `\` is literal in
+       `<https://example.com/a\>`) use escape-insensitive `AutolinkClose`
+       recording earliest `b'>' | b'<' | b' ' | 0x00..=0x1F | 0x7F` (plus email
+       domain class bits).
    - **Escape-Parity Mode Summaries (`[EscCloseStats; 2]` & `[RawDestStats; 2]`)**:
-     For modes where `\` escapes delimiters (`Formula` `$` / `$$` / `\)`,
-     `LinkTitle` `"` / `'` / `)`, `AttrBlock` `}`, `AutolinkAngle` `>`, and raw
-     link destinations), trailing backslash parity at the end of `L` determines
-     whether byte `0` of `R` is escaped. Each piece therefore stores a 2-element
-     transition indexed by `entry_escaped: bool` (`0` or `1`), carrying
-     `exit_odd_backslash: bool` and seam byte fusion (`$` | `$`, `\` | `)`).
-     `[RawDestStats; 2]` tracks `(first_stop: Option<u32>, paren_balance: Balance,
-     max_open_excess: u8, exit_odd_backslash: bool)` enforcing the repository's
-     `RESOURCE_DESTINATION_BALANCE_MAX = 32` (`util/constant.rs:235`).
-3. **Exact Two-Stage Coupling Between Lexical Spans, Brackets, `](dest "title")`, and Emphasis**:
-   - **Stage A (Piece Lexical Scan & Opaque Atom Veiling)**: Each edited piece
-     is scanned once in `normal_view`. High-precedence opaque atoms (`Code(n)`,
-     `AutolinkAngle`, `HtmlInline`, `Formula`, `Comment`) query their closer
-     monoid via `run_ahead` in `O(log P)`: if closed at `q`, interior pieces
-     `(p + 1 .. q - 1)` project `veiled_view` (masking out all inner brackets and
-     delimiters in `O(log P)`); if unclosed (`Miss::Exhausted`), only the opener
-     is marked `MarkState::Unclosed`.
-   - **Stage B (Single-Pass Bracket Stack, `O(log P)` Resource Suffix Probe, and Scoped Emphasis)**:
-     - `SpanRun` (`offers` / `shows` bitmask of net unpaired markers in
-       `TileStats`) skips balanced untouched piece runs in `O(log P)`.
-     - Across pieces with active brackets in a paragraph, **one single forward
-       bracket-stack walk** (replacing `couple`'s `O(K^2)` outer retry loop!)
-       tracks active `[` / `![` / `[^` / `^[` openers.
-     - When `]` at `close_pos` matches an active opener (not deactivated by an
-       inner formed `Link` per CommonMark §6.3!), and `](` follows `close_pos`,
-       the driver probes `[RawDestStats; 2]` + `[TitleCloseStats; 2]` via
-       `TileTree::run_ahead` in **`O(log P)`** (zero 40 KiB buffer copying!):
-       - **On match at `suffix_end`**: `[open_pos .. suffix_end)` forms `Link` /
-         `Embed`; interior pieces of `(close_pos + 2 .. suffix_end)` switch to
-         `string_veiled_view` (suppressing any brackets/delimiters inside the
-         URL/title in `O(log P)`), scanning advances past `suffix_end`, and if a
-         `Link` formed, all outer `[` link openers on the stack are marked
-         `inactive = true`.
-       - **On `Miss`**: Zero bytes after `close_pos + 1` are consumed by `](`;
-         resolution immediately falls back to `[text][ref]` / `[label][]` /
-         `[label]` lookup in `RelationIndex` (recording the `DefKey` dependency
-         and `MarkState::Unresolved` on miss), while pieces after `close_pos + 1`
-         retain their pre-scanned `normal_view` brackets and delimiters!
-     - Emphasis pairing (`attention` with CommonMark `openers_bottom` and rule
-       of three) runs **independently inside each matched bracket span** (whose
-       delimiters cannot cross `[` or `]`) and in one forward pass over top-level
-       paragraph pieces that expose non-zero `SpanRun` attention bits.
+     For modes where `\` escapes delimiters (`Formula` `$`/`$$`/`\)`,
+     `LinkTitle`, `AttrBlock`, and raw link destinations), each piece stores a
+     2-state transition indexed by `entry_escaped: bool` tracking
+     `exit_odd_backslash: bool`, seam byte fusion (`$`|`$`, `\`|`)`), and for
+     `[RawDestStats; 2]` `RESOURCE_DESTINATION_BALANCE_MAX = 32`
+     (`util/constant.rs:235`).
+3. **Exact Left-to-Right Interleaving of Opaque Spans, Brackets, Resource Suffixes, and Emphasis (`*a [b* c]` vs ``[x](/a`b) *c* d` ``)**:
+   Emphasis **cannot** be partitioned by raw bracket tokens before knowing which
+   brackets form links: in `*a [b* c]`, `[b* c]` fails to form a link so `*a [b*`
+   pairs across `[`, whereas in `*a [b* c](/url)` the formed `Link` isolates its
+   interior delimiters so `*` inside `b* c` cannot pair outside! Conversely,
+   opaque spans and `](` resource suffixes mutually preempt each other in strict
+   left-to-right order (``[a `]` b](/url)`` vs ``[x](/a`b) *c* d` ``).
+   `Kernel::run_inline_host` resolves **all** of these in one unified
+   CommonMark `bracket_stack` + `delim_stack` pass:
+
+```rust
+// packages/markdown-core-rs/src/kernel/inline.rs (unified L2 inline cursor & pairing)
+
+pub struct BracketOpen {
+    pub open_pos: usize,
+    pub rule: RuleId,
+    pub token: PairToken,
+    /// Height of `delim_stack` right after this bracket opener was scanned.
+    pub delim_floor: usize,
+    /// Set to `false` on outer `[` link openers when an inner `Link` forms (CommonMark §6.3).
+    pub active: bool,
+}
+
+impl Kernel<'_> {
+    pub fn run_inline_host(&mut self, host: Bounds, in_cell: bool, ahead: SpanAhead<'_>) {
+        let mut cur = self.text.cursor_in(host);
+        while !cur.at_end() {
+            // Unchanged balanced piece-subtree skip (`O(log P)`) when inbound `(LexEntry, stack_stamp)`
+            // matches prior snapshot and `delim_stack`/`bracket_stack` have zero pending cross-piece state.
+            if let Some(skip_end) = self.skip_kept_subtree(&cur, ahead) {
+                cur.advance_to(skip_end);
+                continue;
+            }
+            match self.scan_next_inline(&mut cur, host, in_cell, ahead) {
+                // 1. Opaque atom (`Code(n)`, `Autolink`, `HtmlInline`, `Formula`, `Comment`):
+                //    `element`'s `scan` queried `ahead` in `O(log P)` and returned `next_pos = close_end`
+                //    (or opener end with `MarkState::Unclosed` on `Miss::Exhausted`).
+                InlineStep::Atom { next_pos } => cur.advance_to(next_pos),
+
+                // 2. Delimiter run (`*`, `_`, `~~`, `~`, `^`, `==`, `++`): push onto `delim_stack`.
+                InlineStep::Delimiter { pos, next_pos, token } => {
+                    self.delim_stack.push(DelimNode { pos, end: next_pos, token });
+                    cur.advance_to(next_pos);
+                }
+
+                // 3. Bracket opener (`[`, `![`, `[^`, `^[`, `[@`): record `delim_floor`.
+                InlineStep::BracketStart { pos, next_pos, rule, token } => {
+                    self.bracket_stack.push(BracketOpen {
+                        open_pos: pos,
+                        rule,
+                        token,
+                        delim_floor: self.delim_stack.len(),
+                        active: true,
+                    });
+                    cur.advance_to(next_pos);
+                }
+
+                // 4. Bracket closer `]` at `close_pos`: probe `ElementSpec::inline.pair` IMMEDIATELY
+                //    (which probes `](dest "title")` / `]{attrs}` via `ahead` in `O(log P)` BEFORE
+                //    the cursor ever visits bytes past `close_pos`, or checks `DefLookup`).
+                InlineStep::BracketClose { close_pos, close_end, close_tok } => {
+                    let Some(open) = self.pop_paired_bracket(close_tok) else {
+                        cur.advance_to(close_end);
+                        continue;
+                    };
+                    if open.active {
+                        match self.call_bracket_pair(&open, close_pos, close_end, close_tok, ahead) {
+                            PairVerdict::Paired { state, suffix_end, .. } => {
+                                // Formed construct isolates interior delimiters: pair & drain
+                                // `delim_stack[open.delim_floor..]` right now!
+                                self.resolve_delimiters_above(open.delim_floor);
+                                if self.is_link_rule(state.rule) {
+                                    self.deactivate_outer_link_brackets();
+                                }
+                                let resume_at = suffix_end.unwrap_or(close_end);
+                                self.emit_paired_bracket(&open, resume_at, state);
+                                // Advance directly to `resume_at` in `Text` mode, skipping all
+                                // bytes inside `(dest "title")` (so ``[x](/a`b) *c* d` `` never
+                                // opens a code span from the backtick inside `/a`b`!).
+                                cur.advance_to(resume_at);
+                                continue;
+                            }
+                            PairVerdict::Unresolved { probed_def, label_bounds } => {
+                                self.note_unresolved_ref(probed_def, label_bounds);
+                            }
+                            PairVerdict::Pass => {}
+                        }
+                    }
+                    // Unformed bracket (`*a [b* c]`): `open` was popped, leaving `delim_stack`
+                    // ABOVE `open.delim_floor` INTACT so outer `*` pairs across literal `[`!
+                    cur.advance_to(close_end);
+                }
+            }
+        }
+        // 5. Host end: drain unclosed brackets and pair all remaining top-level delimiters (`floor = 0`).
+        self.finish_unclosed_brackets();
+        self.resolve_delimiters_above(0);
+    }
+}
+```
 
 #### 2.3.5 Complete Affected-Line `eof_closer_mask` & Substring Closer Coverage (`G-PERF-5`)
 
@@ -919,8 +1211,8 @@ pub struct ContainerDelta {
   `[new_text.line_start_at(new_range.start) .. new_text.line_end_at(new_range.end)]`
   in `O(log N)` and queries `new_text.closer_mask(full_line_bounds)`.
 - **Complete 11-Bit Sound Over-Approximation `CloserMask` in `TextStats`**:
-  `TextStats` (`session/text.rs`, with 9-byte leaf-boundary prefix/suffix fusion
-  so mid-line HTML closing tags split across `TextLeaf` chunks are never missed!)
+  `TextStats` (`src/text.rs`, with 9-byte leaf-boundary prefix/suffix fusion so
+  mid-line HTML closing tags split across `TextLeaf` chunks are never missed!)
   maintains a `u16` `CloserMask` covering **every** unclosed-to-EOF block
   construct in the dialect:
   1. `FENCE_BACKTICK` (line contains `>= 3` `` ` ``)
@@ -953,9 +1245,14 @@ One single-pass `TapeWalker` in `src/session/read.rs` replaces both
 // packages/markdown-core-rs/src/session/mod.rs (public L5 reader surface)
 
 impl Snapshot {
-    /// Single-walk reader returning AST heads/nodes, lossless tokens, exact cross-piece
-    /// `WholeConstruct` bounds for every construct meeting `bounds`, and syntax flags.
+    /// Single-walk reader returning ordinal-free AST heads, complete nodes, lossless tokens,
+    /// exact cross-piece `WholeConstruct` bounds meeting `bounds`, and syntax flags (`O(log B + part)`).
     pub fn tile_read_in(&self, tile: usize, bounds: Bounds) -> Option<TilePart>;
+
+    /// On-demand `0`-based column index and slice of `Flow` alignments for cells in `bounds`
+    /// (`O(log B + part)` from `PieceStats.closed_cells`, keeping cached `TilePart`s ordinal-free).
+    pub fn cell_column_at(&self, tile: usize, byte: usize) -> Option<u32>;
+    pub fn part_table_columns(&self, tile: usize, bounds: Bounds) -> Option<(u32, Vec<crate::ast::Flow>)>;
 
     /// Universal intra-document declaration & usage lookup covering link references,
     /// footnotes (`G3`), heading anchors (`#slug` & `{#id}`), `#block-id#`, and `@specimen`.
@@ -1168,7 +1465,7 @@ pub enum RichFormatCommand {
 | `onTypeFormatting`, `formatting`, `rangeFormatting` | `onTypeFormatting` (`\n` `Enter` continuation/breakout + command closers); `formatting` / `rangeFormatting` (`Snapshot::format_markdown` canonical AST writer) | `onType`: `O(log B + piece)`; `range`: `O(range)` |
 | `selectionRange`, `inlayHint`, `codeLens`, `foldingRange`, `callHierarchy` | Syntactic `Token -> Content -> Construct -> Block -> Container -> Section -> Document` selection chain, `[ref]` URL hints, reference/backlink lenses, cross-link hierarchy | `selectionRange`: `O(log B + piece)` |
 | `textDocument/diagnostic` & `publishDiagnostics` | `TileFlag`s + cross-reference checks (`unresolved-reference`, `unresolved-footnote`, `broken-anchor`, `duplicate-id`, `unused-definition`, `unclosed-fence`, `unclosed-delimiter`, `unmatched-delimiter`) | `O(F log B)` |
-| Coordinates (`utf-8`, `utf-16`, `utf-32`) | `Unit::Utf32` (`G4`) and `SourceText::line_end` (`G6`) in `session/text.rs`; `Feature::name` / `from_name` (`G5`) generated from `docs/specs/features.json` | `O(log N)` |
+| Coordinates (`utf-8`, `utf-16`, `utf-32`) | `Unit::Utf32` (`G4`) and `SourceText::line_end` (`G6`) in `src/text.rs`; `Feature::name` / `from_name` (`G5`) generated from `docs/specs/features.json` | `O(log N)` |
 
 #### 2.4.5 Zero-I/O Cross-Platform `LspEngine` & Platform Packages (`G-LSP-3`)
 
@@ -1192,37 +1489,54 @@ pub enum RichFormatCommand {
 
 | Current Path / Symbol | Target Disposition | Replacement / Rationale |
 | --- | --- | --- |
+| `src/session/text.rs` & `src/session/sum.rs` | **Promote to top-level `src/text.rs` & `src/sum.rs` (`L1`)** (`session` retains `pub use crate::text::{SourceText, TextEdit, Unit}`) | Aligns physical namespaces 1-to-1 with `L1` so `L2` (`kernel/*`) and `L3` (`element/*`) forbid `crate::session::*` with zero exceptions while preserving public crate paths. |
 | `src/oracle.rs` + frozen pre-rewrite batch parser | **Isolate to `packages/markdown-core-oracle` (`[dev-dependencies]` only, `publish = false`)** | Removed from production `markdown-core` library/FFI/WASM binaries, **preserved 100%** as the independent three-way differential test & fuzz oracle (`incremental == fresh_open == baseline_parse`). |
 | `src/parser.rs`, `src/subtokenize.rs`, `src/resolve.rs`, `src/state.rs`, `src/choice.rs`, `src/tokenizer.rs`, `src/event.rs`, `src/ahead.rs`, `src/construct/*` | **Delete from `packages/markdown-core-rs/src/`** | Replaced by `src/contract.rs` (`L0`), `src/kernel/*` (`L2`), and `src/element/*` (`L3`). |
 | `markdown_core::events` (`src/lib.rs:43–72`) & `--events` flag in `src/bin/markdown-core.rs` | **Delete** | Zero external callers across `packages/`, `scripts/`, or `specs/`; depended on `parser::parse` and `event::Event`. |
 | `src/dump.rs` & `markdown-core [--batch] FILE` (`src/bin/markdown-core.rs`) | **Retain** | Public canonical ASCII dump contract (`docs/specs/canonical-ast-dump.md`), operating purely on `&ast::Node` and `markdown_core::parse`. |
 | `src/to_ast.rs` (`Compiler` `L80–2780` + `compile_tile_items` `L2783–3928`) & `driver::resolve_nested_links` | **Delete** | Replaced by `ElementSpec::semantic.lower` invoked by the single-pass `TapeWalker` in `src/session/read.rs`. |
-| `src/session/drive.rs` (`ScopeDriver` second `TileItem` state machine) & `tree::{TileItem, OpenHead, CloseTail, TileNode, clone_shifted}` | **Delete `session/drive.rs` & `TileItem` algebra** (`tests/modules.rs` updated in lockstep) | Consolidated into **one** single-pass `TapeWalker` in `src/session/read.rs` producing `TilePart` (`TileNodes` + `Token`s + `WholeConstruct`s) directly from `TapeRec`. |
-| `src/session/scope.rs` | **Retain & adapt to `TapeRec`** | Continues to own associative `TileTree` monoid views (`Bytes`, `Depths`, `Blocks`, `Peers`, `Spans`, `Tiles`, `Tokens`, `Seals`, `TickRunStats`, `RawCloseStats`). |
+| `src/session/drive.rs` (`ScopeDriver` second `TileItem` state machine), `NodeHead.offset`, & `tree::{TileItem, OpenHead, CloseTail, TileNode, clone_shifted}` | **Delete `session/drive.rs`, `NodeHead.offset`, & `TileItem` algebra** (`tests/modules.rs`, `tests/diffs/mod.rs`, `tests/checks/mod.rs`, bindings updated in lockstep) | Consolidated into **one** single-pass `TapeWalker` in `src/session/read.rs` producing ordinal-free `TilePart`s + on-demand `Snapshot::{cell_column_at, part_table_columns}`. |
+| `src/session/scope.rs` | **Retain & adapt to `TapeRec`** | Continues to own associative `TileTree` monoid views (`Bytes`, `Depths`, `Blocks`, `Peers` + `PeerTail`, `RowCells`, `TickRunStats`, `RawUnescapedClose`, `AutolinkClose`, `[EscCloseStats; 2]`, `[RawDestStats; 2]`). |
 | `DialectProfile::rules_in` (`src/session/profile.rs:352`, tested by `tests/freeze.rs:51`) | **Retain, backed by live `PhaseTable`** | Returns the exact topological rule sequence compiled into `PhaseTable` and executed by `Kernel`, so `tests/freeze.rs` guards live execution order. |
-| `TileRecord::{block_events, rel_items, alone}` & `InlineData::sub_events` & `Hull::bond` | **Delete** | Replaced by `PieceRecord { tape: Arc<[TapeRec]>, aux: Arc<TapeAux>, ... }` + seam-fusing closer monoids & two-view veiling (§2.3.4). |
+| `TileRecord::{block_events, rel_items, alone}` & `InlineData::sub_events` & `Hull::bond` | **Delete** | Replaced by `PieceRecord { tape: Arc<[TapeRec]>, aux: Arc<TapeAux>, ... }` + `SpanAhead` seam-fusing closer monoids (§2.3.4). |
 | `OrderKey(Vec<u64>)` & flat `DefSlot::{candidates, dependents}: Vec<...>` (`session/index.rs`) | **Replace in place** | Fixed 16-byte `Copy` `OrderKey { head: i64, low: u64 }` + `SumTree`-backed `DefSlot` (`O(log c)` worst-case duplicate updates, zero cardinality branches; §2.3.1). |
-| `Finder::sweep` (`O(B_container)`), `PER_TILE = 1200` / `LISTED` in `check-rust-sublinear.mjs`, and `G8` exception in `markdown-core-lsp/tests/locality.rs` | **Delete** | Replaced by `EditDiff::containers: Vec<ContainerDelta>` (`O(changed_containers)`; §2.3.2). |
+| `Finder::sweep` (`O(B_container)`), `Cause::Container`, single-range `TileDelta.touched`, `PER_TILE = 1200` / `LISTED` in `check-rust-sublinear.mjs`, and `G8` exception in `markdown-core-lsp/tests/locality.rs` | **Delete / upgrade** (`tests/diffs/mod.rs` A2.1 & `check_part` updated in lockstep) | Replaced by `EditDiff::containers: Vec<ContainerDelta>` (`O(changed_containers)`), `TileDelta::touched_parts: Box<[Bounds]>`, and synchronized `A2.1-Tile` + `A2.1-Container` + `check_part` contracts (§2.3.2–§2.3.3). |
 | Manual share stitchers in `markdown-core-lsp` (`facts::whole`, token-probing, `features::joins`, `features::label_at`) | **Delete** | Replaced by `Snapshot::tile_read_in` (`TilePart` with core-computed `WholeConstruct` bounds; §2.4.1). |
 
 #### 2.5.2 Mechanical CI Gates Protecting the Target Invariants
 
 1. **Acyclic Tier & Element Isolation Gate (`tests/modules.rs` `FORBIDDEN` + `compile_size` assertions)**:
-   - Enforces the exact 8-tier DAG of §2.1: `contract` -> `text` -> `kernel` ->
-     `element` -> `session::{profile, tree, scope, index, driver}` ->
+   - Enforces the exact 8-tier DAG of §2.1: `{ast, contract}` -> `{text, sum, util}` ->
+     `kernel` -> `element` -> `session::{profile, tree, scope, index, driver}` ->
      `session::{read, context, command, format}` -> `{wire, ffi}`.
-   - Forbids any `src/element/<a_rule>.rs` from importing `src/element/<b_rule>.rs`
-     or `crate::session::*`; forbids `src/kernel/*` from importing
-     `crate::element::*` or `crate::session::{profile, tree, scope, index, driver, read}`.
+   - Exception-free namespace prohibitions: forbids **every** `src/kernel/*.rs`
+     and `src/element/*.rs` from importing `crate::session::*` (and forbids
+     `src/element/<a_rule>.rs` from importing `src/element/<b_rule>.rs` and
+     `src/kernel/*` from importing `crate::element::*`); restricts UTF-16/UTF-32
+     arithmetic to `src/text.rs` alone.
    - Compile-time `assert!(size_of::<TapeRec>() == 16)` and
      `assert!(size_of::<ElemState>() == 16)`.
-2. **Three-Way Differential Oracle & EOF-Closer Fuzz Gate (`tests/edits.rs`, `fuzz/`)**:
+2. **Pre-Cutover Monoid Associativity & Forced Multi-Piece Seam Gate (`tests/piece_seams.rs`, active from Stage 3)**:
+   - Property-tests associativity `combine(combine(A, B), C) == combine(A, combine(B, C))`
+     and identity laws for every piece summary (`TickRunStats`,
+     `RawUnescapedClose`, `AutolinkClose`, `[EscCloseStats; 2]`,
+     `[RawDestStats; 2]`, `RowCells`, `PeerTail`, `CloserMask`) across split
+     multi-byte delimiters (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`, `\|)`,
+     `\` + `>`, and odd/even trailing backslashes).
+   - Forces piece cuts at **every UTF-8 char boundary** (exhaustive 2-cut and
+     3-cut sweeps on adversarial seam fixtures, plus seeded random `1..=32` B
+     tiny-piece cuts across all `4,199` fixtures and `676` upstream examples),
+     running `Kernel::step_line` + `Kernel::run_inline_host` over `SliceAhead`
+     and asserting **100% AST, `Token`, and `MarkState` invariance** against
+     unsplit single-piece execution and `oracle::baseline_parse` prior to Stage 4.
+3. **Three-Way Differential Oracle, `A2.1` Diff Completeness, & EOF-Closer Fuzz Gate (`tests/edits.rs`, `tests/diffs/mod.rs`, `fuzz/`)**:
    - At every edit step across all seeded fuzzers and dedicated
      `eof_edits_under_unclosed_openers` sequences (appending/deleting bytes
      completing `` ``` ``, `~~~`, `:::`, `$$`, `\]`, `---`, `...`, `%%`, and
      HTML closers `-->`, `?>`, `]]>`, `</script|pre|style|textarea>`), asserts
-     `incremental_snapshot == fresh_session_open == markdown_core_oracle::baseline_parse`.
-3. **Zero-Exemption Sublinear & Output-Sensitive Callgrind Gate (`scripts/correctness/check-rust-sublinear.mjs`)**:
+     `incremental_snapshot == fresh_session_open == markdown_core_oracle::baseline_parse`,
+     plus `A2.1-Tile`, `A2.1-Container`, and `check_part` over `touched_parts`.
+4. **Zero-Exemption Sublinear & Output-Sensitive Callgrind Gate (`scripts/correctness/check-rust-sublinear.mjs`)**:
    - `LISTED` and `PER_TILE` are deleted.
    - **Constant-output local shapes (`|Δpieces| = O(1)`)** must satisfy raw
      instruction ratio `<= 1.5×` at `10×` document size at `"start"`, `"middle"`,
@@ -1234,7 +1548,7 @@ pub enum RichFormatCommand {
      - `duplicate-def-winner-edit` (`N` duplicate `[dup]: /url_i` definitions,
        deleting/inserting/modifying the winner with `0` and `1` dependents);
      - `fenced-info-edit`, `callout-header-edit`, `trailing-anchor-attach`;
-     - `wide-table-body-pipe` (`40,000` cells);
+     - `wide-table-body-pipe` (`40,000` cells, including full rows `row_cells == table_cols`);
      - `long-dest-line`, `long-attr-line`, `long-wide-backtick-code` (`> 64`
        backticks, interior and veiled edits);
      - `loose-end-paragraph` (`10,000`-line paragraph with static unmatched `[`
@@ -1242,14 +1556,15 @@ pub enum RichFormatCommand {
      - `eof-append-under-unclosed`.
    - **Genuinely cascading shapes (`|Δpieces| = Θ(K)`)**—specifically
      `toggle-leading-backtick` (on `` `a` `b` `c` ... ``),
-     `toggle-leading-emphasis`, `wide-table-col-count-change`, and
+     `toggle-leading-emphasis`, `wide-table-col-count-change`,
+     `setext-underline-toggle` (on a multi-tile paragraph), and
      `unclosed-bof-fence-toggle`—assert both:
      (a) `diff.tiles.len()` equals the exact oracle semantic tile diff (zero
      over-invalidation), and
      (b) **normalized instructions per changed piece**
      `(instructions / diff.tiles.len())` stays within `<= 1.5×` from `N` to
      `10N`!
-4. **Rich-Command, Non-Monotonicity, and Extensibility Suite (`markdown-core-lsp/tests/commands.rs`, `tests/element_audit.rs`, `tests/extensibility.rs`)**:
+5. **Rich-Command, Non-Monotonicity, and Extensibility Suite (`markdown-core-lsp/tests/commands.rs`, `tests/element_audit.rs`, `tests/extensibility.rs`)**:
    - Keystroke-by-keystroke typing of all 43 canonical constructs **plus
      non-monotonic sequences** (`**ABC*` -> `**ABC**`, `*(*foo*)*`, remote
      `[id]:` insertion/removal, fence open/close) verifying `RichPatch` tree
