@@ -3,107 +3,112 @@
 This execution plan lands the target architecture and code-level blueprint
 defined in
 [`docs/architecture/callback-kernel-and-command-lsp.md`](../architecture/callback-kernel-and-command-lsp.md)
-across `packages/markdown-core-rs`, `packages/markdown-core-lsp`, and the Swift,
+across `packages/markdown-core-rs`, `packages/markdown-core-oracle` (dev-only
+differential reference crate), `packages/markdown-core-lsp`, and the Swift,
 Kotlin, and ECMAScript bindings.
 
-Every stage below is a self-contained, CI-green pull request slice. Legacy and
-parallel mechanisms are deleted completely at cutover (Stage 4 and Stage 6),
-leaving one callback-driven parsing kernel, one relative tape representation,
-zero sublinear gate exemptions, and one cross-platform Command-LSP engine.
+Every stage below is a self-contained, **CI-green** pull request slice:
+- Stages 1–3 build and test `src/contract.rs`, `src/kernel/*`, and
+  `src/element/*` under `#[cfg(test)]` against the independent differential
+  oracle **without** running two active state machines in the production entry
+  path.
+- Stage 4 performs the single atomic production cutover, freezes the legacy
+  batch parser into `packages/markdown-core-oracle` (`[dev-dependencies]` only),
+  deletes every superseded file from `packages/markdown-core-rs/src/`, removes
+  `LISTED` and `PER_TILE`, and activates all hard Callgrind sublinear gates.
+- Stage 9 closes the migration with a section-by-section audit against
+  `callback-kernel-and-command-lsp.md`.
 
 ---
 
 ## Stage Checklist
 
-### Stage 0 — Boundary Gates, Coordinate Closure (`G4–G6`), and Adversarial Locality Harness
+### Stage 0 — Acyclic Tier Gate, Coordinate Closure (`G4–G6`), and Diagnostic Locality Harness
 
-- [ ] Extend `packages/markdown-core-rs/src/session/text.rs` (`TextStats`, `SourceText`, `Unit`) with `Unit::Utf32` (`G4`) and `SourceText::line_end(line)` (`G6`), keeping all UTF-16 and UTF-32 code-unit arithmetic isolated to `session/text.rs` (`tests/modules.rs`).
+- [ ] Extend `packages/markdown-core-rs/src/session/text.rs` (`TextStats`, `SourceText`, `Unit`) with `Unit::Utf32` (`G4`), `SourceText::line_end(line)` (`G6`), and the 11-bit `CloserMask` (with 9-byte leaf-boundary prefix/suffix fusion for mid-line HTML closing tags `-->`, `?>`, `]]>`, `</script|pre|style|textarea>`), keeping all UTF-16 and UTF-32 code-unit arithmetic isolated to `session/text.rs`.
 - [ ] Extend `scripts/tools/generate-features.mjs` to generate `Feature::name(&self) -> &'static str` and `Feature::from_name(name: &str) -> Option<Self>` from `docs/specs/features.json` (`G5`), removing `Debug`-string matching in `packages/markdown-core-lsp/src/server.rs`.
-- [ ] Extend `packages/markdown-core-rs/tests/modules.rs` with mechanical import-boundary rules for `src/kernel/*` and `src/element/*`:
-  - Forbid any `src/element/<a_rule>.rs` from importing another `src/element/<b_rule>.rs`.
-  - Forbid `src/kernel/*` from importing concrete `src/element/<rule>` modules (all dispatch must flow through `ElementSpec` tables).
-- [ ] Expand `packages/markdown-core-rs/tests/shapes/mod.rs` and `examples/sublinear.rs` with the missing front, middle, and tail adversarial shapes (`repeated-bof-insert`, `repeated-midpoint-insert`, `duplicate-def-winner-edit`, `fenced-info-edit`, `callout-header-edit`, `trailing-anchor-attach`, `wide-table-head-pipe`, `wide-table-body-pipe` at `40,000` cells, `long-dest-line`, `long-attr-line`, `long-wide-backtick-code`, `loose-end-paragraph`, `eof-append-under-unclosed`) and record per-position maxima for `SPREAD` shapes alongside sums.
+- [ ] Encode the 8-tier acyclic DAG (`L0 contract/ast` <- `L1 text` <- `L2 kernel` <- `L3 element` <- `L4 session::{profile, tree, scope, index, driver}` <- `L5 session::{read, context, command, format}` <- `L6 wire/ffi`) into `packages/markdown-core-rs/tests/modules.rs` `FORBIDDEN`:
+  - Forbid `src/element/<a_rule>.rs` from importing any sibling `src/element/<b_rule>.rs` or `crate::session::*`.
+  - Forbid `src/kernel/*` from importing `crate::element::*` or `crate::session::{profile, tree, scope, index, driver, read, context, command, format}`.
+- [ ] Add the new adversarial shapes (`repeated-bof-insert`, `repeated-midpoint-insert`, `duplicate-def-winner-edit`, `fenced-info-edit`, `callout-header-edit`, `trailing-anchor-attach`, `wide-table-body-pipe` at `40,000` cells, `wide-table-col-count-change`, `long-dest-line`, `long-attr-line`, `long-wide-backtick-code`, `loose-end-paragraph`, `toggle-leading-backtick`, `toggle-leading-emphasis`, `unclosed-bof-fence-toggle`, `eof-append-under-unclosed`) to `packages/markdown-core-rs/tests/shapes/mod.rs`:
+  - Run **immediate correctness and oracle equivalence** on all new shapes in `tests/edits.rs` (including dedicated `eof_edits_under_unclosed_openers` differential fuzzing), keeping Stage 0 100% CI-green.
+  - Record diagnostic baseline instruction counts in `examples/sublinear.rs --report-pending` (including per-position maxima for `SPREAD`) **without** adding temporary exemptions; hard Callgrind enforcement activates in Stage 4 once the kernel and index cut over.
 - [ ] Verify Stage 0 with `cargo test --workspace --locked` and `pnpm verify`.
 
-### Stage 1 — `L1` Callback Kernel, Zero-Copy `RopeCursor`, Single `Tape`, and Live `PhaseTable`
+### Stage 1 — `L0` Vocabulary, `L2` Callback Kernel, Zero-Copy `RopeCursor`, and Exact 16-Byte `TapeRec` (Test-Isolated)
 
-- [ ] Create `packages/markdown-core-rs/src/kernel/{mod.rs, cursor.rs, tape.rs, table.rs, pair.rs, run.rs}` obeying `tests/names.rs` (`g`/`j`/`y`-free identifiers) and `tests/modules.rs` (zero interior mutability):
-  - `RopeCursor<'a>`: direct zero-copy scanning across `Arc<TextLeaf>` slices (`512..=1024` B) plus `O(log N)` `LineScan` and `RowScan` summary queries.
-  - `TapeRec` (`16` bytes, `Copy`), `RecSort` (`Enter`, `Exit`, `Leaf`), `LeafSort` (`Content`, `Delimiter`, `Prefix`, `Space`, `Literal`), and `ElemState` (`16` bytes, `Copy`).
-  - `BarrenCache` keyed by `(RuleId, rel_offset)` storing `Miss::{Exhausted, Refused}` for linear negative-lookahead memoization.
-  - `PairArena`: generic delimiter-run and bracket candidate stack invoking `InlineHooks::pair`.
-- [ ] Create `packages/markdown-core-rs/src/element/{mod.rs, spec.rs}` defining `ElementSpec`, `ByteMask`, `FlowKind`, `BlockHooks` (`open`, `cont`, `settle`), `InlineHooks` (`scan`, `pair`), and `SemanticHooks` (`lower`, `slots`, `spell`, `command`).
-- [ ] Wire `DialectProfile` (`src/session/profile.rs`) to compile enabled `ElementSpec`s and topological `before`/`after` constraints into a live 256-byte `PhaseTable` executed directly by `kernel::run`, eliminating dead `ordered_per_phase` drift (`G-ARCH-3`).
-- [ ] Add unit and property tests verifying that reordering or disabling any `RuleId` in `ProfileBuilder` immediately governs kernel dispatch, and that `RecSort::Leaf` records partition `[0, piece_len)` without gaps.
+- [ ] Create `packages/markdown-core-rs/src/contract.rs` (`L0`) defining `RuleId`, `Phase`, `MarkRole`, `MarkState`, `DefKey`, `DefRecord`, `Miss`, `#[repr(C)] ElemState` (`assert!(size_of::<ElemState>() == 16)`), and `#[repr(C)] TapeRec` (`assert!(size_of::<TapeRec>() == 16)`), obeying `tests/names.rs` (`g`/`j`/`y`-free identifiers).
+- [ ] Implement `RopeCursor<'a>` in `packages/markdown-core-rs/src/session/text.rs` (`L1`) reading directly across `512..=2048`-byte `Arc<TextLeaf>` slices plus `O(log N)` `LineScan`, `RowScan`, and `CloserMask` queries.
+- [ ] Create `packages/markdown-core-rs/src/kernel/{mod.rs, probe.rs, table.rs, pair.rs, run.rs}` (`L2`, gated under `#[cfg(test)]` until Stage 4 cutover so production runs only one engine at a time):
+  - `ElementSpec`, `ByteMask`, `FlowKind`, `BlockProbe`, `ProbeOutcome` (`Claim`, general `FoldPrior`, `Miss`—zero construct-specific `RecastProse`/`AttachMeta` or `can_interrupt_paragraph: bool`), `ContOutcome`, `InlineProbe`, `InlineOutcome`, `PairArena`, `BarrenCache`, and the 2-step lazy-continuation protocol in `Kernel::step_line`.
+  - Live 256-byte `PhaseTable` compiled from active `ElementSpec`s and topological `before`/`after` constraints.
+- [ ] Add unit and property tests verifying that reordering or disabling any `RuleId` immediately governs `PhaseTable` dispatch, and that `TapeRec` leaf records partition `[0, piece_len)` without gaps.
 
-### Stage 2 — Port All Container and Block Elements to Isolated `src/element/*.rs` Callbacks
+### Stage 2 — Port All Container and Block Elements to Isolated `src/element/*.rs` Callbacks + `block_skeleton` Harness
 
-- [ ] Implement isolated `ElementSpec` modules for the five container constructs under `packages/markdown-core-rs/src/element/`:
-  - `quote.rs` (`BlockQuote`), `list_item.rs` (`ListItem` + `task_check.rs`), `footnote_def.rs` (`FootnoteDefinition`), `directive_box.rs` (`DirectiveContainer`), and `def_body.rs` (`DefinitionBody`), using `BlockHooks::{open, cont}` directly on `RopeCursor` with zero scratch child `Tokenizer` allocations (`G-PERF-6`).
-- [ ] Implement isolated `ElementSpec` modules for all block/flow leaves and recasting constructs:
-  - `blank_line.rs`, `frontmatter.rs`, `code_indented.rs`, `callout.rs`, `raw_fence.rs`, `formula.rs` (block mode), `html_flow.rs`, `heading_atx.rs`, `heading_setext.rs` (`SettleOutcome::RecastProse`), `thematic_break.rs`, `directive_leaf.rs`, `comment.rs` (block mode), `block_id.rs` (`SettleOutcome::AttachMeta`), `def_term.rs`, `table.rs` (`FlowKind::TableRows`), `reference_def.rs`, and `paragraph.rs`.
-- [ ] Implement `SemanticHooks::lower` on each block `ElementSpec` to construct canonical `ast::Kind` shells directly from `(ElemState, TapeAux, children)` without `Event` or `TileItem` intermediates.
-- [ ] Verify block-level equivalence across all `4,199` shared fixtures and `676` upstream examples under both `Base::Core` and `Base::CommonMark`.
+- [ ] Implement isolated `ElementSpec` modules (`L3`, `#[cfg(test)]` until Stage 4) for the five containers under `packages/markdown-core-rs/src/element/`:
+  - `quote.rs`, `list_item.rs` (+ `task_check.rs`), `footnote_def.rs`, `directive_box.rs`, and `def_body.rs` using `BlockHooks::{open, cont}` on `RopeCursor` with zero scratch child `Tokenizer` allocations (`G-PERF-6`).
+- [ ] Implement isolated `ElementSpec` modules for all block/flow leaves and `FoldPrior` transforms:
+  - `blank_line.rs`, `frontmatter.rs`, `code_indented.rs`, `callout.rs`, `raw_fence.rs`, `formula.rs` (block mode), `html_flow.rs`, `heading_atx.rs`, `heading_setext.rs` (`ProbeOutcome::FoldPrior`), `thematic_break.rs`, `directive_leaf.rs`, `comment.rs` (block mode), `block_id.rs` (`ProbeOutcome::FoldPrior`), `def_term.rs`, `table.rs`, `reference_def.rs`, and `paragraph.rs`.
+- [ ] Build `packages/markdown-core-rs/tests/block_skeleton.rs` (strip inline children of every `InlineHost` to exact host byte slice lists `Vec<Bounds>` plus container/leaf `Kind` shells, attributes, anchors, list `tight`, fence `closed`, and `DefRecord`s) and verify 100% block-skeleton equivalence between `kernel` and `oracle::baseline_parse` across all `4,199` shared fixtures and `676` upstream examples under both `Base::Core` and `Base::CommonMark`.
 
-### Stage 3 — Port All Inline Elements to `InlineHooks`, Parameterized Span Summaries, and `O(d + log K)` Tree Pairing
+### Stage 3 — Port All Inline Elements, Exact Seam-Fusing Closer Monoids, and Two-Stage Pairing
 
 - [ ] Implement isolated `ElementSpec` modules for all inline atoms, delimiters, and bracket constructs under `packages/markdown-core-rs/src/element/`:
   - Atoms: `escape.rs`, `char_ref.rs`, `hard_break.rs`, `raw_inline.rs`, `autolink.rs`, `autolink_literal.rs`, `html_inline.rs`, `formula.rs` (inline mode), `comment.rs` (inline mode), `cross_link.rs`, `directive_inline.rs`, `topic.rs`, `attributes.rs`.
-  - Paired delimiters & brackets: `attention.rs` (`*`, `_`, `~~`, `~`, `^`, `==`, `++` via `InlineHooks::pair` honoring `Feature::LooseFlanks`) and `bracket.rs` + `citation.rs` (`[`, `![`, `[^`, `^[`, `[...]{.attrs}`, `[@cite]` via `InlineHooks::pair` + `CiteScan` monoid).
-- [ ] Implement parameterized multi-piece closer-location monoids and two-view `(normal_view, veiled_view)` projection in `TileStats` (`G-PERF-4`): boundary backtick fusion + `ticks_1_to_64: u64` + sparse `LargeTickIndex` for unrestricted `usize` code span lengths, `RawDestScan` parenthesis-balance monoid (`LINK_DESTINATION_BALANCE_MAX = 32`), and `StopByteMask` for titles, attributes, autolinks, formulas, comments, and HTML.
-- [ ] Replace iterative multi-line `couple` (`O(K^2)` worst case) with `O(d + log K)` tree-guided monoid pairing over `TileTree` (`BracketBalance` and `DelimiterSummary`), re-evaluating only pieces whose boundary pairing verdict changed.
-- [ ] Verify byte-identical canonical AST, lossless `Token` partitions, and `specs/editor/mark-states.json` prefix tables across all `4,199` fixtures and seeded edit fuzzers.
+  - Paired delimiters & brackets: `attention.rs` (`*`, `_`, `~~`, `~`, `^`, `==`, `++` honoring `Feature::LooseFlanks`) and `bracket.rs` + `citation.rs` (`[`, `![`, `[^`, `^[`, `[...]{.attrs}`, `[@cite]`).
+- [ ] Implement the mode-specific seam-fusing closer monoids in `src/session/scope.rs` (`G-PERF-4`):
+  - `TickRunStats` separating boundary `lead_ticks`/`tail_ticks`/`all_ticks` from strictly interior `inner_small: u64` (`1..=64`) and `inner_max_large: u32` (`> 64`, backed by `LargeTickIndex`) so boundary fragments never pollute OR bitmaps.
+  - `RawUnescapedClose` (seam fusion for `-->`, `?>`, `]]>`, `%%`), `[EscCloseStats; 2]` (indexed by `entry_escaped: bool` for `$`/`$$`/`\)`, link titles, attributes, autolinks), and `[RawDestStats; 2]` (enforcing `RESOURCE_DESTINATION_BALANCE_MAX = 32` from `util/constant.rs:235`).
+- [ ] Wire the two-stage inline runner (Stage A opaque atom veiling + Stage B single-pass bracket stack with link-inside-link deactivation, `O(log P)` `RawDestStats`/`TitleCloseStats` suffix probe, reference fallback, and bracket-scoped emphasis).
+- [ ] Verify full three-way AST equivalence (`kernel` == `oracle::baseline_parse`), lossless `Token` partitions, and `specs/editor/mark-states.json` prefix tables across all `4,199` fixtures, `676` upstream examples, and seeded fuzzers.
 
-### Stage 4 — Kernel Cutover, Legacy Deletion, `OrderStamp` / `CandidateTree`, `ContainerDelta`, and Zero-Exemption Sublinear Gates
+### Stage 4 — Atomic Production Cutover, `markdown-core-oracle` Isolation, Complete Legacy Deletion, and Hard Sublinear Gates
 
-- [ ] Cut `PieceRecord` (`src/session/tree.rs`) and `session/driver.rs` over to `Arc<[TapeRec]>` + `Arc<TapeAux>` exclusively:
-  - Delete `block_events`, `InlineData::sub_events`, `rel_items: Arc<Vec<TileItem>>`, `TileRecord::alone`, `Hull::bond` / `part`, and throwaway `chain_break` compilations (`G-ARCH-1`, `G-ARCH-2`).
-- [ ] Replace `OrderKey(Vec<u64>)` and flat `DefSlot::{candidates, dependents}: Vec<...>` in `src/session/index.rs` with two-level fixed-size `OrderStamp { bucket: BucketId, local_tag: u64 }`, de-amortized `BucketTags: PersistentRadixVec<u128>`, and order-aware persistent balanced `CandidateTree` (`O(log B)` worst-case insert/remove/winner selection even for `c = Θ(B)` duplicate labels, with zero single-candidate cardinality branches; `G-PERF-1`).
-- [ ] Add `EditDiff::containers: Vec<ContainerDelta>` (`src/session/mod.rs`), delete `Finder::sweep` (`O(B_container)`), remove `columns` from body-row `FlowState` checkpoints, move cell offsets to the `PieceStats` cell-count monoid (`G-PERF-2`, `G-PERF-3`), and guard unclosed-to-EOF reach with `eof_closer_mask: LineMask` (`G-PERF-5`).
-- [ ] Update the `MCB4` `status = 2` diff wire codec (`src/wire.rs`, `docs/architecture/wire-format.md`) and the three platform diff decoders (`packages/swift-markdown-core`, `packages/kotlin-markdown-core`, `packages/es-markdown-core`) in lockstep to carry `containers: [ContainerDelta]`.
-- [ ] Delete all superseded legacy files and symbols:
-  - Remove `src/parser.rs`, `src/oracle.rs`, `src/subtokenize.rs`, `src/resolve.rs`, `src/state.rs`, `src/choice.rs`, `src/tokenizer.rs`, `src/event.rs`, `src/to_ast.rs`, and `src/construct/*` (replaced by `src/kernel/*` and `src/element/*`).
-  - Update `packages/markdown-core-rs/tests/{modules.rs, freeze.rs}` and `scripts/tools/rust-recursion.json` (`pnpm check:rust-recursion`) in lockstep so zero stale call-graph entries remain.
-  - Rebuild `packages/swift-markdown-core/MarkdownCoreWire.xcframework` via `pnpm build:swift-parser`.
-- [ ] Remove `LISTED` and `PER_TILE = 1200` from `scripts/correctness/check-rust-sublinear.mjs`, remove the `G8` exception from `packages/markdown-core-lsp/tests/locality.rs`, and enforce `p95 <= 20%` across all local edit scenarios in `examples/bench_edits.rs`.
-- [ ] Pass `pnpm check:rust-linear`, `pnpm check:rust-sublinear`, `pnpm check:rust-recursion`, `pnpm test:rust`, binding test suites, and `pnpm verify`.
+- [ ] Extract and freeze the pre-rewrite batch reference parser into a workspace test-only crate `packages/markdown-core-oracle` (`publish = false`, listed only under `[dev-dependencies]` of `packages/markdown-core-rs` and `fuzz`) so three-way differential testing (`incremental == fresh_open == markdown_core_oracle::baseline_parse`) is preserved while zero legacy code enters production builds.
+- [ ] Cut `PieceRecord` (`512..=2048` B), `session/driver.rs`, and `session/read.rs` over to `Arc<[TapeRec]>` + `Arc<TapeAux>`:
+  - Consolidate AST lowering and token/construct reading into one single-pass `TapeWalker` in `src/session/read.rs`; delete `src/session/drive.rs` (`ScopeDriver`), `TileItem`, `OpenHead`, `CloseTail`, `TileNode`, `tree::clone_shifted`, `block_events`, `InlineData::sub_events`, `TileRecord::alone`, `Hull::bond` / `part`, and throwaway `chain_break` compiles.
+  - Wire `DialectProfile::rules_in` (`src/session/profile.rs:352`) directly to the live `PhaseTable` so `tests/freeze.rs` guards live execution order.
+- [ ] Upgrade `src/session/index.rs` in place: replace unbounded `OrderKey(Vec<u64>)` with fixed 16-byte `Copy` `OrderKey { head: i64, low: u64 }` (signed BOF/EOF `±ORDER_STEP` + Bender et al. ESA 2002 local tag-range re-spacing updating `PieceRecord`-owned entries directly) and replace flat `Vec`s in `DefSlot` with `session::sum::SumTree` (`O(log c)` duplicate updates, zero cardinality branches; `G-PERF-1`).
+- [ ] Add `EditDiff::containers: Vec<ContainerDelta>` (`src/session/mod.rs`), delete `Finder::sweep`, update `PieceStats` cell-count monoid (`G-PERF-2`, `G-PERF-3`), guard unclosed-to-EOF wakeups with complete post-edit line `CloserMask` (`G-PERF-5`), and update `MCB4` `status = 2` diff codecs in Rust, Swift, Kotlin, and ES in lockstep.
+- [ ] Delete every superseded file and entry point from `packages/markdown-core-rs`:
+  - Delete `src/parser.rs`, `src/oracle.rs`, `src/subtokenize.rs`, `src/resolve.rs`, `src/state.rs`, `src/choice.rs`, `src/tokenizer.rs`, `src/event.rs`, `src/ahead.rs`, `src/to_ast.rs`, `src/construct/*`, `src/session/drive.rs`, `markdown_core::events` (`src/lib.rs:43–72`), and the `--events` flag in `src/bin/markdown-core.rs` (retaining `src/dump.rs` and `markdown-core [--batch] FILE`).
+  - Update `packages/markdown-core-rs/tests/modules.rs`, `scripts/tools/rust-recursion.json` (`pnpm check:rust-recursion`), and `MarkdownCoreWire.xcframework` (`pnpm build:swift-parser`) in lockstep.
+- [ ] Remove `LISTED` and `PER_TILE = 1200` from `scripts/correctness/check-rust-sublinear.mjs`, remove the `G8` exception from `packages/markdown-core-lsp/tests/locality.rs`, activate all Stage 0 constant-output (`<= 1.5×` raw, including `SPREAD` max) and cascading (`<= 1.5×` per changed piece + oracle-exact `diff.tiles.len()`) Callgrind gates, and enforce `p95 <= 20%` across all local edit scenarios in `examples/bench_edits.rs`.
 
-### Stage 5 — `L4` Consolidated Readers, Incremental `CursorContext` / `Slot` / `spell`, Rich-Command Planner, and Formatter
+### Stage 5 — `L5` Consolidated Readers, Incremental `CursorContext` / `Slot` / `spell`, Rich-Command Planner, and Formatter
 
-- [ ] Implement `Snapshot::tile_read_in` (`src/session/read.rs`) returning `TilePart { bounds, path, nodes, piece, tokens, constructs: Vec<WholeConstruct>, flags: Vec<TileFlag> }` in one single walk over `TapeRec` + `TileTree` summaries (`G-LSP-6`).
-- [ ] Implement `Snapshot::resolve_dest` covering link references, footnotes (`G3`), heading anchors (`#slug` and explicit `{#id}`), standalone `#block-id#`, and `@specimen` declarations.
-- [ ] Implement `Snapshot::context_at(byte)` (`src/session/context.rs`, `O(log B + piece)` directly from `TapeRec` open constructs and `MarkState::Unclosed` delimiters) and `Snapshot::spell_slot` across all 14+ schema `SlotKind`s by implementing `SemanticHooks::{slots, spell}` on each owning `src/element/*.rs` module.
-- [ ] Implement `Snapshot::read_rich_delta` and `Snapshot::plan_command` (`src/session/command.rs`) via `SemanticHooks::command` across all inline and block elements, plus `Snapshot::format_markdown` (`src/session/format.rs`, AST-equivalence-verified canonical writer).
-- [ ] Add `packages/markdown-core-rs/tests/extensibility.rs` proving that registering a synthetic third-party `ElementSpec` into `ProfileBuilder` enables incremental parsing, `WholeConstruct` projection, completion slots, spelling, and rich commands with zero edits to kernel or session code.
+- [ ] Implement `Snapshot::tile_read_in` (`src/session/read.rs`) returning `TilePart { bounds, path, nodes, piece, tokens, constructs: Vec<WholeConstruct>, flags: Vec<TileFlag> }` in one pass (`G-LSP-6`).
+- [ ] Implement `Snapshot::resolve_dest` covering link references, footnotes (`G3`), heading anchors (`#slug` and explicit `{#id}`), standalone `#block-id#`, and `@specimen`.
+- [ ] Implement `Snapshot::context_at(byte)` (`src/session/context.rs`, `O(log B + piece)`) and `Snapshot::spell_slot` across all 14+ `SlotKind`s via `SemanticHooks::{slots, spell}`.
+- [ ] Implement `Snapshot::read_rich_delta`, `Snapshot::plan_command` (`src/session/command.rs`), and `Snapshot::format_markdown` (`src/session/format.rs`).
+- [ ] Add `packages/markdown-core-rs/tests/element_audit.rs` (verifying built-in `ElementSpec` sync with `features.json`, `specs/profiles/*.txt`, and `canonical-ast.json`) and `tests/extensibility.rs` (proving single-struct embedder custom element registration).
 
-### Stage 6 — `L6` Zero-I/O `LspEngine` and "LSP as Source of Command" (Bidirectional Rich Formatting)
+### Stage 6 — `L7` Zero-I/O `LspEngine` and "LSP as Source of Command" (Source-of-Truth & Non-Monotonic Rich Formatting)
 
-- [ ] Refactor `packages/markdown-core-lsp` around a zero-I/O `LspEngine` (`src/engine.rs`) + thin stdio JSON-RPC wrapper (`src/main.rs`, `src/transport.rs`), updating `packages/markdown-core-lsp/tests/surface.rs` allowlists in lockstep for the new `markdown_core::session` L4 reader types.
-- [ ] Replace `Ledger::read` double piece reads and delete all four manual multi-part share stitchers (`facts::whole`, heuristic token-probing, `features::joins`/`link_bounds`, `features::label_at`) in favor of `Snapshot::tile_read_in` (`WholeConstruct` + core heading metadata + `TileFlag`s).
-- [ ] Implement inbound syntax-to-rich-text command projection (`src/rich.rs`):
-  - Emit `markdownCore/publishRichFormatting` on `didChange` (when negotiated) and serve `markdownCore/richFormattingRange` pull requests, delivering nested `RichPatch` trees (`fullRange`, `contentRange`, `openDelimiter`, `closeDelimiter`, `markState`, `displayText`, `props`) and discrete `RichFormatCommand` events (`ApplyInlineFormat` e.g. `*ABC*` -> `Emphasis("ABC")` with `stripDelimiterEdits`, `ApplyBlockFormat`, `RevertFormat`).
-  - Wire `textDocument/onTypeFormatting` for `\n` (`Enter` continuation/breakout) and closing syntax delimiters.
-- [ ] Implement outbound grammar-verified rich-editor commands via `workspace/executeCommand`:
-  - `markdownCore.format.toggle`, `markdownCore.format.wrapLink`, `markdownCore.block.set`, `markdownCore.task.toggle`, `markdownCore.edit.enter`, `markdownCore.edit.indent`, and `markdownCore.table.mutate`.
-- [ ] Add `packages/markdown-core-lsp/tests/commands.rs` verifying keystroke-by-keystroke inbound formatting commands across all 43 AST constructs and round-trip AST verification for every outbound `executeCommand` across UTF-8, UTF-16, and UTF-32 sessions.
+- [ ] Refactor `packages/markdown-core-lsp` around zero-I/O `LspEngine` (`src/engine.rs`) + thin stdio wrapper (`src/main.rs`, `src/transport.rs`), updating `packages/markdown-core-lsp/tests/surface.rs` allowlists in lockstep.
+- [ ] Replace `Ledger::read` double piece reads and delete all four manual multi-part share stitchers (`facts::whole`, heuristic token-probing, `features::joins`/`link_bounds`, `features::label_at`) in favor of `Snapshot::tile_read_in`.
+- [ ] Implement inbound rich-formatting projection (`src/rich.rs`) with `RichMarkState` and `CommandStability::{Provisional, BoundaryCommitted}` enums:
+  - Emit `markdownCore/publishRichFormatting` (`patches` declarative view over Markdown source of truth + discrete `RichFormatCommand`s) and serve `markdownCore/richFormattingRange` + `textDocument/onTypeFormatting`.
+- [ ] Implement outbound grammar-verified commands via `workspace/executeCommand` (`markdownCore.format.toggle`, `wrapLink`, `block.set`, `task.toggle`, `edit.enter`, `edit.indent`, `table.mutate`).
+- [ ] Add `packages/markdown-core-lsp/tests/commands.rs` covering all 43 AST constructs, **non-monotonic typing sequences** (`**ABC*` -> `**ABC**`, `*(*foo*)*`, remote `[id]:` updates, fence toggles), and UTF-8 / UTF-16 / UTF-32 round-trip verification.
 
-### Stage 7 — Full-Featured LSP 3.17 Intelligence, Refactoring, Formatting, and Seam-Exact `O(changed)` Semantic Token Deltas
+### Stage 7 — Full-Featured LSP 3.17 Intelligence, Refactoring, Formatting, and Seam-Exact Semantic Token Deltas
 
-- [ ] Implement `textDocument/completion` and `completionItem/resolve` backed by `Snapshot::context_at` and `Snapshot::spell_slot` for in-document symbols, frontmatter schema fields/values, callout variants, fenced code languages, host-supplied workspace files/headings/anchors/topics (`markdownCore/didIndexWorkspaceFiles`), and bibliography entries.
-- [ ] Upgrade `definition`, `declaration`, `references`, `documentHighlight`, `prepareRename`, and `rename` to cover all 7 linkable namespaces (`[ref]`, `[^footnote]`, `#heading-anchor` / `{#id}`, `#block-id#`, `[[CrossLink#Heading^block]]`, `[@cite]` / `(@specimen)`, `#topic`) with `spell_slot` grammar verification on rename.
-- [ ] Upgrade `documentLink` (supporting `#anchor` and `[[CrossLink]]`), `hover` (previews for footnotes, `#anchor` sections, references, citations, callouts, formulas), `documentSymbol` (full structural outline), `workspace/symbol`, and `callHierarchy` (`prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`).
-- [ ] Implement `textDocument/diagnostic` (pull) alongside `publishDiagnostics` (push) for all diagnostic codes (`unresolved-reference`, `unresolved-footnote`, `broken-anchor`, `duplicate-id`, `unused-definition`, `unclosed-fence`, `unclosed-delimiter`, `unmatched-delimiter`) plus `textDocument/codeAction` quick fixes and structural refactorings.
-- [ ] Implement `textDocument/formatting`, `textDocument/rangeFormatting`, `textDocument/selectionRange`, `textDocument/inlayHint`, `textDocument/codeLens`, and `$/cancelRequest`.
-- [ ] Replace whole-document `O(T log N)` re-encoding in `semanticTokens/full/delta` with an order-aware `SumTree<PieceTokenSlice>` (`head_token`, `tail_token_rel`, piece-invariant `interior_u32s`, and `non_empty_pieces` summary) that re-encodes touched pieces plus the first untouched successor non-empty piece's 5-`u32` seam header across tokenless-piece edits and deletions in `O((1 + |intervals|) log N + changed_pieces)`, mapping onto the standard LSP 3.17 `SemanticTokenTypes` legend.
+- [ ] Implement `textDocument/completion` and `completionItem/resolve` backed by `Snapshot::context_at` and `Snapshot::spell_slot`.
+- [ ] Upgrade `definition`, `declaration`, `references`, `documentHighlight`, `prepareRename`, and `rename` across all 7 namespaces (`[ref]`, `[^footnote]`, `#heading-anchor` / `{#id}`, `#block-id#`, `[[CrossLink#Heading^block]]`, `[@cite]` / `(@specimen)`, `#topic`).
+- [ ] Upgrade `documentLink` (`#anchor`, `[[CrossLink]]`), `hover`, `documentSymbol` (full outline), `workspace/symbol`, `callHierarchy`, pull/push diagnostics + `codeAction` quick fixes, `formatting` / `rangeFormatting`, `selectionRange`, `inlayHint`, `codeLens`, and `$/cancelRequest`.
+- [ ] Replace whole-document `O(T log N)` re-encoding in `semanticTokens/full/delta` with `SumTree<PieceTokenSlice>` (`head_token`, `tail_token_rel`, piece-invariant `interior_u32s`, `non_empty_pieces` summary) re-encoding touched pieces plus `P_succ`'s 5-`u32` seam header across tokenless-piece edits and deletions in `O((1 + |intervals|) log N + changed_pieces)`.
 
 ### Stage 8 — Cross-Platform In-Process Command-LSP Packages (C ABI, Swift, Kotlin, ECMAScript)
 
-- [ ] Expose the 6-function zero-I/O C ABI (`packages/markdown-core-lsp/include/markdown_core_lsp.h`: `markdown_core_lsp_open`, `close`, `send`, `take_outbound`, `alloc`, `free`) and link into the shared native/WASM artifacts.
-- [ ] Ship idiomatic in-process Command-LSP bindings on all three target platforms:
-  - Swift (`Package.swift` / `Package.release.swift`): `MarkdownCoreLSP` target/product exposing `LSPServer` and typed `RichFormatCommand` / `RichSpanNode` / `WorkspaceEdit` models (`Sendable`, concurrent `Snapshot` read support).
-  - Kotlin Multiplatform (`packages/kotlin-markdown-core`): `com.nouprax.markdown.core.lsp.LspServer` across Android API 24+, JVM 17+, macOS arm64, and Linux x64 (updating `api/jvm`, `api/android`, `api/kotlin-markdown-core.klib.api`, and `specs/kotlin/jvm-visible-surface.txt`).
-  - ECMAScript & TypeScript (`packages/es-markdown-core`): `@nouprax/es-markdown-core/lsp` subpath export for Node.js 20+ and browser WebAssembly workers.
-- [ ] Update repository surface and packaging audits in lockstep:
-  - `scripts/audit/check-public-surface.sh` (C ABI symbol table, Swift product inventory, Kotlin API dumps, ES `package.json` `exports`).
-  - `scripts/audit/check-package-contents.sh`, `scripts/release/check-version.mjs`, and `scripts/build/create-swift-parser.sh` (`pnpm build:swift-parser`).
-- [ ] Execute final end-to-end verification across all platforms: `pnpm verify`, `pnpm test:rust`, `pnpm check:rust-linear`, `pnpm check:rust-sublinear`, `pnpm check:rust-recursion`, `pnpm test:es-node`, `pnpm test:es-browser`, Kotlin JVM/Android/Native tests, Swift macOS/iOS tests, and `scripts/audit/check-repository.sh --clean`.
+- [ ] Expose `packages/markdown-core-lsp/include/markdown_core_lsp.h` (`markdown_core_lsp_{open, close, send, take_outbound, alloc, free}`) and link into native/WASM build artifacts.
+- [ ] Ship in-process bindings: Swift `MarkdownCoreLSP`, Kotlin `com.nouprax.markdown.core.lsp`, and ECMAScript `@nouprax/es-markdown-core/lsp`.
+- [ ] Update `scripts/audit/check-public-surface.sh`, `scripts/audit/check-package-contents.sh`, `scripts/release/check-version.mjs`, Kotlin `.api` / `jvm-visible-surface.txt` dumps, and `MarkdownCoreWire.xcframework` (`pnpm build:swift-parser`) in lockstep.
+
+### Stage 9 — Final Section-by-Section Design Conformance and Legacy-Deletion Audit
+
+- [ ] Audit every section (`§0`, `§1.1–1.3`, `§2.1–2.5`) of `docs/architecture/callback-kernel-and-command-lsp.md` line-by-line against the landed repository code.
+- [ ] Run mechanical `git grep` and `tests/modules.rs` / `tests/surface.rs` checks proving every retired file, symbol, and gate exemption (`parser.rs`, `subtokenize.rs`, `resolve.rs`, `state.rs`, `choice.rs`, `tokenizer.rs`, `event.rs`, `ahead.rs`, `to_ast.rs`, `construct/`, `session/drive.rs`, `ScopeDriver`, `TileItem`, `Hull`, `TileRecord::alone`, `lib::events`, `--events`, `Finder::sweep`, `LISTED`, `PER_TILE`, `facts::whole`, `features::joins`) has zero occurrences in active production crates.
+- [ ] Run full cross-platform verification (`pnpm verify`, `pnpm test:rust`, `pnpm check:rust-linear`, `pnpm check:rust-sublinear`, `pnpm check:rust-recursion`, `pnpm test:es-node`, `pnpm test:es-browser`, Kotlin JVM/Android/Native tests, Swift macOS/iOS tests, and `scripts/audit/check-repository.sh --physical`).
+- [ ] Publish an explicit item-by-item closure report enumerating every requirement, its verifying test/gate, and confirming zero unimplemented or deferred items remain.
