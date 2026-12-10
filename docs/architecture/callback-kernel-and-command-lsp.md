@@ -527,9 +527,10 @@ pub struct DelimState {
 pub struct BraFlow {
     pub text_entry_and_exit: bool,
     pub has_unmatched_ket_past_popped: bool,
-    /// True when the subtree scanned a protocol/`www.` autolink candidate or `]` inside a URL
-    /// extent while `below` was non-empty (`autolink_literal.rs::turns`), requiring `below`'s
-    /// `(in_label, has_any_bra)` 2-bit state to match `recorded_bra_ctx` to skip.
+    /// True whenever the subtree probed a protocol/`www.`/`:` autolink candidate (or `]` inside
+    /// a URL extent) before opening a local deciding `Bra` above `popped_bras`—**including when
+    /// `below` was empty (`recorded_bra_ctx == 0b00`)**! Ensures `see ` || `https://a.com x`
+    /// invalidates `https://a.com` to plain `Text` when `[` is inserted at BOF (`0b00 -> 0b11`).
     pub depends_on_bra_ctx: bool,
     pub recorded_bra_ctx: u8,
     pub popped_bras: u32,
@@ -545,6 +546,19 @@ pub struct DelimFlow {
     /// runs that fell back to opening an internal pair (e.g. `a**b` in `xa**b** c` -> `**xa**b** c`).
     pub exposed_delim_close_mask: u32,
     pub exposed_word_close_mask: u32,
+}
+
+/// Associative Stage-C seam-bounded email run summary (`autolink_literal.rs:753-780`):
+/// tracks unbroken email-character prefixes/suffixes (`[A-Za-z0-9+._-:/@]`) and `@` presence
+/// so `10,000`-line plain-text paragraphs and `50 KiB` unbroken `@`-free words run in `O(log P)`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EmailStats {
+    pub all_email_chars: bool,
+    pub lead_email_len: u32,
+    pub tail_email_len: u32,
+    pub lead_has_at: bool,
+    pub tail_has_at: bool,
+    pub has_at: bool,
 }
 
 /// Pure `L2` multi-piece closer & checkpoint seeker implemented by `TileTree` (`L4`) in production
@@ -1316,9 +1330,12 @@ pub struct ContainerDelta {
      1. **Stage A — Lexical Atoms (Including Protocol/`www.` Literals) & Bracket Pass (`BraState`, `SumTree<BraEntry>`)**:
         - Resumes at earliest text-dirty piece via `ahead.load_bra_state(host)`
           (`O(log P * log K)` prefix `(popped_bras, pushed_bras)` composition)
-          and skips untouched subtrees via `ahead.step_kept_bra_subtree`
-          (verifying `S.bra_flow.recorded_bra_ctx` when `depends_on_bra_ctx` is
-          set).
+          and skips untouched subtrees via `ahead.step_kept_bra_subtree`—comparing
+          `below`'s 2-bit `(in_label, has_any_bra)` state against
+          `S.bra_flow.recorded_bra_ctx` whenever `S.bra_flow.depends_on_bra_ctx`
+          is true (**explicitly including when `below` was empty `0b00`**, so
+          `see ` || `https://a.com x` invalidates `https://a.com` to plain
+          `Text` when `[` is inserted at BOF!).
         - Scans lexical atoms—**explicitly including `http://` / `https://` /
           `ftp://` / `www.` autolink literals and `:` email-prefix claims**
           (`autolink_literal.rs:167, 248, 348`)! Because protocol and `www.`
@@ -1332,16 +1349,24 @@ pub struct ContainerDelta {
         - Scans candidate `DelimRun`s and brackets (`[`, `![`, `[^`, `^[`, `[@`
           ... `]`), skipping hidden `(dest "title")` / `[ref]` / `{attrs}`
           suffixes on `PairVerdict::Paired`.
-        - **Unconditional idempotent `LinkBarrier` (independent of `below`)**:
-          Whenever a `Link` forms, Stage A **unconditionally** pushes
-          `BraEntry::LinkBarrier` onto `before_bra` (with `concat_bra` collapsing
-          adjacent `LinkBarrier * LinkBarrier = LinkBarrier` at seams so
-          `10,000` consecutive links keep `|entries| <= 1`!). Because `pushed_bras`
-          never depends on `below.bra_count`, `Z [x` || `](u)` || `](v)` after
-          BOF `[` insertion (`[Z [x](u)](v)`) transfers `LinkBarrier` onto
-          `[Bra([Z), LinkBarrier]` and prevents nested links, while in
-          `[a [b](c)] [d](e)` splitting `[LinkBarrier, Bra([d)]` at `Bra([d)`
-          leaves `after_bra` empty so `[d](e)` stays active!
+        - **Unconditional idempotent `LinkBarrier` & exact propagation across
+          `Image` / `Span` / `Citation` vs `InlineNote` (`label_end.rs:234–240,
+          796–822`)**:
+          `has_inner_link = after_bra.stats().has_link_barrier` is passed into
+          `call_bracket_pair` (barring `Link` and `Footnote` while keeping
+          `Image` `![...](...)`, `Span` `[...]{attrs}`, `Citation` `[@...]`, and
+          `InlineNote` `^[...]` eligible). Whenever `PairVerdict::Paired`
+          succeeds, Stage A pushes idempotent `BraEntry::LinkBarrier`
+          (`LinkBarrier * LinkBarrier = LinkBarrier`, keeping `|entries| <= 1`
+          across `10,000` consecutive links!) onto `before_bra` **if and only if**
+          `self.is_link_rule(state.rule) || (!self.is_inline_note_rule(open.rule) && has_inner_link)`:
+          - Completely independent of `below` (`Z [x` || `](u)` || `](v)` -> BOF
+            `[` insert `[Z [x](u)](v)` prevents nested links, while `[a [b](c)]
+            [d](e)` leaves `after_bra` empty for `[d` so `[d](e)` forms `Link`!);
+          - Propagates inner link deactivation past `Image`, `Span`, and
+            `Citation` (`[![a [b](c)](d)](e)` and `[outer [[b](c)]{.cls}](e)`
+            leave outer `[` literal!) while stopping at `InlineNote`
+            (`[x ^[a [b](c)]](e)` allows the outer `Link`!).
         - Records `FormedBracket` scope markers **only** on actually paired
           brackets (via `CrossMate` for cross-piece brackets, marking only pieces
           whose lexical items or `FormedBracket` endpoints changed as dirty for
@@ -1380,25 +1405,37 @@ pub struct ContainerDelta {
           - `deferred-closers-nested` (`*a ` × `K` + `[ ` + `b* ` × `K`): `[`
             unformed -> `(popped_delims, pushed_delims)` + `CrossMate` reuse skips
             untouched subtrees in **`O(log B)`** across BOF, midpoint, and EOF!
-     3. **Stage C — Cross-Seam Email `PostText` (`autolink_literal.rs::resolve`)**:
-        Whereas protocol and `www.` URLs are Stage-A lexical atoms, **email**
-        autolink literals (`a@b.c`, `mailto:a@b.c`, `xmpp:a@b.c/x`, `\_@b.c` per
-        `autolink_literal.rs:76–83, 648`) run after Stage B over maximal
-        contiguous `{Text, Escape, CharRef}` runs outside enclosing `Link`s—expanding
-        across piece seams whenever a `{Text, Escape, CharRef}` run touches a
-        piece border (`leads` / `trails` in `autolink_literal.rs:753–780`, e.g.
-        `user` || `@example.com`) and updating every piece spanned by that run!
+     3. **Stage C — `EmailStats`-Bounded Email `PostText` (`scan_touched_emails`, Strict `O(log B)`)**:
+        - **Never scans the whole `host` or arbitrary `{Text}` spans**: emails
+          cannot cross whitespace or non-email punctuation, and cannot form
+          without an `@` scalar (`autolink_literal.rs:753–780, 898`).
+        - `scan_touched_emails` inspects **only** pieces touched in Stage A or B
+          (plus `EmailStats.has_at` pieces whose enclosing `Link` status flipped
+          when a cross-piece `Link` formed or broke, pruned via `TileTree` in
+          `O(log P)` per `@`-bearing piece):
+          - Interior email-char runs of a touched piece are scanned locally only
+            when `run_has_at` is true.
+          - Seam-touching boundary runs query `TileTree`'s associative
+            `EmailStats` (`all_email_chars`, `lead_email_len`, `tail_email_len`,
+            `lead_has_at`, `tail_has_at`, `has_at`) in **`O(log P)`** to locate
+            the enclosing unbroken email-char word `[word_start .. word_end)` and
+            expand across the seam **if and only if** `word_has_at` holds in old
+            or new state—so both a `10,000`-line plain-text paragraph
+            (`long-paragraph-with-email`) and a `50 KiB` unbroken `@`-free word
+            (`long-unbroken-word-no-at`) visit **zero** untouched neighbor pieces
+            and run in **`O(log B)`**, while `user` || `@example.com` fuses and
+            updates both seam pieces cleanly!
 
 ```rust
 // packages/markdown-core-rs/src/kernel/inline.rs (unified two-stage L2 inline engine)
 
 impl Kernel<'_> {
-    /// Splits `bra_state.entries` at the rightmost `BraEntry::Bra` in `O(log K)`.
-    /// Active for `Link` iff `after_bra` contains no `BraEntry::LinkBarrier`!
+    /// Splits `bra_state.entries` at the rightmost `BraEntry::Bra` in `O(log K)`,
+    /// returning `(before_bra, open, after_bra, has_inner_link)`.
     fn pop_last_bracket(&mut self) -> Option<(SumTree<BraEntry>, StackBra, SumTree<BraEntry>, bool)> {
         let (before_bra, open, after_bra) = self.bra_state.entries.split_last_bra()?;
-        let is_active = !self.is_link_rule(open.rule) || !after_bra.stats().has_link_barrier;
-        Some((before_bra, open, after_bra, is_active))
+        let has_inner_link = after_bra.stats().has_link_barrier;
+        Some((before_bra, open, after_bra, has_inner_link))
     }
 
     pub fn run_inline_host(&mut self, host: Bounds, in_cell: bool, ahead: SpanAhead<'_>) {
@@ -1426,28 +1463,30 @@ impl Kernel<'_> {
                     cur.advance_to(next_pos);
                 }
                 LexStep::BracketClose { close_pos, close_end, close_tok } => {
-                    let Some((mut before_bra, open, after_bra, is_active)) = self.pop_last_bracket() else {
+                    let Some((mut before_bra, open, after_bra, has_inner_link)) = self.pop_last_bracket() else {
                         cur.advance_to(close_end);
                         continue;
                     };
-                    if is_active {
-                        match self.call_bracket_pair(&open, close_pos, close_end, close_tok, ahead) {
-                            PairVerdict::Paired { state, suffix_end, .. } => {
-                                // Unconditional idempotent `LinkBarrier` (`L * L = L`), zero `below` dependency!
-                                if self.is_link_rule(state.rule) {
-                                    before_bra.push_idempotent_link_barrier();
-                                }
-                                self.bra_state.entries = before_bra;
-                                let resume_at = suffix_end.unwrap_or(close_end);
-                                delim_start = delim_start.min(self.record_formed_bracket(&open, resume_at, state));
-                                cur.advance_to(resume_at);
-                                continue;
+                    match self.call_bracket_pair(&open, has_inner_link, close_pos, close_end, close_tok, ahead) {
+                        PairVerdict::Paired { state, suffix_end, .. } => {
+                            // Unconditional idempotent `LinkBarrier` (`L * L = L`), zero `below` dependency!
+                            // Propagates inner `LinkBarrier` past `Image`/`Span`/`Citation` (`[![a [b](c)](d)](e)`),
+                            // stopping only at `InlineNote` (`^[...]`, `label_end.rs:815-820`)!
+                            if self.is_link_rule(state.rule)
+                                || (!self.is_inline_note_rule(open.rule) && has_inner_link)
+                            {
+                                before_bra.push_idempotent_link_barrier();
                             }
-                            PairVerdict::Unresolved { probed_def, label_bounds } => {
-                                self.note_unresolved_ref(probed_def, label_bounds);
-                            }
-                            PairVerdict::Pass => {}
+                            self.bra_state.entries = before_bra;
+                            let resume_at = suffix_end.unwrap_or(close_end);
+                            delim_start = delim_start.min(self.record_formed_bracket(&open, resume_at, state));
+                            cur.advance_to(resume_at);
+                            continue;
                         }
+                        PairVerdict::Unresolved { probed_def, label_bounds } => {
+                            self.note_unresolved_ref(probed_def, label_bounds);
+                        }
+                        PairVerdict::Pass => {}
                     }
                     // Unformed `[` is plain text for Stage B; `concat_bra` preserves idempotent `LinkBarrier`.
                     self.bra_state.entries = before_bra.concat_bra(&after_bra);
@@ -1458,7 +1497,7 @@ impl Kernel<'_> {
         delim_start = delim_start.min(self.detach_stale_cross_brackets());
 
         // Stage B: online attention pairing over confirmed `FormedBracket` scopes (`SumTree<DelimEntry>`,
-        // ZERO deferred closers!) + Stage C cross-seam email `PostText` outside formed `Link`s.
+        // ZERO deferred closers!) + Stage C `EmailStats`-bounded email scan on touched pieces only.
         self.delim_state = ahead.load_delim_state(host, delim_start);
         let mut pos = delim_start;
         while pos < host.end {
@@ -1469,7 +1508,7 @@ impl Kernel<'_> {
             pos = self.pair_piece_delims(pos, host.end);
         }
         self.detach_stale_cross_delims();
-        self.scan_post_emails(host);
+        self.scan_touched_emails(host);
     }
 }
 ```
@@ -1794,22 +1833,25 @@ pub enum RichFormatCommand {
    - Property-tests associativity `combine(combine(A, B), C) == combine(A, combine(B, C))`
      and identity laws for every piece summary (`TickRunStats`,
      `RawUnescapedClose`, `AutolinkClose`, `[EscCloseStats; 2]`,
-     `[RawDestStats; 2]`, `[UrlStats; 2]`, `(popped_bras, pushed_bras)` +
-     `BraFlow` with idempotent `LinkBarrier`, `(popped_delims, pushed_delims)` +
-     `DelimFlow` with idempotent `WordBreak`, `RowCells`, `PeerTail`,
-     `CloserMask`) across split multi-byte delimiters (`--|>`, `-|->`, `?|>`,
-     `]]|>`, `%|%`, `$|$`, `\|)`, `\` + `>`, `#` + `://`, `www.a.com/(x` + `)`,
-     and odd/even trailing backslashes).
+     `[RawDestStats; 2]`, `[UrlStats; 2]`, `EmailStats`,
+     `(popped_bras, pushed_bras)` + `BraFlow` with idempotent `LinkBarrier`,
+     `(popped_delims, pushed_delims)` + `DelimFlow` with idempotent `WordBreak`,
+     `RowCells`, `PeerTail`, `CloserMask`) across split multi-byte delimiters
+     (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`, `\|)`, `\` + `>`, `#` +
+     `://`, `www.a.com/(x` + `)`, `user` + `@example.com`, and odd/even
+     trailing backslashes).
    - Forces piece cuts at **every UTF-8 char boundary** (exhaustive 2-cut and
-     3-cut sweeps on adversarial seam fixtures including `foo\nbar`,
+     3-cut sweeps on adversarial seam fixtures including `[![a [b](c)](d)](e)`,
+     `[outer [[b](c)]{.cls}](e)`, `[x ^[a [b](c)]](e)`,
+     `see ` || `https://a.com x` with BOF `[` insert/delete, `foo\nbar`,
      `> foo\n> bar`, `see https://a.com/*x* y`, `see https://a.com/_x_ y`,
      `www.a.com/*b* c`, `www.a.com/(x` || `)` with `)` edits, `3,000`-byte
-     unbroken URLs, `[https://a.com`, `^[https://a.com]`, `\_@b.c`,
-     `user` || `@example.com`, `_a [*b_ c*`, `_a [*b_ c*]`,
-     `_a [*b_ c*](/url)`, `*x [a*b* c]`, `*x [a*b* c](/url)`,
-     `**x [*a**b* c*`, `xa**b** c` -> `**xa**b** c`, `Z [x` || `](u)` || `](v)`
-     with BOF `[` insert/delete, `[a [b](c)] [d](e)`, `[outer [a [b](c)]](u)`,
-     `#a#b`, `#https://example.com`, `#https:/` -> `#https://x`, `#a/`, `#1·2`,
+     unbroken URLs, `^[https://a.com]`, `\_@b.c`, `user` || `@example.com`,
+     `_a [*b_ c*`, `_a [*b_ c*]`, `_a [*b_ c*](/url)`, `*x [a*b* c]`,
+     `*x [a*b* c](/url)`, `**x [*a**b* c*`, `xa**b** c` -> `**xa**b** c`,
+     `Z [x` || `](u)` || `](v)` with BOF `[` insert/delete,
+     `[a [b](c)] [d](e)`, `[outer [a [b](c)]](u)`, `#a#b`,
+     `#https://example.com`, `#https:/` -> `#https://x`, `#a/`, `#1·2`,
      `*a [b* c]`, `*a [b* c](/url)`, ``[x](/a`b) *c* d` ``, ``[a `]` b](/url)``,
      `<https://example.com/a\>`, and BOF `*`/`[` insert/delete on
      `loose-end-paragraph`, `nested-cross-pairs`, `deferred-closers-single`, and
@@ -1840,6 +1882,10 @@ pub enum RichFormatCommand {
      - `wide-table-body-pipe` (`40,000` bounded-width cells, including full rows `row_cells == table_cols`);
      - `long-dest-line`, `long-attr-line`, `long-wide-backtick-code` (`> 64`
        backticks, interior and veiled edits);
+     - `long-paragraph-with-email` (`10,000`-line plain-text paragraph with a
+       midpoint email and `user` || `@example.com` seam edits at BOF, midpoint,
+       and EOF) and `long-unbroken-word-no-at` (`50 KiB` unbroken `atext` word
+       without `@`, edited at BOF, midpoint, and EOF);
      - `loose-end-paragraph` (`10,000`-line paragraph with static unmatched `[`
        and `*` lines, including BOF `*` and `[` insertions/deletions);
      - `nested-cross-pairs` (`**a\n` × `K` followed by `b**\n` × `K` and nested
