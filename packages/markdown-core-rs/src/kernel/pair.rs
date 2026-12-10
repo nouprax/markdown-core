@@ -30,10 +30,10 @@ pub const DELIM_MAX_TWO: u16 = 1 << 3;
 pub struct BraStats {
     pub is_non_vacant: bool,
     pub bra_count: u32,
-    pub label_bra_count: u32,
-    /// `0` if `label_bra_count == 0`, else the number of `Bra`s from the
-    /// bottom-most label `Bra` to the top of the stack (`1..=bra_count`).
-    pub clear_label_bras: u32,
+    /// Whether the topmost [`BraEntry::Bra`] in this subtree is a label
+    /// (`bra.rule != RuleId::INLINE_NOTE_START`), matching `Tokenizer::in_label`
+    /// which stops at the innermost inline note opener.
+    pub top_is_label: bool,
     pub has_link_barrier: bool,
     pub first_is_barrier: bool,
     pub last_is_barrier: bool,
@@ -52,11 +52,10 @@ impl TreeStats for BraStats {
         Self {
             is_non_vacant: true,
             bra_count: self.bra_count + right.bra_count,
-            label_bra_count: self.label_bra_count + right.label_bra_count,
-            clear_label_bras: if self.clear_label_bras > 0 {
-                self.clear_label_bras + right.bra_count
+            top_is_label: if right.bra_count > 0 {
+                right.top_is_label
             } else {
-                right.clear_label_bras
+                self.top_is_label
             },
             has_link_barrier: self.has_link_barrier || right.has_link_barrier,
             first_is_barrier: self.first_is_barrier,
@@ -77,8 +76,7 @@ impl TreeItem for BraEntry {
                 BraStats {
                     is_non_vacant: true,
                     bra_count: 1,
-                    label_bra_count: u32::from(is_label),
-                    clear_label_bras: u32::from(is_label),
+                    top_is_label: is_label,
                     has_link_barrier: false,
                     first_is_barrier: false,
                     last_is_barrier: false,
@@ -87,8 +85,7 @@ impl TreeItem for BraEntry {
             Self::LinkBarrier => BraStats {
                 is_non_vacant: true,
                 bra_count: 0,
-                label_bra_count: 0,
-                clear_label_bras: 0,
+                top_is_label: false,
                 has_link_barrier: true,
                 first_is_barrier: true,
                 last_is_barrier: true,
@@ -119,7 +116,7 @@ pub fn bra_stats(tree: &SumTree<BraEntry>) -> BraStats {
 #[inline]
 pub fn bra_ctx_bits(tree: &SumTree<BraEntry>) -> u8 {
     let stats = bra_stats(tree);
-    u8::from(stats.bra_count > 0) | (u8::from(stats.label_bra_count > 0) << 1)
+    u8::from(stats.bra_count > 0) | (u8::from(stats.top_is_label) << 1)
 }
 
 #[inline]
@@ -129,7 +126,24 @@ pub fn has_any_bra(tree: &SumTree<BraEntry>) -> bool {
 
 #[inline]
 pub fn in_label(tree: &SumTree<BraEntry>) -> bool {
-    bra_stats(tree).label_bra_count > 0
+    bra_stats(tree).top_is_label
+}
+
+/// Returns whether the `(depth_from_top + 1)`-th [`BraEntry::Bra`] from the top
+/// of `tree` exists and is a label (`rule != RuleId::INLINE_NOTE_START`) in `O(log K)`.
+pub fn bra_label_at_top_depth(tree: &SumTree<BraEntry>, depth_from_top: u32) -> bool {
+    let total = bra_stats(tree).bra_count;
+    if depth_from_top >= total {
+        return false;
+    }
+    let aim_nth = total - depth_from_top;
+    let Some(place) = tree.seek::<BraCountView>(|v| v.0 >= aim_nth) else {
+        return false;
+    };
+    matches!(
+        tree.item(place.index).map(Arc::as_ref),
+        Some(BraEntry::Bra(bra)) if bra.rule != RuleId::INLINE_NOTE_START
+    )
 }
 
 pub fn push_bra(tree: &SumTree<BraEntry>, bra: StackBra) -> SumTree<BraEntry> {

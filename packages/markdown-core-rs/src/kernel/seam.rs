@@ -13,7 +13,8 @@ use super::inline::{
     RAW_CLOSE_HTML_COMMENT, RAW_CLOSE_HTML_PI, RAW_CLOSE_PERCENT,
 };
 use super::pair::{
-    bra_stats, compose_bra_transfer, concat_delim, delim_stats, push_idempotent_word_break,
+    bra_label_at_top_depth, bra_stats, compose_bra_transfer, concat_delim, delim_stats,
+    push_idempotent_word_break,
 };
 use super::probe::{
     BraEntry, BraFlow, BraState, DelimEntry, DelimFlow, DelimState, ElemState, EmailStats, Miss,
@@ -1131,8 +1132,7 @@ pub struct BraTransfer {
     pub flow: BraFlow,
     pub min_entry_bras: u32,
     pub max_entry_bras: u32,
-    pub min_clear_labels: u32,
-    pub max_clear_labels: u32,
+    pub depth_labels: Vec<(u32, bool)>,
     pub pushed: SumTree<BraEntry>,
 }
 
@@ -1143,11 +1143,21 @@ impl Default for BraTransfer {
             flow: BraFlow::default(),
             min_entry_bras: 0,
             max_entry_bras: u32::MAX,
-            min_clear_labels: 0,
-            max_clear_labels: u32::MAX,
+            depth_labels: Vec::new(),
             pushed: SumTree::default(),
         }
     }
+}
+
+fn insert_depth_label(slots: &mut Vec<(u32, bool)>, depth: u32, want: bool) -> bool {
+    let idx = slots.partition_point(|&(d, _)| d < depth);
+    if let Some(&(d, prev)) = slots.get(idx) {
+        if d == depth {
+            return prev == want;
+        }
+    }
+    slots.insert(idx, (depth, want));
+    true
 }
 
 fn pullback_n_bounds(
@@ -1184,52 +1194,25 @@ fn pullback_n_bounds(
     }
 }
 
-fn pullback_l_bounds(
-    l_min: u32,
-    l_max: u32,
-    (p1, c1, cl1): (u32, u32, u32),
-    r_min: u32,
-    r_max: u32,
-) -> (u32, u32) {
-    if l_min > l_max || r_min > r_max || r_max < cl1 {
-        return (1, 0);
-    }
-    let shift = i64::from(p1) - i64::from(c1);
-    let pb_min = if r_min <= cl1 {
-        0
-    } else {
-        let cand = (i64::from(r_min) + shift).max(i64::from(p1) + 1);
-        let Ok(v) = u32::try_from(cand) else {
-            return (1, 0);
-        };
-        v
-    };
-    let pb_max = if r_max == u32::MAX {
-        u32::MAX
-    } else if r_max <= c1 {
-        p1
-    } else {
-        let cand = i64::from(r_max) + shift;
-        if cand < 0 {
-            return (1, 0);
-        }
-        u32::try_from(cand).unwrap_or(u32::MAX)
-    };
-    let lo = l_min.max(pb_min);
-    let hi = l_max.min(pb_max);
-    if lo > hi {
-        (1, 0)
-    } else {
-        (lo, hi)
-    }
-}
-
 impl BraTransfer {
     pub fn compose_on(&self, below: &SumTree<BraEntry>) -> Option<SumTree<BraEntry>> {
         if !self.is_non_vacant {
             return Some(below.clone());
         }
         compose_bra_transfer(below, self.flow.popped_bras, &self.pushed)
+    }
+
+    pub fn matches_stack(&self, entries: &SumTree<BraEntry>) -> bool {
+        let n = bra_stats(entries).bra_count;
+        if n < self.min_entry_bras || n > self.max_entry_bras {
+            return false;
+        }
+        for &(depth, want_label) in &self.depth_labels {
+            if bra_label_at_top_depth(entries, depth) != want_label {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn record_ctx_probe(
@@ -1240,20 +1223,17 @@ impl BraTransfer {
         cur_in_label: bool,
     ) {
         let lp = bra_stats(local_pushed);
-        if lp.label_bra_count > 0 {
+        if lp.bra_count > 0 {
             return;
         }
-        if cur_in_label {
-            self.min_clear_labels = self.min_clear_labels.max(cur_popped.saturating_add(1));
+        if cur_in_bra {
+            self.min_entry_bras = self.min_entry_bras.max(cur_popped.saturating_add(1));
         } else {
-            self.max_clear_labels = self.max_clear_labels.min(cur_popped);
+            self.max_entry_bras = self.max_entry_bras.min(cur_popped);
         }
-        if lp.bra_count == 0 {
-            if cur_in_bra {
-                self.min_entry_bras = self.min_entry_bras.max(cur_popped.saturating_add(1));
-            } else {
-                self.max_entry_bras = self.max_entry_bras.min(cur_popped);
-            }
+        if !insert_depth_label(&mut self.depth_labels, cur_popped, cur_in_label) {
+            self.min_entry_bras = 1;
+            self.max_entry_bras = 0;
         }
         self.refresh_flow_ctx();
     }
@@ -1262,24 +1242,19 @@ impl BraTransfer {
         if self.min_entry_bras > self.max_entry_bras {
             self.min_entry_bras = 1;
             self.max_entry_bras = 0;
-        }
-        if self.min_clear_labels > self.max_clear_labels {
-            self.min_clear_labels = 1;
-            self.max_clear_labels = 0;
+            self.depth_labels.clear();
         }
         let constrained = self.min_entry_bras > 0
             || self.max_entry_bras < u32::MAX
-            || self.min_clear_labels > 0
-            || self.max_clear_labels < u32::MAX;
+            || !self.depth_labels.is_empty();
         self.flow.depends_on_bra_ctx = constrained;
         self.flow.recorded_bra_ctx = if !constrained {
             0
-        } else if self.min_entry_bras > self.max_entry_bras
-            || self.min_clear_labels > self.max_clear_labels
-        {
+        } else if self.min_entry_bras > self.max_entry_bras {
             0xFF
         } else {
-            u8::from(self.min_entry_bras > 0) | (u8::from(self.min_clear_labels > 0) << 1)
+            let top_label = self.depth_labels.first().is_some_and(|&(d, w)| d == 0 && w);
+            u8::from(self.min_entry_bras > 0) | (u8::from(top_label) << 1)
         };
     }
 }
@@ -1296,7 +1271,6 @@ impl TreeStats for BraTransfer {
         }
         let ps1 = bra_stats(&self.pushed);
         let c1 = ps1.bra_count;
-        let cl1 = ps1.clear_label_bras;
         let p1 = self.flow.popped_bras;
         let p2 = right.flow.popped_bras;
         let (popped_bras, pushed) = if p2 <= c1 {
@@ -1307,7 +1281,7 @@ impl TreeStats for BraTransfer {
         };
         let has_unmatched_ket_past_popped = self.flow.has_unmatched_ket_past_popped
             || (p2 >= c1 && right.flow.has_unmatched_ket_past_popped);
-        let (min_entry_bras, max_entry_bras) = pullback_n_bounds(
+        let (mut min_entry_bras, mut max_entry_bras) = pullback_n_bounds(
             self.min_entry_bras,
             self.max_entry_bras,
             p1,
@@ -1315,13 +1289,29 @@ impl TreeStats for BraTransfer {
             right.min_entry_bras,
             right.max_entry_bras,
         );
-        let (min_clear_labels, max_clear_labels) = pullback_l_bounds(
-            self.min_clear_labels,
-            self.max_clear_labels,
-            (p1, c1, cl1),
-            right.min_clear_labels,
-            right.max_clear_labels,
-        );
+        let mut depth_labels = self.depth_labels.clone();
+        let mut label_conflict = min_entry_bras > max_entry_bras;
+        if !label_conflict {
+            for &(d2, want_label) in &right.depth_labels {
+                if d2 < c1 {
+                    if bra_label_at_top_depth(&self.pushed, d2) != want_label {
+                        label_conflict = true;
+                        break;
+                    }
+                } else {
+                    let d1 = p1 + (d2 - c1);
+                    if !insert_depth_label(&mut depth_labels, d1, want_label) {
+                        label_conflict = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if label_conflict {
+            min_entry_bras = 1;
+            max_entry_bras = 0;
+            depth_labels.clear();
+        }
         let mut out = Self {
             is_non_vacant: true,
             flow: BraFlow {
@@ -1334,8 +1324,7 @@ impl TreeStats for BraTransfer {
             },
             min_entry_bras,
             max_entry_bras,
-            min_clear_labels,
-            max_clear_labels,
+            depth_labels,
             pushed,
         };
         out.refresh_flow_ctx();
@@ -2773,13 +2762,8 @@ impl SpanOps for SliceAhead<'_> {
             Visit::Tree { stats, .. } => {
                 let bt = &stats.bra;
                 let bf = bt.flow;
-                let below_stats = bra_stats(&state.entries);
-                let n = below_stats.bra_count;
-                let cl = below_stats.clear_label_bras;
-                let ctx_ok = n >= bt.min_entry_bras
-                    && n <= bt.max_entry_bras
-                    && cl >= bt.min_clear_labels
-                    && cl <= bt.max_clear_labels;
+                let n = bra_stats(&state.entries).bra_count;
+                let ctx_ok = bt.matches_stack(&state.entries);
                 let kets_ok = !(bf.has_unmatched_ket_past_popped && n > bf.popped_bras);
                 if bt.is_non_vacant
                     && bf.text_entry_and_exit
@@ -2799,13 +2783,8 @@ impl SpanOps for SliceAhead<'_> {
             Visit::Item { item, .. } => {
                 let bt = &item.bra;
                 let bf = bt.flow;
-                let below_stats = bra_stats(&state.entries);
-                let n = below_stats.bra_count;
-                let cl = below_stats.clear_label_bras;
-                let ctx_ok = n >= bt.min_entry_bras
-                    && n <= bt.max_entry_bras
-                    && cl >= bt.min_clear_labels
-                    && cl <= bt.max_clear_labels;
+                let n = bra_stats(&state.entries).bra_count;
+                let ctx_ok = bt.matches_stack(&state.entries);
                 let kets_ok = !(bf.has_unmatched_ket_past_popped && n > bf.popped_bras);
                 if bt.is_non_vacant
                     && item.bounds.start == cur_pos

@@ -318,6 +318,19 @@ fn scheduler_invariants_hold() {
         "@{<?a} ?>}",
         "@{<![CDATA[a} ]]>}",
         "@{<!A} >}",
+        // 11. Inline notes nested inside open link/image/footnote labels (`in_label` stops at note)
+        "[^[http://a.b]]",
+        "![^[http://a.b]]",
+        "[^^[http://a.b]]",
+        "[^[http://a.b] http://c.d]",
+        "[^[[http://a.b](u) http://c.d] http://e.f]",
+        "[^[[http://a.b]]]",
+        // 12. Contiguous dollar formula runs vs unconsumed literal dollar runs
+        "a $$$$$$$$",
+        "a $$$$$$$$x$",
+        "$$$x$",
+        "\\$$x$",
+        "$$a\\$$$x$",
     ];
 
     for source in cases {

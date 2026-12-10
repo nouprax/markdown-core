@@ -354,57 +354,10 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
 
-    // Count consecutive unescaped `$` right before `pos` in the current host?
-    // Note: if `$$` failed to close earlier, its first `$` became plain text and its second `$`
-    // sees `prev_scalar == Some('$')`! Wait: check odd run of literal `$`s right before `pos`.
-    // In `InlineProbe`, any prior consumed formula already advanced `pos` past its closing `$`,
-    // Wait: what if `$a$` is immediately followed by `$b$` (`$a$$b$`)?!
-    // Note `$a$$b$`: `$a$` CANNOT close at the first `$` of `$$` because single-`$` closer
-    // rejects closing before `$` (`matches!(after_close, Some(b'$' | b'0'..=b'9'))`)!
-    // And what if `$$a$$$$b$$` (`$$a$$` followed by `$$b$$`)? `$$a$$` consumed `0..5`, then at `5`
-    // we should only count unconsumed literal `$`s, NOT consumed formula closers!
-    // Wait: when `$$x$` fails at `0`: `0` (`$`) fails `$$` (`Exhausted`), steps 1 byte as plain text;
-    // then at `1` (`$`), `prev_scalar` is `'$'`, and `1` must NOT open `$x$`!
-    // What if `$$$$x$` (`4` unclosed `$`s before `x$`)? Counting literal `$`s before `pos` that
-    // were NOT closed: wait — `$$a$$` ALWAYS consumes pairs of `$$` (even count!), whereas `$a$`
-    // CANNOT be followed by `$` (`after != '$'`), so ANY contiguous run of `$` immediately before `pos`
-    // has the EXACT SAME parity (`odd` vs `even`) as the unconsumed literal `$` run before `pos`!!
-    // PROOF:
-    // - Can a valid `$ ... $` (`Form::Dollar`) end immediately before `pos` (where `byte_at(pos) == '$'`)?
-    //   NO! Because `Form::Dollar` refuses to close when the byte after its closing `$` is `'$'` (`formula.rs` L464)!
-    // - Can a valid `$$ ... $$` (`Form::Dollars`) end immediately before `pos`?
-    //   YES (`$$a$$$b$`), and its closing delimiter `$$` has length **2** (EVEN!), which preserves parity mod 2
-    //   unless the body of `$$ ... $$` itself ended with `$` (`$$a$$$`, where body is `a` + closer `$$`, wait:
-    //   in `$$$`, open is `$$` (`0..2`), body is empty (`2..2`), closer cannot be single `$`, so `$$$` has no closer!).
-    //   What about `$$a\$b$$$c$`? Closer is `$$` (2 `$`s = even)! What if body ended with unescaped `$` like `$$a$$$`?
-    //   Inside `$$ ... $$`, the FIRST `$$` encountered closes it (`$$a$$` closes at `3..5`, leaving `5` as `$`), so
-    //   the body of `$$ ... $$` can NEVER end with `$$`, at most ONE `$`... wait: if `$$$` is `$$` + `$`, `$$` needs `$$` to close,
-    //   so `$$$$` is `$$` (open) + `$$` (close, empty body) -> 4 `$`s (EVEN)! And `$$$$$` (5 `$`s) is `$$` + `$$` (closed!) + `$` (at index 4, preceded by 4 `$`s = EVEN, so the 5th `$` CAN open `$x$` -> `$$$$$x$` = `Formula("")` + `Formula("x")`!).
-    //   LET'S VERIFY `$$$$$x$`! 5 `$`s before `x$`: `0..4` is `$$$$` (`Formula("")`, 4 `$`s = EVEN!), and at index `4`, raw preceding `$` count is `4` (EVEN!), which ALSO says `is_multiple_of(2) == true`!!
-    //   What if `$$a\$$$x$` (`\` before `$` inside `$$...$$`, followed by `$$` closer, followed by `$x$`)?!
-    //   Look: in `$$a\$$$x$`, before the `$$` closer at `5..7` is `\$` (preceded by `\`, NOT `$`!). Counting `$`s backwards stops at `\`, seeing `$$$` (`3` `$`s: 1 escaped `\$` + 2 closer `$$`) — if we exclude a `$` preceded by an odd number of `\`s, we count `2` `$`s (EVEN)!
-    //   THAT MATHEMATICAL INVARIANT IS AIRTIGHT!
-    let mut back_dollars = 0usize;
-    let mut scan_back = pos;
-    while scan_back > probe.host_bounds.start {
-        if cur.store().byte_at(scan_back - 1) == Some(b'$') {
-            // Check if this `$` is escaped by an odd run of `\` before it.
-            let mut slashes = 0usize;
-            let mut sb = scan_back - 1;
-            while sb > probe.host_bounds.start && cur.store().byte_at(sb - 1) == Some(b'\\') {
-                slashes += 1;
-                sb -= 1;
-            }
-            if slashes % 2 == 1 {
-                break;
-            }
-            back_dollars += 1;
-            scan_back -= 1;
-        } else {
-            break;
-        }
-    }
-    if !back_dollars.is_multiple_of(2) {
+    // Only contiguous unconsumed plain-text `$` bytes immediately before `pos`
+    // suppress opening on odd runs (e.g. `$$x$` where `$$` had no closer);
+    // dollars already consumed by earlier formulas or escapes are never rescanned.
+    if !probe.prev_plain_dollars.is_multiple_of(2) {
         return InlineOutcome::Miss(Miss::Refused { at: pos + 1 });
     }
 

@@ -446,6 +446,9 @@ fn monoid_combine_and_vacant_laws_hold() {
         ("Z [x", "](u)", "](v)"),
         ("![a", " [b](c)", "](d)"),
         ("^[a ", "[b](c)", "]"),
+        ("[^[", "http://a.b", "]]"),
+        ("[", "^[a", "] http://c.d]"),
+        ("^[[a", "](u)", " https://a.com"),
         ("*a ", "*b* ", "c*"),
         ("_a ", "_b_ ", "c_"),
         ("**x ", "*a** ", "b*"),
@@ -734,6 +737,22 @@ fn wide_runs_urls_and_subtree_skips_hold() {
         "BOF `[` insert (2 -> 3 open brackets) keeps URL inside open label and soundly skips piece 1"
     );
 
+    let note_plus_link_url = "^[[a](u) https://a.com";
+    let note_plus_link_store = TextStore::from_text(note_plus_link_url);
+    let (note_plus_link_sa, _) = build_host_slice_ahead(
+        &note_plus_link_store,
+        &table,
+        &[0, 4, note_plus_link_url.len()],
+        DefLookup::none(),
+    );
+    let (_, mut entry_note_link) =
+        note_plus_link_sa.load_bra_state(Bounds::new(4, note_plus_link_url.len()));
+    assert_eq!(
+        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_note_link),
+        None,
+        "replacing outer `[` with `^[` at depth 1 (even with bra_count == 2) must wake piece 1 when URL transitions suppressed -> Link"
+    );
+
     // 5. Adversarial locality shapes under BOF `*` / `[` flips across multi-piece cuts:
     //    - deferred-closers-single: `*a [` + `b* ` * 128 (with and without trailing `]`)
     //    - deferred-closers-nested: `*a ` * 64 + `[ ` + `b* ` * 64
@@ -979,6 +998,17 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "@{<?a} ?>}",
         "@{<![CDATA[a} ]]>}",
         "@{<!A} >}",
+        "[^[http://a.b]]",
+        "![^[http://a.b]]",
+        "[^^[http://a.b]]",
+        "[^[http://a.b] http://c.d]",
+        "[^[[http://a.b](u) http://c.d] http://e.f]",
+        "[^[[http://a.b]]]",
+        "a $$$$$$$$",
+        "a $$$$$$$$x$",
+        "$$$x$",
+        "\\$$x$",
+        "$$a\\$$$x$",
     ];
 
     for (idx, md) in cases.iter().enumerate() {
@@ -1012,7 +1042,7 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         }
     }
 
-    let dense_shapes: [(&str, String); 20] = [
+    let dense_shapes: [(&str, String); 21] = [
         ("dense-inline-links", "[x](u) ".repeat(1_600)),
         ("dense-inline-directives", ":dir[x]{.c} ".repeat(1_600)),
         ("dense-code-attrs", "`x`{.c} ".repeat(1_600)),
@@ -1046,6 +1076,10 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
             format!("{}a{}\n", "[".repeat(1_000), "]{.c}".repeat(1_000)),
         ),
         ("unclosed-dollars", "$a ".repeat(2_000)),
+        (
+            "contiguous-dollar-formulas",
+            format!("a {}", "$".repeat(8_000)),
+        ),
         ("unclosed-round-formulas", "\\\\(a ".repeat(2_000)),
         ("unclosed-square-formulas", "\\\\[a ".repeat(2_000)),
         ("unclosed-ticked-dollars", "$`a ".repeat(2_000)),

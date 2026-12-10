@@ -1272,6 +1272,7 @@ fn lex_inline_pass_core(
     let mut items: Vec<LexItem> = Vec::new();
     let mut formed: Vec<FormedBracket> = Vec::new();
     let mut shut_stack: Vec<(Bounds, bool)> = Vec::new();
+    let mut plain_dollars = 0usize;
     let cite_from = ctx.host.start;
     let mut unresolved_ords: BTreeMap<u32, bool> = BTreeMap::new();
     let mut next_ord = 0u32;
@@ -1357,6 +1358,11 @@ fn lex_inline_pass_core(
                     if b == b'\t' || (b == b' ' && !prev_slash) {
                         has_word_space = true;
                     }
+                    if b == b'$' {
+                        plain_dollars += 1;
+                    } else {
+                        plain_dollars = 0;
+                    }
                     prev_slash = b == b'\\';
                     cur.step(1);
                 }
@@ -1369,6 +1375,7 @@ fn lex_inline_pass_core(
 
             // Line endings become Space leaves (`flag = 1`) and act as `WordBreak` in Stage B.
             if byte == b'\n' || byte == b'\r' {
+                plain_dollars = 0;
                 let step = if byte == b'\r' && cur.peek_rel(1) == Some(b'\n') {
                     2
                 } else {
@@ -1553,6 +1560,7 @@ fn lex_inline_pass_core(
                             after_note_open,
                             prev_scalar,
                             prev_atom,
+                            prev_plain_dollars: plain_dollars,
                             ahead,
                             defs: ctx.defs,
                             barren: ctx.barren,
@@ -1579,6 +1587,13 @@ fn lex_inline_pass_core(
                                     bounds: Bounds::new(pos, next_pos),
                                     has_word_space: false,
                                 });
+                                let mut tail_dollars = 0usize;
+                                let mut scan_d = next_pos;
+                                while scan_d > pos && ctx.text.byte_at(scan_d - 1) == Some(b'$') {
+                                    tail_dollars += 1;
+                                    scan_d -= 1;
+                                }
+                                plain_dollars = tail_dollars;
                             } else {
                                 let events = remap_sink_slots(
                                     &mut state,
@@ -1607,6 +1622,7 @@ fn lex_inline_pass_core(
                                     events,
                                     has_word_break: is_break,
                                 });
+                                plain_dollars = 0;
                             }
                             cur.advance_to(next_pos);
                             matched_step = true;
@@ -1617,6 +1633,7 @@ fn lex_inline_pass_core(
                             read_to,
                             token,
                         } => {
+                            plain_dollars = 0;
                             out.max_read_to = out.max_read_to.max(read_to);
                             let ord = next_ord;
                             next_ord += 1;
@@ -1860,6 +1877,11 @@ fn lex_inline_pass_core(
             }
 
             if !matched_step {
+                if byte == b'$' {
+                    plain_dollars += 1;
+                } else {
+                    plain_dollars = 0;
+                }
                 let step = cur.peek_char().map_or(1, char::len_utf8);
                 let end = (pos + step).min(ctx.host.end);
                 let prev_plain_slash = pos > ctx.host.start

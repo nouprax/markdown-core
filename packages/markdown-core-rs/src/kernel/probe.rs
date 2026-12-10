@@ -844,6 +844,7 @@ pub struct InlineProbe<'a, 'b> {
     pub after_note_open: bool,
     pub prev_scalar: Option<char>,
     pub prev_atom: Option<RuleId>,
+    pub prev_plain_dollars: usize,
     pub ahead: SpanAhead<'b>,
     pub defs: DefLookup<'b>,
     pub barren: &'b mut BarrenCache,
