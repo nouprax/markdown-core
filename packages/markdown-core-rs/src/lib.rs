@@ -14,9 +14,15 @@ mod ahead;
 pub mod ast;
 mod choice;
 mod construct;
+pub mod contract;
 pub mod dump;
+#[doc(hidden)]
+pub mod element;
 mod event;
+pub mod features;
 pub mod ffi;
+#[doc(hidden)]
+pub mod kernel;
 #[doc(hidden)]
 pub mod oracle;
 mod parser;
@@ -26,6 +32,8 @@ mod samples;
 pub mod session;
 mod state;
 mod subtokenize;
+pub mod sum;
+pub mod text;
 mod to_ast;
 mod tokenizer;
 mod util;

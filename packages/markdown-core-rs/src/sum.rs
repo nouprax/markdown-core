@@ -19,7 +19,7 @@ const FANOUT_MAX: usize = 8;
 
 /// A summary of a run of items: `combine` is associative, and the default
 /// is the summary of no items.
-pub trait TreeStats: Copy + Default + core::fmt::Debug {
+pub trait TreeStats: Clone + Default + core::fmt::Debug {
     /// What a run of items starts in, where what its summary reads as
     /// turns on the items before it: the default is what the first item
     /// of a tree starts in.
@@ -170,7 +170,7 @@ fn node_of_items<T: TreeItem>(items: Vec<Arc<T>>) -> Arc<TreeNode<T>> {
     let mut sums = Vec::with_capacity(items.len());
     for item in &items {
         stats = stats.combine(&item.stats());
-        sums.push(stats);
+        sums.push(stats.clone());
     }
     Arc::new(TreeNode {
         sums,
@@ -190,7 +190,7 @@ fn node_of_nodes<T: TreeItem>(mut list: Vec<Arc<TreeNode<T>>>) -> Arc<TreeNode<T
     for node in &list {
         stats = stats.combine(node.stats());
         total += node.count();
-        sums.push(stats);
+        sums.push(stats.clone());
         counts.push(total);
     }
     let tier = list[0].tier() + 1;
@@ -504,6 +504,25 @@ impl<T: TreeItem> Default for SumTree<T> {
     }
 }
 
+impl<T: TreeItem + PartialEq> PartialEq for SumTree<T> {
+    fn eq(&self, right: &Self) -> bool {
+        match (&self.root, &right.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) => {
+                a.count() == b.count()
+                    && self
+                        .items(0)
+                        .zip(right.items(0))
+                        .all(|(x, z)| Arc::ptr_eq(x, z) || **x == **z)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<T: TreeItem + Eq> Eq for SumTree<T> {}
+
 impl<T: TreeItem> SumTree<T> {
     /// A balanced tree over `items`.
     #[must_use]
@@ -723,6 +742,16 @@ impl<T: TreeItem> SumTree<T> {
     pub fn concat(&self, right: &Self) -> Self {
         Self {
             root: concat_opt(self.root.clone(), right.root.clone()),
+        }
+    }
+
+    /// The tree of the items in `from..to`.
+    #[must_use]
+    pub fn slice_range(&self, from: usize, to: usize) -> Self {
+        if from >= to {
+            Self::default()
+        } else {
+            self.prefix(to).suffix(from)
         }
     }
 

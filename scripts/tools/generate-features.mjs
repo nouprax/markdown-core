@@ -83,6 +83,24 @@ function rust({ features, bases }) {
         "            _ => None,\n" +
         "        }\n" +
         "    }\n\n" +
+        "    /// The feature's name in `docs/specs/features.json`.\n" +
+        "    pub const fn name(self) -> &'static str {\n" +
+        "        match self {\n" +
+        features.map((feature) => `            Self::${feature.name} => "${feature.name}",\n`).join("") +
+        "        }\n" +
+        "    }\n\n" +
+        "    /// The feature named `name` (ASCII case-insensitive).\n" +
+        "    pub fn from_name(name: &str) -> Option<Self> {\n" +
+        features
+            .map(
+                (feature, index) =>
+                    `        ${index === 0 ? "if" : "} else if"} name.eq_ignore_ascii_case("${feature.name}") {\n            Some(Self::${feature.name})\n`
+            )
+            .join("") +
+        "        } else {\n" +
+        "            None\n" +
+        "        }\n" +
+        "    }\n\n" +
         "    /// The features this one cannot be enabled without.\n" +
         "    pub const fn requires(self) -> &'static [Self] {\n" +
         "        match self {\n" +
@@ -212,7 +230,7 @@ function es({ features }) {
 /** Every generated file's full text. */
 export function outputs(model) {
     return new Map([
-        ["packages/markdown-core-rs/src/session/features.rs", rust(model)],
+        ["packages/markdown-core-rs/src/features.rs", rust(model)],
         ["packages/swift-markdown-core/Sources/MarkdownCore/Feature.swift", swift(model)],
         ["packages/kotlin-markdown-core/src/commonMain/kotlin/com/nouprax/markdown/core/Feature.kt", kotlin(model)],
         ["packages/es-markdown-core/src/feature.ts", es(model)]

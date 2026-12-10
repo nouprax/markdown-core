@@ -72,7 +72,7 @@ impl Default for Server {
 }
 
 /// The feature that `value` names: its name in `docs/specs/features.json`
-/// (the `Debug` text of [`Feature`], G5) or its code.
+/// ([`Feature::from_name`]) or its code.
 fn feature(value: &Value) -> Result<Feature, Failure> {
     if let Some(code) = value.as_u64() {
         return u16::try_from(code)
@@ -83,10 +83,7 @@ fn feature(value: &Value) -> Result<Feature, Failure> {
     let name = value
         .as_str()
         .ok_or_else(|| Failure::params("a feature is a name or a code"))?;
-    Feature::ALL
-        .into_iter()
-        .find(|feature| format!("{feature:?}").eq_ignore_ascii_case(name))
-        .ok_or_else(|| Failure::params(format!("no feature is named {name}")))
+    Feature::from_name(name).ok_or_else(|| Failure::params(format!("no feature is named {name}")))
 }
 
 /// The profile choice of `value`: `{ base, enable, disable }`.
@@ -192,18 +189,28 @@ impl Server {
 
     fn initialize(&mut self, params: &Value) -> Answer {
         let encodings = params["capabilities"]["general"]["positionEncodings"].as_array();
-        self.unit = if encodings.is_some_and(|list| list.iter().any(|one| one == "utf-8")) {
-            Unit::Utf8
-        } else {
-            Unit::Utf16
-        };
+        self.unit = encodings
+            .and_then(|list| {
+                list.iter().find_map(|one| match one.as_str()? {
+                    "utf-8" => Some(Unit::Utf8),
+                    "utf-16" => Some(Unit::Utf16),
+                    "utf-32" => Some(Unit::Utf32),
+                    _ => None,
+                })
+            })
+            .unwrap_or(Unit::Utf16);
         if let Some(options) = params["initializationOptions"].get("profile") {
             self.choice = choice(options)?;
         }
         self.stage = Stage::Running;
+        let encoding = match self.unit {
+            Unit::Utf8 => "utf-8",
+            Unit::Utf16 => "utf-16",
+            Unit::Utf32 => "utf-32",
+        };
         Ok(json!({
             "capabilities": {
-                "positionEncoding": if self.unit == Unit::Utf8 { "utf-8" } else { "utf-16" },
+                "positionEncoding": encoding,
                 "textDocumentSync": { "openClose": true, "change": 2 },
                 "semanticTokensProvider": {
                     "legend": { "tokenTypes": TOKEN_TYPES, "tokenModifiers": TOKEN_MODIFIERS },

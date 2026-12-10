@@ -13,8 +13,13 @@
 use crate::ast::{Kind, Node};
 use crate::construct::citation::CiteScan;
 use crate::event::Name;
-use crate::session::sum::View;
+#[cfg(test)]
+pub use crate::kernel::seam::{
+    AutolinkClose, BraTransfer, CiteScan as SeamCiteScan, DelimTransfer, EscCloseStats, PeerTail,
+    RawDestStats, RawUnescapedClose, SliceAhead, TickRunStats, UrlStats, UrlTrans, WideTickIndex,
+};
 use crate::session::tree::{CloseTail, LeafLines, OpenHead, TileItem, TileNode};
+use crate::sum::View;
 
 /// What a peer leaves for the peer after it to fuse with: for a container
 /// that is still open, what it leaves once it closes.

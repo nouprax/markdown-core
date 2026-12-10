@@ -17,9 +17,9 @@ use crate::session::scope::{
     Balance, Bares, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats,
     Tiles, TokenRun, Tokens, Width,
 };
-use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
-use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
+use crate::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
+use crate::text::TextStore;
 use crate::to_ast::raw_held;
 use crate::tokenizer::{
     Ask, Brackets, Container, ContainerState, FlowState, LexMode, LinePos, RowSort, SpanEnds,

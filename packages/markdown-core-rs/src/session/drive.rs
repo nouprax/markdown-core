@@ -19,12 +19,12 @@ use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{
     Balance, Blocks, DefRun, Depths, LeftBorder, Peers, Roots, ScopeStats, Spans,
 };
-use crate::session::sum::View;
-use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
     TileRecord, TileTree,
 };
+use crate::sum::View;
+use crate::text::TextStore;
 use crate::to_ast::{comment_whole, metadata_whole, script_text};
 use core::ops::Range;
 

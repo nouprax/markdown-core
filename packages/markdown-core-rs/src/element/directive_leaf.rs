@@ -1,0 +1,198 @@
+//! Isolated `L3` leaf directive (`::name[label]{attrs}`) element.
+
+use crate::ast::{Bounds, Kind, Node};
+use crate::contract::{
+    ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
+};
+use crate::kernel::probe::{
+    BlockHooks, BlockProbe, ByteMask, DraftEvent, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    SemanticHooks,
+};
+use crate::util::constant::TAB_SIZE;
+use crate::util::parts::{
+    is_blank_range, scan_attributes, scan_directive_label, scan_directive_name, scan_indent_at,
+    strip_line_end, LinePos,
+};
+
+pub const SPEC: ElementSpec = ElementSpec {
+    id: RuleId::DIRECTIVE_LEAF,
+    name: "directive_leaf",
+    phase: Phase::FlowLeaf,
+    feature: Some(Feature::Directives),
+    starts: ByteMask::of(b"\t :"),
+    before: &[
+        RuleId::COMMENT_FLOW,
+        RuleId::BLOCK_IDENTIFIER,
+        RuleId::DEFINITION_TERM,
+        RuleId::TABLE,
+        RuleId::PARAGRAPH,
+    ],
+    after: &[],
+    requires: &[],
+    block: Some(BlockHooks { open, cont: None }),
+    inline: None,
+    semantic: SemanticHooks {
+        lower,
+        slots: &[],
+        spell: None,
+        command: None,
+    },
+};
+
+fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    let from = probe.cursor.pos();
+    let start_lp = LinePos::new(from, probe.start_col, probe.virt_spaces);
+    let (indent, nb) = scan_indent_at(probe.store, line_no_eol, start_lp);
+    if indent >= TAB_SIZE
+        || probe.store.byte_at(nb.pos) != Some(b':')
+        || probe.store.byte_at(nb.pos + 1) != Some(b':')
+        || probe.store.byte_at(nb.pos + 2) == Some(b':')
+    {
+        return ProbeOutcome::Miss(Miss::Refused {
+            at: (nb.pos + 3).min(probe.line_bounds.end),
+        });
+    }
+
+    let Some(name_bounds) = scan_directive_name(probe.store, nb.pos + 2, line_no_eol) else {
+        return ProbeOutcome::Miss(Miss::Refused {
+            at: (nb.pos + 3).min(probe.line_bounds.end),
+        });
+    };
+    let mut pos = name_bounds.end;
+
+    let mut label_pair: Option<(Bounds, Bounds)> = None;
+    if probe.store.byte_at(pos) == Some(b'[') {
+        match scan_directive_label(probe.store, pos, line_no_eol, true) {
+            Ok(pair) => {
+                pos = pair.0.end;
+                label_pair = Some(pair);
+            }
+            Err(_) => {
+                return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+            }
+        }
+    }
+
+    let mut parsed_attrs = None;
+    if probe.has_feature(Feature::Attributes) && probe.store.byte_at(pos) == Some(b'{') {
+        match scan_attributes(probe.store, pos, line_no_eol, true) {
+            Ok(pa) => {
+                let ab = Bounds::new(pos, pa.end_pos);
+                pos = pa.end_pos;
+                parsed_attrs = Some((ab, pa));
+            }
+            Err(_) => {
+                return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+            }
+        }
+    }
+
+    if !is_blank_range(probe.store, pos, line_no_eol) {
+        return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+    }
+
+    let name_str = probe.store.slice_str(name_bounds);
+    let name_slot = probe.push_text(name_str);
+
+    if from < nb.pos {
+        probe.emit_leaf(
+            Bounds::new(from, nb.pos),
+            RecTag::SPACE,
+            0,
+            RuleId::DIRECTIVE_LEAF.0,
+        );
+    }
+    probe.emit_delimiter(
+        Bounds::new(nb.pos, name_bounds.start),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::DIRECTIVE_LEAF,
+    );
+    probe.emit_leaf(name_bounds, RecTag::CONTENT, 0, RuleId::DIRECTIVE_LEAF.0);
+
+    if let Some((outer, inner)) = label_pair {
+        probe.emit_enter(
+            outer.start,
+            ElemState {
+                rule: RuleId::DIRECTIVE_LEAF,
+                flag: 2,
+                word_a: 0,
+                word_b: 0,
+                aux: NONE_LINK,
+            },
+        );
+        probe.emit_delimiter(
+            Bounds::new(outer.start, inner.start),
+            MarkRole::Open,
+            MarkState::Paired,
+            RuleId::DIRECTIVE_LEAF,
+        );
+        if inner.start < inner.end {
+            probe.emit_host(inner, 1, false);
+        }
+        probe.emit_delimiter(
+            Bounds::new(inner.end, outer.end),
+            MarkRole::Close,
+            MarkState::Paired,
+            RuleId::DIRECTIVE_LEAF,
+        );
+        probe.emit_exit(outer.end, RuleId::DIRECTIVE_LEAF);
+    }
+
+    if let Some((ab, pa)) = parsed_attrs {
+        let attr_slot = probe.push_attrs(pa.attrs);
+        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
+        probe.emit_enter(
+            ab.start,
+            ElemState {
+                rule: RuleId::ATTRIBUTES_INLINE,
+                flag: 0,
+                word_a: 0,
+                word_b: 0,
+                aux: (1u32 << 31) | attr_slot,
+            },
+        );
+        probe.sink.events.push(DraftEvent::Leaf {
+            bounds: ab,
+            tag: RecTag::CONTENT,
+            flag: u8::from(anc_slot != NONE_LINK),
+            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
+            text_slot: anc_slot,
+        });
+        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
+    }
+
+    ProbeOutcome::Claim {
+        next_pos: line_no_eol,
+        read_to: probe.line_bounds.end,
+        state: ElemState {
+            rule: RuleId::DIRECTIVE_LEAF,
+            flag: 0,
+            word_a: 0,
+            word_b: 0,
+            aux: name_slot,
+        },
+        flow: FlowKind::OneLine,
+    }
+}
+
+fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
+    if state.flag == 2 {
+        return Kind::DirectiveLabel { content: children };
+    }
+    let name = view.aux_text(state.aux).unwrap_or("").to_string();
+    let label = if children
+        .first()
+        .is_some_and(|first| matches!(first.kind, Kind::DirectiveLabel { .. }))
+    {
+        Some(Box::new(children.remove(0)))
+    } else {
+        None
+    };
+    Kind::DirectiveBlock {
+        name,
+        label,
+        content: Vec::new(),
+    }
+}

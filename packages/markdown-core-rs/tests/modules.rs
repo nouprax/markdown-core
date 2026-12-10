@@ -127,10 +127,19 @@ fn imports(text: &str) -> Vec<(usize, String)> {
 ///   items: it reaches no parser, and neither the driver nor the readers.
 /// - `driver` (L4) is never reachable from a reader, and never reaches one.
 /// - `read` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
+///
+/// Exact-file downward-import prohibitions across the 8-tier DAG (`L0..L6`).
 const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "ast.rs",
         &[
+            "crate::contract",
+            "crate::features",
+            "crate::sum",
+            "crate::text",
+            "crate::util",
+            "crate::kernel",
+            "crate::element",
             "crate::to_ast",
             "crate::session",
             "crate::parser",
@@ -145,14 +154,75 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "session/text.rs",
+        "features.rs",
         &[
-            "crate::session::tree",
-            "crate::session::drive",
-            "crate::session::index",
-            "crate::session::driver",
-            "crate::session::read",
-            "crate::session::profile",
+            "crate::ast",
+            "crate::contract",
+            "crate::sum",
+            "crate::text",
+            "crate::util",
+            "crate::kernel",
+            "crate::element",
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::to_ast",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "contract.rs",
+        &[
+            "crate::sum",
+            "crate::text",
+            "crate::util",
+            "crate::kernel",
+            "crate::element",
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::to_ast",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "sum.rs",
+        &[
+            "crate::text",
+            "crate::util",
+            "crate::kernel",
+            "crate::element",
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::to_ast",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "text.rs",
+        &[
+            "crate::kernel",
+            "crate::element",
+            "crate::session",
             "crate::event",
             "crate::tokenizer",
             "crate::construct",
@@ -171,6 +241,22 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::session::drive",
             "crate::session::driver",
             "crate::session::read",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "session/scope.rs",
+        &[
+            "crate::session::drive",
+            "crate::session::driver",
+            "crate::session::read",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
             "crate::wire",
             "crate::ffi",
         ],
@@ -180,6 +266,9 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         &[
             "crate::session::driver",
             "crate::session::read",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
             "crate::wire",
             "crate::ffi",
         ],
@@ -189,6 +278,9 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         &[
             "crate::session::driver",
             "crate::session::read",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
             "crate::session::tree",
             "crate::wire",
             "crate::ffi",
@@ -196,7 +288,14 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ),
     (
         "session/driver.rs",
-        &["crate::session::read", "crate::wire", "crate::ffi"],
+        &[
+            "crate::session::read",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
+            "crate::wire",
+            "crate::ffi",
+        ],
     ),
     (
         "session/read.rs",
@@ -230,7 +329,108 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// A0.1: no `use` under `src/session/` goes against the layer direction.
+/// Directory-prefix downward-import prohibitions (`L1 util/`, `L2 kernel/`, `L3 element/`).
+const FORBIDDEN_DIRS: &[(&str, &[&str])] = &[
+    (
+        "util/",
+        &[
+            "crate::kernel",
+            "crate::element",
+            "crate::session",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "kernel/",
+        &[
+            "crate::element",
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::to_ast",
+            "crate::oracle",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
+        "element/",
+        &[
+            "crate::session",
+            "crate::parser",
+            "crate::tokenizer",
+            "crate::construct",
+            "crate::event",
+            "crate::state",
+            "crate::resolve",
+            "crate::subtokenize",
+            "crate::to_ast",
+            "crate::oracle",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+];
+
+fn module_of(file: &str) -> String {
+    let trimmed = file.strip_suffix(".rs").unwrap_or(file);
+    let trimmed = trimmed.strip_suffix("/mod").unwrap_or(trimmed);
+    if trimmed == "lib" {
+        "crate".to_string()
+    } else {
+        format!("crate::{}", trimmed.replace('/', "::"))
+    }
+}
+
+fn parent_of(module: &str) -> &str {
+    match module.rfind("::") {
+        Some(at) => &module[..at],
+        None => "crate",
+    }
+}
+
+fn resolve_path(file: &str, raw: &str) -> String {
+    let module = module_of(file);
+    let parent = parent_of(&module);
+    if let Some(rest) = raw.strip_prefix("self::") {
+        format!("{module}::{rest}")
+    } else if raw == "self" {
+        module
+    } else if let Some(rest) = raw.strip_prefix("super::") {
+        format!("{parent}::{rest}")
+    } else if raw == "super" {
+        parent.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn check_forbidden(file: &str, text: &str, forbidden: &[&str], bad: &mut Vec<String>) {
+    for (line, raw) in imports(text) {
+        let path = resolve_path(file, &raw);
+        for stem in forbidden {
+            if path == *stem || path.starts_with(&format!("{stem}::")) {
+                bad.push(format!("{file}:{line}: imports {path}"));
+            }
+        }
+    }
+    for stem in forbidden {
+        let inline = format!("{stem}::");
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(&inline) && !line.trim_start().starts_with("use ") {
+                bad.push(format!("{file}:{}: names {stem}", index + 1));
+            }
+        }
+    }
+}
+
+/// A0.1: no `use` or inline path goes against the 8-tier DAG or element isolation.
 #[test]
 fn imports_follow_the_tier_order() {
     let sources = sources();
@@ -240,23 +440,40 @@ fn imports_follow_the_tier_order() {
             .iter()
             .find(|(name, _)| name == file)
             .unwrap_or_else(|| panic!("expected {file}"));
-        for (line, path) in imports(text) {
-            // `super::x` and `self::x` name the same modules.
-            let path = path
-                .replace("super::", "crate::session::")
-                .replace("self::", "crate::session::");
-            for stem in *forbidden {
-                if path == *stem || path.starts_with(&format!("{stem}::")) {
-                    bad.push(format!("{file}:{line}: imports {path}"));
-                }
+        check_forbidden(file, text, forbidden, &mut bad);
+    }
+    for (file, text) in &sources {
+        for (prefix, forbidden) in FORBIDDEN_DIRS {
+            if file.starts_with(prefix) {
+                check_forbidden(file, text, forbidden, &mut bad);
             }
         }
-        // A path written in place of a `use` is an import all the same.
-        for stem in *forbidden {
-            let inline = format!("{stem}::");
-            for (index, line) in text.lines().enumerate() {
-                if line.contains(&inline) && !line.trim_start().starts_with("use ") {
-                    bad.push(format!("{file}:{}: names {stem}", index + 1));
+        if let Some(rule) = file
+            .strip_prefix("element/")
+            .and_then(|rest| rest.strip_suffix(".rs"))
+        {
+            if rule != "mod" {
+                let own_mod = format!("crate::element::{rule}");
+                for (line, raw) in imports(text) {
+                    let path = resolve_path(file, &raw);
+                    if path == "crate::element"
+                        || (path.starts_with("crate::element::")
+                            && path != own_mod
+                            && !path.starts_with(&format!("{own_mod}::")))
+                    {
+                        bad.push(format!("{file}:{line}: element rule imports {path}"));
+                    }
+                }
+                for (index, line) in text.lines().enumerate() {
+                    let trimmed = line.trim_start();
+                    if !trimmed.starts_with("use ")
+                        && (line.contains("super::") || line.contains("crate::element::"))
+                    {
+                        bad.push(format!(
+                            "{file}:{}: element rule names another element",
+                            index + 1
+                        ));
+                    }
                 }
             }
         }
@@ -305,26 +522,29 @@ fn no_interior_mutation() {
     assert!(bad.is_empty(), "interior mutation:\n{}", bad.join("\n"));
 }
 
-/// A0.4: offsets are UTF-8 bytes everywhere but in `session/text.rs`, which
-/// alone counts UTF-16 code units. The session root, the readers, the wire
-/// encoder and the C ABI route a [`Unit`][markdown_core::session::Unit] to it
-/// and do no arithmetic of their own.
+/// A0.4: offsets are UTF-8 bytes everywhere except in `text.rs`, which alone
+/// counts UTF-16 and UTF-32 code units.
 ///
-/// `util/properties/reader.rs` is outside this rule's scoped: it decodes the
-/// `😀` escapes of a frontmatter string into scalars, which is text
-/// decoding, not an offset in a document.
+/// `util/properties/reader.rs` is outside this rule's scope: it decodes the
+/// escapes of a frontmatter string into scalars, which is text decoding, not an
+/// offset in a document.
 #[test]
 fn utf16_offsets_are_counted_in_the_text_module_alone() {
     const PAIR_UNITS: &[&str] = &["0xD800", "0xDBFF", "0xDC00", "0xDFFF", "0x10000"];
     let mut bad = vec![];
     for (file, text) in sources() {
-        if file == "session/text.rs" || file == "util/properties/reader.rs" {
+        if file == "text.rs" || file == "util/properties/reader.rs" {
             continue;
         }
-        let scoped = file.starts_with("session/") || file == "wire.rs" || file == "ffi.rs";
+        let scoped = file.starts_with("session/")
+            || file.starts_with("kernel/")
+            || file.starts_with("element/")
+            || file == "wire.rs"
+            || file == "ffi.rs";
         for (line, word) in words(&text) {
             let lower = word.to_ascii_lowercase();
-            let counts = lower.contains("utf16") && word != "Utf16";
+            let counts = (lower.contains("utf16") && word != "Utf16")
+                || (lower.contains("utf32") && word != "Utf32");
             let constant = PAIR_UNITS
                 .iter()
                 .any(|each| each.eq_ignore_ascii_case(&word));
@@ -335,7 +555,7 @@ fn utf16_offsets_are_counted_in_the_text_module_alone() {
     }
     assert!(
         bad.is_empty(),
-        "UTF-16 arithmetic outside session/text.rs:\n{}",
+        "UTF-16/UTF-32 arithmetic outside text.rs:\n{}",
         bad.join("\n")
     );
 }

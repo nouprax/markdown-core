@@ -1,17 +1,18 @@
-//! Persistent B-tree rope (`TextStore`) and coordinate mapping (`PositionMap`).
+//! Persistent B-tree rope (`TextStore`), coordinate mapping (`PositionMap`),
+//! read-only `SourceText`, and zero-copy `RopeCursor`.
 //!
 //! Stores document UTF-8 bytes in shared immutable leaf chunks (`512..=2048` bytes,
 //! each a whole number of scalars) under a persistent B-tree of any tier count
-//! (`4..=8` children per branch) with associative `(bytes, utf16, breaks,
-//! starts_lf, ends_cr)` summaries. Every lookup and unit conversion walks one
-//! root-to-leaf path (`O(log n)`), and a commit of `k` edits splits and
+//! (`4..=8` children per branch) with associative `(bytes, utf16, utf32, breaks,
+//! starts_lf, ends_cr, closer)` summaries. Every lookup and unit conversion walks
+//! one root-to-leaf path (`O(log n)`), and a commit of `k` edits splits and
 //! concatenates along `O(k)` such paths, sharing every untouched subtree.
 //!
-//! This module is the only place that counts UTF-16 code units.
+//! This module is the sole place performing UTF-16 and UTF-32 code-unit arithmetic.
 
 use crate::ast::Bounds;
-use crate::session::sum::{Items, SumTree, TreeItem, TreeStats, View, Visit, Walk};
-use crate::session::{CommittedEdit, Edit, Position, Revision, Scope, SessionError, Side, Unit};
+use crate::contract::{Revision, SessionError};
+use crate::sum::{Items, SumTree, TreeItem, TreeStats, View, Visit, Walk};
 pub use crate::util::line::Line;
 use crate::util::line::LineScan;
 use crate::util::row::RowScan;
@@ -21,11 +22,362 @@ const LEAF_MIN: usize = 512;
 const LEAF_AIM: usize = 1024;
 const LEAF_MAX: usize = 2048;
 
+/// External column and edit offset unit for editor coordinates.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Unit {
+    /// UTF-8 code units (bytes), with tab counted as 1 column per canonical spec.
+    #[default]
+    Utf8,
+    /// UTF-16 code units (surrogate pairs count as 2 code units).
+    Utf16,
+    /// UTF-32 code units (Unicode scalar values, 1 unit per scalar).
+    Utf32,
+}
+
+/// Border bias when mapping an offset across an insertion or replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    /// Stays at the start of an inserted or replaced span.
+    Left,
+    /// Moves to the end of an inserted or replaced span.
+    Right,
+}
+
+/// 1-based line and column coordinate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+/// Inclusive-end editor scope corresponding to a UTF-8 byte [`Bounds`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scope {
+    pub start: Position,
+    pub end: Position,
+}
+
+/// One edit expressed in offsets of the base revision (in the active [`Unit`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Edit {
+    /// Half-open span `[start, end)` in `base_revision`.
+    pub range: Bounds,
+    /// Replacement UTF-8 string.
+    pub text: String,
+}
+
+/// Alias for [`Edit`] in text-tier APIs.
+pub type TextEdit = Edit;
+
+impl Edit {
+    /// Construct a replacement edit over `[start, end)`.
+    pub fn replace(start: usize, end: usize, text: impl Into<String>) -> Self {
+        Self {
+            range: Bounds::new(start, end),
+            text: text.into(),
+        }
+    }
+
+    /// Construct a point insertion at `offset`.
+    pub fn insert(offset: usize, text: impl Into<String>) -> Self {
+        Self::replace(offset, offset, text)
+    }
+
+    /// Construct a deletion over `[start, end)`.
+    pub fn delete(start: usize, end: usize) -> Self {
+        Self::replace(start, end, String::new())
+    }
+}
+
+/// Validated edit mapped into both old and new byte coordinates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedEdit {
+    pub old_range: Bounds,
+    pub new_range: Bounds,
+    pub delta: isize,
+}
+
+/// Complete 11-bit sound over-approximation of block closer constructs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CloserMask(pub u16);
+
+impl CloserMask {
+    pub const NONE: Self = Self(0);
+    pub const FENCE_BACKTICK: u16 = 1 << 0;
+    pub const FENCE_TILDE: u16 = 1 << 1;
+    pub const FENCE_COLON: u16 = 1 << 2;
+    pub const FORMULA_CLOSE: u16 = 1 << 3;
+    pub const FRONT_RULE: u16 = 1 << 4;
+    pub const COMMENT_PERCENT: u16 = 1 << 5;
+    pub const HTML_COMMENT_END: u16 = 1 << 6;
+    pub const HTML_PI_END: u16 = 1 << 7;
+    pub const HTML_CDATA_END: u16 = 1 << 8;
+    pub const HTML_RAW_TAG_END: u16 = 1 << 9;
+    pub const BLANK_LINE: u16 = 1 << 10;
+    pub const HTML_DECL_END: u16 = 1 << 11;
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn has_bit(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+}
+
+fn starts_ignore_case(slice: &[u8], pat: &[u8]) -> bool {
+    slice.len() >= pat.len() && slice[..pat.len()].eq_ignore_ascii_case(pat)
+}
+
+fn scan_closer_bits(slice: &[u8]) -> u16 {
+    let mut bits = 0u16;
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        let rest = &slice[idx..];
+        match rest[0] {
+            b'`' if rest.starts_with(b"```") => bits |= CloserMask::FENCE_BACKTICK,
+            b'~' if rest.starts_with(b"~~~") => bits |= CloserMask::FENCE_TILDE,
+            b':' if rest.starts_with(b":::") => bits |= CloserMask::FENCE_COLON,
+            b'$' if rest.starts_with(b"$$") => bits |= CloserMask::FORMULA_CLOSE,
+            b'\\' if rest.starts_with(b"\\]") => bits |= CloserMask::FORMULA_CLOSE,
+            b'-' => {
+                if rest.starts_with(b"---") {
+                    bits |= CloserMask::FRONT_RULE;
+                }
+                if rest.starts_with(b"-->") {
+                    bits |= CloserMask::HTML_COMMENT_END;
+                }
+            }
+            b'.' if rest.starts_with(b"...") => bits |= CloserMask::FRONT_RULE,
+            b'%' if rest.starts_with(b"%%") => bits |= CloserMask::COMMENT_PERCENT,
+            b'?' if rest.starts_with(b"?>") => bits |= CloserMask::HTML_PI_END,
+            b']' if rest.starts_with(b"]]>") => bits |= CloserMask::HTML_CDATA_END,
+            b'>' => bits |= CloserMask::HTML_DECL_END,
+            b'<' if rest.len() >= 5 && rest[1] == b'/' => {
+                let name = &rest[2..];
+                if starts_ignore_case(name, b"pre")
+                    || starts_ignore_case(name, b"style")
+                    || starts_ignore_case(name, b"script")
+                    || starts_ignore_case(name, b"textarea")
+                {
+                    bits |= CloserMask::HTML_RAW_TAG_END;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    bits
+}
+
+/// Associative monoid for 11-bit [`CloserMask`] with 9-byte leaf-seam fusion and
+/// `\r\n`-aware blank-line tracking.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CloserStats {
+    pub len: usize,
+    pub head_len: u8,
+    pub head_bytes: [u8; 9],
+    pub tail_len: u8,
+    pub tail_bytes: [u8; 9],
+    pub bits: u16,
+    pub has_break: bool,
+    pub starts_lf: bool,
+    pub ends_cr: bool,
+    pub head_blank: bool,
+    pub tail_blank: bool,
+    pub mid_blank: bool,
+}
+
+impl Default for CloserStats {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            head_len: 0,
+            head_bytes: [0; 9],
+            tail_len: 0,
+            tail_bytes: [0; 9],
+            bits: 0,
+            has_break: false,
+            starts_lf: false,
+            ends_cr: false,
+            head_blank: true,
+            tail_blank: true,
+            mid_blank: false,
+        }
+    }
+}
+
+impl CloserStats {
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn from_bytes(slice: &[u8]) -> Self {
+        if slice.is_empty() {
+            return Self::default();
+        }
+        let take_head = slice.len().min(9);
+        let mut head_bytes = [0u8; 9];
+        head_bytes[..take_head].copy_from_slice(&slice[..take_head]);
+
+        let take_tail = slice.len().min(9);
+        let mut tail_bytes = [0u8; 9];
+        tail_bytes[..take_tail].copy_from_slice(&slice[slice.len() - take_tail..]);
+
+        let bits = scan_closer_bits(slice);
+        let starts_lf = slice[0] == b'\n';
+        let ends_cr = slice[slice.len() - 1] == b'\r';
+        let mut has_break = false;
+        let mut head_blank = true;
+        let mut cur_blank = true;
+        let mut mid_blank = false;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let b = slice[idx];
+            if b == b'\r' || b == b'\n' {
+                if has_break {
+                    mid_blank = mid_blank || cur_blank;
+                } else {
+                    head_blank = cur_blank;
+                    has_break = true;
+                }
+                cur_blank = true;
+                if b == b'\r' && idx + 1 < slice.len() && slice[idx + 1] == b'\n' {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                if b != b' ' && b != b'\t' {
+                    cur_blank = false;
+                }
+                idx += 1;
+            }
+        }
+        let tail_blank = cur_blank;
+        if !has_break {
+            head_blank = cur_blank;
+        }
+        Self {
+            len: slice.len(),
+            head_len: take_head as u8,
+            head_bytes,
+            tail_len: take_tail as u8,
+            tail_bytes,
+            bits,
+            has_break,
+            starts_lf,
+            ends_cr,
+            head_blank,
+            tail_blank,
+            mid_blank,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn combine(self, right: Self) -> Self {
+        if self.len == 0 {
+            return right;
+        }
+        if right.len == 0 {
+            return self;
+        }
+
+        let mut head_bytes = self.head_bytes;
+        let mut head_len = self.head_len as usize;
+        if head_len < 9 {
+            let add = (9 - head_len).min(right.head_len as usize);
+            head_bytes[head_len..head_len + add].copy_from_slice(&right.head_bytes[..add]);
+            head_len += add;
+        }
+
+        let mut tail_bytes = [0u8; 9];
+        let right_tail_len = right.tail_len as usize;
+        let tail_len = if right_tail_len == 9 {
+            tail_bytes = right.tail_bytes;
+            9
+        } else {
+            let keep_left = (9 - right_tail_len).min(self.tail_len as usize);
+            let left_from = (self.tail_len as usize) - keep_left;
+            tail_bytes[..keep_left]
+                .copy_from_slice(&self.tail_bytes[left_from..left_from + keep_left]);
+            tail_bytes[keep_left..keep_left + right_tail_len]
+                .copy_from_slice(&right.tail_bytes[..right_tail_len]);
+            keep_left + right_tail_len
+        };
+
+        let mut seam = [0u8; 18];
+        let left_n = self.tail_len as usize;
+        let right_n = right.head_len as usize;
+        seam[..left_n].copy_from_slice(&self.tail_bytes[..left_n]);
+        seam[left_n..left_n + right_n].copy_from_slice(&right.head_bytes[..right_n]);
+        let bits = self.bits | right.bits | scan_closer_bits(&seam[..left_n + right_n]);
+
+        let (has_break, head_blank, tail_blank, mid_blank) = if self.ends_cr && right.starts_lf {
+            (
+                true,
+                self.head_blank,
+                right.tail_blank,
+                self.mid_blank || right.mid_blank,
+            )
+        } else {
+            let seam_blank = self.tail_blank && right.head_blank;
+            match (self.has_break, right.has_break) {
+                (false, false) => (false, seam_blank, seam_blank, false),
+                (true, false) => (true, self.head_blank, seam_blank, self.mid_blank),
+                (false, true) => (true, seam_blank, right.tail_blank, right.mid_blank),
+                (true, true) => (
+                    true,
+                    self.head_blank,
+                    right.tail_blank,
+                    self.mid_blank || seam_blank || right.mid_blank,
+                ),
+            }
+        };
+
+        Self {
+            len: self.len + right.len,
+            head_len: head_len as u8,
+            head_bytes,
+            tail_len: tail_len as u8,
+            tail_bytes,
+            bits,
+            has_break,
+            starts_lf: self.starts_lf,
+            ends_cr: right.ends_cr,
+            head_blank,
+            tail_blank,
+            mid_blank,
+        }
+    }
+
+    /// Project the 11-bit [`CloserMask`] over a complete line-aligned span
+    /// `[first_line_start .. last_line_content_end]`.
+    pub const fn mask_for_lines(self) -> CloserMask {
+        let blank = if self.has_break {
+            self.head_blank || self.mid_blank || self.tail_blank
+        } else {
+            self.head_blank
+        };
+        let blank_bit = if blank { CloserMask::BLANK_LINE } else { 0 };
+        CloserMask(self.bits | blank_bit)
+    }
+}
+
 /// Associative monoid summary over a slice of UTF-8 text.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TextStats {
     pub bytes: usize,
     pub utf16: usize,
+    pub utf32: usize,
     pub breaks: usize,
     pub starts_lf: bool,
     pub ends_cr: bool,
@@ -48,6 +400,8 @@ pub struct TextStats {
     /// What the bytes before the first line end are to a table: all of
     /// the slice when no line ends in it.
     pub row: RowScan,
+    /// Seam-fusing 11-bit block closer summary.
+    pub closer: CloserStats,
 }
 
 /// Whether `byte` ends a line.
@@ -70,6 +424,7 @@ impl TextStats {
             return Self::default();
         }
         let mut utf16 = 0usize;
+        let mut utf32 = 0usize;
         let mut breaks = 0usize;
         let mut idx = 0usize;
         while idx < slice.len() {
@@ -77,8 +432,10 @@ impl TextStats {
             if b == b'\r' {
                 breaks += 1;
                 utf16 += 1;
+                utf32 += 1;
                 if idx + 1 < slice.len() && slice[idx + 1] == b'\n' {
                     utf16 += 1;
+                    utf32 += 1;
                     idx += 2;
                     continue;
                 }
@@ -86,18 +443,23 @@ impl TextStats {
             } else if b == b'\n' {
                 breaks += 1;
                 utf16 += 1;
+                utf32 += 1;
                 idx += 1;
             } else if b < 0x80 {
                 utf16 += 1;
+                utf32 += 1;
                 idx += 1;
             } else if b < 0xE0 {
                 utf16 += 1;
+                utf32 += 1;
                 idx += 2;
             } else if b < 0xF0 {
                 utf16 += 1;
+                utf32 += 1;
                 idx += 3;
             } else {
                 utf16 += 2;
+                utf32 += 1;
                 idx += 4;
             }
         }
@@ -121,9 +483,11 @@ impl TextStats {
             }
         }
         let row = RowScan::of(&slice[..first.unwrap_or(slice.len())]);
+        let closer = CloserStats::from_bytes(slice);
         Self {
             bytes: slice.len(),
             utf16,
+            utf32,
             breaks,
             starts_lf: slice[0] == b'\n',
             ends_cr: slice[slice.len() - 1] == b'\r',
@@ -135,6 +499,7 @@ impl TextStats {
             fences,
             tails,
             row,
+            closer,
         }
     }
 
@@ -152,6 +517,7 @@ impl TextStats {
         Self {
             bytes: self.bytes + right.bytes,
             utf16: self.utf16 + right.utf16,
+            utf32: self.utf32 + right.utf32,
             breaks: self.breaks + right.breaks - fused_crlf,
             starts_lf: self.starts_lf,
             ends_cr: right.ends_cr,
@@ -186,6 +552,7 @@ impl TextStats {
             } else {
                 self.row.then(right.row)
             },
+            closer: self.closer.combine(right.closer),
         }
     }
 }
@@ -423,6 +790,7 @@ impl TextStore {
         match unit {
             Unit::Utf8 => self.stats().bytes,
             Unit::Utf16 => self.stats().utf16,
+            Unit::Utf32 => self.stats().utf32,
         }
     }
 
@@ -458,6 +826,19 @@ impl TextStore {
         }
         let place = self.tree.seek(|sum: &TextStats| sum.bytes > offset)?;
         Some((place.item.as_ref(), place.before))
+    }
+
+    /// The leaf slice holding `offset`, paired with the byte start of that leaf (`O(log n)`).
+    pub fn leaf_at(&self, offset: usize) -> (&[u8], usize) {
+        match self.seek(offset) {
+            Some((leaf, before)) => (&leaf.data, before.bytes),
+            None => (&[], self.len_bytes()),
+        }
+    }
+
+    /// Create a zero-copy [`RopeCursor`] bounded to `bounds` (`O(log n)`).
+    pub fn cursor_in(&self, bounds: Bounds) -> RopeCursor<'_> {
+        RopeCursor::new(self, bounds)
     }
 
     /// The bytes from `start` to `end`, one after another: `O(log n)` to
@@ -648,6 +1029,61 @@ impl TextStore {
         out
     }
 
+    /// Seam-fused [`CloserStats`] over `bounds` in `O(log n)`.
+    pub fn closer_stats(&self, bounds: Bounds) -> CloserStats {
+        let end = bounds.end.min(self.len_bytes());
+        if bounds.start >= end {
+            return CloserStats::default();
+        }
+        let mut out = CloserStats::default();
+        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
+            return out;
+        };
+        let mut base = place.before.bytes;
+        self.tree.walk(place.index, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if base < bounds.start || base + stats.bytes > end {
+                    return Walk::Open;
+                }
+                out = out.combine(stats.closer);
+                base += stats.bytes;
+                Walk::Pass
+            }
+            Visit::Item { item, .. } => {
+                if base >= end {
+                    return Walk::Stop;
+                }
+                let from = bounds.start.saturating_sub(base);
+                let to = (end - base).min(item.data.len());
+                out = out.combine(if from == 0 && to == item.data.len() {
+                    item.stats.closer
+                } else {
+                    CloserStats::from_bytes(&item.data[from.min(to)..to])
+                });
+                base += item.data.len();
+                Walk::Pass
+            }
+        });
+        out
+    }
+
+    /// Evaluate the complete 11-bit [`CloserMask`] over complete line-aligned `bounds` in `O(log n)`.
+    pub fn closer_mask(&self, bounds: Bounds) -> CloserMask {
+        let first_start = self.line_start_from(bounds.start);
+        let last_end = self.line_end_from(bounds.end.min(self.len_bytes()));
+        self.closer_stats(Bounds::new(first_start, last_end))
+            .mask_for_lines()
+    }
+
+    /// Evaluate the union [`CloserMask`] across the complete post-edit lines of `edits` in `O(k log n)`.
+    pub fn affected_lines_closer_mask(&self, edits: &[CommittedEdit]) -> CloserMask {
+        let mut mask = CloserMask::NONE;
+        for edit in edits {
+            mask = mask.union(self.closer_mask(edit.new_range));
+        }
+        mask
+    }
+
     /// Where the line that holds the scalar border `offset` ends, before
     /// its line ending, in `O(log n)`.
     pub fn line_end_from(&self, offset: usize) -> usize {
@@ -800,6 +1236,33 @@ impl TextStore {
         Ok(self.start_of_line(line))
     }
 
+    /// The byte offset where 0-based `line` ends before its line break (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
+    pub fn line_end(&self, line: usize) -> Result<usize, SessionError> {
+        let count = self.line_count();
+        if line >= count {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(line, line),
+                len: count,
+            });
+        }
+        if line + 1 >= count {
+            return Ok(self.len_bytes());
+        }
+        let next = self.start_of_line(line + 1);
+        let ending =
+            |back: usize, byte: u8| next >= back && self.byte_at(next - back) == Some(byte);
+        let end = if ending(1, b'\n') {
+            next - 1 - usize::from(ending(2, b'\r'))
+        } else {
+            next - usize::from(ending(1, b'\r'))
+        };
+        Ok(end)
+    }
+
     /// Convert scalar border `byte` to an offset in `unit` (`O(log n)`).
     ///
     /// # Errors
@@ -810,6 +1273,7 @@ impl TextStore {
         Ok(match unit {
             Unit::Utf8 => byte,
             Unit::Utf16 => self.prefix_stats(byte).utf16,
+            Unit::Utf32 => self.prefix_stats(byte).utf32,
         })
     }
 
@@ -827,6 +1291,7 @@ impl TextStore {
                 Ok(offset)
             }
             Unit::Utf16 => self.utf16_to_byte(offset),
+            Unit::Utf32 => self.utf32_to_byte(offset),
         }
     }
 
@@ -872,6 +1337,40 @@ impl TextStore {
         Ok(place.before.bytes + idx)
     }
 
+    fn utf32_to_byte(&self, utf32_offset: usize) -> Result<usize, SessionError> {
+        let total = self.stats();
+        if utf32_offset > total.utf32 {
+            return Err(SessionError::OutOfBounds {
+                range: Bounds::new(utf32_offset, utf32_offset),
+                len: total.utf32,
+            });
+        }
+        if utf32_offset == total.utf32 {
+            return Ok(total.bytes);
+        }
+        let place = self
+            .tree
+            .seek(|sum: &TextStats| sum.utf32 > utf32_offset)
+            .expect("a tree with scalars");
+        let mut rem = utf32_offset - place.before.utf32;
+        let slice = &place.item.data;
+        let mut idx = 0usize;
+        while rem > 0 && idx < slice.len() {
+            let b = slice[idx];
+            idx += if b < 0x80 {
+                1
+            } else if b < 0xE0 {
+                2
+            } else if b < 0xF0 {
+                3
+            } else {
+                4
+            };
+            rem -= 1;
+        }
+        Ok(place.before.bytes + idx)
+    }
+
     /// Convert UTF-8 byte [`Bounds`] into canonical 1-based [`Scope`] in `unit` (`O(log n)`).
     ///
     /// # Errors
@@ -891,6 +1390,7 @@ impl TextStore {
         let col_units = match unit {
             Unit::Utf8 => offset - line_start,
             Unit::Utf16 => self.prefix_stats(offset).utf16 - self.prefix_stats(line_start).utf16,
+            Unit::Utf32 => self.prefix_stats(offset).utf32 - self.prefix_stats(line_start).utf32,
         };
         let column = if inclusive_end {
             col_units
@@ -915,7 +1415,7 @@ impl TextStore {
         (mine.len(), shared)
     }
 
-    /// Atomically validate and apply `edits` expressed in `unit` (`Unit::Utf8` or `Unit::Utf16`).
+    /// Atomically validate and apply `edits` expressed in `unit` (`Unit::Utf8`, `Unit::Utf16`, or `Unit::Utf32`).
     ///
     /// # Errors
     ///
@@ -928,21 +1428,21 @@ impl TextStore {
     ) -> Result<Option<(Self, PositionMap)>, SessionError> {
         match unit {
             Unit::Utf8 => self.commit_batch(base_rev, edits),
-            Unit::Utf16 => {
+            Unit::Utf16 | Unit::Utf32 => {
                 if edits.is_empty() {
                     return Ok(None);
                 }
-                let u16_len = self.stats().utf16;
+                let unit_len = self.len(unit);
                 let mut byte_edits = Vec::with_capacity(edits.len());
                 for edit in edits {
-                    if edit.range.start > edit.range.end || edit.range.end > u16_len {
+                    if edit.range.start > edit.range.end || edit.range.end > unit_len {
                         return Err(SessionError::OutOfBounds {
                             range: edit.range,
-                            len: u16_len,
+                            len: unit_len,
                         });
                     }
-                    let b_start = self.utf16_to_byte(edit.range.start)?;
-                    let b_end = self.utf16_to_byte(edit.range.end)?;
+                    let b_start = self.to_byte(edit.range.start, unit)?;
+                    let b_end = self.to_byte(edit.range.end, unit)?;
                     byte_edits.push(Edit {
                         range: Bounds::new(b_start, b_end),
                         text: edit.text.clone(),
@@ -1149,5 +1649,351 @@ impl PositionMap {
             Some(edit) => edit.old_range.end + (new_offset - edit.new_range.end),
             None => new_offset,
         }
+    }
+}
+
+/// Borrowed, read-only access to the text of one snapshot, with every unit
+/// conversion (UTF-8 bytes, UTF-16 code units, UTF-32 scalars, lines).
+///
+/// Offsets passed in and returned are UTF-8 bytes unless a [`Unit`] says
+/// otherwise; line numbers are 0-based (`0..line_count()`).
+#[derive(Clone, Copy, Debug)]
+pub struct SourceText<'a> {
+    store: &'a TextStore,
+}
+
+impl<'a> SourceText<'a> {
+    pub(crate) fn new(store: &'a TextStore) -> Self {
+        Self { store }
+    }
+
+    /// Total length in `unit` (`O(1)`).
+    pub fn len(&self, unit: Unit) -> usize {
+        self.store.len(unit)
+    }
+
+    /// True when the text has no bytes.
+    pub fn is_vacant(&self) -> bool {
+        self.store.is_vacant()
+    }
+
+    /// Count of lines (`O(1)`), at least `1`: one more than the line endings.
+    pub fn line_count(&self) -> usize {
+        self.store.line_count()
+    }
+
+    /// Borrow `bounds` as UTF-8 chunks without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'a>, SessionError> {
+        self.store.chunks(bounds)
+    }
+
+    /// Copy `bounds` into a `String`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError> {
+        let chunks = self.store.chunks(bounds)?;
+        let mut out = String::with_capacity(bounds.end - bounds.start);
+        for chunk in chunks {
+            out.push_str(chunk);
+        }
+        Ok(out)
+    }
+
+    /// The 0-based line that holds `byte` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn line_at(&self, byte: usize) -> Result<usize, SessionError> {
+        self.store.line_at(byte)
+    }
+
+    /// The byte offset where 0-based `line` starts (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
+    pub fn line_start(&self, line: usize) -> Result<usize, SessionError> {
+        self.store.line_start(line)
+    }
+
+    /// The byte offset where 0-based `line` ends before its line break (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
+    pub fn line_end(&self, line: usize) -> Result<usize, SessionError> {
+        self.store.line_end(line)
+    }
+
+    /// Complete 11-bit [`CloserMask`] over the complete line-aligned span of `bounds` (`O(log n)`).
+    pub fn closer_mask(&self, bounds: Bounds) -> CloserMask {
+        self.store.closer_mask(bounds)
+    }
+
+    /// Convert a byte offset to an offset in `unit` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError> {
+        self.store.to_unit(byte, unit)
+    }
+
+    /// Convert an offset in `unit` to a byte offset (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError> {
+        self.store.to_byte(offset, unit)
+    }
+
+    /// Convert byte `bounds` to bounds in `unit` (`O(log n)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
+    pub fn bounds_in(&self, bounds: Bounds, unit: Unit) -> Result<Bounds, SessionError> {
+        if bounds.start > bounds.end {
+            return Err(SessionError::OutOfBounds {
+                range: bounds,
+                len: self.store.len_bytes(),
+            });
+        }
+        Ok(Bounds::new(
+            self.store.to_unit(bounds.start, unit)?,
+            self.store.to_unit(bounds.end, unit)?,
+        ))
+    }
+}
+
+/// Zero-copy cursor reading directly across [`TextStore`] leaf slices (`512..=2048` B).
+///
+/// Fast-path byte and scalar peeks read from `chunk: &'a [u8]` in `O(1)` without copying windows.
+#[derive(Clone, Copy, Debug)]
+pub struct RopeCursor<'a> {
+    store: &'a TextStore,
+    chunk: &'a [u8],
+    chunk_base: usize,
+    pos: usize,
+    limit: usize,
+}
+
+impl<'a> RopeCursor<'a> {
+    pub fn new(store: &'a TextStore, bounds: Bounds) -> Self {
+        let total = store.len_bytes();
+        let limit = bounds.end.min(total);
+        let pos = bounds.start.min(limit);
+        let (chunk, chunk_base) = if pos < limit {
+            let (leaf, base) = store.leaf_at(pos);
+            let clamp = (limit - base).min(leaf.len());
+            (&leaf[..clamp], base)
+        } else {
+            (&[][..], pos)
+        };
+        Self {
+            store,
+            chunk,
+            chunk_base,
+            pos,
+            limit,
+        }
+    }
+
+    pub const fn store(&self) -> &'a TextStore {
+        self.store
+    }
+
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub const fn at_end(&self) -> bool {
+        self.pos >= self.limit
+    }
+
+    pub const fn left(&self) -> usize {
+        self.limit.saturating_sub(self.pos)
+    }
+
+    #[inline]
+    pub fn peek(&self) -> Option<u8> {
+        if self.pos >= self.limit {
+            return None;
+        }
+        let rel = self.pos - self.chunk_base;
+        if let Some(&b) = self.chunk.get(rel) {
+            Some(b)
+        } else {
+            self.store.byte_at(self.pos)
+        }
+    }
+
+    pub fn peek_at(&self, offset: usize) -> Option<u8> {
+        if offset >= self.limit {
+            return None;
+        }
+        if offset >= self.chunk_base {
+            let rel = offset - self.chunk_base;
+            if let Some(&b) = self.chunk.get(rel) {
+                return Some(b);
+            }
+        }
+        self.store.byte_at(offset)
+    }
+
+    pub fn peek_rel(&self, delta: usize) -> Option<u8> {
+        self.peek_at(self.pos.saturating_add(delta))
+    }
+
+    pub fn peek_char(&self) -> Option<char> {
+        self.char_at(self.pos)
+    }
+
+    pub fn char_at(&self, offset: usize) -> Option<char> {
+        if offset >= self.limit {
+            return None;
+        }
+        if offset >= self.chunk_base {
+            let rel = offset - self.chunk_base;
+            if let Some(&b0) = self.chunk.get(rel) {
+                let width = if b0 < 0x80 {
+                    1
+                } else if b0 < 0xE0 {
+                    2
+                } else if b0 < 0xF0 {
+                    3
+                } else {
+                    4
+                };
+                if rel + width <= self.chunk.len() {
+                    return core::str::from_utf8(&self.chunk[rel..rel + width])
+                        .ok()?
+                        .chars()
+                        .next();
+                }
+            }
+        }
+        let b0 = self.peek_at(offset)?;
+        let width = if b0 < 0x80 {
+            1
+        } else if b0 < 0xE0 {
+            2
+        } else if b0 < 0xF0 {
+            3
+        } else {
+            4
+        };
+        let mut buf = [0u8; 4];
+        buf[0] = b0;
+        for (step, slot) in buf.iter_mut().enumerate().take(width).skip(1) {
+            *slot = self.peek_at(offset + step)?;
+        }
+        core::str::from_utf8(&buf[..width]).ok()?.chars().next()
+    }
+
+    pub fn prev_char_at(&self, floor: usize, offset: usize) -> Option<char> {
+        if offset <= floor || offset > self.store.len_bytes() {
+            return None;
+        }
+        let byte_of = |at: usize| -> Option<u8> {
+            if at >= self.chunk_base {
+                let rel = at - self.chunk_base;
+                if let Some(&b) = self.chunk.get(rel) {
+                    return Some(b);
+                }
+            }
+            self.store.byte_at(at)
+        };
+        let mut back = 1usize;
+        while back < 4 && offset - back > floor {
+            let b = byte_of(offset - back)?;
+            if (b & 0xC0) != 0x80 {
+                break;
+            }
+            back += 1;
+        }
+        let start = offset - back;
+        if start >= self.chunk_base && offset <= self.chunk_base + self.chunk.len() {
+            let from = start - self.chunk_base;
+            let to = offset - self.chunk_base;
+            return core::str::from_utf8(&self.chunk[from..to])
+                .ok()?
+                .chars()
+                .next_back();
+        }
+        let mut buf = [0u8; 4];
+        for (idx, slot) in buf.iter_mut().enumerate().take(back) {
+            *slot = byte_of(start + idx)?;
+        }
+        core::str::from_utf8(&buf[..back]).ok()?.chars().next_back()
+    }
+
+    pub fn step(&mut self, n: usize) {
+        self.advance_to(self.pos.saturating_add(n));
+    }
+
+    pub fn advance_to(&mut self, next_pos: usize) {
+        self.pos = next_pos.min(self.limit);
+        if (self.pos < self.chunk_base || self.pos >= self.chunk_base + self.chunk.len())
+            && self.pos < self.limit
+        {
+            let (leaf, base) = self.store.leaf_at(self.pos);
+            let clamp = (self.limit - base).min(leaf.len());
+            self.chunk = &leaf[..clamp];
+            self.chunk_base = base;
+        }
+    }
+
+    #[must_use]
+    pub fn with_bounds(&self, bounds: Bounds) -> Self {
+        Self::new(self.store, bounds)
+    }
+
+    pub fn slice_eq(&self, bounds: Bounds, expected: &[u8]) -> bool {
+        self.store.slice_eq(bounds, expected)
+    }
+
+    pub fn slice_str(&self, bounds: Bounds) -> String {
+        self.store.slice_str(bounds)
+    }
+
+    pub fn read_into(&self, bounds: Bounds, out: &mut Vec<u8>) {
+        self.store.read_into(bounds, out);
+    }
+
+    pub fn line_end(&self, from: usize) -> usize {
+        self.store.line_end_from(from)
+    }
+
+    pub fn next_line_end(&self, from: usize) -> usize {
+        self.store.next_line_end(from)
+    }
+
+    pub fn line_scan(&self, bounds: Bounds) -> LineScan {
+        self.store.scan(bounds)
+    }
+
+    pub fn row_scan(&self, bounds: Bounds) -> RowScan {
+        self.store.row(bounds)
+    }
+
+    pub fn closer_mask(&self, bounds: Bounds) -> CloserMask {
+        self.store.closer_mask(bounds)
+    }
+
+    pub fn next_line_with(&self, from: usize, mask: Line) -> Option<usize> {
+        self.store.line_from(from, mask)
     }
 }

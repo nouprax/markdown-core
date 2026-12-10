@@ -11,17 +11,19 @@ use markdown_core::ast::{Bounds, Kind, Node, Referent};
 use markdown_core::dump::dump;
 use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
-use markdown_core::session::text::TextStore;
 use markdown_core::session::{
     normalize_label, parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature,
     MarkRole, MarkState, OwnerId, Position, ProfileBuilder, Revision, Scope, Session, SessionError,
     Side, Snapshot, Unit, UnresolvedReference,
 };
+use markdown_core::text::TextStore;
 use markdown_core::wire;
 use std::{env, fs, path::Path, thread};
 
 mod checks;
 mod diffs;
+#[allow(dead_code)]
+mod shapes;
 
 /// A session over `source`: one that cuts the rows of a table short when
 /// `short`, so that the rows here do what wide ones do.
@@ -6825,5 +6827,172 @@ fn a_caret_label_with_a_space_is_the_one_its_definition_names() {
         assert!(listed, "short {short}: {:?}", diff.tiles);
         let check = [FuzzStep::Lone(Edit::replace(at, at + 4, "url2"))];
         check_trace(source, &check, short).unwrap_or_else(|(_, what)| panic!("{what}"));
+    }
+}
+
+#[test]
+fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
+    for short in [false, true] {
+        for (name, _, build) in shapes::NEXT_CASES
+            .iter()
+            .chain(shapes::CASCADE_CASES.iter())
+        {
+            let count = if *name == "wide-table-body-pipe" {
+                48
+            } else {
+                24
+            };
+            let (source, middle) = build(count);
+            for place in ["start", "middle", "end"] {
+                if place != "middle"
+                    && (shapes::NEXT_FIXED.contains(name)
+                        || shapes::CASCADE_CASES.iter().any(|(c, _, _)| c == name))
+                {
+                    continue;
+                }
+                let edit = shapes::edit_at(&source, middle.clone(), place);
+                let steps = [FuzzStep::Lone(edit)];
+                check_trace(&source, &steps, short)
+                    .unwrap_or_else(|(_, what)| panic!("{name}@{place} short={short}: {what}"));
+            }
+        }
+
+        // Sustained 64-step repeated BOF and exact-midpoint insertions (`G-PERF-1` order-key stress).
+        let (bof_doc, _) = (shapes::NEXT_CASES[0].2)(16);
+        let bof_steps: Vec<FuzzStep> = (0..64)
+            .map(|idx| FuzzStep::Lone(Edit::insert(0, format!("Head {idx:03} prose.\n\n"))))
+            .collect();
+        check_trace(&bof_doc, &bof_steps, short)
+            .unwrap_or_else(|(_, what)| panic!("repeated-bof short={short}: {what}"));
+
+        let (mid_doc, _) = (shapes::NEXT_CASES[1].2)(16);
+        let mid_pos = mid_doc.find("Paragraph 00008").expect("midpoint");
+        let mid_steps: Vec<FuzzStep> = (0..64)
+            .map(|idx| FuzzStep::Lone(Edit::insert(mid_pos, format!("Mid {idx:03} prose.\n\n"))))
+            .collect();
+        check_trace(&mid_doc, &mid_steps, short)
+            .unwrap_or_else(|(_, what)| panic!("repeated-mid short={short}: {what}"));
+
+        // Duplicate-definition winner delete / insert / update (`0` and `1` dependents).
+        for has_dep in [false, true] {
+            let mut dup_doc = String::new();
+            if has_dep {
+                dup_doc.push_str("Use [dup] here.\n\n");
+            }
+            let first_start = dup_doc.len();
+            for idx in 0..16 {
+                dup_doc.push_str(&format!("[dup]: /u{idx:02}\n"));
+            }
+            let first_line_end = first_start + "[dup]: /u00\n".len();
+            let dup_steps = [
+                FuzzStep::Lone(Edit::delete(first_start, first_line_end)),
+                FuzzStep::Lone(Edit::insert(first_start, "[dup]: /u_top\n")),
+                FuzzStep::Lone(Edit::replace(first_start + 7, first_start + 13, "/u_alt")),
+            ];
+            check_trace(&dup_doc, &dup_steps, short)
+                .unwrap_or_else(|(_, what)| panic!("dup-def dep={has_dep} short={short}: {what}"));
+        }
+
+        // BOF `*` and `[` insert/delete across loose-end, nested-cross, and deferred-closer shapes
+        // (including `deferred-closers-single` both without and with trailing `]` and `](/url)`).
+        for shape_name in [
+            "loose-end-paragraph",
+            "nested-cross-pairs",
+            "deferred-closers-single",
+            "deferred-closers-nested",
+        ] {
+            let (_, _, builder) = shapes::NEXT_CASES
+                .iter()
+                .find(|(each, _, _)| *each == shape_name)
+                .expect("shape");
+            let (doc, _) = builder(24);
+            let marker_steps = [
+                FuzzStep::Lone(Edit::insert(0, "*")),
+                FuzzStep::Lone(Edit::delete(0, 1)),
+                FuzzStep::Lone(Edit::insert(0, "[")),
+                FuzzStep::Lone(Edit::delete(0, 1)),
+            ];
+            check_trace(&doc, &marker_steps, short)
+                .unwrap_or_else(|(_, what)| panic!("{shape_name} bof-flips short={short}: {what}"));
+            if shape_name == "deferred-closers-single" {
+                let line_end = doc.find("\n\nafter\n").expect("tail");
+                let mut closed_doc = doc.clone();
+                closed_doc.insert(line_end, ']');
+                check_trace(&closed_doc, &marker_steps, short)
+                    .unwrap_or_else(|(_, what)| panic!("deferred-ket short={short}: {what}"));
+                let eof_link_steps = [
+                    FuzzStep::Lone(Edit::insert(line_end, "](/url)")),
+                    FuzzStep::Lone(Edit::delete(line_end, line_end + 7)),
+                ];
+                check_trace(&doc, &eof_link_steps, short)
+                    .unwrap_or_else(|(_, what)| panic!("deferred-eof-link short={short}: {what}"));
+            }
+        }
+
+        // Email seam edits on `long-paragraph-with-email`.
+        let (_, _, email_builder) = shapes::NEXT_CASES
+            .iter()
+            .find(|(each, _, _)| *each == "long-paragraph-with-email")
+            .expect("email shape");
+        let (email_doc, _) = email_builder(24);
+        let at_mark = email_doc.find("@example.com").expect("email @");
+        let email_steps = [
+            FuzzStep::Lone(Edit::insert(at_mark, " ")),
+            FuzzStep::Lone(Edit::delete(at_mark, at_mark + 1)),
+        ];
+        check_trace(&email_doc, &email_steps, short)
+            .unwrap_or_else(|(_, what)| panic!("email seam short={short}: {what}"));
+    }
+}
+
+#[test]
+fn eof_edits_under_unclosed_openers() {
+    let cases: &[(&str, &[(&str, bool)])] = &[
+        ("```rust\nlet x = 1;\n``", &[("x", false), ("`", true)]),
+        ("~~~\nlet x = 1;\n~~", &[("x", false), ("~", true)]),
+        (":::note\ninner\n::", &[("x", false), (":", true)]),
+        ("$$\nx + 1\n$", &[("x", false), ("$", true)]),
+        ("\\[\nx + 1\n\\", &[("x", false), ("]", true)]),
+        ("---\ntitle: a\n--", &[("x", false), ("-", true)]),
+        ("---\ntitle: a\n..", &[("x", false), (".", true)]),
+        ("%%\nhidden\n%", &[("x", false), ("%", true)]),
+        ("<!-- comment\n--", &[("x", false), (">", true)]),
+        ("<?pi\n?", &[("x", false), (">", true)]),
+        ("<![CDATA[raw\n]]", &[("x", false), (">", true)]),
+        (
+            "<script>\nlet a = 1;\n</scrip",
+            &[("x", false), ("t>", true)],
+        ),
+        ("<pre>\ntext\n</pr", &[("x", false), ("e>", true)]),
+        ("<style>\na{}\n</styl", &[("x", false), ("e>", true)]),
+        ("<textarea>\ntext\n</textare", &[("x", false), ("a>", true)]),
+        ("<div>\nopen html", &[("x", false), ("\n\nafter", true)]),
+    ];
+
+    for short in [false, true] {
+        for &(base, tails) in cases {
+            for &(append, _) in tails {
+                let at = base.len();
+                let steps = [
+                    FuzzStep::Lone(Edit::insert(at, append)),
+                    FuzzStep::Lone(Edit::delete(at, at + append.len())),
+                ];
+                check_trace(base, &steps, short).unwrap_or_else(|(_, what)| {
+                    panic!("eof-opener base={base:?} append={append:?} short={short}: {what}")
+                });
+            }
+        }
+        // Neighbor-deletion completions (` ``x` ` -> ` ``` ` and `x---` -> `---`).
+        for (doc, del_at) in [
+            ("```\nbody\n``x`\n", 11usize),
+            ("---\na: 1\nx---\n", 9usize),
+        ] {
+            let steps = [
+                FuzzStep::Lone(Edit::delete(del_at, del_at + 1)),
+                FuzzStep::Lone(Edit::insert(del_at, "x")),
+            ];
+            check_trace(doc, &steps, short)
+                .unwrap_or_else(|(_, what)| panic!("neighbor-del {doc:?} short={short}: {what}"));
+        }
     }
 }

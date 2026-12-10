@@ -14,19 +14,7 @@ pub struct Position {
 
 /// Where the break of 0-based `line` starts: the end of its text.
 pub fn line_end(text: SourceText<'_>, line: usize) -> usize {
-    if line + 1 >= text.line_count() {
-        return text.len(Unit::Utf8);
-    }
-    let next = text.line_start(line + 1).expect("a line before the last");
-    let last = |at: usize| {
-        at.checked_sub(1)
-            .and_then(|from| text.slice(Bounds::new(from, at)).ok())
-    };
-    // A break is `\n`, `\r\n` or `\r`: ASCII, so its bytes are characters.
-    match last(next).as_deref() {
-        Some("\n") if last(next - 1).as_deref() == Some("\r") => next - 2,
-        _ => next - 1,
-    }
+    text.line_end(line).unwrap_or_else(|_| text.len(Unit::Utf8))
 }
 
 /// The byte of `position`: a character past the end of its line is the

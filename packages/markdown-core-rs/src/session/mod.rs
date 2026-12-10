@@ -3,16 +3,20 @@
 
 mod drive;
 pub mod driver;
-pub mod features;
 pub mod index;
 pub mod profile;
 pub mod read;
 pub mod scope;
-pub mod sum;
-pub mod text;
 pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
+pub use crate::contract::{HostId, OwnerId, Revision, SessionError};
+pub use crate::features;
+pub use crate::sum;
+pub use crate::text;
+pub use crate::text::{
+    CommittedEdit, Edit, Position, Scope, Side, SourceText, TextChunks, TextEdit, Unit,
+};
 pub use crate::util::classes::normalize_label;
 pub use drive::{ContainerOpener, NodeHead};
 use driver::{
@@ -23,92 +27,9 @@ pub use profile::{
     ProfileBuilder, ProfileChoice, ProfileError, ProfileId, RuleId, RuleSpec,
 };
 pub use read::{
-    Class, LeafPiece, Mark, MarkRole, MarkState, Partner, SourceText, TileNodes, Token, TokenOwner,
+    Class, LeafPiece, Mark, MarkRole, MarkState, Partner, TileNodes, Token, TokenOwner,
 };
 use std::sync::Arc;
-pub use text::TextChunks;
-
-/// Monotonic document revision identifier within a [`Session`].
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Revision(pub u64);
-
-/// Session-stable block owner identifier.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct OwnerId(pub u64);
-
-/// Session-stable inline host identifier.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct HostId(pub u64);
-
-/// External column and edit offset unit for editor coordinates.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum Unit {
-    /// UTF-8 code units (bytes), with tab counted as 1 column per canonical spec.
-    #[default]
-    Utf8,
-    /// UTF-16 code units (surrogate pairs count as 2 code units).
-    Utf16,
-}
-
-/// Border bias when mapping an offset across an insertion or replacement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Side {
-    /// Stays at the start of an inserted or replaced span.
-    Left,
-    /// Moves to the end of an inserted or replaced span.
-    Right,
-}
-
-/// 1-based line and column coordinate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Position {
-    pub line: usize,
-    pub column: usize,
-}
-
-/// Inclusive-end editor scope corresponding to a UTF-8 byte [`Bounds`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Scope {
-    pub start: Position,
-    pub end: Position,
-}
-
-/// One edit expressed in offsets of the base revision (in the active [`Unit`]).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Edit {
-    /// Half-open span `[start, end)` in `base_revision`.
-    pub range: Bounds,
-    /// Replacement UTF-8 string.
-    pub text: String,
-}
-
-impl Edit {
-    /// Construct a replacement edit over `[start, end)`.
-    pub fn replace(start: usize, end: usize, text: impl Into<String>) -> Self {
-        Self {
-            range: Bounds::new(start, end),
-            text: text.into(),
-        }
-    }
-
-    /// Construct a point insertion at `offset`.
-    pub fn insert(offset: usize, text: impl Into<String>) -> Self {
-        Self::replace(offset, offset, text)
-    }
-
-    /// Construct a deletion over `[start, end)`.
-    pub fn delete(start: usize, end: usize) -> Self {
-        Self::replace(start, end, String::new())
-    }
-}
-
-/// Validated edit mapped into both old and new byte coordinates.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CommittedEdit {
-    pub old_range: Bounds,
-    pub new_range: Bounds,
-    pub delta: isize,
-}
 
 /// Explicit reason why a parse fell back to a whole-document pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,31 +60,6 @@ pub struct Counters {
     pub fallback_reasons: Vec<FallbackReason>,
     pub ran_to_eof: bool,
     pub flattened_bytes: usize,
-}
-
-/// Error returned by [`Session`] operations without mutating session state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SessionError {
-    /// Provided `base_revision` does not equal the session's current revision.
-    StaleRevision {
-        expected: Revision,
-        actual: Revision,
-    },
-    /// Edit `range` exceeds document bounds or has `start > end`.
-    OutOfBounds { range: Bounds, len: usize },
-    /// Edit `range` starts or ends inside a multi-byte UTF-8 scalar.
-    NotCharBorder { offset: usize },
-    /// Two edits in the same batch overlap or insert twice at the same offset.
-    EditOverlap { first: Bounds, second: Bounds },
-    /// Point insertion lands inside or on the border of a non-empty replacement in the same batch.
-    BorderInsert {
-        insert_at: usize,
-        replacement: Bounds,
-    },
-    /// Dialect profile failed validation.
-    InvalidProfile(ProfileError),
-    /// Reserved contract variant.
-    Unimplemented,
 }
 
 /// Why a tile is in an [`EditDiff`].

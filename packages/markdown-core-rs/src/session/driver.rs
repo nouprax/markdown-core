@@ -15,7 +15,6 @@ use crate::session::drive::{Around, Head, Reader};
 use crate::session::index::{DefKey, DefLookup, DefRecord, OrderKey, RelationIndex};
 use crate::session::profile::{DialectProfile, Feature};
 use crate::session::scope::{Balance, Bytes, Loose, Seals, SpanRun, Spans, TileStats, Width};
-use crate::session::text::{PositionMap, TextStore};
 use crate::session::tree::{
     chain_break, hosted, Asked, BareBracket, BareRole, BlockPiece, CheckpointState, ContainerFrame,
     InlineData, InlineHostSlot, LeafLines, OpenHead, Prior, Run, Spot, TileItem, TileNode,
@@ -26,6 +25,7 @@ use crate::session::{
 };
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::{divide_events, feed, subtokenize};
+use crate::text::{PositionMap, TextStore};
 use crate::to_ast::{compile_tile, compile_tile_items, line_start_before_end, TileCompileInput};
 use crate::tokenizer::{
     Ask, Author, Container, ContainerState, Definitions, Fallback, Far, Fate, Floor, FlowState,

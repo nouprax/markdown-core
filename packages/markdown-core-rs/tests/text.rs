@@ -2,8 +2,10 @@
 //! (`docs/architecture/editor-integration.md` A6.2, A7.1).
 
 use markdown_core::ast::Bounds;
-use markdown_core::session::text::{Line, TextStore};
-use markdown_core::session::{DialectProfile, Edit, Revision, Session, SessionError, Unit};
+use markdown_core::session::{
+    DialectProfile, Edit, Feature, Revision, Scope, Session, SessionError, Unit,
+};
+use markdown_core::text::{CloserMask, CloserStats, Line, Position, TextStore};
 
 /// Deterministic generator (SplitMix64).
 struct Mix(u64);
@@ -492,4 +494,110 @@ fn lines_of_the_text_are_found() {
             store = next;
         }
     }
+}
+
+#[test]
+fn utf32_line_end_closer_mask_and_rope_cursor() {
+    for feature in Feature::ALL {
+        let name = feature.name();
+        assert_eq!(Feature::from_name(name), Some(feature));
+        assert_eq!(
+            Feature::from_name(&name.to_ascii_lowercase()),
+            Some(feature)
+        );
+    }
+    assert_eq!(Feature::from_name("unknown_feature"), None);
+
+    let sample = "a😀b\r\nc猫d\re\n\nend";
+    let session = Session::open(sample, DialectProfile::core()).expect("open");
+    let snapshot = session.snapshot();
+    let source = snapshot.source_text();
+    assert_eq!(source.len(Unit::Utf32), sample.chars().count());
+    assert_eq!(source.line_count(), 5);
+    assert_eq!(source.line_end(0), Ok(6));
+    assert_eq!(source.line_end(1), Ok(13));
+    assert_eq!(source.line_end(2), Ok(15));
+    assert_eq!(source.line_end(3), Ok(16));
+    assert_eq!(source.line_end(4), Ok(sample.len()));
+    assert!(matches!(
+        source.line_end(5),
+        Err(SessionError::OutOfBounds { .. })
+    ));
+
+    for (u32_pos, (byte, _)) in sample
+        .char_indices()
+        .chain([(sample.len(), ' ')])
+        .enumerate()
+    {
+        assert_eq!(source.to_unit(byte, Unit::Utf32), Ok(u32_pos));
+        assert_eq!(source.to_byte(u32_pos, Unit::Utf32), Ok(byte));
+    }
+    let store = TextStore::from_text(sample);
+    assert_eq!(
+        store.scope_of(Bounds::new(1, 5), Unit::Utf32),
+        Ok(Scope {
+            start: Position { line: 1, column: 2 },
+            end: Position { line: 1, column: 2 },
+        })
+    );
+    let (edited, _) = store
+        .commit_batch_in_unit(Revision(1), Unit::Utf32, &[Edit::replace(1, 2, "🦀")])
+        .expect("utf32 commit")
+        .expect("modified");
+    assert_eq!(edited.full_text(), "a🦀b\r\nc猫d\re\n\nend");
+
+    // Exhaustive 2-cut associativity and identity over seam-straddling closer tokens and CRLF breaks.
+    let closer_inputs: &[&[u8]] = &[
+        b"x</TeXtArEa>z",
+        b"a</SCRIPT>b</pre>c</Style>d",
+        b"<!-- mid --> <?pi?> <![CDATA[end]]>",
+        b"```\n~~~\n:::\n$$\n\\]\n---\n...\n%%\n",
+        b"foo\r\nbar",
+        b"foo\n\rbar",
+        b"foo\r\r\nbar",
+        b"   \t  ",
+    ];
+    for &raw in closer_inputs {
+        let whole = CloserStats::from_bytes(raw);
+        assert_eq!(CloserStats::default().combine(whole), whole);
+        assert_eq!(whole.combine(CloserStats::default()), whole);
+        for cut_a in 0..=raw.len() {
+            for cut_b in cut_a..=raw.len() {
+                let left = CloserStats::from_bytes(&raw[..cut_a]);
+                let mid = CloserStats::from_bytes(&raw[cut_a..cut_b]);
+                let right = CloserStats::from_bytes(&raw[cut_b..]);
+                let ab_c = left.combine(mid).combine(right);
+                let a_bc = left.combine(mid.combine(right));
+                assert_eq!(ab_c, a_bc);
+                assert_eq!(ab_c, whole);
+            }
+        }
+    }
+
+    // Multi-leaf CloserMask across > 4 KiB rope seam + RopeCursor zero-copy traversal.
+    let mut wide = "a".repeat(1020);
+    wide.push_str("</textarea>\n");
+    wide.push_str(&"猫🦀x".repeat(400));
+    wide.push_str("\n\n$$\n");
+    let wide_store = TextStore::from_text(&wide);
+    let first_mask = wide_store.closer_mask(Bounds::new(0, 10));
+    assert!(first_mask.has_bit(CloserMask::HTML_RAW_TAG_END));
+    assert!(!first_mask.has_bit(CloserMask::BLANK_LINE));
+    let all_mask = wide_store.closer_mask(Bounds::new(0, wide.len()));
+    assert!(all_mask.has_bit(CloserMask::BLANK_LINE));
+    assert!(all_mask.has_bit(CloserMask::FORMULA_CLOSE));
+
+    let mut cursor = wide_store.cursor_in(Bounds::new(0, wide.len()));
+    let mut seen = String::with_capacity(wide.len());
+    let mut last_ch = None;
+    while !cursor.at_end() {
+        let pos = cursor.pos();
+        assert_eq!(cursor.prev_char_at(0, pos), last_ch);
+        let ch = cursor.peek_char().expect("char");
+        assert_eq!(cursor.peek(), Some(wide.as_bytes()[pos]));
+        seen.push(ch);
+        last_ch = Some(ch);
+        cursor.step(ch.len_utf8());
+    }
+    assert_eq!(seen, wide);
 }
