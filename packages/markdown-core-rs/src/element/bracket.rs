@@ -303,71 +303,117 @@ fn scan_label_end(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     })
 }
 
-fn read_after_ket_window(check: &PairCheck<'_, '_>, max_bytes: usize) -> String {
-    let mut cur = check.cursor;
-    let mut raw = Vec::new();
-    while raw.len() < max_bytes {
-        let Some(b) = cur.peek() else {
-            break;
-        };
-        raw.push(b);
+fn has_non_blank_note(store: &TextStore, bounds: Bounds) -> bool {
+    if bounds.start >= bounds.end {
+        return false;
+    }
+    let mut cur = store.cursor_in(bounds);
+    while let Some(b) = cur.peek() {
+        if !matches!(b, b' ' | b'\t') {
+            return true;
+        }
         cur.step(1);
     }
-    String::from_utf8(raw).unwrap_or_default()
+    false
 }
 
-fn read_range_from_host(check: &PairCheck<'_, '_>, bounds: Bounds) -> Vec<u8> {
+fn extract_norm_label(store: &TextStore, bounds: Bounds) -> Option<String> {
     if bounds.start >= bounds.end {
-        return Vec::new();
+        return None;
     }
-    let mut raw = Vec::with_capacity(bounds.end - bounds.start);
-    let store = check.cursor.store();
-    let mut pos = bounds.start;
-    while pos < bounds.end {
-        if let Some(b) = store.byte_at(pos) {
-            raw.push(b);
+    if bounds.end - bounds.start > LINK_REFERENCE_SIZE_MAX * 4
+        && store.line_end_from(bounds.start) >= bounds.end
+    {
+        return None;
+    }
+    let mut cur = store.cursor_in(bounds);
+    let mut cleaned = Vec::with_capacity((bounds.end - bounds.start).min(256));
+    let mut scalars = 0usize;
+    let mut has_ink = false;
+    let mut after_eol = false;
+    while let Some(b) = cur.peek() {
+        if after_eol {
+            if matches!(b, b' ' | b'\t') {
+                cur.step(1);
+                continue;
+            }
+            after_eol = false;
         }
-        pos += 1;
+        if matches!(b, b'\r' | b'\n') {
+            if b == b'\r' && cur.peek_rel(1) == Some(b'\n') {
+                cur.step(2);
+            } else {
+                cur.step(1);
+            }
+            scalars += 1;
+            if scalars > LINK_REFERENCE_SIZE_MAX {
+                return None;
+            }
+            cleaned.push(b' ');
+            after_eol = true;
+            continue;
+        }
+        if !matches!(b, b' ' | b'\t') {
+            has_ink = true;
+        }
+        if (b & 0xC0) != 0x80 {
+            scalars += 1;
+            if scalars > LINK_REFERENCE_SIZE_MAX {
+                return None;
+            }
+        }
+        cleaned.push(b);
+        cur.step(1);
     }
-    raw
+    if !has_ink {
+        return None;
+    }
+    let norm = normalize_label(&String::from_utf8_lossy(&cleaned));
+    (!norm.is_empty()).then_some(norm)
 }
 
-/// Scans `( [ws] [dest] [ws [title]] [ws] )` starting at byte 0 of `after_str` (`after_str` starts with `'('`).
-fn parse_resource_suffix(after_str: &str) -> Result<(String, Option<String>, usize), usize> {
-    let temp = TextStore::from_text(after_str);
-    let limit = after_str.len();
-    if temp.byte_at(0) != Some(b'(') {
+/// Scans `( [ws] [dest] [ws [title]] [ws] )` directly on `store` starting at `start`
+/// (`store.byte_at(start) == Some(b'(')`), returning `(dest, title, used_bytes)` or `Err(read_bytes)`.
+fn parse_resource_suffix(
+    store: &TextStore,
+    start: usize,
+    limit: usize,
+) -> Result<(String, Option<String>, usize), usize> {
+    if start >= limit || store.byte_at(start) != Some(b'(') {
         return Err(1);
     }
-    let mut pos = skip_inline_ws_one_blank_check(&temp, 1, limit)?;
-    if temp.byte_at(pos) == Some(b')') {
-        return Ok((String::new(), None, pos + 1));
+    let mut pos = skip_inline_ws_one_blank_check(store, start + 1, limit)
+        .map_err(|err_pos| err_pos.saturating_sub(start))?;
+    if pos < limit && store.byte_at(pos) == Some(b')') {
+        return Ok((String::new(), None, (pos + 1) - start));
     }
 
-    let (dest, after_dest) = match scan_destination(&temp, pos, limit, true, true) {
+    let (dest, after_dest) = match scan_destination(store, pos, limit, true, true) {
         Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => return Err(read_to),
-        Err(Miss::Refused { at }) => return Err(at + 1),
+        Err(Miss::Exhausted { read_to }) => return Err(read_to.saturating_sub(start)),
+        Err(Miss::Refused { at }) => return Err((at + 1).min(limit).saturating_sub(start)),
     };
     pos = after_dest;
-    let ws_pos = skip_inline_ws_one_blank_check(&temp, pos, limit)?;
-    if temp.byte_at(ws_pos) == Some(b')') {
-        return Ok((dest, None, ws_pos + 1));
+    let ws_pos = skip_inline_ws_one_blank_check(store, pos, limit)
+        .map_err(|err_pos| err_pos.saturating_sub(start))?;
+    if ws_pos < limit && store.byte_at(ws_pos) == Some(b')') {
+        return Ok((dest, None, (ws_pos + 1) - start));
     }
     if ws_pos == pos {
-        return Err((ws_pos + 1).min(limit));
+        return Err((ws_pos + 1).min(limit).saturating_sub(start));
     }
 
-    let (title, after_title) = match scan_title(&temp, ws_pos, limit, false) {
+    let (title, after_title) = match scan_title(store, ws_pos, limit, false) {
         Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => return Err(read_to),
-        Err(Miss::Refused { at }) => return Err(at + 1),
+        Err(Miss::Exhausted { read_to }) => return Err(read_to.saturating_sub(start)),
+        Err(Miss::Refused { at }) => return Err((at + 1).min(limit).saturating_sub(start)),
     };
-    let close_ws = skip_inline_ws_one_blank_check(&temp, after_title, limit)?;
-    if temp.byte_at(close_ws) == Some(b')') {
-        Ok((dest, Some(title), close_ws + 1))
+    let close_ws = skip_inline_ws_one_blank_check(store, after_title, limit)
+        .map_err(|err_pos| err_pos.saturating_sub(start))?;
+    if close_ws < limit && store.byte_at(close_ws) == Some(b')') {
+        Ok((dest, Some(title), (close_ws + 1) - start))
     } else {
-        Err((close_ws + 1).min(limit))
+        Err((close_ws + 1).min(limit).saturating_sub(start))
     }
 }
 
@@ -377,33 +423,70 @@ fn skip_inline_ws_one_blank_check(
     limit: usize,
 ) -> Result<usize, usize> {
     let mut after_eol = false;
-    while pos < limit {
-        match store.byte_at(pos) {
-            Some(b' ' | b'\t') => pos += 1,
-            Some(b'\r' | b'\n') => {
+    let mut cur = store.cursor_in(Bounds::new(pos, limit));
+    while let Some(b) = cur.peek() {
+        pos = cur.pos();
+        match b {
+            b' ' | b'\t' => cur.step(1),
+            b'\r' | b'\n' => {
                 if after_eol {
                     return Err(pos + 1);
                 }
-                if store.byte_at(pos) == Some(b'\r') && store.byte_at(pos + 1) == Some(b'\n') {
-                    pos += 2;
+                if b == b'\r' && cur.peek_rel(1) == Some(b'\n') {
+                    cur.step(2);
                 } else {
-                    pos += 1;
+                    cur.step(1);
                 }
                 after_eol = true;
             }
             _ => {
-                after_eol = false;
-                let _ = after_eol;
-                break;
+                return Ok(pos);
             }
         }
     }
-    Ok(pos)
+    Ok(cur.pos())
 }
 
-/// Evaluates `[inner_bytes]` for Pandoc citation group (`[@a; @b]`) and citation tail (`@a [p. 4]`)
-/// eligibility, skipping nested `[...]` brackets, backtick code spans, HTML/autolinks, and `\` escapes.
-fn scan_bracket_cite_shape(inner: &[u8]) -> (bool, bool, bool, bool) {
+fn is_cite_key_char(ch: char) -> bool {
+    ch == '_'
+        || (crate::util::classes::classes(ch)
+            & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
+            != 0
+}
+
+const fn is_cite_joiner_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b':' | b'.' | b'#' | b'$' | b'%' | b'&' | b'-' | b'+' | b'?' | b'<' | b'>' | b'~' | b'/'
+    )
+}
+
+fn prev_char_in(store: &TextStore, floor: usize, end: usize) -> Option<(usize, char)> {
+    if end <= floor {
+        return None;
+    }
+    let low = end.saturating_sub(4).max(floor);
+    let mut buf = [0u8; 4];
+    let len = end - low;
+    for (slot, off) in (low..end).enumerate() {
+        buf[slot] = store.byte_at(off)?;
+    }
+    let mut start_rel = len - 1;
+    while start_rel > 0 && (buf[start_rel] & 0xC0) == 0x80 {
+        start_rel -= 1;
+    }
+    let ch = core::str::from_utf8(&buf[start_rel..len])
+        .ok()?
+        .chars()
+        .next()?;
+    Some((low + start_rel, ch))
+}
+
+/// Evaluates `bounds` for Pandoc citation group (`[@a; @b]`) and citation tail (`@a [p. 4]`)
+/// eligibility in `O(own_tokens)` by skipping already-closed inner brackets and opaque atoms
+/// recorded in `check.cite_spans`.
+fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, bool, bool, bool) {
+    let store = check.cursor.store();
     let mut has_semi = false;
     let mut first_has_key = false;
     let mut mid_has_key = true;
@@ -411,52 +494,68 @@ fn scan_bracket_cite_shape(inner: &[u8]) -> (bool, bool, bool, bool) {
     let mut seen_semi = false;
     let mut has_non_blank = false;
     let mut depth = 0usize;
-    let mut idx = 0usize;
 
-    while idx < inner.len() {
-        let b = inner[idx];
-        if !matches!(b, b' ' | b'\t') {
+    let mut span_idx = check
+        .cite_spans
+        .partition_point(|(b, _)| b.end <= bounds.start);
+    let mut cur = store.cursor_in(bounds);
+
+    while let Some(b) = cur.peek() {
+        let pos = cur.pos();
+        while check
+            .cite_spans
+            .get(span_idx)
+            .is_some_and(|(sb, _)| sb.end <= pos)
+        {
+            span_idx += 1;
+        }
+        if let Some(&(sb, is_key)) = check.cite_spans.get(span_idx) {
+            if sb.start == pos && sb.end <= bounds.end {
+                has_non_blank = true;
+                if is_key && depth == 0 {
+                    cur_sec_has_key = true;
+                }
+                cur.advance_to(sb.end);
+                span_idx += 1;
+                continue;
+            }
+        }
+
+        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
             has_non_blank = true;
         }
         if b == b'\\' {
-            idx += 1;
-            if idx < inner.len() && !matches!(inner[idx], b'\r' | b'\n') {
-                has_non_blank = true;
-                idx += 1;
+            cur.step(1);
+            if let Some(nb) = cur.peek() {
+                if !matches!(nb, b'\r' | b'\n') {
+                    has_non_blank = true;
+                    cur.step(1);
+                }
             }
             continue;
         }
         if b == b'`' {
-            let start_t = idx;
-            while idx < inner.len() && inner[idx] == b'`' {
-                idx += 1;
+            let start_t = pos;
+            while cur.peek() == Some(b'`') {
+                cur.step(1);
             }
-            let ticks = idx - start_t;
-            let mut probe_idx = idx;
-            while probe_idx < inner.len() {
-                if inner[probe_idx] == b'`' {
-                    let cs = probe_idx;
-                    while probe_idx < inner.len() && inner[probe_idx] == b'`' {
-                        probe_idx += 1;
-                    }
-                    if probe_idx - cs == ticks {
-                        idx = probe_idx;
-                        break;
-                    }
-                } else {
-                    probe_idx += 1;
+            let tick_end = cur.pos();
+            let ticks = tick_end - start_t;
+            if start_t < check.cite_from {
+                if let Some(close_b) = check.ahead.find_tick_run(tick_end, ticks, bounds.end) {
+                    cur.advance_to(close_b.end);
                 }
             }
             continue;
         }
         if b == b'[' {
             depth += 1;
-            idx += 1;
+            cur.step(1);
             continue;
         }
         if b == b']' {
             depth = depth.saturating_sub(1);
-            idx += 1;
+            cur.step(1);
             continue;
         }
         if depth == 0 && b == b';' {
@@ -468,82 +567,61 @@ fn scan_bracket_cite_shape(inner: &[u8]) -> (bool, bool, bool, bool) {
             }
             has_semi = true;
             cur_sec_has_key = false;
-            idx += 1;
+            cur.step(1);
             continue;
         }
-        if depth == 0 && matches!(b, b'@' | b'-') {
-            let prev_ch = if idx == 0 {
-                None
-            } else {
-                core::str::from_utf8(&inner[..idx])
-                    .ok()
-                    .and_then(|s| s.chars().next_back())
-            };
-            let prev_is_key = prev_ch.is_some_and(|c| {
-                c == '_'
-                    || (crate::util::classes::classes(c)
-                        & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
-                        != 0
-            });
+        if pos < check.cite_from && depth == 0 && matches!(b, b'@' | b'-') {
+            let prev_is_key =
+                prev_char_in(store, bounds.start, pos).is_some_and(|(_, c)| is_cite_key_char(c));
             if !prev_is_key {
                 let at_idx = if b == b'-' {
-                    if inner.get(idx + 1) == Some(&b'@') {
-                        Some(idx + 1)
-                    } else {
-                        None
-                    }
+                    (cur.peek_rel(1) == Some(b'@')).then_some(pos + 1)
                 } else {
-                    Some(idx)
+                    Some(pos)
                 };
                 if let Some(at_pos) = at_idx {
-                    if let Some(&after_at) = inner.get(at_pos + 1) {
+                    let mut p_cur = store.cursor_in(Bounds::new(at_pos + 1, bounds.end));
+                    if let Some(after_at) = p_cur.peek() {
                         if after_at == b'{' {
-                            // Check braced key `@{...}` with no whitespace and non-empty body
-                            let mut p = at_pos + 2;
+                            p_cur.step(1);
+                            let body_start = p_cur.pos();
                             let mut bdepth = 0usize;
                             let mut closed_at = None;
-                            while p < inner.len() {
-                                if matches!(inner[p], b' ' | b'\t' | b'\r' | b'\n') {
+                            while let Some(pb) = p_cur.peek() {
+                                let p = p_cur.pos();
+                                if matches!(pb, b' ' | b'\t' | b'\r' | b'\n')
+                                    || (pb == b'}' && p == body_start)
+                                {
                                     break;
                                 }
-                                if inner[p] == b'}' && p == at_pos + 2 {
-                                    break;
-                                }
-                                if inner[p] == b'}' && bdepth == 0 {
+                                if pb == b'}' && bdepth == 0 {
                                     closed_at = Some(p + 1);
                                     break;
                                 }
-                                if inner[p] == b'{' {
+                                if pb == b'{' {
                                     bdepth += 1;
-                                } else if inner[p] == b'}' {
+                                } else if pb == b'}' {
                                     bdepth -= 1;
                                 }
-                                p += 1;
+                                p_cur.step(1);
                             }
                             if let Some(next_p) = closed_at {
                                 cur_sec_has_key = true;
-                                idx = next_p;
+                                cur.advance_to(next_p);
                                 continue;
                             }
-                        } else if let Ok(tail_s) = core::str::from_utf8(&inner[at_pos + 1..]) {
-                            if let Some(ch) = tail_s.chars().next() {
-                                if ch == '_'
-                                    || (crate::util::classes::classes(ch)
-                                        & (crate::util::classes::LETTER
-                                            | crate::util::classes::NUMBER))
-                                        != 0
-                                {
-                                    cur_sec_has_key = true;
-                                    idx = at_pos + 1 + ch.len_utf8();
-                                    continue;
-                                }
+                        } else if let Some(ch) = p_cur.peek_char() {
+                            if is_cite_key_char(ch) {
+                                cur_sec_has_key = true;
+                                cur.advance_to(at_pos + 1 + ch.len_utf8());
+                                continue;
                             }
                         }
                     }
                 }
             }
         }
-        idx += 1;
+        cur.step(1);
     }
 
     if !seen_semi {
@@ -557,8 +635,6 @@ fn scan_bracket_cite_shape(inner: &[u8]) -> (bool, bool, bool, bool) {
 }
 
 fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
-    // Checks whether an unsuppressed `@key` / `@{key}` ends right before `bra_start`,
-    // separated only by `' ' | '\t'` and at most ONE line break (`citation::author`).
     let host_start = check.host_bounds.start;
     if bra_start <= host_start + 1 {
         return false;
@@ -586,49 +662,51 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
     if pos <= host_start + 1 {
         return false;
     }
-    // Check braced `@{...}` ending at `pos` or bare `@key` ending at `pos`!
-    let prefix_bytes = read_range_from_host(check, Bounds::new(host_start, pos));
-    let Ok(prefix_str) = core::str::from_utf8(&prefix_bytes) else {
-        return false;
-    };
-    if prefix_str.ends_with('}') {
-        // Scan backwards for matching `@{` with zero whitespace inside!
-        let bytes = prefix_str.as_bytes();
-        let mut idx = bytes.len() - 1;
+    if pos > check.cite_from {
+        let idx = check.cite_spans.partition_point(|(b, _)| b.end <= pos);
+        return idx > 0 && check.cite_spans[idx - 1].0.end == pos && check.cite_spans[idx - 1].1;
+    }
+
+    // Fallback for skipped cross-piece prefix (`pos <= check.cite_from`): local `O(|key|)` walk.
+    if store.byte_at(pos - 1) == Some(b'}') {
+        let mut scan = pos - 1;
         let mut depth = 0usize;
-        while idx > 0 {
-            idx -= 1;
-            if matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
+        while scan > host_start {
+            scan -= 1;
+            let Some(b) = store.byte_at(scan) else {
+                return false;
+            };
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 return false;
             }
-            if bytes[idx] == b'}' {
+            if b == b'}' {
                 depth += 1;
-            } else if bytes[idx] == b'{' {
+            } else if b == b'{' {
                 if depth == 0 {
-                    if idx == 0 || bytes[idx - 1] != b'@' || idx + 1 >= bytes.len() - 1 {
+                    if scan == host_start
+                        || store.byte_at(scan - 1) != Some(b'@')
+                        || scan + 1 >= pos - 1
+                    {
                         return false;
                     }
-                    let at_idx = idx - 1;
-                    if at_idx > 0 && bytes[at_idx - 1] == b'-' {
-                        let prev_before_dash = prefix_str[..at_idx - 1].chars().next_back();
-                        let prev_key = prev_before_dash.is_some_and(|c| {
-                            c == '_'
-                                || (crate::util::classes::classes(c)
-                                    & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
-                                    != 0
-                        });
-                        if !prev_key {
-                            return false; // `-@{key}` suppresses author -> cannot take a tail!
-                        }
+                    let at_idx = scan - 1;
+                    let marker_start =
+                        if at_idx > host_start && store.byte_at(at_idx - 1) == Some(b'-') {
+                            at_idx - 1
+                        } else {
+                            at_idx
+                        };
+                    let mut slashes = 0usize;
+                    let mut s = marker_start;
+                    while s > host_start && store.byte_at(s - 1) == Some(b'\\') {
+                        slashes += 1;
+                        s -= 1;
                     }
-                    let prev_ch = prefix_str[..at_idx].chars().next_back();
-                    let prev_key = prev_ch.is_some_and(|c| {
-                        c == '_'
-                            || (crate::util::classes::classes(c)
-                                & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
-                                != 0
-                    });
-                    return !prev_key;
+                    if slashes % 2 == 1 {
+                        return false;
+                    }
+                    return !prev_char_in(store, host_start, marker_start)
+                        .is_some_and(|(_, c)| is_cite_key_char(c));
                 }
                 depth -= 1;
             }
@@ -636,71 +714,49 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
         return false;
     }
 
-    // Bare key ending at `pos`: last char must be `key_char`!
-    let Some(last_ch) = prefix_str.chars().next_back() else {
+    let Some((mut cur_pos, last_ch)) = prev_char_in(store, host_start, pos) else {
         return false;
     };
-    let is_kc = |c: char| {
-        c == '_'
-            || (crate::util::classes::classes(c)
-                & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
-                != 0
-    };
-    if !is_kc(last_ch) {
+    if !is_cite_key_char(last_ch) {
         return false;
     }
-    // Walk backwards through `key_char` and valid joiners to find `@`.
-    let mut byte_idx = prefix_str.len();
-    while byte_idx > 0 {
-        let Some(ch) = prefix_str[..byte_idx].chars().next_back() else {
-            break;
-        };
-        if is_kc(ch) {
-            byte_idx -= ch.len_utf8();
+    while let Some((prev_pos, ch)) = prev_char_in(store, host_start, cur_pos) {
+        if is_cite_key_char(ch) {
+            cur_pos = prev_pos;
             continue;
         }
-        if ch.is_ascii()
-            && matches!(
-                ch as u8,
-                b':' | b'.'
-                    | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'-'
-                    | b'+'
-                    | b'?'
-                    | b'<'
-                    | b'>'
-                    | b'~'
-                    | b'/'
-            )
-            && byte_idx > 1
-        {
-            if let Some(before_sep) = prefix_str[..byte_idx - 1].chars().next_back() {
-                if is_kc(before_sep) {
-                    byte_idx -= 1 + before_sep.len_utf8();
+        if ch.is_ascii() && is_cite_joiner_byte(ch as u8) {
+            if let Some((before_pos, before_ch)) = prev_char_in(store, host_start, prev_pos) {
+                if is_cite_key_char(before_ch) {
+                    cur_pos = before_pos;
                     continue;
                 }
             }
         }
         if ch == '@' {
-            let at_idx = byte_idx - 1;
-            // Ensure `@` is NOT preceded by `-` (unless `-` was preceded by `key_char`, in which case neither opened!) or `key_char` or escaped `\@`!
+            let marker_start = if prev_pos > host_start && store.byte_at(prev_pos - 1) == Some(b'-')
+            {
+                let dash_prev_key = prev_char_in(store, host_start, prev_pos - 1)
+                    .is_some_and(|(_, c)| is_cite_key_char(c));
+                if dash_prev_key {
+                    prev_pos
+                } else {
+                    prev_pos - 1
+                }
+            } else {
+                prev_pos
+            };
             let mut slashes = 0usize;
-            let mut s = at_idx;
-            while s > 0 && prefix_str.as_bytes()[s - 1] == b'\\' {
+            let mut s = marker_start;
+            while s > host_start && store.byte_at(s - 1) == Some(b'\\') {
                 slashes += 1;
                 s -= 1;
             }
             if slashes % 2 == 1 {
                 return false;
             }
-            if at_idx > 0 && prefix_str.as_bytes()[at_idx - 1] == b'-' {
-                return false;
-            }
-            let prev_ch = prefix_str[..at_idx].chars().next_back();
-            return !prev_ch.is_some_and(is_kc);
+            return !prev_char_in(store, host_start, marker_start)
+                .is_some_and(|(_, c)| is_cite_key_char(c));
         }
         break;
     }
@@ -724,16 +780,15 @@ fn pair_label_end(
     let Some(open_bounds) = check.open_bounds else {
         return PairVerdict::Pass;
     };
+    let store = check.cursor.store();
+    let host_end = check.host_bounds.end;
     let close_end = check.close_bounds.end;
     let inner_bounds = Bounds::new(open_bounds.end, check.close_bounds.start);
-    let inner_bytes = read_range_from_host(check, inner_bounds);
-    let (has_non_blank, is_cite_group, is_cite_tail, first_has_key) =
-        scan_bracket_cite_shape(&inner_bytes);
 
     // 1. `INLINE_NOTE_START` (`^[...]`): takes NO suffix (even `{attrs}` after `]` does NOT turn `^[a]{.b}` into `Span`!)
-    //    and requires at least one non-blank byte (`has_non_blank`).
+    //    and requires at least one non-blank byte.
     if open.rule == RuleId::INLINE_NOTE_START {
-        if !has_non_blank {
+        if !has_non_blank_note(store, inner_bounds) {
             return PairVerdict::Pass;
         }
         return PairVerdict::Paired {
@@ -756,10 +811,8 @@ fn pair_label_end(
     // 2. `Feature::Spans`: `[text]{attrs}` (and `![text]{attrs}` leaving `!` as text via `open_take = 1`,
     //    and `[^text]{attrs}` taking `[^` via `open_take = 2`!).
     if check.has_feature(Feature::Spans) && next_byte == Some(b'{') {
-        let after_str = read_after_ket_window(check, check.host_bounds.end - close_end);
-        let temp = TextStore::from_text(&after_str);
-        if let Ok(parsed) = scan_attributes(&temp, 0, after_str.len(), false) {
-            let suffix_end = close_end + parsed.end_pos;
+        if let Ok(parsed) = scan_attributes(store, close_end, host_end, false) {
+            let suffix_end = parsed.end_pos;
             let ab = Bounds::new(close_end, suffix_end);
             let attr_slot = check.sink.push_attrs(parsed.attrs);
             let anc_slot = parsed
@@ -814,33 +867,44 @@ fn pair_label_end(
         return PairVerdict::Pass;
     }
 
-    // Compute normalized label of `[inner_bytes]` if within `LINK_REFERENCE_SIZE_MAX` scalars (999)
-    // and contains no unescaped `[` or `]`!
-    let scalar_count = inner_bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
-    let label_valid = has_non_blank && scalar_count <= LINK_REFERENCE_SIZE_MAX && {
-        // Strip leading continuation-line spaces/tabs before normalizing!
-        true
-    };
-    let mut norm_id = label_valid.then(|| {
-        let raw_s = String::from_utf8_lossy(&inner_bytes);
-        normalize_multiline_label(&raw_s)
-    });
-
     let mut effective_rule = open.rule;
     let mut effective_open_take = open.run_len;
-    let mut max_read = (close_end + 1).min(check.host_bounds.end);
+    let mut max_read = (close_end + 1).min(host_end);
     let mut probed_unresolved: Option<DefKey> = None;
+
+    // Fast path for active `[...](dest "title")` / `![...](dest "title")` before scanning `inner_bounds`!
+    let mut resource_failed = false;
+    if !inactive && open.rule != RuleId::FOOTNOTE_CALL_START && next_byte == Some(b'(') {
+        match parse_resource_suffix(store, close_end, host_end) {
+            Ok((dest, title, used)) => {
+                return emit_resource_verdict(
+                    check,
+                    effective_rule,
+                    effective_open_take,
+                    close_end,
+                    used,
+                    dest,
+                    title,
+                );
+            }
+            Err(read_len) => {
+                max_read = max_read.max((close_end + read_len).min(host_end));
+                resource_failed = true;
+            }
+        }
+    }
+
+    let mut norm_id = extract_norm_label(store, inner_bounds);
 
     // 3. `FOOTNOTE_CALL_START` (`[^id]`)
     if !inactive && open.rule == RuleId::FOOTNOTE_CALL_START {
         if let Some(ref id) = norm_id {
             if check.defs.has_footnote(id) {
-                // Unless followed by a valid `(resource)` or `[full_ref]`, forms `FootnoteCall`!
-                let mut overridden_as_link = false;
                 if matches!(next_byte, Some(b'(' | b'[')) {
-                    let after_str = read_after_ket_window(check, check.host_bounds.end - close_end);
                     if next_byte == Some(b'(') {
-                        if let Ok((dest, title, used)) = parse_resource_suffix(&after_str) {
+                        if let Ok((dest, title, used)) =
+                            parse_resource_suffix(store, close_end, host_end)
+                        {
                             return emit_resource_verdict(
                                 check,
                                 RuleId::LINK_START,
@@ -852,9 +916,9 @@ fn pair_label_end(
                             );
                         }
                     } else if let Some((ref_norm, used, read_len)) =
-                        parse_full_or_collapsed_ref(&after_str, &format!("^{id}"))
+                        parse_full_or_collapsed_ref(store, close_end, host_end, &format!("^{id}"))
                     {
-                        max_read = max_read.max(close_end + read_len);
+                        max_read = max_read.max((close_end + read_len).min(host_end));
                         if check.defs.has_link_ref(&ref_norm) {
                             return emit_ref_verdict(
                                 check,
@@ -866,28 +930,24 @@ fn pair_label_end(
                                 ref_norm,
                             );
                         }
-                        overridden_as_link = false;
                     }
                 }
-                if !overridden_as_link {
-                    let id_slot = check.sink.push_text(id.clone());
-                    return PairVerdict::Paired {
-                        state: ElemState {
-                            rule: RuleId::FOOTNOTE_CALL_START,
-                            flag: 2,
-                            word_a: 0,
-                            word_b: 0,
-                            aux: id_slot,
-                        },
-                        open_take: 2,
-                        close_take: 1,
-                        suffix_end: None,
-                        read_to: max_read,
-                    };
-                }
-            } else {
-                probed_unresolved = Some(DefKey::Footnote(id.clone()));
+                let id_slot = check.sink.push_text(id.clone());
+                return PairVerdict::Paired {
+                    state: ElemState {
+                        rule: RuleId::FOOTNOTE_CALL_START,
+                        flag: 2,
+                        word_a: 0,
+                        word_b: 0,
+                        aux: id_slot,
+                    },
+                    open_take: 2,
+                    close_take: 1,
+                    suffix_end: None,
+                    read_to: max_read,
+                };
             }
+            probed_unresolved = Some(DefKey::Footnote(id.clone()));
         }
         // Fallback to normal link with caret label `^` + `norm_id`!
         effective_rule = RuleId::LINK_START;
@@ -901,33 +961,35 @@ fn pair_label_end(
     let mut unresolved_ref_end = close_end;
     if !inactive {
         if next_byte == Some(b'(') {
-            let after_str = read_after_ket_window(check, check.host_bounds.end - close_end);
-            match parse_resource_suffix(&after_str) {
-                Ok((dest, title, used)) => {
-                    if let Some(ref missed_def) = probed_unresolved {
-                        check.sink.push_unresolved_def(
-                            missed_def.clone(),
-                            Bounds::new(open_bounds.start, close_end),
+            if resource_failed {
+                tail_allowed = false;
+            } else {
+                match parse_resource_suffix(store, close_end, host_end) {
+                    Ok((dest, title, used)) => {
+                        if let Some(ref missed_def) = probed_unresolved {
+                            check.sink.push_unresolved_def(
+                                missed_def.clone(),
+                                Bounds::new(open_bounds.start, close_end),
+                            );
+                        }
+                        return emit_resource_verdict(
+                            check,
+                            effective_rule,
+                            effective_open_take,
+                            close_end,
+                            used,
+                            dest,
+                            title,
                         );
                     }
-                    return emit_resource_verdict(
-                        check,
-                        effective_rule,
-                        effective_open_take,
-                        close_end,
-                        used,
-                        dest,
-                        title,
-                    );
-                }
-                Err(read_len) => {
-                    max_read = max_read.max((close_end + read_len).min(check.host_bounds.end));
-                    tail_allowed = false;
+                    Err(read_len) => {
+                        max_read = max_read.max((close_end + read_len).min(host_end));
+                        tail_allowed = false;
+                    }
                 }
             }
         } else if next_byte == Some(b'[') {
-            let after_str = read_after_ket_window(check, check.host_bounds.end - close_end);
-            if after_str.starts_with("[]") {
+            if close_end + 2 <= host_end && store.byte_at(close_end + 1) == Some(b']') {
                 max_read = max_read.max(close_end + 2);
                 has_ref_tail_label = true;
                 tail_allowed = false;
@@ -953,15 +1015,14 @@ fn pair_label_end(
                     unresolved_ref_end = close_end + 2;
                 }
             } else {
-                let temp = TextStore::from_text(&after_str);
-                match scan_link_label(&temp, 0, after_str.len(), true) {
+                match scan_link_label(store, close_end, host_end, true) {
                     Ok((outer, inner)) => {
-                        let used = outer.end;
-                        max_read = max_read.max(close_end + used);
+                        let used = outer.end - close_end;
+                        max_read = max_read.max(outer.end);
                         has_ref_tail_label = true;
                         tail_allowed = false;
-                        let raw_ref = &after_str[inner.start..inner.end];
-                        let ref_norm = normalize_multiline_label(raw_ref);
+                        let raw_ref = store.slice_str(inner);
+                        let ref_norm = normalize_multiline_label(&raw_ref);
                         if check.defs.has_link_ref(&ref_norm) {
                             if let Some(ref missed_def) = probed_unresolved {
                                 check.sink.push_unresolved_def(
@@ -983,11 +1044,11 @@ fn pair_label_end(
                         unresolved_ref_end = close_end + used;
                     }
                     Err(Miss::Exhausted { read_to }) => {
-                        max_read = max_read.max((close_end + read_to).min(check.host_bounds.end));
+                        max_read = max_read.max(read_to.min(host_end));
                         tail_allowed = false;
                     }
                     Err(Miss::Refused { at }) => {
-                        max_read = max_read.max((close_end + at + 1).min(check.host_bounds.end));
+                        max_read = max_read.max((at + 1).min(host_end));
                         tail_allowed = false;
                     }
                 }
@@ -1014,6 +1075,8 @@ fn pair_label_end(
     if check.has_feature(Feature::Citations)
         && matches!(open.rule, RuleId::LINK_START | RuleId::IMAGE_START)
     {
+        let (_, is_cite_group, is_cite_tail, first_has_key) =
+            scan_bracket_cite_shape(check, inner_bounds);
         if open.rule == RuleId::IMAGE_START {
             if is_cite_group {
                 if let Some(missed_def) = probed_unresolved {
@@ -1037,7 +1100,8 @@ fn pair_label_end(
                 };
             }
         } else {
-            let starts_with_caret = inner_bytes.first() == Some(&b'^');
+            let starts_with_caret = inner_bounds.start < inner_bounds.end
+                && store.byte_at(inner_bounds.start) == Some(b'^');
             if tail_allowed
                 && is_cite_tail
                 && !starts_with_caret
@@ -1148,16 +1212,22 @@ fn normalize_multiline_label(raw: &str) -> String {
 }
 
 fn parse_full_or_collapsed_ref(
-    after_str: &str,
+    store: &TextStore,
+    start: usize,
+    limit: usize,
     default_id: &str,
 ) -> Option<(String, usize, usize)> {
-    if after_str.starts_with("[]") {
+    if start + 2 <= limit
+        && store.byte_at(start) == Some(b'[')
+        && store.byte_at(start + 1) == Some(b']')
+    {
         return Some((default_id.to_string(), 2, 2));
     }
-    let temp = TextStore::from_text(after_str);
-    let (outer, inner) = scan_link_label(&temp, 0, after_str.len(), true).ok()?;
-    let norm = normalize_multiline_label(&after_str[inner.start..inner.end]);
-    Some((norm, outer.end, outer.end))
+    let (outer, inner) = scan_link_label(store, start, limit, true).ok()?;
+    let used = outer.end - start;
+    let raw = store.slice_str(inner);
+    let norm = normalize_multiline_label(&raw);
+    Some((norm, used, used))
 }
 
 fn emit_resource_verdict(

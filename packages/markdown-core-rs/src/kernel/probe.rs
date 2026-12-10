@@ -832,17 +832,21 @@ impl InlineSink {
 }
 
 /// Scoped inline probe passed from `Kernel` (`L2`) into [`InlineHooks`] (`L3`).
+#[allow(clippy::struct_excessive_bools)]
 pub struct InlineProbe<'a, 'b> {
+    pub rule: RuleId,
     pub features: u64,
     pub cursor: RopeCursor<'a>,
     pub host_bounds: Bounds,
     pub in_table_cell: bool,
     pub in_label: bool,
     pub in_bracket: bool,
+    pub after_note_open: bool,
     pub prev_scalar: Option<char>,
     pub prev_atom: Option<RuleId>,
     pub ahead: SpanAhead<'b>,
     pub defs: DefLookup<'b>,
+    pub barren: &'b mut BarrenCache,
     pub sink: &'b mut InlineSink,
 }
 
@@ -850,6 +854,16 @@ impl InlineProbe<'_, '_> {
     #[inline]
     pub fn has_feature(&self, feature: Feature) -> bool {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
+    }
+
+    #[inline]
+    pub fn is_mode_barren(&self, sub_mode: u8, from: usize) -> bool {
+        self.barren.is_mode_barren(self.rule, sub_mode, from)
+    }
+
+    #[inline]
+    pub fn mark_mode_barren(&mut self, sub_mode: u8, from: usize) {
+        self.barren.mark_mode_barren(self.rule, sub_mode, from);
     }
 
     pub fn emit_leaf(&mut self, bounds: Bounds, tag: RecTag, flag: u8, rule_or_depth: u16) {
@@ -920,6 +934,8 @@ pub struct PairCheck<'a, 'b> {
     pub open_bounds: Option<Bounds>,
     pub close_bounds: Bounds,
     pub has_inner_link: bool,
+    pub cite_spans: &'b [(Bounds, bool)],
+    pub cite_from: usize,
     pub ahead: SpanAhead<'b>,
     pub defs: DefLookup<'b>,
     pub sink: &'b mut InlineSink,
@@ -1100,10 +1116,12 @@ impl core::fmt::Debug for ElementSpec {
     }
 }
 
-/// Per-piece negative-lookahead memoization cache keyed by `(rule, byte_offset)`.
+/// Per-piece negative-lookahead memoization cache keyed by `(rule, byte_offset)`
+/// plus suffix-invariant `(rule, sub_mode) -> earliest_barren_pos` watermarks.
 #[derive(Clone, Debug, Default)]
 pub struct BarrenCache {
     entries: std::collections::HashMap<(u16, usize), Miss>,
+    modes: std::collections::HashMap<(u16, u8), usize>,
 }
 
 impl BarrenCache {
@@ -1113,6 +1131,7 @@ impl BarrenCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.modes.clear();
     }
 
     pub fn lookup(&self, rule: RuleId, offset: usize) -> Option<Miss> {
@@ -1121,6 +1140,17 @@ impl BarrenCache {
 
     pub fn insert(&mut self, rule: RuleId, offset: usize, miss: Miss) {
         self.entries.insert((rule.0, offset), miss);
+    }
+
+    pub fn is_mode_barren(&self, rule: RuleId, sub_mode: u8, from: usize) -> bool {
+        self.modes
+            .get(&(rule.0, sub_mode))
+            .is_some_and(|&earliest| from >= earliest)
+    }
+
+    pub fn mark_mode_barren(&mut self, rule: RuleId, sub_mode: u8, from: usize) {
+        let slot = self.modes.entry((rule.0, sub_mode)).or_insert(usize::MAX);
+        *slot = (*slot).min(from);
     }
 }
 

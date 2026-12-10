@@ -931,3 +931,91 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         );
     }
 }
+
+#[test]
+fn unpaired_openers_and_dense_inline_shapes_hold() {
+    let table = core_phase_table();
+    let cases = [
+        "[{*em*}",
+        "![{*em*}",
+        "[^x{*em*}",
+        "^[x{*em*}",
+        "^[{*em*}]",
+        "^[www.example.com]",
+        "[{\nhello\n}",
+        "[{.cls}",
+        "![{.cls}",
+        "[a](b){.c}",
+        "![a](b){.c}",
+        "`a`{.c} [{*em*}",
+        "<https://a.com>{.c} [{*em*}",
+        "[[a]]{.c} [{*em*}",
+    ];
+
+    for (idx, md) in cases.iter().enumerate() {
+        let unsplit = parse_with_kernel(md, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(md), md);
+        assert_eq!(unsplit_dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
+
+        let borders: Vec<usize> = md
+            .char_indices()
+            .map(|(i, _)| i)
+            .filter(|&i| i > 0 && i < md.len())
+            .collect();
+        for &cut in &borders {
+            let cuts = [0usize, cut, md.len()];
+            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+        }
+    }
+
+    let dense_shapes: [(&str, String); 16] = [
+        ("dense-inline-links", "[x](u) ".repeat(1_600)),
+        ("dense-inline-directives", ":dir[x]{.c} ".repeat(1_600)),
+        ("dense-code-attrs", "`x`{.c} ".repeat(1_600)),
+        ("unclosed-html-decl", "<!A ".repeat(1_600)),
+        (
+            "nested-links",
+            format!("{}a{}\n", "[".repeat(1_000), "](u)".repeat(1_000)),
+        ),
+        (
+            "nested-brackets",
+            format!("{}a{}\n", "[".repeat(2_000), "]".repeat(2_000)),
+        ),
+        (
+            "nested-images",
+            format!("{}a{}\n", "![".repeat(1_000), "](u)".repeat(1_000)),
+        ),
+        (
+            "nested-keys",
+            format!("{}@a{}\n", "[".repeat(2_000), "]".repeat(2_000)),
+        ),
+        (
+            "nested-tails",
+            format!("{}b{}\n", "@a [".repeat(1_000), "]".repeat(1_000)),
+        ),
+        (
+            "nested-notes",
+            format!("{}a{}\n", "^[".repeat(1_000), "]".repeat(1_000)),
+        ),
+        (
+            "nested-spans",
+            format!("{}a{}\n", "[".repeat(1_000), "]{.c}".repeat(1_000)),
+        ),
+        ("unclosed-dollars", "$a ".repeat(2_000)),
+        ("unclosed-round-formulas", "\\\\(a ".repeat(2_000)),
+        ("unclosed-square-formulas", "\\\\[a ".repeat(2_000)),
+        ("unclosed-ticked-dollars", "$`a ".repeat(2_000)),
+        (
+            "shortcut-refs",
+            format!("[a]: /u\n\n{}", "[a] ".repeat(1_600)),
+        ),
+    ];
+
+    for (shape_name, doc) in &dense_shapes {
+        let out = parse_with_kernel(doc, &table);
+        let out_dump = markdown_core::dump::dump(&out.root, doc);
+        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(doc), doc);
+        assert_eq!(out_dump, ref_dump, "dense shape {shape_name}");
+    }
+}

@@ -4,7 +4,9 @@ use crate::ast::{formula_whole, Bounds, Kind, Node, Placement};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
-use crate::kernel::inline::{ESC_MODE_FORMULA_PAREN, ESC_MODE_FORMULA_SQUARE};
+use crate::kernel::inline::{
+    ESC_MODE_FORMULA_PAREN, ESC_MODE_FORMULA_SQUARE, ESC_MODE_FORMULA_TWO,
+};
 use crate::kernel::probe::{
     BlockHooks, BlockProbe, ByteMask, CommandHooks, ContOutcome, ElementSpec, FlowKind,
     InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks, SlotSpec,
@@ -409,50 +411,42 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let is_double = cur.peek_rel(1) == Some(b'$');
     if is_double {
         let open_end = pos + 2;
-        cur.advance_to(open_end);
-        while let Some(b) = cur.peek() {
-            let at = cur.pos();
-            if b == b'\\' {
-                cur.step(1);
-                if cur.peek().is_some_and(|n| n.is_ascii_punctuation()) {
-                    cur.step(1);
-                }
-                continue;
-            }
-            if b == b'$' && cur.peek_rel(1) == Some(b'$') {
-                let close_end = at + 2;
-                probe.emit_delimiter(
-                    Bounds::new(pos, open_end),
-                    MarkRole::Open,
-                    MarkState::Paired,
-                    RuleId::FORMULA_INLINE,
-                );
-                if open_end < at {
-                    probe.emit_content(Bounds::new(open_end, at), false);
-                }
-                probe.emit_delimiter(
-                    Bounds::new(at, close_end),
-                    MarkRole::Close,
-                    MarkState::Paired,
-                    RuleId::FORMULA_INLINE,
-                );
-                return InlineOutcome::Atom {
-                    next_pos: close_end,
-                    read_to: close_end,
-                    state: ElemState {
-                        rule: RuleId::FORMULA_INLINE,
-                        flag: 1,
-                        word_a: 0,
-                        word_b: 0,
-                        aux: NONE_LINK,
-                    },
-                };
-            }
-            cur.step(1);
+        let Some(close_bounds) = probe.ahead.find_esc_close(
+            open_end,
+            ESC_MODE_FORMULA_TWO,
+            false,
+            probe.host_bounds.end,
+        ) else {
+            return InlineOutcome::Miss(Miss::Exhausted {
+                read_to: probe.host_bounds.end,
+            });
+        };
+        probe.emit_delimiter(
+            Bounds::new(pos, open_end),
+            MarkRole::Open,
+            MarkState::Paired,
+            RuleId::FORMULA_INLINE,
+        );
+        if open_end < close_bounds.start {
+            probe.emit_content(Bounds::new(open_end, close_bounds.start), false);
         }
-        return InlineOutcome::Miss(Miss::Exhausted {
-            read_to: probe.host_bounds.end,
-        });
+        probe.emit_delimiter(
+            close_bounds,
+            MarkRole::Close,
+            MarkState::Paired,
+            RuleId::FORMULA_INLINE,
+        );
+        return InlineOutcome::Atom {
+            next_pos: close_bounds.end,
+            read_to: close_bounds.end,
+            state: ElemState {
+                rule: RuleId::FORMULA_INLINE,
+                flag: 1,
+                word_a: 0,
+                word_b: 0,
+                aux: NONE_LINK,
+            },
+        };
     }
 
     // Single `$`:
@@ -468,6 +462,12 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     let starts_with_tick = first_body == b'`';
+    let sub_mode = u8::from(starts_with_tick);
+    if probe.is_mode_barren(sub_mode, open_end) {
+        return InlineOutcome::Miss(Miss::Exhausted {
+            read_to: probe.host_bounds.end,
+        });
+    }
     let mut prev_byte: Option<u8> = None;
     let mut body_bytes = 0usize;
     let mut after_line_break = false;
@@ -560,6 +560,7 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         cur.step(1);
     }
 
+    probe.mark_mode_barren(sub_mode, open_end);
     InlineOutcome::Miss(Miss::Exhausted {
         read_to: probe.host_bounds.end,
     })

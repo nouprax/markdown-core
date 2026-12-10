@@ -8,7 +8,6 @@ use crate::kernel::probe::{
     ByteMask, DraftEvent, ElementSpec, HostSpan, InlineHooks, InlineOutcome, InlineProbe,
     LowerView, SemanticHooks,
 };
-use crate::text::TextStore;
 use crate::util::parts::{scan_attributes, scan_directive_label, unpipe_cell};
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -66,15 +65,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
     let name_end = cur.pos();
 
-    // An inline directive (`directive_text.rs`) requires `[label]` or `{attrs}` immediately after `:name`!
-    //Wait: check `directive_text.rs`: can `:name` stand alone WITHOUT `[label]` and WITHOUT `{attrs}`?!
-    // Let's check: in `directive_text.rs`, `:a` in `http://:a` or `a:b` or `foo:bar` vs `:name[x]`!
-    // In `directive_text.rs`, `:name` actually CAN stand alone when NOT preceded by `:` or alphanumeric?
-    // Wait: let's check below! For `[label]` and `{attrs}`:
     let next = cur.peek();
     if !matches!(next, Some(b'[' | b'{')) {
-        // Check if `:name` without `[` or `{` is refused (`:name` in prose like `Note:foo`? Wait:
-        // in `directive_text.rs`, `:name` DOES or DOES NOT require `[` or `{`? We will verify right after!).
         let miss = if cur.at_end() {
             Miss::Exhausted {
                 read_to: probe.host_bounds.end,
@@ -87,58 +79,41 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         return InlineOutcome::Miss(miss);
     }
 
-    // Copy remaining host bytes from `name_start` only up to closing `]` / `}` to reuse `scan_directive_label` / `scan_attributes`.
-    let mut tail_bytes = Vec::new();
-    let mut read_cur = probe.cursor;
-    read_cur.advance_to(name_start);
-    while let Some(b) = read_cur.peek() {
-        tail_bytes.push(b);
-        read_cur.step(1);
-    }
-    let tail_str = String::from_utf8(tail_bytes).unwrap_or_default();
-    let temp = TextStore::from_text(&tail_str);
-
-    let mut rel_pos = name_end - name_start;
+    let store = cur.store();
+    let host_end = probe.host_bounds.end;
+    let mut scan_pos = name_end;
     let mut label_rel: Option<(Bounds, Bounds)> = None;
-    if temp.byte_at(rel_pos) == Some(b'[') {
-        match scan_directive_label(&temp, rel_pos, tail_str.len(), false) {
+    if store.byte_at(scan_pos) == Some(b'[') {
+        match scan_directive_label(store, scan_pos, host_end, false) {
             Ok((outer, inner)) => {
-                rel_pos = outer.end;
-                label_rel = Some((
-                    Bounds::new(name_start + outer.start, name_start + outer.end),
-                    Bounds::new(name_start + inner.start, name_start + inner.end),
-                ));
+                scan_pos = outer.end;
+                label_rel = Some((outer, inner));
             }
             Err(Miss::Exhausted { .. }) => {
-                return InlineOutcome::Miss(Miss::Exhausted {
-                    read_to: probe.host_bounds.end,
-                });
+                return InlineOutcome::Miss(Miss::Exhausted { read_to: host_end });
             }
             Err(Miss::Refused { at }) => {
                 return InlineOutcome::Miss(Miss::Refused {
-                    at: (name_start + at + 1).min(probe.host_bounds.end),
+                    at: (at + 1).min(host_end),
                 });
             }
         }
     }
 
     let mut attrs_abs = None;
-    if probe.has_feature(Feature::Attributes) && temp.byte_at(rel_pos) == Some(b'{') {
-        match scan_attributes(&temp, rel_pos, tail_str.len(), false) {
-            Ok(mut pa) => {
-                let ab = Bounds::new(name_start + rel_pos, name_start + pa.end_pos);
-                rel_pos = pa.end_pos;
-                pa.end_pos = ab.end;
+    if probe.has_feature(Feature::Attributes) && store.byte_at(scan_pos) == Some(b'{') {
+        match scan_attributes(store, scan_pos, host_end, false) {
+            Ok(pa) => {
+                let ab = Bounds::new(scan_pos, pa.end_pos);
+                scan_pos = pa.end_pos;
                 attrs_abs = Some((ab, pa));
             }
             Err(Miss::Exhausted { .. }) if label_rel.is_none() => {
-                return InlineOutcome::Miss(Miss::Exhausted {
-                    read_to: probe.host_bounds.end,
-                });
+                return InlineOutcome::Miss(Miss::Exhausted { read_to: host_end });
             }
             Err(_) if label_rel.is_none() => {
                 return InlineOutcome::Miss(Miss::Refused {
-                    at: (name_start + rel_pos + 1).min(probe.host_bounds.end),
+                    at: (scan_pos + 1).min(host_end),
                 });
             }
             Err(_) => {}
@@ -147,13 +122,13 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
     if label_rel.is_none() && attrs_abs.is_none() {
         return InlineOutcome::Miss(Miss::Refused {
-            at: (name_end + 1).min(probe.host_bounds.end),
+            at: (name_end + 1).min(host_end),
         });
     }
 
-    let final_end = name_start + rel_pos;
-    let raw_name = &tail_str[..(name_end - name_start)];
-    let name_slot = probe.push_text(unpipe_cell(raw_name, probe.in_table_cell));
+    let final_end = scan_pos;
+    let raw_name = store.slice_str(Bounds::new(name_start, name_end));
+    let name_slot = probe.push_text(unpipe_cell(&raw_name, probe.in_table_cell));
 
     probe.emit_delimiter(
         Bounds::new(pos, name_start),

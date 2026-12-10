@@ -8,7 +8,6 @@ use crate::kernel::probe::{
     ByteMask, DraftEvent, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView,
     SemanticHooks,
 };
-use crate::text::TextStore;
 use crate::util::parts::scan_attributes;
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -31,7 +30,7 @@ pub const SPEC: ElementSpec = ElementSpec {
 };
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let mut cur = probe.cursor;
+    let cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() != Some(b'{') {
         return InlineOutcome::Miss(Miss::Refused {
@@ -57,14 +56,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
 
-    let mut raw = Vec::new();
-    while let Some(b) = cur.peek() {
-        raw.push(b);
-        cur.step(1);
-    }
-    let raw_str = String::from_utf8(raw).unwrap_or_default();
-    let temp = TextStore::from_text(&raw_str);
-    let parsed = match scan_attributes(&temp, 0, raw_str.len(), false) {
+    let parsed = match scan_attributes(cur.store(), pos, probe.host_bounds.end, false) {
         Ok(pa) => pa,
         Err(Miss::Exhausted { .. }) => {
             return InlineOutcome::Miss(Miss::Exhausted {
@@ -73,12 +65,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         }
         Err(Miss::Refused { at }) => {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + at + 1).min(probe.host_bounds.end),
+                at: (at + 1).min(probe.host_bounds.end),
             });
         }
     };
 
-    let end = pos + parsed.end_pos;
+    let end = parsed.end_pos;
     let attr_slot = probe.push_attrs(parsed.attrs);
     let anc_slot = parsed.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
 

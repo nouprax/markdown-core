@@ -294,6 +294,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             while cur.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
                 cur.step(1);
             }
+            let scan_from = cur.pos();
+            if probe.is_mode_barren(1, scan_from) {
+                return InlineOutcome::Miss(Miss::Exhausted {
+                    read_to: probe.host_bounds.end,
+                });
+            }
             while let Some(b) = cur.peek() {
                 cur.step(1);
                 if b == b'>' {
@@ -312,6 +318,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     };
                 }
             }
+            probe.mark_mode_barren(1, scan_from);
             return InlineOutcome::Miss(Miss::Exhausted {
                 read_to: probe.host_bounds.end,
             });

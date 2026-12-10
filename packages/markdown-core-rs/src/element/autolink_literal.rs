@@ -90,8 +90,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     let (is_www, domain_from) = if match_ci_prefix(probe, b"www.") {
-        if !valid_www_prev(probe.prev_scalar) && probe.prev_atom != Some(RuleId::INLINE_NOTE_START)
-        {
+        if !valid_www_prev(probe.prev_scalar) && !probe.after_note_open {
             return InlineOutcome::Miss(Miss::Refused {
                 at: (pos + 4).min(probe.host_bounds.end),
             });

@@ -1257,6 +1257,8 @@ fn lex_inline_pass_core(
 
     let mut items: Vec<LexItem> = Vec::new();
     let mut formed: Vec<FormedBracket> = Vec::new();
+    let mut shut_stack: Vec<(Bounds, bool)> = Vec::new();
+    let cite_from = ctx.host.start;
     let mut unresolved_ords: BTreeMap<u32, bool> = BTreeMap::new();
     let mut next_ord = 0u32;
     let mut sink = InlineSink::default();
@@ -1475,13 +1477,32 @@ fn lex_inline_pass_core(
             let prev_scalar = prev_inline_scalar(ctx.text, ctx.host.start, ctx.holes, pos);
             let prev_atom = match items.last() {
                 Some(LexItem::Atom { bounds, state, .. }) if bounds.end == pos => Some(state.rule),
-                Some(LexItem::BracketOpen { bounds, rule, .. }) if bounds.end == pos => Some(*rule),
                 Some(LexItem::BracketClose { ord, .. }) => formed
-                    .iter()
-                    .rev()
-                    .find(|fb| fb.close_ord == *ord && fb.suffix_end == pos)
+                    .last()
+                    .filter(|fb| fb.close_ord == *ord && fb.suffix_end == pos)
                     .map(|fb| fb.state.rule),
                 _ => None,
+            };
+            let after_note_open = match items.last() {
+                Some(LexItem::BracketOpen { bounds, rule, .. }) => {
+                    *rule == RuleId::INLINE_NOTE_START && bounds.end == pos
+                }
+                None if cur_in_bra => {
+                    split_last_bra(&bra_state.entries).is_some_and(|(_, open, _)| {
+                        open.rule == RuleId::INLINE_NOTE_START
+                            && (if let Some((ref sa, _)) = slice_opt {
+                                sa.bra_open_bounds(open.piece_owner, open.local_ord)
+                            } else if open.piece_owner == ctx.piece_owner {
+                                local_ahead.bra_open_bounds(open.piece_owner, open.local_ord)
+                            } else if let Some(ahead) = ahead_opt {
+                                ahead.bra_open_bounds(open.piece_owner, open.local_ord)
+                            } else {
+                                None
+                            })
+                            .is_some_and(|ob| ob.end == pos)
+                    })
+                }
+                _ => false,
             };
 
             // Probe `Phase::InlineLexical`, `Phase::Bracket`, and `Phase::Delimiter` at `pos`.
@@ -1508,16 +1529,19 @@ fn lex_inline_pass_core(
                             ahead_opt.unwrap_or_else(|| SpanAhead::of(&*local_ahead))
                         };
                         let mut probe = InlineProbe {
+                            rule: spec.id,
                             features: ctx.table.features_mask(),
                             cursor: cur,
                             host_bounds: ctx.host,
                             in_table_cell: ctx.in_cell,
                             in_label: cur_in_label,
                             in_bracket: cur_in_bra,
+                            after_note_open,
                             prev_scalar,
                             prev_atom,
                             ahead,
                             defs: ctx.defs,
+                            barren: ctx.barren,
                             sink: &mut sink,
                         };
                         (hooks.scan)(&mut probe)
@@ -1554,6 +1578,15 @@ fn lex_inline_pass_core(
                                         | RuleId::HARD_BREAK_SPACE
                                         | RuleId::HARD_BREAK_ESCAPE
                                 );
+                                if !matches!(
+                                    state.rule,
+                                    RuleId::SOFT_BREAK | RuleId::HARD_BREAK_SPACE
+                                ) {
+                                    shut_stack.push((
+                                        Bounds::new(pos, next_pos),
+                                        state.rule == RuleId::CITATION_INLINE,
+                                    ));
+                                }
                                 items.push(LexItem::Atom {
                                     bounds: Bounds::new(pos, next_pos),
                                     state,
@@ -1619,6 +1652,8 @@ fn lex_inline_pass_core(
                                                 open_bounds,
                                                 close_bounds: cand_bounds,
                                                 has_inner_link,
+                                                cite_spans: &shut_stack,
+                                                cite_from,
                                                 ahead,
                                                 defs: ctx.defs,
                                                 sink: &mut sink,
@@ -1672,6 +1707,15 @@ fn lex_inline_pass_core(
                                                     &mut out.attrs,
                                                 );
                                                 if let Some(ob) = open_bounds {
+                                                    let cut =
+                                                        shut_stack.partition_point(|(b, _)| {
+                                                            b.start < ob.start
+                                                        });
+                                                    shut_stack.truncate(cut);
+                                                    shut_stack.push((
+                                                        Bounds::new(ob.start, resume_at),
+                                                        false,
+                                                    ));
                                                     formed.push(FormedBracket {
                                                         open_ord: open.local_ord,
                                                         close_ord: ord,
@@ -1697,6 +1741,17 @@ fn lex_inline_pass_core(
                                                     .push((probed_def, label_bounds));
                                                 unresolved_ords.insert(open.local_ord, true);
                                                 unresolved_ords.insert(ord, true);
+                                                if let Some(ob) = open_bounds {
+                                                    let cut =
+                                                        shut_stack.partition_point(|(b, _)| {
+                                                            b.start < ob.start
+                                                        });
+                                                    shut_stack.truncate(cut);
+                                                    shut_stack.push((
+                                                        Bounds::new(ob.start, next_pos),
+                                                        false,
+                                                    ));
+                                                }
                                                 bra_state.entries =
                                                     concat_bra(&before_bra, &after_bra);
                                                 if p_c > 0 {
@@ -1715,6 +1770,17 @@ fn lex_inline_pass_core(
                                                 }
                                             }
                                             PairVerdict::Pass => {
+                                                if let Some(ob) = open_bounds {
+                                                    let cut =
+                                                        shut_stack.partition_point(|(b, _)| {
+                                                            b.start < ob.start
+                                                        });
+                                                    shut_stack.truncate(cut);
+                                                    shut_stack.push((
+                                                        Bounds::new(ob.start, next_pos),
+                                                        false,
+                                                    ));
+                                                }
                                                 bra_state.entries =
                                                     concat_bra(&before_bra, &after_bra);
                                                 if p_c > 0 {
@@ -2681,6 +2747,8 @@ fn resolve_delim_pair_state(
                     open_bounds: None,
                     close_bounds: Bounds::new(ctx.host.end, ctx.host.end),
                     has_inner_link: false,
+                    cite_spans: &[],
+                    cite_from: ctx.host.end,
                     ahead,
                     defs: ctx.defs,
                     sink,
