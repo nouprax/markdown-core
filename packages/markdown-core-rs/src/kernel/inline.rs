@@ -820,14 +820,23 @@ struct LexPass {
 struct HostWorkFrame {
     pass: LexPass,
     await_slot: Option<(usize, usize)>,
+    scan_item_from: usize,
 }
 
-fn find_next_nested_host(items: &[LexItem]) -> Option<(usize, usize, Bounds, bool)> {
-    for (item_idx, item) in items.iter().enumerate() {
+fn find_next_nested_host(
+    items: &[LexItem],
+    from_item: usize,
+) -> Option<(usize, usize, Bounds, bool)> {
+    for (offset, item) in items[from_item..].iter().enumerate() {
         if let LexItem::Atom { events, .. } = item {
             for (ev_idx, ev) in events.iter().enumerate() {
                 if let DraftEvent::Host(sub_host) = ev {
-                    return Some((item_idx, ev_idx, sub_host.bounds, sub_host.in_cell));
+                    return Some((
+                        from_item + offset,
+                        ev_idx,
+                        sub_host.bounds,
+                        sub_host.in_cell,
+                    ));
                 }
             }
         }
@@ -961,6 +970,7 @@ pub fn run_inline_host_with_cuts(
     let mut work_frames: Vec<HostWorkFrame> = vec![HostWorkFrame {
         pass: root_pass,
         await_slot: None,
+        scan_item_from: 0,
     }];
 
     let mut root_out = InlineHostOut::default();
@@ -968,9 +978,11 @@ pub fn run_inline_host_with_cuts(
     // Iteratively lex & resolve nested inline `DraftEvent::Host` spans in post-order
     // with zero recursion in the call graph so inner word breaks propagate to outer Stage B.
     while let Some(top_idx) = work_frames.len().checked_sub(1) {
+        let from_item = work_frames[top_idx].scan_item_from;
         if let Some((item_idx, ev_idx, sub_bounds, sub_in_cell)) =
-            find_next_nested_host(&work_frames[top_idx].pass.items)
+            find_next_nested_host(&work_frames[top_idx].pass.items, from_item)
         {
+            work_frames[top_idx].scan_item_from = item_idx;
             work_frames[top_idx].await_slot = Some((item_idx, ev_idx));
             let mut sub_barren = BarrenCache::default();
             let mut sub_ahead = StoreAhead::new(work_text);
@@ -996,6 +1008,7 @@ pub fn run_inline_host_with_cuts(
             work_frames.push(HostWorkFrame {
                 pass: sub_pass,
                 await_slot: None,
+                scan_item_from: 0,
             });
             continue;
         }
@@ -1123,16 +1136,16 @@ pub fn build_host_slice_ahead<'a>(
 }
 
 fn map_doc_to_clean(doc_pos: usize, pieces: &[CleanPiece]) -> usize {
-    for p in pieces {
-        let doc_end = p.doc_start + (p.clean_end - p.clean_start);
+    let idx = pieces.partition_point(|p| p.doc_start + (p.clean_end - p.clean_start) < doc_pos);
+    if let Some(p) = pieces.get(idx) {
         if doc_pos <= p.doc_start {
-            return p.clean_start;
+            p.clean_start
+        } else {
+            p.clean_start + (doc_pos - p.doc_start)
         }
-        if doc_pos <= doc_end {
-            return p.clean_start + (doc_pos - p.doc_start);
-        }
+    } else {
+        pieces.last().map_or(0, |p| p.clean_end)
     }
-    pieces.last().map_or(0, |p| p.clean_end)
 }
 
 /// Checks whether a non-prose inline lexical token in `host` (with container `holes` removed)
@@ -3424,7 +3437,24 @@ fn splice_found_emails(
     }
 }
 
+const fn lex_item_bounds(item: &LexItem) -> Bounds {
+    match item {
+        LexItem::PlainText { bounds, .. }
+        | LexItem::Atom { bounds, .. }
+        | LexItem::BracketOpen { bounds, .. }
+        | LexItem::BracketClose { bounds, .. }
+        | LexItem::DelimRun { bounds, .. } => *bounds,
+    }
+}
+
 fn settle_cite_tails(text: &TextStore, items: &[LexItem], formed: &mut Vec<FormedBracket>) {
+    let has_cite_outer = formed.iter().any(|fb| {
+        fb.state.rule == RuleId::CITATION_INLINE && matches!(fb.state.flag & 0xFF, 5 | 6)
+    });
+    if !has_cite_outer {
+        return;
+    }
+
     let mut order: Vec<usize> = (0..formed.len()).collect();
     order.sort_by_key(|&idx| formed[idx].open_ord);
     let mut alive = vec![true; formed.len()];
@@ -3435,56 +3465,43 @@ fn settle_cite_tails(text: &TextStore, items: &[LexItem], formed: &mut Vec<Forme
             continue;
         }
         let outer_state = formed[outer_idx].state;
-        if outer_state.rule != RuleId::CITATION_INLINE {
-            continue;
-        }
         let outer_kind = outer_state.flag & 0xFF;
-        if outer_kind != 5 && outer_kind != 6 {
+        if outer_state.rule != RuleId::CITATION_INLINE || (outer_kind != 5 && outer_kind != 6) {
             continue;
         }
+
         let outer_open_end = formed[outer_idx].open_bounds.end;
         let outer_close_start = formed[outer_idx].close_bounds.start;
-        let in_link = order[..pos_in_order].iter().any(|&anc_idx| {
-            alive[anc_idx]
-                && formed[anc_idx].open_ord < formed[outer_idx].open_ord
-                && formed[outer_idx].close_ord < formed[anc_idx].close_ord
-                && formed[anc_idx].state.rule == RuleId::LINK_START
-        });
-
         let outer_is_suffix = ((outer_state.flag >> 10) & 1) != 0;
         let mut cite_count: usize = usize::from(outer_kind == 6 && outer_is_suffix);
         let mut raw_depth = 0usize;
-        let mut skip_until = 0usize;
+        let mut item_idx = items.partition_point(|it| lex_item_bounds(it).end <= outer_open_end);
 
-        for item in items {
-            let item_bounds = match item {
-                LexItem::PlainText { bounds, .. }
-                | LexItem::Atom { bounds, .. }
-                | LexItem::BracketOpen { bounds, .. }
-                | LexItem::BracketClose { bounds, .. }
-                | LexItem::DelimRun { bounds, .. } => *bounds,
-            };
-            if item_bounds.end <= outer_open_end || item_bounds.start < skip_until {
-                continue;
-            }
+        while item_idx < items.len() {
+            let item = &items[item_idx];
+            let item_bounds = lex_item_bounds(item);
             if item_bounds.start >= outer_close_start {
                 break;
             }
 
             match item {
                 LexItem::BracketOpen { ord, .. } => {
-                    if let Some(&inner_idx) = order[pos_in_order + 1..]
-                        .iter()
-                        .find(|&&i| alive[i] && formed[i].open_ord == *ord)
-                    {
+                    let tail_order = &order[pos_in_order + 1..];
+                    let rel = tail_order.partition_point(|&idx| formed[idx].open_ord < *ord);
+                    let found_inner = tail_order
+                        .get(rel)
+                        .copied()
+                        .filter(|&i| alive[i] && formed[i].open_ord == *ord);
+                    if let Some(inner_idx) = found_inner {
                         let inner_state = formed[inner_idx].state;
+                        let mut skip_to = None;
                         if raw_depth == 0
                             && inner_state.rule == RuleId::CITATION_INLINE
                             && (inner_state.flag & 0xFF) == 6
                             && cite_count == 1
                         {
                             let fb_code = (inner_state.flag >> 8) & 0x3;
-                            if fb_code == 2 && !in_link {
+                            if fb_code == 2 {
                                 formed[inner_idx].state = ElemState {
                                     rule: RuleId::LINK_START,
                                     flag: 1,
@@ -3492,7 +3509,7 @@ fn settle_cite_tails(text: &TextStore, items: &[LexItem], formed: &mut Vec<Forme
                                     word_b: 0,
                                     aux: inner_state.aux,
                                 };
-                                skip_until = formed[inner_idx].suffix_end;
+                                skip_to = Some(formed[inner_idx].suffix_end);
                             } else if fb_code == 1 {
                                 formed[inner_idx].state = ElemState {
                                     rule: RuleId::CITATION_INLINE,
@@ -3501,13 +3518,19 @@ fn settle_cite_tails(text: &TextStore, items: &[LexItem], formed: &mut Vec<Forme
                                     word_b: 0,
                                     aux: NONE_LINK,
                                 };
-                                skip_until = formed[inner_idx].suffix_end;
+                                skip_to = Some(formed[inner_idx].suffix_end);
                             } else {
                                 alive[inner_idx] = false;
                                 raw_depth += 1;
                             }
                         } else {
-                            skip_until = formed[inner_idx].suffix_end;
+                            skip_to = Some(formed[inner_idx].suffix_end);
+                        }
+                        if let Some(skip_until) = skip_to {
+                            let advance = items[item_idx + 1..]
+                                .partition_point(|it| lex_item_bounds(it).start < skip_until);
+                            item_idx += 1 + advance;
+                            continue;
                         }
                     } else {
                         raw_depth += 1;
@@ -3523,17 +3546,18 @@ fn settle_cite_tails(text: &TextStore, items: &[LexItem], formed: &mut Vec<Forme
                 }
                 LexItem::PlainText { bounds, .. } => {
                     if raw_depth == 0 {
-                        let mut p = bounds.start;
-                        while p < bounds.end {
-                            if text.byte_at(p) == Some(b';') {
+                        let mut cur = text.cursor_in(*bounds);
+                        while let Some(b) = cur.peek() {
+                            if b == b';' {
                                 cite_count = 0;
                             }
-                            p += 1;
+                            cur.step(1);
                         }
                     }
                 }
                 LexItem::DelimRun { .. } => {}
             }
+            item_idx += 1;
         }
     }
 

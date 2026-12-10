@@ -152,6 +152,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
 
 #[allow(clippy::cast_possible_truncation)]
 fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
+    state.flag &= !(1 << 3);
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     let from = probe.cursor.pos();
     let Some(kind) = HtmlFlowKind::from_code(state.word_a as u8) else {
@@ -180,6 +181,9 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         line_no_eol,
         Some(probe.line_bounds.end),
     );
+    if probe.virt_spaces == 0 && from == line_no_eol && line_no_eol == probe.line_bounds.end {
+        state.flag |= 1 << 3;
+    }
     ContOutcome::Continue {
         next_pos: probe.line_bounds.end,
         state,

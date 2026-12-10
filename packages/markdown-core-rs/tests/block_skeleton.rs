@@ -262,6 +262,23 @@ fn scheduler_invariants_hold() {
         "[foo]: /url\n- - -\n",
         "[foo]: /url\n\"title\"\n",
         "[foo]: /url\n    bar\n",
+        // 5. Unclosed raw blocks ending on fully dedented or container-prefixed EOF lines
+        "  ```\n  ",
+        "  ```\na\n  ",
+        "  ```\n ",
+        "  ```\n\t",
+        "  ```\n  \nb",
+        "```\n",
+        "```",
+        "> ```\n>",
+        "> ```\n> a\n>",
+        "- ```\n  ",
+        "- ```\n  a\n  ",
+        "> <pre>\n>",
+        "> <!--\n>",
+        "- <pre>\n  ",
+        "  $$\n  ",
+        "> $$\n>",
     ];
 
     for source in cases {

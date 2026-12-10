@@ -1934,7 +1934,8 @@ fn finish_block_frame(
         RuleId::RAW_FLOW => {
             let closed = (state.flag & 1) != 0;
             let is_formula = (state.flag & 4) != 0 && table.has_feature(Feature::Formulas);
-            let literal = build_fenced_block_literal(store, &frame.leaves);
+            let has_vacant_eof_line = !closed && (state.flag & (1 << 3)) != 0;
+            let literal = build_fenced_block_literal(store, &frame.leaves, has_vacant_eof_line);
             let stop_end = if closed {
                 raw_bounds.end
             } else {
@@ -1987,7 +1988,7 @@ fn finish_block_frame(
         }
         RuleId::FORMULA_FLOW => {
             let closed = (state.flag & 1) != 0;
-            let literal = build_fenced_block_literal(store, &frame.leaves);
+            let literal = build_fenced_block_literal(store, &frame.leaves, false);
             let stop_end = if closed {
                 raw_bounds.end
             } else {
@@ -2015,15 +2016,21 @@ fn finish_block_frame(
             simple_built_node(rule, state, raw_bounds, node)
         }
         RuleId::COMMENT_FLOW => {
-            let literal = build_fenced_block_literal(store, &frame.leaves);
+            let literal = build_fenced_block_literal(store, &frame.leaves, false);
             let span = leaf_span(lead_start, raw_bounds.end, holes);
             let node = Node::new(Kind::Comment { literal }, span);
             simple_built_node(rule, state, raw_bounds, node)
         }
         RuleId::HTML_FLOW => {
             let closed_on_line = (state.flag & 1) != 0;
-            let literal =
-                build_html_flow_literal(store, &frame.leaves, closed_on_line, raw_bounds.end);
+            let has_vacant_eof_line = !closed_on_line && (state.flag & (1 << 3)) != 0;
+            let literal = build_html_flow_literal(
+                store,
+                &frame.leaves,
+                closed_on_line,
+                has_vacant_eof_line,
+                raw_bounds.end,
+            );
             let ended_on_eol = !closed_on_line
                 && frame.leaves.last().is_some_and(|l| {
                     l.tag == RecTag::SPACE && l.flag == 3 && l.bounds.end == raw_bounds.end
@@ -2510,7 +2517,11 @@ fn build_indented_code_literal(store: &TextStore, leaves: &[LeafItem]) -> String
     literal
 }
 
-fn build_fenced_block_literal(store: &TextStore, leaves: &[LeafItem]) -> String {
+fn build_fenced_block_literal(
+    store: &TextStore,
+    leaves: &[LeafItem],
+    has_vacant_eof_line: bool,
+) -> String {
     let mut literal = String::new();
     let mut line_open = false;
     for leaf in leaves {
@@ -2526,7 +2537,7 @@ fn build_fenced_block_literal(store: &TextStore, leaves: &[LeafItem]) -> String 
             line_open = false;
         }
     }
-    if line_open {
+    if line_open || has_vacant_eof_line {
         literal.push('\n');
     }
     literal
@@ -2536,6 +2547,7 @@ fn build_html_flow_literal(
     store: &TextStore,
     leaves: &[LeafItem],
     closed_on_line: bool,
+    has_vacant_eof_line: bool,
     raw_end: usize,
 ) -> String {
     let mut literal = String::new();
@@ -2553,7 +2565,7 @@ fn build_html_flow_literal(
             line_open = false;
         }
     }
-    if line_open || (closed_on_line && raw_end > 0 && literal.is_empty()) {
+    if line_open || has_vacant_eof_line || (closed_on_line && raw_end > 0 && literal.is_empty()) {
         literal.push('\n');
     }
     literal

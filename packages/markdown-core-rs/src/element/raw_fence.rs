@@ -235,6 +235,7 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
     let open_len = state.word_a as usize;
     let fence_indent = usize::from(state.flag >> 8);
 
+    state.flag &= !(1 << 3);
     let (indent, nb) = scan_indent_at(probe.store, line_no_eol, start_lp);
     if indent < TAB_SIZE && probe.store.byte_at(nb.pos) == Some(marker) {
         let mut cur = probe.store.cursor_in(Bounds::new(nb.pos, line_no_eol));
@@ -311,8 +312,8 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
             3,
             RuleId::RAW_FLOW.0,
         );
-    } else {
-        // Empty content line with EOF (holds_line handled in TapeWalker using flag=3 line breaks).
+    } else if next_lp.virt_spaces == 0 && next_lp.pos == line_no_eol {
+        // Fully dedented or container-prefixed empty content line at EOF without a line break.
         state.flag |= 1 << 3;
     }
 

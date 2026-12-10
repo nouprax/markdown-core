@@ -950,6 +950,13 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "`a`{.c} [{*em*}",
         "<https://a.com>{.c} [{*em*}",
         "[[a]]{.c} [{*em*}",
+        "  ```\n  ",
+        "  ```\na\n  ",
+        "> ```\n>",
+        "> ```\n> a\n>",
+        "- ```\n  ",
+        "> <pre>\n>",
+        "[ref]: /u\n\n[outer [@a [ref]]](v) [@a [ref]] [@a [p. 4]] [@a; [@b]]",
     ];
 
     for (idx, md) in cases.iter().enumerate() {
@@ -969,7 +976,7 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         }
     }
 
-    let dense_shapes: [(&str, String); 16] = [
+    let dense_shapes: [(&str, String); 20] = [
         ("dense-inline-links", "[x](u) ".repeat(1_600)),
         ("dense-inline-directives", ":dir[x]{.c} ".repeat(1_600)),
         ("dense-code-attrs", "`x`{.c} ".repeat(1_600)),
@@ -1009,6 +1016,13 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         (
             "shortcut-refs",
             format!("[a]: /u\n\n{}", "[a] ".repeat(1_600)),
+        ),
+        ("dense-cite-groups", "[@a] ".repeat(3_200)),
+        ("dense-cite-tails", "@a [p. 1] ".repeat(2_000)),
+        ("dense-cite-inner-tails", "[@a [p. 1]] ".repeat(2_000)),
+        (
+            "nested-cite-groups",
+            format!("{}@b{}\n", "[@a; ".repeat(1_000), "]".repeat(1_000)),
         ),
     ];
 
