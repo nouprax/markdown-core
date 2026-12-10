@@ -456,6 +456,21 @@ impl ByteMask {
     }
 }
 
+/// Exact associative inline stack-effect summary of a piece or `TileTree` subtree (`L0`/`L2`),
+/// enabling collision-free `O(log P)` subtree skipping even with `K` pending `[` / `*` openers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpanFlow {
+    pub has_external_pair: bool,
+    pub text_entry_and_exit: bool,
+    pub forms_top_link: bool,
+    pub unmatched_kets: u32,
+    pub unmatched_bras: u32,
+    /// 28-bit (`7 rules * 4 flank/mod-3 bits`) mask of unpaired openers leaving the subtree.
+    pub unmatched_delim_open_mask: u32,
+    /// 28-bit mask of closers in the subtree not already consumed by an internal opener.
+    pub unmatched_delim_close_mask: u32,
+}
+
 /// Pure `L2` multi-piece closer & seam seeker implemented by `TileTree` (`L4`) in production
 /// and by `SliceAhead` in Stage 3 cut-invariance tests—wrapped in a `Copy` `SpanAhead<'a>`
 /// function-pointer handle (`SpanAhead::of::<S: SpanOps>(&s)`) so static `ElementSpec`
@@ -471,6 +486,14 @@ pub trait SpanOps {
     fn find_esc_close(&self, from: usize, mode: u8, entry_escaped: bool, host_end: usize) -> Option<Bounds>;
     /// Earliest unescaped raw-destination stop enforcing `RESOURCE_DESTINATION_BALANCE_MAX = 32`.
     fn find_raw_dest_stop(&self, from: usize, entry_escaped: bool, host_end: usize) -> Result<usize, Miss>;
+    /// Maximal untouched `SumTree` span starting at `from` whose `SpanFlow` is provably
+    /// invariant under `active_open_delim_mask` (`!has_external_pair`, `text_entry_and_exit`,
+    /// `unmatched_kets == 0`, and `!can_pair_delim_masks(active_open_delim_mask, unmatched_delim_close_mask)`).
+    fn skip_kept_pieces(&self, from: usize, host_end: usize, active_open_delim_mask: u32) -> Option<(Bounds, SpanFlow)>;
+    /// Right-to-left `O(log P)` descent locating the byte start of the piece holding the
+    /// rightmost unmatched bracket opener or compatible delimiter opener inside `span`.
+    fn pull_last_unmatched_bra(&self, span: Bounds) -> Option<usize>;
+    fn pull_last_delim_opener(&self, span: Bounds, close_mask: u32) -> Option<usize>;
 }
 
 /// General continuation class managed by `Kernel` across lines and pieces.
@@ -480,8 +503,9 @@ pub enum FlowKind {
     OneLine,
     /// Enclosing container frame (`>`, list item, `: `, footnote, `:::`).
     Container { indent_cols: u16 },
-    /// Concrete multi-line raw leaf (cannot be lazily pierced; closes via `cont`).
-    RawLeaf { closer_mask: u16 },
+    /// Multi-line raw leaf (`concrete = true` for fenced code, `$$`, `%%`, frontmatter, and
+    /// HTML blocks; `concrete = false` for indented code so `< 4`-col containers may pierce).
+    RawLeaf { concrete: bool, closer_mask: u16 },
     /// Interruptible prose leaf (eligible for lazy continuation across unmatched containers).
     Prose,
     /// Structured row/cell flow (pipe table header, delimiter rule, body rows).
@@ -629,12 +653,14 @@ pub struct ElementSpec {
 }
 ```
 
-**Exact `Kernel::step_line` Protocol (`L2` — Lazy Continuation, `FoldPrior`, `BlankLine`, and Intermediate Closers)**:
+**Exact `Kernel::step_line` Protocol (`L2` — Lazy Continuation, `FoldPrior`, Raw-Leaf Blank Lines, Indented-Code Trailing Blanks, and Intermediate Closers)**:
 
 The general invariant eliminating every construct-specific special case (such as
 CommonMark Example 93 `> foo\n---` -> `BlockQuote(Paragraph("foo"))` +
 `ThematicBreak`, CommonMark Example 63 `> foo\n===` ->
-`BlockQuote(Paragraph("foo\n==="))`, and lazy `#id#` / `{attrs}` lines) is:
+`BlockQuote(Paragraph("foo\n==="))`, lazy `#id#` / `{attrs}`, internal blank
+lines inside fenced code / `$$` / HTML 1–5 / indented code, and trailing blank
+lines excluded from indented code) is:
 - **`FoldPrior` requires an active peer at the matched container depth**:
   `probe.prior_peer` is populated **if and only if `!is_lazy && !pierced`**
   (`matched_depth == stack.len()`). Whenever `matched_depth < stack.len()` (a
@@ -643,17 +669,31 @@ CommonMark Example 93 `> foo\n---` -> `BlockQuote(Paragraph("foo"))` +
   (`heading_setext`, `block_id`, trailing `{attrs}`) uniformly returns `Miss`,
   and **only an interrupting `ProbeOutcome::Claim`** (excluding `BlankLine` and
   the terminal `Paragraph` fallback) can interrupt the lazy `Prose` leaf!
-- **Blank lines never lazily continue `Prose`**: Before lazy flow probing, a
-  blank line at `cursor` unconditionally closes `active_leaf` (if `Prose` or
-  blank-terminated `RawLeaf`/`TableRows`), closes unmatched `stack[matched_depth..]`,
-  marks any enclosing `List` frame loose when followed by further content, and
-  emits the blank line.
+- **Active `RawLeaf` & `TableRows` run `cont` *before* generic `BlankLine` closure**:
+  - When `matched_depth < stack.len()` (`is_lazy`), a blank line **never**
+    continues `Prose` or `RawLeaf` lazily: unmatched `stack[matched_depth..]`
+    and `active_leaf` close first.
+  - When `matched_depth == stack.len()` (`!is_lazy && !pierced`), any active
+    non-prose leaf (`RawLeaf` or `TableRows`) runs `BlockHooks::cont` **first**,
+    even on a blank line:
+    - Fenced code (`raw_fence`), `FormulaBlock` (`$$` / `\[`), `Comment` (`%%`),
+      `Frontmatter`, and `HtmlFlow` types `1..=5` return `ContOutcome::Continue`
+      on interior blank lines so blank lines never truncate them!
+    - `HtmlFlow` types `6` & `7` (`interleaves`) and `TableRows` return
+      `ContOutcome::End` on a blank line, closing the leaf and falling through
+      to Step 5 generic `BlankLine` handling.
+    - Indented code (`code_indented`, `FlowKind::RawLeaf { concrete: false, .. }`,
+      CommonMark §4.4 `filled_line *( eol *( blank_line eol ) filled_line )`)
+      checks on a blank line whether a subsequent non-blank line in the same
+      container scope continues with `indent_cols >= 4` (recording `read_to`
+      through that deciding line): if **yes**, `cont` returns `Continue`
+      (retaining interior blank lines); if **no**, `cont` returns `End` so
+      trailing blank lines at the end of an indented code block close the block
+      before the blank line and are emitted as ordinary `BlankLine`s!
 - **Intermediate container closers (`ContOutcome::Close` at `d < stack.len()`)**:
-  During Step 1 prefix matching (or at `matched_depth` when an outer fenced
-  container `:::` sees its closing fence while inner containers did not match),
-  `Close` at depth `d` first closes `active_leaf` and all inner containers
-  `stack[d + 1..]` (innermost-out), consumes the closing fence line, and then
-  closes `stack[d]`.
+  During Step 1 prefix matching, `Close` at depth `d` first closes `active_leaf`
+  and all inner containers `stack[d + 1..]` (innermost-out), consumes the
+  closing fence line, and then closes `stack[d]`.
 
 ```rust
 // packages/markdown-core-rs/src/kernel/run.rs (Kernel::step_line core algorithm)
@@ -686,9 +726,9 @@ impl Kernel<'_> {
         }
 
         // 2. New container piercing (`Phase::Container`), unless all existing prefixes matched
-        //    and a concrete `FlowKind::RawLeaf` owns the interior lines.
+        //    and a concrete `FlowKind::RawLeaf { concrete: true, .. }` owns the interior lines.
         let concrete_raw = matched_depth == self.stack.len()
-            && matches!(self.active_flow(), Some(FlowKind::RawLeaf { .. }));
+            && matches!(self.active_flow(), Some(FlowKind::RawLeaf { concrete: true, .. }));
         let mut pierced = false;
         if !concrete_raw {
             let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
@@ -706,28 +746,33 @@ impl Kernel<'_> {
             }
         }
 
-        // 3. Unmatched non-prose close & unconditional BlankLine handling.
+        // 3. Unmatched container teardown: neither non-prose leaves nor blank lines can
+        //    continue lazily across missing container prefixes (`matched_depth < stack.len()`).
+        let blank_rest = is_blank_rest(cur);
         let mut is_lazy = !pierced && matched_depth < self.stack.len();
-        if is_lazy && !matches!(self.active_flow(), Some(FlowKind::Prose)) {
+        if is_lazy && (blank_rest || !matches!(self.active_flow(), Some(FlowKind::Prose))) {
             self.close_active_leaf(cur.pos());
             self.close_containers_from(matched_depth, cur.pos());
             is_lazy = false;
         }
-        if is_blank_rest(cur) {
-            self.close_active_leaf(cur.pos());
-            if matched_depth < self.stack.len() {
-                self.close_containers_from(matched_depth, cur.pos());
-            }
-            self.note_blank_line_at(matched_depth, line);
-            return;
-        }
 
-        // 4. Active non-prose multi-line leaf continuation (`RawLeaf` / `TableRows`) at full depth.
+        // 4. Active non-prose multi-line leaf continuation (`RawLeaf` / `TableRows`) at full depth
+        //    runs BEFORE generic blank-line closure so fenced code, `$$`, HTML 1-5, `%%`,
+        //    frontmatter, and interior-blank indented code keep blank lines, while HTML 6-7,
+        //    `TableRows`, and trailing-blank `code_indented` return `End` and fall through!
         if !is_lazy && !pierced && self.step_active_non_prose_leaf(&mut cur, line) {
             return;
         }
 
-        // 5. FlowLeaf dispatch:
+        // 5. Generic BlankLine closure (closes open `Prose` at `matched_depth == stack.len()`,
+        //    marks enclosing `List` loose when followed by items, and emits blank line).
+        if is_blank_rest(cur) {
+            self.close_active_leaf(cur.pos());
+            self.note_blank_line_at(matched_depth, line);
+            return;
+        }
+
+        // 6. FlowLeaf dispatch:
         //    - If `is_lazy`: `prose_open = true`, `prior_peer = None` (`FoldPrior` impossible!).
         //      Only a non-fallback `Claim` interrupts and closes `Prose` + `stack[matched_depth..]`;
         //      otherwise the line appends lazily to `Prose` inside `stack[0..stack.len()]`.
@@ -1099,15 +1144,50 @@ pub struct ContainerDelta {
      `exit_odd_backslash: bool`, seam byte fusion (`$`|`$`, `\`|`)`), and for
      `[RawDestStats; 2]` `RESOURCE_DESTINATION_BALANCE_MAX = 32`
      (`util/constant.rs:235`).
-3. **Exact Left-to-Right Interleaving of Opaque Spans, Brackets, Resource Suffixes, and Emphasis (`*a [b* c]` vs ``[x](/a`b) *c* d` ``)**:
-   Emphasis **cannot** be partitioned by raw bracket tokens before knowing which
-   brackets form links: in `*a [b* c]`, `[b* c]` fails to form a link so `*a [b*`
-   pairs across `[`, whereas in `*a [b* c](/url)` the formed `Link` isolates its
-   interior delimiters so `*` inside `b* c` cannot pair outside! Conversely,
-   opaque spans and `](` resource suffixes mutually preempt each other in strict
-   left-to-right order (``[a `]` b](/url)`` vs ``[x](/a`b) *c* d` ``).
-   `Kernel::run_inline_host` resolves **all** of these in one unified
-   CommonMark `bracket_stack` + `delim_stack` pass:
+3. **Exact Left-to-Right Interleaving + Collision-Free `SpanFlow` Subtree Skipping With Pending Openers (`loose-end-paragraph` in Strict `O(log B)`)**:
+   - **Bracket-before-emphasis & opaque/suffix preemption**: Emphasis **cannot**
+     be partitioned by raw brackets before knowing which brackets form links (`*a
+     [b* c]` pairs `*a [b*` across unformed `[`, whereas `*a [b* c](/url)`
+     isolates delimiters inside the formed `Link`), while opaque spans and `](`
+     resource suffixes mutually preempt each other left-to-right (``[a `]`
+     b](/url)`` vs ``[x](/a`b) *c* d` ``).
+   - **Why `loose-end-paragraph` (`10,000` lines with `K = 10,000` static
+     unmatched `[` and `*` openers) is strict `O(log B)` at BOF, middle, and EOF
+     with zero content hashes**:
+     1. **Zero hashes (`SpanFlow` exact algebraic invariance)**: Every untouched
+        piece and `TileTree` subtree `S` summarizes `SpanFlow` (§2.2.3). By
+        left-to-right induction on CommonMark §6.2–§6.3, when `S` has
+        `!S.has_external_pair` (zero tokens in `S` paired across `S`'s borders in
+        the prior snapshot), `S.text_entry_and_exit`, `S.unmatched_kets == 0`
+        (no `]` in `S` reaches left into `bracket_stack`), and
+        `!can_pair_delim_masks(active_open_mask, S.unmatched_delim_close_mask)`
+        (no unconsumed closer in `S` can pair with any pending opener in
+        `active_open_mask`—note internal pairs like `*bold*` inside `S` consume
+        their own closer against their nearer internal opener and **never** enter
+        `unmatched_delim_close_mask`!), every `TapeRec` in `S` is **provably
+        invariant** regardless of how many thousands of unmatched `[` and `*`
+        openers sit on `bracket_stack` and `delim_stack`!
+     2. **Summary stack frames (`BracketItem::Skipped` & `DelimItem::Skipped`) +
+        `O(1)` `link_inactive_below` watermark**: Skipping `S` via
+        `ahead.skip_kept_pieces` (`O(log P)` across the entire untouched prefix
+        before the edit and untouched suffix after the edit!) pushes **one**
+        `Skipped` frame per `SumTree` node (`O(log P)` frames total, never `K`
+        individual nodes!). Forming a `Link` sets
+        `self.link_inactive_below = self.bracket_stack.len()` in **`O(1)`**
+        (never looping over `K` open brackets).
+     3. **On-demand `O(log P)` opener pull when a new closer matches into a
+        skipped prefix**: If an edited piece introduces a `]` or closing `*` that
+        pairs into a `Skipped` prefix frame, `ahead.pull_last_unmatched_bra` /
+        `ahead.pull_last_delim_opener` descends that `SumTree` span right-to-left
+        in **`O(log P)`**, splitting out **only** the single partner piece `q`
+        while leaving all other prefix pieces in `O(log P)` `Skipped` frames.
+     4. **`O(log P)` host-end `resolve_delimiters_above`**: Every piece already
+        default-marks unpaired openers `MarkState::Unclosed` in its `TapeRec`s,
+        and every `DelimItem::Skipped` frame was admitted only after proving its
+        `unmatched_delim_close_mask` cannot pair with earlier openers. Thus
+        `resolve_delimiters_above(floor)` and `finish_unclosed_brackets()` step
+        over `Skipped` frames in **`O(1)` per frame** (`O(log P)` total at host
+        end—never `O(K)`!).
 
 ```rust
 // packages/markdown-core-rs/src/kernel/inline.rs (unified L2 inline cursor & pairing)
@@ -1118,66 +1198,70 @@ pub struct BracketOpen {
     pub token: PairToken,
     /// Height of `delim_stack` right after this bracket opener was scanned.
     pub delim_floor: usize,
-    /// Set to `false` on outer `[` link openers when an inner `Link` forms (CommonMark §6.3).
-    pub active: bool,
+}
+
+pub enum BracketItem {
+    Concrete(BracketOpen),
+    Skipped { span: Bounds, unmatched_bras: u32, delim_floor: usize },
+}
+
+pub enum DelimItem {
+    Concrete(DelimNode),
+    Skipped { span: Bounds, open_mask: u32 },
 }
 
 impl Kernel<'_> {
     pub fn run_inline_host(&mut self, host: Bounds, in_cell: bool, ahead: SpanAhead<'_>) {
         let mut cur = self.text.cursor_in(host);
         while !cur.at_end() {
-            // Unchanged balanced piece-subtree skip (`O(log P)`) when inbound `(LexEntry, stack_stamp)`
-            // matches prior snapshot and `delim_stack`/`bracket_stack` have zero pending cross-piece state.
-            if let Some(skip_end) = self.skip_kept_subtree(&cur, ahead) {
-                cur.advance_to(skip_end);
+            // Exact algebraic `SumTree` skip (`O(log P)` even when thousands of `[` and `*`
+            // openers are pending on `bracket_stack` / `delim_stack`; zero content hashes!).
+            if let Some((span, flow)) =
+                ahead.skip_kept_pieces(cur.pos(), host.end, self.active_open_mask)
+            {
+                self.push_skipped_flow(span, flow);
+                cur.advance_to(span.end);
                 continue;
             }
             match self.scan_next_inline(&mut cur, host, in_cell, ahead) {
-                // 1. Opaque atom (`Code(n)`, `Autolink`, `HtmlInline`, `Formula`, `Comment`):
-                //    `element`'s `scan` queried `ahead` in `O(log P)` and returned `next_pos = close_end`
-                //    (or opener end with `MarkState::Unclosed` on `Miss::Exhausted`).
+                // 1. Opaque atom (`Code(n)`, `Autolink`, `HtmlInline`, `Formula`, `Comment`).
                 InlineStep::Atom { next_pos } => cur.advance_to(next_pos),
 
-                // 2. Delimiter run (`*`, `_`, `~~`, `~`, `^`, `==`, `++`): push onto `delim_stack`.
+                // 2. Delimiter run (`*`, `_`, `~~`, `~`, `^`, `==`, `++`): push concrete node.
                 InlineStep::Delimiter { pos, next_pos, token } => {
-                    self.delim_stack.push(DelimNode { pos, end: next_pos, token });
+                    self.push_concrete_delim(DelimNode { pos, end: next_pos, token });
                     cur.advance_to(next_pos);
                 }
 
                 // 3. Bracket opener (`[`, `![`, `[^`, `^[`, `[@`): record `delim_floor`.
                 InlineStep::BracketStart { pos, next_pos, rule, token } => {
-                    self.bracket_stack.push(BracketOpen {
+                    self.bracket_stack.push(BracketItem::Concrete(BracketOpen {
                         open_pos: pos,
                         rule,
                         token,
                         delim_floor: self.delim_stack.len(),
-                        active: true,
-                    });
+                    }));
                     cur.advance_to(next_pos);
                 }
 
-                // 4. Bracket closer `]` at `close_pos`: probe `ElementSpec::inline.pair` IMMEDIATELY
-                //    (which probes `](dest "title")` / `]{attrs}` via `ahead` in `O(log P)` BEFORE
-                //    the cursor ever visits bytes past `close_pos`, or checks `DefLookup`).
+                // 4. Bracket closer `]`: if top of `bracket_stack` is `BracketItem::Skipped`,
+                //    `pop_paired_bracket` pulls the rightmost unmatched `[`'s piece via
+                //    `ahead.pull_last_unmatched_bra` in `O(log P)`!
                 InlineStep::BracketClose { close_pos, close_end, close_tok } => {
-                    let Some(open) = self.pop_paired_bracket(close_tok) else {
+                    let Some((open, is_active)) = self.pop_paired_bracket(close_tok, ahead) else {
                         cur.advance_to(close_end);
                         continue;
                     };
-                    if open.active {
+                    if is_active {
                         match self.call_bracket_pair(&open, close_pos, close_end, close_tok, ahead) {
                             PairVerdict::Paired { state, suffix_end, .. } => {
-                                // Formed construct isolates interior delimiters: pair & drain
-                                // `delim_stack[open.delim_floor..]` right now!
-                                self.resolve_delimiters_above(open.delim_floor);
+                                self.resolve_delimiters_above(open.delim_floor, ahead);
                                 if self.is_link_rule(state.rule) {
-                                    self.deactivate_outer_link_brackets();
+                                    // `O(1)` watermark deactivation—never walks `K` open brackets!
+                                    self.link_inactive_below = self.bracket_stack.len();
                                 }
                                 let resume_at = suffix_end.unwrap_or(close_end);
                                 self.emit_paired_bracket(&open, resume_at, state);
-                                // Advance directly to `resume_at` in `Text` mode, skipping all
-                                // bytes inside `(dest "title")` (so ``[x](/a`b) *c* d` `` never
-                                // opens a code span from the backtick inside `/a`b`!).
                                 cur.advance_to(resume_at);
                                 continue;
                             }
@@ -1187,15 +1271,15 @@ impl Kernel<'_> {
                             PairVerdict::Pass => {}
                         }
                     }
-                    // Unformed bracket (`*a [b* c]`): `open` was popped, leaving `delim_stack`
-                    // ABOVE `open.delim_floor` INTACT so outer `*` pairs across literal `[`!
+                    // Unformed bracket (`*a [b* c]`): `delim_stack` above `open.delim_floor`
+                    // stays intact so outer `*` pairs across literal `[`!
                     cur.advance_to(close_end);
                 }
             }
         }
-        // 5. Host end: drain unclosed brackets and pair all remaining top-level delimiters (`floor = 0`).
+        // 5. Host end (`O(log P)` over `Skipped` frames + `O(1)` concrete touched pieces).
         self.finish_unclosed_brackets();
-        self.resolve_delimiters_above(0);
+        self.resolve_delimiters_above(0, ahead);
     }
 }
 ```
