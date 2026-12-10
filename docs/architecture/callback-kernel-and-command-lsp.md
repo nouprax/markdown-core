@@ -458,34 +458,63 @@ impl ByteMask {
     }
 }
 
-/// Shift-invariant open bracket entry in persistent `SumTree<StackBra>` (no raw byte offsets).
+/// Coordinate-free open bracket payload (zero byte offsets, zero absolute stack heights).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StackBra {
     pub piece_owner: OwnerId,
     pub local_ord: u16,
     pub rule: RuleId,
     pub token: PairToken,
-    pub delim_floor: usize,
 }
 
-/// Shift-invariant open delimiter entry in persistent `SumTree<StackDelim>` (summarizing 28-bit `open_mask`).
+/// Coordinate-free open/deferred delimiter payload (`is_deferred` marks a `can_close`
+/// delimiter whose backward search hit an unresolved `Bra` / earlier deferred closer barrier
+/// while compatible openers existed below that barrier).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StackDelim {
     pub piece_owner: OwnerId,
     pub local_ord: u16,
     pub rem_len: u16,
+    pub is_deferred: bool,
     pub token: PairToken,
 }
 
-/// Persistent `O(1)`-cloneable inline entry/exit stack checkpoint stored per piece (`Arc`-shared `SumTree`s).
+/// Symmetric cross-piece pairing link stored on endpoint `PieceRecord`s so untouched
+/// opener/closer pieces stay untouched when re-paired identically and are patched + emitted
+/// into `EditDiff::tiles` in `O(log B)` whenever a cross-piece pair forms, breaks, or evicts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossMate {
+    pub local_ord: u16,
+    pub mate_owner: OwnerId,
+    pub mate_ord: u16,
+    pub rule: RuleId,
+    pub used_len: u16,
+}
+
+/// Interleaved entry in one unified `SumTree<StackEntry>` (`StackStats` summarizes
+/// `{ bra_count, has_barrier, has_link_barrier, open_delim_mask, deferred_close_mask }`,
+/// where `has_barrier` is true for `Bra` or `Delim { is_deferred: true, .. }`):
+/// - Eliminates `delim_floor: usize` (a bracket's floor IS its own position in `entries`!).
+/// - Eliminates `link_inactive_below: usize` (`LinkBarrier` pushed after a formed `Link`
+///   marks every `Bra` to its left inactive without any absolute index!).
+/// Inserting or deleting `*` or `[` at BOF mutates **zero** fields of suffix `StackEntry`s,
+/// so `SumTree::concat` transfers `K` suffix entries in `O(log K)` with zero rebasing!
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StackEntry {
+    Bra(StackBra),
+    Delim(StackDelim),
+    LinkBarrier,
+}
+
+/// Persistent `O(1)`-cloneable inline stack state (`Arc`-shared `SumTree<StackEntry>`).
+/// Each piece/subtree in `TileTree` stores its associative stack-transfer pair
+/// `(popped_entries: SumTree<StackEntry>, pushed_entries: SumTree<StackEntry>)` rather than
+/// an absolute prefix snapshot, so skipping suffix subtrees on BOF edits never leaves stale
+/// entry states on untouched pieces.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InlineState {
     pub lex_mode: u8,
-    pub bras: SumTree<StackBra>,
-    /// Logical bracket depth below which `[` link openers were deactivated by an inner formed `Link`;
-    /// invariant `link_inactive_below <= bras.count()` maintained on every pop/transfer!
-    pub link_inactive_below: usize,
-    pub delims: SumTree<StackDelim>,
+    pub entries: SumTree<StackEntry>,
 }
 
 /// Exact associative stack-transfer summary of a piece or `TileTree` subtree (`L0`/`L2`),
@@ -493,13 +522,14 @@ pub struct InlineState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SpanFlow {
     pub text_entry_and_exit: bool,
-    pub forms_top_link: bool,
     pub has_unmatched_ket_past_popped: bool,
-    pub popped_bras: u32,
-    pub bras_before_top_link: u32,
-    pub popped_delims: u32,
-    /// 28-bit mask of closers in the subtree not consumed by internal openers or `popped_delims`.
-    pub unmatched_delim_close_mask: u32,
+    /// Count of top `StackEntry` items popped/consumed from inbound `InlineState::entries`.
+    pub popped_entries: u32,
+    /// 28-bit OR-mask of every `can_close` run in the subtree whose backward search reached
+    /// the subtree start past `popped_entries`—explicitly INCLUDING dual-flanking
+    /// (`can_open && can_close`) runs that then fell back to opening an internal pair
+    /// (e.g. `a**b` in `xa**b** c` -> `**xa**b** c`)!
+    pub exposed_delim_close_mask: u32,
 }
 
 /// Pure `L2` multi-piece closer & checkpoint seeker implemented by `TileTree` (`L4`) in production
@@ -517,13 +547,14 @@ pub trait SpanOps {
     fn find_esc_close(&self, from: usize, mode: u8, entry_escaped: bool, host_end: usize) -> Option<Bounds>;
     /// Earliest unescaped raw-destination stop enforcing `RESOURCE_DESTINATION_BALANCE_MAX = 32`.
     fn find_raw_dest_stop(&self, from: usize, entry_escaped: bool, host_end: usize) -> Result<usize, Miss>;
-    /// Resumes directly at the earliest dirty piece `start_pos` in `host` (`O(1)` `Arc::clone`
-    /// of its prior `InlineState` checkpoint—skipping the entire untouched prefix `host.start..start_pos`!).
+    /// Resumes directly at the earliest dirty piece `start_pos` in `host`, reconstructing its
+    /// exact `InlineState` by composing the `O(log P)` ancestor `(popped_entries, pushed_entries)`
+    /// stack transfers across `[host.start..start_pos)` in `O(log P * log K)` time.
     fn load_entry_state(&self, host: Bounds) -> (usize, InlineState);
     /// Checks exact `Arc::ptr_eq`-accelerated `SumTree` structural equality (`O(log K)`, zero hashes)
-    /// against untouched `TileTree` subtrees at `at`: if the entire remaining suffix reconverges,
-    /// returns `Some(host_end)`; otherwise if an untouched subtree `S`'s top `popped_*` stack window
-    /// matches `state`, applies `S`'s `(popped_*, pushed_*)` stack transfer in `O(log K)` and returns `Some(S.end)`.
+    /// against untouched `TileTree` subtrees at `at`: if an untouched subtree `S` (`deferred_close_mask == 0`)
+    /// matches `state.entries`'s top `S.popped_entries` suffix and `below_entries` is immune to `S`,
+    /// applies `concat(below_entries, &S.pushed_entries)` in `O(log K)` (zero rebasing!) and returns `Some(S.end)`.
     fn step_kept_subtree(&self, at: usize, host_end: usize, state: &mut InlineState) -> Option<usize>;
 }
 
@@ -1106,17 +1137,27 @@ pub struct ContainerDelta {
        `PieceStats.closed_cells` and the delimiter row's pieces (while whole-AST
        `Snapshot::materialize_ast()` continues to populate full
        `Kind::Table { columns, head, rows }` per `canonical-ast.json`).
-   - **Exact `touched_parts` under GFM excess-cell truncation**: Inserting or
-     deleting `|` inside piece `p` of a `40,000`-cell row re-tokenizes **only
-     piece `p`** and, if the row crosses the `table_cols` truncation boundary
-     (e.g. a full `40,000`-cell row gaining a `40,001`-st cell whose rightmost
-     cell `#40,000` in piece `p_trunc` is now truncated), updates **at most one**
-     truncation-boundary piece `p_trunc` located in `O(log P)` via
-     `PieceStats.closed_cells`. `TileDelta.touched_parts` holds those **`<= 2`
-     disjoint part bounds** (`[part_p]` or `[part_p, part_trunc]`), so all `~198`
-     untouched middle parts satisfy `check_part` identically, `Session::submit_edits`
-     runs in **`O(log B)`**, and `Ledger::apply` in `markdown-core-lsp` re-reads
-     at most `2` parts (`O(log P)`)!
+   - **Exact `touched_parts` under cell-host isolation & GFM excess-cell truncation**:
+     Because each `TableCell` is an **independent inline host**, inserting or
+     deleting `|` inside piece `p` splits one old cell host into two (or merges
+     two adjacent cell hosts into one) while **every untouched sibling cell in
+     the row remains an untouched independent inline host**:
+     - For normal bounded-width cells (`|Δparts_cell| = 1`, as in
+       `wide-table-body-pipe` with `40,000` cells), re-tokenization touches
+       **only piece `p`** plus, if `row_cells >= table_cols`, **at most one**
+       truncation-boundary piece `p_trunc` located in `O(log P)` via
+       `PieceStats.closed_cells`. `TileDelta.touched_parts` holds those `<= 2`
+       disjoint part bounds (`[part_p]` or `[part_p, part_trunc]`), so all `~198`
+       untouched middle parts satisfy `check_part` identically and both
+       `Session::submit_edits` and `Ledger::apply` run in **`O(log B)`**!
+     - If a single cell itself spans multiple pieces (`P_cell > 1`) and the
+       inserted/deleted `|` severs or joins a multi-piece inline construct inside
+       that cell (e.g. `*a ... [20 KiB] ... b*` split after `*a`),
+       `Kernel::run_inline_host` propagates output-sensitively through the
+       affected old/new cell host(s) (`O(log B + |Δparts_cell|)`), and
+       `TileDelta.touched_parts` includes every part of that cell whose
+       `TilePart` actually changed (preserving `check_part` unconditionally while
+       still skipping all untouched sibling cells in the row).
 3. **Header / delimiter column-count changes (`old_cols != new_cols`)**:
    Per GFM §4.10 (`construct/table.rs:47–50`), changing `columns.len()` alters
    every body row's canonical `TableRow.cells` (truncating excess cells or
@@ -1143,9 +1184,10 @@ pub struct ContainerDelta {
    - **Honest Output-Sensitive Complexity `O(log B + |Δpieces|)`**:
      Edits confined to `O(1)` changed pieces (typing inside or toggling
      delimiters around a 100 KiB veiled span, or editing inside a `10,000`-line
-     paragraph with static unmatched `[` and `*`) touch `|Δpieces| = O(1)` and
-     run in **`O(log B)`**; cascading parity flips (`toggle-leading-backtick`,
-     `toggle-leading-emphasis`) do `O(1)` work per genuinely changed piece.
+     paragraph with static unmatched `[` and `*` or `K` nested cross-midpoint
+     pairs) touch `|Δpieces| = O(1)` and run in **`O(log B)`**; cascading parity
+     flips (`toggle-leading-backtick`, `toggle-leading-emphasis`) do `O(1)` work
+     per genuinely changed piece.
 2. **Delete `Hull::bond` / `TileRecord::alone` via Mode-Exact Seam-Fusing Closer Monoids**:
    Every piece remains `512..=2048` bytes. `TileTree`'s `SpanAhead`
    implementation composes five associative mode-specific summaries in `O(1)` per
@@ -1175,78 +1217,92 @@ pub struct ContainerDelta {
      `exit_odd_backslash: bool`, seam byte fusion (`$`|`$`, `\`|`)`), and for
      `[RawDestStats; 2]` `RESOURCE_DESTINATION_BALANCE_MAX = 32`
      (`util/constant.rs:235`).
-3. **Persistent `SumTree` Stack Checkpoints, Online `top_bra_floor` Pairing, and Windowed Subtree Transfer (`loose-end-paragraph` AND `nested-cross-pairs` in Strict `O(log B)`)**:
-   - **Online CommonMark §6.2–§6.3 isomorphism**: Let `top_bra_floor` be the
-     `delim_floor` of the topmost open bracket on `state.bras` (`0` when
-     `state.bras` is empty). No future bracket can ever separate two delimiters
-     that both sit at `>= top_bra_floor`, so any `can_close` delimiter scanned in
-     `delim_tree[top_bra_floor..]` pairs **immediately online** against the
-     nearest compatible opener in `delim_tree[top_bra_floor..]` (via `O(log K)`
-     right-to-left `SumTree` seek over `open_mask`). When `]` **forms** a
-     bracket construct, `pair_delimiters_from(open.delim_floor, true)` drains any
-     residual delimiters above `open.delim_floor` so `*a [b* c](/url)` isolates
-     delimiters; when `]` does **not** form a construct, popping `open` lowers
-     `top_bra_floor` and immediately runs
-     `pair_delimiters_from(self.top_bra_floor(), false)` so `*a [b* c]` pairs
-     `*a [b*` online!
-   - **Clamped `link_inactive_below` watermark (`[a [b](c)] [d](e)`)**:
-     `pop_top_bracket` checks `new_len >= state.link_inactive_below` and
-     **immediately clamps** `state.link_inactive_below =
-     state.link_inactive_below.min(new_len)` on **every** pop (and on every
-     subtree transfer pop before applying `forms_top_link`). Thus in
-     `[a [b](c)] [d](e)`, forming `[b](c)` sets `link_inactive_below = 1`
-     (deactivating `[a` at `0 < 1`), popping `[a` at `]` clamps
-     `link_inactive_below` back to `0`, and `[d](e)` at `0 >= 0` remains active
-     and forms a `Link`!
-   - **Why BOTH `loose-end-paragraph` (`[ * a` × `K`) AND `nested-cross-pairs`
-     (`**a` × `K` / `b**` × `K` and `[a` × `K` / `b](u)` × `K`, where all `K`
-     pairs cross the midpoint!) run in strict `O(log B)` at BOF, midpoint, and
-     EOF with zero content hashes**:
-     1. **`O(1)` dirty-piece checkpoint resume (`Midpoint` & `EOF`)**:
-        `ahead.load_entry_state(host)` jumps directly to the earliest dirty piece
-        `p_start` in `O(log P)` and `Arc::clone`s `old_piece[p_start].entry_state`
-        (`InlineState` with `SumTree<StackBra>` and `SumTree<StackDelim>` keyed by
-        shift-invariant `(piece_owner: OwnerId, local_ord: u16)`) in **`O(1)`**—never
-        scanning `0 .. p_start`!
-     2. **`O(log K)` `Arc::ptr_eq` structural stack-identity reconvergence (zero
-        hashes)**: At midpoint `p = K` of `**a` × `K` / `b**` × `K`, editing
-        `"b**"` -> `"bx**"` pops `(Piece_{K-1}, 0)` from `state.delims` in
-        `O(log K)` (its stored fate in `Piece_{K-1}` was already `Paired` and
-        stays `Paired`, so `Piece_{K-1}` is untouched). Entering `K + 1`,
-        `step_kept_subtree` compares `state` against `old_piece[K + 1].entry_state`
-        by exact `SumTree` structural equality short-circuiting on `Arc::ptr_eq`:
-        all `O(log K)` off-spine subtrees share identical `Arc` pointers, proving
-        equality in **`O(log K)`** and terminating the untouched suffix
-        `K + 1 .. 2K` immediately! Likewise, at **BOF** (`p = 0`, editing
-        `"**a"` -> `"hello **ax"`), `(Piece_0, local_ord: 0, "**")` is unchanged,
-        matching `old_piece[1].entry_state` (`1`-node tree) in **`O(1)`** and
-        inheriting `(Piece_0, 0)`'s unchanged `Paired` fate from `old_piece[0]`.
-     3. **Windowed subtree transfer when bottom-of-stack changes**: Even when a
-        BOF edit inserts or deletes an outer opener at stack depth `0` (in
-        `loose-end-paragraph` or `nested-cross-pairs`), `step_kept_subtree`
-        verifies in `O(log K)` that an untouched subtree `S`'s top
-        `S.popped_bras` / `S.popped_delims` suffixes match `state` and that the
-        unpopped prefix `below_delims` satisfies
-        `!can_pair_delim_masks(below_delims.open_mask(), S.unmatched_delim_close_mask)`,
-        applying `S`'s `(popped_*, pushed_*)` `SumTree` split/concat transfer in
-        **`O(log K)`** per `TileTree` node!
+3. **Coordinate-Free `SumTree<StackEntry>`, Barrier-Exact Deferred Pairing (`_a [*b_ c*` & `*x [a*b* c]`), and Rebasing-Free Subtree Transfer (`loose-end-paragraph` & `nested-cross-pairs` in Strict `O(log B)`)**:
+   - **Exact CommonMark §6.2–§6.3 closer-order discipline via one barrier rule
+     (`barrier = max(top_bra, top_deferred_delim)`)**:
+     When an unresolved `[` is open, pairing a delimiter above `[` prematurely
+     when an earlier closer hit `[` would violate CommonMark left-to-right closer
+     order whenever `[` later fails:
+     - In `_a [*b_ c*` (or `_a [*b_ c*]`), closer `b_` hits `[` while `_a` sits
+       below `[`; if `c*` paired online with `*b` ahead of `b_`, `*b` would be
+       consumed before `b_` pairs with `_a` and deletes `*b` (CommonMark 0.31
+       requires `<em>a [*b</em> c*`!).
+     - In `*x [a*b* c]`, dual-flanking `a*b` hits `[` while `*x` sits below `[`;
+       when `]` fails, `a*b` must close `*x` (`<em>x [a</em>b* c]`) rather than
+       opening an internal pair with `b*`!
+     - Conversely, in `[ \n` + `(*hello*\n)` × `10,000` (or `_a [*x_\n` +
+       `(*hello*\n)` × `10,000`), every `*hello*` opens and closes **strictly
+       above** `barrier = max(top_bra, top_deferred_delim)`: no earlier deferred
+       closer to the left can ever consume or evict an opener to its right, so
+       deferring all `10,000` `*hello*` spans until `host.end` would waste
+       `O(N log N)` work!
+     `Kernel::step_delimiter_with_barrier` handles all three cases with **one**
+     rule (`StackStats.has_barrier` locates `barrier = max(top_bra,
+     top_deferred_delim)` in `O(log K)`):
+     1. **Online pairing strictly above `barrier`**: Any `can_close` delimiter
+        first searches backward strictly within `clean_above_barrier` (`entries`
+        to the right of `barrier`), pairing online in `O(log K)`—so when
+        `bra_count == 0` (`has_barrier == false`) or when a span is self-contained
+        to the right of `barrier` (`*hello*` × `10,000`), pairing completes
+        immediately with `O(1)` stack depth!
+     2. **Barrier deferral when `rem_len > 0` hits `barrier`**: If `rem_len > 0`,
+        `token.can_close`, `has_barrier` is true, **and**
+        `can_pair_delim_masks(up_to_barrier.open_delim_mask, token.close_mask())`
+        is true (including rule-of-3 pass-throughs such as `**x [*a**b* c*`), the
+        run is pushed with `is_deferred: true` (advancing `barrier` so later
+        closers that could interact with openers at or below `barrier`, like `c*`
+        in `_a [*b_ c*` or `b*` in `*x [a*b* c]`, also defer in order!). Otherwise
+        if `token.can_open`, it is pushed with `is_deferred: false`; else literal.
+     3. **Bracket resolution & host-end settlement**:
+        - If `]` **forms** a construct (`Link`, `Embed`, `Span`, `Citation`,
+          `InlineNote`): `state.entries` splits at the matched `Bra` into
+          `(before_bra, open_bra, after_bra)`. `settle_delimiters_in(after_bra)`
+          resolves any `is_deferred` closers in `after_bra` left-to-right in
+          `O(log K)` per deferred closer and drops `after_bra`; if `Link` formed
+          and `before_bra.stats().bra_count > 0`, `StackEntry::LinkBarrier` is
+          pushed onto `before_bra`.
+        - If `]` **fails** (`restore_unformed_bracket`): `open_bra` is removed
+          (dropping `LinkBarrier` when `before_bra.stats().bra_count == 0`, so
+          `[a [b](c)] [d](e)` leaves `[d](e)` active while
+          `[outer [a [b](c)]](u)` keeps `[outer` deactivated!) and any
+          `is_deferred` closers now above the new `top_bra` re-run
+          `step_delimiter_with_barrier` left-to-right in `O(log K)` per deferred
+          closer (and similarly at `host.end` once remaining unclosed `Bra`s are
+          dropped; **`O(1)` root no-op** whenever `deferred_close_mask == 0`!).
+   - **100% coordinate-free & rebasing-free associative transfers + `CrossMate`
+     endpoint patching (BOF `*` and `[` edits stay strict `O(log B)`)**:
+     - Each piece and `TileTree` node stores the associative free stack-transfer
+       monoid `(popped_entries: SumTree<StackEntry>, pushed_entries:
+       SumTree<StackEntry>)` plus `SpanFlow` (never a stale per-piece absolute
+       `entry_state`), and endpoint pieces of cross-piece pairs store symmetric
+       `CrossMate` links (`§2.2.3`).
+     - **`load_entry_state(host)`**: Reconstructs dirty piece `p_start`'s exact
+       `InlineState` by composing the `O(log P)` ancestor stack transfers across
+       `[host.start .. p_start.start)` in `O(log P * log K)` time (always fresh
+       even after arbitrary prior BOF skips!).
+     - **`step_kept_subtree` (BOF, midpoint, & EOF edits, including BOF `*` and
+       `[` insert/delete on `loose-end-paragraph` and `nested-cross-pairs`)**:
+       For any untouched subtree `S` with `S.pushed_entries.stats().deferred_close_mask == 0`,
+       matches `state.entries`'s top `S.popped_entries` suffix via
+       `Arc::ptr_eq`-accelerated `SumTree` equality in `O(log K)`, verifies
+       `!S.flow.has_unmatched_ket_past_popped || below.stats().bra_count == 0` and
+       `!can_pair_delim_masks(below.stats().open_delim_mask,
+       S.flow.exposed_delim_close_mask)` (including dual-flanking `a**b` in
+       `xa**b** c` -> `**xa**b** c`), and executes `state.entries =
+       concat(below, &S.pushed_entries)` in **one `O(log K)` `SumTree::concat`
+       with zero rebasing**—while `CrossMate` patches only endpoints whose
+       cross-piece pairing actually changed!
 
 ```rust
 // packages/markdown-core-rs/src/kernel/inline.rs (unified L2 inline cursor & pairing)
 
 impl Kernel<'_> {
-    fn top_bra_floor(&self) -> usize {
-        self.state.bras.last().map_or(0, |bra| bra.delim_floor)
-    }
-
-    /// Pops topmost open bracket and clamps `link_inactive_below <= new_len` so subsequent
-    /// sibling links (`[a [b](c)] [d](e)`) are never falsely deactivated!
-    fn pop_top_bracket(&mut self) -> Option<(StackBra, bool)> {
-        let open = self.state.bras.pop_last()?;
-        let new_len = self.state.bras.count();
-        let is_active = !self.is_link_rule(open.rule) || new_len >= self.state.link_inactive_below;
-        self.state.link_inactive_below = self.state.link_inactive_below.min(new_len);
-        Some((open, is_active))
+    /// Splits `state.entries` at the rightmost `StackEntry::Bra` in `O(log K)`.
+    /// Active for `Link` iff `after_bra` contains no `StackEntry::LinkBarrier`!
+    fn pop_last_bracket(&mut self) -> Option<(SumTree<StackEntry>, StackBra, SumTree<StackEntry>, bool)> {
+        let (before_bra, open, after_bra) = self.state.entries.split_last_bra()?;
+        let is_active = !self.is_link_rule(open.rule) || !after_bra.stats().has_link_barrier;
+        Some((before_bra, open, after_bra, is_active))
     }
 
     pub fn run_inline_host(&mut self, host: Bounds, in_cell: bool, ahead: SpanAhead<'_>) {
@@ -1255,8 +1311,8 @@ impl Kernel<'_> {
         let mut cur = self.text.cursor_in(Bounds::new(start_pos, host.end));
 
         while !cur.at_end() {
-            // Exact `Arc::ptr_eq`-accelerated `SumTree` reconvergence & windowed subtree transfer
-            // (`O(log K)`, zero hashes—handles both `loose-end-paragraph` and `nested-cross-pairs`!).
+            // Exact `Arc::ptr_eq` `SumTree<StackEntry>` reconvergence & rebasing-free subtree
+            // transfer (`O(log K)`, zero hashes, zero absolute floor/watermark rebasing!).
             if let Some(next_pos) = ahead.step_kept_subtree(cur.pos(), host.end, &mut self.state) {
                 cur.advance_to(next_pos);
                 continue;
@@ -1265,32 +1321,40 @@ impl Kernel<'_> {
                 // 1. Opaque atom (`Code(n)`, `Autolink`, `HtmlInline`, `Formula`, `Comment`).
                 InlineStep::Atom { next_pos } => cur.advance_to(next_pos),
 
-                // 2. Delimiter run: pushes/pairs online within `state.delims[top_bra_floor..]` in `O(log K)`.
-                InlineStep::Delimiter { pos, next_pos, token } => {
-                    self.step_delimiter_online(pos, next_pos, token, self.top_bra_floor());
+                // 2. Delimiter run: pairs online strictly above `barrier = max(top_bra, top_deferred)`;
+                //    defers (`is_deferred: true`) iff closer reaches `barrier` with compatible openers
+                //    at/below `barrier` (`_a [*b_ c*`, `*x [a*b* c]`, and `**x [*a**b* c*` exactness!).
+                InlineStep::Delimiter { piece_owner, local_ord, next_pos, token } => {
+                    self.step_delimiter_with_barrier(piece_owner, local_ord, token);
                     cur.advance_to(next_pos);
                 }
 
-                // 3. Bracket opener (`[`, `![`, `[^`, `^[`, `[@`): push shift-invariant `(piece_owner, local_ord)`.
+                // 3. Bracket opener (`[`, `![`, `[^`, `^[`, `[@`): coordinate-free `StackEntry::Bra`.
                 InlineStep::BracketStart { piece_owner, local_ord, next_pos, rule, token } => {
-                    let delim_floor = self.state.delims.count();
-                    self.state.bras.push(StackBra { piece_owner, local_ord, rule, token, delim_floor });
+                    self.state.entries.push(StackEntry::Bra(StackBra {
+                        piece_owner,
+                        local_ord,
+                        rule,
+                        token,
+                    }));
                     cur.advance_to(next_pos);
                 }
 
-                // 4. Bracket closer `]`: pop & clamp `link_inactive_below`, probe `](` / `]{` in-place.
+                // 4. Bracket closer `]`: split at rightmost `Bra`, probe `](` / `]{` in-place.
                 InlineStep::BracketClose { close_pos, close_end, close_tok } => {
-                    let Some((open, is_active)) = self.pop_top_bracket() else {
+                    let Some((mut before_bra, open, after_bra, is_active)) = self.pop_last_bracket() else {
                         cur.advance_to(close_end);
                         continue;
                     };
                     if is_active {
                         match self.call_bracket_pair(&open, close_pos, close_end, close_tok, ahead) {
                             PairVerdict::Paired { state, suffix_end, .. } => {
-                                self.pair_delimiters_from(open.delim_floor, true);
-                                if self.is_link_rule(state.rule) {
-                                    self.state.link_inactive_below = self.state.bras.count();
+                                // Confirmed bracket boundary: pair & drain `after_bra` left-to-right!
+                                self.settle_delimiters_in(after_bra);
+                                if self.is_link_rule(state.rule) && before_bra.stats().bra_count > 0 {
+                                    before_bra.push(StackEntry::LinkBarrier);
                                 }
+                                self.state.entries = before_bra;
                                 let resume_at = suffix_end.unwrap_or(close_end);
                                 self.emit_paired_bracket(&open, resume_at, state);
                                 cur.advance_to(resume_at);
@@ -1302,17 +1366,16 @@ impl Kernel<'_> {
                             PairVerdict::Pass => {}
                         }
                     }
-                    // Unformed bracket (`*a [b* c]`): `top_bra_floor` dropped, so any pending
-                    // closers above the new floor pair immediately against outer openers!
-                    self.pair_delimiters_from(self.top_bra_floor(), false);
+                    // Unformed bracket: remove `open`, drop `LinkBarrier` if `before_bra` has zero
+                    // remaining `Bra`s (`[a [b](c)] [d](e)`), and settle deferred closers above new `top_bra`!
+                    self.restore_unformed_bracket(before_bra, after_bra);
                     cur.advance_to(close_end);
                 }
             }
         }
-        // 5. Host end: drain remaining unclosed brackets (lowering `top_bra_floor` to `0`)
-        //    and settle any newly touched residual delimiters (`O(log K)`).
-        self.finish_unclosed_brackets();
-        self.pair_delimiters_from(0, true);
+        // 5. Host end: remaining `Bra`s are unclosed (transparent); settles `deferred_close_mask != 0`
+        //    in `O(log K)` per deferred closer (`O(1)` root no-op when `deferred_close_mask == 0`!).
+        self.settle_host_end_delimiters();
     }
 }
 ```
@@ -1637,18 +1700,22 @@ pub enum RichFormatCommand {
    - Property-tests associativity `combine(combine(A, B), C) == combine(A, combine(B, C))`
      and identity laws for every piece summary (`TickRunStats`,
      `RawUnescapedClose`, `AutolinkClose`, `[EscCloseStats; 2]`,
-     `[RawDestStats; 2]`, `SpanFlow`, `RowCells`, `PeerTail`, `CloserMask`) across
-     split multi-byte delimiters (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`,
-     `\|)`, `\` + `>`, and odd/even trailing backslashes).
+     `[RawDestStats; 2]`, `(popped_entries, pushed_entries)` + `SpanFlow`,
+     `RowCells`, `PeerTail`, `CloserMask`) across split multi-byte delimiters
+     (`--|>`, `-|->`, `?|>`, `]]|>`, `%|%`, `$|$`, `\|)`, `\` + `>`, and
+     odd/even trailing backslashes).
    - Forces piece cuts at **every UTF-8 char boundary** (exhaustive 2-cut and
-     3-cut sweeps on adversarial seam fixtures including `[a [b](c)] [d](e)`,
-     `*a [b* c]`, `*a [b* c](/url)`, ``[x](/a`b) *c* d` ``, ``[a `]` b](/url)``,
-     `<https://example.com/a\>`, and `nested-cross-pairs`, plus seeded random
-     `1..=32` B tiny-piece cuts across all `4,199` fixtures and `676` upstream
-     examples), running `Kernel::step_line` + `Kernel::run_inline_host` over
-     `SliceAhead` and asserting **100% AST, `Token`, and `MarkState` invariance**
-     against unsplit single-piece execution and `oracle::baseline_parse` prior to
-     Stage 4.
+     3-cut sweeps on adversarial seam fixtures including `_a [*b_ c*`,
+     `_a [*b_ c*]`, `_a [*b_ c*](/url)`, `*x [a*b* c]`, `*x [a*b* c](/url)`,
+     `**x [*a**b* c*`, `xa**b** c` -> `**xa**b** c`, `[a [b](c)] [d](e)`,
+     `[outer [a [b](c)]](u)`, `*a [b* c]`, `*a [b* c](/url)`,
+     ``[x](/a`b) *c* d` ``, ``[a `]` b](/url)``, `<https://example.com/a\>`, and
+     BOF `*`/`[` insert/delete on `loose-end-paragraph` and
+     `nested-cross-pairs`, plus seeded random `1..=32` B tiny-piece cuts across
+     all `4,199` fixtures and `676` upstream examples), running
+     `Kernel::step_line` + `Kernel::run_inline_host` over `SliceAhead` and
+     asserting **100% AST, `Token`, and `MarkState` invariance** against unsplit
+     single-piece execution and `oracle::baseline_parse` prior to Stage 4.
 3. **Three-Way Differential Oracle, `A2.1` Diff Completeness, & EOF-Closer Fuzz Gate (`tests/edits.rs`, `tests/diffs/mod.rs`, `fuzz/`)**:
    - At every edit step across all seeded fuzzers and dedicated
      `eof_edits_under_unclosed_openers` sequences (appending/deleting bytes
@@ -1668,24 +1735,26 @@ pub enum RichFormatCommand {
      - `duplicate-def-winner-edit` (`N` duplicate `[dup]: /url_i` definitions,
        deleting/inserting/modifying the winner with `0` and `1` dependents);
      - `fenced-info-edit`, `callout-header-edit`, `trailing-anchor-attach`;
-     - `wide-table-body-pipe` (`40,000` cells, including full rows `row_cells == table_cols`);
+     - `wide-table-body-pipe` (`40,000` bounded-width cells, including full rows `row_cells == table_cols`);
      - `long-dest-line`, `long-attr-line`, `long-wide-backtick-code` (`> 64`
        backticks, interior and veiled edits);
      - `loose-end-paragraph` (`10,000`-line paragraph with static unmatched `[`
-       and `*` lines);
+       and `*` lines, including BOF `*` and `[` insertions/deletions);
      - `nested-cross-pairs` (`**a\n` × `K` followed by `b**\n` × `K` and nested
-       cross-line `[a\n` × `K` / `b]\n` × `K`, edited at BOF, midpoint, and EOF);
+       cross-line `[a\n` × `K` / `b]\n` × `K`, including BOF `*` and `[`
+       insertions/deletions plus midpoint and EOF edits);
      - `eof-append-under-unclosed`.
-   - **Genuinely cascading shapes (`|Δpieces| = Θ(K)`)**—specifically
+   - **Genuinely cascading shapes (`|Δpieces| = Θ(K)` or `|Δparts_cell| = Θ(K)`)**—specifically
      `toggle-leading-backtick` (on `` `a` `b` `c` ... ``),
-     `toggle-leading-emphasis`, `wide-table-col-count-change`,
-     `setext-underline-toggle` (on a multi-tile paragraph), and
-     `unclosed-bof-fence-toggle`—assert both:
-     (a) `diff.tiles.len()` equals the exact oracle semantic tile diff (zero
-     over-invalidation), and
-     (b) **normalized instructions per changed piece**
-     `(instructions / diff.tiles.len())` stays within `<= 1.5×` from `N` to
-     `10N`!
+     `toggle-leading-emphasis`, `wide-cell-pipe-split` (inserting/deleting `|`
+     inside a multi-piece cell splitting `*a ... b*` across `K` cell parts),
+     `wide-table-col-count-change`, `setext-underline-toggle` (on a multi-tile
+     paragraph), and `unclosed-bof-fence-toggle`—assert both:
+     (a) `diff.tiles.len()` and `touched_parts` equal the exact oracle semantic
+     tile/part diff (zero over-invalidation and zero missed `check_part` parts),
+     and
+     (b) **normalized instructions per changed piece/part** stays within
+     `<= 1.5×` from `N` to `10N`!
 5. **Rich-Command, Non-Monotonicity, and Extensibility Suite (`markdown-core-lsp/tests/commands.rs`, `tests/element_audit.rs`, `tests/extensibility.rs`)**:
    - Keystroke-by-keystroke typing of all 43 canonical constructs **plus
      non-monotonic sequences** (`**ABC*` -> `**ABC**`, `*(*foo*)*`, remote
