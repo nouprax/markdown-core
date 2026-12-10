@@ -1023,6 +1023,13 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         "![a]{.c}",
         "[outer ![@a]](!u)",
         "[outer ![a]{.c}](!u)",
+        "![^[x]](u)",
+        "[r]: /u\n\n![^[x]][r]",
+        "![^[x]]{.c}",
+        "![^[http://a.b]](u)",
+        "![^[[a](v)]](u)",
+        "[^[[a](v)]](u)",
+        "^[![a](u)]",
     ];
 
     for (idx, md) in cases.iter().enumerate() {

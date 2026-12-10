@@ -190,8 +190,8 @@ fn scan_footnote_call_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'[') && cur.peek_rel(1) == Some(b'^') {
-        // `[^[` (`InlineNotes` inside `[`) leaves `[` as a normal `LINK_START` so `^[` opens the inline note!
-        if probe.has_feature(Feature::InlineNotes) && cur.peek_rel(2) == Some(b'[') {
+        // `[^[` never opens a footnote call, leaving `[` as a normal `LINK_START` so `^[` can open an inline note.
+        if cur.peek_rel(2) == Some(b'[') {
             return InlineOutcome::Miss(Miss::Refused {
                 at: (pos + 3).min(probe.host_bounds.end),
             });
@@ -225,18 +225,21 @@ fn scan_image_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'!') && cur.peek_rel(1) == Some(b'[') {
-        // `![^` when `Footnotes` is enabled leaves `!` as plain text so `[^` opens a footnote call!
-        if probe.has_feature(Feature::Footnotes)
-            && cur.peek_rel(2) == Some(b'^')
-            && !(probe.has_feature(Feature::InlineNotes) && cur.peek_rel(3) == Some(b'['))
-        {
+        // When `Footnotes` is enabled, `![^` never opens an image (including before `^[` inline
+        // notes), leaving `!` as plain text so `[` or `[^` parses after it.
+        if probe.has_feature(Feature::Footnotes) && cur.peek_rel(2) == Some(b'^') {
             return InlineOutcome::Miss(Miss::Refused {
                 at: (pos + 3).min(probe.host_bounds.end),
             });
         }
+        let read_to = if probe.has_feature(Feature::Footnotes) {
+            (pos + 3).min(probe.host_bounds.end)
+        } else {
+            pos + 2
+        };
         return InlineOutcome::Candidate {
             next_pos: pos + 2,
-            read_to: (pos + 3).min(probe.host_bounds.end),
+            read_to,
             token: PairToken {
                 rule: RuleId::IMAGE_START,
                 group: BRA_GROUP_IMAGE,

@@ -351,6 +351,14 @@ fn scheduler_invariants_hold() {
         "![a]{.c}",
         "[outer ![@a]](!u)",
         "[outer ![a]{.c}](!u)",
+        // 15. Image-prefix rejection before `^` (including `^[` inline notes) when `Footnotes` is active
+        "![^[x]](u)",
+        "[r]: /u\n\n![^[x]][r]",
+        "![^[x]]{.c}",
+        "![^[http://a.b]](u)",
+        "![^[[a](v)]](u)",
+        "[^[[a](v)]](u)",
+        "^[![a](u)]",
     ];
 
     for source in cases {
@@ -360,6 +368,28 @@ fn scheduler_invariants_hold() {
         let actual = markdown_core::dump::dump(&out.root, source);
         assert_eq!(actual, expected, "mismatch on invariant source: {source:?}");
     }
+
+    // With `Footnotes` disabled (`CommonMark` profile), `![^a](u)` forms an `Embed` (`Image`).
+    let cm_table = commonmark_phase_table();
+    let cm_out = parse_with_kernel("![^a](u)", &cm_table);
+    let markdown_core::ast::Kind::Document {
+        content: ref cm_blocks,
+        ..
+    } = cm_out.root.kind
+    else {
+        panic!("expected Document");
+    };
+    let markdown_core::ast::Kind::Paragraph {
+        content: ref cm_inlines,
+    } = cm_blocks[0].kind
+    else {
+        panic!("expected Paragraph");
+    };
+    assert_eq!(cm_inlines.len(), 1);
+    assert!(matches!(
+        cm_inlines[0].kind,
+        markdown_core::ast::Kind::Embed { .. }
+    ));
 
     // CommonMark §5.3: a blank line between items of a nested sublist makes
     // only the nested sublist loose; the outer list item directly contains
