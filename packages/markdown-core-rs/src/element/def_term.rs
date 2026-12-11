@@ -63,7 +63,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     // Lookahead 1 or 2 lines (allowing at most 1 blank line) under the exact same active containers
-    // via the unified `PhaseTable` container continuation callback入口.
+    // via the unified `PhaseTable` container continuation callback entry point.
     let doc_len = probe.store.len_bytes();
     let mut pos = probe.line_bounds.end;
     let mut blanks = 0usize;

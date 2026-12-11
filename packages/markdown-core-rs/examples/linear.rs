@@ -74,6 +74,10 @@ const SHAPES: &[Shape] = &[
     ("shortcut-references", 2_000, |n| {
         format!("[a]: /u\n\n{}", "[a] ".repeat(n))
     }),
+    ("titled-definitions", 1_000, |n| {
+        "[a]: u \"t\" {.c}\n".repeat(n)
+    }),
+    ("quoted-inline-lines", 1_000, |n| "> `x` [a](u)\n".repeat(n)),
 ];
 
 /// What is counted: `source` parsed and dropped.

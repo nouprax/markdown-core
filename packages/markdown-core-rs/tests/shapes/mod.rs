@@ -835,6 +835,25 @@ pub const NEXT_CASES: &[Case] = &[
         let at = doc.len();
         (doc, Edit::insert(at, "z"))
     }),
+    ("titled-reference-defs", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 42 + 32);
+        for idx in 0..n {
+            doc.push_str(&format!("[k{idx:05}]: /url \"title {idx:05}\" {{.cls}}\n"));
+        }
+        doc.push_str("Tail prose line.\n");
+        let needle = format!("title {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle title") + 6;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("quoted-inline-paragraph", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32);
+        for idx in 0..n {
+            doc.push_str(&format!("> `c{idx:05}` [a{idx:05}](u)\n"));
+        }
+        let needle = format!("`c{:05}`", n / 2);
+        let pos = doc.find(&needle).expect("expected middle quoted code") + 2;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
 ];
 
 /// Genuinely cascading adversarial shapes (`|delta_pieces| = Theta(K)`), gated on

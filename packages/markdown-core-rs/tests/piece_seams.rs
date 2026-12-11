@@ -595,6 +595,10 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "[^k][\n\n[^k]: /u\n",
         "> `a\n> b` [c\n> d](u)",
         "> - `a\n>   b` *c\n>   d*",
+        "[a]: u \"t\n\n\"",
+        "[a]: u \"t\\\"\n\n\"",
+        "[a]: u {k=\"v\n\n\"}",
+        "> [a]: u \"t\n> \n> \"",
     ];
 
     for &md in cases {
@@ -1332,6 +1336,52 @@ fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
     for (case_name, doc, step) in [
         ("quoted-multiline-4k", doc_quoted.as_str(), 127usize),
         ("nested-hole-straddle-1k", doc_nested.as_str(), 97usize),
+    ] {
+        let session = Session::open(doc, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
+
+        let unsplit = parse_with_kernel(doc, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        assert_eq!(
+            unsplit_dump, session_dump,
+            "{case_name}: unsplit AST vs Session::open"
+        );
+        assert_eq!(
+            kernel_delims(&unsplit),
+            session_delims(&snap),
+            "{case_name}: unsplit delimiter tokens vs Session::open"
+        );
+
+        let cuts = step_cuts_of(doc, step);
+        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+    }
+}
+
+#[test]
+fn consecutive_reference_defs_with_titles_and_attrs_scale() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+
+    // Adversarial consecutive `Phase::ContentDef` runs followed by trailing prose:
+    // 1. 3,000 top-level definitions with titles and attributes (`[k]: u "t" {.c}`).
+    // 2. 3,000 container-quoted definitions with titles, attributes, and 3,000 prefix holes.
+    let mut doc_defs = String::new();
+    let mut doc_quoted_defs = String::new();
+    for idx in 0..3_000usize {
+        doc_defs.push_str(&format!("[k{idx}]: /u{idx} \"t{idx}\" {{.c{idx}}}\n"));
+        doc_quoted_defs.push_str(&format!("> [k{idx}]: /u{idx} \"t{idx}\" {{.c{idx}}}\n"));
+    }
+    doc_defs.push_str("tail [k0] [k2999]\n");
+    doc_quoted_defs.push_str("> tail [k0] [k2999]\n");
+
+    for (case_name, doc, step) in [
+        ("consecutive-ref-defs-3k", doc_defs.as_str(), 197usize),
+        (
+            "quoted-consecutive-ref-defs-3k",
+            doc_quoted_defs.as_str(),
+            197usize,
+        ),
     ] {
         let session = Session::open(doc, core_profile.clone()).expect("core session");
         let snap = session.snapshot();

@@ -1853,11 +1853,15 @@ impl<'a> Kernel<'a> {
         if def_specs.is_empty() || self.prose_lines.is_empty() {
             return;
         }
-        while let Some(first_line) = self.prose_lines.first().copied() {
-            let prose_end = self
-                .prose_lines
-                .last()
-                .map_or(first_line.end, |last| last.end);
+        let prose_end = self.prose_lines[self.prose_lines.len() - 1].end;
+        let held_holes = core::mem::take(&mut self.prose_holes);
+        let all_holes = held_holes.as_slice();
+        let mut line_idx = 0usize;
+        let mut hole_idx = 0usize;
+        let mut hole_floor = 0usize;
+        let mut settled_count = 0usize;
+
+        while let Some(first_line) = self.prose_lines.get(line_idx).copied() {
             let span = Bounds::new(first_line.start, prose_end);
             let cur = self.text.cursor_in(span);
             let Some(byte) = cur.peek() else {
@@ -1865,6 +1869,7 @@ impl<'a> Kernel<'a> {
             };
             let (indent_cols, _) = scan_indent(cur, 1);
             let mut matched_end: Option<(usize, ElemState, ClaimSink)> = None;
+            let active_holes = all_holes.subslice(hole_idx);
 
             for spec in def_specs {
                 if !spec.starts.has(byte) {
@@ -1894,7 +1899,7 @@ impl<'a> Kernel<'a> {
                         uncontinued_container: None,
                         containers: &self.stack[..depth.min(self.stack.len())],
                         lazy_containers: &self.stack[..depth.min(self.stack.len())],
-                        holes: self.prose_holes.as_slice(),
+                        holes: active_holes,
                         prose_lines: &[],
                         prose_holes: HoleSlice::NONE,
                         sink: &mut self.sink,
@@ -1917,26 +1922,24 @@ impl<'a> Kernel<'a> {
             let Some((def_end, mut def_state, mut claimed)) = matched_end else {
                 break;
             };
+            settled_count += 1;
             let close_pos = strip_line_break_end(self.text, Bounds::new(first_line.start, def_end));
-            let (def_holes, rest_holes) = self.prose_holes.split_at(close_pos);
-            self.prose_holes = rest_holes;
+            let def_holes = take_holes_before(all_holes, &mut hole_idx, &mut hole_floor, close_pos);
 
-            while let Some(front) = self.prose_lines.first() {
+            while let Some(&front) = self.prose_lines.get(line_idx) {
                 if front.end <= def_end {
-                    self.prose_lines.remove(0);
+                    line_idx += 1;
                 } else if front.start < def_end {
-                    self.prose_lines[0].start = def_end;
+                    self.prose_lines[line_idx].start = def_end;
                     break;
                 } else {
                     break;
                 }
             }
-            let rem_tail_holes = if let Some(next_front) = self.prose_lines.first() {
-                let (before_next, after_next) = self.prose_holes.split_at(next_front.start);
-                self.prose_holes = after_next;
-                before_next
+            let rem_tail_holes = if let Some(&next_front) = self.prose_lines.get(line_idx) {
+                take_holes_before(all_holes, &mut hole_idx, &mut hole_floor, next_front.start)
             } else {
-                core::mem::take(&mut self.prose_holes)
+                take_holes_before(all_holes, &mut hole_idx, &mut hole_floor, usize::MAX)
             };
 
             if first_line.start < self.piece_bounds.start {
@@ -1976,18 +1979,29 @@ impl<'a> Kernel<'a> {
             }
         }
 
+        if settled_count == 0 {
+            self.prose_holes = held_holes;
+            return;
+        }
+        if line_idx > 0 {
+            self.prose_lines.drain(..line_idx);
+        }
         if self.prose_lines.is_empty() {
             self.prose_holes.clear();
             self.active_leaf = None;
-        } else if let Some(leaf) = self.active_leaf.as_mut() {
-            leaf.start = self.prose_lines[0].start;
-            leaf.from_prior_piece = leaf.start < self.piece_bounds.start;
-            let leaf_state = leaf.state;
-            self.ensure_depth_slots(depth);
-            self.peer_at_depth[depth] = Some(PeerSlot {
-                state: leaf_state,
-                handle: None,
-            });
+        } else {
+            self.prose_holes =
+                take_holes_before(all_holes, &mut hole_idx, &mut hole_floor, usize::MAX);
+            if let Some(leaf) = self.active_leaf.as_mut() {
+                leaf.start = self.prose_lines[0].start;
+                leaf.from_prior_piece = leaf.start < self.piece_bounds.start;
+                let leaf_state = leaf.state;
+                self.ensure_depth_slots(depth);
+                self.peer_at_depth[depth] = Some(PeerSlot {
+                    state: leaf_state,
+                    handle: None,
+                });
+            }
         }
     }
 
@@ -2848,6 +2862,35 @@ fn strip_line_break_end(store: &TextStore, bounds: Bounds) -> usize {
         end -= 1;
     }
     end
+}
+
+fn take_holes_before(
+    all_holes: HoleSlice<'_>,
+    hole_idx: &mut usize,
+    hole_floor: &mut usize,
+    cut_at: usize,
+) -> HoleList {
+    let spans = all_holes.spans();
+    let mut taken = HoleList::new();
+    while *hole_idx < spans.len() {
+        let raw = spans[*hole_idx].bounds;
+        let s = raw.start.max(*hole_floor);
+        if s >= raw.end {
+            *hole_idx += 1;
+            continue;
+        }
+        if raw.end <= cut_at {
+            taken.push_merged(Bounds::new(s, raw.end));
+            *hole_idx += 1;
+        } else {
+            if s < cut_at {
+                taken.push_merged(Bounds::new(s, cut_at));
+                *hole_floor = cut_at;
+            }
+            break;
+        }
+    }
+    taken
 }
 
 fn holes_in_piece(holes: HoleSlice<'_>, b_lo: usize, b_hi: usize) -> HoleList {

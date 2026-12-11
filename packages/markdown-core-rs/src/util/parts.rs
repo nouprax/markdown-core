@@ -490,6 +490,9 @@ pub fn scan_attributes_cur(
                             while matches!(q_cur.peek(), Some(b' ' | b'\t')) {
                                 q_cur.step(1);
                             }
+                            if matches!(q_cur.peek(), Some(b'\n' | b'\r')) {
+                                break;
+                            }
                             part_start = q_cur.pos();
                         } else {
                             q_cur.step(1);

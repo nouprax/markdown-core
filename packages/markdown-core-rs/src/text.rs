@@ -1851,6 +1851,11 @@ impl<'a> HoleSlice<'a> {
         self.0
     }
 
+    #[must_use]
+    pub fn subslice(self, from: usize) -> Self {
+        Self(&self.0[from.min(self.0.len())..])
+    }
+
     pub fn get(self, index: usize) -> Option<Bounds> {
         self.0.get(index).map(|s| s.bounds)
     }

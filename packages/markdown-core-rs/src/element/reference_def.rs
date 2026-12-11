@@ -11,9 +11,8 @@ use crate::kernel::probe::{
 use crate::text::{RopeCursor, TextStore};
 use crate::util::classes::normalize_label;
 use crate::util::parts::{
-    is_blank_range, scan_attributes_cur, scan_destination_cur, scan_link_label_cur,
-    scan_str_delims_cur, scan_title_cur, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs,
-    ParsedAttrs,
+    scan_attributes_cur, scan_destination_cur, scan_link_label_cur, scan_str_delims_cur,
+    scan_title_cur, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, ParsedAttrs,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -91,39 +90,6 @@ fn at_line_end_or_limit(store: &TextStore, pos: usize, limit: usize) -> Option<u
     }
 }
 
-fn bound_until_blank_line(
-    store: &TextStore,
-    start: usize,
-    limit: usize,
-    holes: crate::text::HoleSlice<'_>,
-) -> usize {
-    let mut pos = start;
-    while pos < limit {
-        let next_eol = store.next_line_end(pos).min(limit);
-        let content_start = {
-            let idx = holes.partition_end_le(pos);
-            let mut p = pos;
-            for slot in &holes.spans()[idx..] {
-                let h = slot.bounds;
-                if h.start <= p && p < h.end {
-                    p = h.end.min(next_eol);
-                } else {
-                    break;
-                }
-            }
-            p
-        };
-        if pos > start && is_blank_range(store, content_start, next_eol) {
-            return pos;
-        }
-        if next_eol <= pos {
-            break;
-        }
-        pos = next_eol;
-    }
-    limit
-}
-
 fn scan_reference_def(
     store: &TextStore,
     bounds: Bounds,
@@ -177,10 +143,7 @@ fn scan_reference_def(
             Some(b'"' | b'\'' | b'(')
         )
     {
-        let title_limit = bound_until_blank_line(store, after_dest_ws, limit, holes);
-        if let Ok((title_val, abs_end)) =
-            scan_title_cur(&base_cur, after_dest_ws, title_limit, false)
-        {
+        if let Ok((title_val, abs_end)) = scan_title_cur(&base_cur, after_dest_ws, limit, false) {
             max_read = max_read.max(abs_end);
             let direct_eol = at_line_end_or_limit(store, abs_end, limit);
             chosen_title = Some((title_val, Bounds::new(after_dest_ws, abs_end)));
@@ -201,9 +164,7 @@ fn scan_reference_def(
         if (saw_ws_for_attr || chosen_title.is_some() || dest_was_bracketed)
             && base_cur.with_bounds(Bounds::new(attr_ws_pos, limit)).peek() == Some(b'{')
         {
-            let attr_limit = bound_until_blank_line(store, attr_ws_pos, limit, holes);
-            if let Ok(parsed_attr) = scan_attributes_cur(&base_cur, attr_ws_pos, attr_limit, false)
-            {
+            if let Ok(parsed_attr) = scan_attributes_cur(&base_cur, attr_ws_pos, limit, false) {
                 let abs_attr_end = parsed_attr.end_pos;
                 max_read = max_read.max(abs_attr_end);
                 if let Some(next_line) = at_line_end_or_limit(store, abs_attr_end, limit) {
