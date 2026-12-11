@@ -599,6 +599,14 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "[a]: u \"t\\\"\n\n\"",
         "[a]: u {k=\"v\n\n\"}",
         "> [a]: u \"t\n> \n> \"",
+        "[@a  \nb]",
+        "[see @a  \nb]",
+        "[  \nsee @a  \n]",
+        "[@a\\\nb]",
+        "[\\\nsee @a\\\n]",
+        "[@a\\  \n]",
+        "[\\  \n@a]",
+        "[@a foo\\  \n]",
     ];
 
     for &md in cases {

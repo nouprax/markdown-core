@@ -699,41 +699,61 @@ fn extract_key_from_child(child: &mut BuiltChild) -> Option<(String, Mode, Bound
     Some((key.clone(), resolved_mode, first.span))
 }
 
+#[inline]
+const fn is_unescaped_part_ws(byte: u8, after_slash: bool) -> bool {
+    byte == b'\t' || (byte == b' ' && !after_slash)
+}
+
+fn is_trim_part_item(item: &CiteItem) -> bool {
+    match item {
+        CiteItem::Leaf(l) => {
+            l.tag == RecTag::PREFIX
+                || l.tag == RecTag::SPACE
+                || l.tag
+                    .as_delimiter()
+                    .is_some_and(|(_, st)| st == MarkState::Paired)
+        }
+        CiteItem::Child(c) => {
+            matches!(c.inline_action, Some(InlineNodeAction::SpaceHardBreak(_)))
+        }
+    }
+}
+
+fn prev_lit_slash_end(store: &TextStore, items: &[CiteItem], idx: usize) -> Option<usize> {
+    let prev_idx = idx.checked_sub(1)?;
+    match &items[prev_idx] {
+        CiteItem::Leaf(pl)
+            if pl.text.is_none()
+                && pl.bounds.start < pl.bounds.end
+                && store.byte_at(pl.bounds.end - 1) == Some(b'\\') =>
+        {
+            Some(pl.bounds.end)
+        }
+        _ => None,
+    }
+}
+
 fn trim_part_items(
     store: &TextStore,
     holes: crate::text::HoleSlice<'_>,
     mut part: Vec<CiteItem>,
 ) -> (Vec<CiteItem>, Option<Bounds>) {
-    // Trim leading spaces, tabs, and line-ending `SPACE` leaves.
+    // Trim leading boundary whitespace (`PREFIX`, `SPACE`, paired marks, `SpaceHardBreak`,
+    // and unescaped `' '`/`'\t'`), while preserving explicit `EscapeHardBreak`.
     let mut start_idx = 0usize;
     while start_idx < part.len() {
-        let prev_end_slash = if start_idx > 0 {
-            match &part[start_idx - 1] {
-                CiteItem::Leaf(pl) if store.byte_at(pl.bounds.start) == Some(b'\\') => {
-                    Some(pl.bounds.end)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        if is_trim_part_item(&part[start_idx]) {
+            start_idx += 1;
+            continue;
+        }
+        let prev_end_slash = prev_lit_slash_end(store, &part, start_idx);
         match &mut part[start_idx] {
-            CiteItem::Leaf(l) if l.tag == RecTag::PREFIX || l.tag == RecTag::SPACE => {
-                start_idx += 1;
-            }
-            CiteItem::Leaf(l)
-                if l.tag
-                    .as_delimiter()
-                    .is_some_and(|(_, st)| st == MarkState::Paired) =>
-            {
-                start_idx += 1;
-            }
             CiteItem::Leaf(l) if l.text.is_none() => {
                 let prev_lit_slash = prev_end_slash == Some(l.bounds.start);
                 let mut cur = store.cursor_in_with_holes(l.bounds, holes);
                 let mut first_at = true;
                 while let Some(b) = cur.peek() {
-                    if b == b'\t' || (b == b' ' && !(first_at && prev_lit_slash)) {
+                    if is_unescaped_part_ws(b, first_at && prev_lit_slash) {
                         cur.step(1);
                         first_at = false;
                     } else {
@@ -755,7 +775,8 @@ fn trim_part_items(
         part.drain(0..start_idx);
     }
 
-    // Trim trailing spaces, tabs, and soft line-ending `SPACE` leaves (preserving `HardBreakEscape`'s line ending!).
+    // Trim trailing boundary whitespace under the exact same `is_trim_part_item` +
+    // `is_unescaped_part_ws` rule, keeping `EscapeHardBreak` (and any Pandoc `\ ` space).
     while !part.is_empty() {
         let len = part.len();
         let keep_for_hard_escape = len >= 2
@@ -764,32 +785,29 @@ fn trim_part_items(
         if keep_for_hard_escape {
             break;
         }
-        let prev_end_slash = if len >= 2 {
-            match &part[len - 2] {
-                CiteItem::Leaf(pl) if store.byte_at(pl.bounds.start) == Some(b'\\') => {
-                    Some(pl.bounds.end)
-                }
-                _ => None,
+        let prev_end_slash = prev_lit_slash_end(store, &part, len - 1);
+        if let CiteItem::Child(c) = &part[len - 1] {
+            if matches!(c.inline_action, Some(InlineNodeAction::SpaceHardBreak(_)))
+                && prev_end_slash == Some(c.raw_bounds.start)
+                && c.raw_bounds.start < c.raw_bounds.end
+                && store.byte_at(c.raw_bounds.start) == Some(b' ')
+            {
+                let s = c.raw_bounds.start;
+                part[len - 1] = CiteItem::Leaf(WalkLeaf {
+                    bounds: Bounds::new(s, s + 1),
+                    tag: RecTag::CONTENT,
+                    flag: 0,
+                    rule_or_depth: 0,
+                    text: None,
+                });
+                break;
             }
-        } else {
-            None
-        };
+        }
+        if is_trim_part_item(&part[len - 1]) {
+            part.pop();
+            continue;
+        }
         match &mut part[len - 1] {
-            CiteItem::Leaf(l) if l.tag == RecTag::PREFIX || l.tag == RecTag::SPACE => {
-                part.pop();
-            }
-            CiteItem::Leaf(l)
-                if l.tag
-                    .as_delimiter()
-                    .is_some_and(|(_, st)| st == MarkState::Paired) =>
-            {
-                part.pop();
-            }
-            CiteItem::Child(c)
-                if matches!(c.inline_action, Some(InlineNodeAction::SpaceHardBreak(_))) =>
-            {
-                part.pop();
-            }
             CiteItem::Leaf(l) if l.text.is_none() => {
                 let prev_lit_slash = prev_end_slash == Some(l.bounds.start);
                 let mut cur = store.cursor_in_with_holes(l.bounds, holes);
@@ -798,8 +816,7 @@ fn trim_part_items(
                 while let Some(b) = cur.peek() {
                     cur.step(1);
                     let after = cur.pos();
-                    let is_ws = b == b'\t' || (b == b' ' && prev_b != Some(b'\\'));
-                    if !is_ws {
+                    if !is_unescaped_part_ws(b, prev_b == Some(b'\\')) {
                         last_non_ws_end = Some(after);
                     }
                     prev_b = Some(b);
