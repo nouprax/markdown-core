@@ -578,6 +578,13 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "<a\n]",
         "[](<x\\>\n",
         "[](i\n(\\)",
+        ":x[a  \n]",
+        ":x[a\\\n]",
+        "::x[a  \n]",
+        ":::x[a  \n]\n:::",
+        "[a  \n](u)",
+        "![a  \n](u)",
+        "^[a  \n]",
     ];
 
     for &md in cases {
@@ -1259,5 +1266,44 @@ fn wide_intra_line_block_and_inline_seams_match() {
             );
             assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, shape_name);
         }
+    }
+}
+
+#[test]
+fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+
+    // Adversarial O(P * S) shapes with piece cuts at every char boundary:
+    // 1. 8,000 cross-piece paragraphs across 24,000 single-char pieces.
+    // 2. 2,000 cross-piece leaf directive labels containing trailing-space hard breaks.
+    // 3. A short paragraph settled after a 4,096-piece blank line (`end_idx` far past `exit_at`).
+    let doc_para = "a\n\n".repeat(8_000);
+    let doc_mid = "::d[a  \n]\n\n".repeat(2_000);
+    let doc_wide_blank = format!("a\n{}\nb\n", " ".repeat(4_096));
+
+    for (case_name, doc) in [
+        ("cross-piece-prose-8k", doc_para.as_str()),
+        ("cross-piece-mid-host-2k", doc_mid.as_str()),
+        ("distant-settlement-blank-4k", doc_wide_blank.as_str()),
+    ] {
+        let session = Session::open(doc, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
+
+        let unsplit = parse_with_kernel(doc, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        assert_eq!(
+            unsplit_dump, session_dump,
+            "{case_name}: unsplit AST vs Session::open"
+        );
+        assert_eq!(
+            kernel_delims(&unsplit),
+            session_delims(&snap),
+            "{case_name}: unsplit delimiter tokens vs Session::open"
+        );
+
+        let cuts = char_cuts_of(doc);
+        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
     }
 }

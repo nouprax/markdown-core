@@ -810,10 +810,12 @@ pub fn run_inline_host(
 }
 
 fn clamp_cuts_to_host(cuts: &[usize], host: Bounds) -> Vec<usize> {
-    let mut out = Vec::with_capacity(cuts.len() + 2);
+    let lo = cuts.partition_point(|&c| c <= host.start);
+    let hi = lo + cuts[lo..].partition_point(|&c| c < host.end);
+    let mut out = Vec::with_capacity(hi.saturating_sub(lo) + 2);
     out.push(host.start);
-    for &c in cuts {
-        if c > host.start && c < host.end && out.last() != Some(&c) {
+    for &c in &cuts[lo..hi] {
+        if out.last() != Some(&c) {
             out.push(c);
         }
     }
@@ -1339,80 +1341,78 @@ fn lex_inline_pass_core(
                 }
                 let end = end_cur.pos().min(ctx.host.end);
                 let mut space_bounds: Option<(Bounds, RuleId)> = None;
-                if end < ctx.host.end {
-                    if let Some(hb_rule) = ctx.table.tail_space_break_rule() {
-                        let mut space_count = 0usize;
-                        let mut total_ws = 0usize;
-                        let mut saw_tab = false;
-                        let mut check_idx = items.len();
-                        let mut expect_end = pos;
-                        while check_idx > 0 {
-                            if let LexItem::PlainText { bounds, .. } = items[check_idx - 1] {
-                                if bounds.end == expect_end {
-                                    let mut scan_at = bounds.end;
-                                    while scan_at > bounds.start {
-                                        match ctx.text.byte_at(scan_at - 1) {
-                                            Some(b' ') => {
-                                                if !saw_tab {
-                                                    space_count += 1;
-                                                }
-                                                total_ws += 1;
-                                                scan_at -= 1;
+                if let Some(hb_rule) = ctx.table.tail_space_break_rule() {
+                    let mut space_count = 0usize;
+                    let mut total_ws = 0usize;
+                    let mut saw_tab = false;
+                    let mut check_idx = items.len();
+                    let mut expect_end = pos;
+                    while check_idx > 0 {
+                        if let LexItem::PlainText { bounds, .. } = items[check_idx - 1] {
+                            if bounds.end == expect_end {
+                                let mut scan_at = bounds.end;
+                                while scan_at > bounds.start {
+                                    match ctx.text.byte_at(scan_at - 1) {
+                                        Some(b' ') => {
+                                            if !saw_tab {
+                                                space_count += 1;
                                             }
-                                            Some(b'\t') => {
-                                                saw_tab = true;
-                                                total_ws += 1;
-                                                scan_at -= 1;
-                                            }
-                                            _ => break,
+                                            total_ws += 1;
+                                            scan_at -= 1;
                                         }
-                                    }
-                                    if scan_at == bounds.start {
-                                        expect_end = bounds.start;
-                                        check_idx -= 1;
-                                        continue;
+                                        Some(b'\t') => {
+                                            saw_tab = true;
+                                            total_ws += 1;
+                                            scan_at -= 1;
+                                        }
+                                        _ => break,
                                     }
                                 }
-                            }
-                            break;
-                        }
-                        if space_count >= 2 {
-                            let trim_to = pos - total_ws;
-                            while items.last().is_some_and(|it| {
-                                matches!(it, LexItem::PlainText { bounds, .. } if bounds.start >= trim_to)
-                            }) {
-                                items.pop();
-                            }
-                            let prev_ends_at_last_start =
-                                if let Some(LexItem::PlainText { bounds, .. }) = items.last() {
-                                    items.len() >= 2
-                                        && is_plain_or_literal_ending_at(
-                                            &items[items.len() - 2],
-                                            bounds.start,
-                                        )
-                                        && cur
-                                            .prev_pos_before(ctx.host.start, bounds.start)
-                                            .is_some_and(|(_, b)| b == b'\\')
-                                } else {
-                                    false
-                                };
-                            if let Some(LexItem::PlainText {
-                                bounds,
-                                has_word_space,
-                            }) = items.last_mut()
-                            {
-                                if bounds.end > trim_to {
-                                    bounds.end = trim_to;
-                                    *has_word_space = plain_range_has_word_space(
-                                        ctx.text,
-                                        ctx.holes,
-                                        *bounds,
-                                        prev_ends_at_last_start,
-                                    );
+                                if scan_at == bounds.start {
+                                    expect_end = bounds.start;
+                                    check_idx -= 1;
+                                    continue;
                                 }
                             }
-                            space_bounds = Some((Bounds::new(trim_to, pos), hb_rule));
                         }
+                        break;
+                    }
+                    if space_count >= 2 {
+                        let trim_to = pos - total_ws;
+                        while items.last().is_some_and(|it| {
+                            matches!(it, LexItem::PlainText { bounds, .. } if bounds.start >= trim_to)
+                        }) {
+                            items.pop();
+                        }
+                        let prev_ends_at_last_start =
+                            if let Some(LexItem::PlainText { bounds, .. }) = items.last() {
+                                items.len() >= 2
+                                    && is_plain_or_literal_ending_at(
+                                        &items[items.len() - 2],
+                                        bounds.start,
+                                    )
+                                    && cur
+                                        .prev_pos_before(ctx.host.start, bounds.start)
+                                        .is_some_and(|(_, b)| b == b'\\')
+                            } else {
+                                false
+                            };
+                        if let Some(LexItem::PlainText {
+                            bounds,
+                            has_word_space,
+                        }) = items.last_mut()
+                        {
+                            if bounds.end > trim_to {
+                                bounds.end = trim_to;
+                                *has_word_space = plain_range_has_word_space(
+                                    ctx.text,
+                                    ctx.holes,
+                                    *bounds,
+                                    prev_ends_at_last_start,
+                                );
+                            }
+                        }
+                        space_bounds = Some((Bounds::new(trim_to, pos), hb_rule));
                     }
                 }
                 items.push(LexItem::LineBreak {

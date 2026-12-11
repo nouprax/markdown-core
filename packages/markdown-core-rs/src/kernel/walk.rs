@@ -114,11 +114,26 @@ pub fn parse_pieces_with_kernel(
             def_lookup,
             (ahead, Some(&clean_cuts)),
         );
-        for (piece_idx, (_, p_bounds, kernel)) in kernels.iter_mut().enumerate() {
-            if p_bounds.start > sp.exit_at && piece_idx > *end_idx {
+        let first_idx = clean_cuts[1..]
+            .partition_point(|&hi| hi <= sp.enter_at)
+            .min(piece_count);
+        let mut saw_end = false;
+        for (rel_idx, (_, p_bounds, kernel)) in kernels[first_idx..].iter_mut().enumerate() {
+            let piece_idx = first_idx + rel_idx;
+            if p_bounds.start > sp.exit_at {
                 break;
             }
+            if piece_idx == *end_idx {
+                saw_end = true;
+            }
             kernel.emit_settled_prose_slice(sp, inline_out.as_ref(), piece_idx.cmp(end_idx));
+        }
+        if !saw_end {
+            kernels[*end_idx].2.emit_settled_prose_slice(
+                sp,
+                inline_out.as_ref(),
+                core::cmp::Ordering::Equal,
+            );
         }
     }
 
@@ -134,7 +149,9 @@ pub fn parse_pieces_with_kernel(
             if let Some(slot) = kernel.mid_host_slot(mh.id) {
                 kernel.emit_mid_host_slice(mh, &inline_out, slot, abs_idx == *start_idx);
             }
-            if p_bounds.end >= mh.span.bounds.end && mh.span.bounds.end > mh.span.bounds.start {
+            if (mh.span.bounds.end > mh.span.bounds.start && p_bounds.end >= mh.span.bounds.end)
+                || p_bounds.end > mh.span.bounds.end
+            {
                 break;
             }
         }
