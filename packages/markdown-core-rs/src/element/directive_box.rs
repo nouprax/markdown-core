@@ -10,7 +10,7 @@ use crate::kernel::probe::{
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    is_blank_range, scan_attributes, scan_directive_label, scan_directive_name, scan_indent_at,
+    is_blank_range, scan_attributes, scan_directive_label_cur, scan_directive_name, scan_indent_at,
     strip_line_end, LinePos,
 };
 
@@ -63,7 +63,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
 
     let mut label_pair: Option<(Bounds, Bounds)> = None;
     if probe.store.byte_at(pos) == Some(b'[') {
-        match scan_directive_label(probe.store, pos, line_no_eol, true) {
+        let lbl_cur = probe.store.cursor_in(Bounds::new(pos, line_no_eol));
+        match scan_directive_label_cur(&lbl_cur, pos, line_no_eol, true) {
             Ok(pair) => {
                 pos = pair.0.end;
                 label_pair = Some(pair);
@@ -136,7 +137,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::DIRECTIVE_LABEL,
         );
         if inner.start < inner.end {
-            probe.emit_host(inner, 1, false);
+            probe.emit_host(inner, 1, None);
         }
         probe.emit_delimiter(
             Bounds::new(inner.end, outer.end),
@@ -268,8 +269,8 @@ fn lower_block(
     }
 
     let closed = (state.flag & 1) != 0;
-    let seq = view.assemble_blocks(&mut body_children, raw_bounds.end.min(doc_len), None);
-    let content = seq.content;
+    let mut seq = view.assemble_blocks(&mut body_children, raw_bounds.end.min(doc_len), None);
+    let content = core::mem::take(&mut seq.content);
     let end_pos = if closed {
         raw_bounds.end
     } else {
@@ -287,7 +288,14 @@ fn lower_block(
         Bounds::new(lead_start, end_pos.max(lead_start)),
     );
     attach_attrs_to_node(&mut node, block_anc, block_attrs);
-    BuiltChild::block_node(RuleId::DIRECTIVE_CONTAINER, state, raw_bounds, node)
+    BuiltChild::from_block_seq(
+        RuleId::DIRECTIVE_CONTAINER,
+        state,
+        raw_bounds,
+        node,
+        &seq,
+        !closed,
+    )
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {

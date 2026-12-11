@@ -8,13 +8,13 @@ use crate::kernel::pair::{
     GROUP_UNDERSCORE,
 };
 use crate::kernel::probe::{
-    ByteMask, CommandHooks, ElemRole, ElementSpec, EmailMode, InlineHooks, InlineOutcome,
-    InlineProbe, LowerView, PairCheck, PairToken, PairVerdict, SemanticHooks,
+    ByteMask, CommandHooks, ElemRole, ElementSpec, InlineHooks, InlineOutcome, InlineProbe,
+    LowerView, PairCheck, PairToken, PairVerdict, PostTextMode, SemanticHooks,
 };
 use crate::util::classes::{classes, PUNCTUATION, SYMBOL, WHITESPACE};
 
-const fn attention_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::Transparent
+const fn attention_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::Transparent
 }
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -28,7 +28,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
-        email_mode: attention_email_mode,
+        post_text_mode: attention_post_text_mode,
         ..InlineHooks::simple(scan, Some(pair))
     }),
     semantic: SemanticHooks {

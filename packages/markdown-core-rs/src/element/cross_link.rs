@@ -6,7 +6,7 @@ use crate::kernel::probe::{
     attach_attrs_to_node, BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks,
     InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks, SlotSpec,
 };
-use crate::util::parts::{extract_label_dimensions, unpipe_cell, PipeMode};
+use crate::util::parts::{extract_label_dimensions, PipeMode};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::CROSS_LINK,
@@ -133,7 +133,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             b'\\' => {
                 let sep_len = if cur.peek_rel(1) == Some(b'|') {
                     Some(2)
-                } else if probe.in_table_cell
+                } else if probe.host_delim == Some(b'|')
                     && cur.peek_rel(1) == Some(b'\\')
                     && cur.peek_rel(2) == Some(b'|')
                 {
@@ -293,7 +293,7 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
         if is_embed {
             Some(raw_label)
         } else {
-            Some(unpipe_cell(&raw_label, view.in_table_cell))
+            Some(view.unescape_host(&raw_label))
         }
     };
 

@@ -571,6 +571,13 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "    code1\n\n    code2\n",
         "- item1\n\n- item2\n",
         "Term\n:   Body\n",
+        "* *\n  ",
+        "- :::;\n\n-",
+        "- - :::;\n\n-",
+        "- > :::;\n\n-",
+        "<a\n]",
+        "[](<x\\>\n",
+        "[](i\n(\\)",
     ];
 
     for &md in cases {

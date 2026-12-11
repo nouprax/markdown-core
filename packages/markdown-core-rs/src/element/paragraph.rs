@@ -133,7 +133,7 @@ fn group_blocks(
         p_node.anchor = None;
         state.last_untrimmed_end = Some(p_node.span.end);
         state.out.push(p_node);
-        let end_has_blank = children[idx].item_has_tail_blank;
+        let end_has_blank = children[idx].has_tail_blank;
         if end_has_blank {
             state.seen_blank_after_open = true;
         }

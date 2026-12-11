@@ -22,7 +22,7 @@ use crate::contract::{
 };
 use crate::sum::TreeStats;
 use crate::text::TextStore;
-use crate::util::parts::{strip_line_end, unpipe_cell};
+use crate::util::parts::{strip_line_end, unescape_host_delim};
 use std::collections::BTreeMap;
 
 /// Delimiter / syntax marker token projected from the tape.
@@ -171,7 +171,7 @@ struct OpenFrame<'a> {
     state: ElemState,
     frame_aux: &'a TapeAux,
     start: usize,
-    in_cell: bool,
+    host_delim: Option<u8>,
     leaves: Vec<WalkLeaf>,
     children: Vec<BuiltChild>,
     reopened_prior: Option<BuiltChild>,
@@ -250,18 +250,18 @@ impl TapeWalker {
                     } else {
                         None
                     };
-                    let parent_in_cell = stack.last().is_some_and(|f| f.in_cell);
-                    let this_in_cell = table
+                    let parent_delim = stack.last().and_then(|f| f.host_delim);
+                    let this_delim = table
                         .spec_of(state.rule)
                         .and_then(|s| s.block)
-                        .is_some_and(|b| b.in_table_cell);
-                    let in_cell = parent_in_cell || this_in_cell;
+                        .and_then(|b| b.host_delim);
+                    let host_delim = this_delim.or(parent_delim);
                     stack.push(OpenFrame {
                         rule: state.rule,
                         state,
                         frame_aux: aux,
                         start: base + rec.rel_start as usize,
-                        in_cell,
+                        host_delim,
                         leaves: Vec::new(),
                         children: Vec::new(),
                         reopened_prior,
@@ -526,7 +526,7 @@ fn make_lower_view<'a>(
     aux: &'a TapeAux,
     (bounds, raw_bounds, lead_start): (Bounds, Bounds, usize),
     leaves: &'a [WalkLeaf],
-    (in_table_cell, excludes_tail_blanks): (bool, bool),
+    (host_delim, excludes_tail_blanks): (Option<u8>, bool),
 ) -> LowerView<'a> {
     LowerView {
         text: env.store,
@@ -540,7 +540,7 @@ fn make_lower_view<'a>(
         holes: env.holes,
         doc_len: env.doc_len,
         features: env.table.features_mask(),
-        in_table_cell,
+        host_delim,
         excludes_tail_blanks,
         at_doc_end: true,
     }
@@ -593,7 +593,7 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
             frame.frame_aux,
             (span, raw_bounds, lead_start),
             &frame.leaves,
-            (frame.in_cell, false),
+            (frame.host_delim, false),
         );
         if let Some(lower_inline) = spec_opt.and_then(|s| s.semantic.lower_inline) {
             let action = lower_inline(&view, state, frame.children, attached_anc, attached_attrs);
@@ -620,7 +620,7 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
             env.holes,
             &frame.leaves,
             frame.children,
-            frame.in_cell,
+            frame.host_delim,
             false,
         );
         let kind = spec_opt.map_or_else(
@@ -669,7 +669,7 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
         frame.frame_aux,
         (raw_bounds, raw_bounds, lead_start),
         &frame.leaves,
-        (frame.in_cell, excludes_tail_blanks),
+        (frame.host_delim, excludes_tail_blanks),
     );
 
     if let Some(lower_block) = spec_opt.and_then(|s| s.semantic.lower_block) {
@@ -742,7 +742,7 @@ pub(crate) fn assemble_inline_content(
     holes: &[Bounds],
     leaves: &[WalkLeaf],
     children: Vec<BuiltChild>,
-    in_cell: bool,
+    host_delim: Option<u8>,
     trim_end: bool,
 ) -> Vec<Node> {
     enum Step {
@@ -839,7 +839,7 @@ pub(crate) fn assemble_inline_content(
                     Some(t) => t.to_string(),
                     None => store.slice_str(Bounds::new(part_start, part_end)),
                 };
-                let piece = unpipe_cell(&raw_piece, in_cell);
+                let piece = unescape_host_delim(&raw_piece, host_delim);
                 push_to_draft(&mut draft, part_start, part_end, &piece, true);
             }
             Step::Child(child) => {
@@ -915,7 +915,7 @@ pub(crate) fn assemble_inline_content(
                             last_node_state = None;
                         } else {
                             line_start = false;
-                            let piece = unpipe_cell(&fallback_literal, in_cell);
+                            let piece = unescape_host_delim(&fallback_literal, host_delim);
                             push_to_draft(
                                 &mut draft,
                                 child.raw_bounds.start,
@@ -1094,7 +1094,7 @@ pub(crate) fn assemble_block_sequence(
         if state.seen_blank_after_open {
             state.inner_loose = true;
         }
-        let end_has_blank = children[idx].item_has_tail_blank;
+        let end_has_blank = children[idx].has_tail_blank;
         let child_untrimmed = children[idx].untrimmed_content_end;
         let child_absorbs = children[idx].absorbs_tail_blank;
         let child_accepts_id = children[idx].accepts_tail_block_id;

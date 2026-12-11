@@ -60,7 +60,7 @@ pub const CELL_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
-        in_table_cell: true,
+        host_delim: Some(b'|'),
         ..BlockHooks::simple(refuse_sub_open, None)
     }),
     inline: None,
@@ -148,7 +148,7 @@ fn emit_table_row_events(
             },
         );
         if cell_lead < cell_trail {
-            probe.emit_host(Bounds::new(cell_lead, cell_trail), 0, true);
+            probe.emit_host(Bounds::new(cell_lead, cell_trail), 0, Some(b'|'));
         }
         probe.emit_exit(cell_span.end, RuleId::TABLE_CELL);
 

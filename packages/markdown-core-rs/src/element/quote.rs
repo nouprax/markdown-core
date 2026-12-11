@@ -114,8 +114,8 @@ fn lower_block(
         }
     }
 
-    let seq = view.assemble_blocks(&mut body_children, raw_bounds.end.min(doc_len), None);
-    let content = seq.content;
+    let mut seq = view.assemble_blocks(&mut body_children, raw_bounds.end.min(doc_len), None);
+    let content = core::mem::take(&mut seq.content);
     let mut quote_end = raw_bounds.end;
     if quote_end > lead_start && quote_end == doc_len {
         if quote_end >= 2
@@ -157,7 +157,8 @@ fn lower_block(
     attach_attrs_to_node(&mut node, head_anc, head_attrs);
     attach_attrs_to_node(&mut node, block_anc, block_attrs);
 
-    let mut built = BuiltChild::block_node(RuleId::BLOCK_QUOTE, state, raw_bounds, node);
+    let mut built =
+        BuiltChild::from_block_seq(RuleId::BLOCK_QUOTE, state, raw_bounds, node, &seq, false);
     built.accepts_tail_block_id = true;
     built
 }

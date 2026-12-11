@@ -9,26 +9,26 @@ use crate::kernel::pair::{
 };
 use crate::kernel::probe::{
     attach_attrs_to_node, BuiltChild, ByteMask, CommandHooks, DraftEvent, ElemRole, ElementSpec,
-    EmailMode, InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PairCheck,
-    PairToken, PairVerdict, SemanticHooks, SlotSpec,
+    InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PairCheck, PairToken,
+    PairVerdict, PostTextMode, SemanticHooks, SlotSpec,
 };
 use crate::text::RopeCursor;
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::parts::{
     extract_label_dimensions, scan_attributes_cur, scan_destination_cur, scan_link_label_cur,
-    scan_title_cur, PipeMode,
+    scan_str_delims_cur, scan_title_cur, PipeMode,
 };
 
-const fn transparent_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::Transparent
+const fn transparent_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::Transparent
 }
 
-const fn link_email_mode(state: ElemState) -> EmailMode {
+const fn link_post_text_mode(state: ElemState) -> PostTextMode {
     if (state.flag & 0xFF) == 4 {
-        EmailMode::Transparent
+        PostTextMode::Transparent
     } else {
-        EmailMode::OpaqueAfterInner
+        PostTextMode::OpaqueAfterInner
     }
 }
 
@@ -49,7 +49,7 @@ pub const INLINE_NOTE_SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         is_word_break: true,
-        email_mode: transparent_email_mode,
+        post_text_mode: transparent_post_text_mode,
         ..InlineHooks::simple(scan_inline_note_open, None)
     }),
     semantic: SemanticHooks {
@@ -107,7 +107,7 @@ pub const IMAGE_START_SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
-        email_mode: link_email_mode,
+        post_text_mode: link_post_text_mode,
         ..InlineHooks::simple(scan_image_open, None)
     }),
     semantic: SemanticHooks {
@@ -195,7 +195,7 @@ pub const SPAN_PAIR_SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::LABEL_END],
     block: None,
     inline: Some(InlineHooks {
-        email_mode: transparent_email_mode,
+        post_text_mode: transparent_post_text_mode,
         ..InlineHooks::simple(scan_span_stub, None)
     }),
     semantic: SemanticHooks {
@@ -690,23 +690,23 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
     let mut depth = 0usize;
 
     let mut span_idx = check
-        .cite_spans
+        .opaque_spans
         .partition_point(|(b, _)| b.end <= bounds.start);
     let mut cur = check.cursor.with_bounds(bounds);
 
     while let Some(b) = cur.peek() {
         let pos = cur.pos();
         while check
-            .cite_spans
+            .opaque_spans
             .get(span_idx)
             .is_some_and(|(sb, _)| sb.end <= pos)
         {
             span_idx += 1;
         }
-        if let Some(&(sb, is_key)) = check.cite_spans.get(span_idx) {
+        if let Some(&(sb, atom_rule)) = check.opaque_spans.get(span_idx) {
             if sb.start == pos && sb.end <= bounds.end {
                 has_non_blank = true;
-                if is_key && depth == 0 {
+                if atom_rule == Some(RuleId::CITATION_INLINE) && depth == 0 {
                     cur_sec_has_key = true;
                 }
                 cur.advance_to(sb.end);
@@ -735,7 +735,7 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
             }
             let tick_end = cur.pos();
             let ticks = tick_end - start_t;
-            if start_t < check.cite_from {
+            if start_t < check.opaque_from {
                 if let Some(close_b) = check.ahead.find_tick_run(tick_end, ticks, bounds.end) {
                     cur.advance_to(close_b.end);
                 }
@@ -764,7 +764,7 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
             cur.step(1);
             continue;
         }
-        if pos < check.cite_from && depth == 0 && matches!(b, b'@' | b'-') {
+        if pos < check.opaque_from && depth == 0 && matches!(b, b'@' | b'-') {
             let prev_is_key = check
                 .cursor
                 .prev_char_at(bounds.start, pos)
@@ -866,9 +866,11 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
     if pos <= host_start + 1 {
         return false;
     }
-    if pos > check.cite_from {
-        let idx = check.cite_spans.partition_point(|(b, _)| b.end <= pos);
-        return idx > 0 && check.cite_spans[idx - 1].0.end == pos && check.cite_spans[idx - 1].1;
+    if pos > check.opaque_from {
+        let idx = check.opaque_spans.partition_point(|(b, _)| b.end <= pos);
+        return idx > 0
+            && check.opaque_spans[idx - 1].0.end == pos
+            && check.opaque_spans[idx - 1].1 == Some(RuleId::CITATION_INLINE);
     }
 
     let Some((last_pos, last_b)) = base_cur.prev_pos_before(host_start, pos) else {
@@ -1562,14 +1564,11 @@ fn emit_resource_verdict(
                 rule.0,
             );
             if inner_s < inner_e {
-                check.sink.push_str_leaves(
-                    &base_cur,
-                    Bounds::new(inner_s, inner_e),
-                    RecTag::LITERAL,
-                    rule,
-                    allow_esc,
-                    allow_ref,
-                );
+                let db_inner = Bounds::new(inner_s, inner_e);
+                let delims = scan_str_delims_cur(&base_cur, db_inner, allow_esc, allow_ref);
+                check
+                    .sink
+                    .push_str_leaves(db_inner, &delims, RecTag::LITERAL, rule);
             }
             check.sink.push_leaf(
                 Bounds::new(inner_e, db.end),
@@ -1578,9 +1577,10 @@ fn emit_resource_verdict(
                 rule.0,
             );
         } else {
+            let delims = scan_str_delims_cur(&base_cur, db, allow_esc, allow_ref);
             check
                 .sink
-                .push_str_leaves(&base_cur, db, RecTag::LITERAL, rule, allow_esc, allow_ref);
+                .push_str_leaves(db, &delims, RecTag::LITERAL, rule);
         }
         cur_pos = db.end;
     }
@@ -1604,14 +1604,11 @@ fn emit_resource_verdict(
             rule.0,
         );
         if t_inner_s < t_inner_e {
-            check.sink.push_str_leaves(
-                &base_cur,
-                Bounds::new(t_inner_s, t_inner_e),
-                RecTag::LITERAL,
-                rule,
-                allow_esc,
-                allow_ref,
-            );
+            let tb_inner = Bounds::new(t_inner_s, t_inner_e);
+            let delims = scan_str_delims_cur(&base_cur, tb_inner, allow_esc, allow_ref);
+            check
+                .sink
+                .push_str_leaves(tb_inner, &delims, RecTag::LITERAL, rule);
         }
         check.sink.push_leaf(
             Bounds::new(t_inner_e, tb.end),
@@ -1685,14 +1682,11 @@ fn emit_ref_verdict(
         text_slot: NONE_LINK,
     });
     if open_end < close_start {
-        check.sink.push_str_leaves(
-            &base_cur,
-            Bounds::new(open_end, close_start),
-            RecTag::LITERAL,
-            rule,
-            allow_esc,
-            allow_ref,
-        );
+        let ref_inner = Bounds::new(open_end, close_start);
+        let delims = scan_str_delims_cur(&base_cur, ref_inner, allow_esc, allow_ref);
+        check
+            .sink
+            .push_str_leaves(ref_inner, &delims, RecTag::LITERAL, rule);
     }
     check.sink.events.push(DraftEvent::Leaf {
         bounds: Bounds::new(close_start, outer.end),
@@ -1731,8 +1725,8 @@ fn peel_embed_alt_dimensions(
         .text
         .cursor_in_with_holes(inner, view.holes)
         .slice_str(inner);
-    let mode = if view.in_table_cell {
-        PipeMode::Cell
+    let mode = if view.host_delim == Some(b'|') {
+        PipeMode::DelimitedHost
     } else {
         PipeMode::Image
     };

@@ -258,7 +258,7 @@ fn lower_block(
     let mut built = BuiltChild::block_node(RuleId::CODE_INDENTED, state, raw_bounds, node);
     built.absorbs_tail_blank = true;
     built.untrimmed_content_end = Some(code_no_eol.max(span.start));
-    built.item_has_tail_blank = code_tail_blank.is_some();
+    built.has_tail_blank = code_tail_blank.is_some();
     built.tail_blank_end = code_tail_blank;
     built
 }

@@ -572,11 +572,42 @@ fn non_test_code(text: &str) -> &str {
 /// (only `Kind::{Document, Text, SoftBreak}` root/text/soft-break assembly in `walk.rs`).
 #[test]
 fn kernel_is_free_of_construct_exceptions() {
+    const FORBIDDEN_KERNEL_TERMS: &[&str] = &[
+        "mailto",
+        "xmpp",
+        "scan_email_proto",
+        "scan_email_domain",
+        "find_decoded_emails",
+        "unpipe",
+        "in_table_cell",
+        "EmailMode",
+        "is_cite_atom",
+        "cite_spans",
+        "cite_from",
+        "item_has_",
+    ];
     let mut bad = vec![];
     for (file, full_text) in sources() {
         if !file.starts_with("kernel/") {
             continue;
         }
+        let raw_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(&file);
+        let raw_src = fs::read_to_string(&raw_path).expect("kernel source");
+        let raw_non_test = non_test_code(&raw_src);
+        for (index, line) in raw_non_test.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("");
+            for term in FORBIDDEN_KERNEL_TERMS {
+                if code_part.contains(term) {
+                    bad.push(format!(
+                        "{file}:{}: construct-specific term `{term}` in L2 kernel",
+                        index + 1
+                    ));
+                }
+            }
+        }
+
         let text = non_test_code(&full_text);
         for (index, line) in text.lines().enumerate() {
             if line.contains("RuleId::") {

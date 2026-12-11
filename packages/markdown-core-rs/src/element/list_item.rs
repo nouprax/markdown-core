@@ -367,14 +367,12 @@ fn lower_block(
     }
 
     let mut item_anchor: Option<String> = None;
-    let seq = view.assemble_blocks(
+    let mut seq = view.assemble_blocks(
         &mut body_children,
         raw_bounds.end.min(doc_len),
         Some((open_line_end, &mut item_anchor)),
     );
-    let content = seq.content;
-    let inner_loose = seq.has_inner_loose;
-    let tail_blank = seq.has_tail_blank;
+    let content = core::mem::take(&mut seq.content);
     let last_blank_no_eol = seq.tail_blank_end;
 
     let first_no_eol = strip_line_end(
@@ -405,11 +403,9 @@ fn lower_block(
     );
     node.anchor = item_anchor;
 
-    let mut built = BuiltChild::block_node(RuleId::LIST_ITEM, state, raw_bounds, node);
+    let mut built =
+        BuiltChild::from_block_seq(RuleId::LIST_ITEM, state, raw_bounds, node, &seq, true);
     built.untrimmed_content_end = Some(untrimmed_end);
-    built.item_has_inner_loose = inner_loose;
-    built.item_has_tail_blank = tail_blank;
-    built.tail_blank_end = last_blank_no_eol;
     built
 }
 
@@ -467,10 +463,10 @@ fn group_blocks(
             loose = true;
             blank_between = false;
         }
-        if children[scan].item_has_inner_loose {
+        if children[scan].has_inner_loose {
             loose = true;
         }
-        let has_tail_blank = children[scan].item_has_tail_blank;
+        let has_tail_blank = children[scan].has_tail_blank;
         let item_untrimmed = children[scan].untrimmed_content_end;
 
         if let Some(item_node) = children[scan].node.take() {
@@ -525,7 +521,7 @@ fn group_blocks(
         },
         Bounds::new(list_start, list_end.max(list_start)),
     ));
-    let end_has_blank = children[scan - 1].item_has_tail_blank;
+    let end_has_blank = children[scan - 1].has_tail_blank;
     if end_has_blank {
         state.seen_blank_after_open = true;
     }

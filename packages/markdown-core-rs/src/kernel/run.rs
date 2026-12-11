@@ -313,7 +313,9 @@ impl<'a> Kernel<'a> {
                     aux_attrs,
                     folded,
                 } => {
-                    if *start >= b_lo && *start < b_hi {
+                    let owns_enter =
+                        *start >= b_lo && (*start < b_hi || (*start == b_hi && b_hi == doc_len));
+                    if owns_enter {
                         let old_aux = state.aux;
                         let mut local_state = *state;
                         if let Some(ref txt) = aux_text {
@@ -343,7 +345,9 @@ impl<'a> Kernel<'a> {
                     folded_attrs,
                 } => {
                     let in_this_piece = (*end > *open_at && *end > b_lo && *end <= b_hi)
-                        || (*end == *open_at && *end >= b_lo && *end < b_hi);
+                        || (*end == *open_at
+                            && *end >= b_lo
+                            && (*end < b_hi || (*end == b_hi && b_hi == doc_len)));
                     if in_this_piece {
                         let mut matched_handle = None;
                         if let Some(pos) = local_enters
@@ -415,11 +419,10 @@ impl<'a> Kernel<'a> {
                 MidTapeOp::Host { id, bounds } => {
                     let s = bounds.start.max(b_lo);
                     let e = bounds.end.min(b_hi);
-                    if s < e
-                        || (bounds.start == bounds.end
-                            && bounds.start >= b_lo
-                            && bounds.start < b_hi)
-                    {
+                    let owns_zero_host = bounds.start == bounds.end
+                        && bounds.start >= b_lo
+                        && (bounds.start < b_hi || (bounds.start == b_hi && b_hi == doc_len));
+                    if s < e || owns_zero_host {
                         let slot = self.tape.reserve_host();
                         self.mid_host_slots.push((*id, slot));
                     }
@@ -1071,7 +1074,7 @@ impl<'a> Kernel<'a> {
                 self.text,
                 self.table,
                 self.piece_owner,
-                (host_span.bounds, host_span.in_cell, &holes),
+                (host_span.bounds, host_span.host_delim, &holes),
                 defs,
                 (ahead_opt, cuts_opt),
                 &mut self.barren,
@@ -1751,7 +1754,7 @@ impl<'a> Kernel<'a> {
                         HostSpan {
                             bounds: Bounds::new(prose_start, prose_end),
                             slot: 0,
-                            in_cell: false,
+                            host_delim: None,
                         },
                         host_holes,
                     );
@@ -2066,7 +2069,7 @@ impl<'a> Kernel<'a> {
                     HostSpan {
                         bounds: Bounds::new(start, host_end),
                         slot: 0,
-                        in_cell: false,
+                        host_delim: None,
                     },
                     host_holes,
                 );
@@ -2750,7 +2753,7 @@ pub fn run_settled_prose_host(
         text,
         table,
         owner,
-        (*host_bounds, false, host_holes),
+        (*host_bounds, None, host_holes),
         defs,
         (ahead_opt, cuts_opt),
         &mut barren,
@@ -2769,7 +2772,7 @@ pub fn run_mid_host(
         text,
         table,
         owner,
-        (host.span.bounds, host.span.in_cell, &host.holes),
+        (host.span.bounds, host.span.host_delim, &host.holes),
         defs,
         (ahead_opt, cuts_opt),
         &mut barren,

@@ -105,7 +105,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         RuleId::HEADING_ATX,
     );
     if after_open < text_end {
-        probe.emit_host(Bounds::new(after_open, text_end), 0, false);
+        probe.emit_host(Bounds::new(after_open, text_end), 0, None);
     }
     if let Some(cs) = close_seq {
         probe.emit_delimiter(cs, MarkRole::Close, MarkState::Paired, RuleId::HEADING_ATX);

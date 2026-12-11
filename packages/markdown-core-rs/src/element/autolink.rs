@@ -5,8 +5,7 @@ use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, NONE_
 use crate::kernel::probe::{
     ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
-use crate::util::constant::{AUTOLINK_DOMAIN_SIZE_MAX, AUTOLINK_SCHEME_SIZE_MAX};
-use crate::util::parts::decode_refs_str;
+use crate::util::parts::{decode_escaped_str, scan_autolink_inner_cur};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::AUTOLINK,
@@ -36,133 +35,6 @@ pub const SPEC: ElementSpec = ElementSpec {
     semantic: SemanticHooks::inline(lower),
 };
 
-const fn is_email_atext(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!'
-            | b'#'..=b'\''
-            | b'*'
-            | b'+'
-            | b'-'..=b'9'
-            | b'='
-            | b'?'
-            | b'A'..=b'Z'
-            | b'^'..=b'~'
-    )
-}
-
-fn finish_email_tail(
-    cur: &mut crate::text::RopeCursor<'_>,
-    host_end: usize,
-) -> Result<usize, Miss> {
-    loop {
-        let Some(first) = cur.peek() else {
-            return Err(Miss::Exhausted { read_to: host_end });
-        };
-        if !first.is_ascii_alphanumeric() {
-            return Err(Miss::Refused {
-                at: (cur.pos() + 1).min(host_end),
-            });
-        }
-        cur.step(1);
-        let mut size = 1usize;
-        let mut last_was_dash = false;
-        loop {
-            let Some(b) = cur.peek() else {
-                return Err(Miss::Exhausted { read_to: host_end });
-            };
-            if !last_was_dash && b == b'.' {
-                cur.step(1);
-                break;
-            }
-            if !last_was_dash && b == b'>' {
-                return Ok(cur.pos());
-            }
-            if (b.is_ascii_alphanumeric() || b == b'-') && size < AUTOLINK_DOMAIN_SIZE_MAX {
-                size += 1;
-                last_was_dash = b == b'-';
-                cur.step(1);
-            } else {
-                return Err(Miss::Refused {
-                    at: (cur.pos() + 1).min(host_end),
-                });
-            }
-        }
-    }
-}
-
-fn scan_autolink_inner(
-    cur: &mut crate::text::RopeCursor<'_>,
-    host_end: usize,
-) -> Result<(usize, bool), Miss> {
-    let Some(first) = cur.peek() else {
-        return Err(Miss::Exhausted { read_to: host_end });
-    };
-    if first == b'@' {
-        return Err(Miss::Refused {
-            at: (cur.pos() + 1).min(host_end),
-        });
-    }
-    if first.is_ascii_alphabetic() {
-        cur.step(1);
-        let mut scheme_len = 1usize;
-        loop {
-            let Some(b) = cur.peek() else {
-                return Err(Miss::Exhausted { read_to: host_end });
-            };
-            if b == b':' && scheme_len >= 2 {
-                cur.step(1);
-                loop {
-                    let Some(ub) = cur.peek() else {
-                        return Err(Miss::Exhausted { read_to: host_end });
-                    };
-                    if ub == b'>' {
-                        return Ok((cur.pos(), false));
-                    }
-                    if ub <= 0x1F || matches!(ub, b' ' | b'<' | 0x7F) {
-                        return Err(Miss::Refused {
-                            at: (cur.pos() + 1).min(host_end),
-                        });
-                    }
-                    cur.step(1);
-                }
-            }
-            if (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-                && scheme_len < AUTOLINK_SCHEME_SIZE_MAX
-            {
-                scheme_len += 1;
-                cur.step(1);
-            } else {
-                break;
-            }
-        }
-    } else if is_email_atext(first) {
-        cur.step(1);
-    } else {
-        return Err(Miss::Refused {
-            at: (cur.pos() + 1).min(host_end),
-        });
-    }
-
-    loop {
-        let Some(b) = cur.peek() else {
-            return Err(Miss::Exhausted { read_to: host_end });
-        };
-        if b == b'@' {
-            cur.step(1);
-            let close_pos = finish_email_tail(cur, host_end)?;
-            return Ok((close_pos, true));
-        }
-        if is_email_atext(b) {
-            cur.step(1);
-        } else {
-            return Err(Miss::Refused {
-                at: (cur.pos() + 1).min(host_end),
-            });
-        }
-    }
-}
-
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
     let pos = cur.pos();
@@ -176,7 +48,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let inner_start = cur.pos();
     probe.note_opened(inner_start);
 
-    let (stop_pos, is_email) = match scan_autolink_inner(&mut cur, probe.host_bounds.end) {
+    let (stop_pos, is_email) = match scan_autolink_inner_cur(&mut cur, probe.host_bounds.end) {
         Ok(found) => found,
         Err(miss) => return InlineOutcome::Miss(miss),
     };
@@ -214,7 +86,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let raw_inner = view.content_str();
-    let decoded = decode_refs_str(&raw_inner);
+    let decoded = decode_escaped_str(&raw_inner, false);
     let dest = if state.flag == 1 {
         format!("mailto:{decoded}")
     } else {

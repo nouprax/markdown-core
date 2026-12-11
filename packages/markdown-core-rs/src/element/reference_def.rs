@@ -11,8 +11,9 @@ use crate::kernel::probe::{
 use crate::text::{RopeCursor, TextStore};
 use crate::util::classes::normalize_label;
 use crate::util::parts::{
-    is_blank_range, scan_attributes_cur, scan_destination_cur, scan_link_label_cur, scan_title_cur,
-    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, ParsedAttrs,
+    is_blank_range, scan_attributes_cur, scan_destination_cur, scan_link_label_cur,
+    scan_str_delims_cur, scan_title_cur, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs,
+    ParsedAttrs,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -305,14 +306,11 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         RuleId::REFERENCE_DEF,
     );
     if parsed.label_outer.start + 1 < parsed.label_outer.end - 1 {
-        probe.sink.push_str_leaves(
-            &base_cur,
-            Bounds::new(parsed.label_outer.start + 1, parsed.label_outer.end - 1),
-            RecTag::CONTENT,
-            RuleId::REFERENCE_DEF,
-            allow_esc,
-            allow_ref,
-        );
+        let lbl_inner = Bounds::new(parsed.label_outer.start + 1, parsed.label_outer.end - 1);
+        let delims = scan_str_delims_cur(&base_cur, lbl_inner, allow_esc, allow_ref);
+        probe
+            .sink
+            .push_str_leaves(lbl_inner, &delims, RecTag::CONTENT, RuleId::REFERENCE_DEF);
     }
     probe.emit_delimiter(
         Bounds::new(parsed.label_outer.end - 1, parsed.label_outer.end),
@@ -335,14 +333,11 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::REFERENCE_DEF,
         );
         if parsed.dest_bounds.start + 1 < parsed.dest_bounds.end - 1 {
-            probe.sink.push_str_leaves(
-                &base_cur,
-                Bounds::new(parsed.dest_bounds.start + 1, parsed.dest_bounds.end - 1),
-                RecTag::CONTENT,
-                RuleId::REFERENCE_DEF,
-                allow_esc,
-                allow_ref,
-            );
+            let db_inner = Bounds::new(parsed.dest_bounds.start + 1, parsed.dest_bounds.end - 1);
+            let delims = scan_str_delims_cur(&base_cur, db_inner, allow_esc, allow_ref);
+            probe
+                .sink
+                .push_str_leaves(db_inner, &delims, RecTag::CONTENT, RuleId::REFERENCE_DEF);
         }
         probe.emit_delimiter(
             Bounds::new(parsed.dest_bounds.end - 1, parsed.dest_bounds.end),
@@ -351,13 +346,12 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::REFERENCE_DEF,
         );
     } else if parsed.dest_bounds.start < parsed.dest_bounds.end {
+        let delims = scan_str_delims_cur(&base_cur, parsed.dest_bounds, allow_esc, allow_ref);
         probe.sink.push_str_leaves(
-            &base_cur,
             parsed.dest_bounds,
+            &delims,
             RecTag::CONTENT,
             RuleId::REFERENCE_DEF,
-            allow_esc,
-            allow_ref,
         );
     }
 
@@ -370,13 +364,13 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
                 RuleId::REFERENCE_DEF,
             );
             if t_bounds.start + 1 < t_bounds.end - 1 {
+                let tb_inner = Bounds::new(t_bounds.start + 1, t_bounds.end - 1);
+                let delims = scan_str_delims_cur(&base_cur, tb_inner, allow_esc, allow_ref);
                 probe.sink.push_str_leaves(
-                    &base_cur,
-                    Bounds::new(t_bounds.start + 1, t_bounds.end - 1),
+                    tb_inner,
+                    &delims,
                     RecTag::CONTENT,
                     RuleId::REFERENCE_DEF,
-                    allow_esc,
-                    allow_ref,
                 );
             }
             probe.emit_delimiter(

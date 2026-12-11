@@ -102,7 +102,7 @@ pub const ALL_ELEMENTS: &[ElementSpec] = &[
     // Phase::Delimiter
     attention::SPEC,
     // Phase::PostText
-    citation::EMAIL_AUTOLINK_SPEC,
+    autolink_literal::EMAIL_SPEC,
 ];
 
 /// Compiles the canonical Markdown Core [`PhaseTable`] (all features enabled).

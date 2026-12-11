@@ -3,13 +3,13 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, TapeAux, NONE_LINK};
 use crate::kernel::probe::{
-    BuiltChild, ByteMask, ElemRole, ElementSpec, EmailMode, InlineHooks, InlineNodeAction,
-    InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks, InlineNodeAction, InlineOutcome,
+    InlineProbe, LowerView, PostTextMode, SemanticHooks,
 };
 use crate::text::TextStore;
 
-const fn escape_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::DecodedInline
+const fn escape_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::DecodedInline
 }
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -36,7 +36,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
-        email_mode: escape_email_mode,
+        post_text_mode: escape_post_text_mode,
         decode_for_post_text: Some(decode_for_post_text),
         ..InlineHooks::simple(scan, None)
     }),
@@ -80,11 +80,13 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     cur.step(1);
     let end = cur.pos();
     let mut read_to = end;
-    let mut suppressed_for_pipe = false;
-    if probe.in_table_cell && next == b'\\' {
-        read_to = (end + 1).min(probe.host_bounds.end);
-        if cur.peek() == Some(b'|') {
-            suppressed_for_pipe = true;
+    let mut suppressed_for_host = false;
+    if let Some(delim) = probe.host_delim {
+        if next == b'\\' {
+            read_to = (end + 1).min(probe.host_bounds.end);
+            if cur.peek() == Some(delim) {
+                suppressed_for_host = true;
+            }
         }
     }
 
@@ -101,7 +103,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         read_to,
         state: ElemState {
             rule: RuleId::CHAR_ESCAPE,
-            flag: u16::from(suppressed_for_pipe) | (u16::from(next) << 8),
+            flag: u16::from(suppressed_for_host) | (u16::from(next) << 8),
             word_a: 0,
             word_b: 0,
             aux: NONE_LINK,

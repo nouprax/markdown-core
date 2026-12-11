@@ -146,7 +146,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
 
     let has_title = title_start < trimmed_end;
     if has_title {
-        probe.emit_host(Bounds::new(title_start, host_end), 0, false);
+        probe.emit_host(Bounds::new(title_start, host_end), 0, None);
     }
     if let Some((_, attr_sink)) = peeled {
         probe.emit_claim_sink(attr_sink, false);

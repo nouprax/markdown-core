@@ -210,8 +210,8 @@ fn lower_block(
     };
 
     // `view.assemble_blocks` automatically clamps the rightmost spine using `excludes_tail_blanks: true`.
-    let seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
-    let content = seq.content;
+    let mut seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
+    let content = core::mem::take(&mut seq.content);
     let body_end = content
         .last()
         .map_or(after_colon_ws, |n| n.span.end.max(after_colon_ws));
@@ -223,10 +223,17 @@ fn lower_block(
         },
         Bounds::new(lead_start, body_end.max(lead_start)),
     );
-    let mut built = BuiltChild::block_node(RuleId::DEFINITION_BODY, state, raw_bounds, holder);
+    let mut built = BuiltChild::from_block_seq(
+        RuleId::DEFINITION_BODY,
+        state,
+        raw_bounds,
+        holder,
+        &seq,
+        false,
+    );
     built.untrimmed_content_end = seq.last_untrimmed_end.or(Some(after_colon_ws));
     built.def_body_lead_end = Some(body_end);
-    built.item_has_tail_blank = popped_blank_end.is_some();
+    built.has_tail_blank = popped_blank_end.is_some();
     built.tail_blank_end = popped_blank_end;
     built
 }

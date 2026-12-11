@@ -1,25 +1,25 @@
-//! Isolated `L3` Pandoc citation (`@key`, `-@key`, `@{braced}`, `[@a; @b]`, `@a [p. 4]`) & Stage-C post-text email element.
+//! Isolated `L3` Pandoc citation (`@key`, `-@key`, `@{braced}`, `[@a; @b]`, `@a [p. 4]`) element.
 
 use std::collections::BTreeSet;
 
-use crate::ast::{Attributes, Bounds, Destination, Kind, Mode, Node, Referent};
+use crate::ast::{Attributes, Bounds, Kind, Mode, Node, Referent};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::inline::{RAW_CLOSE_HTML_CDATA, RAW_CLOSE_HTML_COMMENT, RAW_CLOSE_HTML_PI};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BraItemInfo, BuiltChild, ByteMask, ElemRole, ElementSpec, EmailMode,
-    InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    attach_attrs_to_node, BraItemInfo, BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks,
+    InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PostTextMode, SemanticHooks,
     SettledBra, SlotSpec, TextDraft, WalkLeaf,
 };
 use crate::text::{RopeCursor, TextStore};
 use crate::util::classes::{classes, LETTER, NUMBER};
 use crate::util::constant::HTML_CDATA_PREFIX;
-use crate::util::parts::{match_autolink_kind, scan_attributes_cur, scan_html_tag_alone_cur};
+use crate::util::parts::{scan_attributes_cur, scan_autolink_inner_cur, scan_html_tag_alone_cur};
 
-const fn cite_email_mode(state: ElemState) -> EmailMode {
+const fn cite_post_text_mode(state: ElemState) -> PostTextMode {
     if matches!(state.flag & 0xFF, 5 | 6) {
-        EmailMode::Transparent
+        PostTextMode::Transparent
     } else {
-        EmailMode::Opaque
+        PostTextMode::Opaque
     }
 }
 
@@ -39,8 +39,8 @@ pub const INLINE_SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         depends_on_bra_ctx_bytes: ByteMask::of(b"@"),
-        is_cite_atom: true,
-        email_mode: cite_email_mode,
+        splits_section_scope: true,
+        post_text_mode: cite_post_text_mode,
         splits_scope_on_semi: Some(splits_scope_on_semi),
         settle_brackets: Some(settle_brackets),
         ..InlineHooks::simple(scan, None)
@@ -58,29 +58,6 @@ pub const INLINE_SPEC: ElementSpec = ElementSpec {
         command: None,
     },
 };
-
-pub const EMAIL_AUTOLINK_SPEC: ElementSpec = ElementSpec {
-    id: RuleId::EMAIL_AUTOLINK,
-    name: "email_autolink",
-    phase: Phase::PostText,
-    feature: Some(Feature::AutolinkLiteral),
-    starts: ByteMask::NONE,
-    before: &[],
-    after: &[],
-    requires: &[],
-    block: None,
-    inline: Some(InlineHooks {
-        forms_link: true,
-        ..InlineHooks::simple(scan_post_stub, None)
-    }),
-    semantic: SemanticHooks::inline(lower_email_autolink),
-};
-
-fn scan_post_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    InlineOutcome::Miss(Miss::Refused {
-        at: probe.cursor.pos(),
-    })
-}
 
 const fn splits_scope_on_semi(state: ElemState) -> bool {
     matches!(state.flag & 0xFF, 5 | 6)
@@ -159,24 +136,10 @@ fn probe_opaque_code_in_brace(
 fn probe_autolink_in_brace(probe: &InlineProbe<'_, '_>, cur: RopeCursor<'_>) -> Option<usize> {
     let mut open_cur = cur;
     open_cur.step(1);
-    let inner_start = open_cur.pos();
-    let (stop_pos, stop_byte) = probe
-        .ahead
-        .find_autolink_stop(inner_start, probe.host_bounds.end)?;
-    if stop_byte != b'>' {
-        return None;
-    }
-    let mut raw = Vec::with_capacity(stop_pos - inner_start);
-    let mut scan_cur = open_cur;
-    while scan_cur.pos() < stop_pos {
-        if let Some(b) = scan_cur.peek() {
-            raw.push(b);
-        }
-        scan_cur.step(1);
-    }
-    match_autolink_kind(&raw)?;
-    scan_cur.step(1);
-    Some(extend_with_inline_attrs(probe, scan_cur.pos()))
+    let (stop_pos, _) = scan_autolink_inner_cur(&mut open_cur, probe.host_bounds.end).ok()?;
+    open_cur.advance_to(stop_pos);
+    open_cur.step(1);
+    Some(extend_with_inline_attrs(probe, open_cur.pos()))
 }
 
 fn probe_opaque_chevron_in_brace(
@@ -487,7 +450,7 @@ fn find_prior_cite_atom_start(
     while k > 0 {
         k -= 1;
         let it = items[k];
-        if it.is_cite_atom {
+        if it.atom_rule == Some(RuleId::CITATION_INLINE) {
             return Some(it.bounds.start);
         }
         let mut cur = store.cursor_in_with_holes(it.bounds, holes);
@@ -555,7 +518,7 @@ fn collect_section_first_names(
             idx += 1;
             continue;
         }
-        if depth == 0 && it.is_cite_atom {
+        if depth == 0 && it.atom_rule == Some(RuleId::CITATION_INLINE) {
             if !sec_has_key {
                 referents.insert(it.bounds.start);
                 sec_has_key = true;
@@ -1160,14 +1123,5 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     );
     Kind::Cite {
         citations: vec![citation],
-    }
-}
-
-fn lower_email_autolink(view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {
-    let dest = view.aux_text(state.aux).unwrap_or("").to_string();
-    Kind::Link {
-        dest: Destination::Url(dest),
-        title: None,
-        content: children,
     }
 }

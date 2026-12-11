@@ -3,13 +3,14 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BuiltChild, ByteMask, DraftEvent, ElemRole, ElementSpec, EmailMode,
-    HostSpan, InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    attach_attrs_to_node, BuiltChild, ByteMask, DraftEvent, ElemRole, ElementSpec, HostSpan,
+    InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PostTextMode,
+    SemanticHooks,
 };
-use crate::util::parts::{scan_attributes_cur, scan_directive_label_cur, unpipe_cell};
+use crate::util::parts::{scan_attributes_cur, scan_directive_label_cur};
 
-const fn label_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::Transparent
+const fn label_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::Transparent
 }
 
 const fn label_inline_attrs(state: ElemState) -> bool {
@@ -56,7 +57,7 @@ pub const LABEL_SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         absorbs_tail_attrs: false,
-        email_mode: label_email_mode,
+        post_text_mode: label_post_text_mode,
         ..InlineHooks::simple(scan_label_stub, None)
     }),
     semantic: SemanticHooks::inline(lower_label),
@@ -167,7 +168,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
     let final_end = scan_pos;
     let raw_name = cur.slice_str(Bounds::new(name_start, name_end));
-    let name_slot = probe.push_text(unpipe_cell(&raw_name, probe.in_table_cell));
+    let name_slot = probe.push_text(probe.unescape_host(&raw_name));
 
     probe.emit_delimiter(
         Bounds::new(pos, name_start),
@@ -202,7 +203,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             probe.sink.events.push(DraftEvent::Host(HostSpan {
                 bounds: inner,
                 slot: 1,
-                in_cell: probe.in_table_cell,
+                host_delim: probe.host_delim,
             }));
         }
         probe.emit_delimiter(

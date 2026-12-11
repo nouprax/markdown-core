@@ -21,9 +21,9 @@ mod tests {
     };
     use super::probe::{
         BarrenCache, BlockHooks, BlockProbe, ByteMask, ContOutcome, DefLookup, ElemState,
-        ElementSpec, EmailMode, EmailStats, FlowKind, InlineHooks, InlineOutcome, InlineProbe,
-        LowerView, Miss, PairCheck, PairToken, PairVerdict, ProbeOutcome, SemanticHooks, StackBra,
-        StackDelim,
+        ElementSpec, EmailStats, FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView,
+        Miss, PairCheck, PairToken, PairVerdict, PostTextHit, PostTextMode, ProbeOutcome,
+        SemanticHooks, StackBra, StackDelim,
     };
     use super::run::{is_blank_rest, scan_indent, Kernel};
     use super::table::{all_features_mask, feature_bit, PhaseTable, RuleOrderOverride};
@@ -42,16 +42,54 @@ mod tests {
     const STUB_BLOCK_SEMANTIC: SemanticHooks = SemanticHooks::block(stub_lower);
     const STUB_INLINE_SEMANTIC: SemanticHooks = SemanticHooks::inline(stub_lower);
 
-    const fn transparent_email(_: ElemState) -> EmailMode {
-        EmailMode::Transparent
+    const fn transparent_post_text(_: ElemState) -> PostTextMode {
+        PostTextMode::Transparent
     }
 
-    const fn opaque_after_inner_email(_: ElemState) -> EmailMode {
-        EmailMode::OpaqueAfterInner
+    const fn opaque_after_inner_post_text(_: ElemState) -> PostTextMode {
+        PostTextMode::OpaqueAfterInner
     }
 
-    const fn decoded_inline_email(_: ElemState) -> EmailMode {
-        EmailMode::DecodedInline
+    const fn decoded_inline_post_text(_: ElemState) -> PostTextMode {
+        PostTextMode::DecodedInline
+    }
+
+    fn stub_noop_scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+        InlineOutcome::Miss(Miss::Refused {
+            at: probe.cursor.pos(),
+        })
+    }
+
+    fn stub_scan_post_text(_features: u64, bytes: &[u8], out: &mut Vec<PostTextHit>) {
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'@' {
+                let mut left = idx;
+                while left > 0 && bytes[left - 1].is_ascii_alphanumeric() {
+                    left -= 1;
+                }
+                let mut right = idx + 1;
+                let mut has_dot = false;
+                while right < bytes.len()
+                    && (bytes[right].is_ascii_alphanumeric() || bytes[right] == b'.')
+                {
+                    if bytes[right] == b'.' {
+                        has_dot = true;
+                    }
+                    right += 1;
+                }
+                if left < idx && right > idx + 1 && has_dot {
+                    out.push(PostTextHit {
+                        decoded_bounds: Bounds::new(left, right),
+                        flag: 0,
+                        aux_text: None,
+                    });
+                    idx = right;
+                    continue;
+                }
+            }
+            idx += 1;
+        }
     }
 
     fn decode_esc_post(
@@ -660,7 +698,7 @@ mod tests {
             &store,
             &table_ab,
             OwnerId(1),
-            (Bounds::new(0, 1), false, &[]),
+            (Bounds::new(0, 1), None, &[]),
             DefLookup::none(),
             None,
             &mut barren,
@@ -690,7 +728,7 @@ mod tests {
             &store,
             &table_ba,
             OwnerId(1),
-            (Bounds::new(0, 1), false, &[]),
+            (Bounds::new(0, 1), None, &[]),
             DefLookup::none(),
             None,
             &mut barren,
@@ -710,7 +748,7 @@ mod tests {
             &store,
             &table_no_topics,
             OwnerId(1),
-            (Bounds::new(0, 1), false, &[]),
+            (Bounds::new(0, 1), None, &[]),
             DefLookup::none(),
             None,
             &mut barren,
@@ -884,7 +922,7 @@ mod tests {
         for (a, b, c) in [
             (&b"hello user"[..], &b"@example"[..], &b".com world"[..]),
             (&b"abc"[..], &b"def"[..], &b"@x.org"[..]),
-            (&b""[..], &b"mailto:a"[..], &b"@b.co"[..]),
+            (&b""[..], &b"proto:a"[..], &b"@b.co"[..]),
         ] {
             let ea = EmailStats::from_decoded(a);
             let eb = EmailStats::from_decoded(b);
@@ -1001,7 +1039,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                email_mode: decoded_inline_email,
+                post_text_mode: decoded_inline_post_text,
                 decode_for_post_text: Some(decode_esc_post),
                 ..InlineHooks::simple(scan_esc, None)
             }),
@@ -1018,7 +1056,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                email_mode: decoded_inline_email,
+                post_text_mode: decoded_inline_post_text,
                 decode_for_post_text: Some(decode_aux_post),
                 ..InlineHooks::simple(scan_char_ref, None)
             }),
@@ -1036,7 +1074,7 @@ mod tests {
             block: None,
             inline: Some(InlineHooks {
                 unpaired_prefix_len: 1,
-                email_mode: transparent_email,
+                post_text_mode: transparent_post_text,
                 ..InlineHooks::simple(scan_note_start, None)
             }),
             semantic: STUB_INLINE_SEMANTIC,
@@ -1052,7 +1090,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                email_mode: opaque_after_inner_email,
+                post_text_mode: opaque_after_inner_post_text,
                 ..InlineHooks::simple(scan_image_start, None)
             }),
             semantic: STUB_INLINE_SEMANTIC,
@@ -1097,7 +1135,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                email_mode: transparent_email,
+                post_text_mode: transparent_post_text,
                 ..InlineHooks::simple(scan_attention_mini, None)
             }),
             semantic: STUB_INLINE_SEMANTIC,
@@ -1112,7 +1150,10 @@ mod tests {
             after: &[],
             requires: &[],
             block: None,
-            inline: None,
+            inline: Some(InlineHooks {
+                scan_post_text: Some(stub_scan_post_text),
+                ..InlineHooks::simple(stub_noop_scan, None)
+            }),
             semantic: STUB_INLINE_SEMANTIC,
         };
 

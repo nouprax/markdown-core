@@ -161,30 +161,18 @@ pub fn trim_end_spaces_tabs(store: &TextStore, start: usize, mut end: usize) -> 
     end
 }
 
-/// Decodes character references (`&amp;`, `&#123;`, `&#x1F;`) in `text`.
-pub fn decode_refs_str(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0usize;
-    let mut idx = 0usize;
-    while let Some(rel) = text[idx..].find('&') {
-        idx += rel;
-        if let Some((val, next)) = decode_at(text, idx) {
-            out.push_str(&text[from..idx]);
-            out.push_str(&val);
-            from = next;
-            idx = next;
-        } else {
-            idx += 1;
-        }
-    }
-    out.push_str(&text[from..]);
-    out
+/// Decodes character references (`&amp;`, `&#123;`, `&#x1F;`) and optionally
+/// `\ + ascii_punctuation` escapes in `text`.
+pub fn decode_escaped_str(text: &str, unescape_punct: bool) -> String {
+    decode_string_inner(text, unescape_punct, true, false)
 }
 
-/// Unescapes `\ + ascii_punctuation` and optionally character references,
-/// normalizing `\r\n` / `\r` to `\n` and stripping line-initial spaces/tabs
-/// when `strip_line_indent` is `true` (matching `to_ast::string`).
-pub fn decode_string_content(text: &str, decode_refs: bool, strip_line_indent: bool) -> String {
+fn decode_string_inner(
+    text: &str,
+    unescape_punct: bool,
+    decode_refs: bool,
+    strip_line_indent: bool,
+) -> String {
     let raw = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut idx = 0usize;
@@ -208,7 +196,10 @@ pub fn decode_string_content(text: &str, decode_refs: bool, strip_line_indent: b
             out.push('\n');
             idx += 1;
             at_line_start = true;
-        } else if byte == b'\\' && raw.get(idx + 1).is_some_and(u8::is_ascii_punctuation) {
+        } else if unescape_punct
+            && byte == b'\\'
+            && raw.get(idx + 1).is_some_and(u8::is_ascii_punctuation)
+        {
             out.push(char::from(raw[idx + 1]));
             idx += 2;
         } else if byte == b'&' && decode_refs {
@@ -471,7 +462,7 @@ pub fn scan_attributes_cur(
                             && q_cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation())
                         {
                             let part_str = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_refs_str(&part_str));
+                            raw_val.push_str(&decode_escaped_str(&part_str, false));
                             q_cur.step(1);
                             if let Some(esc) = q_cur.peek() {
                                 raw_val.push(char::from(esc));
@@ -480,7 +471,7 @@ pub fn scan_attributes_cur(
                             part_start = q_cur.pos();
                         } else if qb == quote {
                             let tail = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_refs_str(&tail));
+                            raw_val.push_str(&decode_escaped_str(&tail, false));
                             close_quote_pos = Some(q_cur.pos());
                             q_cur.step(1);
                             break;
@@ -489,7 +480,7 @@ pub fn scan_attributes_cur(
                                 break;
                             }
                             let tail = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_refs_str(&tail));
+                            raw_val.push_str(&decode_escaped_str(&tail, false));
                             raw_val.push(' ');
                             if qb == b'\r' && q_cur.peek_rel(1) == Some(b'\n') {
                                 q_cur.step(2);
@@ -531,7 +522,7 @@ pub fn scan_attributes_cur(
                         }
                     }
                     let raw_u = cur.slice_str(Bounds::new(u_start, u_end));
-                    decode_string_content(&raw_u, false, false)
+                    decode_string_inner(&raw_u, true, false, false)
                 }
             }
             Some(b'\t' | b' ' | b'}') => "true".to_string(),
@@ -566,40 +557,6 @@ pub fn scan_attributes(
 ) -> Result<ParsedAttrs, Miss> {
     let cur = store.cursor_in(Bounds::new(start, limit));
     scan_attributes_cur(&cur, start, limit, one_line)
-}
-
-/// Peels a trailing single-line `{...}` attribute list from `[content_start, line_end_no_eol)`,
-/// returning `(trimmed_content_end, brace_pos, ParsedAttrs)`.
-///
-/// Mirrors `parts::attributes::line_tail`: the first unescaped `{` that starts valid
-/// single-line attributes ending the line (modulo trailing spaces/tabs) wins.
-pub fn peel_line_tail_attributes(
-    store: &TextStore,
-    content_start: usize,
-    line_end_no_eol: usize,
-) -> Option<(usize, usize, ParsedAttrs)> {
-    let trimmed_end = trim_end_spaces_tabs(store, content_start, line_end_no_eol);
-    if trimmed_end <= content_start || store.byte_at(trimmed_end - 1) != Some(b'}') {
-        return None;
-    }
-    let mut cur = store.cursor_in(Bounds::new(content_start, trimmed_end));
-    while let Some(b) = cur.peek() {
-        let pos = cur.pos();
-        if b == b'\\' && cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation()) {
-            cur.step(2);
-            continue;
-        }
-        if b == b'{' {
-            if let Ok(parsed) = scan_attributes(store, pos, trimmed_end, true) {
-                if parsed.end_pos == trimmed_end {
-                    let text_end = trim_end_spaces_tabs(store, content_start, pos);
-                    return Some((text_end, pos, parsed));
-                }
-            }
-        }
-        cur.step(1);
-    }
-    None
 }
 
 const fn is_directive_name_end(byte: Option<u8>) -> bool {
@@ -678,22 +635,6 @@ pub fn scan_directive_label_cur(
         }
     }
     Err(Miss::Exhausted { read_to: cur.pos() })
-}
-
-/// Scans a `[label]` on a directive (`one_line = true` for block directives,
-/// `false` for inline `:dir[label]`). Returns `(outer_bounds, inner_bounds)`.
-///
-/// # Errors
-///
-/// Returns [`Miss`] when `[label]` is unclosed or malformed.
-pub fn scan_directive_label(
-    store: &TextStore,
-    start: usize,
-    limit: usize,
-    one_line: bool,
-) -> Result<(Bounds, Bounds), Miss> {
-    let cur = store.cursor_in(Bounds::new(start, limit));
-    scan_directive_label_cur(&cur, start, limit, one_line)
 }
 
 /// Scans a `[label]` for reference definitions or full references (`[text][label]`)
@@ -808,7 +749,7 @@ pub fn scan_destination_cur(
                 let inner_end = cur.pos();
                 let after_close = inner_end + 1;
                 let raw = cur.slice_str(Bounds::new(inner_start.min(inner_end), inner_end));
-                return Ok((decode_string_content(&raw, true, false), after_close));
+                return Ok((decode_escaped_str(&raw, true), after_close));
             }
             if matches!(b, b'<' | b'\r' | b'\n') {
                 return Err(Miss::Refused { at: cur.pos() });
@@ -863,7 +804,7 @@ pub fn scan_destination_cur(
         return Err(Miss::Refused { at: start });
     }
     let raw = cur.slice_str(Bounds::new(start, end));
-    Ok((decode_string_content(&raw, true, false), end))
+    Ok((decode_escaped_str(&raw, true), end))
 }
 
 /// Scans a link/definition title (`"..."`, `'...'`, or `(...)`) over a hole-aware [`RopeCursor`],
@@ -908,12 +849,15 @@ pub fn scan_title_cur(
         }
         if b == close {
             let raw = cur.slice_str(Bounds::new(inner_start.min(pos), pos));
-            return Ok((decode_string_content(&raw, true, true), pos + 1));
+            return Ok((decode_string_inner(&raw, true, true, true), pos + 1));
         }
         if open == b'(' && b == b'(' {
             if let Some(esc_close_pos) = last_escaped_close {
                 let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                return Ok((decode_string_content(&raw, true, true), esc_close_pos + 1));
+                return Ok((
+                    decode_string_inner(&raw, true, true, true),
+                    esc_close_pos + 1,
+                ));
             }
             return Err(Miss::Refused { at: pos });
         }
@@ -931,7 +875,10 @@ pub fn scan_title_cur(
                 if let Some(esc_close_pos) = last_escaped_close {
                     let raw =
                         cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                    return Ok((decode_string_content(&raw, true, true), esc_close_pos + 1));
+                    return Ok((
+                        decode_string_inner(&raw, true, true, true),
+                        esc_close_pos + 1,
+                    ));
                 }
                 return Err(Miss::Refused { at: look.pos() });
             }
@@ -942,7 +889,10 @@ pub fn scan_title_cur(
 
     if let Some(esc_close_pos) = last_escaped_close {
         let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-        return Ok((decode_string_content(&raw, true, true), esc_close_pos + 1));
+        return Ok((
+            decode_string_inner(&raw, true, true, true),
+            esc_close_pos + 1,
+        ));
     }
     Err(Miss::Exhausted { read_to: cur.pos() })
 }
@@ -1073,17 +1023,6 @@ pub fn scan_html_tag_alone_cur(
     }
 }
 
-/// Scans a single-line or multi-line HTML open/close tag starting at `<` (`start`),
-/// returning the byte offset immediately past `>`.
-///
-/// # Errors
-///
-/// Returns [`Miss`] when the HTML tag is unclosed or malformed.
-pub fn scan_html_tag_alone(store: &TextStore, start: usize, limit: usize) -> Result<usize, Miss> {
-    let cur = store.cursor_in(Bounds::new(start, limit));
-    scan_html_tag_alone_cur(&cur, start, limit)
-}
-
 /// How pipe characters separate trailing `|WxH` / `|W` dimensions on an embed label.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PipeMode {
@@ -1091,8 +1030,8 @@ pub enum PipeMode {
     Cross,
     /// Image (`![alt|100x200](url)`): unescaped `|`.
     Image,
-    /// Image inside a GFM table cell: `\|` is unpiped to `|` first.
-    Cell,
+    /// Image inside a `|`-delimited host: `\|` is unescaped to `|` first.
+    DelimitedHost,
 }
 
 fn parse_one_dimension(text: &str) -> Option<u32> {
@@ -1127,7 +1066,7 @@ pub fn extract_label_dimensions(
         let slashes = pipe - first;
         let escaped = match mode {
             PipeMode::Image => slashes % 2 == 1,
-            PipeMode::Cell => slashes > 0 && slashes.is_multiple_of(2),
+            PipeMode::DelimitedHost => slashes > 0 && slashes.is_multiple_of(2),
             PipeMode::Cross => false,
         };
         if escaped {
@@ -1160,87 +1099,149 @@ pub fn extract_label_dimensions(
     ))
 }
 
-/// Replaces `\|` with `|` when `in_cell` is `true` (matching `to_ast::unpiped`).
-pub fn unpipe_cell(text: &str, in_cell: bool) -> String {
-    if in_cell && text.contains("\\|") {
-        text.replace("\\|", "|")
+/// Unescapes `\<delim>` to `<delim>` inside an inline host enclosed by a block
+/// delimiter byte `host_delim` (such as `Some(b'|')`).
+pub fn unescape_host_delim(text: &str, host_delim: Option<u8>) -> String {
+    let Some(delim) = host_delim else {
+        return text.to_string();
+    };
+    let delim_ch = char::from(delim);
+    let mut needle = [0u8; 2];
+    needle[0] = b'\\';
+    needle[1] = delim;
+    let Ok(pat) = core::str::from_utf8(&needle) else {
+        return text.to_string();
+    };
+    if text.contains(pat) {
+        let mut rep = [0u8; 4];
+        text.replace(pat, delim_ch.encode_utf8(&mut rep))
     } else {
         text.to_string()
     }
 }
 
-fn is_valid_uri_autolink(bytes: &[u8]) -> bool {
-    let Some(colon) = bytes.iter().position(|&b| b == b':') else {
-        return false;
-    };
-    if !(2..=AUTOLINK_SCHEME_SIZE_MAX).contains(&colon) || !bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    bytes[1..colon]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
-
 const fn is_email_atext(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-                | b'.'
-                | b'-'
-        )
+    matches!(
+        byte,
+        b'!'
+            | b'#'..=b'\''
+            | b'*'
+            | b'+'
+            | b'-'..=b'9'
+            | b'='
+            | b'?'
+            | b'A'..=b'Z'
+            | b'^'..=b'~'
+    )
 }
 
-fn is_valid_email_autolink(bytes: &[u8]) -> bool {
-    let Some(at) = bytes.iter().position(|&b| b == b'@') else {
-        return false;
-    };
-    if at == 0 || at + 1 >= bytes.len() {
-        return false;
-    }
-    if !bytes[..at].iter().all(|&b| is_email_atext(b)) {
-        return false;
-    }
-    let domain = &bytes[at + 1..];
-    for label in domain.split(|&b| b == b'.') {
-        if label.is_empty()
-            || label.len() > AUTOLINK_DOMAIN_SIZE_MAX
-            || !label[0].is_ascii_alphanumeric()
-            || !label[label.len() - 1].is_ascii_alphanumeric()
-            || !label
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
+fn finish_email_tail(cur: &mut RopeCursor<'_>, host_end: usize) -> Result<usize, Miss> {
+    loop {
+        let Some(first) = cur.peek() else {
+            return Err(Miss::Exhausted { read_to: host_end });
+        };
+        if !first.is_ascii_alphanumeric() {
+            return Err(Miss::Refused {
+                at: (cur.pos() + 1).min(host_end),
+            });
+        }
+        cur.step(1);
+        let mut size = 1usize;
+        let mut last_was_dash = false;
+        loop {
+            let Some(b) = cur.peek() else {
+                return Err(Miss::Exhausted { read_to: host_end });
+            };
+            if !last_was_dash && b == b'.' {
+                cur.step(1);
+                break;
+            }
+            if !last_was_dash && b == b'>' {
+                return Ok(cur.pos());
+            }
+            if (b.is_ascii_alphanumeric() || b == b'-') && size < AUTOLINK_DOMAIN_SIZE_MAX {
+                size += 1;
+                last_was_dash = b == b'-';
+                cur.step(1);
+            } else {
+                return Err(Miss::Refused {
+                    at: (cur.pos() + 1).min(host_end),
+                });
+            }
         }
     }
-    true
 }
 
-/// Classifies `bytes` (inside `<...>` after `find_autolink_stop` stops at `>`)
-/// as `Some(false)` for a URI autolink, `Some(true)` for an email autolink, or `None`.
-pub fn match_autolink_kind(bytes: &[u8]) -> Option<bool> {
-    if is_valid_uri_autolink(bytes) {
-        Some(false)
-    } else if is_valid_email_autolink(bytes) {
-        Some(true)
+/// Scans the inner payload of a URI or email `<...>` autolink starting right after `<`,
+/// returning `Ok((close_chevron_pos, is_email))` with `cur` positioned at `>`.
+pub fn scan_autolink_inner_cur(
+    cur: &mut RopeCursor<'_>,
+    host_end: usize,
+) -> Result<(usize, bool), Miss> {
+    let Some(first) = cur.peek() else {
+        return Err(Miss::Exhausted { read_to: host_end });
+    };
+    if first == b'@' {
+        return Err(Miss::Refused {
+            at: (cur.pos() + 1).min(host_end),
+        });
+    }
+    if first.is_ascii_alphabetic() {
+        cur.step(1);
+        let mut scheme_len = 1usize;
+        loop {
+            let Some(b) = cur.peek() else {
+                return Err(Miss::Exhausted { read_to: host_end });
+            };
+            if b == b':' && scheme_len >= 2 {
+                cur.step(1);
+                loop {
+                    let Some(ub) = cur.peek() else {
+                        return Err(Miss::Exhausted { read_to: host_end });
+                    };
+                    if ub == b'>' {
+                        return Ok((cur.pos(), false));
+                    }
+                    if ub <= 0x1F || matches!(ub, b' ' | b'<' | 0x7F) {
+                        return Err(Miss::Refused {
+                            at: (cur.pos() + 1).min(host_end),
+                        });
+                    }
+                    cur.step(1);
+                }
+            }
+            if (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                && scheme_len < AUTOLINK_SCHEME_SIZE_MAX
+            {
+                scheme_len += 1;
+                cur.step(1);
+            } else {
+                break;
+            }
+        }
+    } else if is_email_atext(first) {
+        cur.step(1);
     } else {
-        None
+        return Err(Miss::Refused {
+            at: (cur.pos() + 1).min(host_end),
+        });
+    }
+
+    loop {
+        let Some(b) = cur.peek() else {
+            return Err(Miss::Exhausted { read_to: host_end });
+        };
+        if b == b'@' {
+            cur.step(1);
+            let close_pos = finish_email_tail(cur, host_end)?;
+            return Ok((close_pos, true));
+        }
+        if is_email_atext(b) {
+            cur.step(1);
+        } else {
+            return Err(Miss::Refused {
+                at: (cur.pos() + 1).min(host_end),
+            });
+        }
     }
 }

@@ -1,11 +1,13 @@
-//! Isolated `L3` GFM protocol (`http://`, `https://`, `ftp://`) & `www.` autolink literal element.
+//! Isolated `L3` GFM protocol (`http://`, `https://`, `ftp://`), `www.`, & `Phase::PostText`
+//! email (`user@host`, `mailto:`, `xmpp:`) autolink literal elements.
 
 use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::contract::{ElemState, Feature, Miss, Phase, RuleId, NONE_LINK};
+use crate::kernel::inline::is_atext_byte;
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, PostTextHit,
+    SemanticHooks,
 };
-use crate::util::parts::unpipe_cell;
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::AUTOLINK_LITERAL,
@@ -32,6 +34,30 @@ pub const SPEC: ElementSpec = ElementSpec {
     }),
     semantic: SemanticHooks::inline(lower),
 };
+
+pub const EMAIL_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::EMAIL_AUTOLINK,
+    name: "email_autolink",
+    phase: Phase::PostText,
+    feature: Some(Feature::AutolinkLiteral),
+    starts: ByteMask::of(b"@"),
+    before: &[],
+    after: &[],
+    requires: &[],
+    block: None,
+    inline: Some(InlineHooks {
+        forms_link: true,
+        scan_post_text: Some(scan_email_post_text),
+        ..InlineHooks::simple(scan_post_noop, None)
+    }),
+    semantic: SemanticHooks::inline(lower_email),
+};
+
+fn scan_post_noop(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    InlineOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
 
 fn valid_www_prev(prev: Option<char>) -> bool {
     matches!(
@@ -141,8 +167,84 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 }
 
+fn scan_email_post_text(_features: u64, bytes: &[u8], out: &mut Vec<PostTextHit>) {
+    let mut at = 0usize;
+    let mut floor = 0usize;
+
+    while at < bytes.len() {
+        if bytes[at] == b'@' {
+            let mut user_start = at;
+            while user_start > floor && is_atext_byte(bytes[user_start - 1]) {
+                user_start -= 1;
+            }
+            if user_start < at {
+                let (full_start, proto_flag) = scan_email_proto(bytes, floor, user_start);
+                if let Some(end) = scan_email_domain(bytes, at + 1, proto_flag == 2) {
+                    let addr_str = core::str::from_utf8(&bytes[full_start..end]).unwrap_or("");
+                    let dest = if proto_flag == 0 {
+                        format!("mailto:{addr_str}")
+                    } else {
+                        addr_str.to_string()
+                    };
+                    out.push(PostTextHit {
+                        decoded_bounds: Bounds::new(full_start, end),
+                        flag: proto_flag,
+                        aux_text: Some(dest.into_boxed_str()),
+                    });
+                    at = end;
+                    floor = end;
+                    continue;
+                }
+            }
+        }
+        at += 1;
+    }
+}
+
+fn scan_email_proto(bytes: &[u8], floor: usize, user_start: usize) -> (usize, u16) {
+    if user_start > floor && bytes[user_start - 1] == b':' {
+        let mut p = user_start - 1;
+        while p > floor && bytes[p - 1].is_ascii_alphanumeric() {
+            p -= 1;
+        }
+        let scheme = &bytes[p..user_start - 1];
+        if scheme == b"xmpp" {
+            return (p, 2);
+        }
+        if scheme == b"mailto" {
+            return (p, 1);
+        }
+    }
+    (user_start, 0)
+}
+
+fn scan_email_domain(bytes: &[u8], start: usize, is_xmpp: bool) -> Option<usize> {
+    let mut idx = start;
+    let mut has_dot = false;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'-' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {}
+            b'/' if is_xmpp => {}
+            b'.' if idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric() => {
+                has_dot = true;
+            }
+            _ => break,
+        }
+        idx += 1;
+    }
+    if idx > start
+        && has_dot
+        && matches!(bytes[idx - 1], b'.' | b'A'..=b'Z' | b'a'..=b'z')
+        && bytes.get(idx) != Some(&b'@')
+    {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
-    let literal = unpipe_cell(&view.raw_str(), view.in_table_cell);
+    let literal = view.unescape_host(&view.raw_str());
     let dest = if state.flag == 1 {
         format!("http://{literal}")
     } else {
@@ -152,5 +254,14 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
         dest: Destination::Url(dest),
         title: None,
         content: vec![Node::new(Kind::Text { literal }, view.bounds)],
+    }
+}
+
+fn lower_email(view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {
+    let dest = view.aux_text(state.aux).unwrap_or("").to_string();
+    Kind::Link {
+        dest: Destination::Url(dest),
+        title: None,
+        content: children,
     }
 }

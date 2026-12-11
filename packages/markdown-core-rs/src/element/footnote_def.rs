@@ -11,7 +11,8 @@ use crate::kernel::probe::{
 use crate::util::classes::normalize_label;
 use crate::util::constant::{LINK_REFERENCE_SIZE_MAX, TAB_SIZE};
 use crate::util::parts::{
-    consume_indent_cols, is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
+    consume_indent_cols, is_blank_range, scan_indent_at, scan_str_delims_cur, skip_spaces_tabs,
+    strip_line_end, LinePos,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -120,15 +121,17 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         RuleId::FOOTNOTE_DEF,
     );
     if inner_start < label_end {
-        let label_cur = probe.store.cursor_in(Bounds::new(inner_start, label_end));
-        probe.sink.push_str_leaves(
+        let label_bounds = Bounds::new(inner_start, label_end);
+        let label_cur = probe.store.cursor_in(label_bounds);
+        let delims = scan_str_delims_cur(
             &label_cur,
-            Bounds::new(inner_start, label_end),
-            RecTag::CONTENT,
-            RuleId::FOOTNOTE_DEF,
+            label_bounds,
             probe.has_rule(RuleId::CHAR_ESCAPE),
             probe.has_rule(RuleId::CHAR_REFERENCE),
         );
+        probe
+            .sink
+            .push_str_leaves(label_bounds, &delims, RecTag::CONTENT, RuleId::FOOTNOTE_DEF);
     }
     probe.emit_delimiter(
         Bounds::new(label_end, label_end + 1),
@@ -215,8 +218,8 @@ fn lower_block(
     let lead_start = view.lead_start;
     let doc_len = view.doc_len;
     let label = view.aux_text(state.aux).map(str::to_string);
-    let seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
-    let content = seq.content;
+    let mut seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
+    let content = core::mem::take(&mut seq.content);
     let last_blank_no_eol = seq.tail_blank_end;
 
     let first_eol = view.text.next_line_end(lead_start).min(doc_len);
@@ -237,7 +240,8 @@ fn lower_block(
         Kind::Footnote { label, content },
         Bounds::new(lead_start, fn_end),
     );
-    let mut built = BuiltChild::block_node(RuleId::FOOTNOTE_DEF, state, raw_bounds, node);
+    let mut built =
+        BuiltChild::from_block_seq(RuleId::FOOTNOTE_DEF, state, raw_bounds, node, &seq, false);
     built.untrimmed_content_end = Some(untrimmed_end);
     built.tail_blank_end = last_blank_no_eol;
     built

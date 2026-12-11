@@ -3,14 +3,14 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, TapeAux};
 use crate::kernel::probe::{
-    BuiltChild, ByteMask, ElemRole, ElementSpec, EmailMode, InlineHooks, InlineNodeAction,
-    InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks, InlineNodeAction, InlineOutcome,
+    InlineProbe, LowerView, PostTextMode, SemanticHooks,
 };
 use crate::text::TextStore;
 use crate::util::character_reference::decode_at;
 
-const fn char_ref_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::DecodedInline
+const fn char_ref_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::DecodedInline
 }
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -36,7 +36,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
-        email_mode: char_ref_email_mode,
+        post_text_mode: char_ref_post_text_mode,
         decode_for_post_text: Some(decode_for_post_text),
         ..InlineHooks::simple(scan, None)
     }),

@@ -116,7 +116,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
     let trimmed_end = crate::util::parts::trim_end_spaces_tabs(probe.store, nb.pos, line_no_eol);
     if nb.pos < trimmed_end {
-        probe.emit_host(Bounds::new(nb.pos, trimmed_end), 0, false);
+        probe.emit_host(Bounds::new(nb.pos, trimmed_end), 0, None);
     }
     if trimmed_end < line_no_eol {
         probe.emit_leaf(

@@ -1,9 +1,9 @@
-//! Unified two-stage `L2` inline lexical, bracket, attention, and decoded-email
-//! engine (`Stage A BraStack -> Stage B DelimStack -> Stage C EmailStats`).
+//! Unified two-stage `L2` inline lexical, bracket, attention, and post-text
+//! engine (`Stage A BraStack -> Stage B DelimStack -> Stage C PostText`).
 //!
 //! Zero Markdown construct `RuleId`s or construct-specific branches live in this
 //! scheduler: all dispatch, pairing, bracket settling, unpaired prefix fallback,
-//! and post-text email visibility flow through [`PhaseTable`] and [`super::probe::InlineHooks`].
+//! and post-text scanning flow through [`PhaseTable`] and [`super::probe::InlineHooks`].
 
 use super::pair::{
     bra_ctx_bits, bra_stats, concat_bra, concat_delim, delim_close_compat_masks, delim_stats,
@@ -12,10 +12,10 @@ use super::pair::{
     DELIM_MIN_TWO, PAIR_WALLS_LABEL,
 };
 use super::probe::{
-    BarrenCache, BraFlow, BraItemInfo, BraState, DefLookup, DelimEntry, DelimFlow, DelimState,
-    DraftEvent, ElemState, EmailMode, EmailStats, InlineOutcome, InlineProbe, InlineSink, Miss,
-    PairCheck, PairToken, PairVerdict, SettledBra, SpanAhead, SpanOps, StackBra, StackDelim,
-    UrlExtent,
+    BarrenCache, BraFlow, BraItemInfo, BraState, ByteMask, DefLookup, DelimEntry, DelimFlow,
+    DelimState, DraftEvent, ElemState, EmailStats, InlineOutcome, InlineProbe, InlineSink, Miss,
+    PairCheck, PairToken, PairVerdict, PostTextHit, PostTextMode, SettledBra, SpanAhead, SpanOps,
+    StackBra, StackDelim, UrlExtent,
 };
 use super::seam::{delim_prefix_item_count, BraTransfer, DelimTransfer, SliceAhead};
 use super::table::PhaseTable;
@@ -665,7 +665,7 @@ enum LexItem {
         state: ElemState,
         events: Vec<DraftEvent>,
         has_word_break: bool,
-        is_cite_atom: bool,
+        splits_section_scope: bool,
     },
     PlainText {
         bounds: Bounds,
@@ -737,13 +737,12 @@ pub struct InlineHostOut {
     pub max_read_to: usize,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 struct InlineCtx<'a> {
     text: &'a TextStore,
     table: &'a PhaseTable,
     piece_owner: OwnerId,
     host: Bounds,
-    in_cell: bool,
+    host_delim: Option<u8>,
     holes: &'a [Bounds],
     defs: DefLookup<'a>,
     barren: &'a mut BarrenCache,
@@ -757,7 +756,7 @@ struct LexPass {
     unclosed_inner_ords: BTreeMap<u32, bool>,
     next_ord: u32,
     host: Bounds,
-    in_cell: bool,
+    host_delim: Option<u8>,
     is_root: bool,
 }
 
@@ -770,7 +769,7 @@ struct HostWorkFrame {
 fn find_next_nested_host(
     items: &[LexItem],
     from_item: usize,
-) -> Option<(usize, usize, Bounds, bool)> {
+) -> Option<(usize, usize, Bounds, Option<u8>)> {
     for (offset, item) in items[from_item..].iter().enumerate() {
         if let LexItem::Atom { events, .. } = item {
             for (ev_idx, ev) in events.iter().enumerate() {
@@ -779,7 +778,7 @@ fn find_next_nested_host(
                         from_item + offset,
                         ev_idx,
                         sub_host.bounds,
-                        sub_host.in_cell,
+                        sub_host.host_delim,
                     ));
                 }
             }
@@ -788,13 +787,13 @@ fn find_next_nested_host(
     None
 }
 
-/// Executes the unified `L2` two-stage inline engine + Stage-C decoded email post-pass
+/// Executes the unified `L2` two-stage inline engine + Stage-C decoded post-text pass
 /// over `host`, skipping any continuation container prefix `holes` zero-copy.
 pub fn run_inline_host(
     text: &TextStore,
     table: &PhaseTable,
     piece_owner: OwnerId,
-    (host, in_cell, holes): (Bounds, bool, &[Bounds]),
+    (host, host_delim, holes): (Bounds, Option<u8>, &[Bounds]),
     defs: DefLookup<'_>,
     ahead_opt: Option<SpanAhead<'_>>,
     barren: &mut BarrenCache,
@@ -803,7 +802,7 @@ pub fn run_inline_host(
         text,
         table,
         piece_owner,
-        (host, in_cell, holes),
+        (host, host_delim, holes),
         defs,
         (ahead_opt, None),
         barren,
@@ -831,7 +830,7 @@ pub fn run_inline_host_with_cuts(
     text: &TextStore,
     table: &PhaseTable,
     piece_owner: OwnerId,
-    (host, in_cell, holes): (Bounds, bool, &[Bounds]),
+    (host, host_delim, holes): (Bounds, Option<u8>, &[Bounds]),
     defs: DefLookup<'_>,
     (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
     barren: &mut BarrenCache,
@@ -865,7 +864,7 @@ pub fn run_inline_host_with_cuts(
             table,
             piece_owner,
             host,
-            in_cell,
+            host_delim,
             holes,
             defs,
             barren,
@@ -889,7 +888,7 @@ pub fn run_inline_host_with_cuts(
     // with zero recursion in the call graph so inner word breaks propagate to outer Stage B.
     while let Some(top_idx) = work_frames.len().checked_sub(1) {
         let from_item = work_frames[top_idx].scan_item_from;
-        if let Some((item_idx, ev_idx, sub_bounds, sub_in_cell)) =
+        if let Some((item_idx, ev_idx, sub_bounds, sub_host_delim)) =
             find_next_nested_host(&work_frames[top_idx].pass.items, from_item)
         {
             work_frames[top_idx].scan_item_from = item_idx;
@@ -901,7 +900,7 @@ pub fn run_inline_host_with_cuts(
                 table,
                 piece_owner,
                 host: sub_bounds,
-                in_cell: sub_in_cell,
+                host_delim: sub_host_delim,
                 holes,
                 defs,
                 barren: &mut sub_barren,
@@ -931,7 +930,7 @@ pub fn run_inline_host_with_cuts(
             table,
             piece_owner,
             host: done.pass.host,
-            in_cell: done.pass.in_cell,
+            host_delim: done.pass.host_delim,
             holes,
             defs,
             barren: &mut done_barren,
@@ -1014,7 +1013,7 @@ pub fn build_host_slice_ahead<'a>(
             table,
             piece_owner: OwnerId(1),
             host,
-            in_cell: false,
+            host_delim: None,
             holes: &[],
             defs,
             barren: &mut barren,
@@ -1028,7 +1027,7 @@ pub fn build_host_slice_ahead<'a>(
         table,
         piece_owner: OwnerId(1),
         host,
-        in_cell: false,
+        host_delim: None,
         holes: &[],
         defs,
         barren: &mut done_barren,
@@ -1063,7 +1062,7 @@ pub fn inline_crosses_cut(
         table,
         piece_owner: OwnerId(0),
         host,
-        in_cell: false,
+        host_delim: None,
         holes,
         defs: DefLookup::none(),
         barren: &mut barren,
@@ -1190,10 +1189,10 @@ fn lex_inline_pass_core(
 
     let mut items: Vec<LexItem> = Vec::new();
     let mut formed: Vec<FormedBracket> = Vec::new();
-    let mut shut_stack: Vec<(Bounds, bool)> = Vec::new();
+    let mut shut_stack: Vec<(Bounds, Option<RuleId>)> = Vec::new();
     let mut forced_marks: BTreeMap<usize, (usize, RecTag, u16)> = BTreeMap::new();
     let mut plain_dollars = 0usize;
-    let cite_from = ctx.host.start;
+    let opaque_from = ctx.host.start;
     let mut unresolved_ords: BTreeMap<u32, bool> = BTreeMap::new();
     let mut unclosed_inner_ords: BTreeMap<u32, bool> = BTreeMap::new();
     let mut next_ord = 0u32;
@@ -1458,7 +1457,7 @@ fn lex_inline_pass_core(
                         ctx.table
                             .spec_of(st.rule)
                             .and_then(|s| s.inline)
-                            .is_some_and(|ih| (ih.email_mode)(st) == EmailMode::DecodedInline)
+                            .is_some_and(|ih| (ih.post_text_mode)(st) == PostTextMode::DecodedInline)
                     })
             });
 
@@ -1546,7 +1545,7 @@ fn lex_inline_pass_core(
                             features: ctx.table.features_mask(),
                             cursor: cur,
                             host_bounds: ctx.host,
-                            in_table_cell: ctx.in_cell,
+                            host_delim: ctx.host_delim,
                             in_label: cur_in_label,
                             in_bracket: cur_in_bra,
                             after_note_open,
@@ -1613,17 +1612,17 @@ fn lex_inline_pass_core(
                             );
                             let atom_hooks = ctx.table.spec_of(state.rule).and_then(|sp| sp.inline);
                             let is_break = atom_hooks.is_some_and(|ih| ih.is_word_break);
-                            let is_cite = atom_hooks.is_some_and(|ih| ih.is_cite_atom);
+                            let splits_sec = atom_hooks.is_some_and(|ih| ih.splits_section_scope);
                             let is_tail_space = atom_hooks.is_some_and(|ih| ih.is_tail_space_break);
                             if !is_tail_space {
-                                shut_stack.push((Bounds::new(pos, next_pos), is_cite));
+                                shut_stack.push((Bounds::new(pos, next_pos), Some(state.rule)));
                             }
                             items.push(LexItem::Atom {
                                 bounds: Bounds::new(pos, next_pos),
                                 state,
                                 events,
                                 has_word_break: is_break,
-                                is_cite_atom: is_cite,
+                                splits_section_scope: splits_sec,
                             });
                             plain_dollars = 0;
                             cur.advance_to(next_pos);
@@ -1688,8 +1687,8 @@ fn lex_inline_pass_core(
                                                 open_bounds,
                                                 close_bounds: cand_bounds,
                                                 has_inner_link,
-                                                cite_spans: &shut_stack,
-                                                cite_from,
+                                                opaque_spans: &shut_stack,
+                                                opaque_from,
                                                 ahead,
                                                 defs: ctx.defs,
                                                 sink: &mut sink,
@@ -1769,7 +1768,7 @@ fn lex_inline_pass_core(
                                                     shut_stack.truncate(cut);
                                                     shut_stack.push((
                                                         Bounds::new(ob.start, resume_at),
-                                                        false,
+                                                        None,
                                                     ));
                                                     formed.push(FormedBracket {
                                                         open_ord: open.local_ord,
@@ -1829,7 +1828,7 @@ fn lex_inline_pass_core(
                                                     shut_stack.truncate(cut);
                                                     shut_stack.push((
                                                         Bounds::new(ob.start, next_pos),
-                                                        false,
+                                                        None,
                                                     ));
                                                 }
                                                 bra_state.entries =
@@ -1874,7 +1873,7 @@ fn lex_inline_pass_core(
                                                     shut_stack.truncate(cut);
                                                     shut_stack.push((
                                                         Bounds::new(ob.start, next_pos),
-                                                        false,
+                                                        None,
                                                     ));
                                                 }
                                                 bra_state.entries =
@@ -1905,7 +1904,7 @@ fn lex_inline_pass_core(
                                                     shut_stack.truncate(cut);
                                                     shut_stack.push((
                                                         Bounds::new(ob.start, next_pos),
-                                                        false,
+                                                        None,
                                                     ));
                                                 }
                                                 bra_state.entries =
@@ -2086,7 +2085,7 @@ fn lex_inline_pass_core(
         unclosed_inner_ords,
         next_ord,
         host: ctx.host,
-        in_cell: ctx.in_cell,
+        host_delim: ctx.host_delim,
         is_root,
     }
 }
@@ -2145,7 +2144,7 @@ fn scan_unpaired_suffix_as_delim(
                     .text
                     .cursor_in_with_holes(Bounds::new(rem_bounds.start, ctx.host.end), ctx.holes),
                 host_bounds: ctx.host,
-                in_table_cell: ctx.in_cell,
+                host_delim: ctx.host_delim,
                 in_label: false,
                 in_bracket: false,
                 after_note_open: false,
@@ -2216,25 +2215,21 @@ fn finish_inline_pass_core(
                         bounds: *bounds,
                         open_ord: Some(*ord),
                         close_ord: None,
-                        is_cite_atom: false,
+                        atom_rule: None,
                         is_plain_text: false,
                     },
                     LexItem::BracketClose { ord, bounds, .. } => BraItemInfo {
                         bounds: *bounds,
                         open_ord: None,
                         close_ord: Some(*ord),
-                        is_cite_atom: false,
+                        atom_rule: None,
                         is_plain_text: false,
                     },
-                    LexItem::Atom {
-                        bounds,
-                        is_cite_atom,
-                        ..
-                    } => BraItemInfo {
+                    LexItem::Atom { bounds, state, .. } => BraItemInfo {
                         bounds: *bounds,
                         open_ord: None,
                         close_ord: None,
-                        is_cite_atom: *is_cite_atom,
+                        atom_rule: Some(state.rule),
                         is_plain_text: false,
                     },
                     LexItem::PlainText { bounds, .. } | LexItem::MarkerLeaf { bounds, .. } => {
@@ -2242,7 +2237,7 @@ fn finish_inline_pass_core(
                             bounds: *bounds,
                             open_ord: None,
                             close_ord: None,
-                            is_cite_atom: false,
+                            atom_rule: None,
                             is_plain_text: true,
                         }
                     }
@@ -2251,7 +2246,7 @@ fn finish_inline_pass_core(
                             bounds: *bounds,
                             open_ord: None,
                             close_ord: None,
-                            is_cite_atom: false,
+                            atom_rule: None,
                             is_plain_text: false,
                         }
                     }
@@ -2558,10 +2553,10 @@ fn finish_inline_pass_core(
             }
             LexItem::Atom {
                 has_word_break,
-                is_cite_atom,
+                splits_section_scope,
                 ..
             } => {
-                if *is_cite_atom
+                if *splits_section_scope
                     && active_scopes.last().is_some_and(|s| {
                         s.splits_on_semi && s.unpaired_bra_depth == 0 && !s.seen_sec_key
                     })
@@ -3043,8 +3038,11 @@ fn finish_inline_pass_core(
         }
     }
 
-    // Stage C: Decoded `EmailStats`-bounded post-text pass driven by `Phase::PostText` rule.
-    if let Some(post_rule) = ctx.table.post_text_rule() {
+    // Stage C: Decoded post-text pass driven by active `Phase::PostText` rules.
+    let post_specs = ctx.table.rules_in(Phase::PostText);
+    if !post_specs.is_empty() {
+        let at_mask = ByteMask::of(b"@");
+        let all_at_starters = post_specs.iter().all(|sp| sp.starts == at_mask);
         if let Some((ref mut sa, wc)) = slice_opt {
             let piece_stats = compute_piece_decoded_email_stats(
                 ctx.text,
@@ -3058,13 +3056,12 @@ fn finish_inline_pass_core(
             for (p_idx, e_stats) in piece_stats.into_iter().enumerate() {
                 sa.set_piece_transfers(p_idx, None, None, Some(e_stats));
             }
-            let has_any_decoded_at = sa.tree().stats().is_some_and(|s| s.email.has_at);
-            if has_any_decoded_at {
-                out.email_stats = resolve_email_autolinks(
+            let has_starter = !all_at_starters || sa.tree().stats().is_some_and(|s| s.email.has_at);
+            if has_starter {
+                out.email_stats = resolve_post_text(
                     ctx.text,
                     ctx.table,
                     ctx.holes,
-                    post_rule,
                     &mut out.events,
                     &mut out.texts,
                     &out.attrs,
@@ -3073,11 +3070,10 @@ fn finish_inline_pass_core(
                 out.email_stats = sa.tree().stats().map(|s| s.email).unwrap_or_default();
             }
         } else {
-            out.email_stats = resolve_email_autolinks(
+            out.email_stats = resolve_post_text(
                 ctx.text,
                 ctx.table,
                 ctx.holes,
-                post_rule,
                 &mut out.events,
                 &mut out.texts,
                 &out.attrs,
@@ -3090,11 +3086,11 @@ fn finish_inline_pass_core(
 }
 
 #[inline]
-fn state_email_mode(table: &PhaseTable, state: ElemState) -> EmailMode {
+fn state_post_text_mode(table: &PhaseTable, state: ElemState) -> PostTextMode {
     table
         .spec_of(state.rule)
         .and_then(|sp| sp.inline)
-        .map_or(EmailMode::Opaque, |ih| (ih.email_mode)(state))
+        .map_or(PostTextMode::Opaque, |ih| (ih.post_text_mode)(state))
 }
 
 #[inline]
@@ -3139,15 +3135,15 @@ fn compute_piece_decoded_email_stats(
     };
 
     let mut opaque_depth = 0usize;
-    let mut opaque_stack: Vec<(RuleId, EmailMode, bool)> = Vec::new();
+    let mut opaque_stack: Vec<(RuleId, PostTextMode, bool)> = Vec::new();
     let mut idx = 0usize;
 
     while idx < events.len() {
         match &events[idx] {
             DraftEvent::Enter { start, state } => {
-                let mode = state_email_mode(table, *state);
-                if mode != EmailMode::DecodedInline {
-                    let is_opaque = mode == EmailMode::Opaque;
+                let mode = state_post_text_mode(table, *state);
+                if mode != PostTextMode::DecodedInline {
+                    let is_opaque = mode == PostTextMode::Opaque;
                     if is_opaque {
                         opaque_depth += 1;
                     }
@@ -3179,12 +3175,12 @@ fn compute_piece_decoded_email_stats(
             } if tag.as_delimiter().is_some_and(|(role, st)| {
                 st == MarkState::Paired && (*flag == 1 || role == MarkRole::Close)
             }) && opaque_stack.iter().rev().any(|(r, mode, _)| {
-                r.0 == *rule_or_depth && *mode == EmailMode::OpaqueAfterInner
+                r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
             }) =>
             {
                 if let Some((_, _, ref mut was_opaque)) =
                     opaque_stack.iter_mut().rev().find(|(r, mode, _)| {
-                        r.0 == *rule_or_depth && *mode == EmailMode::OpaqueAfterInner
+                        r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
                     })
                 {
                     if !*was_opaque {
@@ -3202,7 +3198,7 @@ fn compute_piece_decoded_email_stats(
 
         if opaque_depth == 0 {
             if let Some((pieces, decoded, next_idx)) =
-                collect_email_run(store, table, holes, events, &temp_aux, idx)
+                collect_post_text_run(store, table, holes, events, &temp_aux, idx)
             {
                 for (k, ep) in pieces.iter().enumerate() {
                     let dec_end = pieces.get(k + 1).map_or(decoded.len(), |n| n.decoded_start);
@@ -3257,8 +3253,8 @@ fn resolve_delim_pair_state(
                     open_bounds: None,
                     close_bounds: Bounds::new(ctx.host.end, ctx.host.end),
                     has_inner_link: false,
-                    cite_spans: &[],
-                    cite_from: ctx.host.end,
+                    opaque_spans: &[],
+                    opaque_from: ctx.host.end,
                     ahead,
                     defs: ctx.defs,
                     sink,
@@ -3418,7 +3414,7 @@ fn plain_range_has_word_space(
 }
 
 #[derive(Clone, Debug)]
-struct EmailPiece {
+struct PostTextPiece {
     event_start: usize,
     event_end: usize,
     bounds: Bounds,
@@ -3439,14 +3435,14 @@ fn reset_top_scope_floor(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
     }
 }
 
-/// Decodes post-Stage-B data and `EmailMode::DecodedInline` runs outside opaque constructs,
-/// computes [`EmailStats`], and wraps valid GFM email addresses in `post_rule`.
+/// Decodes post-Stage-B data and [`PostTextMode::DecodedInline`] runs outside opaque constructs,
+/// computes [`EmailStats`], and dispatches active `Phase::PostText` [`super::probe::InlineHooks::scan_post_text`]
+/// callbacks in topological order.
 #[allow(clippy::cast_possible_truncation)]
-fn resolve_email_autolinks(
+fn resolve_post_text(
     store: &TextStore,
     table: &PhaseTable,
     holes: &[Bounds],
-    post_rule: RuleId,
     events: &mut Vec<DraftEvent>,
     out_texts: &mut Vec<Box<str>>,
     attrs: &[Attributes],
@@ -3458,21 +3454,27 @@ fn resolve_email_autolinks(
         attrs: attrs.to_vec().into_boxed_slice(),
     };
 
+    let at_mask = ByteMask::of(b"@");
+    let post_specs = table.rules_in(Phase::PostText);
+    let features = table.features_mask();
+
     let mut stats = EmailStats {
         all_email_chars: true,
         ..EmailStats::default()
     };
     let mut out: Vec<DraftEvent> = Vec::with_capacity(events.len());
     let mut opaque_depth = 0usize;
-    let mut opaque_stack: Vec<(RuleId, EmailMode, bool)> = Vec::new();
+    let mut opaque_stack: Vec<(RuleId, PostTextMode, bool)> = Vec::new();
+    let mut hits: Vec<(RuleId, PostTextHit)> = Vec::new();
+    let mut rule_hits: Vec<PostTextHit> = Vec::new();
     let mut idx = 0usize;
 
     while idx < events.len() {
         match &events[idx] {
             DraftEvent::Enter { state, .. } => {
-                let mode = state_email_mode(table, *state);
-                if mode != EmailMode::DecodedInline {
-                    let is_opaque = mode == EmailMode::Opaque;
+                let mode = state_post_text_mode(table, *state);
+                if mode != PostTextMode::DecodedInline {
+                    let is_opaque = mode == PostTextMode::Opaque;
                     if is_opaque {
                         opaque_depth += 1;
                     }
@@ -3503,12 +3505,12 @@ fn resolve_email_autolinks(
             } if tag.as_delimiter().is_some_and(|(role, st)| {
                 st == MarkState::Paired && (*flag == 1 || role == MarkRole::Close)
             }) && opaque_stack.iter().rev().any(|(r, mode, _)| {
-                r.0 == *rule_or_depth && *mode == EmailMode::OpaqueAfterInner
+                r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
             }) =>
             {
                 if let Some((_, _, ref mut was_opaque)) =
                     opaque_stack.iter_mut().rev().find(|(r, mode, _)| {
-                        r.0 == *rule_or_depth && *mode == EmailMode::OpaqueAfterInner
+                        r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
                     })
                 {
                     if !*was_opaque {
@@ -3526,25 +3528,50 @@ fn resolve_email_autolinks(
 
         if opaque_depth == 0 {
             if let Some((pieces, decoded, next_idx)) =
-                collect_email_run(store, table, holes, events, &temp_aux, idx)
+                collect_post_text_run(store, table, holes, events, &temp_aux, idx)
             {
                 let run_stats = EmailStats::from_decoded(&decoded);
                 stats = stats.combine(run_stats);
-                if run_stats.has_at {
-                    let found = find_decoded_emails(&decoded);
-                    if !found.is_empty() {
-                        splice_found_emails(
-                            (store, holes, post_rule),
-                            events,
-                            out_texts,
-                            &pieces,
-                            &decoded,
-                            &found,
-                            &mut out,
-                        );
-                        idx = next_idx;
+                hits.clear();
+                for spec in post_specs {
+                    let Some(scan_fn) = spec.inline.and_then(|ih| ih.scan_post_text) else {
+                        continue;
+                    };
+                    let can_match = if spec.starts == at_mask {
+                        run_stats.has_at
+                    } else {
+                        decoded.iter().any(|&b| spec.starts.has(b))
+                    };
+                    if !can_match {
                         continue;
                     }
+                    rule_hits.clear();
+                    scan_fn(features, &decoded, &mut rule_hits);
+                    for hit in rule_hits.drain(..) {
+                        if hit.decoded_bounds.start < hit.decoded_bounds.end
+                            && hit.decoded_bounds.end <= decoded.len()
+                            && !hits.iter().any(|(_, prev)| {
+                                hit.decoded_bounds.start < prev.decoded_bounds.end
+                                    && prev.decoded_bounds.start < hit.decoded_bounds.end
+                            })
+                        {
+                            hits.push((spec.id, hit));
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    hits.sort_by_key(|(_, h)| h.decoded_bounds.start);
+                    splice_post_text_hits(
+                        (store, holes),
+                        events,
+                        out_texts,
+                        &pieces,
+                        &decoded,
+                        &hits,
+                        &mut out,
+                    );
+                    idx = next_idx;
+                    continue;
                 }
                 out.extend_from_slice(&events[idx..next_idx]);
                 idx = next_idx;
@@ -3561,14 +3588,14 @@ fn resolve_email_autolinks(
     stats
 }
 
-fn collect_email_run(
+fn collect_post_text_run(
     store: &TextStore,
     table: &PhaseTable,
     holes: &[Bounds],
     events: &[DraftEvent],
     aux: &TapeAux,
     start_idx: usize,
-) -> Option<(Vec<EmailPiece>, Vec<u8>, usize)> {
+) -> Option<(Vec<PostTextPiece>, Vec<u8>, usize)> {
     let mut pieces = Vec::new();
     let mut decoded = Vec::new();
     let mut idx = start_idx;
@@ -3594,7 +3621,7 @@ fn collect_email_run(
                     store
                         .cursor_in_with_holes(*bounds, holes)
                         .read_into(*bounds, &mut decoded);
-                    pieces.push(EmailPiece {
+                    pieces.push(PostTextPiece {
                         event_start: idx,
                         event_end: idx + 1,
                         bounds: *bounds,
@@ -3605,7 +3632,7 @@ fn collect_email_run(
                     if let Some(val) = aux.texts.get(*text_slot as usize) {
                         decoded.extend_from_slice(val.as_bytes());
                     }
-                    pieces.push(EmailPiece {
+                    pieces.push(PostTextPiece {
                         event_start: idx,
                         event_end: idx + 1,
                         bounds: *bounds,
@@ -3616,7 +3643,7 @@ fn collect_email_run(
                 idx += 1;
             }
             DraftEvent::Enter { state, .. }
-                if state_email_mode(table, *state) == EmailMode::DecodedInline =>
+                if state_post_text_mode(table, *state) == PostTextMode::DecodedInline =>
             {
                 let Some(decode_fn) = table
                     .spec_of(state.rule)
@@ -3649,7 +3676,7 @@ fn collect_email_run(
                 let dec_at = decoded.len();
                 let bounds = Bounds::new(span_start, span_end);
                 decode_fn(store, aux, *state, bounds, &mut decoded);
-                pieces.push(EmailPiece {
+                pieces.push(PostTextPiece {
                     event_start: idx,
                     event_end: close_idx + 1,
                     bounds,
@@ -3669,84 +3696,14 @@ fn collect_email_run(
     }
 }
 
-/// `(start_in_decoded, end_in_decoded, proto_flag)` where `proto_flag`: `0 = mailto_implicit`,
-/// `1 = mailto_explicit`, `2 = xmpp_explicit`.
-fn find_decoded_emails(bytes: &[u8]) -> Vec<(usize, usize, u16)> {
-    let mut spans = Vec::new();
-    let mut at = 0usize;
-    let mut floor = 0usize;
-
-    while at < bytes.len() {
-        if bytes[at] == b'@' {
-            let mut user_start = at;
-            while user_start > floor && is_atext_byte(bytes[user_start - 1]) {
-                user_start -= 1;
-            }
-            if user_start < at {
-                let (full_start, proto_flag) = scan_email_proto(bytes, floor, user_start);
-                if let Some(end) = scan_email_domain(bytes, at + 1, proto_flag == 2) {
-                    spans.push((full_start, end, proto_flag));
-                    at = end;
-                    floor = end;
-                    continue;
-                }
-            }
-        }
-        at += 1;
-    }
-    spans
-}
-
-fn scan_email_proto(bytes: &[u8], floor: usize, user_start: usize) -> (usize, u16) {
-    if user_start > floor && bytes[user_start - 1] == b':' {
-        let mut p = user_start - 1;
-        while p > floor && bytes[p - 1].is_ascii_alphanumeric() {
-            p -= 1;
-        }
-        let scheme = &bytes[p..user_start - 1];
-        if scheme == b"xmpp" {
-            return (p, 2);
-        }
-        if scheme == b"mailto" {
-            return (p, 1);
-        }
-    }
-    (user_start, 0)
-}
-
-fn scan_email_domain(bytes: &[u8], start: usize, is_xmpp: bool) -> Option<usize> {
-    let mut idx = start;
-    let mut has_dot = false;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'-' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {}
-            b'/' if is_xmpp => {}
-            b'.' if idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric() => {
-                has_dot = true;
-            }
-            _ => break,
-        }
-        idx += 1;
-    }
-    if idx > start
-        && has_dot
-        && matches!(bytes[idx - 1], b'.' | b'A'..=b'Z' | b'a'..=b'z')
-        && bytes.get(idx) != Some(&b'@')
-    {
-        Some(idx)
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::cast_possible_truncation)]
-fn splice_found_emails(
-    (store, holes, post_rule): (&TextStore, &[Bounds], RuleId),
+fn splice_post_text_hits(
+    (store, holes): (&TextStore, &[Bounds]),
     events: &[DraftEvent],
     out_texts: &mut Vec<Box<str>>,
-    pieces: &[EmailPiece],
+    pieces: &[PostTextPiece],
     decoded: &[u8],
-    found: &[(usize, usize, u16)],
+    hits: &[(RuleId, PostTextHit)],
     out: &mut Vec<DraftEvent>,
 ) {
     let mut owner_of = vec![0usize; decoded.len()];
@@ -3765,8 +3722,10 @@ fn splice_found_emails(
         cur.pos()
     };
 
-    let mut cuts: Vec<(usize, bool, u16, u32)> = Vec::with_capacity(found.len() * 2);
-    for &(dec_start, dec_end, proto_flag) in found {
+    let mut cuts: Vec<(usize, bool, RuleId, u16, u32)> = Vec::with_capacity(hits.len() * 2);
+    for (hit_rule, hit) in hits {
+        let dec_start = hit.decoded_bounds.start;
+        let dec_end = hit.decoded_bounds.end;
         let head = &pieces[owner_of[dec_start]];
         let tail = &pieces[owner_of[dec_end - 1]];
         let src_from = if head.is_plain_data {
@@ -3779,25 +3738,24 @@ fn splice_found_emails(
         } else {
             tail.bounds.end
         };
-        let addr_str = core::str::from_utf8(&decoded[dec_start..dec_end]).unwrap_or("");
-        let dest = if proto_flag == 0 {
-            format!("mailto:{addr_str}")
+        let aux_slot = if let Some(ref text) = hit.aux_text {
+            let slot = out_texts.len() as u32;
+            out_texts.push(text.clone());
+            slot
         } else {
-            addr_str.to_string()
+            NONE_LINK
         };
-        let aux_slot = out_texts.len() as u32;
-        out_texts.push(dest.into_boxed_str());
-        cuts.push((src_from, true, proto_flag, aux_slot));
-        cuts.push((src_to, false, proto_flag, aux_slot));
+        cuts.push((src_from, true, *hit_rule, hit.flag, aux_slot));
+        cuts.push((src_to, false, *hit_rule, hit.flag, aux_slot));
     }
 
     let mut cut_idx = 0usize;
-    let mut open_emails = 0usize;
+    let mut open_posts = 0usize;
 
     for piece in pieces {
         let mut cur_src = piece.bounds.start;
         while cut_idx < cuts.len() && cuts[cut_idx].0 <= piece.bounds.end {
-            let (place, is_enter, proto_flag, aux_slot) = cuts[cut_idx];
+            let (place, is_enter, hit_rule, hit_flag, aux_slot) = cuts[cut_idx];
             if !is_enter && place > cur_src && piece.is_plain_data && place <= piece.bounds.end {
                 out.push(DraftEvent::Leaf {
                     bounds: Bounds::new(cur_src, place),
@@ -3816,11 +3774,7 @@ fn splice_found_emails(
                     ..
                 } = *prior_ev
                 {
-                    let emit_tag = if open_emails > 0 {
-                        RecTag::CONTENT
-                    } else {
-                        tag
-                    };
+                    let emit_tag = if open_posts > 0 { RecTag::CONTENT } else { tag };
                     out.push(DraftEvent::Leaf {
                         bounds: Bounds::new(cur_src, place),
                         tag: emit_tag,
@@ -3839,22 +3793,22 @@ fn splice_found_emails(
                 break;
             }
             if is_enter {
-                open_emails += 1;
+                open_posts += 1;
                 out.push(DraftEvent::Enter {
                     start: place,
                     state: ElemState {
-                        rule: post_rule,
-                        flag: proto_flag,
+                        rule: hit_rule,
+                        flag: hit_flag,
                         word_a: 0,
                         word_b: 0,
                         aux: aux_slot,
                     },
                 });
             } else {
-                open_emails = open_emails.saturating_sub(1);
+                open_posts = open_posts.saturating_sub(1);
                 out.push(DraftEvent::Exit {
                     end: place,
-                    rule: post_rule,
+                    rule: hit_rule,
                 });
             }
             cut_idx += 1;
@@ -3870,11 +3824,7 @@ fn splice_found_emails(
                     ..
                 } = *prior_ev
                 {
-                    let emit_tag = if open_emails > 0 {
-                        RecTag::CONTENT
-                    } else {
-                        tag
-                    };
+                    let emit_tag = if open_posts > 0 { RecTag::CONTENT } else { tag };
                     out.push(DraftEvent::Leaf {
                         bounds: Bounds::new(cur_src, piece.bounds.end),
                         tag: emit_tag,
@@ -3890,13 +3840,13 @@ fn splice_found_emails(
     }
 
     while cut_idx < cuts.len() {
-        let (place, is_enter, proto_flag, aux_slot) = cuts[cut_idx];
+        let (place, is_enter, hit_rule, hit_flag, aux_slot) = cuts[cut_idx];
         if is_enter {
             out.push(DraftEvent::Enter {
                 start: place,
                 state: ElemState {
-                    rule: post_rule,
-                    flag: proto_flag,
+                    rule: hit_rule,
+                    flag: hit_flag,
                     word_a: 0,
                     word_b: 0,
                     aux: aux_slot,
@@ -3905,7 +3855,7 @@ fn splice_found_emails(
         } else {
             out.push(DraftEvent::Exit {
                 end: place,
-                rule: post_rule,
+                rule: hit_rule,
             });
         }
         cut_idx += 1;

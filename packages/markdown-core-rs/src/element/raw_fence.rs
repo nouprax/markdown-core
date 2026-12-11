@@ -11,8 +11,8 @@ use crate::kernel::probe::{
 use crate::text::CloserMask;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    consume_indent_cols, decode_string_content, is_blank_range, scan_indent_at, skip_spaces_tabs,
-    strip_line_end, trim_end_spaces_tabs, LinePos,
+    consume_indent_cols, decode_escaped_str, is_blank_range, scan_indent_at, scan_str_delims_cur,
+    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos,
 };
 
 const TRIM_WS: &[char] = &[' ', '\t', '\n', '\r'];
@@ -99,7 +99,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let mut is_formula = false;
     if info_start < info_end {
         let raw_info = probe.store.slice_str(Bounds::new(info_start, info_end));
-        let decoded = decode_string_content(&raw_info, true, false);
+        let decoded = decode_escaped_str(&raw_info, true);
         if probe.has_feature(Feature::Formulas) && decoded.trim_matches(TRIM_WS) == "formula" {
             is_formula = true;
         }
@@ -148,13 +148,13 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             }
         }
         let first_part_end = split_cur.pos();
+        let first_bounds = Bounds::new(info_start, first_part_end);
+        let first_delims = scan_str_delims_cur(&base_cur, first_bounds, allow_esc, allow_ref);
         probe.sink.push_str_leaves(
-            &base_cur,
-            Bounds::new(info_start, first_part_end),
+            first_bounds,
+            &first_delims,
             RecTag::LITERAL,
             RuleId::RAW_FLOW,
-            allow_esc,
-            allow_ref,
         );
         let meta_start = skip_spaces_tabs(probe.store, first_part_end, info_end);
         if first_part_end < meta_start {
@@ -166,13 +166,13 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             );
         }
         if meta_start < info_end {
+            let meta_bounds = Bounds::new(meta_start, info_end);
+            let meta_delims = scan_str_delims_cur(&base_cur, meta_bounds, allow_esc, allow_ref);
             probe.sink.push_str_leaves(
-                &base_cur,
-                Bounds::new(meta_start, info_end),
+                meta_bounds,
+                &meta_delims,
                 RecTag::LITERAL,
                 RuleId::RAW_FLOW,
-                allow_esc,
-                allow_ref,
             );
         }
     }

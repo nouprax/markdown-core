@@ -7,7 +7,7 @@ use crate::kernel::probe::{
     InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
 use crate::text::TextStore;
-use crate::util::parts::{peel_line_tail_attributes, scan_attributes_cur};
+use crate::util::parts::{scan_attributes, scan_attributes_cur, trim_end_spaces_tabs, ParsedAttrs};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::ATTRIBUTES_INLINE,
@@ -36,6 +36,35 @@ pub const SPEC: ElementSpec = ElementSpec {
         command: None,
     },
 };
+
+fn peel_line_tail_attributes(
+    store: &TextStore,
+    content_start: usize,
+    line_end_no_eol: usize,
+) -> Option<(usize, usize, ParsedAttrs)> {
+    let trimmed_end = trim_end_spaces_tabs(store, content_start, line_end_no_eol);
+    if trimmed_end <= content_start || store.byte_at(trimmed_end - 1) != Some(b'}') {
+        return None;
+    }
+    let mut cur = store.cursor_in(Bounds::new(content_start, trimmed_end));
+    while let Some(b) = cur.peek() {
+        let pos = cur.pos();
+        if b == b'\\' && cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation()) {
+            cur.step(2);
+            continue;
+        }
+        if b == b'{' {
+            if let Ok(parsed) = scan_attributes(store, pos, trimmed_end, true) {
+                if parsed.end_pos == trimmed_end {
+                    let text_end = trim_end_spaces_tabs(store, content_start, pos);
+                    return Some((text_end, pos, parsed));
+                }
+            }
+        }
+        cur.step(1);
+    }
+    None
+}
 
 fn peel_line_tail(
     store: &TextStore,

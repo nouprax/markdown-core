@@ -11,7 +11,7 @@ pub use crate::contract::{ElemState, Miss, OwnerId};
 use crate::sum::SumTree;
 use crate::text::{RopeCursor, TextStore};
 use crate::util::parts::{
-    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, unpipe_cell, LinePos,
+    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, unescape_host_delim, LinePos,
 };
 
 /// Flag bit on `RecTag::EXIT` indicating an inherited frame closed at `prev_end < piece_bounds.start`.
@@ -524,7 +524,7 @@ pub enum FlowKind {
 pub struct HostSpan {
     pub bounds: Bounds,
     pub slot: u16,
-    pub in_cell: bool,
+    pub host_delim: Option<u8>,
 }
 
 /// Pending tape event recorded into a transactional [`ClaimSink`] or [`InlineSink`].
@@ -618,11 +618,11 @@ impl ClaimSink {
         });
     }
 
-    pub fn push_host(&mut self, bounds: Bounds, slot: u16, in_cell: bool) {
+    pub fn push_host(&mut self, bounds: Bounds, slot: u16, host_delim: Option<u8>) {
         self.events.push(DraftEvent::Host(HostSpan {
             bounds,
             slot,
-            in_cell,
+            host_delim,
         }));
     }
 
@@ -703,20 +703,16 @@ impl ClaimSink {
 
     pub fn push_str_leaves(
         &mut self,
-        base_cur: &RopeCursor<'_>,
         bounds: Bounds,
+        delims: &[(Bounds, MarkRole, MarkState)],
         default_tag: RecTag,
         owner_rule: RuleId,
-        allow_esc: bool,
-        allow_ref: bool,
     ) {
         if bounds.start >= bounds.end {
             return;
         }
-        let delims =
-            crate::util::parts::scan_str_delims_cur(base_cur, bounds, allow_esc, allow_ref);
         let mut cur_pos = bounds.start;
-        for (d_bounds, role, st) in delims {
+        for &(d_bounds, role, st) in delims {
             if cur_pos < d_bounds.start {
                 self.push_leaf(
                     Bounds::new(cur_pos, d_bounds.start),
@@ -1301,8 +1297,8 @@ impl BlockProbe<'_, '_> {
         self.sink.push_exit(end, rule);
     }
 
-    pub fn emit_host(&mut self, bounds: Bounds, slot: u16, in_cell: bool) {
-        self.sink.push_host(bounds, slot, in_cell);
+    pub fn emit_host(&mut self, bounds: Bounds, slot: u16, host_delim: Option<u8>) {
+        self.sink.push_host(bounds, slot, host_delim);
     }
 
     pub fn emit_def(&mut self, def: DefRecord) {
@@ -1360,7 +1356,7 @@ pub struct BlockHooks {
     pub is_blank_line: bool,
     pub preempts_container: bool,
     pub excludes_tail_blanks: bool,
-    pub in_table_cell: bool,
+    pub host_delim: Option<u8>,
     pub peel_prose_tail: Option<PeelProseTailFn>,
 }
 
@@ -1376,7 +1372,7 @@ impl BlockHooks {
             is_blank_line: false,
             preempts_container: false,
             excludes_tail_blanks: false,
-            in_table_cell: false,
+            host_delim: None,
             peel_prose_tail: None,
         }
     }
@@ -1522,20 +1518,16 @@ impl InlineSink {
 
     pub fn push_str_leaves(
         &mut self,
-        base_cur: &RopeCursor<'_>,
         bounds: Bounds,
+        delims: &[(Bounds, MarkRole, MarkState)],
         default_tag: RecTag,
         owner_rule: RuleId,
-        allow_esc: bool,
-        allow_ref: bool,
     ) {
         if bounds.start >= bounds.end {
             return;
         }
-        let delims =
-            crate::util::parts::scan_str_delims_cur(base_cur, bounds, allow_esc, allow_ref);
         let mut cur_pos = bounds.start;
-        for (d_bounds, role, st) in delims {
+        for &(d_bounds, role, st) in delims {
             if cur_pos < d_bounds.start {
                 self.push_leaf(
                     Bounds::new(cur_pos, d_bounds.start),
@@ -1565,7 +1557,7 @@ pub struct InlineProbe<'a, 'b> {
     pub features: u64,
     pub cursor: RopeCursor<'a>,
     pub host_bounds: Bounds,
-    pub in_table_cell: bool,
+    pub host_delim: Option<u8>,
     pub in_label: bool,
     pub in_bracket: bool,
     pub after_note_open: bool,
@@ -1585,6 +1577,10 @@ impl InlineProbe<'_, '_> {
     #[inline]
     pub fn has_feature(&self, feature: Feature) -> bool {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
+    }
+
+    pub fn unescape_host(&self, text: &str) -> String {
+        unescape_host_delim(text, self.host_delim)
     }
 
     /// Records that the opener prefix `[start..open_end)` of this inline construct is whole
@@ -1664,8 +1660,7 @@ pub enum InlineOutcome {
         read_to: usize,
         token: PairToken,
     },
-    /// Consumes `[pos..next_pos)` as plain text while recording `read_to` lookahead
-    /// (e.g. `mailto:` / `xmpp:` scheme validation before Stage-C email resolution).
+    /// Consumes `[pos..next_pos)` as plain text while recording `read_to` lookahead.
     Plain {
         next_pos: usize,
         read_to: usize,
@@ -1682,8 +1677,8 @@ pub struct PairCheck<'a, 'b> {
     pub open_bounds: Option<Bounds>,
     pub close_bounds: Bounds,
     pub has_inner_link: bool,
-    pub cite_spans: &'b [(Bounds, bool)],
-    pub cite_from: usize,
+    pub opaque_spans: &'b [(Bounds, Option<RuleId>)],
+    pub opaque_from: usize,
     pub ahead: SpanAhead<'b>,
     pub defs: DefLookup<'b>,
     pub sink: &'b mut InlineSink,
@@ -1726,12 +1721,12 @@ pub enum PairVerdict {
     Pass,
 }
 
-/// Stage-C email autolink post-pass visibility declared by an [`ElementSpec`].
+/// Stage-C `Phase::PostText` visibility declared by an [`ElementSpec`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EmailMode {
-    /// Post-text email scanning skips the entire construct.
+pub enum PostTextMode {
+    /// Post-text scanning skips the entire construct.
     Opaque,
-    /// Post-text email scanning traverses inside the construct's prose children.
+    /// Post-text scanning traverses inside the construct's prose children.
     Transparent,
     /// Transparent inside the label before [`MarkRole::Inner`], opaque inside the resource/ref tail.
     OpaqueAfterInner,
@@ -1739,9 +1734,20 @@ pub enum EmailMode {
     DecodedInline,
 }
 
-const fn default_email_mode(_: ElemState) -> EmailMode {
-    EmailMode::Opaque
+const fn default_post_text_mode(_: ElemState) -> PostTextMode {
+    PostTextMode::Opaque
 }
+
+/// One construct match discovered over a decoded `Phase::PostText` run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostTextHit {
+    pub decoded_bounds: Bounds,
+    pub flag: u16,
+    pub aux_text: Option<Box<str>>,
+}
+
+/// `Phase::PostText` recognizer callback over a contiguous decoded byte run.
+pub type ScanPostTextFn = fn(u64, &[u8], &mut Vec<PostTextHit>);
 
 /// Info record of one Stage-A lexical item passed to [`InlineHooks::settle_brackets`].
 #[derive(Clone, Copy, Debug)]
@@ -1749,7 +1755,7 @@ pub struct BraItemInfo {
     pub bounds: Bounds,
     pub open_ord: Option<u32>,
     pub close_ord: Option<u32>,
-    pub is_cite_atom: bool,
+    pub atom_rule: Option<RuleId>,
     pub is_plain_text: bool,
 }
 
@@ -1769,7 +1775,7 @@ pub struct SettledBra {
 /// Single-line trailing `{attrs}` peeler signature on [`InlineHooks`].
 pub type PeelLineTailFn = fn(&TextStore, usize, usize, &mut ClaimSink) -> Option<(usize, Bounds)>;
 
-/// Post-Stage-A nested bracket state reconciliation hook (e.g. Pandoc citation tail downgrading).
+/// Post-Stage-A nested bracket state reconciliation hook.
 pub type SettleBracketsFn = fn(&TextStore, &[Bounds], &[BraItemInfo], &mut [SettledBra]);
 
 pub const fn accepts_inline_attrs(_: ElemState) -> bool {
@@ -1792,13 +1798,14 @@ pub struct InlineHooks {
     pub depends_on_bra_ctx_bytes: ByteMask,
     pub is_word_break: bool,
     pub forms_link: bool,
-    pub is_cite_atom: bool,
+    pub splits_section_scope: bool,
     pub attaches_inline_attrs: fn(ElemState) -> bool,
     pub absorbs_tail_attrs: bool,
     pub is_tail_space_break: bool,
     pub unpaired_prefix_len: u8,
-    pub email_mode: fn(ElemState) -> EmailMode,
+    pub post_text_mode: fn(ElemState) -> PostTextMode,
     pub decode_for_post_text: Option<DecodePostTextFn>,
+    pub scan_post_text: Option<ScanPostTextFn>,
     pub peel_line_tail: Option<PeelLineTailFn>,
     pub splits_scope_on_semi: Option<fn(ElemState) -> bool>,
     pub settle_brackets: Option<SettleBracketsFn>,
@@ -1815,13 +1822,14 @@ impl InlineHooks {
             depends_on_bra_ctx_bytes: ByteMask::NONE,
             is_word_break: false,
             forms_link: false,
-            is_cite_atom: false,
+            splits_section_scope: false,
             attaches_inline_attrs: no_inline_attrs,
             absorbs_tail_attrs: true,
             is_tail_space_break: false,
             unpaired_prefix_len: 0,
-            email_mode: default_email_mode,
+            post_text_mode: default_post_text_mode,
             decode_for_post_text: None,
+            scan_post_text: None,
             peel_line_tail: None,
             splits_scope_on_semi: None,
             settle_brackets: None,
@@ -1904,8 +1912,8 @@ pub struct BuiltChild {
     pub accepts_tail_block_id: bool,
     pub suppress_delimiters: bool,
     pub untrimmed_content_end: Option<usize>,
-    pub item_has_inner_loose: bool,
-    pub item_has_tail_blank: bool,
+    pub has_inner_loose: bool,
+    pub has_tail_blank: bool,
     pub def_body_lead_end: Option<usize>,
     pub tail_blank_end: Option<usize>,
 }
@@ -1926,11 +1934,31 @@ impl BuiltChild {
             accepts_tail_block_id: false,
             suppress_delimiters: false,
             untrimmed_content_end: Some(end),
-            item_has_inner_loose: false,
-            item_has_tail_blank: false,
+            has_inner_loose: false,
+            has_tail_blank: false,
             def_body_lead_end: None,
             tail_blank_end: None,
         }
+    }
+
+    /// Builds a container [`BuiltChild`] from its assembled [`BlockSeqOut`], uniformly
+    /// propagating inner looseness and (when `carries_tail_blank` is `true`, e.g. unclosed
+    /// directive containers and list items) trailing blank lines to enclosing list tightness.
+    pub fn from_block_seq(
+        rule: RuleId,
+        state: ElemState,
+        raw_bounds: Bounds,
+        node: Node,
+        seq: &BlockSeqOut,
+        carries_tail_blank: bool,
+    ) -> Self {
+        let mut built = Self::block_node(rule, state, raw_bounds, node);
+        built.has_inner_loose = seq.has_inner_loose;
+        if carries_tail_blank {
+            built.has_tail_blank = seq.has_tail_blank;
+            built.tail_blank_end = seq.tail_blank_end;
+        }
+        built
     }
 
     pub fn inline_action(
@@ -1953,8 +1981,8 @@ impl BuiltChild {
             accepts_tail_block_id: false,
             suppress_delimiters: false,
             untrimmed_content_end: None,
-            item_has_inner_loose: false,
-            item_has_tail_blank: false,
+            has_inner_loose: false,
+            has_tail_blank: false,
             def_body_lead_end: None,
             tail_blank_end: None,
         }
@@ -1980,8 +2008,8 @@ impl BuiltChild {
             accepts_tail_block_id: false,
             suppress_delimiters: false,
             untrimmed_content_end: None,
-            item_has_inner_loose: false,
-            item_has_tail_blank: false,
+            has_inner_loose: false,
+            has_tail_blank: false,
             def_body_lead_end: None,
             tail_blank_end: None,
         }
@@ -2001,8 +2029,8 @@ impl BuiltChild {
             accepts_tail_block_id: false,
             suppress_delimiters: false,
             untrimmed_content_end: None,
-            item_has_inner_loose: false,
-            item_has_tail_blank: false,
+            has_inner_loose: false,
+            has_tail_blank: false,
             def_body_lead_end: None,
             tail_blank_end: None,
         }
@@ -2117,7 +2145,7 @@ pub struct LowerView<'a> {
     pub holes: &'a [Bounds],
     pub doc_len: usize,
     pub features: u64,
-    pub in_table_cell: bool,
+    pub host_delim: Option<u8>,
     pub excludes_tail_blanks: bool,
     pub at_doc_end: bool,
 }
@@ -2126,6 +2154,10 @@ impl<'a> LowerView<'a> {
     #[inline]
     pub fn has_feature(&self, feature: Feature) -> bool {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
+    }
+
+    pub fn unescape_host(&self, text: &str) -> String {
+        unescape_host_delim(text, self.host_delim)
     }
 
     pub fn raw_str(&self) -> String {
@@ -2281,12 +2313,12 @@ impl<'a> LowerView<'a> {
         &self,
         as_code_space: bool,
         strip_delims: bool,
-        unpipe_in_cell: bool,
+        unescape_delim: bool,
     ) -> String {
         let mut raw = String::new();
         let mut after_break = false;
         let mut prev_cr_end: Option<usize> = None;
-        let do_unpipe = unpipe_in_cell && self.in_table_cell;
+        let active_delim = unescape_delim.then_some(self.host_delim).flatten();
         for leaf in self.leaves {
             let include = if strip_delims {
                 leaf.tag == RecTag::CONTENT || leaf.tag == RecTag::LITERAL
@@ -2302,7 +2334,7 @@ impl<'a> LowerView<'a> {
                     &mut after_break,
                     &mut prev_cr_end,
                 );
-                raw.push_str(&unpipe_cell(&piece, do_unpipe));
+                raw.push_str(&unescape_host_delim(&piece, active_delim));
             }
         }
         raw
@@ -2315,7 +2347,7 @@ impl<'a> LowerView<'a> {
             self.holes,
             self.leaves,
             children,
-            self.in_table_cell,
+            self.host_delim,
             trim_end,
         )
     }
@@ -2332,7 +2364,7 @@ impl<'a> LowerView<'a> {
             self.holes,
             leaves,
             children,
-            self.in_table_cell,
+            self.host_delim,
             trim_end,
         )
     }

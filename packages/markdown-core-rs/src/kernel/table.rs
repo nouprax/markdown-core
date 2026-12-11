@@ -103,7 +103,6 @@ pub struct PhaseTable {
     prose_fallback: Option<RuleId>,
     blank_line_rule: Option<RuleId>,
     tail_space_break_rule: Option<RuleId>,
-    post_text_rule: Option<RuleId>,
 }
 
 const fn phase_slot(phase: Phase) -> usize {
@@ -273,10 +272,6 @@ impl PhaseTable {
             .iter()
             .find(|spec| spec.block.is_some_and(|b| b.is_blank_line))
             .map(|spec| spec.id);
-        let post_text_rule = phases[phase_slot(Phase::PostText)]
-            .specs
-            .first()
-            .map(|spec| spec.id);
 
         let id = compute_profile_id(features_mask, &phases, &ov_map);
         Ok(Self {
@@ -290,7 +285,6 @@ impl PhaseTable {
             prose_fallback,
             blank_line_rule,
             tail_space_break_rule,
-            post_text_rule,
         })
     }
 
@@ -360,11 +354,6 @@ impl PhaseTable {
     #[inline]
     pub const fn tail_space_break_rule(&self) -> Option<RuleId> {
         self.tail_space_break_rule
-    }
-
-    #[inline]
-    pub const fn post_text_rule(&self) -> Option<RuleId> {
-        self.post_text_rule
     }
 
     #[inline]

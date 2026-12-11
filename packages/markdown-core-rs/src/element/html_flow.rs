@@ -13,7 +13,7 @@ use crate::util::constant::{
     HTML_BLOCK_NAMES, HTML_CDATA_PREFIX, HTML_RAW_NAMES, HTML_RAW_SIZE_MAX, TAB_SIZE,
 };
 use crate::util::parts::{
-    is_blank_range, scan_html_tag_alone, scan_indent_at, strip_line_end, trim_end_spaces_tabs,
+    is_blank_range, scan_html_tag_alone_cur, scan_indent_at, strip_line_end, trim_end_spaces_tabs,
     LinePos,
 };
 
@@ -224,7 +224,8 @@ fn scan_html_flow_open(
     }
 
     if !prose_open {
-        if let Ok(tag_end) = scan_html_tag_alone(store, start, line_end_no_eol) {
+        let tag_cur = store.cursor_in(Bounds::new(start, line_end_no_eol));
+        if let Ok(tag_end) = scan_html_tag_alone_cur(&tag_cur, start, line_end_no_eol) {
             if is_blank_range(store, tag_end, line_end_no_eol) {
                 return Some((HtmlFlowKind::CompleteTag, false));
             }
