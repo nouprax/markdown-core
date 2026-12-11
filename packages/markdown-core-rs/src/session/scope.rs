@@ -13,8 +13,13 @@
 use crate::ast::{Kind, Node};
 use crate::construct::citation::CiteScan;
 use crate::event::Name;
-use crate::session::sum::View;
+#[cfg(test)]
+pub use crate::kernel::seam::{
+    AutolinkClose, BraTransfer, CiteScan as SeamCiteScan, DelimTransfer, EscCloseStats, PeerTail,
+    RawDestStats, RawUnescapedClose, SliceAhead, TickRunStats, UrlStats, UrlTrans, WideTickIndex,
+};
 use crate::session::tree::{CloseTail, LeafLines, OpenHead, TileItem, TileNode};
+use crate::sum::View;
 
 /// What a peer leaves for the peer after it to fuse with: for a container
 /// that is still open, what it leaves once it closes.
@@ -124,25 +129,99 @@ pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
 }
 
 /// What the lines of a list item's content do to its list.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BodyRun {
-    /// The item is loose.
+    /// Two unfused peer blocks with a blank line between them are in it.
     pub loose: bool,
-    /// A block is in it.
-    pub block: bool,
-    /// A blank line is in it.
-    pub blank: bool,
+    /// At least one peer block is in it.
+    pub has_block: bool,
+    /// A blank line is before its first peer block (or in a block-less stretch).
+    pub lead_blank: bool,
+    /// A blank line is after its last peer block (or in a block-less stretch).
+    pub tail_blank: bool,
+    pub first: LeftBorder,
+    pub last: RightBorder,
 }
 
 impl BodyRun {
-    /// The lines of `self` and then those of `next`: a block after a blank
-    /// line makes the item loose.
+    #[must_use]
+    pub const fn blank() -> Self {
+        Self {
+            loose: false,
+            has_block: false,
+            lead_blank: true,
+            tail_blank: true,
+            first: LeftBorder::Vacant,
+            last: RightBorder::Vacant,
+        }
+    }
+
+    #[must_use]
+    pub const fn block(first: LeftBorder, last: RightBorder) -> Self {
+        Self {
+            loose: false,
+            has_block: true,
+            lead_blank: false,
+            tail_blank: false,
+            first,
+            last,
+        }
+    }
+
+    /// Whether a complete list item body represented by `self` makes its list loose.
+    #[must_use]
+    pub const fn is_loose(self) -> bool {
+        self.loose || (self.lead_blank && self.has_block)
+    }
+
+    /// The lines of `self` and then those of `next`: a blank line between two
+    /// peer blocks makes the item loose unless those two peers fuse into one
+    /// wrapper block (`List` or `DefinitionList`).
     #[must_use]
     pub fn then(self, next: Self) -> Self {
-        Self {
-            loose: self.loose || next.loose || (self.blank && next.block),
-            block: self.block || next.block,
-            blank: self.blank || next.blank,
+        match (self.has_block, next.has_block) {
+            (false, false) => {
+                let has_blank = self.lead_blank || next.lead_blank;
+                Self {
+                    loose: self.loose || next.loose,
+                    has_block: false,
+                    lead_blank: has_blank,
+                    tail_blank: has_blank,
+                    first: LeftBorder::Vacant,
+                    last: RightBorder::Vacant,
+                }
+            }
+            (true, false) => Self {
+                loose: self.loose || next.loose,
+                has_block: true,
+                lead_blank: self.lead_blank,
+                tail_blank: self.tail_blank || next.lead_blank,
+                first: self.first,
+                last: self.last,
+            },
+            (false, true) => Self {
+                loose: self.loose || next.loose,
+                has_block: true,
+                lead_blank: self.lead_blank || next.lead_blank,
+                tail_blank: next.tail_blank,
+                first: next.first,
+                last: next.last,
+            },
+            (true, true) => {
+                let between_blank = self.tail_blank || next.lead_blank;
+                let wraps_as_one = !matches!(next.first, LeftBorder::Anchor { .. })
+                    && peer_fuses(self.last, next.first);
+                let seam_loose = between_blank && !wraps_as_one;
+                Self {
+                    loose: self.loose || next.loose || seam_loose,
+                    has_block: true,
+                    lead_blank: self.lead_blank,
+                    tail_blank: next.tail_blank,
+                    first: self.first,
+                    last: next.last,
+                }
+            }
         }
     }
 }
@@ -301,6 +380,7 @@ impl ScopeStats {
             first,
             last,
             open_least_end,
+            outer_body: BodyRun::block(first, last),
             defs,
             ..Self::default()
         }
@@ -435,6 +515,9 @@ impl ScopeStats {
                 out.end = Some(rel_line_span.end);
             }
         }
+        let mut body = BodyRun::block(out.first, out.last);
+        body.tail_blank = out.tail_blank;
+        out.outer_body = body;
         out
     }
 }
@@ -787,7 +870,7 @@ impl Lex {
 ///
 /// Two summaries are summed up where a node of the tree is built
 /// ([`TileStats::combine`]). A reader sums up the part that it reads
-/// ([`View`]): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
+/// (`View`): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
 /// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`], [`Bares`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileStats {
@@ -910,7 +993,9 @@ impl TileStats {
             out.veil.open = false;
         }
         match item {
-            TileItem::ItemStep { .. } => {}
+            TileItem::ItemStep { .. } => {
+                out.scope.outer_body = BodyRun::blank();
+            }
             TileItem::Open(head) => {
                 out.balance.opens = 1;
                 out.scope = ScopeStats::of_open(head);
@@ -1441,13 +1526,16 @@ impl Peers {
                 scope.end = next_end;
             }
             scope.end_leads = false;
-            scope.loose |= left.tail_body.then(next.lead_body).loose;
+            scope.loose |= left.tail_body.then(next.lead_body).is_loose();
             // A blank line after the list item that `right` closes first
             // and before the next one of its list.
             scope.loose |=
                 fused && next.lead_blank && matches!(next.first, LeftBorder::List { .. });
             scope.lead_blank = left.lead_blank;
             scope.tail_blank = next.tail_blank;
+            if next.tail_blank {
+                scope.outer_body.tail_blank = true;
+            }
         } else {
             if next_end.is_some() {
                 scope.end = if fused {

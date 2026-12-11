@@ -74,12 +74,30 @@ const SHAPES: &[Shape] = &[
     ("shortcut-references", 2_000, |n| {
         format!("[a]: /u\n\n{}", "[a] ".repeat(n))
     }),
+    ("quoted-inline-lines", 1_000, |n| "> `x` [a](u)\n".repeat(n)),
+    ("citations-with-links", 2_000, |n| "[@a [x](u)] ".repeat(n)),
 ];
+
+/// Shapes whose legacy `session/driver.rs` unsettled-tile doubling is slightly
+/// superlinear (`4.53x` at `4x`), gated on `kernel:<shape>` under `kernel-harness`
+/// in Stages 0–3 and promoted into `SHAPES` on Stage 4 production cutover.
+const NEXT_SHAPES: &[Shape] = &[("titled-definitions", 1_000, |n| {
+    "[a]: u \"t\" {.c}\n".repeat(n)
+})];
 
 /// What is counted: `source` parsed and dropped.
 #[inline(never)]
 fn run(source: &str) {
     drop(black_box(markdown_core::parse(black_box(source))));
+}
+
+#[cfg(feature = "kernel-harness")]
+#[inline(never)]
+fn run_kernel(source: &str, table: &markdown_core::kernel::table::PhaseTable) {
+    drop(black_box(markdown_core::kernel::walk::parse_with_kernel(
+        black_box(source),
+        black_box(table),
+    )));
 }
 
 fn main() {
@@ -89,15 +107,37 @@ fn main() {
             for (name, size, _) in SHAPES {
                 println!("{name} {size}");
             }
+            #[cfg(feature = "kernel-harness")]
+            for (name, size, _) in SHAPES.iter().chain(NEXT_SHAPES.iter()) {
+                println!("kernel:{name} {size}");
+            }
+        }
+        [flag] if flag == "--report-pending" => {
+            for (name, size, _) in NEXT_SHAPES {
+                println!("{name} {size}");
+            }
         }
         [name, size] => {
+            #[cfg(feature = "kernel-harness")]
+            if let Some(raw_name) = name.strip_prefix("kernel:") {
+                let (_, _, shape) = SHAPES
+                    .iter()
+                    .chain(NEXT_SHAPES.iter())
+                    .find(|(each, _, _)| *each == raw_name)
+                    .expect("expected a shape");
+                let source = shape(size.parse().expect("expected a size"));
+                let table = markdown_core::element::core_phase_table();
+                run_kernel(&source, &table);
+                return;
+            }
             let (_, _, shape) = SHAPES
                 .iter()
+                .chain(NEXT_SHAPES.iter())
                 .find(|(each, _, _)| each == name)
                 .expect("expected a shape");
             let source = shape(size.parse().expect("expected a size"));
             run(&source);
         }
-        _ => panic!("expected no arguments, or a shape and a size"),
+        _ => panic!("expected no arguments, --report-pending, or a shape and a size"),
     }
 }

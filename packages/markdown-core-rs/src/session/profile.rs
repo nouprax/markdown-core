@@ -2,78 +2,9 @@
 //! and custom rule registration.
 
 use crate::ast::Bounds;
-pub use crate::session::features::{Base, Feature};
+pub use crate::contract::{Base, Feature, Phase, ProfileError, ProfileId, RuleId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-/// Stable fingerprint of a compiled [`DialectProfile`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ProfileId(pub u64);
-
-/// Stable identifier of a block, inline, or resolution rule.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct RuleId(pub u16);
-
-impl RuleId {
-    pub const FRONTMATTER: Self = Self(1);
-    pub const BLOCK_QUOTE: Self = Self(2);
-    pub const LIST_ITEM: Self = Self(3);
-    pub const FOOTNOTE_DEF: Self = Self(4);
-    pub const DIRECTIVE_CONTAINER: Self = Self(5);
-    pub const DEFINITION_BODY: Self = Self(6);
-    pub const BLANK_LINE: Self = Self(7);
-    pub const CODE_INDENTED: Self = Self(8);
-    pub const CALLOUT_HEADER: Self = Self(9);
-    pub const FORMULA_FLOW: Self = Self(10);
-    pub const RAW_FLOW: Self = Self(11);
-    pub const HTML_FLOW: Self = Self(12);
-    pub const HEADING_ATX: Self = Self(13);
-    pub const HEADING_SETEXT: Self = Self(14);
-    pub const THEMATIC_BREAK: Self = Self(15);
-    pub const DIRECTIVE_LEAF: Self = Self(16);
-    pub const COMMENT_FLOW: Self = Self(17);
-    pub const BLOCK_IDENTIFIER: Self = Self(18);
-    pub const DEFINITION_TERM: Self = Self(19);
-    pub const TABLE: Self = Self(20);
-    pub const REFERENCE_DEF: Self = Self(21);
-    pub const PARAGRAPH: Self = Self(22);
-
-    pub const FORMULA_ESCAPE: Self = Self(40);
-    pub const CHAR_ESCAPE: Self = Self(41);
-    pub const CHAR_REFERENCE: Self = Self(42);
-    pub const HARD_BREAK_ESCAPE: Self = Self(43);
-    pub const CODE_INLINE: Self = Self(44);
-    pub const AUTOLINK: Self = Self(45);
-    pub const HTML_INLINE: Self = Self(46);
-    pub const AUTOLINK_LITERAL: Self = Self(47);
-    pub const FORMULA_INLINE: Self = Self(48);
-    pub const COMMENT_INLINE: Self = Self(49);
-    pub const CROSS_LINK: Self = Self(50);
-    pub const INLINE_NOTE_START: Self = Self(51);
-    pub const FOOTNOTE_CALL_START: Self = Self(52);
-    pub const LINK_START: Self = Self(53);
-    pub const IMAGE_START: Self = Self(54);
-    pub const LABEL_END: Self = Self(55);
-    pub const CITATION_INLINE: Self = Self(56);
-    pub const DIRECTIVE_INLINE: Self = Self(57);
-    pub const TOPIC_INLINE: Self = Self(58);
-    pub const ATTENTION: Self = Self(59);
-    pub const ATTRIBUTES_INLINE: Self = Self(60);
-    pub const TEXT_POST: Self = Self(61);
-}
-
-/// Execution phase in which a rule participates.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum Phase {
-    Envelope,
-    Container,
-    FlowLeaf,
-    ContentDef,
-    InlineLexical,
-    Bracket,
-    Delimiter,
-    PostText,
-}
 
 /// Enabled feature mask of a [`DialectProfile`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -252,34 +183,6 @@ pub struct RuleSpec {
     pub can_interrupt_paragraph: bool,
     pub schema_version: u16,
     pub custom_inline: Option<CustomInlineFn>,
-}
-
-/// Validation error when compiling a [`DialectProfile`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ProfileError {
-    DuplicateRule(RuleId),
-    AbsentRequired {
-        rule: RuleId,
-        absent: RuleId,
-    },
-    OrderLoop(Phase),
-    UnorderedConflict {
-        phase: Phase,
-        first: RuleId,
-        second: RuleId,
-        byte: u8,
-    },
-    /// `feature` is enabled and `absent`, which it requires, is not.
-    AbsentFeature {
-        feature: Feature,
-        absent: Feature,
-    },
-    /// The feature is both enabled and disabled.
-    ContradictedFeature(Feature),
-    /// No feature has this code.
-    UnknownFeature(u16),
-    /// No base has this code.
-    UnknownBase(u8),
 }
 
 /// Immutable compiled dialect profile shared across revisions.

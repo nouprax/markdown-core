@@ -153,12 +153,7 @@ pub trait DefLookup: std::fmt::Debug {
     fn has_note(&self, normalized: &str) -> bool;
 }
 
-/// Normalized semantic definition key.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum DefKey {
-    LinkRef(String),
-    Footnote(String),
-}
+pub use crate::contract::DefKey;
 
 /// Definition contributed by a block owner.
 #[derive(Clone, Debug, Eq, PartialEq)]

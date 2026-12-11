@@ -6,130 +6,24 @@
 //! it leaves every parse counter untouched.
 
 use crate::ast::{Bounds, Kind, Node};
+pub use crate::contract::{MarkRole, MarkState};
 use crate::event::{Name, Sort};
 use crate::session::drive::{
     fuse_lines, fuse_tails, nest, push_node, set_openers, Head, NodeHead, Reader, ScopeDriver,
     ScopeSink, Seam,
 };
 use crate::session::scope::{Bares, Bytes, Lex, Spans, TokenRun, Tokens};
-use crate::session::text::{TextChunks, TextStore};
 use crate::session::tree::{
     clone_shifted, hosted, BareBracket, BareRole, Leaf, LeafLines, TileItem, TileNode, TileRecord,
     Units,
 };
-use crate::session::{SessionError, Unit, UnresolvedReference};
+use crate::session::UnresolvedReference;
+pub use crate::text::SourceText;
+use crate::text::TextStore;
 use crate::util::classes::{normalize_label, shortest_label};
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use core::ops::Range;
 use std::collections::BTreeMap;
-
-/// Borrowed, read-only access to the text of one snapshot, with every unit
-/// conversion (UTF-8 bytes, UTF-16 code units, lines).
-///
-/// Offsets passed in and returned are UTF-8 bytes unless a [`Unit`] says
-/// otherwise; line numbers are 0-based (`0..line_count()`).
-#[derive(Clone, Copy, Debug)]
-pub struct SourceText<'a> {
-    store: &'a TextStore,
-}
-
-impl<'a> SourceText<'a> {
-    pub(crate) fn new(store: &'a TextStore) -> Self {
-        Self { store }
-    }
-
-    /// Total length in `unit` (`O(1)`).
-    pub fn len(&self, unit: Unit) -> usize {
-        self.store.len(unit)
-    }
-
-    /// True when the text has no bytes.
-    pub fn is_vacant(&self) -> bool {
-        self.store.is_vacant()
-    }
-
-    /// Count of lines (`O(1)`), at least `1`: one more than the line endings.
-    pub fn line_count(&self) -> usize {
-        self.store.line_count()
-    }
-
-    /// Borrow `bounds` as UTF-8 chunks without copying.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn chunks(&self, bounds: Bounds) -> Result<TextChunks<'a>, SessionError> {
-        self.store.chunks(bounds)
-    }
-
-    /// Copy `bounds` into a `String`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn slice(&self, bounds: Bounds) -> Result<String, SessionError> {
-        let chunks = self.store.chunks(bounds)?;
-        let mut out = String::with_capacity(bounds.end - bounds.start);
-        for chunk in chunks {
-            out.push_str(chunk);
-        }
-        Ok(out)
-    }
-
-    /// The 0-based line that holds `byte` (`O(log n)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn line_at(&self, byte: usize) -> Result<usize, SessionError> {
-        self.store.line_at(byte)
-    }
-
-    /// The byte offset where 0-based `line` starts (`O(log n)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] when `line >= self.line_count()`.
-    pub fn line_start(&self, line: usize) -> Result<usize, SessionError> {
-        self.store.line_start(line)
-    }
-
-    /// Convert a byte offset to an offset in `unit` (`O(log n)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn to_unit(&self, byte: usize, unit: Unit) -> Result<usize, SessionError> {
-        self.store.to_unit(byte, unit)
-    }
-
-    /// Convert an offset in `unit` to a byte offset (`O(log n)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn to_byte(&self, offset: usize, unit: Unit) -> Result<usize, SessionError> {
-        self.store.to_byte(offset, unit)
-    }
-
-    /// Convert byte `bounds` to bounds in `unit` (`O(log n)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SessionError::OutOfBounds`] or [`SessionError::NotCharBorder`] if invalid.
-    pub fn bounds_in(&self, bounds: Bounds, unit: Unit) -> Result<Bounds, SessionError> {
-        if bounds.start > bounds.end {
-            return Err(SessionError::OutOfBounds {
-                range: bounds,
-                len: self.store.len_bytes(),
-            });
-        }
-        Ok(Bounds::new(
-            self.store.to_unit(bounds.start, unit)?,
-            self.store.to_unit(bounds.end, unit)?,
-        ))
-    }
-}
 
 /// One run of source bytes of a tile and what it is to its node.
 ///
@@ -164,29 +58,6 @@ pub struct Mark {
     pub role: MarkRole,
     pub state: MarkState,
     pub partner: Option<Partner>,
-}
-
-/// The side of a delimiter in its construct.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MarkRole {
-    Open,
-    Close,
-    /// Between the two, as `](` of a link.
-    Inner,
-}
-
-/// Whether a delimiter formed its construct.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MarkState {
-    /// It formed its construct.
-    Paired,
-    /// It could open, and its host (for a block: the document) ended before
-    /// a byte refused it.
-    Unclosed,
-    /// It could close or open, and nothing was left for it to pair with.
-    Unmatched,
-    /// Its brackets are balanced, and no resource or definition is there.
-    Unresolved,
 }
 
 /// The delimiter on the other side of a construct.
