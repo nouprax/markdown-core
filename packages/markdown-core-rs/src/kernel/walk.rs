@@ -5,9 +5,10 @@
 //! on AST or document depth (`check-rust-recursion.mjs`).
 
 use super::probe::{
-    attach_attrs_to_node, leaf_span_around_holes, unescape_host_delim, BlockGroupEnv, BlockSeqOut,
-    BlockSeqState, BlockSidecar, BuiltChild, DefLookup, ElemRole, ElemState, InlineNodeAction,
-    LowerView, SpanAhead, TextDraft, WalkLeaf, EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
+    attach_attrs_to_node, leaf_bra_delta, leaf_span_around_holes, unescape_host_delim,
+    BlockGroupEnv, BlockSeqOut, BlockSeqState, BlockSidecar, BraDelta, BuiltChild, DefLookup,
+    ElemRole, ElemState, InlineNodeAction, LowerView, SpanAhead, TextDraft, WalkLeaf,
+    EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
 };
 use super::run::{
     run_mid_host, run_settled_prose_host, BlockExitState, Kernel, KernelPieceOut, MidHost,
@@ -17,8 +18,8 @@ use super::seam::PeerTail;
 use super::table::PhaseTable;
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
-    DefKey, DefRecord, MarkRole, MarkState, OwnerId, RecTag, RuleId, TapeAux, TapeRec, EXIT_FOLDED,
-    NONE_LINK,
+    DefKey, DefRecord, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId, TapeAux, TapeRec,
+    EXIT_FOLDED, NONE_LINK,
 };
 use crate::sum::TreeStats;
 use crate::text::{HoleList, HoleSlice, TextStore};
@@ -557,6 +558,27 @@ fn make_lower_view<'a>(
     }
 }
 
+fn transparent_bra_delta(
+    table: &PhaseTable,
+    leaves: &[WalkLeaf],
+    children: &[BuiltChild],
+) -> BraDelta {
+    let mut delta = BraDelta::VACANT;
+    let mut l_idx = 0usize;
+    for child in children {
+        while l_idx < leaves.len() && leaves[l_idx].bounds.end <= child.raw_bounds.start {
+            delta = delta.combine(leaf_bra_delta(Some(table), &leaves[l_idx]));
+            l_idx += 1;
+        }
+        delta = delta.combine(child.bra_delta);
+    }
+    while l_idx < leaves.len() {
+        delta = delta.combine(leaf_bra_delta(Some(table), &leaves[l_idx]));
+        l_idx += 1;
+    }
+    delta
+}
+
 fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> BuiltChild {
     let raw_bounds = Bounds::new(frame.start, end.max(frame.start));
     let rule = frame.rule;
@@ -598,6 +620,12 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
             });
         }
 
+        let bra_delta = if spec_opt.is_some_and(|s| s.phase == Phase::Delimiter) {
+            transparent_bra_delta(env.table, &frame.leaves, &frame.children)
+        } else {
+            BraDelta::VACANT
+        };
+
         let span = leaf_span_around_holes(raw_bounds.start, raw_bounds.end, env.holes);
         let view = make_lower_view(
             env,
@@ -609,6 +637,7 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
         if let Some(lower_inline) = spec_opt.and_then(|s| s.semantic.lower_inline) {
             let action = lower_inline(&view, state, frame.children, attached_anc, attached_attrs);
             let mut built = BuiltChild::inline_action(rule, elem_role, state, raw_bounds, action);
+            built.bra_delta = bra_delta;
             if state.flag != 0 {
                 if let Some(InlineNodeAction::InlineAttrs {
                     ref anchor,
@@ -642,13 +671,15 @@ fn finish_frame(env: &WalkEnv<'_>, mut frame: OpenFrame<'_>, end: usize) -> Buil
         );
         let mut node = Node::new(kind, span);
         attach_attrs_to_node(&mut node, attached_anc, attached_attrs);
-        return BuiltChild::inline_action(
+        let mut built = BuiltChild::inline_action(
             rule,
             elem_role,
             state,
             raw_bounds,
             InlineNodeAction::Node(node),
         );
+        built.bra_delta = bra_delta;
+        return built;
     }
 
     // Block, BlockSidecar, or Metadata frame: extract any peeled block-level `BlockSidecar::Attrs` children.
@@ -778,6 +809,9 @@ pub(crate) fn assemble_inline_content(
         }
     }
 
+    let doc_len = store.len_bytes();
+    let mut read_cur: Option<crate::text::RopeCursor<'_>> = None;
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut last_node_rule: Option<RuleId> = None;
     let mut last_node_state: Option<ElemState> = None;
@@ -846,12 +880,24 @@ pub(crate) fn assemble_inline_content(
                 }
                 line_start = false;
 
-                let raw_piece = match &leaf.text {
-                    Some(t) => t.to_string(),
-                    None => store.slice_str(Bounds::new(part_start, part_end)),
+                let raw_str: &str = if let Some(ref t) = leaf.text {
+                    t
+                } else {
+                    raw_buf.clear();
+                    let cur = match read_cur {
+                        Some(ref mut c) if part_start >= c.pos() => c,
+                        _ => read_cur.insert(store.cursor_in(Bounds::new(part_start, doc_len))),
+                    };
+                    cur.advance_to(part_start);
+                    cur.read_into(Bounds::new(part_start, part_end), &mut raw_buf);
+                    core::str::from_utf8(&raw_buf).unwrap_or("")
                 };
-                let piece = unescape_host_delim(&raw_piece, host_delim);
-                push_to_draft(&mut draft, part_start, part_end, &piece, true);
+                if host_delim.is_some() && raw_str.contains('\\') {
+                    let piece = unescape_host_delim(raw_str, host_delim);
+                    push_to_draft(&mut draft, part_start, part_end, &piece, true);
+                } else {
+                    push_to_draft(&mut draft, part_start, part_end, raw_str, true);
+                }
             }
             Step::Child(child) => {
                 let action = child

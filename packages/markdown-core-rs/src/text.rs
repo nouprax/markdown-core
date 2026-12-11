@@ -430,46 +430,7 @@ impl TextStats {
         if slice.is_empty() {
             return Self::default();
         }
-        let mut utf16 = 0usize;
-        let mut utf32 = 0usize;
-        let mut breaks = 0usize;
-        let mut idx = 0usize;
-        while idx < slice.len() {
-            let b = slice[idx];
-            if b == b'\r' {
-                breaks += 1;
-                utf16 += 1;
-                utf32 += 1;
-                if idx + 1 < slice.len() && slice[idx + 1] == b'\n' {
-                    utf16 += 1;
-                    utf32 += 1;
-                    idx += 2;
-                    continue;
-                }
-                idx += 1;
-            } else if b == b'\n' {
-                breaks += 1;
-                utf16 += 1;
-                utf32 += 1;
-                idx += 1;
-            } else if b < 0x80 {
-                utf16 += 1;
-                utf32 += 1;
-                idx += 1;
-            } else if b < 0xE0 {
-                utf16 += 1;
-                utf32 += 1;
-                idx += 2;
-            } else if b < 0xF0 {
-                utf16 += 1;
-                utf32 += 1;
-                idx += 3;
-            } else {
-                utf16 += 2;
-                utf32 += 1;
-                idx += 4;
-            }
-        }
+        let units = UnitStats::from_slice(slice);
         let first = slice.iter().position(|byte| ends_line(*byte));
         let last = slice.iter().rposition(|byte| ends_line(*byte));
         let (head, tail, tail_len) = match (first, last) {
@@ -492,12 +453,12 @@ impl TextStats {
         let row = RowScan::of(&slice[..first.unwrap_or(slice.len())]);
         let closer = CloserStats::from_bytes(slice);
         Self {
-            bytes: slice.len(),
-            utf16,
-            utf32,
-            breaks,
-            starts_lf: slice[0] == b'\n',
-            ends_cr: slice[slice.len() - 1] == b'\r',
+            bytes: units.bytes,
+            utf16: units.utf16,
+            utf32: units.utf32,
+            breaks: units.breaks,
+            starts_lf: units.starts_lf,
+            ends_cr: units.ends_cr,
             fed: first.is_some(),
             head,
             tail,
@@ -574,7 +535,7 @@ impl TreeStats for TextStats {
     fn flow(&self, (): ()) {}
 }
 
-/// The summary of a stretch of text is small: a lookup takes all of it.
+/// Full root summary view over [`TextStats`].
 impl View<TextStats> for TextStats {
     fn of(stats: &TextStats, (): ()) -> Self {
         *stats
@@ -582,6 +543,129 @@ impl View<TextStats> for TextStats {
 
     fn then(&self, right: &Self) -> Self {
         TreeStats::combine(self, right)
+    }
+}
+
+/// Minimal byte-offset [`View`] over [`TextStats`] so byte-offset seeks avoid
+/// combining line, table-row, and block-closer seam summaries.
+#[derive(Clone, Copy, Debug, Default)]
+struct OffsetSum(usize);
+
+impl View<TextStats> for OffsetSum {
+    #[inline]
+    fn of(stats: &TextStats, (): ()) -> Self {
+        Self(stats.bytes)
+    }
+
+    #[inline]
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0 + right.0)
+    }
+}
+
+/// Minimal code-unit and line-break [`View`] over [`TextStats`] for line and unit conversions.
+#[derive(Clone, Copy, Debug, Default)]
+struct UnitStats {
+    bytes: usize,
+    utf16: usize,
+    utf32: usize,
+    breaks: usize,
+    starts_lf: bool,
+    ends_cr: bool,
+}
+
+impl UnitStats {
+    fn from_slice(slice: &[u8]) -> Self {
+        if slice.is_empty() {
+            return Self::default();
+        }
+        let mut utf16 = 0usize;
+        let mut utf32 = 0usize;
+        let mut breaks = 0usize;
+        let mut idx = 0usize;
+        while idx < slice.len() {
+            let b = slice[idx];
+            if b == b'\r' {
+                breaks += 1;
+                utf16 += 1;
+                utf32 += 1;
+                if idx + 1 < slice.len() && slice[idx + 1] == b'\n' {
+                    utf16 += 1;
+                    utf32 += 1;
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+            } else if b == b'\n' {
+                breaks += 1;
+                utf16 += 1;
+                utf32 += 1;
+                idx += 1;
+            } else if b < 0x80 {
+                utf16 += 1;
+                utf32 += 1;
+                idx += 1;
+            } else if b < 0xE0 {
+                utf16 += 1;
+                utf32 += 1;
+                idx += 2;
+            } else if b < 0xF0 {
+                utf16 += 1;
+                utf32 += 1;
+                idx += 3;
+            } else {
+                utf16 += 2;
+                utf32 += 1;
+                idx += 4;
+            }
+        }
+        Self {
+            bytes: slice.len(),
+            utf16,
+            utf32,
+            breaks,
+            starts_lf: slice[0] == b'\n',
+            ends_cr: slice[slice.len() - 1] == b'\r',
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn combine(self, right: Self) -> Self {
+        if self.bytes == 0 {
+            return right;
+        }
+        if right.bytes == 0 {
+            return self;
+        }
+        let fused_crlf = usize::from(self.ends_cr && right.starts_lf);
+        Self {
+            bytes: self.bytes + right.bytes,
+            utf16: self.utf16 + right.utf16,
+            utf32: self.utf32 + right.utf32,
+            breaks: self.breaks + right.breaks - fused_crlf,
+            starts_lf: self.starts_lf,
+            ends_cr: right.ends_cr,
+        }
+    }
+}
+
+impl View<TextStats> for UnitStats {
+    #[inline]
+    fn of(stats: &TextStats, (): ()) -> Self {
+        Self {
+            bytes: stats.bytes,
+            utf16: stats.utf16,
+            utf32: stats.utf32,
+            breaks: stats.breaks,
+            starts_lf: stats.starts_lf,
+            ends_cr: stats.ends_cr,
+        }
+    }
+
+    #[inline]
+    fn then(&self, right: &Self) -> Self {
+        Self::combine(*self, *right)
     }
 }
 
@@ -682,13 +766,13 @@ fn text_before(tree: &TextTree, at: usize) -> TextTree {
     if at == 0 {
         return TextTree::default();
     }
-    if at >= tree.all::<TextStats>().bytes {
+    if at >= tree.all::<OffsetSum>().0 {
         return tree.clone();
     }
     let place = tree
-        .seek(|sum: &TextStats| sum.bytes > at)
+        .seek(|sum: &OffsetSum| sum.0 > at)
         .expect("a tree with bytes");
-    let cut = at - place.before.bytes;
+    let cut = at - place.before.0;
     let whole = tree.prefix(place.index);
     if cut == 0 {
         whole
@@ -705,13 +789,13 @@ fn text_from(tree: &TextTree, at: usize) -> TextTree {
     if at == 0 {
         return tree.clone();
     }
-    if at >= tree.all::<TextStats>().bytes {
+    if at >= tree.all::<OffsetSum>().0 {
         return TextTree::default();
     }
     let place = tree
-        .seek(|sum: &TextStats| sum.bytes > at)
+        .seek(|sum: &OffsetSum| sum.0 > at)
         .expect("a tree with bytes");
-    let cut = at - place.before.bytes;
+    let cut = at - place.before.0;
     if cut == 0 {
         tree.suffix(place.index)
     } else {
@@ -738,10 +822,10 @@ pub struct TextChunks<'a> {
 impl<'a> TextChunks<'a> {
     fn new(tree: &'a TextTree, start: usize, end: usize) -> Self {
         let left = end.saturating_sub(start);
-        match tree.seek(|sum: &TextStats| sum.bytes > start) {
+        match tree.seek(|sum: &OffsetSum| sum.0 > start) {
             Some(place) if left > 0 => Self {
                 leaves: tree.items(place.index),
-                from: start - place.before.bytes,
+                from: start - place.before.0,
                 left,
             },
             _ => Self {
@@ -826,7 +910,7 @@ impl TextStore {
 
     /// Total UTF-8 byte count (`O(1)`).
     pub fn len_bytes(&self) -> usize {
-        self.stats().bytes
+        self.tree.all::<OffsetSum>().0
     }
 
     /// Total line count (`O(1)`): one more than the count of line endings.
@@ -849,21 +933,21 @@ impl TextStore {
         }
     }
 
-    /// The leaf that holds byte `offset` (`offset < len`), with the summary of
-    /// all text before that leaf (`O(log n)`).
-    fn seek(&self, offset: usize) -> Option<(&TextLeaf, TextStats)> {
+    /// The leaf that holds byte `offset` (`offset < len`), paired with the byte
+    /// offset of all text before that leaf (`O(log n)`).
+    fn seek(&self, offset: usize) -> Option<(&TextLeaf, usize)> {
         if offset >= self.len_bytes() {
             return None;
         }
-        let place = self.tree.seek(|sum: &TextStats| sum.bytes > offset)?;
-        Some((place.item.as_ref(), place.before))
+        let place = self.tree.seek(|sum: &OffsetSum| sum.0 > offset)?;
+        Some((place.item.as_ref(), place.before.0))
     }
 
     /// The leaf slice holding `offset`, paired with the byte start of that leaf (`O(log n)`).
     #[cfg(any(test, feature = "kernel-harness"))]
     pub fn leaf_at(&self, offset: usize) -> (&[u8], usize) {
         match self.seek(offset) {
-            Some((leaf, before)) => (&leaf.data, before.bytes),
+            Some((leaf, before_bytes)) => (&leaf.data, before_bytes),
             None => (&[], self.len_bytes()),
         }
     }
@@ -895,8 +979,8 @@ impl TextStore {
 
     /// Inspect a single byte at `offset` in `O(log n)`.
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
-        let (leaf, before) = self.seek(offset)?;
-        Some(leaf.data[offset - before.bytes])
+        let (leaf, before_bytes) = self.seek(offset)?;
+        Some(leaf.data[offset - before_bytes])
     }
 
     /// Check whether `offset` falls on a valid UTF-8 scalar border in `O(log n)`.
@@ -952,13 +1036,13 @@ impl TextStore {
         if from >= self.len_bytes() {
             return None;
         }
-        let place = self.tree.seek(|sum: &TextStats| sum.bytes > from)?;
+        let place = self.tree.seek(|sum: &OffsetSum| sum.0 > from)?;
         // The scan of the line the search is in, where that line starts,
         // and where the next chunk starts. A subtree with no such line is
         // passed by its summary, so the walk is one path to the line.
         let mut run = LineScan::default();
         let mut start = from;
-        let mut base = place.before.bytes;
+        let mut base = place.before.0;
         let mut found = None;
         self.tree.walk(place.index, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
@@ -1009,10 +1093,10 @@ impl TextStore {
     pub fn row(&self, bounds: Bounds) -> RowScan {
         let end = bounds.end.min(self.len_bytes());
         let mut out = RowScan::default();
-        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
+        let Some(place) = self.tree.seek(|sum: &OffsetSum| sum.0 > bounds.start) else {
             return out;
         };
-        let mut base = place.before.bytes;
+        let mut base = place.before.0;
         self.tree.walk(place.index, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 if base < bounds.start || base + stats.bytes > end {
@@ -1045,10 +1129,10 @@ impl TextStore {
     pub fn scan(&self, bounds: Bounds) -> LineScan {
         let end = bounds.end.min(self.len_bytes());
         let mut out = LineScan::default();
-        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
+        let Some(place) = self.tree.seek(|sum: &OffsetSum| sum.0 > bounds.start) else {
             return out;
         };
-        let mut base = place.before.bytes;
+        let mut base = place.before.0;
         self.tree.walk(place.index, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 if base < bounds.start || base + stats.bytes > end {
@@ -1080,10 +1164,10 @@ impl TextStore {
             return CloserStats::default();
         }
         let mut out = CloserStats::default();
-        let Some(place) = self.tree.seek(|sum: &TextStats| sum.bytes > bounds.start) else {
+        let Some(place) = self.tree.seek(|sum: &OffsetSum| sum.0 > bounds.start) else {
             return out;
         };
-        let mut base = place.before.bytes;
+        let mut base = place.before.0;
         self.tree.walk(place.index, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 if base < bounds.start || base + stats.bytes > end {
@@ -1202,20 +1286,72 @@ impl TextStore {
     /// in `O(log n)`.
     pub fn next_line_end(&self, from: usize) -> usize {
         let len = self.len_bytes();
-        let line = self.line_of(from.min(len));
-        if line + 1 >= self.line_count() {
+        let at = from.min(len);
+        if at >= len {
             return len;
         }
-        self.start_of_line(line + 1)
+        let Some(place) = self.tree.seek(|sum: &OffsetSum| sum.0 > at) else {
+            return len;
+        };
+        let base = place.before.0;
+        let cut = at - base;
+        let data = &place.item.data;
+        if let Some(rel) = data[cut..].iter().position(|&b| ends_line(b)) {
+            let end = at + rel + 1;
+            let is_cr = data[cut + rel] == b'\r';
+            let next_lf = is_cr
+                && if cut + rel + 1 < data.len() {
+                    data[cut + rel + 1] == b'\n'
+                } else {
+                    self.byte_at(end) == Some(b'\n')
+                };
+            return end + usize::from(next_lf);
+        }
+        let mut cur_base = base + data.len();
+        let mut found = None;
+        self.tree.walk(place.index + 1, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if stats.breaks == 0 {
+                    cur_base += stats.bytes;
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, .. } => {
+                if item.stats.breaks == 0 {
+                    cur_base += item.data.len();
+                    return Walk::Pass;
+                }
+                if let Some(idx) = item.data.iter().position(|&b| ends_line(b)) {
+                    let end = cur_base + idx + 1;
+                    let is_cr = item.data[idx] == b'\r';
+                    let next_lf = is_cr
+                        && if idx + 1 < item.data.len() {
+                            item.data[idx + 1] == b'\n'
+                        } else {
+                            self.byte_at(end) == Some(b'\n')
+                        };
+                    found = Some(end + usize::from(next_lf));
+                    return Walk::Stop;
+                }
+                cur_base += item.data.len();
+                Walk::Pass
+            }
+        });
+        found.unwrap_or(len)
     }
 
-    /// Compute prefix summary over `[0, offset)` in `O(log n)`.
-    fn prefix_stats(&self, offset: usize) -> TextStats {
-        match self.seek(offset) {
-            Some((leaf, before)) => {
-                before.combine(TextStats::from_bytes(&leaf.data[..offset - before.bytes]))
-            }
-            None => self.stats(),
+    /// Compute prefix code-unit and break summary over `[0, offset)` in `O(log n)`.
+    fn prefix_units(&self, offset: usize) -> UnitStats {
+        if offset >= self.len_bytes() {
+            return self.tree.all::<UnitStats>();
+        }
+        match self.tree.seek(|sum: &UnitStats| sum.bytes > offset) {
+            Some(place) => place.before.combine(UnitStats::from_slice(
+                &place.item.data[..offset - place.before.bytes],
+            )),
+            None => self.tree.all::<UnitStats>(),
         }
     }
 
@@ -1224,7 +1360,7 @@ impl TextStore {
     /// An offset between the `\r` and `\n` of one line ending is on the line
     /// that ending closes.
     fn line_of(&self, offset: usize) -> usize {
-        let before = self.prefix_stats(offset);
+        let before = self.prefix_units(offset);
         let split_crlf = before.ends_cr && self.byte_at(offset) == Some(b'\n');
         before.breaks - usize::from(split_crlf)
     }
@@ -1235,7 +1371,7 @@ impl TextStore {
             return 0;
         }
         // The first leaf with which the count of endings reaches `line`.
-        let Some(place) = self.tree.seek(|sum: &TextStats| sum.breaks >= line) else {
+        let Some(place) = self.tree.seek(|sum: &UnitStats| sum.breaks >= line) else {
             return 0;
         };
         let before = place.before;
@@ -1318,8 +1454,8 @@ impl TextStore {
         self.check_border(byte)?;
         Ok(match unit {
             Unit::Utf8 => byte,
-            Unit::Utf16 => self.prefix_stats(byte).utf16,
-            Unit::Utf32 => self.prefix_stats(byte).utf32,
+            Unit::Utf16 => self.prefix_units(byte).utf16,
+            Unit::Utf32 => self.prefix_units(byte).utf32,
         })
     }
 
@@ -1342,7 +1478,7 @@ impl TextStore {
     }
 
     fn utf16_to_byte(&self, utf16_offset: usize) -> Result<usize, SessionError> {
-        let total = self.stats();
+        let total = self.tree.all::<UnitStats>();
         if utf16_offset > total.utf16 {
             return Err(SessionError::OutOfBounds {
                 range: Bounds::new(utf16_offset, utf16_offset),
@@ -1354,7 +1490,7 @@ impl TextStore {
         }
         let place = self
             .tree
-            .seek(|sum: &TextStats| sum.utf16 > utf16_offset)
+            .seek(|sum: &UnitStats| sum.utf16 > utf16_offset)
             .expect("a tree with units");
         let mut rem = utf16_offset - place.before.utf16;
         let slice = &place.item.data;
@@ -1384,7 +1520,7 @@ impl TextStore {
     }
 
     fn utf32_to_byte(&self, utf32_offset: usize) -> Result<usize, SessionError> {
-        let total = self.stats();
+        let total = self.tree.all::<UnitStats>();
         if utf32_offset > total.utf32 {
             return Err(SessionError::OutOfBounds {
                 range: Bounds::new(utf32_offset, utf32_offset),
@@ -1396,7 +1532,7 @@ impl TextStore {
         }
         let place = self
             .tree
-            .seek(|sum: &TextStats| sum.utf32 > utf32_offset)
+            .seek(|sum: &UnitStats| sum.utf32 > utf32_offset)
             .expect("a tree with scalars");
         let mut rem = utf32_offset - place.before.utf32;
         let slice = &place.item.data;
@@ -1435,8 +1571,8 @@ impl TextStore {
         let line_start = self.start_of_line(line);
         let col_units = match unit {
             Unit::Utf8 => offset - line_start,
-            Unit::Utf16 => self.prefix_stats(offset).utf16 - self.prefix_stats(line_start).utf16,
-            Unit::Utf32 => self.prefix_stats(offset).utf32 - self.prefix_stats(line_start).utf32,
+            Unit::Utf16 => self.prefix_units(offset).utf16 - self.prefix_units(line_start).utf16,
+            Unit::Utf32 => self.prefix_units(offset).utf32 - self.prefix_units(line_start).utf32,
         };
         let column = if inclusive_end {
             col_units
@@ -2439,6 +2575,16 @@ impl<'a> RopeCursor<'a> {
     }
 
     pub fn slice_str(&self, bounds: Bounds) -> String {
+        if bounds.start >= bounds.end {
+            return String::new();
+        }
+        if bounds.start >= self.chunk_base && bounds.end <= self.chunk_base + self.chunk.len() {
+            let s = bounds.start - self.chunk_base;
+            let e = bounds.end - self.chunk_base;
+            return core::str::from_utf8(&self.chunk[s..e])
+                .expect("valid UTF-8 slice")
+                .to_owned();
+        }
         if self.holes.is_empty() {
             return self.store.slice_str(bounds);
         }
@@ -2448,12 +2594,18 @@ impl<'a> RopeCursor<'a> {
     }
 
     pub fn read_into(&self, bounds: Bounds, out: &mut Vec<u8>) {
+        if bounds.start >= bounds.end {
+            return;
+        }
+        if bounds.start >= self.chunk_base && bounds.end <= self.chunk_base + self.chunk.len() {
+            let s = bounds.start - self.chunk_base;
+            let e = bounds.end - self.chunk_base;
+            out.extend_from_slice(&self.chunk[s..e]);
+            return;
+        }
         let spans = self.holes.spans();
         if spans.is_empty() {
             self.store.read_into(bounds, out);
-            return;
-        }
-        if bounds.start >= bounds.end {
             return;
         }
         let mut cur_pos = bounds.start;

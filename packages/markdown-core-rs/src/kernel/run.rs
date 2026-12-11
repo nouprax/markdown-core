@@ -682,6 +682,7 @@ impl<'a> Kernel<'a> {
 
         let prev_end = strip_line_break_end(self.text, Bounds::new(0, line.start));
         let mut matched_depth = 0usize;
+        let mut ws_cache: Option<(usize, usize)> = None;
         let mut line_holes = HoleList::new();
         let mut held_prefixes: Vec<(u16, Bounds)> = Vec::new();
         let mut deferred_close: Option<(usize, usize, usize, ElemState, ClaimSink)> = None;
@@ -695,8 +696,8 @@ impl<'a> Kernel<'a> {
                 &mut cur,
                 line,
                 (col, virt_spaces),
-                matched_depth,
-                frame,
+                (matched_depth, frame),
+                &mut ws_cache,
                 &mut next_virt,
             ) {
                 ContOutcome::Continue { next_pos, state } => {
@@ -718,7 +719,7 @@ impl<'a> Kernel<'a> {
                     cur.advance_to(next_pos);
                     self.stack[matched_depth] = state;
                     if let Some(Some(handle)) = self.stack_handles.get(matched_depth).copied() {
-                        self.tape.update_local_state(handle.state_slot, state);
+                        self.tape.update_local_state(handle, state);
                     }
                     matched_depth += 1;
                 }
@@ -763,7 +764,7 @@ impl<'a> Kernel<'a> {
                     cur.advance_to(next_pos);
                     self.stack[close_depth] = state;
                     if let Some(Some(handle)) = self.stack_handles.get(close_depth).copied() {
-                        self.tape.update_local_state(handle.state_slot, state);
+                        self.tape.update_local_state(handle, state);
                     }
                     self.close_containers_from(close_depth, next_pos);
                     self.peer_at_depth.truncate(close_depth + 1);
@@ -783,8 +784,11 @@ impl<'a> Kernel<'a> {
                     line,
                     (col, virt_spaces),
                     matched_depth,
-                    matched_depth == self.stack.len() && prose_open && !pierced,
-                    pierced,
+                    (
+                        matched_depth == self.stack.len() && prose_open && !pierced,
+                        pierced,
+                    ),
+                    &mut ws_cache,
                 )
             {
                 if !pierced {
@@ -1154,6 +1158,7 @@ impl<'a> Kernel<'a> {
                     holes: HoleSlice::NONE,
                     prose_lines: &[],
                     prose_holes: HoleSlice::NONE,
+                    barren: &mut self.barren,
                     sink: &mut self.sink,
                 };
                 (hooks.open)(&mut probe)
@@ -1193,8 +1198,8 @@ impl<'a> Kernel<'a> {
         cur: &mut RopeCursor<'a>,
         line: Bounds,
         (col, virt_spaces): (usize, u8),
-        depth: usize,
-        frame: ElemState,
+        (depth, frame): (usize, ElemState),
+        ws_cache: &mut Option<(usize, usize)>,
         out_virt: &mut u8,
     ) -> ContOutcome {
         let Some(spec) = self.table.spec_of(frame.rule) else {
@@ -1206,7 +1211,7 @@ impl<'a> Kernel<'a> {
         let Some(cont_fn) = hooks.cont else {
             return ContOutcome::End { read_to: cur.pos() };
         };
-        let (raw_indent, _) = scan_indent(*cur, col + usize::from(virt_spaces));
+        let raw_indent = line_indent_at(*cur, col + usize::from(virt_spaces), ws_cache);
         let indent_cols = usize::from(virt_spaces) + raw_indent;
         let blank_before = self.blank_before_at(depth);
         let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
@@ -1234,6 +1239,7 @@ impl<'a> Kernel<'a> {
             holes: HoleSlice::NONE,
             prose_lines: &[],
             prose_holes: HoleSlice::NONE,
+            barren: &mut self.barren,
             sink: &mut self.sink,
         };
         let res = cont_fn(&mut probe, frame);
@@ -1247,12 +1253,12 @@ impl<'a> Kernel<'a> {
         line: Bounds,
         (col, virt_spaces): (usize, u8),
         depth: usize,
-        prose_open: bool,
-        pierced: bool,
+        (prose_open, pierced): (bool, bool),
+        ws_cache: &mut Option<(usize, usize)>,
     ) -> Option<(usize, usize, u8, ElemState, FlowKind, ClaimSink)> {
         let byte = if virt_spaces > 0 { b' ' } else { cur.peek()? };
         let pos = cur.pos();
-        let (raw_indent, _) = scan_indent(*cur, col + usize::from(virt_spaces));
+        let raw_indent = line_indent_at(*cur, col + usize::from(virt_spaces), ws_cache);
         let indent_cols = usize::from(virt_spaces) + raw_indent;
         let prior_peer = self.prior_peer_at(depth);
         let uncontinued_container = (!pierced).then(|| self.stack.get(depth).copied()).flatten();
@@ -1298,6 +1304,7 @@ impl<'a> Kernel<'a> {
                     holes: HoleSlice::NONE,
                     prose_lines: &[],
                     prose_holes: HoleSlice::NONE,
+                    barren: &mut self.barren,
                     sink: &mut self.sink,
                 };
                 let out = (hooks.open)(&mut probe);
@@ -1385,6 +1392,7 @@ impl<'a> Kernel<'a> {
                 holes: HoleSlice::NONE,
                 prose_lines: &[],
                 prose_holes: HoleSlice::NONE,
+                barren: &mut self.barren,
                 sink: &mut self.sink,
             };
             cont_fn(&mut probe, active.state)
@@ -1405,7 +1413,7 @@ impl<'a> Kernel<'a> {
                 if let Some(leaf) = self.active_leaf.as_mut() {
                     leaf.state = state;
                     if let Some(handle) = leaf.handle {
-                        self.tape.update_local_state(handle.state_slot, state);
+                        self.tape.update_local_state(handle, state);
                     }
                 }
                 self.ensure_depth_slots(depth);
@@ -1428,7 +1436,7 @@ impl<'a> Kernel<'a> {
                 if let Some(leaf) = self.active_leaf.as_mut() {
                     leaf.state = state;
                     if let Some(handle) = leaf.handle {
-                        self.tape.update_local_state(handle.state_slot, state);
+                        self.tape.update_local_state(handle, state);
                     }
                 }
                 cur.advance_to(next_pos);
@@ -1513,6 +1521,7 @@ impl<'a> Kernel<'a> {
                     holes: HoleSlice::NONE,
                     prose_lines: &self.prose_lines,
                     prose_holes: self.prose_holes.as_slice(),
+                    barren: &mut self.barren,
                     sink: &mut self.sink,
                 };
                 (hooks.open)(&mut probe)
@@ -1902,6 +1911,7 @@ impl<'a> Kernel<'a> {
                         holes: active_holes,
                         prose_lines: &[],
                         prose_holes: HoleSlice::NONE,
+                        barren: &mut self.barren,
                         sink: &mut self.sink,
                     };
                     (hooks.open)(&mut probe)
@@ -2810,6 +2820,25 @@ pub fn scan_indent(mut cur: RopeCursor<'_>, start_col: usize) -> (usize, usize) 
         }
     }
     (col - start_col, cur.pos())
+}
+
+/// Computes `raw_indent` from `(cur.pos(), col_after_virt)` using a per-line `(nb_pos, nb_col)`
+/// lookahead cache so leading whitespace is scanned at most once across all nested containers.
+#[inline]
+pub fn line_indent_at(
+    cur: RopeCursor<'_>,
+    col_after_virt: usize,
+    ws_cache: &mut Option<(usize, usize)>,
+) -> usize {
+    let pos = cur.pos();
+    if let Some((nb_pos, nb_col)) = *ws_cache {
+        if pos <= nb_pos {
+            return nb_col.saturating_sub(col_after_virt);
+        }
+    }
+    let (raw_indent, nb_pos) = scan_indent(cur, col_after_virt);
+    *ws_cache = Some((nb_pos, col_after_virt + raw_indent));
+    raw_indent
 }
 
 /// Checks whether the rest of `cur` on the current line contains zero non-whitespace bytes.

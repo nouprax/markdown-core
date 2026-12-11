@@ -1411,3 +1411,101 @@ fn consecutive_reference_defs_with_titles_and_attrs_scale() {
         assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
     }
 }
+
+#[test]
+fn citation_transparent_delim_brackets_hold_across_seams() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+    let cases = [
+        "[see [*]* @doe]",
+        "[@a [*]*; @b]",
+        "[see ![*]* @doe]",
+        "[@a ![*]*; @b]",
+        "[see ^[*]* @doe]",
+        "[see *[* ] @doe]",
+        "[see *[* @x] @doe]",
+        "[see **[~~]~~** @doe]",
+        "[see [*`]`* b] @doe]",
+        "[see [*`]`* @x] @doe]",
+        "[see [*\\]* @x] @doe]",
+        "[see [*&#93;* @x] @doe]",
+        "[see [*<a x=\"]\">* @x] @doe]",
+    ];
+
+    for md in cases {
+        let session = Session::open(md, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), md);
+
+        let unsplit = parse_with_kernel(md, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        assert_eq!(
+            unsplit_dump, session_dump,
+            "citation transparent bracket AST vs Session::open: {md:?}"
+        );
+        assert_eq!(
+            kernel_delims(&unsplit),
+            session_delims(&snap),
+            "citation transparent bracket delims vs Session::open: {md:?}"
+        );
+
+        let borders: Vec<usize> = md
+            .char_indices()
+            .map(|(i, _)| i)
+            .filter(|&i| i > 0 && i < md.len())
+            .collect();
+        for (i, &c1) in borders.iter().enumerate() {
+            assert_cuts_match(md, &[0, c1, md.len()], &table, &unsplit_dump, &unsplit, md);
+            for &c2 in &borders[i + 1..] {
+                assert_cuts_match(
+                    md,
+                    &[0, c1, c2, md.len()],
+                    &table,
+                    &unsplit_dump,
+                    &unsplit,
+                    md,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn citations_with_nested_links_scale() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+
+    let doc_16k = "[@a [x](u)] ".repeat(16_000);
+    let session = Session::open(&doc_16k, core_profile.clone()).expect("core session");
+    let snap = session.snapshot();
+    let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), &doc_16k);
+
+    let unsplit = parse_with_kernel(&doc_16k, &table);
+    let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &doc_16k);
+    assert_eq!(
+        unsplit_dump, session_dump,
+        "citations-with-links-16k: unsplit AST vs Session::open"
+    );
+    assert_eq!(
+        kernel_delims(&unsplit),
+        session_delims(&snap),
+        "citations-with-links-16k: unsplit delimiter tokens vs Session::open"
+    );
+
+    let doc_2k = "[@a [x](u)] ".repeat(2_000);
+    let session_2k = Session::open(&doc_2k, core_profile).expect("core session");
+    let snap_2k = session_2k.snapshot();
+    let session_2k_dump = markdown_core::dump::dump(&snap_2k.materialize_ast(), &doc_2k);
+    let unsplit_2k = parse_with_kernel(&doc_2k, &table);
+    let unsplit_2k_dump = markdown_core::dump::dump(&unsplit_2k.root, &doc_2k);
+    assert_eq!(unsplit_2k_dump, session_2k_dump);
+    let cuts = step_cuts_of(&doc_2k, 197);
+    assert_cuts_match(
+        &doc_2k,
+        &cuts,
+        &table,
+        &unsplit_2k_dump,
+        &unsplit_2k,
+        "citations-with-links-2k",
+    );
+}

@@ -8,8 +8,7 @@
 use super::pair::{
     bra_ctx_bits, bra_stats, concat_bra, concat_delim, delim_close_compat_masks, delim_stats,
     has_any_bra, in_label, match_delim_closer, push_bra, push_delim, push_idempotent_link_barrier,
-    push_idempotent_word_break, push_scope_floor, split_last_bra, split_last_scope_floor,
-    DELIM_MIN_TWO, PAIR_WALLS_LABEL,
+    push_idempotent_word_break, split_last_bra, DELIM_MIN_TWO, PAIR_WALLS_LABEL,
 };
 use super::probe::{
     BarrenCache, BraFlow, BraItemInfo, BraState, ByteMask, DefLookup, DelimEntry, DelimFlow,
@@ -161,6 +160,8 @@ pub const fn is_atext_byte(byte: u8) -> bool {
 pub struct StoreAhead<'a> {
     store: &'a TextStore,
     holes: HoleSlice<'a>,
+    local_owner: Option<OwnerId>,
+    local_bras: Vec<Option<Bounds>>,
     bra_bounds: BTreeMap<(OwnerId, u32), Bounds>,
 }
 
@@ -173,6 +174,8 @@ impl<'a> StoreAhead<'a> {
         Self {
             store,
             holes,
+            local_owner: None,
+            local_bras: Vec::new(),
             bra_bounds: BTreeMap::new(),
         }
     }
@@ -183,7 +186,21 @@ impl<'a> StoreAhead<'a> {
     }
 
     pub fn record_bra(&mut self, owner: OwnerId, ord: u32, bounds: Bounds) {
-        self.bra_bounds.insert((owner, ord), bounds);
+        let first_owner = if let Some(o) = self.local_owner {
+            o
+        } else {
+            self.local_owner = Some(owner);
+            owner
+        };
+        if owner == first_owner {
+            let idx = ord as usize;
+            if idx >= self.local_bras.len() {
+                self.local_bras.resize(idx + 1, None);
+            }
+            self.local_bras[idx] = Some(bounds);
+        } else {
+            self.bra_bounds.insert((owner, ord), bounds);
+        }
     }
 }
 
@@ -377,6 +394,9 @@ impl SpanOps for StoreAhead<'_> {
     }
 
     fn bra_open_bounds(&self, piece_owner: OwnerId, local_ord: u32) -> Option<Bounds> {
+        if self.local_owner == Some(piece_owner) {
+            return self.local_bras.get(local_ord as usize).copied().flatten();
+        }
         self.bra_bounds.get(&(piece_owner, local_ord)).copied()
     }
 
@@ -752,12 +772,26 @@ struct LexPass {
     out: InlineHostOut,
     items: Vec<LexItem>,
     formed: Vec<FormedBracket>,
-    unresolved_ords: BTreeMap<u32, bool>,
-    unclosed_inner_ords: BTreeMap<u32, bool>,
+    unresolved_bits: Vec<bool>,
+    unclosed_inner_bits: Vec<bool>,
     next_ord: u32,
     host: Bounds,
     host_delim: Option<u8>,
     is_root: bool,
+}
+
+#[inline]
+fn set_ord_bit(bits: &mut Vec<bool>, ord: u32) {
+    let idx = ord as usize;
+    if idx >= bits.len() {
+        bits.resize(idx + 1, false);
+    }
+    bits[idx] = true;
+}
+
+#[inline]
+fn has_ord_bit(bits: &[bool], ord: u32) -> bool {
+    bits.get(ord as usize).copied().unwrap_or(false)
 }
 
 struct HostWorkFrame {
@@ -1138,14 +1172,11 @@ fn clamp_before_eol(cur: &RopeCursor<'_>, aim_end: usize, next_hole_start: usize
     mc.pos().min(lim)
 }
 
-fn update_plain_dollars(
-    store: &TextStore,
-    holes: HoleSlice<'_>,
-    bounds: Bounds,
-    plain_dollars: &mut usize,
-) {
-    let mut cur = store.cursor_in_with_holes(bounds, holes);
-    while let Some(b) = cur.peek() {
+fn update_plain_dollars_cur(mut cur: RopeCursor<'_>, end: usize, plain_dollars: &mut usize) {
+    while cur.pos() < end {
+        let Some(b) = cur.peek() else {
+            break;
+        };
         if b == b'$' {
             *plain_dollars += 1;
         } else {
@@ -1155,6 +1186,25 @@ fn update_plain_dollars(
     }
 }
 
+fn plain_has_word_space_cur(
+    mut cur: RopeCursor<'_>,
+    end: usize,
+    prev_slash_at_start: bool,
+) -> bool {
+    let mut prev_slash = prev_slash_at_start;
+    while cur.pos() < end {
+        let Some(b) = cur.peek() else {
+            break;
+        };
+        if b == b'\t' || (b == b' ' && !prev_slash) {
+            return true;
+        }
+        prev_slash = b == b'\\';
+        cur.step(1);
+    }
+    false
+}
+
 #[inline]
 fn is_plain_or_literal_ending_at(item: &LexItem, end_pos: usize) -> bool {
     matches!(
@@ -1162,6 +1212,99 @@ fn is_plain_or_literal_ending_at(item: &LexItem, end_pos: usize) -> bool {
         LexItem::PlainText { bounds, .. } | LexItem::MarkerLeaf { bounds, .. }
             if bounds.end == end_pos
     )
+}
+
+struct LocalBraSlot {
+    bra: StackBra,
+    after_has_barrier: bool,
+}
+
+struct LocalBraStack {
+    base: SumTree<super::probe::BraEntry>,
+    base_tail_barrier: bool,
+    local: Vec<LocalBraSlot>,
+}
+
+impl LocalBraStack {
+    fn from_tree(base: SumTree<super::probe::BraEntry>) -> Self {
+        Self {
+            base,
+            base_tail_barrier: false,
+            local: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn has_bra(&self) -> bool {
+        !self.local.is_empty() || has_any_bra(&self.base)
+    }
+
+    #[inline]
+    fn in_label(&self) -> bool {
+        if let Some(top) = self.local.last() {
+            (top.bra.token.flag & PAIR_WALLS_LABEL) == 0
+        } else {
+            in_label(&self.base)
+        }
+    }
+
+    #[inline]
+    fn top_bra(&self) -> Option<StackBra> {
+        if let Some(top) = self.local.last() {
+            Some(top.bra)
+        } else {
+            split_last_bra(&self.base).map(|(_, open, _)| open)
+        }
+    }
+
+    #[inline]
+    fn push_bra(&mut self, bra: StackBra) {
+        self.local.push(LocalBraSlot {
+            bra,
+            after_has_barrier: false,
+        });
+    }
+
+    #[inline]
+    fn push_barrier(&mut self) {
+        let len = self.local.len();
+        if len > 0 {
+            self.local[len - 1].after_has_barrier = true;
+        } else {
+            self.base_tail_barrier = true;
+        }
+    }
+
+    fn pop_last_bra(&mut self) -> Option<(StackBra, bool)> {
+        if let Some(top) = self.local.pop() {
+            return Some((top.bra, top.after_has_barrier));
+        }
+        if self.base_tail_barrier {
+            self.base = push_idempotent_link_barrier(&self.base);
+            self.base_tail_barrier = false;
+        }
+        let (before_bra, open, after_bra) = split_last_bra(&self.base)?;
+        let has_inner_link = bra_stats(&after_bra).has_link_barrier;
+        self.base = before_bra;
+        Some((open, has_inner_link))
+    }
+
+    fn into_tree(mut self) -> SumTree<super::probe::BraEntry> {
+        if self.base_tail_barrier {
+            self.base = push_idempotent_link_barrier(&self.base);
+        }
+        if self.local.is_empty() {
+            return self.base;
+        }
+        let mut tail_items = Vec::with_capacity(self.local.len() * 2);
+        for slot in self.local {
+            tail_items.push(std::sync::Arc::new(super::probe::BraEntry::Bra(slot.bra)));
+            if slot.after_has_barrier {
+                tail_items.push(std::sync::Arc::new(super::probe::BraEntry::LinkBarrier));
+            }
+        }
+        self.base.concat(&SumTree::from_items(&tail_items))
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
@@ -1183,7 +1326,8 @@ fn lex_inline_pass_core(
         BraState::default()
     };
     let entry_bra_ctx = bra_ctx_bits(&entry_bras.entries);
-    let mut bra_state = entry_bras;
+    let mut bra_lex_mode = entry_bras.lex_mode;
+    let mut bra_stack = LocalBraStack::from_tree(entry_bras.entries);
     let mut popped_from_entry = 0u32;
     let mut open_above_entry = 0u32;
     let mut unmatched_ket = false;
@@ -1195,8 +1339,8 @@ fn lex_inline_pass_core(
     let mut forced_marks: BTreeMap<usize, (usize, RecTag, u16)> = BTreeMap::new();
     let mut plain_dollars = 0usize;
     let opaque_from = ctx.host.start;
-    let mut unresolved_ords: BTreeMap<u32, bool> = BTreeMap::new();
-    let mut unclosed_inner_ords: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut unresolved_bits: Vec<bool> = Vec::new();
+    let mut unclosed_inner_bits: Vec<bool> = Vec::new();
     let mut next_ord = 0u32;
     let mut sink = InlineSink::default();
 
@@ -1205,6 +1349,7 @@ fn lex_inline_pass_core(
     let mut cur = ctx.text.cursor_in_with_holes(ctx.host, ctx.holes);
     let mut hole_idx = ctx.holes.partition_end_le(ctx.host.start);
 
+    let track_slice = slice_opt.is_some();
     let cuts_buf = [ctx.host.start, ctx.host.end];
     let piece_count = slice_opt
         .as_ref()
@@ -1216,17 +1361,22 @@ fn lex_inline_pass_core(
         } else {
             Bounds::new(cuts_buf[0], cuts_buf[1])
         };
-        let p_owner = if slice_opt.is_some() {
+        let p_owner = if track_slice {
             OwnerId((p_idx + 1) as u64)
         } else {
             ctx.piece_owner
         };
-        let piece_non_hole_start = ctx.text.cursor_in_with_holes(w_bounds, ctx.holes).pos();
-        let text_entry = cur.pos() == w_bounds.start || cur.pos() == piece_non_hole_start;
+        let text_entry = if track_slice {
+            let piece_non_hole_start = ctx.text.cursor_in_with_holes(w_bounds, ctx.holes).pos();
+            cur.pos() == w_bounds.start || cur.pos() == piece_non_hole_start
+        } else {
+            true
+        };
         if text_entry && p_idx > 0 {
             if let Some((ref sa, _)) = slice_opt {
                 let (_, loaded) = sa.load_bra_state(Bounds::new(w_bounds.start, ctx.host.end));
-                bra_state = loaded;
+                bra_lex_mode = loaded.lex_mode;
+                bra_stack = LocalBraStack::from_tree(loaded.entries);
             }
         }
         let mut p_popped = 0u32;
@@ -1277,15 +1427,14 @@ fn lex_inline_pass_core(
                     let end = clamp_before_eol(&cur, m_end, next_hole_start);
                     if end > pos {
                         let mb = Bounds::new(pos, end);
-                        update_plain_dollars(ctx.text, ctx.holes, mb, &mut plain_dollars);
+                        update_plain_dollars_cur(cur, end, &mut plain_dollars);
                         let prev_slash = items
                             .last()
                             .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
                             && cur
                                 .prev_pos_before(ctx.host.start, pos)
                                 .is_some_and(|(_, b)| b == b'\\');
-                        let has_ws =
-                            plain_range_has_word_space(ctx.text, ctx.holes, mb, prev_slash);
+                        let has_ws = plain_has_word_space_cur(cur, end, prev_slash);
                         items.push(LexItem::MarkerLeaf {
                             bounds: mb,
                             tag: m_tag,
@@ -1423,14 +1572,16 @@ fn lex_inline_pass_core(
                 continue;
             }
 
-            let cur_in_label = in_label(&bra_state.entries);
-            let cur_in_bra = has_any_bra(&bra_state.entries);
+            let cur_in_label = bra_stack.in_label();
+            let cur_in_bra = bra_stack.has_bra();
 
             if bra_ctx_mask.has(byte) {
                 if open_above_entry == 0 {
                     depends_on_bra_ctx = true;
                 }
-                p_bra_tr.record_ctx_probe(p_popped, &p_pushed, cur_in_bra, cur_in_label);
+                if track_slice {
+                    p_bra_tr.record_ctx_probe(p_popped, &p_pushed, cur_in_bra, cur_in_label);
+                }
             }
 
             let prev_scalar = cur.prev_char_at(ctx.host.start, pos);
@@ -1465,21 +1616,19 @@ fn lex_inline_pass_core(
                 Some(LexItem::BracketOpen {
                     bounds, token_flag, ..
                 }) => (*token_flag & PAIR_WALLS_LABEL) != 0 && bounds.end == pos,
-                None if cur_in_bra => {
-                    split_last_bra(&bra_state.entries).is_some_and(|(_, open, _)| {
-                        (open.token.flag & PAIR_WALLS_LABEL) != 0
-                            && (if let Some((ref sa, _)) = slice_opt {
-                                sa.bra_open_bounds(open.piece_owner, open.local_ord)
-                            } else if open.piece_owner == ctx.piece_owner {
-                                local_ahead.bra_open_bounds(open.piece_owner, open.local_ord)
-                            } else if let Some(ahead) = ahead_opt {
-                                ahead.bra_open_bounds(open.piece_owner, open.local_ord)
-                            } else {
-                                None
-                            })
-                            .is_some_and(|ob| ob.end == pos)
-                    })
-                }
+                None if cur_in_bra => bra_stack.top_bra().is_some_and(|open| {
+                    (open.token.flag & PAIR_WALLS_LABEL) != 0
+                        && (if let Some((ref sa, _)) = slice_opt {
+                            sa.bra_open_bounds(open.piece_owner, open.local_ord)
+                        } else if open.piece_owner == ctx.piece_owner {
+                            local_ahead.bra_open_bounds(open.piece_owner, open.local_ord)
+                        } else if let Some(ahead) = ahead_opt {
+                            ahead.bra_open_bounds(open.piece_owner, open.local_ord)
+                        } else {
+                            None
+                        })
+                        .is_some_and(|ob| ob.end == pos)
+                }),
                 _ => false,
             };
 
@@ -1581,15 +1730,14 @@ fn lex_inline_pass_core(
                         InlineOutcome::Plain { next_pos, read_to } => {
                             out.max_read_to = out.max_read_to.max(read_to);
                             let pb = Bounds::new(pos, next_pos);
-                            update_plain_dollars(ctx.text, ctx.holes, pb, &mut plain_dollars);
+                            update_plain_dollars_cur(cur, next_pos, &mut plain_dollars);
                             let prev_slash = items
                                 .last()
                                 .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
                                 && cur
                                     .prev_pos_before(ctx.host.start, pos)
                                     .is_some_and(|(_, b)| b == b'\\');
-                            let has_ws =
-                                plain_range_has_word_space(ctx.text, ctx.holes, pb, prev_slash);
+                            let has_ws = plain_has_word_space_cur(cur, next_pos, prev_slash);
                             items.push(LexItem::PlainText {
                                 bounds: pb,
                                 has_word_space: has_ws,
@@ -1647,16 +1795,17 @@ fn lex_inline_pass_core(
                                         bounds: cand_bounds,
                                         rule: spec.id,
                                     });
-                                    if let Some((mut before_bra, open, after_bra)) =
-                                        split_last_bra(&bra_state.entries)
-                                    {
-                                        let has_inner_link = bra_stats(&after_bra).has_link_barrier;
+                                    if let Some((open, has_inner_link)) = bra_stack.pop_last_bra() {
                                         if open_above_entry > 0 {
                                             open_above_entry -= 1;
                                         } else {
                                             popped_from_entry += 1;
                                         }
-                                        let p_c = bra_stats(&p_pushed).bra_count;
+                                        let p_c = if track_slice {
+                                            bra_stats(&p_pushed).bra_count
+                                        } else {
+                                            0
+                                        };
                                         let open_bounds = if let Some((ref sa, _)) = slice_opt {
                                             sa.bra_open_bounds(open.piece_owner, open.local_ord)
                                         } else if open.piece_owner == ctx.piece_owner {
@@ -1720,26 +1869,28 @@ fn lex_inline_pass_core(
                                                 let want_barrier = rule_forms_link
                                                     || (!walls_label && has_inner_link);
                                                 if want_barrier {
-                                                    before_bra =
-                                                        push_idempotent_link_barrier(&before_bra);
+                                                    bra_stack.push_barrier();
                                                 }
-                                                bra_state.entries = before_bra;
-                                                if p_c > 0 {
-                                                    if let Some((mut pb, _, _)) =
-                                                        split_last_bra(&p_pushed)
-                                                    {
-                                                        if want_barrier {
-                                                            pb = push_idempotent_link_barrier(&pb);
+                                                if track_slice {
+                                                    if p_c > 0 {
+                                                        if let Some((mut pb, _, _)) =
+                                                            split_last_bra(&p_pushed)
+                                                        {
+                                                            if want_barrier {
+                                                                pb = push_idempotent_link_barrier(
+                                                                    &pb,
+                                                                );
+                                                            }
+                                                            p_pushed = pb;
                                                         }
-                                                        p_pushed = pb;
-                                                    }
-                                                } else {
-                                                    p_popped += 1;
-                                                    p_pushed = if want_barrier {
-                                                        one_link_barrier()
                                                     } else {
-                                                        SumTree::default()
-                                                    };
+                                                        p_popped += 1;
+                                                        p_pushed = if want_barrier {
+                                                            one_link_barrier()
+                                                        } else {
+                                                            SumTree::default()
+                                                        };
+                                                    }
                                                 }
                                                 let resume_at = suffix_end.unwrap_or(next_pos);
                                                 for (mb, mark_code, mrule) in
@@ -1792,7 +1943,7 @@ fn lex_inline_pass_core(
                                                 read_to: pair_read,
                                             } => {
                                                 out.max_read_to = out.max_read_to.max(pair_read);
-                                                unclosed_inner_ords.insert(ord, true);
+                                                set_ord_bit(&mut unclosed_inner_bits, ord);
                                                 if extra_close_len > 0 {
                                                     let mut ec = cur;
                                                     ec.advance_to(next_pos);
@@ -1831,21 +1982,24 @@ fn lex_inline_pass_core(
                                                         None,
                                                     ));
                                                 }
-                                                bra_state.entries =
-                                                    concat_bra(&before_bra, &after_bra);
-                                                if p_c > 0 {
-                                                    if let Some((pb, _, pa)) =
-                                                        split_last_bra(&p_pushed)
-                                                    {
-                                                        p_pushed = concat_bra(&pb, &pa);
-                                                    }
-                                                } else {
-                                                    p_popped += 1;
-                                                    p_pushed = if has_inner_link {
-                                                        one_link_barrier()
+                                                if has_inner_link {
+                                                    bra_stack.push_barrier();
+                                                }
+                                                if track_slice {
+                                                    if p_c > 0 {
+                                                        if let Some((pb, _, pa)) =
+                                                            split_last_bra(&p_pushed)
+                                                        {
+                                                            p_pushed = concat_bra(&pb, &pa);
+                                                        }
                                                     } else {
-                                                        SumTree::default()
-                                                    };
+                                                        p_popped += 1;
+                                                        p_pushed = if has_inner_link {
+                                                            one_link_barrier()
+                                                        } else {
+                                                            SumTree::default()
+                                                        };
+                                                    }
                                                 }
                                             }
                                             PairVerdict::Unresolved {
@@ -1857,8 +2011,15 @@ fn lex_inline_pass_core(
                                                 if let Some(def_pair) = probed_def {
                                                     out.unresolved_defs.push(def_pair);
                                                 }
-                                                unresolved_ords.insert(open.local_ord, true);
-                                                unresolved_ords.insert(ord, true);
+                                                if track_slice
+                                                    || open.piece_owner == ctx.piece_owner
+                                                {
+                                                    set_ord_bit(
+                                                        &mut unresolved_bits,
+                                                        open.local_ord,
+                                                    );
+                                                }
+                                                set_ord_bit(&mut unresolved_bits, ord);
                                                 for l_at in literal_marks {
                                                     forced_marks.insert(
                                                         l_at,
@@ -1876,26 +2037,36 @@ fn lex_inline_pass_core(
                                                         None,
                                                     ));
                                                 }
-                                                bra_state.entries =
-                                                    concat_bra(&before_bra, &after_bra);
-                                                if p_c > 0 {
-                                                    if let Some((pb, _, pa)) =
-                                                        split_last_bra(&p_pushed)
-                                                    {
-                                                        p_pushed = concat_bra(&pb, &pa);
-                                                    }
-                                                } else {
-                                                    p_popped += 1;
-                                                    p_pushed = if has_inner_link {
-                                                        one_link_barrier()
+                                                if has_inner_link {
+                                                    bra_stack.push_barrier();
+                                                }
+                                                if track_slice {
+                                                    if p_c > 0 {
+                                                        if let Some((pb, _, pa)) =
+                                                            split_last_bra(&p_pushed)
+                                                        {
+                                                            p_pushed = concat_bra(&pb, &pa);
+                                                        }
                                                     } else {
-                                                        SumTree::default()
-                                                    };
+                                                        p_popped += 1;
+                                                        p_pushed = if has_inner_link {
+                                                            one_link_barrier()
+                                                        } else {
+                                                            SumTree::default()
+                                                        };
+                                                    }
                                                 }
                                             }
                                             PairVerdict::Pass => {
-                                                unresolved_ords.insert(open.local_ord, true);
-                                                unresolved_ords.insert(ord, true);
+                                                if track_slice
+                                                    || open.piece_owner == ctx.piece_owner
+                                                {
+                                                    set_ord_bit(
+                                                        &mut unresolved_bits,
+                                                        open.local_ord,
+                                                    );
+                                                }
+                                                set_ord_bit(&mut unresolved_bits, ord);
                                                 if let Some(ob) = open_bounds {
                                                     let cut =
                                                         shut_stack.partition_point(|(b, _)| {
@@ -1907,21 +2078,24 @@ fn lex_inline_pass_core(
                                                         None,
                                                     ));
                                                 }
-                                                bra_state.entries =
-                                                    concat_bra(&before_bra, &after_bra);
-                                                if p_c > 0 {
-                                                    if let Some((pb, _, pa)) =
-                                                        split_last_bra(&p_pushed)
-                                                    {
-                                                        p_pushed = concat_bra(&pb, &pa);
-                                                    }
-                                                } else {
-                                                    p_popped += 1;
-                                                    p_pushed = if has_inner_link {
-                                                        one_link_barrier()
+                                                if has_inner_link {
+                                                    bra_stack.push_barrier();
+                                                }
+                                                if track_slice {
+                                                    if p_c > 0 {
+                                                        if let Some((pb, _, pa)) =
+                                                            split_last_bra(&p_pushed)
+                                                        {
+                                                            p_pushed = concat_bra(&pb, &pa);
+                                                        }
                                                     } else {
-                                                        SumTree::default()
-                                                    };
+                                                        p_popped += 1;
+                                                        p_pushed = if has_inner_link {
+                                                            one_link_barrier()
+                                                        } else {
+                                                            SumTree::default()
+                                                        };
+                                                    }
                                                 }
                                             }
                                         }
@@ -1950,8 +2124,10 @@ fn lex_inline_pass_core(
                                         rule: spec.id,
                                         token,
                                     };
-                                    bra_state.entries = push_bra(&bra_state.entries, sb);
-                                    p_pushed = push_bra(&p_pushed, sb);
+                                    bra_stack.push_bra(sb);
+                                    if track_slice {
+                                        p_pushed = push_bra(&p_pushed, sb);
+                                    }
                                     open_above_entry += 1;
                                     cur.advance_to(next_pos);
                                     matched_step = true;
@@ -1995,15 +2171,14 @@ fn lex_inline_pass_core(
                     let end = clamp_before_eol(&cur, m_end, next_hole_start);
                     if end > pos {
                         let mb = Bounds::new(pos, end);
-                        update_plain_dollars(ctx.text, ctx.holes, mb, &mut plain_dollars);
+                        update_plain_dollars_cur(cur, end, &mut plain_dollars);
                         let prev_slash = items
                             .last()
                             .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
                             && cur
                                 .prev_pos_before(ctx.host.start, pos)
                                 .is_some_and(|(_, b)| b == b'\\');
-                        let has_ws =
-                            plain_range_has_word_space(ctx.text, ctx.holes, mb, prev_slash);
+                        let has_ws = plain_has_word_space_cur(cur, end, prev_slash);
                         items.push(LexItem::MarkerLeaf {
                             bounds: mb,
                             tag: m_tag,
@@ -2024,13 +2199,14 @@ fn lex_inline_pass_core(
                 let mut sc = cur;
                 sc.step(step);
                 let end = sc.pos().min(ctx.host.end);
-                let prev_plain_slash = items
-                    .last()
-                    .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
-                    && cur
-                        .prev_pos_before(ctx.host.start, pos)
-                        .is_some_and(|(_, b)| b == b'\\');
-                let has_space = byte == b'\t' || (byte == b' ' && !prev_plain_slash);
+                let has_space = byte == b'\t'
+                    || (byte == b' '
+                        && !(items
+                            .last()
+                            .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
+                            && cur
+                                .prev_pos_before(ctx.host.start, pos)
+                                .is_some_and(|(_, b)| b == b'\\')));
                 if end <= w_bounds.end && end <= next_hole_start {
                     if let Some(LexItem::PlainText {
                         bounds,
@@ -2069,20 +2245,23 @@ fn lex_inline_pass_core(
     }
 
     out.bra_flow = BraFlow {
-        text_entry_and_exit: bra_state.lex_mode == 0,
+        text_entry_and_exit: bra_lex_mode == 0,
         has_unmatched_ket_past_popped: unmatched_ket,
         depends_on_bra_ctx,
         recorded_bra_ctx: entry_bra_ctx,
         popped_bras: popped_from_entry,
     };
-    out.exit_bras = bra_state;
+    out.exit_bras = BraState {
+        lex_mode: bra_lex_mode,
+        entries: bra_stack.into_tree(),
+    };
 
     LexPass {
         out,
         items,
         formed,
-        unresolved_ords,
-        unclosed_inner_ords,
+        unresolved_bits,
+        unclosed_inner_bits,
         next_ord,
         host: ctx.host,
         host_delim: ctx.host_delim,
@@ -2108,8 +2287,8 @@ fn finish_inline_pass_with_slice(
     finish_inline_pass_core(ctx, None, slice_opt, local_ahead, pass)
 }
 
-#[derive(Clone, Copy)]
 struct ActiveScope {
+    outer_stack: SumTree<DelimEntry>,
     splits_on_semi: bool,
     seen_sec_key: bool,
     unpaired_bra_depth: usize,
@@ -2192,8 +2371,8 @@ fn finish_inline_pass_core(
     let mut out = pass.out;
     let mut items = pass.items;
     let mut formed = pass.formed;
-    let mut unresolved_ords = pass.unresolved_ords;
-    let unclosed_inner_ords = pass.unclosed_inner_ords;
+    let mut unresolved_bits = pass.unresolved_bits;
+    let unclosed_inner_bits = pass.unclosed_inner_bits;
     let mut next_ord = pass.next_ord;
     let mut sink = InlineSink::default();
 
@@ -2275,8 +2454,8 @@ fn finish_inline_pass_core(
                     fb.lone_close = sb.lone_close;
                     retained.push(fb);
                 } else {
-                    unresolved_ords.insert(sb.open_ord, true);
-                    unresolved_ords.insert(sb.close_ord, true);
+                    set_ord_bit(&mut unresolved_bits, sb.open_ord);
+                    set_ord_bit(&mut unresolved_bits, sb.close_ord);
                 }
             }
             formed = retained;
@@ -2285,12 +2464,27 @@ fn finish_inline_pass_core(
 
     // Index confirmed `FormedBracket`s by `open_ord` and `close_ord`, and check whether any
     // formed bracket splits attention scopes on `;`.
-    let mut formed_at_open: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut formed_at_close: BTreeMap<u32, usize> = BTreeMap::new();
+    let ord_slots = next_ord as usize;
+    let mut formed_at_open: Vec<usize> = if formed.is_empty() {
+        Vec::new()
+    } else {
+        vec![usize::MAX; ord_slots]
+    };
+    let mut formed_at_close: Vec<usize> = if formed.is_empty() {
+        Vec::new()
+    } else {
+        vec![usize::MAX; ord_slots]
+    };
     let mut any_splits_on_semi = false;
     for (idx, fb) in formed.iter().enumerate() {
-        formed_at_open.insert(fb.open_ord, idx);
-        formed_at_close.insert(fb.close_ord, idx);
+        let open_pos = fb.open_ord as usize;
+        if open_pos < formed_at_open.len() {
+            formed_at_open[open_pos] = idx;
+        }
+        let close_pos = fb.close_ord as usize;
+        if close_pos < formed_at_close.len() {
+            formed_at_close[close_pos] = idx;
+        }
         if !any_splits_on_semi
             && ctx
                 .table
@@ -2321,16 +2515,18 @@ fn finish_inline_pass_core(
                 .and_then(|sp| sp.inline)
                 .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
             if prefix_len > 0 && bounds.end > bounds.start + prefix_len {
-                let paired_as_self = formed_at_open
-                    .get(&ord)
-                    .is_some_and(|&idx| formed[idx].state.rule == rule);
+                let open_idx = formed_at_open
+                    .get(ord as usize)
+                    .copied()
+                    .filter(|&i| i != usize::MAX);
+                let paired_as_self = open_idx.is_some_and(|idx| formed[idx].state.rule == rule);
                 if !paired_as_self {
                     let mut pcur = ctx.text.cursor_in_with_holes(bounds, ctx.holes);
                     pcur.step(prefix_len);
                     let split_pos = pcur.pos().min(bounds.end);
                     let ket_start = Bounds::new(bounds.start, split_pos);
                     let rem_bounds = Bounds::new(split_pos, bounds.end);
-                    if let Some(&idx) = formed_at_open.get(&ord) {
+                    if let Some(idx) = open_idx {
                         formed[idx].open_bounds = ket_start;
                     }
                     expanded_items.push(LexItem::BracketOpen {
@@ -2428,7 +2624,6 @@ fn finish_inline_pass_core(
     let mut word_broken_since_entry = false;
     let mut saw_word_break = false;
 
-    let mut delim_rem: BTreeMap<u32, usize> = BTreeMap::new();
     let mut delim_uses: Vec<DelimUse> = Vec::new();
     let mut next_pair_id = 0usize;
 
@@ -2510,7 +2705,7 @@ fn finish_inline_pass_core(
                         .last()
                         .is_some_and(|s| s.splits_on_semi && s.unpaired_bra_depth == 0)
                 {
-                    delim_state.entries = reset_top_scope_floor(&delim_state.entries);
+                    delim_state.entries = reset_top_scope(&delim_state.entries);
                     if let Some(top) = active_scopes.last_mut() {
                         top.seen_sec_key = false;
                     }
@@ -2561,7 +2756,7 @@ fn finish_inline_pass_core(
                         s.splits_on_semi && s.unpaired_bra_depth == 0 && !s.seen_sec_key
                     })
                 {
-                    delim_state.entries = reset_top_scope_floor(&delim_state.entries);
+                    delim_state.entries = reset_top_scope(&delim_state.entries);
                     if let Some(top) = active_scopes.last_mut() {
                         top.seen_sec_key = true;
                     }
@@ -2579,7 +2774,11 @@ fn finish_inline_pass_core(
                 }
             }
             LexItem::BracketOpen { ord, .. } => {
-                if let Some(&f_idx) = formed_at_open.get(ord) {
+                if let Some(f_idx) = formed_at_open
+                    .get(*ord as usize)
+                    .copied()
+                    .filter(|&i| i != usize::MAX)
+                {
                     let f_state = formed[f_idx].state;
                     let splits_on_semi = ctx
                         .table
@@ -2587,9 +2786,10 @@ fn finish_inline_pass_core(
                         .and_then(|sp| sp.inline)
                         .and_then(|ih| ih.splits_scope_on_semi)
                         .is_some_and(|pred| pred(f_state));
-                    delim_state.entries = push_scope_floor(&delim_state.entries, item_owner, *ord);
+                    let outer_stack = core::mem::take(&mut delim_state.entries);
                     scope_depth += 1;
                     active_scopes.push(ActiveScope {
+                        outer_stack,
                         splits_on_semi,
                         seen_sec_key: false,
                         unpaired_bra_depth: 0,
@@ -2599,17 +2799,17 @@ fn finish_inline_pass_core(
                 }
             }
             LexItem::BracketClose { ord, .. } => {
-                if let Some(&f_idx) = formed_at_close.get(ord) {
+                if let Some(f_idx) = formed_at_close
+                    .get(*ord as usize)
+                    .copied()
+                    .filter(|&i| i != usize::MAX)
+                {
                     last_item_end = last_item_end.max(formed[f_idx].suffix_end);
-                    let mut had_wb = false;
-                    if let Some((before_floor, _, _, inner_wb)) =
-                        split_last_scope_floor(&delim_state.entries)
-                    {
-                        delim_state.entries = before_floor;
-                        had_wb = inner_wb;
-                    }
+                    let had_wb = delim_stats(&delim_state.entries).has_word_barrier;
                     scope_depth = scope_depth.saturating_sub(1);
-                    let _ = active_scopes.pop();
+                    delim_state.entries = active_scopes
+                        .pop()
+                        .map_or_else(SumTree::default, |popped| popped.outer_stack);
                     if had_wb {
                         delim_state.entries = push_idempotent_word_break(&delim_state.entries);
                         saw_word_break = true;
@@ -2648,7 +2848,6 @@ fn finish_inline_pass_core(
                         let take = matched.take;
                         rem -= take;
                         let open_left = open.rem_len - take;
-                        delim_rem.insert(open.local_ord, open_left);
 
                         if scope_depth == 0 {
                             let before_count = delim_stats(&matched.before_open).top_delim_count;
@@ -2744,7 +2943,6 @@ fn finish_inline_pass_core(
                     }
                 }
 
-                delim_rem.insert(*ord, rem);
                 if token.can_open && rem >= min_take {
                     delim_state.entries = push_delim(
                         &delim_state.entries,
@@ -2818,9 +3016,17 @@ fn finish_inline_pass_core(
     out.exit_delims = delim_state;
 
     // Assemble ordered `DraftEvent` stream from Stage A + Stage B pairs, then run Stage C post-text pass.
-    let mut uses_per_ord: BTreeMap<u32, Vec<DelimUse>> = BTreeMap::new();
+    let mut uses_per_ord: Vec<Vec<DelimUse>> = if delim_uses.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); next_ord as usize]
+    };
     for u in delim_uses {
-        uses_per_ord.entry(u.delim_ord).or_default().push(u);
+        let idx = u.delim_ord as usize;
+        if idx >= uses_per_ord.len() {
+            uses_per_ord.resize_with(idx + 1, Vec::new);
+        }
+        uses_per_ord[idx].push(u);
     }
 
     for item in items {
@@ -2899,7 +3105,11 @@ fn finish_inline_pass_core(
             LexItem::BracketOpen {
                 ord, bounds, rule, ..
             } => {
-                if let Some(&fb_idx) = formed_at_open.get(&ord) {
+                if let Some(fb_idx) = formed_at_open
+                    .get(ord as usize)
+                    .copied()
+                    .filter(|&i| i != usize::MAX)
+                {
                     let fb = &formed[fb_idx];
                     let open_len = bounds.end.saturating_sub(bounds.start);
                     let take = if fb.open_take == 0 || fb.open_take > open_len {
@@ -2922,12 +3132,16 @@ fn finish_inline_pass_core(
                         state: fb.state,
                     });
                     if take >= 2 {
-                        let mut oc = ctx.text.cursor_in_with_holes(
-                            Bounds::new(pair_open_start, bounds.end),
-                            ctx.holes,
-                        );
-                        oc.step(1);
-                        let mid = oc.pos();
+                        let mid = if bounds.end.saturating_sub(pair_open_start) == take {
+                            pair_open_start + 1
+                        } else {
+                            let mut oc = ctx.text.cursor_in_with_holes(
+                                Bounds::new(pair_open_start, bounds.end),
+                                ctx.holes,
+                            );
+                            oc.step(1);
+                            oc.pos()
+                        };
                         out.events.push(DraftEvent::Leaf {
                             bounds: Bounds::new(pair_open_start, mid),
                             tag: RecTag::delimiter(MarkRole::Open, MarkState::Paired),
@@ -2954,7 +3168,7 @@ fn finish_inline_pass_core(
                         });
                     }
                 } else {
-                    let state = if unresolved_ords.contains_key(&ord) {
+                    let state = if has_ord_bit(&unresolved_bits, ord) {
                         MarkState::Unresolved
                     } else {
                         MarkState::Unclosed
@@ -2971,7 +3185,11 @@ fn finish_inline_pass_core(
             LexItem::BracketClose {
                 ord, bounds, rule, ..
             } => {
-                if let Some(&fb_idx) = formed_at_close.get(&ord) {
+                if let Some(fb_idx) = formed_at_close
+                    .get(ord as usize)
+                    .copied()
+                    .filter(|&i| i != usize::MAX)
+                {
                     let fb = &formed[fb_idx];
                     let has_direct_suffix_delim = {
                         let mut depth = 0usize;
@@ -3009,7 +3227,7 @@ fn finish_inline_pass_core(
                         end: fb.suffix_end,
                         rule: fb.state.rule,
                     });
-                } else if unclosed_inner_ords.contains_key(&ord) {
+                } else if has_ord_bit(&unclosed_inner_bits, ord) {
                     out.events.push(DraftEvent::Leaf {
                         bounds,
                         tag: RecTag::delimiter(MarkRole::Inner, MarkState::Unclosed),
@@ -3018,7 +3236,7 @@ fn finish_inline_pass_core(
                         text_slot: NONE_LINK,
                     });
                 } else {
-                    let state = if unresolved_ords.contains_key(&ord) {
+                    let state = if has_ord_bit(&unresolved_bits, ord) {
                         MarkState::Unresolved
                     } else {
                         MarkState::Unmatched
@@ -3155,11 +3373,16 @@ fn compute_piece_decoded_email_stats(
                 }
             }
             DraftEvent::Exit { end, rule } if !is_decoded_inline_rule(table, *rule) => {
-                if let Some(pos) = opaque_stack.iter().rposition(|(r, _, _)| r == rule) {
-                    let (_, _, was_opaque) = opaque_stack.remove(pos);
-                    if was_opaque {
-                        opaque_depth = opaque_depth.saturating_sub(1);
-                    }
+                let popped = if opaque_stack.last().is_some_and(|(r, _, _)| r == rule) {
+                    opaque_stack.pop()
+                } else {
+                    opaque_stack
+                        .iter()
+                        .rposition(|(r, _, _)| r == rule)
+                        .map(|pos| opaque_stack.remove(pos))
+                };
+                if let Some((_, _, true)) = popped {
+                    opaque_depth = opaque_depth.saturating_sub(1);
                 }
                 let p_idx = piece_of(end.saturating_sub(1));
                 per_piece[p_idx] = per_piece[p_idx].combine(EmailStats::from_decoded(b" "));
@@ -3174,15 +3397,11 @@ fn compute_piece_decoded_email_stats(
                 ..
             } if tag.as_delimiter().is_some_and(|(role, st)| {
                 st == MarkState::Paired && (*flag == 1 || role == MarkRole::Close)
-            }) && opaque_stack.iter().rev().any(|(r, mode, _)| {
+            }) && opaque_stack.last().is_some_and(|(r, mode, _)| {
                 r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
             }) =>
             {
-                if let Some((_, _, ref mut was_opaque)) =
-                    opaque_stack.iter_mut().rev().find(|(r, mode, _)| {
-                        r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
-                    })
-                {
+                if let Some((_, _, ref mut was_opaque)) = opaque_stack.last_mut() {
                     if !*was_opaque {
                         *was_opaque = true;
                         opaque_depth += 1;
@@ -3278,10 +3497,16 @@ fn emit_resolved_delim_run(
     ord: u32,
     bounds: Bounds,
     token: PairToken,
-    uses_per_ord: &mut BTreeMap<u32, Vec<DelimUse>>,
+    uses_per_ord: &mut [Vec<DelimUse>],
     out: &mut Vec<DraftEvent>,
 ) {
-    let Some(mut uses) = uses_per_ord.remove(&ord) else {
+    let ord_idx = ord as usize;
+    let uses_opt = if ord_idx < uses_per_ord.len() && !uses_per_ord[ord_idx].is_empty() {
+        Some(core::mem::take(&mut uses_per_ord[ord_idx]))
+    } else {
+        None
+    };
+    let Some(mut uses) = uses_opt else {
         emit_leftover_delim(bounds, token, out);
         return;
     };
@@ -3401,16 +3626,11 @@ fn plain_range_has_word_space(
     bounds: Bounds,
     prev_slash_at_start: bool,
 ) -> bool {
-    let mut prev_slash = prev_slash_at_start;
-    let mut cur = store.cursor_in_with_holes(bounds, holes);
-    while let Some(b) = cur.peek() {
-        if b == b'\t' || (b == b' ' && !prev_slash) {
-            return true;
-        }
-        prev_slash = b == b'\\';
-        cur.step(1);
-    }
-    false
+    plain_has_word_space_cur(
+        store.cursor_in_with_holes(bounds, holes),
+        bounds.end,
+        prev_slash_at_start,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -3422,16 +3642,11 @@ struct PostTextPiece {
     is_plain_data: bool,
 }
 
-fn reset_top_scope_floor(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
-    if let Some((before_floor, owner, ord, inner_wb)) = split_last_scope_floor(tree) {
-        let reset = push_scope_floor(&before_floor, owner, ord);
-        if inner_wb {
-            push_idempotent_word_break(&reset)
-        } else {
-            reset
-        }
+fn reset_top_scope(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
+    if delim_stats(tree).has_word_barrier {
+        one_word_break()
     } else {
-        tree.clone()
+        SumTree::default()
     }
 }
 
@@ -3486,11 +3701,16 @@ fn resolve_post_text(
                 }
             }
             DraftEvent::Exit { rule, .. } if !is_decoded_inline_rule(table, *rule) => {
-                if let Some(pos) = opaque_stack.iter().rposition(|(r, _, _)| r == rule) {
-                    let (_, _, was_opaque) = opaque_stack.remove(pos);
-                    if was_opaque {
-                        opaque_depth = opaque_depth.saturating_sub(1);
-                    }
+                let popped = if opaque_stack.last().is_some_and(|(r, _, _)| r == rule) {
+                    opaque_stack.pop()
+                } else {
+                    opaque_stack
+                        .iter()
+                        .rposition(|(r, _, _)| r == rule)
+                        .map(|pos| opaque_stack.remove(pos))
+                };
+                if let Some((_, _, true)) = popped {
+                    opaque_depth = opaque_depth.saturating_sub(1);
                 }
                 stats = stats.combine(EmailStats::from_decoded(b" "));
                 out.push(events[idx].clone());
@@ -3504,15 +3724,11 @@ fn resolve_post_text(
                 ..
             } if tag.as_delimiter().is_some_and(|(role, st)| {
                 st == MarkState::Paired && (*flag == 1 || role == MarkRole::Close)
-            }) && opaque_stack.iter().rev().any(|(r, mode, _)| {
+            }) && opaque_stack.last().is_some_and(|(r, mode, _)| {
                 r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
             }) =>
             {
-                if let Some((_, _, ref mut was_opaque)) =
-                    opaque_stack.iter_mut().rev().find(|(r, mode, _)| {
-                        r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
-                    })
-                {
+                if let Some((_, _, ref mut was_opaque)) = opaque_stack.last_mut() {
                     if !*was_opaque {
                         *was_opaque = true;
                         opaque_depth += 1;
@@ -3596,6 +3812,8 @@ fn collect_post_text_run(
     aux: &TapeAux,
     start_idx: usize,
 ) -> Option<(Vec<PostTextPiece>, Vec<u8>, usize)> {
+    let doc_len = store.len_bytes();
+    let mut read_cur: Option<RopeCursor<'_>> = None;
     let mut pieces = Vec::new();
     let mut decoded = Vec::new();
     let mut idx = start_idx;
@@ -3618,9 +3836,14 @@ fn collect_post_text_run(
                 }
                 let dec_at = decoded.len();
                 if *text_slot == NONE_LINK {
-                    store
-                        .cursor_in_with_holes(*bounds, holes)
-                        .read_into(*bounds, &mut decoded);
+                    let cur = match read_cur {
+                        Some(ref mut c) if bounds.start >= c.pos() => c,
+                        _ => read_cur.insert(
+                            store.cursor_in_with_holes(Bounds::new(bounds.start, doc_len), holes),
+                        ),
+                    };
+                    cur.advance_to(bounds.start);
+                    cur.read_into(*bounds, &mut decoded);
                     pieces.push(PostTextPiece {
                         event_start: idx,
                         event_end: idx + 1,

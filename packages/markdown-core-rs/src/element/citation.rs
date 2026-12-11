@@ -6,9 +6,9 @@ use crate::ast::{Attributes, Bounds, Kind, Mode, Node, Referent};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::inline::{RAW_CLOSE_HTML_CDATA, RAW_CLOSE_HTML_COMMENT, RAW_CLOSE_HTML_PI};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BraItemInfo, BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks,
-    InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PostTextMode, SemanticHooks,
-    SettledBra, SlotSpec, TextDraft, WalkLeaf,
+    attach_attrs_to_node, leaf_bra_delta, BraDelta, BraItemInfo, BuiltChild, ByteMask, ElemRole,
+    ElementSpec, InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView,
+    PostTextMode, SemanticHooks, SettledBra, SlotSpec, TextDraft, WalkLeaf,
 };
 use crate::text::{RopeCursor, TextStore};
 use crate::util::classes::{classes, LETTER, NUMBER};
@@ -482,32 +482,35 @@ fn find_prior_cite_atom_start(
     None
 }
 
+#[derive(Clone, Copy)]
+struct SettledIndex<'a> {
+    settled: &'a [SettledBra],
+    open_at_item: &'a [Option<(u32, u32)>],
+    outer_idx: usize,
+}
+
 fn collect_section_first_names(
     store: &TextStore,
     holes: crate::text::HoleSlice<'_>,
     items: &[BraItemInfo],
-    inner_settled: &[SettledBra],
+    index: SettledIndex<'_>,
     inner_bounds: Bounds,
     referents: &mut BTreeSet<usize>,
 ) {
     let start_i = items.partition_point(|it| it.bounds.end <= inner_bounds.start);
     let end_i = items.partition_point(|it| it.bounds.start < inner_bounds.end);
-    let mut sec_has_key = false;
+    let mut sec_has_name = false;
     let mut depth = 0usize;
     let mut idx = start_i;
     while idx < end_i {
-        let it = items[idx];
-        if depth == 0 {
-            if let Some(open_ord) = it.open_ord {
-                if let Some(pair) = inner_settled
-                    .iter()
-                    .find(|sb| sb.alive && sb.open_ord == open_ord)
-                {
-                    idx = items.partition_point(|x| x.bounds.start < pair.suffix_end);
-                    continue;
-                }
+        if let Some((s_idx, after_idx)) = index.open_at_item[idx] {
+            let s_idx = s_idx as usize;
+            if s_idx < index.outer_idx && index.settled[s_idx].alive {
+                idx = (after_idx as usize).max(idx + 1);
+                continue;
             }
         }
+        let it = items[idx];
         if it.open_ord.is_some() {
             depth += 1;
             idx += 1;
@@ -519,9 +522,9 @@ fn collect_section_first_names(
             continue;
         }
         if depth == 0 && it.atom_rule == Some(RuleId::CITATION_INLINE) {
-            if !sec_has_key {
+            if !sec_has_name {
                 referents.insert(it.bounds.start);
-                sec_has_key = true;
+                sec_has_name = true;
             }
             idx += 1;
             continue;
@@ -530,7 +533,7 @@ fn collect_section_first_names(
             let mut cur = store.cursor_in_with_holes(it.bounds, holes);
             while let Some(b) = cur.peek() {
                 if b == b';' {
-                    sec_has_key = false;
+                    sec_has_name = false;
                 }
                 cur.step(1);
             }
@@ -542,12 +545,26 @@ fn collect_section_first_names(
 /// Reconciles nested Pandoc citation tails (`@a [p. 4]`) outer-to-inner: a tail whose author `@key`
 /// is already the section-referent key of an enclosing `CiteGroup` or `CiteTail` downgrades to its
 /// recorded fallback (`Link`, `CiteGroup`, or unresolved plain brackets).
+#[allow(clippy::cast_possible_truncation)]
 fn settle_brackets(
     store: &TextStore,
     holes: crate::text::HoleSlice<'_>,
     items: &[BraItemInfo],
     settled: &mut [SettledBra],
 ) {
+    let mut open_at_item: Vec<Option<(u32, u32)>> = vec![None; items.len()];
+    for (s_idx, sb) in settled.iter().enumerate() {
+        let open_item = items.partition_point(|x| x.bounds.start < sb.open_bounds.start);
+        if items
+            .get(open_item)
+            .is_some_and(|x| x.open_ord == Some(sb.open_ord))
+        {
+            let after_item =
+                open_item + items[open_item..].partition_point(|x| x.bounds.start < sb.suffix_end);
+            open_at_item[open_item] = Some((s_idx as u32, after_item as u32));
+        }
+    }
+
     let mut referents: BTreeSet<usize> = BTreeSet::new();
     let mut idx = settled.len();
     while idx > 0 {
@@ -596,7 +613,11 @@ fn settle_brackets(
                 store,
                 holes,
                 items,
-                &settled[..idx],
+                SettledIndex {
+                    settled,
+                    open_at_item: &open_at_item,
+                    outer_idx: idx,
+                },
                 inner,
                 &mut referents,
             );
@@ -616,6 +637,18 @@ impl CiteItem {
             Self::Child(c) => c.raw_bounds,
         }
     }
+
+    fn bra_delta(&self, table: Option<&crate::kernel::table::PhaseTable>) -> BraDelta {
+        match self {
+            Self::Leaf(l) => leaf_bra_delta(table, l),
+            Self::Child(c) => c.bra_delta,
+        }
+    }
+}
+
+struct CiteSection {
+    items: Vec<CiteItem>,
+    head_pos: Option<usize>,
 }
 
 fn split_leaf_at_semis(
@@ -911,37 +944,49 @@ fn lower_inline(
         l_idx += 1;
     }
 
-    let mut sections: Vec<Vec<CiteItem>> = vec![Vec::new()];
+    // Single shared bracket-depth pass across leaves and transparent delimiter children:
+    // splits sections at depth-0 `;` and records each section's first depth-0 bare citation key.
+    let mut sections: Vec<CiteSection> = vec![CiteSection {
+        items: Vec::new(),
+        head_pos: None,
+    }];
     let mut bra_depth = 0usize;
     for item in merged {
-        if let CiteItem::Leaf(ref lf) = item {
-            if let Some((_, mstate)) = lf.tag.as_delimiter() {
-                if mstate != MarkState::Paired && lf.bounds.end == lf.bounds.start + 1 {
-                    match view.text.byte_at(lf.bounds.start) {
-                        Some(b'[') => bra_depth += 1,
-                        Some(b']') => bra_depth = bra_depth.saturating_sub(1),
-                        _ => {}
+        if bra_depth == 0 {
+            match &item {
+                CiteItem::Leaf(lf)
+                    if lf.tag.as_delimiter().is_none()
+                        && lf.text.is_none()
+                        && lf.bounds.end == lf.bounds.start + 1
+                        && view.text.byte_at(lf.bounds.start) == Some(b';') =>
+                {
+                    sections.push(CiteSection {
+                        items: Vec::new(),
+                        head_pos: None,
+                    });
+                    continue;
+                }
+                CiteItem::Child(c) if is_bare_cite_key_child(c) => {
+                    if let Some(cur_sec) = sections.last_mut() {
+                        if cur_sec.head_pos.is_none() {
+                            cur_sec.head_pos = Some(cur_sec.items.len());
+                        }
                     }
                 }
-            } else if bra_depth == 0
-                && lf.text.is_none()
-                && lf.bounds.end == lf.bounds.start + 1
-                && view.text.byte_at(lf.bounds.start) == Some(b';')
-            {
-                sections.push(Vec::new());
-                continue;
+                _ => {}
             }
         }
+        bra_depth = item.bra_delta(view.table_opt).step_depth(bra_depth);
         if let Some(cur_sec) = sections.last_mut() {
-            cur_sec.push(item);
+            cur_sec.items.push(item);
         }
     }
 
     let is_suffix_tail = mode_code == 6 && ((state.flag >> 10) & 1) != 0;
     let mut citations: Vec<Node> = Vec::with_capacity(sections.len());
-    for (sec_idx, sec_items) in sections.into_iter().enumerate() {
+    for (sec_idx, sec) in sections.into_iter().enumerate() {
         if is_suffix_tail && sec_idx == 0 {
-            let (trimmed, part_bounds) = trim_part_items(view.text, view.holes, sec_items);
+            let (trimmed, part_bounds) = trim_part_items(view.text, view.holes, sec.items);
             let suffix_nodes = assemble_part_nodes(view, trimmed);
             let span_end = part_bounds.map_or(open_end, |b| b.end);
             let span_start = part_bounds.map_or(open_end, |b| b.start);
@@ -959,34 +1004,10 @@ fn lower_inline(
             continue;
         }
 
-        // Find the first depth-0 bare citation key child in this section.
-        let mut depth = 0usize;
-        let mut key_pos: Option<usize> = None;
-        for (i, it) in sec_items.iter().enumerate() {
-            match it {
-                CiteItem::Leaf(lf) => {
-                    if let Some((_, mstate)) = lf.tag.as_delimiter() {
-                        if mstate != MarkState::Paired && lf.bounds.end == lf.bounds.start + 1 {
-                            match view.text.byte_at(lf.bounds.start) {
-                                Some(b'[') => depth += 1,
-                                Some(b']') => depth = depth.saturating_sub(1),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                CiteItem::Child(c) if depth == 0 && is_bare_cite_key_child(c) => {
-                    key_pos = Some(i);
-                    break;
-                }
-                CiteItem::Child(_) => {}
-            }
-        }
-
-        let Some(k_idx) = key_pos else {
+        let Some(k_idx) = sec.head_pos else {
             continue;
         };
-        let mut after_items = sec_items;
+        let mut after_items = sec.items;
         let mut key_and_after = after_items.split_off(k_idx);
         let CiteItem::Child(mut key_child) = key_and_after.remove(0) else {
             continue;

@@ -312,18 +312,33 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
     let start_lp = LinePos::new(probe.cursor.pos(), probe.start_col, probe.virt_spaces);
     let need = state.word_a as usize;
 
-    if is_blank_range(probe.store, start_lp.pos, line_no_eol) {
-        if (state.flag & 1) != 0 {
-            return ContOutcome::End {
-                read_to: probe.line_bounds.end,
+    if (state.flag & 1) == 0 {
+        if let Some((_, next_lp)) =
+            consume_indent_cols(probe.store, line_no_eol, start_lp, need, need)
+        {
+            probe.set_out_spaces(next_lp.virt_spaces);
+            return ContOutcome::Continue {
+                next_pos: next_lp.pos,
+                state,
             };
         }
-        let (_, next_lp) = consume_indent_cols(probe.store, line_no_eol, start_lp, 0, need)
-            .unwrap_or((0, start_lp));
-        probe.set_out_spaces(next_lp.virt_spaces);
-        return ContOutcome::Continue {
-            next_pos: next_lp.pos,
-            state,
+        if is_blank_range(probe.store, start_lp.pos, line_no_eol) {
+            let (_, next_lp) = consume_indent_cols(probe.store, line_no_eol, start_lp, 0, need)
+                .unwrap_or((0, start_lp));
+            probe.set_out_spaces(next_lp.virt_spaces);
+            return ContOutcome::Continue {
+                next_pos: next_lp.pos,
+                state,
+            };
+        }
+        return ContOutcome::End {
+            read_to: probe.line_bounds.end,
+        };
+    }
+
+    if is_blank_range(probe.store, start_lp.pos, line_no_eol) {
+        return ContOutcome::End {
+            read_to: probe.line_bounds.end,
         };
     }
 
@@ -352,7 +367,6 @@ fn lower_block(
     let raw_bounds = view.raw_bounds;
     let lead_start = view.lead_start;
     let doc_len = view.doc_len;
-    let open_line_end = view.text.next_line_end(raw_bounds.start).min(doc_len);
     let mut status = decode_status(state.flag);
 
     let mut body_children = Vec::with_capacity(children.len());
@@ -366,20 +380,33 @@ fn lower_block(
         }
     }
 
+    let has_blank = body_children.iter().any(|c| c.role == ElemRole::BlankLine);
+    let first_non_blank_wants_hook = body_children
+        .iter()
+        .find(|c| c.role != ElemRole::BlankLine && c.role != ElemRole::Metadata)
+        .is_some_and(|c| {
+            matches!(c.sidecar, Some(BlockSidecar::BlockId { .. })) || c.peeled_block_id.is_some()
+        });
+    let need_first_line_hook = has_blank || first_non_blank_wants_hook;
+    let mut open_line_end_opt =
+        need_first_line_hook.then(|| view.text.next_line_end(raw_bounds.start).min(doc_len));
+
     let mut item_anchor: Option<String> = None;
     let mut seq = view.assemble_blocks(
         &mut body_children,
         raw_bounds.end.min(doc_len),
-        Some((open_line_end, &mut item_anchor)),
+        open_line_end_opt.map(|eol| (eol, &mut item_anchor)),
     );
     let content = core::mem::take(&mut seq.content);
     let last_blank_no_eol = seq.tail_blank_end;
 
-    let first_no_eol = strip_line_end(
-        view.text,
-        Bounds::new(lead_start, open_line_end.min(raw_bounds.end)),
-    );
     let (item_end, untrimmed_end) = if content.is_empty() {
+        let open_line_end = *open_line_end_opt
+            .get_or_insert_with(|| view.text.next_line_end(raw_bounds.start).min(doc_len));
+        let first_no_eol = strip_line_end(
+            view.text,
+            Bounds::new(lead_start, open_line_end.min(raw_bounds.end)),
+        );
         let vt_end = if state.aux == crate::contract::NONE_LINK {
             None
         } else {

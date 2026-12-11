@@ -347,12 +347,19 @@ fn scan_escape(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     cur.step(1);
     let open_end = cur.pos();
     probe.note_opened(open_end);
+    let barren_mode = if form_code == 2 { 2 } else { 3 };
+    if probe.is_mode_barren(barren_mode, open_end) {
+        return InlineOutcome::Miss(Miss::Exhausted {
+            read_to: probe.host_bounds.end,
+        });
+    }
 
     let Some(close_bounds) =
         probe
             .ahead
             .find_esc_close(open_end, esc_mode, false, probe.host_bounds.end)
     else {
+        probe.mark_mode_barren(barren_mode, open_end);
         return InlineOutcome::Miss(Miss::Exhausted {
             read_to: probe.host_bounds.end,
         });
@@ -415,12 +422,18 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         cur.step(1);
         let open_end = cur.pos();
         probe.note_opened(open_end);
+        if probe.is_mode_barren(2, open_end) {
+            return InlineOutcome::Miss(Miss::Exhausted {
+                read_to: probe.host_bounds.end,
+            });
+        }
         let Some(close_bounds) = probe.ahead.find_esc_close(
             open_end,
             ESC_MODE_FORMULA_TWO,
             false,
             probe.host_bounds.end,
         ) else {
+            probe.mark_mode_barren(2, open_end);
             return InlineOutcome::Miss(Miss::Exhausted {
                 read_to: probe.host_bounds.end,
             });

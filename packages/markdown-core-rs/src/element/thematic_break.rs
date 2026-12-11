@@ -42,11 +42,13 @@ fn is_thematic_break_line(
     store: &TextStore,
     start: usize,
     line_end_no_eol: usize,
-) -> Option<(u8, usize)> {
+) -> Result<(u8, usize), (u8, usize)> {
     let mut cur = store.cursor_in(Bounds::new(start, line_end_no_eol));
-    let marker = cur.peek()?;
+    let Some(marker) = cur.peek() else {
+        return Err((0, start));
+    };
     if !matches!(marker, b'*' | b'-' | b'_') {
-        return None;
+        return Err((0, start));
     }
     let mut count = 0usize;
     while let Some(b) = cur.peek() {
@@ -56,10 +58,14 @@ fn is_thematic_break_line(
         } else if matches!(b, b' ' | b'\t') {
             cur.step(1);
         } else {
-            return None;
+            return Err((marker, cur.pos()));
         }
     }
-    (count >= 3).then_some((marker, count))
+    if count >= 3 {
+        Ok((marker, count))
+    } else {
+        Err((marker, line_end_no_eol))
+    }
 }
 
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
@@ -72,8 +78,27 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             at: (nb.pos + 1).min(probe.line_bounds.end),
         });
     }
-    let Some((marker, _)) = is_thematic_break_line(probe.store, nb.pos, line_no_eol) else {
-        return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+    if let Some(first_b) = probe.store.byte_at(nb.pos) {
+        if matches!(first_b, b'*' | b'-' | b'_')
+            && probe.is_span_refused(RuleId::THEMATIC_BREAK, first_b, nb.pos, line_no_eol)
+        {
+            return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+        }
+    }
+    let (marker, _) = match is_thematic_break_line(probe.store, nb.pos, line_no_eol) {
+        Ok(hit) => hit,
+        Err((failed_marker, fail_pos)) => {
+            if failed_marker != 0 {
+                probe.mark_span_refused(
+                    RuleId::THEMATIC_BREAK,
+                    failed_marker,
+                    nb.pos,
+                    fail_pos,
+                    line_no_eol,
+                );
+            }
+            return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
+        }
     };
     if from < nb.pos {
         probe.emit_leaf(

@@ -1738,29 +1738,36 @@ fn peel_embed_alt_dimensions(
     if inner.start >= inner.end {
         return None;
     }
-    let raw_label = view
+    let (from, to) = {
+        let last = content.last()?;
+        let Kind::Text { literal } = &last.kind else {
+            return None;
+        };
+        if last.end() != inner.end || !literal.bytes().any(|b| b == b'|' || b.is_ascii_digit()) {
+            return None;
+        }
+        (last.start(), last.end())
+    };
+    let back_cur = view.text.cursor_in_with_holes(inner, view.holes);
+    let slice_start = back_cur
+        .prev_pos_before(inner.start, from)
+        .map_or(from, |(p, _)| p);
+    let tail_bounds = Bounds::new(slice_start, to);
+    let tail_slice = view
         .text
-        .cursor_in_with_holes(inner, view.holes)
-        .slice_str(inner);
+        .cursor_in_with_holes(tail_bounds, view.holes)
+        .slice_str(tail_bounds);
     let mode = if view.host_delim == Some(b'|') {
         PipeMode::DelimitedHost
     } else {
         PipeMode::Image
     };
-    let (rest, sep_width, dims) = extract_label_dimensions(&raw_label, mode)?;
-    if rest.is_empty() && content.len() > 1 {
+    let (rest, sep_width, dims) = extract_label_dimensions(&tail_slice, mode)?;
+    let rest_vacant = rest.is_empty() && slice_start == inner.start;
+    if rest_vacant && content.len() > 1 {
         return None;
     }
-    let last = content.last_mut()?;
-    let (from, to) = (last.start(), last.end());
-    let Kind::Text { literal } = &mut last.kind else {
-        return None;
-    };
-    if to != inner.end {
-        return None;
-    }
-    let drop_raw_bytes = raw_label.len() - rest.len();
-    let back_cur = view.text.cursor_in_with_holes(inner, view.holes);
+    let drop_raw_bytes = tail_slice.len() - rest.len();
     let mut cut = inner.end;
     for _ in 0..drop_raw_bytes {
         (cut, _) = back_cur.prev_pos_before(inner.start, cut)?;
@@ -1768,6 +1775,10 @@ fn peel_embed_alt_dimensions(
     if from > cut {
         return None;
     }
+    let last = content.last_mut()?;
+    let Kind::Text { literal } = &mut last.kind else {
+        return None;
+    };
     let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
     if take_size >= literal.len() {
         content.pop();

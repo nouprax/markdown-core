@@ -816,6 +816,7 @@ pub struct BlockProbe<'a, 'b> {
     pub holes: HoleSlice<'b>,
     pub prose_lines: &'b [Bounds],
     pub prose_holes: HoleSlice<'b>,
+    pub barren: &'b mut BarrenCache,
     pub sink: &'b mut ClaimSink,
 }
 
@@ -828,6 +829,24 @@ impl BlockProbe<'_, '_> {
     #[inline]
     pub fn has_rule(&self, id: RuleId) -> bool {
         self.table_opt.is_none_or(|t| t.has_rule(id))
+    }
+
+    #[inline]
+    pub fn is_span_refused(&self, rule: RuleId, sub_mode: u8, at: usize, limit: usize) -> bool {
+        self.barren.is_span_refused(rule, sub_mode, at, limit)
+    }
+
+    #[inline]
+    pub fn mark_span_refused(
+        &mut self,
+        rule: RuleId,
+        sub_mode: u8,
+        from: usize,
+        valid_to: usize,
+        limit: usize,
+    ) {
+        self.barren
+            .mark_span_refused(rule, sub_mode, from, valid_to, limit);
     }
 
     #[inline]
@@ -858,13 +877,16 @@ impl BlockProbe<'_, '_> {
         let mut pos = next_line.start;
         let mut col = 1usize;
         let mut virt_spaces = 0u8;
+        let mut ws_cache: Option<(usize, usize)> = None;
+        let mut local_barren = BarrenCache::default();
         let mut scratch = ClaimSink::default();
 
         for &frame_state in stack {
             let spec = table.spec_of(frame_state.rule)?;
             let cont_fn = spec.block.and_then(|b| b.cont)?;
             let cur = self.store.cursor_in(Bounds::new(pos, next_line.end));
-            let (raw_indent, _) = super::run::scan_indent(cur, col + usize::from(virt_spaces));
+            let raw_indent =
+                super::run::line_indent_at(cur, col + usize::from(virt_spaces), &mut ws_cache);
             let indent_cols = usize::from(virt_spaces) + raw_indent;
             scratch.clear();
             let mut child_probe = BlockProbe {
@@ -889,6 +911,7 @@ impl BlockProbe<'_, '_> {
                 holes: HoleSlice::NONE,
                 prose_lines: &[],
                 prose_holes: HoleSlice::NONE,
+                barren: &mut local_barren,
                 sink: &mut scratch,
             };
             match cont_fn(&mut child_probe, frame_state) {
@@ -927,6 +950,7 @@ impl BlockProbe<'_, '_> {
                     super::run::scan_indent(cur, lp.col + usize::from(lp.virt_spaces));
                 let indent_cols = usize::from(lp.virt_spaces) + raw_indent;
                 let (specs, cand_indices) = table.candidates_at(Phase::Container, byte);
+                let mut local_barren = BarrenCache::default();
                 let mut scratch = ClaimSink::default();
                 for &spec_idx in cand_indices {
                     let spec = &specs[spec_idx as usize];
@@ -956,6 +980,7 @@ impl BlockProbe<'_, '_> {
                         holes: HoleSlice::NONE,
                         prose_lines: &[],
                         prose_holes: HoleSlice::NONE,
+                        barren: &mut local_barren,
                         sink: &mut scratch,
                     };
                     if matches!((hooks.open)(&mut child_probe), ProbeOutcome::Claim { .. }) {
@@ -969,7 +994,7 @@ impl BlockProbe<'_, '_> {
 
     /// Checks whether any active `Phase::FlowLeaf` element with [`BlockHooks::preempts_container`]
     /// claims the current line starting at `at_pos` (e.g. thematic break `- - -` preempting list item).
-    pub fn preempted_at_flow_leaf(&self, at_pos: usize) -> bool {
+    pub fn preempted_at_flow_leaf(&mut self, at_pos: usize) -> bool {
         let Some(table) = self.table_opt else {
             return false;
         };
@@ -1012,6 +1037,7 @@ impl BlockProbe<'_, '_> {
                 holes: self.holes,
                 prose_lines: self.prose_lines,
                 prose_holes: self.prose_holes,
+                barren: &mut *self.barren,
                 sink: &mut scratch,
             };
             if matches!((hooks.open)(&mut child_probe), ProbeOutcome::Claim { .. }) {
@@ -1032,6 +1058,7 @@ impl BlockProbe<'_, '_> {
         };
         let (specs, cand_indices) = table.candidates_at(Phase::ContentDef, byte);
         let cur = self.store.cursor_in(bounds);
+        let mut local_barren = BarrenCache::default();
         let mut scratch = ClaimSink::default();
         for &spec_idx in cand_indices {
             let spec = &specs[spec_idx as usize];
@@ -1061,6 +1088,7 @@ impl BlockProbe<'_, '_> {
                 holes: HoleSlice::NONE,
                 prose_lines: &[],
                 prose_holes: HoleSlice::NONE,
+                barren: &mut local_barren,
                 sink: &mut scratch,
             };
             if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
@@ -1084,6 +1112,7 @@ impl BlockProbe<'_, '_> {
         }
         let prose_end = self.prose_lines[self.prose_lines.len() - 1].end;
         let mut line_idx = 0usize;
+        let mut local_barren = BarrenCache::default();
         let mut scratch = ClaimSink::default();
 
         while line_idx < self.prose_lines.len() {
@@ -1126,6 +1155,7 @@ impl BlockProbe<'_, '_> {
                     holes: self.prose_holes,
                     prose_lines: &[],
                     prose_holes: HoleSlice::NONE,
+                    barren: &mut local_barren,
                     sink: &mut scratch,
                 };
                 if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
@@ -1914,6 +1944,72 @@ pub enum InlineNodeAction {
     },
 }
 
+/// Net unmatched bracket transition `(closes, opens)` across an inline leaf or transparent child.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BraDelta {
+    pub closes: u32,
+    pub opens: u32,
+}
+
+impl BraDelta {
+    pub const VACANT: Self = Self {
+        closes: 0,
+        opens: 0,
+    };
+    pub const OPEN: Self = Self {
+        closes: 0,
+        opens: 1,
+    };
+    pub const CLOSE: Self = Self {
+        closes: 1,
+        opens: 0,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn combine(self, next: Self) -> Self {
+        if self.opens >= next.closes {
+            Self {
+                closes: self.closes,
+                opens: self.opens - next.closes + next.opens,
+            }
+        } else {
+            Self {
+                closes: self.closes + (next.closes - self.opens),
+                opens: next.opens,
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn step_depth(self, depth: usize) -> usize {
+        depth.saturating_sub(self.closes as usize) + (self.opens as usize)
+    }
+}
+
+/// Computes the unmatched [`Phase::Bracket`] transition of a single [`WalkLeaf`].
+#[inline]
+#[must_use]
+pub fn leaf_bra_delta(table: Option<&super::table::PhaseTable>, leaf: &WalkLeaf) -> BraDelta {
+    let Some((role, mstate)) = leaf.tag.as_delimiter() else {
+        return BraDelta::VACANT;
+    };
+    if mstate == MarkState::Paired {
+        return BraDelta::VACANT;
+    }
+    let is_bracket = table
+        .and_then(|t| t.spec_of(RuleId(leaf.rule_or_depth)))
+        .is_some_and(|s| s.phase == Phase::Bracket);
+    if !is_bracket {
+        return BraDelta::VACANT;
+    }
+    match role {
+        MarkRole::Open => BraDelta::OPEN,
+        MarkRole::Close | MarkRole::Inner => BraDelta::CLOSE,
+    }
+}
+
 /// Lowered frame item passed bottom-up from child frames to parent frames in [`super::walk::TapeWalker`].
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
@@ -1922,6 +2018,7 @@ pub struct BuiltChild {
     pub role: ElemRole,
     pub state: ElemState,
     pub raw_bounds: Bounds,
+    pub bra_delta: BraDelta,
     pub node: Option<Node>,
     pub inline_action: Option<InlineNodeAction>,
     pub sidecar: Option<BlockSidecar>,
@@ -1944,6 +2041,7 @@ impl BuiltChild {
             role: ElemRole::Block,
             state,
             raw_bounds,
+            bra_delta: BraDelta::VACANT,
             node: Some(node),
             inline_action: None,
             sidecar: None,
@@ -1991,6 +2089,7 @@ impl BuiltChild {
             role: elem_role,
             state,
             raw_bounds,
+            bra_delta: BraDelta::VACANT,
             node: None,
             inline_action: Some(action),
             sidecar: None,
@@ -2018,6 +2117,7 @@ impl BuiltChild {
             role: elem_role,
             state,
             raw_bounds,
+            bra_delta: BraDelta::VACANT,
             node: None,
             inline_action: None,
             sidecar: Some(sidecar),
@@ -2039,6 +2139,7 @@ impl BuiltChild {
             role: ElemRole::BlankLine,
             state,
             raw_bounds,
+            bra_delta: BraDelta::VACANT,
             node: None,
             inline_action: None,
             sidecar: None,
@@ -2648,6 +2749,7 @@ impl core::fmt::Debug for ElementSpec {
 pub struct BarrenCache {
     entries: std::collections::HashMap<(u16, usize), (Miss, Option<usize>)>,
     modes: std::collections::HashMap<(u16, u8), (usize, usize)>,
+    spans: std::collections::HashMap<(u16, u8), (usize, usize, usize)>,
 }
 
 impl BarrenCache {
@@ -2658,6 +2760,7 @@ impl BarrenCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.modes.clear();
+        self.spans.clear();
     }
 
     pub fn lookup(&self, rule: RuleId, offset: usize) -> Option<(Miss, Option<usize>)> {
@@ -2686,6 +2789,26 @@ impl BarrenCache {
         } else {
             *slot = (from, until);
         }
+    }
+
+    pub fn is_span_refused(&self, rule: RuleId, sub_mode: u8, at: usize, limit: usize) -> bool {
+        self.spans
+            .get(&(rule.0, sub_mode))
+            .is_some_and(|&(earliest, valid_to, cached_limit)| {
+                cached_limit == limit && at >= earliest && at <= valid_to
+            })
+    }
+
+    pub fn mark_span_refused(
+        &mut self,
+        rule: RuleId,
+        sub_mode: u8,
+        from: usize,
+        valid_to: usize,
+        limit: usize,
+    ) {
+        self.spans
+            .insert((rule.0, sub_mode), (from, valid_to, limit));
     }
 }
 
@@ -2903,28 +3026,35 @@ impl TapeBuilder {
         })
     }
 
-    pub fn update_local_state(&mut self, state_slot: u32, updated: ElemState) {
-        let idx = state_slot as usize;
+    pub fn update_local_state(&mut self, handle: OpenTapeHandle, updated: ElemState) {
+        let idx = handle.state_slot as usize;
         if idx < self.states.len() {
             self.states[idx] = updated;
         }
-        for rec in &mut self.recs {
-            if rec.tag == RecTag::ENTER && rec.link == state_slot {
-                rec.rule_or_depth = updated.rule.0;
-                break;
-            }
+        let rec_idx = handle.tape_idx as usize;
+        if rec_idx < self.recs.len() {
+            debug_assert!(
+                self.recs[rec_idx].tag == RecTag::ENTER
+                    && self.recs[rec_idx].link == handle.state_slot
+            );
+            self.recs[rec_idx].rule_or_depth = updated.rule.0;
         }
     }
 
     /// Reopens a previously closed local [`OpenTapeHandle`] so additional [`ProbeOutcome::FoldPrior`]
     /// children (such as Setext underline or GFM table body rows) are enclosed before its new `EXIT`.
     pub fn reopen_for_fold(&mut self, handle: OpenTapeHandle, updated: ElemState) {
-        self.update_local_state(handle.state_slot, updated);
+        self.update_local_state(handle, updated);
         let slot = handle.state_slot as usize;
         if let Some(&old_exit) = self.mates.get(slot) {
             if old_exit != NONE_LINK {
-                self.order
-                    .retain(|item| *item != TapeOrderSlot::Rec(old_exit));
+                if let Some(pos) = self
+                    .order
+                    .iter()
+                    .rposition(|item| *item == TapeOrderSlot::Rec(old_exit))
+                {
+                    self.order.remove(pos);
+                }
                 self.mates[slot] = NONE_LINK;
             }
         }
