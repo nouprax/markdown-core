@@ -1,20 +1,18 @@
 //! Isolated `L3` block & inline comment (`%%...%%`) elements.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::inline::RAW_CLOSE_PERCENT;
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, CommandHooks, ContOutcome, ElementSpec, FlowKind,
-    InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks, SlotSpec,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, CommandHooks, ContOutcome, ElemRole, ElementSpec,
+    FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks,
+    SlotSpec,
 };
 use crate::text::CloserMask;
 use crate::util::constant::TAB_SIZE;
-use crate::util::parts::{
-    continue_containers_on_line, is_blank_range, scan_indent_at, strip_line_end, unpipe_cell,
-    LinePos,
-};
+use crate::util::parts::{is_blank_range, scan_indent_at, strip_line_end, LinePos};
 
 pub const FLOW_SPEC: ElementSpec = ElementSpec {
     id: RuleId::COMMENT_FLOW,
@@ -30,16 +28,11 @@ pub const FLOW_SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open: open_flow,
-        cont: Some(cont_flow),
-    }),
+    block: Some(BlockHooks::simple(open_flow, Some(cont_flow))),
     inline: None,
     semantic: SemanticHooks {
-        lower: lower_flow,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_flow_block),
+        ..SemanticHooks::block(lower_flow)
     },
 };
 
@@ -59,12 +52,15 @@ pub const INLINE_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks {
-        scan: scan_inline,
-        pair: None,
-    }),
+    inline: Some(InlineHooks::simple(scan_inline, None)),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_inline,
+        lower_block: None,
+        lower_inline: None,
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[SlotSpec::enclosed(6, b"%%", b"%%")],
         spell: None,
         command: Some(CommandHooks::twin("%%")),
@@ -94,7 +90,7 @@ fn open_flow(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     while pos < doc_len {
         let next_end = probe.store.next_line_end(pos).min(doc_len);
         let next_line = Bounds::new(pos, next_end);
-        let Some(lp) = continue_containers_on_line(probe.store, next_line, probe.containers) else {
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
             return ProbeOutcome::Miss(Miss::Refused { at: next_end });
         };
         let next_no_eol = strip_line_end(probe.store, next_line);
@@ -128,12 +124,20 @@ fn open_flow(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     probe.emit_delimiter(
         Bounds::new(nb.pos, nb.pos + 2),
         MarkRole::Open,
-        MarkState::Paired,
+        MarkState::Unclosed,
         RuleId::COMMENT_FLOW,
     );
-    if nb.pos + 2 < probe.line_bounds.end {
+    if nb.pos + 2 < line_no_eol {
         probe.emit_leaf(
-            Bounds::new(nb.pos + 2, probe.line_bounds.end),
+            Bounds::new(nb.pos + 2, line_no_eol),
+            RecTag::SPACE,
+            0,
+            RuleId::COMMENT_FLOW.0,
+        );
+    }
+    if line_no_eol < probe.line_bounds.end {
+        probe.emit_leaf(
+            Bounds::new(line_no_eol, probe.line_bounds.end),
             RecTag::SPACE,
             1,
             RuleId::COMMENT_FLOW.0,
@@ -204,9 +208,8 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
         if from < line_no_eol {
             s.push_str(&probe.store.slice_str(Bounds::new(from, line_no_eol)));
         }
-        let span_start = from.saturating_sub(1);
         probe.emit_decoded(
-            Bounds::new(span_start, line_no_eol.max(span_start)),
+            Bounds::new(from, line_no_eol.max(from)),
             s,
             false,
             RuleId::COMMENT_FLOW,
@@ -233,6 +236,19 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
     }
 }
 
+fn lower_flow_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let literal = view.fenced_literal(false);
+    let span = view.leaf_span(view.lead_start, view.raw_bounds.end);
+    let node = Node::new(Kind::Comment { literal }, span);
+    BuiltChild::block_node(RuleId::COMMENT_FLOW, state, view.raw_bounds, node)
+}
+
 fn lower_flow(_view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
     Kind::Comment {
         literal: String::new(),
@@ -240,14 +256,31 @@ fn lower_flow(_view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) ->
 }
 
 fn scan_inline(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
-    if cur.left() < 2 || cur.peek() != Some(b'%') || cur.peek_rel(1) != Some(b'%') {
+    if cur.peek() != Some(b'%') {
         return InlineOutcome::Miss(Miss::Refused {
-            at: (pos + 2).min(probe.host_bounds.end),
+            at: (pos + 1).min(probe.host_bounds.end),
         });
     }
-    let open_end = pos + 2;
+    cur.step(1);
+    match cur.peek() {
+        None => {
+            return InlineOutcome::Miss(Miss::Exhausted {
+                read_to: probe.host_bounds.end,
+            });
+        }
+        Some(b) if b != b'%' => {
+            return InlineOutcome::Miss(Miss::Refused {
+                at: (cur.pos() + 1).min(probe.host_bounds.end),
+            });
+        }
+        Some(_) => {}
+    }
+    cur.step(1);
+    let open_end = cur.pos();
+    probe.note_opened(open_end);
+
     let Some(close_bounds) =
         probe
             .ahead
@@ -288,19 +321,7 @@ fn scan_inline(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn lower_inline(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
-    let raw = view.content_str();
-    let mut out = String::with_capacity(raw.len());
-    let mut first = true;
-    for part in raw.split('\n') {
-        let clean = part.strip_suffix('\r').unwrap_or(part);
-        if first {
-            out.push_str(&unpipe_cell(clean, view.in_table_cell));
-            first = false;
-        } else {
-            out.push('\n');
-            let trimmed = clean.trim_start_matches([' ', '\t']);
-            out.push_str(&unpipe_cell(trimmed, view.in_table_cell));
-        }
+    Kind::Comment {
+        literal: view.raw_inline_literal(false, true, true),
     }
-    Kind::Comment { literal: out }
 }

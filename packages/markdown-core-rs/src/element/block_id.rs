@@ -1,14 +1,16 @@
-//! Isolated `L3` standalone block identifier (`#id#`) element.
+//! Isolated `L3` standalone and paragraph-tail block identifier (`#id#`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild, ByteMask,
+    ClaimSink, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
+use crate::kernel::run::{advance_col_in, scan_indent};
+use crate::text::TextStore;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    continue_containers_on_line, is_blank_range, scan_block_id_token, scan_indent_at,
-    strip_line_end, LinePos,
+    is_blank_range, scan_indent_at, strip_line_end, trim_end_spaces_tabs, LinePos,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -20,18 +22,165 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::DEFINITION_TERM, RuleId::TABLE, RuleId::PARAGRAPH],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks {
+        peel_prose_tail: Some(peel_prose_tail),
+        ..BlockHooks::simple(open, None)
+    }),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_block),
+        group_blocks: Some(group_blocks),
+        ..SemanticHooks::block(lower)
     },
 };
 
+const fn is_block_id_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+fn scan_block_id_token(
+    store: &TextStore,
+    start: usize,
+    line_end_no_eol: usize,
+) -> Option<(Bounds, String)> {
+    let mut cur = store.cursor_in(Bounds::new(start, line_end_no_eol));
+    if cur.peek() != Some(b'#') {
+        return None;
+    }
+    cur.step(1);
+    let id_start = cur.pos();
+    let first = cur.peek()?;
+    if !is_block_id_char(first) {
+        return None;
+    }
+    cur.step(1);
+    while cur.peek().is_some_and(is_block_id_char) {
+        cur.step(1);
+    }
+    let id_end = cur.pos();
+    if cur.peek() != Some(b'#') {
+        return None;
+    }
+    cur.step(1);
+    let token_end = cur.pos();
+    if !is_blank_range(store, token_end, line_end_no_eol) {
+        return None;
+    }
+    Some((
+        Bounds::new(start, token_end),
+        store.slice_str(Bounds::new(id_start, id_end)),
+    ))
+}
+
+fn skip_line_holes(mut pos: usize, limit: usize, holes: &[Bounds]) -> usize {
+    let idx = holes.partition_point(|h| h.end <= pos);
+    for h in &holes[idx..] {
+        if h.start <= pos && pos < h.end {
+            pos = h.end.min(limit);
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Peels a trailing `#id#` token from the end of a closing prose fallback block (`Paragraph`).
+fn peel_prose_tail(
+    store: &TextStore,
+    prose_lines: &[Bounds],
+    holes: &[Bounds],
+    clean_end: usize,
+    sink: &mut ClaimSink,
+) -> Option<usize> {
+    let last_idx = prose_lines.len().checked_sub(1)?;
+    let last_line = prose_lines[last_idx];
+    let last_end = strip_line_end(store, last_line).min(clean_end);
+    let last_start = skip_line_holes(last_line.start, last_end, holes);
+    let id_end = trim_end_spaces_tabs(store, last_start, last_end);
+    if id_end < last_start + 3 || store.byte_at(id_end - 1) != Some(b'#') {
+        return None;
+    }
+    let mut val_start = id_end - 1;
+    while val_start > last_start && store.byte_at(val_start - 1).is_some_and(is_block_id_char) {
+        val_start -= 1;
+    }
+    if val_start == last_start
+        || val_start == id_end - 1
+        || store.byte_at(val_start - 1) != Some(b'#')
+    {
+        return None;
+    }
+    let id_start = val_start - 1;
+    let before_ws = trim_end_spaces_tabs(store, last_start, id_start);
+    let alone = before_ws == last_start;
+    if !alone && before_ws == id_start {
+        return None;
+    }
+    let trimmed_end = if alone {
+        let line_zero = store
+            .line_at(last_start)
+            .and_then(|line| store.line_start(line))
+            .unwrap_or(0);
+        let col_at_start = advance_col_in(store, line_zero, last_start, 1, 0, 0);
+        let (indent_cols, _) = scan_indent(
+            store.cursor_in(Bounds::new(last_start, id_start)),
+            col_at_start,
+        );
+        if indent_cols >= TAB_SIZE {
+            return None;
+        }
+        if last_idx >= 1 {
+            let prev_line = prose_lines[last_idx - 1];
+            let prev_no_eol = strip_line_end(store, prev_line);
+            let prev_start = skip_line_holes(prev_line.start, prev_no_eol, holes);
+            trim_end_spaces_tabs(store, prev_start, prev_no_eol)
+        } else {
+            prose_lines[0].start
+        }
+    } else {
+        before_ws
+    };
+
+    let id_bounds = Bounds::new(id_start, id_end);
+    let id_val = store.slice_str(Bounds::new(val_start, id_end - 1));
+    let text_slot = sink.push_text(id_val);
+    #[allow(clippy::cast_possible_truncation)]
+    sink.push_enter(
+        id_bounds.start,
+        ElemState {
+            rule: RuleId::BLOCK_IDENTIFIER,
+            flag: u16::from(alone),
+            word_a: id_bounds.start as u32,
+            word_b: id_bounds.end as u32,
+            aux: text_slot,
+        },
+    );
+    sink.push_leaf(
+        Bounds::new(id_bounds.start, id_bounds.start + 1),
+        RecTag::delimiter(MarkRole::Open, MarkState::Paired),
+        0,
+        RuleId::BLOCK_IDENTIFIER.0,
+    );
+    if id_bounds.start + 1 < id_bounds.end - 1 {
+        sink.push_leaf(
+            Bounds::new(id_bounds.start + 1, id_bounds.end - 1),
+            RecTag::CONTENT,
+            0,
+            RuleId::BLOCK_IDENTIFIER.0,
+        );
+    }
+    sink.push_leaf(
+        Bounds::new(id_bounds.end - 1, id_bounds.end),
+        RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+        0,
+        RuleId::BLOCK_IDENTIFIER.0,
+    );
+    sink.push_exit(id_bounds.end, RuleId::BLOCK_IDENTIFIER);
+    Some(trimmed_end)
+}
+
 fn is_near_def_body(probe: &BlockProbe<'_, '_>) -> bool {
-    if !probe.has_feature(Feature::DefinitionLists) {
+    if !probe.has_feature(Feature::DefinitionLists) || !probe.has_rule(RuleId::DEFINITION_BODY) {
         return false;
     }
     let doc_len = probe.store.len_bytes();
@@ -40,7 +189,7 @@ fn is_near_def_body(probe: &BlockProbe<'_, '_>) -> bool {
     while pos < doc_len && blanks <= 1 {
         let next_end = probe.store.next_line_end(pos).min(doc_len);
         let next_line = Bounds::new(pos, next_end);
-        let Some(lp) = continue_containers_on_line(probe.store, next_line, probe.containers) else {
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
             return false;
         };
         let next_no_eol = strip_line_end(probe.store, next_line);
@@ -94,7 +243,6 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         });
     }
 
-    // Must be followed either by document EOF OR by a blank line in the exact same containers!
     let doc_len = probe.store.len_bytes();
     let read_to = if probe.line_bounds.end >= doc_len {
         doc_len
@@ -104,7 +252,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             .next_line_end(probe.line_bounds.end)
             .min(doc_len);
         let next_line = Bounds::new(probe.line_bounds.end, next_end);
-        let Some(lp) = continue_containers_on_line(probe.store, next_line, probe.containers) else {
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
             return ProbeOutcome::Miss(Miss::Refused { at: next_end });
         };
         let next_no_eol = strip_line_end(probe.store, next_line);
@@ -155,6 +303,148 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         },
         flow: FlowKind::OneLine,
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let id_str = view
+        .aux_text(state.aux)
+        .map(str::to_string)
+        .or_else(|| {
+            view.leaves
+                .iter()
+                .find_map(|l| l.text.as_deref().map(str::to_string))
+        })
+        .unwrap_or_default();
+    let token_bounds = view
+        .leaves
+        .iter()
+        .filter(|l| l.tag != RecTag::SPACE && l.tag != RecTag::PREFIX)
+        .fold(None::<Bounds>, |acc, l| match acc {
+            Some(b) => Some(Bounds::new(
+                b.start.min(l.bounds.start),
+                b.end.max(l.bounds.end),
+            )),
+            None => Some(l.bounds),
+        })
+        .unwrap_or(view.raw_bounds);
+    BuiltChild::sidecar(
+        RuleId::BLOCK_IDENTIFIER,
+        ElemRole::Block,
+        state,
+        view.raw_bounds,
+        BlockSidecar::BlockId {
+            id: id_str,
+            token_bounds,
+        },
+    )
+}
+
+fn blank_line_before(store: &TextStore, at: usize) -> bool {
+    let mut index = at;
+    let mut quotes = 0usize;
+    while index > 0 && !matches!(store.byte_at(index - 1), Some(b'\n' | b'\r')) {
+        index -= 1;
+        if store.byte_at(index) == Some(b'>') {
+            quotes += 1;
+        }
+    }
+    if index == 0 {
+        return false;
+    }
+    index -= 1;
+    if index > 0 && store.byte_at(index) == Some(b'\n') && store.byte_at(index - 1) == Some(b'\r') {
+        index -= 1;
+    }
+    while index > 0 && !matches!(store.byte_at(index - 1), Some(b'\n' | b'\r')) {
+        index -= 1;
+        match store.byte_at(index) {
+            Some(b' ' | b'\t' | b'\r') => {}
+            Some(b'>') if quotes > 0 => quotes -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn group_blocks(
+    env: &BlockGroupEnv<'_>,
+    children: &mut [BuiltChild],
+    idx: usize,
+    state: &mut BlockSeqState<'_>,
+) -> Option<usize> {
+    if children[idx].rule != RuleId::BLOCK_IDENTIFIER {
+        return None;
+    }
+    if state.seen_blank_after_open {
+        state.inner_loose = true;
+    }
+    let (tok_bounds, id_val) = match children[idx].sidecar.take() {
+        Some(BlockSidecar::BlockId { id, token_bounds }) => (token_bounds, id),
+        _ => (children[idx].raw_bounds, String::new()),
+    };
+    let line_raw_end = children[idx].raw_bounds.end;
+    if !state.saw_first_non_blank {
+        state.saw_first_non_blank = true;
+        if let Some((open_line_end, ref mut item_anc)) = state.item_first_line_hook {
+            if tok_bounds.start < open_line_end {
+                **item_anc = Some(id_val);
+                let span = env.leaf_span(tok_bounds.start, line_raw_end);
+                state.last_untrimmed_end = Some(span.end);
+                state.out.push(Node::new(
+                    Kind::Paragraph {
+                        content: Vec::new(),
+                    },
+                    span,
+                ));
+                state.tail_blank = false;
+                state.last_blank_no_eol = None;
+                state.out_had_tail_blank = false;
+                state.can_extend_blank_tail = true;
+                state.out_absorbs_tail_blank = false;
+                state.out_accepts_block_id = false;
+                return Some(idx + 1);
+            }
+        }
+    }
+
+    let can_name_prev = (state.out_had_tail_blank
+        || blank_line_before(env.store, tok_bounds.start))
+        && state.out_accepts_block_id
+        && state.out.last().is_some_and(|prev| prev.anchor.is_none());
+    if can_name_prev {
+        if let Some(prev) = state.out.last_mut() {
+            prev.anchor = Some(id_val);
+            prev.span.end = tok_bounds.end.max(prev.span.start);
+            state.last_untrimmed_end = Some(prev.span.end);
+        }
+        state.can_extend_blank_tail = false;
+        state.out_absorbs_tail_blank = false;
+        state.out_accepts_block_id = false;
+    } else {
+        let raw_tok = format!("#{id_val}#");
+        let tok_span = env.leaf_span(tok_bounds.start, tok_bounds.end);
+        let para_span = env.leaf_span(tok_bounds.start, line_raw_end);
+        state.last_untrimmed_end = Some(para_span.end);
+        state.out.push(Node::new(
+            Kind::Paragraph {
+                content: vec![Node::new(Kind::Text { literal: raw_tok }, tok_span)],
+            },
+            para_span,
+        ));
+        state.can_extend_blank_tail = true;
+        state.out_absorbs_tail_blank = false;
+        state.out_accepts_block_id = false;
+    }
+    state.tail_blank = false;
+    state.last_blank_no_eol = None;
+    state.out_had_tail_blank = false;
+    Some(idx + 1)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {

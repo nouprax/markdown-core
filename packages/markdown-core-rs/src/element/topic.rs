@@ -3,8 +3,8 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
-    SlotSpec,
+    ByteMask, ElemRole, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView,
+    SemanticHooks, SlotSpec,
 };
 use crate::util::classes::{classes, DECIMAL, EMOJI, LETTER, MARK, NUMBER};
 
@@ -18,9 +18,18 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        depends_on_bra_ctx_bytes: ByteMask::of(b"#"),
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: None,
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[SlotSpec::one(1, b"#")],
         spell: None,
         command: None,

@@ -14,13 +14,23 @@ mod ahead;
 pub mod ast;
 mod choice;
 mod construct;
+#[cfg(any(test, feature = "kernel-harness"))]
+#[doc(hidden)]
 pub mod contract;
+#[cfg(not(any(test, feature = "kernel-harness")))]
+mod contract;
 pub mod dump;
+#[cfg(any(test, feature = "kernel-harness"))]
 #[doc(hidden)]
 pub mod element;
 mod event;
+#[cfg(any(test, feature = "kernel-harness"))]
+#[doc(hidden)]
 pub mod features;
+#[cfg(not(any(test, feature = "kernel-harness")))]
+mod features;
 pub mod ffi;
+#[cfg(any(test, feature = "kernel-harness"))]
 #[doc(hidden)]
 pub mod kernel;
 #[doc(hidden)]
@@ -32,8 +42,16 @@ mod samples;
 pub mod session;
 mod state;
 mod subtokenize;
+#[cfg(any(test, feature = "kernel-harness"))]
+#[doc(hidden)]
 pub mod sum;
+#[cfg(not(any(test, feature = "kernel-harness")))]
+mod sum;
+#[cfg(any(test, feature = "kernel-harness"))]
+#[doc(hidden)]
 pub mod text;
+#[cfg(not(any(test, feature = "kernel-harness")))]
+mod text;
 mod to_ast;
 mod tokenizer;
 mod util;

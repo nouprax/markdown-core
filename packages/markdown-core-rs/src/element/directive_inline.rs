@@ -1,14 +1,20 @@
-//! Isolated `L3` inline directive (`:name[label]{attrs}`) element.
+//! Isolated `L3` inline directive (`:name[label]{attrs}`) & directive label (`[label]`) elements.
 
-use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{
-    ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
-};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, DraftEvent, ElementSpec, HostSpan, InlineHooks, InlineOutcome, InlineProbe,
-    LowerView, SemanticHooks,
+    attach_attrs_to_node, BuiltChild, ByteMask, DraftEvent, ElemRole, ElementSpec, EmailMode,
+    HostSpan, InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
-use crate::util::parts::{scan_attributes, scan_directive_label, unpipe_cell};
+use crate::util::parts::{scan_attributes_cur, scan_directive_label_cur, unpipe_cell};
+
+const fn label_email_mode(_: ElemState) -> EmailMode {
+    EmailMode::Transparent
+}
+
+const fn label_inline_attrs(state: ElemState) -> bool {
+    state.flag != 0
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DIRECTIVE_INLINE,
@@ -20,14 +26,47 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        attaches_inline_attrs: label_inline_attrs,
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: None,
     },
 };
+
+pub const LABEL_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::DIRECTIVE_LABEL,
+    name: "directive_label",
+    phase: Phase::InlineLexical,
+    feature: Some(Feature::Directives),
+    starts: ByteMask::NONE,
+    before: &[],
+    after: &[],
+    requires: &[],
+    block: None,
+    inline: Some(InlineHooks {
+        absorbs_tail_attrs: false,
+        email_mode: label_email_mode,
+        ..InlineHooks::simple(scan_label_stub, None)
+    }),
+    semantic: SemanticHooks::inline(lower_label),
+};
+
+fn scan_label_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    InlineOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
 
 const fn is_name_stop(byte: Option<u8>) -> bool {
     matches!(
@@ -46,6 +85,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
     cur.step(1);
+    let name_start = cur.pos();
     if is_name_stop(cur.peek()) {
         let miss = if cur.at_end() {
             Miss::Exhausted {
@@ -59,11 +99,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         return InlineOutcome::Miss(miss);
     }
 
-    let name_start = cur.pos();
     while !is_name_stop(cur.peek()) {
         cur.step(1);
     }
     let name_end = cur.pos();
+    // With a name after `:`, the `:` opener is whole (`directive_text::name_after`).
+    probe.note_opened(name_start);
 
     let next = cur.peek();
     if !matches!(next, Some(b'[' | b'{')) {
@@ -79,12 +120,11 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         return InlineOutcome::Miss(miss);
     }
 
-    let store = cur.store();
     let host_end = probe.host_bounds.end;
     let mut scan_pos = name_end;
     let mut label_rel: Option<(Bounds, Bounds)> = None;
-    if store.byte_at(scan_pos) == Some(b'[') {
-        match scan_directive_label(store, scan_pos, host_end, false) {
+    if next == Some(b'[') {
+        match scan_directive_label_cur(&cur, scan_pos, host_end, false) {
             Ok((outer, inner)) => {
                 scan_pos = outer.end;
                 label_rel = Some((outer, inner));
@@ -101,22 +141,21 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     let mut attrs_abs = None;
-    if probe.has_feature(Feature::Attributes) && store.byte_at(scan_pos) == Some(b'{') {
-        match scan_attributes(store, scan_pos, host_end, false) {
+    if label_rel.is_none() && probe.has_feature(Feature::Attributes) && next == Some(b'{') {
+        match scan_attributes_cur(&cur, scan_pos, host_end, false) {
             Ok(pa) => {
                 let ab = Bounds::new(scan_pos, pa.end_pos);
                 scan_pos = pa.end_pos;
                 attrs_abs = Some((ab, pa));
             }
-            Err(Miss::Exhausted { .. }) if label_rel.is_none() => {
+            Err(Miss::Exhausted { .. }) => {
                 return InlineOutcome::Miss(Miss::Exhausted { read_to: host_end });
             }
-            Err(_) if label_rel.is_none() => {
+            Err(Miss::Refused { at }) => {
                 return InlineOutcome::Miss(Miss::Refused {
-                    at: (scan_pos + 1).min(host_end),
+                    at: (at + 1).min(host_end),
                 });
             }
-            Err(_) => {}
         }
     }
 
@@ -127,7 +166,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     let final_end = scan_pos;
-    let raw_name = store.slice_str(Bounds::new(name_start, name_end));
+    let raw_name = cur.slice_str(Bounds::new(name_start, name_end));
     let name_slot = probe.push_text(unpipe_cell(&raw_name, probe.in_table_cell));
 
     probe.emit_delimiter(
@@ -146,8 +185,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         probe.sink.events.push(DraftEvent::Enter {
             start: outer.start,
             state: ElemState {
-                rule: RuleId::DIRECTIVE_LEAF,
-                flag: 2,
+                rule: RuleId::DIRECTIVE_LABEL,
+                flag: 0,
                 word_a: 0,
                 word_b: 0,
                 aux: NONE_LINK,
@@ -157,7 +196,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             Bounds::new(outer.start, inner.start),
             MarkRole::Open,
             MarkState::Paired,
-            RuleId::DIRECTIVE_INLINE,
+            RuleId::DIRECTIVE_LABEL,
         );
         if inner.start < inner.end {
             probe.sink.events.push(DraftEvent::Host(HostSpan {
@@ -170,38 +209,18 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             Bounds::new(inner.end, outer.end),
             MarkRole::Close,
             MarkState::Paired,
-            RuleId::DIRECTIVE_INLINE,
+            RuleId::DIRECTIVE_LABEL,
         );
         probe.sink.events.push(DraftEvent::Exit {
             end: outer.end,
-            rule: RuleId::DIRECTIVE_LEAF,
+            rule: RuleId::DIRECTIVE_LABEL,
         });
     }
 
     if let Some((ab, pa)) = attrs_abs {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.sink.events.push(DraftEvent::Enter {
-            start: ab.start,
-            state: ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        });
-        probe.sink.events.push(DraftEvent::Leaf {
-            bounds: ab,
-            tag: RecTag::CONTENT,
-            flag: u8::from(anc_slot != NONE_LINK),
-            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-            text_slot: anc_slot,
-        });
-        probe.sink.events.push(DraftEvent::Exit {
-            end: ab.end,
-            rule: RuleId::ATTRIBUTES_INLINE,
-        });
+        probe
+            .sink
+            .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 0, ab, pa);
     }
 
     InlineOutcome::Atom {
@@ -215,6 +234,36 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             aux: name_slot,
         },
     }
+}
+
+fn lower_label(_view: &LowerView<'_>, _state: ElemState, children: Vec<Node>) -> Kind {
+    Kind::DirectiveLabel { content: children }
+}
+
+fn lower_inline(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> InlineNodeAction {
+    let name = view.aux_text(state.aux).unwrap_or("").to_string();
+    let mut label = None;
+    for mut c in children {
+        if c.rule == RuleId::DIRECTIVE_LABEL {
+            if let Some(InlineNodeAction::Node(n)) = c.inline_action.take() {
+                label = Some(Box::new(n));
+                break;
+            }
+            if let Some(n) = c.node.take() {
+                label = Some(Box::new(n));
+                break;
+            }
+        }
+    }
+    let mut node = Node::new(Kind::Directive { name, label }, view.bounds);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    InlineNodeAction::Node(node)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {

@@ -1,12 +1,11 @@
 //! Isolated `L3` inline code span (`` `code` `` / ```` ``code`` ````) element.
 
-use crate::ast::{code_whole, Bounds, Kind, Node};
+use crate::ast::{code_whole, Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, CommandHooks, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView,
-    SemanticHooks,
+    attach_attrs_to_node, BuiltChild, ByteMask, CommandHooks, ElemRole, ElementSpec, InlineHooks,
+    InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
-use crate::util::parts::unpipe_cell;
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::CODE_INLINE,
@@ -29,9 +28,18 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: Some(CommandHooks::twin("`")),
@@ -50,9 +58,10 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     // An unclosed backtick run is literal as a whole (`CommonMark` §6.1): a suffix of
     // an already-rejected backtick run cannot open a narrower code span, unless the
     // preceding backtick was consumed by a character escape (`\``).
-    if pos > probe.host_bounds.start
-        && cur.store().byte_at(pos - 1) == Some(b'`')
-        && probe.prev_atom != Some(RuleId::CHAR_ESCAPE)
+    if !probe.prev_is_escape
+        && cur
+            .prev_pos_before(probe.host_bounds.start, pos)
+            .is_some_and(|(_, pb)| pb == b'`')
     {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
@@ -64,6 +73,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
     let open_end = cur.pos();
     let open_ticks = open_end - pos;
+    probe.note_opened(open_end);
 
     let Some(close_bounds) = probe
         .ahead
@@ -103,21 +113,20 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 }
 
+fn lower_inline(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> InlineNodeAction {
+    let mut node = Node::new(lower(view, state, Vec::new()), view.bounds);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    InlineNodeAction::Node(node)
+}
+
 fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
-    let raw = view.content_str();
-    let mut out = String::with_capacity(raw.len());
-    let mut first = true;
-    for part in raw.split('\n') {
-        let clean = part.strip_suffix('\r').unwrap_or(part);
-        if first {
-            out.push_str(&unpipe_cell(clean, view.in_table_cell));
-            first = false;
-        } else {
-            out.push(' ');
-            let trimmed = clean.trim_start_matches([' ', '\t']);
-            out.push_str(&unpipe_cell(trimmed, view.in_table_cell));
-        }
-    }
+    let mut out = view.raw_inline_literal(true, true, true);
     code_whole(&mut out);
     Kind::Code { literal: out }
 }

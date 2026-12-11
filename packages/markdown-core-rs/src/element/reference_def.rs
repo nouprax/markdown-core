@@ -2,13 +2,18 @@
 
 use crate::ast::{Bounds, Destination, Kind, Node};
 use crate::contract::{
-    DefKey, DefRecord, ElemState, Feature, MarkRole, MarkState, Phase, RecTag, RuleId, NONE_LINK,
+    DefKey, DefRecord, ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, DraftEvent, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    BlockHooks, BlockProbe, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome,
     SemanticHooks, SlotSpec,
 };
-use crate::util::parts::scan_reference_def;
+use crate::text::{RopeCursor, TextStore};
+use crate::util::classes::normalize_label;
+use crate::util::parts::{
+    is_blank_range, scan_attributes_cur, scan_destination_cur, scan_link_label_cur, scan_title_cur,
+    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, ParsedAttrs,
+};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::REFERENCE_DEF,
@@ -19,19 +24,248 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks::simple(open, None)),
     inline: None,
     semantic: SemanticHooks {
-        lower,
         slots: &[SlotSpec::enclosed(2, b"[", b"]:")],
-        spell: None,
-        command: None,
+        ..SemanticHooks::block(lower)
     },
 };
 
+struct ParsedRefDef {
+    label_outer: Bounds,
+    colon_pos: usize,
+    label_norm: String,
+    destination: String,
+    dest_bounds: Bounds,
+    dest_was_bracketed: bool,
+    title: Option<(String, Bounds)>,
+    attrs: Option<(ParsedAttrs, Bounds)>,
+    next_pos: usize,
+    read_to: usize,
+}
+
+fn skip_ws_max_one_eol_cur(
+    base_cur: &RopeCursor<'_>,
+    start: usize,
+    limit: usize,
+) -> (usize, bool, bool) {
+    let mut cur = base_cur.with_bounds(Bounds::new(start, limit));
+    let mut saw_ws = false;
+    let mut saw_eol = false;
+    while let Some(b) = cur.peek() {
+        if matches!(b, b' ' | b'\t') {
+            saw_ws = true;
+            cur.step(1);
+        } else if matches!(b, b'\r' | b'\n') && !saw_eol {
+            saw_ws = true;
+            saw_eol = true;
+            if b == b'\r' && cur.peek_rel(1) == Some(b'\n') {
+                cur.step(2);
+            } else {
+                cur.step(1);
+            }
+        } else {
+            break;
+        }
+    }
+    (cur.pos(), saw_ws, saw_eol)
+}
+
+fn at_line_end_or_limit(store: &TextStore, pos: usize, limit: usize) -> Option<usize> {
+    let ws_end = skip_spaces_tabs(store, pos, limit);
+    if ws_end >= limit {
+        return Some(limit);
+    }
+    match store.byte_at(ws_end) {
+        Some(b'\n') => Some((ws_end + 1).min(limit)),
+        Some(b'\r') => {
+            if ws_end + 1 < limit && store.byte_at(ws_end + 1) == Some(b'\n') {
+                Some(ws_end + 2)
+            } else {
+                Some(ws_end + 1)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn bound_until_blank_line(
+    store: &TextStore,
+    start: usize,
+    limit: usize,
+    holes: &[Bounds],
+) -> usize {
+    let mut pos = start;
+    while pos < limit {
+        let next_eol = store.next_line_end(pos).min(limit);
+        let content_start = {
+            let idx = holes.partition_point(|h| h.end <= pos);
+            let mut p = pos;
+            for h in &holes[idx..] {
+                if h.start <= p && p < h.end {
+                    p = h.end.min(next_eol);
+                } else {
+                    break;
+                }
+            }
+            p
+        };
+        if pos > start && is_blank_range(store, content_start, next_eol) {
+            return pos;
+        }
+        if next_eol <= pos {
+            break;
+        }
+        pos = next_eol;
+    }
+    limit
+}
+
+fn scan_reference_def(
+    store: &TextStore,
+    bounds: Bounds,
+    holes: &[Bounds],
+    allow_attrs: bool,
+) -> Result<ParsedRefDef, Miss> {
+    let limit = bounds.end;
+    let base_cur = store.cursor_in_with_holes(bounds, holes);
+    let mut lead_cur = base_cur;
+    while matches!(lead_cur.peek(), Some(b' ' | b'\t')) {
+        lead_cur.step(1);
+    }
+    let pos = lead_cur.pos();
+    if lead_cur.peek() != Some(b'[') {
+        return Err(Miss::Refused { at: pos });
+    }
+
+    let (label_outer, label_inner) = scan_link_label_cur(&base_cur, pos, limit, true)?;
+    let mut colon_cur = base_cur.with_bounds(Bounds::new(label_outer.end, limit));
+    if colon_cur.peek() != Some(b':') {
+        return Err(Miss::Refused {
+            at: colon_cur.pos(),
+        });
+    }
+    let colon_pos = colon_cur.pos();
+    colon_cur.step(1);
+    let after_colon = colon_cur.pos();
+
+    let (dest_pos, _, _) = skip_ws_max_one_eol_cur(&base_cur, after_colon, limit);
+    let dest_was_bracketed =
+        base_cur.with_bounds(Bounds::new(dest_pos, limit)).peek() == Some(b'<');
+    let (destination, after_dest) = scan_destination_cur(&base_cur, dest_pos, limit, false)?;
+    let dest_bounds = Bounds::new(dest_pos, after_dest);
+    let mut max_read = after_dest;
+
+    let dest_line_next = at_line_end_or_limit(store, after_dest, limit);
+    let (after_dest_ws, saw_ws_after_dest, eol_before_title) =
+        skip_ws_max_one_eol_cur(&base_cur, after_dest, limit);
+    max_read = max_read.max(after_dest_ws);
+
+    let mut chosen_title: Option<(String, Bounds)> = None;
+    let mut pos_after_title = after_dest;
+    let mut line_next_after_title: Option<usize> = None;
+
+    if saw_ws_after_dest
+        && after_dest_ws < limit
+        && matches!(
+            base_cur
+                .with_bounds(Bounds::new(after_dest_ws, limit))
+                .peek(),
+            Some(b'"' | b'\'' | b'(')
+        )
+    {
+        let title_limit = bound_until_blank_line(store, after_dest_ws, limit, holes);
+        if let Ok((title_val, abs_end)) =
+            scan_title_cur(&base_cur, after_dest_ws, title_limit, false)
+        {
+            max_read = max_read.max(abs_end);
+            let direct_eol = at_line_end_or_limit(store, abs_end, limit);
+            chosen_title = Some((title_val, Bounds::new(after_dest_ws, abs_end)));
+            pos_after_title = abs_end;
+            line_next_after_title = direct_eol;
+        }
+    }
+
+    if allow_attrs {
+        let probe_from = if chosen_title.is_some() {
+            pos_after_title
+        } else {
+            after_dest
+        };
+        let (attr_ws_pos, saw_ws_for_attr, _) =
+            skip_ws_max_one_eol_cur(&base_cur, probe_from, limit);
+        max_read = max_read.max(attr_ws_pos);
+        if (saw_ws_for_attr || chosen_title.is_some() || dest_was_bracketed)
+            && base_cur.with_bounds(Bounds::new(attr_ws_pos, limit)).peek() == Some(b'{')
+        {
+            let attr_limit = bound_until_blank_line(store, attr_ws_pos, limit, holes);
+            if let Ok(parsed_attr) = scan_attributes_cur(&base_cur, attr_ws_pos, attr_limit, false)
+            {
+                let abs_attr_end = parsed_attr.end_pos;
+                max_read = max_read.max(abs_attr_end);
+                if let Some(next_line) = at_line_end_or_limit(store, abs_attr_end, limit) {
+                    let raw_label = base_cur.slice_str(label_inner);
+                    return Ok(ParsedRefDef {
+                        label_outer,
+                        colon_pos,
+                        label_norm: normalize_label(&raw_label),
+                        destination,
+                        dest_bounds,
+                        dest_was_bracketed,
+                        title: chosen_title,
+                        attrs: Some((parsed_attr, Bounds::new(attr_ws_pos, abs_attr_end))),
+                        next_pos: next_line,
+                        read_to: max_read.max(next_line),
+                    });
+                }
+            }
+        }
+    }
+
+    if let (Some(title_pair), Some(next_line)) = (chosen_title.clone(), line_next_after_title) {
+        let raw_label = base_cur.slice_str(label_inner);
+        return Ok(ParsedRefDef {
+            label_outer,
+            colon_pos,
+            label_norm: normalize_label(&raw_label),
+            destination,
+            dest_bounds,
+            dest_was_bracketed,
+            title: Some(title_pair),
+            attrs: None,
+            next_pos: next_line,
+            read_to: max_read.max(next_line),
+        });
+    }
+
+    if chosen_title.is_none() || eol_before_title {
+        if let Some(next_line) = dest_line_next {
+            let raw_label = base_cur.slice_str(label_inner);
+            return Ok(ParsedRefDef {
+                label_outer,
+                colon_pos,
+                label_norm: normalize_label(&raw_label),
+                destination,
+                dest_bounds,
+                dest_was_bracketed,
+                title: None,
+                attrs: None,
+                next_pos: next_line,
+                read_to: max_read.max(next_line),
+            });
+        }
+    }
+
+    Err(Miss::Refused {
+        at: max_read.min(limit),
+    })
+}
+
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let from = probe.cursor.pos();
-    let allow_attrs = probe.has_feature(Feature::Attributes);
+    let allow_attrs =
+        probe.has_feature(Feature::Attributes) && probe.has_rule(RuleId::ATTRIBUTES_INLINE);
     let parsed = match scan_reference_def(
         probe.store,
         Bounds::new(from, probe.line_bounds.end),
@@ -42,9 +276,6 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         Err(miss) => return ProbeOutcome::Miss(miss),
     };
 
-    // Push `label_norm`, `destination`, and optional `title` contiguously into `probe.sink.texts`
-    // so `state.aux` indexes `label_norm`, `state.aux + 1` indexes `destination`, and
-    // (when `state.flag & 1 != 0`) `state.aux + 2` indexes `title`!
     let base_slot = probe.push_text(parsed.label_norm.clone());
     let _ = probe.push_text(parsed.destination.clone());
     let has_title = if let Some((ref t_val, _)) = parsed.title {
@@ -62,6 +293,11 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::REFERENCE_DEF.0,
         );
     }
+    let allow_esc = probe.has_rule(RuleId::CHAR_ESCAPE);
+    let allow_ref = probe.has_rule(RuleId::CHAR_REFERENCE);
+    let base_cur = probe
+        .store
+        .cursor_in_with_holes(Bounds::new(from, parsed.next_pos), probe.holes);
     probe.emit_delimiter(
         Bounds::new(parsed.label_outer.start, parsed.label_outer.start + 1),
         MarkRole::Open,
@@ -69,62 +305,101 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         RuleId::REFERENCE_DEF,
     );
     if parsed.label_outer.start + 1 < parsed.label_outer.end - 1 {
-        probe.emit_leaf(
+        probe.sink.push_str_leaves(
+            &base_cur,
             Bounds::new(parsed.label_outer.start + 1, parsed.label_outer.end - 1),
             RecTag::CONTENT,
-            0,
-            RuleId::REFERENCE_DEF.0,
+            RuleId::REFERENCE_DEF,
+            allow_esc,
+            allow_ref,
         );
     }
     probe.emit_delimiter(
-        Bounds::new(parsed.label_outer.end - 1, parsed.label_outer.end + 1),
+        Bounds::new(parsed.label_outer.end - 1, parsed.label_outer.end),
         MarkRole::Close,
         MarkState::Paired,
         RuleId::REFERENCE_DEF,
     );
-    if parsed.dest_bounds.start < parsed.dest_bounds.end {
-        probe.emit_leaf(
+    probe.emit_delimiter(
+        Bounds::new(parsed.colon_pos, parsed.colon_pos + 1),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::REFERENCE_DEF,
+    );
+
+    if parsed.dest_was_bracketed && parsed.dest_bounds.start + 2 <= parsed.dest_bounds.end {
+        probe.emit_delimiter(
+            Bounds::new(parsed.dest_bounds.start, parsed.dest_bounds.start + 1),
+            MarkRole::Open,
+            MarkState::Paired,
+            RuleId::REFERENCE_DEF,
+        );
+        if parsed.dest_bounds.start + 1 < parsed.dest_bounds.end - 1 {
+            probe.sink.push_str_leaves(
+                &base_cur,
+                Bounds::new(parsed.dest_bounds.start + 1, parsed.dest_bounds.end - 1),
+                RecTag::CONTENT,
+                RuleId::REFERENCE_DEF,
+                allow_esc,
+                allow_ref,
+            );
+        }
+        probe.emit_delimiter(
+            Bounds::new(parsed.dest_bounds.end - 1, parsed.dest_bounds.end),
+            MarkRole::Close,
+            MarkState::Paired,
+            RuleId::REFERENCE_DEF,
+        );
+    } else if parsed.dest_bounds.start < parsed.dest_bounds.end {
+        probe.sink.push_str_leaves(
+            &base_cur,
             parsed.dest_bounds,
-            RecTag::LITERAL,
-            0,
-            RuleId::REFERENCE_DEF.0,
+            RecTag::CONTENT,
+            RuleId::REFERENCE_DEF,
+            allow_esc,
+            allow_ref,
         );
-    }
-    if let Some((_, t_bounds)) = parsed.title.clone() {
-        probe.emit_leaf(t_bounds, RecTag::LITERAL, 0, RuleId::REFERENCE_DEF.0);
-    }
-    if let Some((pa, ab)) = parsed.attrs {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.emit_enter(
-            ab.start,
-            ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        );
-        probe.sink.events.push(DraftEvent::Leaf {
-            bounds: ab,
-            tag: RecTag::CONTENT,
-            flag: u8::from(anc_slot != NONE_LINK),
-            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-            text_slot: anc_slot,
-        });
-        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
     }
 
-    let def_end_no_eol = crate::util::parts::strip_line_end(
+    if let Some((_, t_bounds)) = parsed.title.clone() {
+        if t_bounds.start + 2 <= t_bounds.end {
+            probe.emit_delimiter(
+                Bounds::new(t_bounds.start, t_bounds.start + 1),
+                MarkRole::Open,
+                MarkState::Paired,
+                RuleId::REFERENCE_DEF,
+            );
+            if t_bounds.start + 1 < t_bounds.end - 1 {
+                probe.sink.push_str_leaves(
+                    &base_cur,
+                    Bounds::new(t_bounds.start + 1, t_bounds.end - 1),
+                    RecTag::CONTENT,
+                    RuleId::REFERENCE_DEF,
+                    allow_esc,
+                    allow_ref,
+                );
+            }
+            probe.emit_delimiter(
+                Bounds::new(t_bounds.end - 1, t_bounds.end),
+                MarkRole::Close,
+                MarkState::Paired,
+                RuleId::REFERENCE_DEF,
+            );
+        }
+    }
+
+    if let Some((pa, ab)) = parsed.attrs {
+        probe
+            .sink
+            .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 1, ab, pa);
+    }
+
+    let def_end_no_eol = strip_line_end(
         probe.store,
         Bounds::new(parsed.label_outer.start, parsed.next_pos),
     );
-    let def_end_trimmed = crate::util::parts::trim_end_spaces_tabs(
-        probe.store,
-        parsed.label_outer.start,
-        def_end_no_eol,
-    );
+    let def_end_trimmed =
+        trim_end_spaces_tabs(probe.store, parsed.label_outer.start, def_end_no_eol);
 
     probe.emit_def(DefRecord {
         local_ord: 0,

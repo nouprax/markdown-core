@@ -1,10 +1,16 @@
 //! Isolated `L3` ASCII punctuation character escape (`\` + punctuation) element.
 
-use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, TapeAux, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    BuiltChild, ByteMask, ElemRole, ElementSpec, EmailMode, InlineHooks, InlineNodeAction,
+    InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
+use crate::text::TextStore;
+
+const fn escape_email_mode(_: ElemState) -> EmailMode {
+    EmailMode::DecodedInline
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::CHAR_ESCAPE,
@@ -29,9 +35,19 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        email_mode: escape_email_mode,
+        decode_for_post_text: Some(decode_for_post_text),
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: None,
@@ -39,41 +55,46 @@ pub const SPEC: ElementSpec = ElementSpec {
 };
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() != Some(b'\\') {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
         });
     }
-    let Some(next) = cur.peek_rel(1) else {
+    cur.step(1);
+    let slash_end = cur.pos();
+    probe.note_opened(slash_end);
+
+    let Some(next) = cur.peek() else {
         return InlineOutcome::Miss(Miss::Exhausted {
             read_to: probe.host_bounds.end,
         });
     };
     if !next.is_ascii_punctuation() {
         return InlineOutcome::Miss(Miss::Refused {
-            at: (pos + 2).min(probe.host_bounds.end),
+            at: (slash_end + 1).min(probe.host_bounds.end),
         });
     }
 
-    let end = pos + 2;
+    cur.step(1);
+    let end = cur.pos();
     let mut read_to = end;
     let mut suppressed_for_pipe = false;
     if probe.in_table_cell && next == b'\\' {
-        read_to = (pos + 3).min(probe.host_bounds.end);
-        if cur.peek_rel(2) == Some(b'|') {
+        read_to = (end + 1).min(probe.host_bounds.end);
+        if cur.peek() == Some(b'|') {
             suppressed_for_pipe = true;
         }
     }
 
     probe.emit_delimiter(
-        Bounds::new(pos, pos + 1),
+        Bounds::new(pos, slash_end),
         MarkRole::Open,
         MarkState::Paired,
         RuleId::CHAR_ESCAPE,
     );
-    probe.emit_content(Bounds::new(pos + 1, end), false);
+    probe.emit_content(Bounds::new(slash_end, end), false);
 
     InlineOutcome::Atom {
         next_pos: end,
@@ -85,6 +106,38 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             word_b: 0,
             aux: NONE_LINK,
         },
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn decode_for_post_text(
+    _store: &TextStore,
+    _aux: &TapeAux,
+    state: ElemState,
+    _bounds: Bounds,
+    out: &mut Vec<u8>,
+) {
+    if (state.flag & 1) == 0 {
+        out.push((state.flag >> 8) as u8);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn lower_inline(
+    _view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> InlineNodeAction {
+    let literal = if (state.flag & 1) != 0 {
+        String::new()
+    } else {
+        char::from((state.flag >> 8) as u8).to_string()
+    };
+    InlineNodeAction::AppendText {
+        literal,
+        written: false,
     }
 }
 

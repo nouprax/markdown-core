@@ -1,12 +1,12 @@
 //! Isolated `L3` frontmatter (`--- ... ---` at document byte `0`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole, ElementSpec, FlowKind,
+    LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::text::CloserMask;
 use crate::util::parts::strip_line_end;
@@ -21,16 +21,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
-    }),
+    block: Some(BlockHooks::simple(open, Some(cont))),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        role: ElemRole::Metadata,
+        lower_block: Some(lower_block),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -70,7 +66,6 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         }
         pos = line_end;
     }
-    // Check an empty trailing line after a final `\n`? Cannot hold `---`.
     let Some((close_start, close_line_end)) = found_close else {
         return ProbeOutcome::Miss(Miss::Exhausted { read_to: doc_len });
     };
@@ -128,6 +123,23 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         next_pos: line.end,
         state,
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let kind = lower(view, state, Vec::new());
+    let node = Node::new(
+        kind,
+        Bounds::new(view.raw_bounds.start, view.raw_bounds.end),
+    );
+    let mut built = BuiltChild::block_node(RuleId::FRONTMATTER, state, view.raw_bounds, node);
+    built.role = ElemRole::Metadata;
+    built
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {

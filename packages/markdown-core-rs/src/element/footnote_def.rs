@@ -1,10 +1,12 @@
 //! Isolated `L3` footnote definition (`[^label]: ...`) container element.
 
-use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{DefKey, DefRecord, ElemState, Feature, Miss, Phase, RuleId};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{
+    DefKey, DefRecord, ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId,
+};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks, SlotSpec,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView,
+    ProbeOutcome, SemanticHooks, SlotSpec,
 };
 use crate::util::classes::normalize_label;
 use crate::util::constant::{LINK_REFERENCE_SIZE_MAX, TAB_SIZE};
@@ -21,16 +23,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::DIRECTIVE_CONTAINER, RuleId::DEFINITION_BODY],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
-    }),
+    block: Some(BlockHooks::simple(open, Some(cont))),
     inline: None,
     semantic: SemanticHooks {
-        lower,
+        lower_block: Some(lower_block),
         slots: &[SlotSpec::enclosed(3, b"[^", b"]:")],
-        spell: None,
-        command: None,
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -101,6 +99,58 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let next_pos = skip_spaces_tabs(probe.store, prefix_end, line_no_eol);
     probe.set_out_spaces(0);
 
+    if start_lp.pos < nb.pos {
+        probe.emit_leaf(
+            Bounds::new(start_lp.pos, nb.pos),
+            RecTag::SPACE,
+            0,
+            RuleId::FOOTNOTE_DEF.0,
+        );
+    }
+    probe.emit_delimiter(
+        Bounds::new(nb.pos, nb.pos + 1),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::FOOTNOTE_DEF,
+    );
+    probe.emit_delimiter(
+        Bounds::new(nb.pos + 1, inner_start),
+        MarkRole::Inner,
+        MarkState::Paired,
+        RuleId::FOOTNOTE_DEF,
+    );
+    if inner_start < label_end {
+        let label_cur = probe.store.cursor_in(Bounds::new(inner_start, label_end));
+        probe.sink.push_str_leaves(
+            &label_cur,
+            Bounds::new(inner_start, label_end),
+            RecTag::CONTENT,
+            RuleId::FOOTNOTE_DEF,
+            probe.has_rule(RuleId::CHAR_ESCAPE),
+            probe.has_rule(RuleId::CHAR_REFERENCE),
+        );
+    }
+    probe.emit_delimiter(
+        Bounds::new(label_end, label_end + 1),
+        MarkRole::Close,
+        MarkState::Paired,
+        RuleId::FOOTNOTE_DEF,
+    );
+    probe.emit_delimiter(
+        Bounds::new(label_end + 1, prefix_end),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::FOOTNOTE_DEF,
+    );
+    if prefix_end < next_pos {
+        probe.emit_leaf(
+            Bounds::new(prefix_end, next_pos),
+            RecTag::SPACE,
+            0,
+            RuleId::FOOTNOTE_DEF.0,
+        );
+    }
+
     let norm = normalize_label(&probe.store.slice_str(Bounds::new(inner_start, label_end)));
     let label_slot = probe.push_text(norm.clone());
     probe.emit_def(DefRecord {
@@ -152,6 +202,45 @@ fn cont(probe: &mut BlockProbe<'_, '_>, state: ElemState) -> ContOutcome {
             read_to: probe.line_bounds.end,
         }
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    mut children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let doc_len = view.doc_len;
+    let label = view.aux_text(state.aux).map(str::to_string);
+    let seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
+    let content = seq.content;
+    let last_blank_no_eol = seq.tail_blank_end;
+
+    let first_eol = view.text.next_line_end(lead_start).min(doc_len);
+    let first_no_eol = strip_line_end(view.text, Bounds::new(lead_start, first_eol));
+    let untrimmed_end = seq
+        .last_untrimmed_end
+        .or_else(|| content.last().map(Node::end))
+        .unwrap_or(first_no_eol)
+        .max(lead_start);
+    let fn_end = match (content.last(), last_blank_no_eol) {
+        (_, Some(bno)) => bno,
+        (Some(last_n), None) => last_n.span.end,
+        (None, None) => strip_line_end(view.text, raw_bounds),
+    }
+    .max(lead_start);
+
+    let node = Node::new(
+        Kind::Footnote { label, content },
+        Bounds::new(lead_start, fn_end),
+    );
+    let mut built = BuiltChild::block_node(RuleId::FOOTNOTE_DEF, state, raw_bounds, node);
+    built.untrimmed_content_end = Some(untrimmed_end);
+    built.tail_blank_end = last_blank_no_eol;
+    built
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {

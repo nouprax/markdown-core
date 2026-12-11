@@ -1,12 +1,12 @@
 //! Isolated `L3` GFM table (`| h |` + `| - |` + body rows) element.
 
-use crate::ast::{Bounds, Flow, Kind, Node};
+use crate::ast::{Attributes, Bounds, Flow, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView,
+    ProbeOutcome, SemanticHooks,
 };
 use crate::text::TextStore;
 use crate::util::constant::TAB_SIZE;
@@ -23,19 +23,58 @@ pub const SPEC: ElementSpec = ElementSpec {
     starts: ByteMask::ALL,
     before: &[RuleId::PARAGRAPH],
     after: &[],
+    requires: &[RuleId::TABLE_ROW, RuleId::TABLE_CELL],
+    block: Some(BlockHooks::simple(open, Some(cont))),
+    inline: None,
+    semantic: SemanticHooks {
+        lower_block: Some(lower_table_block),
+        extend_folded: Some(extend_folded_table),
+        ..SemanticHooks::block(lower)
+    },
+};
+
+pub const ROW_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::TABLE_ROW,
+    name: "table_row",
+    phase: Phase::FlowLeaf,
+    feature: Some(Feature::Tables),
+    starts: ByteMask::NONE,
+    before: &[],
+    after: &[],
+    requires: &[RuleId::TABLE_CELL],
+    block: None,
+    inline: None,
+    semantic: SemanticHooks {
+        lower_block: Some(lower_row_block),
+        ..SemanticHooks::block(lower_row)
+    },
+};
+
+pub const CELL_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::TABLE_CELL,
+    name: "table_cell",
+    phase: Phase::FlowLeaf,
+    feature: Some(Feature::Tables),
+    starts: ByteMask::NONE,
+    before: &[],
+    after: &[],
     requires: &[],
     block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
+        in_table_cell: true,
+        ..BlockHooks::simple(refuse_sub_open, None)
     }),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_cell_block),
+        ..SemanticHooks::block(lower_cell)
     },
 };
+
+fn refuse_sub_open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
+    ProbeOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
 
 fn scan_row_range(store: &TextStore, start: usize, end: usize) -> RowScan {
     store.row(Bounds::new(start, end))
@@ -45,7 +84,6 @@ fn emit_table_row_events(
     probe: &mut BlockProbe<'_, '_>,
     row_start: usize,
     row_end: usize,
-    max_cols: usize,
     is_head: bool,
 ) {
     let lead = skip_spaces_tabs(probe.store, row_start, row_end);
@@ -80,12 +118,7 @@ fn emit_table_row_events(
         pos += 1;
     }
 
-    let mut emitted_cells = 0usize;
-    while pos <= row_trim_end && emitted_cells < max_cols {
-        if pos == row_trim_end {
-            break;
-        }
-        // Scan until unescaped `|` (`\|` stays in cell even after `\\`).
+    while pos < row_trim_end {
         let cell_raw_start = pos;
         let mut cur = probe.store.cursor_in(Bounds::new(pos, row_trim_end));
         let mut prev_slash = false;
@@ -118,12 +151,11 @@ fn emit_table_row_events(
             probe.emit_host(Bounds::new(cell_lead, cell_trail), 0, true);
         }
         probe.emit_exit(cell_span.end, RuleId::TABLE_CELL);
-        emitted_cells += 1;
 
         if let Some(p_pos) = pipe_at {
             probe.emit_delimiter(
                 Bounds::new(p_pos, p_pos + 1),
-                MarkRole::Inner,
+                MarkRole::Open,
                 MarkState::Paired,
                 RuleId::TABLE_ROW,
             );
@@ -134,15 +166,6 @@ fn emit_table_row_events(
         }
     }
 
-    // Consume any excess columns beyond `max_cols` as ignored row tail so `TapeBuilder` advances cleanly.
-    if pos < row_trim_end {
-        probe.emit_leaf(
-            Bounds::new(pos, row_trim_end),
-            RecTag::LITERAL,
-            0,
-            RuleId::TABLE_ROW.0,
-        );
-    }
     let space_start = pos.max(row_trim_end);
     if space_start < row_end {
         probe.emit_leaf(
@@ -219,22 +242,20 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             if prior.rule == RuleId::TABLE && probe.indent_cols < TAB_SIZE {
                 let row_scan = scan_row_range(probe.store, from, line_no_eol);
                 if !row_scan.blank() && !row_scan.celless() {
-                    let cols = (prior.word_a as usize).max(1);
-                    emit_table_row_events(probe, from, line_no_eol, cols, false);
+                    emit_table_row_events(probe, from, line_no_eol, false);
                     return ProbeOutcome::FoldPrior {
                         next_pos: line_no_eol,
                         read_to: probe.line_bounds.end,
                         updated_prior: prior,
                         close_prior: true,
+                        prose_end: None,
                     };
                 }
             }
         }
     }
 
-    // 2. Table header + delimiter-row opening!
-    // Note: when `!probe.prose_open`, indent >= 4 was already claimed by `CodeIndented` (unless disabled);
-    // enforce `indent_cols < TAB_SIZE` when `!probe.prose_open` (when `prose_open`, any indent is allowed!).
+    // 2. Table header + delimiter-row opening.
     if (!probe.prose_open && probe.indent_cols >= TAB_SIZE)
         || line_no_eol == probe.line_bounds.end
         || probe.line_bounds.end >= probe.store.len_bytes()
@@ -250,7 +271,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
     }
 
-    // Lookahead onto line 2 under the exact same active containers (rejecting piercing new containers)!
+    // Lookahead onto line 2 under the exact same active containers (rejecting piercing new containers).
     let doc_len = probe.store.len_bytes();
     let next_end = probe
         .store
@@ -273,7 +294,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let align_str = parse_align_string(probe.store, nb2.pos, next_no_eol);
     let align_slot = probe.push_text(align_str);
 
-    emit_table_row_events(probe, from, line_no_eol, head_cols, true);
+    emit_table_row_events(probe, from, line_no_eol, true);
     if line_no_eol < probe.line_bounds.end {
         probe.emit_leaf(
             Bounds::new(line_no_eol, probe.line_bounds.end),
@@ -307,19 +328,162 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
     if from < nb.pos {
         probe.emit_leaf(Bounds::new(from, nb.pos), RecTag::SPACE, 0, RuleId::TABLE.0);
     }
-    if nb.pos < seq_end {
-        probe.emit_delimiter(
-            Bounds::new(nb.pos, seq_end),
-            MarkRole::Inner,
-            MarkState::Paired,
-            RuleId::TABLE,
-        );
+
+    // Emit individual `TableCellDivider` (`|`), `TableDelimiterMarker` (`:`), and
+    // `TableDelimiterFiller` (`-+`) `Sort::Lone` delimiter tokens (`MarkRole::Open, MarkState::Paired`).
+    let mut cur = probe.store.cursor_in(Bounds::new(nb.pos, seq_end));
+    while let Some(b) = cur.peek() {
+        let pos = cur.pos();
+        match b {
+            b' ' | b'\t' => {
+                cur.step(1);
+                while matches!(cur.peek(), Some(b' ' | b'\t')) {
+                    cur.step(1);
+                }
+                probe.emit_leaf(
+                    Bounds::new(pos, cur.pos()),
+                    RecTag::SPACE,
+                    0,
+                    RuleId::TABLE.0,
+                );
+            }
+            b'|' | b':' => {
+                cur.step(1);
+                probe.emit_delimiter(
+                    Bounds::new(pos, pos + 1),
+                    MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::TABLE,
+                );
+            }
+            b'-' => {
+                cur.step(1);
+                while cur.peek() == Some(b'-') {
+                    cur.step(1);
+                }
+                probe.emit_delimiter(
+                    Bounds::new(pos, cur.pos()),
+                    MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::TABLE,
+                );
+            }
+            _ => {
+                cur.step(1);
+                probe.emit_leaf(
+                    Bounds::new(pos, cur.pos()),
+                    RecTag::CONTENT,
+                    0,
+                    RuleId::TABLE.0,
+                );
+            }
+        }
     }
+
     state.flag |= 1;
     ContOutcome::Close {
         next_pos: line_no_eol,
         state,
     }
+}
+
+fn pad_and_trim_row_node(mut row_node: Node, col_count: usize) -> Node {
+    let row_span = row_node.span;
+    let mut cells = match &mut row_node.kind {
+        Kind::TableRow { cells } => core::mem::take(cells),
+        _ => Vec::new(),
+    };
+    cells.truncate(col_count);
+    let pad_end = row_span.end;
+    let pad_start = pad_end.saturating_sub(1).max(row_span.start);
+    while cells.len() < col_count {
+        cells.push(Node::new(
+            Kind::TableCell {
+                content: Vec::new(),
+            },
+            Bounds::new(pad_start, pad_end),
+        ));
+    }
+    Node::new(Kind::TableRow { cells }, row_span)
+}
+
+fn lower_table_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let col_count = state.word_a as usize;
+    let mut row_nodes: Vec<Node> = Vec::with_capacity(children.len());
+    for row_c in children {
+        if row_c.rule == RuleId::TABLE_ROW {
+            if let Some(row_node) = row_c.node {
+                row_nodes.push(pad_and_trim_row_node(row_node, col_count));
+            }
+        }
+    }
+    let kind = lower(view, state, row_nodes);
+    let node = Node::new(
+        kind,
+        Bounds::new(view.lead_start, view.raw_bounds.end.max(view.lead_start)),
+    );
+    let mut built = BuiltChild::block_node(RuleId::TABLE, state, view.raw_bounds, node);
+    built.accepts_tail_block_id = true;
+    built
+}
+
+fn extend_folded_table(
+    table_node: &mut Node,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    _end: usize,
+) {
+    let col_count = state.word_a as usize;
+    if let Kind::Table {
+        ref mut content, ..
+    } = table_node.kind
+    {
+        for row_c in children {
+            if row_c.rule == RuleId::TABLE_ROW {
+                if let Some(row_node) = row_c.node {
+                    content.push(pad_and_trim_row_node(row_node, col_count));
+                }
+            }
+        }
+    }
+}
+
+fn lower_row_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let cells: Vec<Node> = children.into_iter().filter_map(|c| c.node).collect();
+    let span = view.leaf_span(view.lead_start, view.raw_bounds.end);
+    let node = Node::new(Kind::TableRow { cells }, span);
+    BuiltChild::block_node(RuleId::TABLE_ROW, state, view.raw_bounds, node)
+}
+
+fn lower_cell_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let content = view.assemble_inlines(children, true);
+    let mut span = view.leaf_span(view.raw_bounds.start, view.raw_bounds.end);
+    if span.start == span.end
+        && span.end < view.doc_len
+        && !matches!(view.text.byte_at(span.end), Some(b'\r' | b'\n'))
+    {
+        span.end += 1;
+    }
+    let node = Node::new(Kind::TableCell { content }, span);
+    BuiltChild::block_node(RuleId::TABLE_CELL, state, view.raw_bounds, node)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
@@ -336,4 +500,12 @@ fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kin
         head,
         content: children,
     }
+}
+
+fn lower_row(_view: &LowerView<'_>, _state: ElemState, children: Vec<Node>) -> Kind {
+    Kind::TableRow { cells: children }
+}
+
+fn lower_cell(_view: &LowerView<'_>, _state: ElemState, children: Vec<Node>) -> Kind {
+    Kind::TableCell { content: children }
 }

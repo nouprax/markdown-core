@@ -13,8 +13,8 @@ use markdown_core::kernel::seam::{
     AutolinkClose, BraTransfer, CiteScan, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
     RawUnescapedClose, TickRunStats, UrlStats,
 };
-use markdown_core::kernel::walk::{parse_pieces_with_kernel, parse_with_kernel};
-use markdown_core::session::{DialectProfile, Session};
+use markdown_core::kernel::walk::{parse_pieces_with_kernel, parse_with_kernel, WalkOutput};
+use markdown_core::session::{Class, DialectProfile, MarkRole, MarkState, Session, Snapshot};
 use markdown_core::sum::TreeStats;
 use markdown_core::text::{CloserStats, TextStore};
 use std::{fs, path::Path};
@@ -166,10 +166,10 @@ fn assert_cuts_match(
     cuts: &[usize],
     table: &markdown_core::kernel::table::PhaseTable,
     unsplit_dump: &str,
-    unsplit: &markdown_core::kernel::walk::WalkOutput,
+    unsplit: &WalkOutput,
     context: &str,
 ) {
-    let store = TextStore::from_text(markdown);
+    let store = TextStore::from_pieces(markdown, cuts);
     let pieced = parse_pieces_with_kernel(&store, cuts, table, None);
     let actual_dump = markdown_core::dump::dump(&pieced.root, markdown);
     assert_eq!(
@@ -1134,5 +1134,123 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
         let out_dump = markdown_core::dump::dump(&out.root, doc);
         let ref_dump = markdown_core::dump::dump(&markdown_core::parse(doc), doc);
         assert_eq!(out_dump, ref_dump, "dense shape {shape_name}");
+    }
+}
+
+fn session_delims(snapshot: &Snapshot) -> Vec<(Bounds, MarkRole, MarkState)> {
+    let mut out = Vec::new();
+    for tile in 0..snapshot.tile_count() {
+        for tok in snapshot.tile_tokens(tile).expect("expected tile tokens") {
+            if let Class::Delimiter(mark) = tok.class {
+                out.push((tok.bounds, mark.role, mark.state));
+            }
+        }
+    }
+    out
+}
+
+fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
+    out.tokens
+        .iter()
+        .map(|tok| (tok.bounds, tok.role, tok.state))
+        .collect()
+}
+
+fn step_cuts_of(markdown: &str, step: usize) -> Vec<usize> {
+    let len = markdown.len();
+    let mut cuts = vec![0usize];
+    let mut pos = 0usize;
+    while pos < len {
+        let mut next = (pos + step).min(len);
+        while next < len && !markdown.is_char_boundary(next) {
+            next += 1;
+        }
+        cuts.push(next);
+        pos = next;
+    }
+    if cuts.len() < 2 {
+        cuts.push(len);
+    }
+    cuts
+}
+
+#[test]
+fn wide_intra_line_block_and_inline_seams_match() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+
+    // 1. `wide-table-body-pipe`: 240-column GFM table (~6 KB lines) split mid-row across 512 B & 127 B seams.
+    let mut wide_table = String::new();
+    for row in ["h", "-", "c", "d"] {
+        for idx in 0..240 {
+            if row == "-" {
+                wide_table.push_str("| :-: ");
+            } else {
+                wide_table.push_str(&format!("| {row}{idx:05} *em* \\| "));
+            }
+        }
+        wide_table.push_str("|\n");
+    }
+
+    // 2. `long-dest-line`: 400-segment inline link destination + reference definition destination/title.
+    let mut wide_dest = String::from("lead\n\n[label](/path/");
+    for idx in 0..400 {
+        wide_dest.push_str(&format!("part_{idx:05}/"));
+    }
+    wide_dest.push_str("end \"title \\\"escaped\\\" &amp;\")\n\nafter\n");
+
+    let mut wide_ref = String::from("use [wide-id] here\n\n[wide-id]: /path/");
+    for idx in 0..500 {
+        wide_ref.push_str(&format!("part_{idx:05}/"));
+    }
+    wide_ref.push_str("tail \"ref title &amp;\" {.ref_cls #ref_anc}\n");
+
+    // 3. `long-attr-line`: 400-class attribute block on inline Span, ATX Heading, fenced CodeBlock, and DirectiveBlock.
+    let mut attr_inner = String::new();
+    for idx in 0..400 {
+        attr_inner.push_str(&format!(".cls_{idx:05} "));
+    }
+    attr_inner.push_str("k=\"val &amp;\" #end");
+
+    let wide_span_attr = format!("lead\n\n[span]{{{attr_inner}}}\n\nafter\n");
+    let wide_atx_attr = format!("# Heading title {{{attr_inner}}}\n\nafter\n");
+    let wide_fence_attr = format!("```rust {{{attr_inner}}}\nlet x = 1;\n```\n");
+    let wide_box_attr = format!(":::note[Label]{{{attr_inner}}}\nbody\n:::\n");
+
+    let cases: [(&str, &str); 7] = [
+        ("wide-table-body-pipe", &wide_table),
+        ("long-dest-line", &wide_dest),
+        ("long-ref-def-line", &wide_ref),
+        ("long-attr-line-span", &wide_span_attr),
+        ("long-attr-line-atx", &wide_atx_attr),
+        ("long-attr-line-fence", &wide_fence_attr),
+        ("long-attr-line-directive", &wide_box_attr),
+    ];
+
+    for (shape_name, doc) in cases {
+        let session = Session::open(doc, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
+
+        let unsplit = parse_with_kernel(doc, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        assert_eq!(
+            unsplit_dump, session_dump,
+            "{shape_name}: unsplit AST vs Session::open"
+        );
+        assert_eq!(
+            kernel_delims(&unsplit),
+            session_delims(&snap),
+            "{shape_name}: unsplit delimiter tokens vs Session::open"
+        );
+
+        for step in [512usize, 127usize] {
+            let cuts = step_cuts_of(doc, step);
+            assert!(
+                cuts.len() >= 10,
+                "{shape_name}: expected >= 10 pieces at step {step}"
+            );
+            assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, shape_name);
+        }
     }
 }

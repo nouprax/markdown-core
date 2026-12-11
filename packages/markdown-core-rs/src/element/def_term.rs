@@ -1,15 +1,13 @@
 //! Isolated `L3` definition term (`Term` followed by `: Body`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BuiltChild,
+    ByteMask, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
-use crate::util::parts::{
-    continue_containers_on_line, is_blank_range, scan_indent_at, scan_reference_def,
-    strip_line_end, LinePos,
-};
+use crate::util::parts::{is_blank_range, scan_indent_at, strip_line_end, LinePos};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DEFINITION_TERM,
@@ -20,13 +18,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::TABLE, RuleId::PARAGRAPH],
     after: &[],
     requires: &[RuleId::DEFINITION_BODY],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks::simple(open, None)),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_block),
+        group_blocks: Some(group_blocks),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -52,7 +49,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
     }
 
-    // A `: ` body marker itself is not a term, and a valid single-line `[ref]: url` is not a term.
+    // A `: ` body marker itself is not a term, and an active single-line `ContentDef` (`[ref]: url`) is not a term.
     if probe.store.byte_at(nb.pos) == Some(b':')
         && (nb.pos + 1 >= line_no_eol
             || matches!(probe.store.byte_at(nb.pos + 1), Some(b' ' | b'\t')))
@@ -61,20 +58,12 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             at: (nb.pos + 2).min(probe.line_bounds.end),
         });
     }
-    if probe.store.byte_at(nb.pos) == Some(b'[')
-        && scan_reference_def(
-            probe.store,
-            Bounds::new(nb.pos, line_no_eol),
-            &[],
-            probe.has_feature(Feature::Attributes),
-        )
-        .is_ok()
-    {
+    if probe.matches_content_def(Bounds::new(nb.pos, line_no_eol)) {
         return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
     }
 
     // Lookahead 1 or 2 lines (allowing at most 1 blank line) under the exact same active containers
-    // for `< 4` cols indent + `:` + (`' ' | '\t' | EOL | EOF`).
+    // via the unified `PhaseTable` container continuation callback入口.
     let doc_len = probe.store.len_bytes();
     let mut pos = probe.line_bounds.end;
     let mut blanks = 0usize;
@@ -83,7 +72,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     while pos < doc_len && blanks <= 1 {
         let next_end = probe.store.next_line_end(pos).min(doc_len);
         let next_line = Bounds::new(pos, next_end);
-        let Some(lp) = continue_containers_on_line(probe.store, next_line, probe.containers) else {
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
             return ProbeOutcome::Miss(Miss::Refused { at: next_end });
         };
         let next_no_eol = strip_line_end(probe.store, next_line);
@@ -125,8 +114,17 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::DEFINITION_TERM.0,
         );
     }
-    if nb.pos < line_no_eol {
-        probe.emit_host(Bounds::new(nb.pos, line_no_eol), 0, false);
+    let trimmed_end = crate::util::parts::trim_end_spaces_tabs(probe.store, nb.pos, line_no_eol);
+    if nb.pos < trimmed_end {
+        probe.emit_host(Bounds::new(nb.pos, trimmed_end), 0, false);
+    }
+    if trimmed_end < line_no_eol {
+        probe.emit_leaf(
+            Bounds::new(trimmed_end, line_no_eol),
+            RecTag::SPACE,
+            0,
+            RuleId::DEFINITION_TERM.0,
+        );
     }
 
     ProbeOutcome::Claim {
@@ -143,7 +141,146 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 }
 
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let content = view.assemble_inlines(children, true);
+    let span = view.leaf_span(view.lead_start, view.raw_bounds.end);
+    let mut node = Node::new(Kind::Paragraph { content }, span);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    BuiltChild::block_node(RuleId::DEFINITION_TERM, state, view.raw_bounds, node)
+}
+
+fn group_blocks(
+    _env: &BlockGroupEnv<'_>,
+    children: &mut [BuiltChild],
+    idx: usize,
+    state: &mut BlockSeqState<'_>,
+) -> Option<usize> {
+    if children[idx].rule != RuleId::DEFINITION_TERM {
+        return None;
+    }
+
+    let mut definitions: Vec<Node> = Vec::new();
+    let mut scan = idx;
+    while scan < children.len() && children[scan].rule == RuleId::DEFINITION_TERM {
+        let term_idx = scan;
+        let mut probe_b = term_idx + 1;
+        let mut compact = true;
+        while probe_b < children.len() && children[probe_b].role == ElemRole::BlankLine {
+            compact = false;
+            probe_b += 1;
+        }
+        if probe_b >= children.len() || children[probe_b].rule != RuleId::DEFINITION_BODY {
+            break;
+        }
+        let (term_start, mut def_end, term_inlines) =
+            if let Some(mut term_node) = children[term_idx].node.take() {
+                let ts = term_node.start();
+                let te = term_node.end();
+                let ti = match &mut term_node.kind {
+                    Kind::Paragraph { content } => core::mem::take(content),
+                    _ => Vec::new(),
+                };
+                (ts, te, ti)
+            } else {
+                (
+                    children[term_idx].raw_bounds.start,
+                    children[term_idx].raw_bounds.end,
+                    Vec::new(),
+                )
+            };
+        let mut bodies: Vec<Vec<Node>> = Vec::new();
+        while probe_b < children.len() {
+            if children[probe_b].role == ElemRole::BlankLine {
+                let mut after_blanks = probe_b;
+                while after_blanks < children.len()
+                    && children[after_blanks].role == ElemRole::BlankLine
+                {
+                    after_blanks += 1;
+                }
+                if after_blanks < children.len()
+                    && children[after_blanks].rule == RuleId::DEFINITION_BODY
+                {
+                    probe_b = after_blanks;
+                } else {
+                    break;
+                }
+            }
+            if children[probe_b].rule != RuleId::DEFINITION_BODY {
+                break;
+            }
+            let body_blocks = if let Some(mut body_node) = children[probe_b].node.take() {
+                match &mut body_node.kind {
+                    Kind::Definition {
+                        bodies: ref mut b_vec,
+                        ..
+                    } if !b_vec.is_empty() => core::mem::take(&mut b_vec[0]),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(b_end) = children[probe_b].def_body_lead_end {
+                def_end = def_end.max(b_end);
+            }
+            bodies.push(body_blocks);
+            probe_b += 1;
+        }
+        definitions.push(Node::new(
+            Kind::Definition {
+                term: term_inlines,
+                bodies,
+                compact,
+            },
+            Bounds::new(term_start, def_end.max(term_start)),
+        ));
+        scan = probe_b;
+        let mut next_term = scan;
+        while next_term < children.len() && children[next_term].role == ElemRole::BlankLine {
+            next_term += 1;
+        }
+        if next_term < children.len() && children[next_term].rule == RuleId::DEFINITION_TERM {
+            let mut check_body = next_term + 1;
+            while check_body < children.len() && children[check_body].role == ElemRole::BlankLine {
+                check_body += 1;
+            }
+            if check_body < children.len() && children[check_body].rule == RuleId::DEFINITION_BODY {
+                scan = next_term;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if definitions.is_empty() {
+        return None;
+    }
+
+    state.saw_first_non_blank = true;
+    if state.seen_blank_after_open {
+        state.inner_loose = true;
+    }
+    let dl_start = definitions.first().map_or(0, Node::start);
+    let dl_end = definitions.last().map_or(dl_start, Node::end);
+    state.last_untrimmed_end = Some(dl_end);
+    state.out.push(Node::new(
+        Kind::DefinitionList { definitions },
+        Bounds::new(dl_start, dl_end.max(dl_start)),
+    ));
+    state.tail_blank = false;
+    state.last_blank_no_eol = children[scan - 1].tail_blank_end;
+    state.out_had_tail_blank = false;
+    state.can_extend_blank_tail = true;
+    state.out_absorbs_tail_blank = false;
+    state.out_accepts_block_id = false;
+    Some(scan)
+}
+
 fn lower(_view: &LowerView<'_>, _state: ElemState, children: Vec<Node>) -> Kind {
-    // If no `DEFINITION_BODY` followed (e.g. an intermediate container pierced), falls back to `Paragraph`.
     Kind::Paragraph { content: children }
 }

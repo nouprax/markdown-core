@@ -7,7 +7,7 @@ use crate::kernel::probe::{
     ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
 use crate::util::constant::HTML_CDATA_PREFIX;
-use crate::util::parts::scan_html_tag_alone;
+use crate::util::parts::scan_html_tag_alone_cur;
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::HTML_INLINE,
@@ -28,13 +28,8 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
-    semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
-    },
+    inline: Some(InlineHooks::simple(scan, None)),
+    semantic: SemanticHooks::inline(lower),
 };
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
@@ -45,7 +40,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             at: (pos + 1).min(probe.host_bounds.end),
         });
     }
-    let Some(second) = cur.peek_rel(1) else {
+    let mut open_cur = cur;
+    open_cur.step(1);
+    let after_lt = open_cur.pos();
+    probe.note_opened(after_lt);
+
+    let Some(second) = open_cur.peek() else {
         return InlineOutcome::Miss(Miss::Exhausted {
             read_to: probe.host_bounds.end,
         });
@@ -53,10 +53,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
     // 1. Processing instruction `<? ... ?>`
     if second == b'?' {
+        open_cur.step(1);
+        let pi_body_start = open_cur.pos();
         let Some(close_bounds) =
             probe
                 .ahead
-                .find_raw_close(pos + 2, RAW_CLOSE_HTML_PI, probe.host_bounds.end)
+                .find_raw_close(pi_body_start, RAW_CLOSE_HTML_PI, probe.host_bounds.end)
         else {
             return InlineOutcome::Miss(Miss::Exhausted {
                 read_to: probe.host_bounds.end,
@@ -78,28 +80,46 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
     // 2. `<!...` (HTML comment `<!--...-->`, declaration `<!DECL ...>`, or `<![CDATA[...]]>`)
     if second == b'!' {
-        let Some(third) = cur.peek_rel(2) else {
+        open_cur.step(1);
+        let Some(third) = open_cur.peek() else {
             return InlineOutcome::Miss(Miss::Exhausted {
                 read_to: probe.host_bounds.end,
             });
         };
         if third == b'-' {
-            if cur.peek_rel(3) != Some(b'-') {
-                let miss = if cur.left() < 4 {
-                    Miss::Exhausted {
+            open_cur.step(1);
+            let after_first_dash = open_cur.pos();
+            probe.note_opened(after_first_dash);
+            match open_cur.peek() {
+                None => {
+                    return InlineOutcome::Miss(Miss::Exhausted {
                         read_to: probe.host_bounds.end,
-                    }
-                } else {
-                    Miss::Refused { at: pos + 4 }
-                };
-                return InlineOutcome::Miss(miss);
+                    });
+                }
+                Some(b) if b != b'-' => {
+                    return InlineOutcome::Miss(Miss::Refused {
+                        at: (open_cur.pos() + 1).min(probe.host_bounds.end),
+                    });
+                }
+                Some(_) => {}
             }
-            // HTML5 / CommonMark 0.31.2 comment: `<!-->`, `<!--->`, or `<!-- ... -->`!
-            if cur.peek_rel(4) == Some(b'>') {
-                let end = pos + 5;
+            open_cur.step(1);
+            let open_end = open_cur.pos();
+            probe.note_opened(open_end);
+
+            // HTML5 / CommonMark 0.31.2 comment: `<!-->`, `<!--->`, or `<!-- ... -->`.
+            if open_cur.peek() == Some(b'>') {
+                open_cur.step(1);
+                let end = open_cur.pos();
                 probe.emit_delimiter(
-                    Bounds::new(pos, end),
+                    Bounds::new(pos, open_end),
                     MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::HTML_INLINE,
+                );
+                probe.emit_delimiter(
+                    Bounds::new(open_end, end),
+                    MarkRole::Close,
                     MarkState::Paired,
                     RuleId::HTML_INLINE,
                 );
@@ -115,11 +135,18 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     },
                 };
             }
-            if cur.peek_rel(4) == Some(b'-') && cur.peek_rel(5) == Some(b'>') {
-                let end = pos + 6;
+            if open_cur.peek() == Some(b'-') && open_cur.peek_rel(1) == Some(b'>') {
+                open_cur.step(2);
+                let end = open_cur.pos();
                 probe.emit_delimiter(
-                    Bounds::new(pos, end),
+                    Bounds::new(pos, open_end),
                     MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::HTML_INLINE,
+                );
+                probe.emit_delimiter(
+                    Bounds::new(open_end, end),
+                    MarkRole::Close,
                     MarkState::Paired,
                     RuleId::HTML_INLINE,
                 );
@@ -135,7 +162,6 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     },
                 };
             }
-            let open_end = pos + 4;
             let Some(close_bounds) =
                 probe
                     .ahead
@@ -174,7 +200,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         }
 
         if third.is_ascii_alphabetic() {
-            cur.step(3);
+            open_cur.step(1);
+            cur = open_cur;
             while cur.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
                 cur.step(1);
             }
@@ -209,7 +236,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         }
 
         if third == b'[' {
-            cur.step(3);
+            open_cur.step(1);
+            cur = open_cur;
             for &expected in &HTML_CDATA_PREFIX {
                 match cur.peek() {
                     None => {
@@ -249,12 +277,12 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         }
 
         return InlineOutcome::Miss(Miss::Refused {
-            at: (pos + 3).min(probe.host_bounds.end),
+            at: (open_cur.pos() + 1).min(probe.host_bounds.end),
         });
     }
 
     // 3. Open or close tag (`<tag ...>` / `</tag>`)
-    match scan_html_tag_alone(cur.store(), pos, probe.host_bounds.end) {
+    match scan_html_tag_alone_cur(&cur, pos, probe.host_bounds.end) {
         Ok(end) => {
             probe.emit_content(Bounds::new(pos, end), false);
             InlineOutcome::Atom {
@@ -276,27 +304,13 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 }
 
-fn normalize_html_multiline(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut first = true;
-    for part in raw.split('\n') {
-        let clean = part.strip_suffix('\r').unwrap_or(part);
-        if first {
-            out.push_str(clean);
-            first = false;
-        } else {
-            out.push('\n');
-            out.push_str(clean.trim_start_matches([' ', '\t']));
-        }
-    }
-    out
-}
-
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     if state.flag == 1 && view.has_feature(Feature::Comments) {
-        let inner = normalize_html_multiline(&view.content_str());
-        return Kind::Comment { literal: inner };
+        return Kind::Comment {
+            literal: view.raw_inline_literal(false, true, false),
+        };
     }
-    let full = normalize_html_multiline(&view.raw_str());
-    Kind::Html { literal: full }
+    Kind::Html {
+        literal: view.raw_inline_literal(false, false, false),
+    }
 }

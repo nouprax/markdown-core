@@ -6,6 +6,7 @@ pub mod constant;
 pub mod edit_map;
 pub mod infer;
 pub mod line;
+#[cfg(any(test, feature = "kernel-harness"))]
 pub mod parts;
 pub mod properties;
 pub mod row;

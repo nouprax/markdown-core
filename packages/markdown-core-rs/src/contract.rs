@@ -5,10 +5,13 @@
 //! Pure data definitions at the bottom of the tier hierarchy alongside [`crate::ast`]:
 //! this module reaches no higher tier.
 
-use crate::ast::{Attributes, Bounds};
+#[cfg(any(test, feature = "kernel-harness"))]
+use crate::ast::Attributes;
+use crate::ast::Bounds;
 pub use crate::features::{Base, Feature};
 
 /// Sentinel `u32` slot or mate index indicating absence (`u32::MAX`).
+#[cfg(any(test, feature = "kernel-harness"))]
 pub const NONE_LINK: u32 = u32::MAX;
 
 /// Stable fingerprint of a compiled dialect profile.
@@ -88,6 +91,7 @@ impl RuleId {
     pub const SPAN_PAIR: Self = Self(107);
     pub const EMAIL_AUTOLINK: Self = Self(108);
     pub const SPECIMEN_DEF: Self = Self(109);
+    pub const DIRECTIVE_LABEL: Self = Self(110);
 }
 
 /// Execution phase in which a rule participates.
@@ -180,6 +184,7 @@ pub enum MarkRole {
 }
 
 impl MarkRole {
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Open),
@@ -206,6 +211,7 @@ pub enum MarkState {
 }
 
 impl MarkState {
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Paired),
@@ -220,6 +226,7 @@ impl MarkState {
 /// Exact 16-byte opaque state carried for an open container or block/inline construct.
 ///
 /// Interpreted exclusively by the owning `ElementSpec` callbacks (`rule`).
+#[cfg(any(test, feature = "kernel-harness"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct ElemState {
@@ -230,16 +237,20 @@ pub struct ElemState {
     pub aux: u32,
 }
 
+#[cfg(any(test, feature = "kernel-harness"))]
 const _: () = assert!(core::mem::size_of::<ElemState>() == 16);
 
 /// Flag bit on `RecTag::EXIT`: `Exit` carries a cross-piece `FoldPrior` state in `TapeAux::states[link]`.
+#[cfg(any(test, feature = "kernel-harness"))]
 pub const EXIT_FOLDED: u8 = 1;
 
 /// Packed `u8` tag inside [`TapeRec`].
+#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct RecTag(pub u8);
 
+#[cfg(any(test, feature = "kernel-harness"))]
 impl RecTag {
     pub const ENTER: Self = Self(0);
     pub const EXIT: Self = Self(1);
@@ -273,6 +284,7 @@ impl RecTag {
 }
 
 /// Exact 16-byte relative syntax record: the sole syntax IR stored on a piece.
+#[cfg(any(test, feature = "kernel-harness"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TapeRec {
@@ -284,9 +296,11 @@ pub struct TapeRec {
     pub rule_or_depth: u16,
 }
 
+#[cfg(any(test, feature = "kernel-harness"))]
 const _: () = assert!(core::mem::size_of::<TapeRec>() == 16);
 
 /// Per-piece immutable side table referenced by [`TapeRec::link`] and [`ElemState::aux`].
+#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TapeAux {
     pub states: Box<[ElemState]>,
@@ -296,6 +310,7 @@ pub struct TapeAux {
 }
 
 /// Uniform failure classification for `MarkState` (`Unclosed` vs `Literal`) and `BarrenCache`.
+#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Miss {
     /// Input reached piece/host/document border while construct remained completable.
@@ -312,6 +327,7 @@ pub enum DefKey {
 }
 
 /// Definition contributed by a block owner.
+#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefRecord {
     pub local_ord: u32,

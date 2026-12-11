@@ -3,9 +3,13 @@
 //! across all `4,199` shared fixtures, `676` upstream `CommonMark`/GFM examples,
 //! `CommonMark` profile mode, and dedicated scheduler invariants.
 
-use markdown_core::element::{commonmark_phase_table, core_phase_table};
-use markdown_core::kernel::walk::parse_with_kernel;
-use markdown_core::session::{Base, DialectProfile, ProfileChoice, Session};
+use markdown_core::ast::Bounds;
+use markdown_core::element::{commonmark_phase_table, compile_phase_table, core_phase_table};
+use markdown_core::kernel::table::{features_to_mask, PhaseTable};
+use markdown_core::kernel::walk::{parse_with_kernel, WalkOutput};
+use markdown_core::session::{
+    Base, Class, DialectProfile, Feature, MarkRole, MarkState, ProfileChoice, Session, Snapshot,
+};
 use std::{env, fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -105,6 +109,109 @@ fn load_upstream(text: &str) -> Vec<Case> {
     list
 }
 
+fn session_delims(snapshot: &Snapshot) -> Vec<(Bounds, MarkRole, MarkState)> {
+    let mut out = Vec::new();
+    for tile in 0..snapshot.tile_count() {
+        for tok in snapshot.tile_tokens(tile).expect("expected tile tokens") {
+            if let Class::Delimiter(mark) = tok.class {
+                out.push((tok.bounds, mark.role, mark.state));
+            }
+        }
+    }
+    out
+}
+
+fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
+    out.tokens
+        .iter()
+        .map(|tok| (tok.bounds, tok.role, tok.state))
+        .collect()
+}
+
+fn multi_tile_prose_spans(root: &markdown_core::ast::Node, snapshot: &Snapshot) -> Vec<Bounds> {
+    if snapshot.tile_count() <= 1 {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind,
+            markdown_core::ast::Kind::Paragraph { .. } | markdown_core::ast::Kind::Heading { .. }
+        ) {
+            if node.span.start < node.span.end {
+                let first = snapshot.tile_at_byte(node.span.start);
+                let last = snapshot.tile_at_byte(node.span.end - 1);
+                if first != last {
+                    spans.push(node.span);
+                }
+            }
+        } else {
+            for child in node.owned().into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    spans.sort_by_key(|b| b.start);
+    spans
+}
+
+fn in_any_span(bounds: Bounds, spans: &[Bounds]) -> bool {
+    let idx = spans.partition_point(|s| s.end <= bounds.start);
+    spans
+        .get(idx)
+        .is_some_and(|s| s.start <= bounds.start && bounds.end <= s.end)
+}
+
+/// Checks delimiter token equivalence against `Session::open`.
+///
+/// Legacy `Session` splits multi-line paragraphs into per-line tiles (`Scan::Prose`) and
+/// leaves line-end `Unclosed` markers un-refuted when no closing byte appears on subsequent
+/// lines of the paragraph, whereas `parse_with_kernel` is whole-host and piece-seam invariant.
+/// Every `Paired` and `Unmatched` token must match 100% everywhere, and any `Unclosed` /
+/// `Unresolved` difference must lie strictly inside a multi-tile prose span.
+fn delims_match_session(
+    root: &markdown_core::ast::Node,
+    snapshot: &Snapshot,
+    k_toks: &[(Bounds, MarkRole, MarkState)],
+    s_toks: &[(Bounds, MarkRole, MarkState)],
+) -> bool {
+    if k_toks == s_toks {
+        return true;
+    }
+    let prose_spans = multi_tile_prose_spans(root, snapshot);
+    if prose_spans.is_empty() {
+        return false;
+    }
+    let paired_or_unmatched =
+        |toks: &[(Bounds, MarkRole, MarkState)]| -> Vec<(Bounds, MarkRole, MarkState)> {
+            toks.iter()
+                .copied()
+                .filter(|&(_, _, st)| matches!(st, MarkState::Paired | MarkState::Unmatched))
+                .collect()
+        };
+    if paired_or_unmatched(k_toks) != paired_or_unmatched(s_toks) {
+        return false;
+    }
+    for tok in k_toks {
+        if !s_toks.contains(tok) && !in_any_span(tok.0, &prose_spans) {
+            return false;
+        }
+    }
+    for tok in s_toks {
+        if !k_toks.contains(tok) && !in_any_span(tok.0, &prose_spans) {
+            return false;
+        }
+    }
+    true
+}
+
+fn phase_table_of(profile: &DialectProfile) -> PhaseTable {
+    let active: Vec<Feature> = profile.features().iter().collect();
+    let mask = features_to_mask(&active);
+    compile_phase_table(mask, &[], &[]).expect("profile PhaseTable must compile")
+}
+
 #[test]
 fn fixtures_match_core_phase_table() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/fixtures");
@@ -118,6 +225,7 @@ fn fixtures_match_core_phase_table() {
         .and_then(|value| value.parse::<usize>().ok());
 
     let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let mut names: Vec<String> = fs::read_dir(&directory)
         .expect("expected fixtures directory")
         .filter_map(|entry| {
@@ -129,6 +237,7 @@ fn fixtures_match_core_phase_table() {
 
     let mut total = 0usize;
     let mut passed = 0usize;
+    let mut tok_passed = 0usize;
     let mut shown = 0usize;
     let mut report = String::new();
 
@@ -148,14 +257,31 @@ fn fixtures_match_core_phase_table() {
             file_total += 1;
             let out = parse_with_kernel(&case.markdown, &table);
             let actual = markdown_core::dump::dump(&out.root, &case.markdown);
-            if actual == case.expected {
+            let session =
+                Session::open(&case.markdown, core_profile.clone()).expect("core session");
+            let snap = session.snapshot();
+            let k_toks = kernel_delims(&out);
+            let s_toks = session_delims(&snap);
+            let ast_ok = actual == case.expected;
+            let tok_ok = delims_match_session(&out.root, &snap, &k_toks, &s_toks);
+            if tok_ok {
+                tok_passed += 1;
+            }
+            if ast_ok && tok_ok {
                 file_passed += 1;
             } else if shown < show {
                 shown += 1;
-                println!(
-                    "--- {} example {} (line {})\n{:?}\n--- expected\n{}--- actual\n{}",
-                    name, case.number, case.line, case.markdown, case.expected, actual
-                );
+                if !ast_ok {
+                    println!(
+                        "--- {} example {} (line {}) AST\n{:?}\n--- expected\n{}--- actual\n{}",
+                        name, case.number, case.line, case.markdown, case.expected, actual
+                    );
+                } else {
+                    println!(
+                        "--- {} example {} (line {}) TOKENS\n{:?}\n--- session\n{:?}\n--- kernel\n{:?}",
+                        name, case.number, case.line, case.markdown, s_toks, k_toks
+                    );
+                }
             }
         }
         if file_passed != file_total {
@@ -167,10 +293,12 @@ fn fixtures_match_core_phase_table() {
         passed += file_passed;
     }
 
-    println!("{report}{passed}/{total} fixture examples match parse_with_kernel");
+    println!(
+        "{report}{passed}/{total} fixture examples match AST and delimiter tokens ({tok_passed}/{total} tokens)"
+    );
     assert_eq!(
         passed, total,
-        "every shared fixture must match parse_with_kernel"
+        "every shared fixture must match parse_with_kernel AST and Session delimiter tokens"
     );
 }
 
@@ -373,37 +501,69 @@ fn scheduler_invariants_hold() {
         "~[@a;@b]~",
         "a^[@a; @b]^",
         "a^[@a;@b]^",
+        // 18. Differential fuzzer minimal regressions (HTML barren prefix, def-body tail blank,
+        //     fused sublist tight boundary, container-split tab virtual spaces, citation email/trim,
+        //     callout tab indent, empty task list blank tail, and single-attrs inline directive)
+        "<!-@x",
+        "%\n: 1. \\\n\n",
+        "1. -\n\n   -",
+        "- ```\n\t",
+        "1. <!--\n\t",
+        "[@1\\a@.d]",
+        "@x[a@.b]",
+        ">[!E]",
+        ">\t[!E]",
+        "* [x] \n\n",
+        "[>  \n@x]",
+        ":r{}{",
+        "\\ \n:",
+        "$ \r:",
+        "@x  \n[]",
+        "1) 1.\n\t",
+        "1) 1.\n\t  ",
     ];
 
+    let core_profile = DialectProfile::core();
     for source in cases {
         let expected_doc = markdown_core::parse(source);
         let expected = markdown_core::dump::dump(&expected_doc, source);
+        let session = Session::open(source, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), source);
+        assert_eq!(
+            session_dump, expected,
+            "Session::open vs markdown_core::parse mismatch on: {source:?}"
+        );
         let out = parse_with_kernel(source, &table);
         let actual = markdown_core::dump::dump(&out.root, source);
         assert_eq!(actual, expected, "mismatch on invariant source: {source:?}");
+        assert_eq!(
+            kernel_delims(&out),
+            session_delims(&snap),
+            "delimiter token mismatch on invariant source: {source:?}"
+        );
     }
 
-    // With `Footnotes` disabled (`CommonMark` profile), `![^a](u)` forms an `Embed` (`Image`).
+    // With `Footnotes` and `Comments` disabled (`CommonMark` profile), `![` followed by `^` is
+    // rejected as an image opener (`construct/label_start_image.rs:104`), single-line `<!-->`
+    // keeps paired comment sequences, and multi-line `<!--\n-->` suppresses lone-tile sequences.
     let cm_table = commonmark_phase_table();
-    let cm_out = parse_with_kernel("![^a](u)", &cm_table);
-    let markdown_core::ast::Kind::Document {
-        content: ref cm_blocks,
-        ..
-    } = cm_out.root.kind
-    else {
-        panic!("expected Document");
-    };
-    let markdown_core::ast::Kind::Paragraph {
-        content: ref cm_inlines,
-    } = cm_blocks[0].kind
-    else {
-        panic!("expected Paragraph");
-    };
-    assert_eq!(cm_inlines.len(), 1);
-    assert!(matches!(
-        cm_inlines[0].kind,
-        markdown_core::ast::Kind::Embed { .. }
-    ));
+    let cm_profile = DialectProfile::commonmark();
+    for cm_src in ["![^a](u)", "![^", "<!-->", "<!--\n-->"] {
+        let cm_sess = Session::open(cm_src, cm_profile.clone()).expect("cm session");
+        let cm_snap = cm_sess.snapshot();
+        let cm_out = parse_with_kernel(cm_src, &cm_table);
+        assert_eq!(
+            markdown_core::dump::dump(&cm_out.root, cm_src),
+            markdown_core::dump::dump(&cm_snap.materialize_ast(), cm_src),
+            "CommonMark AST mismatch on {cm_src:?}"
+        );
+        assert_eq!(
+            kernel_delims(&cm_out),
+            session_delims(&cm_snap),
+            "CommonMark delimiter token mismatch on {cm_src:?}"
+        );
+    }
 
     // CommonMark §5.3: a blank line between items of a nested sublist makes
     // only the nested sublist loose; the outer list item directly contains
@@ -437,5 +597,251 @@ fn scheduler_invariants_hold() {
             panic!("expected inner List for {source:?}");
         };
         assert!(!inner_tight, "inner list must be loose for {source:?}");
+    }
+}
+
+struct ProfileCase {
+    line: usize,
+    words: String,
+    markdown: String,
+    expected: String,
+}
+
+fn load_profile_cases(text: &str) -> Vec<ProfileCase> {
+    let mut examples = Vec::new();
+    let mut state = 0;
+    let mut start = 0;
+    let mut words = String::new();
+    let mut markdown = String::new();
+    let mut expected = String::new();
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = raw.trim_end_matches(['\r', ' ', '\t']);
+        if state == 0
+            && line.len() >= 40
+            && line.starts_with(FENCE)
+            && line[32..].starts_with(" example")
+        {
+            state = 1;
+            start = index + 1;
+            words = line[40..].trim().to_string();
+        } else if line == FENCE && state != 0 {
+            examples.push(ProfileCase {
+                line: start,
+                words: core::mem::take(&mut words),
+                markdown: markdown.replace('\u{2192}', "\t"),
+                expected: expected.replace('\u{2192}', "\t"),
+            });
+            markdown.clear();
+            expected.clear();
+            state = 0;
+        } else if state == 1 && line == "." {
+            state = 2;
+        } else if state == 1 {
+            markdown.push_str(raw);
+            markdown.push('\n');
+        } else if state == 2 {
+            expected.push_str(raw);
+            expected.push('\n');
+        }
+    }
+    examples
+}
+
+fn chosen_profile(words: &str) -> DialectProfile {
+    let mut parts = words.split(' ');
+    let mut choice = ProfileChoice::of(match parts.next().expect("base") {
+        "core" => Base::Core,
+        "commonmark" => Base::CommonMark,
+        other => panic!("unexpected profile base {other}"),
+    });
+    for part in parts {
+        let name = &part[1..];
+        let feature = Feature::ALL
+            .into_iter()
+            .find(|feat| format!("{feat:?}") == name)
+            .unwrap_or_else(|| panic!("unknown feature {name}"));
+        match part.as_bytes()[0] {
+            b'+' => choice.enable.insert(feature),
+            b'-' => choice.disable.insert(feature),
+            other => panic!("unexpected modifier {other}"),
+        };
+    }
+    DialectProfile::from_choice(&choice).expect("valid profile choice")
+}
+
+fn kebab_name(name: &str) -> String {
+    let mut out = String::new();
+    for (index, letter) in name.chars().enumerate() {
+        if letter.is_ascii_uppercase() && index > 0 {
+            out.push('-');
+        }
+        out.push(letter.to_ascii_lowercase());
+    }
+    out
+}
+
+fn without_feature(feature: Feature) -> DialectProfile {
+    let mut choice = ProfileChoice::of(Base::Core);
+    for one in Feature::ALL {
+        if one == feature || one.requires().contains(&feature) {
+            choice.disable.insert(one);
+        }
+    }
+    DialectProfile::from_choice(&choice).expect("valid without profile")
+}
+
+#[test]
+fn profile_suites_and_feature_switches_match_session_ast_and_tokens() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/profiles");
+    let mut all_inputs: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+
+    for feature in Feature::ALL {
+        let file_name = format!("{}.txt", kebab_name(&format!("{feature:?}")));
+        let path = directory.join(&file_name);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing profile {file_name}"));
+        let examples = load_profile_cases(&text);
+        for (idx, example) in examples.iter().enumerate() {
+            if idx % 4 == 0 {
+                all_inputs.push(example.markdown.clone());
+            }
+            let profile = chosen_profile(&example.words);
+            let table = phase_table_of(&profile);
+            let session =
+                Session::open(&example.markdown, profile).expect("profile session must open");
+            let snap = session.snapshot();
+            let session_dump =
+                markdown_core::dump::dump(&snap.materialize_ast(), &example.markdown);
+            let out = parse_with_kernel(&example.markdown, &table);
+            let actual_dump = markdown_core::dump::dump(&out.root, &example.markdown);
+            assert_eq!(
+                actual_dump, example.expected,
+                "{file_name}:{} ({}) AST vs profile spec",
+                example.line, example.words
+            );
+            assert_eq!(
+                actual_dump, session_dump,
+                "{file_name}:{} ({}) AST vs Session::open",
+                example.line, example.words
+            );
+            assert_eq!(
+                kernel_delims(&out),
+                session_delims(&snap),
+                "{file_name}:{} ({}) delimiter tokens vs Session::open\nmarkdown: {:?}",
+                example.line,
+                example.words,
+                example.markdown
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 4 * Feature::ALL.len());
+
+    // Cross-product: disable each feature in turn across all distinct profile inputs.
+    for feature in Feature::ALL {
+        let less_profile = without_feature(feature);
+        let less_table = phase_table_of(&less_profile);
+        for markdown in &all_inputs {
+            let session =
+                Session::open(markdown, less_profile.clone()).expect("without_feature session");
+            let snap = session.snapshot();
+            let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), markdown);
+            let out = parse_with_kernel(markdown, &less_table);
+            let actual_dump = markdown_core::dump::dump(&out.root, markdown);
+            assert_eq!(
+                actual_dump, session_dump,
+                "without({feature:?}) AST mismatch on {markdown:?}"
+            );
+            assert!(
+                delims_match_session(
+                    &out.root,
+                    &snap,
+                    &kernel_delims(&out),
+                    &session_delims(&snap)
+                ),
+                "without({feature:?}) delimiter token mismatch on {markdown:?}"
+            );
+        }
+    }
+}
+
+fn parse_quoted_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(inner) = chars.next() {
+            match inner {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => word.push('\n'),
+                    Some(other) => word.push(other),
+                    None => {}
+                },
+                other => word.push(other),
+            }
+        }
+        out.push(word);
+    }
+    out
+}
+
+#[test]
+fn mark_states_table_matches_kernel() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/editor/mark-states.json");
+    let text = fs::read_to_string(&path).expect("expected specs/editor/mark-states.json");
+    let words = parse_quoted_words(&text);
+    let mut scripts: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < words.len() {
+        match words[idx].as_str() {
+            "script" => {
+                scripts.push((words[idx + 1].clone(), Vec::new()));
+                idx += 2;
+            }
+            "prefixes" => idx += 1,
+            _ => {
+                let last = scripts.last_mut().expect("expected script entry");
+                last.1.push((words[idx].clone(), words[idx + 1].clone()));
+                idx += 2;
+            }
+        }
+    }
+    assert!(scripts.len() >= 29);
+
+    let table = core_phase_table();
+    for (script, prefixes) in &scripts {
+        for (prefix, expected) in prefixes {
+            let out = parse_with_kernel(prefix, &table);
+            let mut actual = vec![b'.'; prefix.len()];
+            for tok in &out.tokens {
+                let ch = match tok.state {
+                    MarkState::Paired => b'P',
+                    MarkState::Unclosed => b'U',
+                    MarkState::Unmatched => b'M',
+                    MarkState::Unresolved => b'R',
+                };
+                for slot in &mut actual[tok.bounds.start..tok.bounds.end] {
+                    *slot = ch;
+                }
+            }
+            let expected_delims: Vec<u8> = expected
+                .bytes()
+                .map(|b| match b {
+                    b'P' | b'U' | b'M' | b'R' => b,
+                    _ => b'.',
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected_delims,
+                "mark-states mismatch in script {script:?} at prefix {prefix:?}:\n  expected: {expected}\n  kernel:   {}",
+                String::from_utf8_lossy(&actual)
+            );
+        }
     }
 }

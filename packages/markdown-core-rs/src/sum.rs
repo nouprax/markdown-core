@@ -569,6 +569,7 @@ impl<T: TreeItem> SumTree<T> {
     }
 
     /// Count of tiers above the items' nodes (`0` for at most one node).
+    #[cfg(any(test, feature = "kernel-harness"))]
     #[must_use]
     pub fn tier_count(&self) -> usize {
         self.root
@@ -746,6 +747,7 @@ impl<T: TreeItem> SumTree<T> {
     }
 
     /// The tree of the items in `from..to`.
+    #[cfg(any(test, feature = "kernel-harness"))]
     #[must_use]
     pub fn slice_range(&self, from: usize, to: usize) -> Self {
         if from >= to {

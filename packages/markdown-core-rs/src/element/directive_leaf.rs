@@ -1,12 +1,12 @@
 //! Isolated `L3` leaf directive (`::name[label]{attrs}`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, DraftEvent, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, ElementSpec, FlowKind,
+    InlineNodeAction, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
@@ -28,14 +28,12 @@ pub const SPEC: ElementSpec = ElementSpec {
         RuleId::PARAGRAPH,
     ],
     after: &[],
-    requires: &[],
-    block: Some(BlockHooks { open, cont: None }),
+    requires: &[RuleId::DIRECTIVE_LABEL],
+    block: Some(BlockHooks::simple(open, None)),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_block),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -75,7 +73,10 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     let mut parsed_attrs = None;
-    if probe.has_feature(Feature::Attributes) && probe.store.byte_at(pos) == Some(b'{') {
+    if probe.has_feature(Feature::Attributes)
+        && probe.has_rule(RuleId::ATTRIBUTES_INLINE)
+        && probe.store.byte_at(pos) == Some(b'{')
+    {
         match scan_attributes(probe.store, pos, line_no_eol, true) {
             Ok(pa) => {
                 let ab = Bounds::new(pos, pa.end_pos);
@@ -115,8 +116,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         probe.emit_enter(
             outer.start,
             ElemState {
-                rule: RuleId::DIRECTIVE_LEAF,
-                flag: 2,
+                rule: RuleId::DIRECTIVE_LABEL,
+                flag: 0,
                 word_a: 0,
                 word_b: 0,
                 aux: NONE_LINK,
@@ -126,7 +127,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             Bounds::new(outer.start, inner.start),
             MarkRole::Open,
             MarkState::Paired,
-            RuleId::DIRECTIVE_LEAF,
+            RuleId::DIRECTIVE_LABEL,
         );
         if inner.start < inner.end {
             probe.emit_host(inner, 1, false);
@@ -135,32 +136,15 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             Bounds::new(inner.end, outer.end),
             MarkRole::Close,
             MarkState::Paired,
-            RuleId::DIRECTIVE_LEAF,
+            RuleId::DIRECTIVE_LABEL,
         );
-        probe.emit_exit(outer.end, RuleId::DIRECTIVE_LEAF);
+        probe.emit_exit(outer.end, RuleId::DIRECTIVE_LABEL);
     }
 
     if let Some((ab, pa)) = parsed_attrs {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.emit_enter(
-            ab.start,
-            ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        );
-        probe.sink.events.push(DraftEvent::Leaf {
-            bounds: ab,
-            tag: RecTag::CONTENT,
-            flag: u8::from(anc_slot != NONE_LINK),
-            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-            text_slot: anc_slot,
-        });
-        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
+        probe
+            .sink
+            .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 1, ab, pa);
     }
 
     ProbeOutcome::Claim {
@@ -177,10 +161,40 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 }
 
-fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
-    if state.flag == 2 {
-        return Kind::DirectiveLabel { content: children };
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let name = view.aux_text(state.aux).unwrap_or("").to_string();
+    let mut label = None;
+    for mut c in children {
+        if c.rule == RuleId::DIRECTIVE_LABEL {
+            if let Some(n) = c.node.take() {
+                label = Some(Box::new(n));
+                break;
+            }
+            if let Some(InlineNodeAction::Node(n)) = c.inline_action.take() {
+                label = Some(Box::new(n));
+                break;
+            }
+        }
     }
+    let mut node = Node::new(
+        Kind::DirectiveBlock {
+            name,
+            label,
+            content: Vec::new(),
+        },
+        view.leaf_span(view.lead_start, view.raw_bounds.end),
+    );
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    BuiltChild::block_node(RuleId::DIRECTIVE_LEAF, state, view.raw_bounds, node)
+}
+
+fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
     let name = view.aux_text(state.aux).unwrap_or("").to_string();
     let label = if children
         .first()

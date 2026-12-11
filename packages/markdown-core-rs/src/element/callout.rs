@@ -1,17 +1,13 @@
 //! Isolated `L3` callout header (`> [!NOTE]+ Title {attrs}`) element.
 
-use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{
-    ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
-};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, DraftEvent, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    BlockHooks, BlockProbe, BlockSidecar, BuiltChild, ByteMask, ElemRole, ElementSpec, FlowKind,
+    LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
-use crate::util::parts::{
-    peel_line_tail_attributes, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs,
-};
+use crate::util::parts::{skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::CALLOUT_HEADER,
@@ -35,13 +31,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[RuleId::BLOCK_QUOTE],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks::simple(open, None)),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        role: ElemRole::BlockSidecar,
+        lower_block: Some(lower_block),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -52,7 +47,6 @@ const fn is_variant_byte(byte: u8) -> bool {
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let from = probe.cursor.pos();
     if !probe.pierced
-        || probe.virt_spaces != 0
         || probe
             .containers
             .last()
@@ -65,7 +59,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
 
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     let mut pos = from;
-    let mut spaces = 0usize;
+    let mut spaces = usize::from(probe.virt_spaces);
     while pos < line_no_eol && spaces < TAB_SIZE && probe.store.byte_at(pos) == Some(b' ') {
         spaces += 1;
         pos += 1;
@@ -91,7 +85,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             at: (var_end + 1).min(probe.line_bounds.end),
         });
     }
-    pos = var_end + 1;
+    let close_ket_end = var_end + 1;
+    pos = close_ket_end;
 
     let mut fold_code = 0u16;
     if let Some(fold @ (b'+' | b'-')) = probe.store.byte_at(pos) {
@@ -130,57 +125,31 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         RuleId::CALLOUT_HEADER.0,
     );
     probe.emit_delimiter(
-        Bounds::new(var_end, marker_end),
+        Bounds::new(var_end, close_ket_end),
         MarkRole::Close,
         MarkState::Paired,
         RuleId::CALLOUT_HEADER,
     );
+    if close_ket_end < marker_end {
+        probe.emit_delimiter(
+            Bounds::new(close_ket_end, marker_end),
+            MarkRole::Open,
+            MarkState::Paired,
+            RuleId::CALLOUT_HEADER,
+        );
+    }
 
     let title_start = skip_spaces_tabs(probe.store, marker_end, line_no_eol);
-    let mut has_title = false;
-    let mut peeled = None;
-    let title_end = if probe.has_feature(Feature::Attributes) {
-        if let Some((text_end, brace_pos, parsed)) =
-            peel_line_tail_attributes(probe.store, title_start, line_no_eol)
-        {
-            if probe.inline_crosses_cut(Bounds::new(title_start, parsed.end_pos), brace_pos) {
-                trim_end_spaces_tabs(probe.store, title_start, line_no_eol)
-            } else {
-                peeled = Some((Bounds::new(brace_pos, parsed.end_pos), parsed));
-                text_end
-            }
-        } else {
-            trim_end_spaces_tabs(probe.store, title_start, line_no_eol)
-        }
-    } else {
-        trim_end_spaces_tabs(probe.store, title_start, line_no_eol)
-    };
+    let peeled = probe.peel_tail_inline_attrs(title_start, line_no_eol, true);
+    let host_end = peeled.as_ref().map_or(line_no_eol, |(te, _)| *te);
+    let trimmed_end = trim_end_spaces_tabs(probe.store, title_start, host_end);
 
-    if title_start < title_end {
-        has_title = true;
-        probe.emit_host(Bounds::new(title_start, title_end), 0, false);
+    let has_title = title_start < trimmed_end;
+    if has_title {
+        probe.emit_host(Bounds::new(title_start, host_end), 0, false);
     }
-    if let Some((ab, pa)) = peeled {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.emit_enter(
-            ab.start,
-            ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        );
-        probe.sink.events.push(DraftEvent::Leaf {
-            bounds: ab,
-            tag: RecTag::CONTENT,
-            flag: u8::from(anc_slot != NONE_LINK),
-            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-            text_slot: anc_slot,
-        });
-        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
+    if let Some((_, attr_sink)) = peeled {
+        probe.emit_claim_sink(attr_sink, false);
     }
 
     ProbeOutcome::Claim {
@@ -193,8 +162,49 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             word_b: 0,
             aux: var_slot,
         },
-        flow: FlowKind::OneLine,
+        flow: FlowKind::ContainerHeader,
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let has_title = (state.flag & 4) != 0;
+    let title_nodes = if has_title {
+        let title_leaves: Vec<_> = view
+            .leaves
+            .iter()
+            .filter(|l| !(l.tag == RecTag::LITERAL && l.rule_or_depth == RuleId::CALLOUT_HEADER.0))
+            .cloned()
+            .collect();
+        view.assemble_inlines_from(&title_leaves, children, true)
+    } else {
+        Vec::new()
+    };
+    let variant = view.aux_text(state.aux).map(str::to_string);
+    let collapsed = match state.flag & 0x3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    };
+    let title = (!title_nodes.is_empty()).then_some(title_nodes);
+    BuiltChild::sidecar(
+        RuleId::CALLOUT_HEADER,
+        ElemRole::BlockSidecar,
+        state,
+        view.raw_bounds,
+        BlockSidecar::ContainerHeader {
+            variant,
+            collapsed,
+            title,
+            anchor: block_anc,
+            attrs: block_attrs,
+        },
+    )
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {

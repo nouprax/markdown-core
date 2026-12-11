@@ -1,9 +1,10 @@
-//! Isolated `L3` hard break escape (`\` + line ending) element.
+//! Isolated `L3` hard line break (`\` + line ending and `  ` + line ending) elements.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks, InlineNodeAction, InlineOutcome,
+    InlineProbe, LowerView, SemanticHooks,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -30,14 +31,57 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        is_word_break: true,
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_escape_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: None,
     },
 };
+
+pub const SPACE_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::HARD_BREAK_SPACE,
+    name: "hard_break_space",
+    phase: Phase::InlineLexical,
+    feature: None,
+    starts: ByteMask::NONE,
+    before: &[],
+    after: &[],
+    requires: &[],
+    block: None,
+    inline: Some(InlineHooks {
+        is_tail_space_break: true,
+        ..InlineHooks::simple(scan_space_stub, None)
+    }),
+    semantic: SemanticHooks {
+        role: ElemRole::Inline,
+        lower,
+        lower_block: None,
+        lower_inline: Some(lower_space_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
+        slots: &[],
+        spell: None,
+        command: None,
+    },
+};
+
+fn scan_space_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    InlineOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let cur = probe.cursor;
@@ -66,13 +110,22 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     };
 
+    let slash_end = (pos + 1).min(probe.host_bounds.end);
     let end = (pos + len).min(probe.host_bounds.end);
     probe.emit_delimiter(
-        Bounds::new(pos, end),
+        Bounds::new(pos, slash_end),
         MarkRole::Open,
         MarkState::Paired,
         RuleId::HARD_BREAK_ESCAPE,
     );
+    if slash_end < end {
+        probe.sink.push_leaf(
+            Bounds::new(slash_end, end),
+            crate::contract::RecTag::SPACE,
+            1,
+            RuleId::HARD_BREAK_ESCAPE.0,
+        );
+    }
     InlineOutcome::Atom {
         next_pos: end,
         read_to: end,
@@ -84,6 +137,26 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             aux: NONE_LINK,
         },
     }
+}
+
+fn lower_escape_inline(
+    _view: &LowerView<'_>,
+    _state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> InlineNodeAction {
+    InlineNodeAction::EscapeHardBreak(Kind::LineBreak)
+}
+
+fn lower_space_inline(
+    _view: &LowerView<'_>,
+    _state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> InlineNodeAction {
+    InlineNodeAction::SpaceHardBreak(Kind::LineBreak)
 }
 
 fn lower(_view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {

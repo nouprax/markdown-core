@@ -1,15 +1,16 @@
 //! Isolated `L3` bullet and ordered list item (`*`, `-`, `+`, `1.`, `1)`) container element.
 
-use crate::ast::{Kind, Node, Status};
-use crate::contract::{ElemState, Feature, Miss, Phase, RuleId};
+use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Kind, Node, Status};
+use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, CommandHooks, ContOutcome, ElementSpec, FlowKind, LowerView,
-    ProbeOutcome, SemanticHooks,
+    BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild, ByteMask,
+    CommandHooks, ContOutcome, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    SemanticHooks,
 };
+use crate::text::TextStore;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    consume_indent_cols, is_blank_range, is_thematic_break_line, scan_indent_at,
-    scan_task_check_prefix, strip_line_end, LinePos,
+    consume_indent_cols, is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -25,16 +26,13 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
-    }),
+    block: Some(BlockHooks::simple(open, Some(cont))),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
+        lower_block: Some(lower_block),
+        group_blocks: Some(group_blocks),
         command: Some(CommandHooks::PREFIX_ATOM),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -58,6 +56,32 @@ pub const fn decode_status(flag: u16) -> Option<Status> {
     }
 }
 
+fn scan_task_check_prefix(
+    store: &TextStore,
+    pos: usize,
+    line_no_eol: usize,
+) -> Option<(Status, usize)> {
+    if pos + 3 > line_no_eol
+        || store.byte_at(pos) != Some(b'[')
+        || store.byte_at(pos + 2) != Some(b']')
+    {
+        return None;
+    }
+    let status = match store.byte_at(pos + 1)? {
+        b' ' => Status::Open,
+        b'x' | b'X' => Status::Done,
+        b'?' => Status::Question,
+        b'-' => Status::Cancelled,
+        _ => return None,
+    };
+    let after_ket = pos + 3;
+    if after_ket >= line_no_eol || !matches!(store.byte_at(after_ket), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let next_pos = skip_spaces_tabs(store, after_ket, line_no_eol);
+    Some((status, next_pos))
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
@@ -74,9 +98,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
 
     let (marker_byte, start_num, after_m) = match first {
         b'*' | b'-' | b'+' => {
-            if matches!(first, b'*' | b'-')
-                && is_thematic_break_line(probe.store, m_lp.pos, line_no_eol).is_some()
-            {
+            if matches!(first, b'*' | b'-') && probe.preempted_at_flow_leaf(m_lp.pos) {
                 return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
             }
             (first, u32::MAX, LinePos::new(m_lp.pos + 1, m_lp.col + 1, 0))
@@ -110,7 +132,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             }
             let val = probe
                 .store
-                .slice_str(crate::ast::Bounds::new(m_lp.pos, end_num))
+                .slice_str(Bounds::new(m_lp.pos, end_num))
                 .parse::<u32>()
                 .unwrap_or(1);
             let width = (end_num - m_lp.pos) + 1;
@@ -137,17 +159,21 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
                 at: probe.line_bounds.end,
             });
         }
+        let (vt_opt, vt_read) = scan_void_tail(probe, void_cols);
+        let vt_slot = vt_opt.map_or(crate::contract::NONE_LINK, |vt| {
+            probe.push_text(vt.to_string())
+        });
         probe.set_out_spaces(0);
         let flag = 1u16 | (u16::from(marker_byte) << 8);
         return ProbeOutcome::Claim {
             next_pos: after_m.pos,
-            read_to: probe.line_bounds.end,
+            read_to: vt_read.max(probe.line_bounds.end),
             state: ElemState {
                 rule: RuleId::LIST_ITEM,
                 flag,
                 word_a: void_cols as u32,
                 word_b: start_num,
-                aux: void_cols as u32,
+                aux: vt_slot,
             },
             flow: FlowKind::Container {
                 indent_cols: void_cols as u16,
@@ -167,32 +193,118 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let prefix_cols = (after_m.col - probe.start_col) + take_cols;
 
     let mut status = None;
-    if probe.has_feature(Feature::TaskList) && content_lp.virt_spaces == 0 {
-        if let Some((st, _, after_check_pos)) =
-            scan_task_check_prefix(probe.store, content_lp.pos, line_no_eol)
+    if probe.has_feature(Feature::TaskList)
+        && probe.has_rule(RuleId::TASK_CHECK)
+        && content_lp.virt_spaces == 0
+    {
+        let check_pos = content_lp.pos;
+        if let Some((st, after_check_pos)) =
+            scan_task_check_prefix(probe.store, check_pos, line_no_eol)
         {
             status = Some(st);
+            if start_lp.pos < check_pos {
+                probe.emit_leaf(
+                    Bounds::new(start_lp.pos, check_pos),
+                    RecTag::PREFIX,
+                    0,
+                    probe.containers.len() as u16,
+                );
+            }
+            probe.emit_delimiter(
+                Bounds::new(check_pos, check_pos + 1),
+                MarkRole::Open,
+                MarkState::Paired,
+                RuleId::TASK_CHECK,
+            );
+            probe.emit_delimiter(
+                Bounds::new(check_pos + 1, check_pos + 2),
+                MarkRole::Inner,
+                MarkState::Paired,
+                RuleId::TASK_CHECK,
+            );
+            probe.emit_delimiter(
+                Bounds::new(check_pos + 2, check_pos + 3),
+                MarkRole::Close,
+                MarkState::Paired,
+                RuleId::TASK_CHECK,
+            );
+            if check_pos + 3 < after_check_pos {
+                probe.emit_leaf(
+                    Bounds::new(check_pos + 3, after_check_pos),
+                    RecTag::SPACE,
+                    0,
+                    RuleId::TASK_CHECK.0,
+                );
+            }
             content_lp.pos = after_check_pos;
             content_lp.virt_spaces = 0;
         }
     }
 
+    let (vt_slot, vt_read) = if is_blank_range(probe.store, content_lp.pos, line_no_eol) {
+        let (vt_opt, read_end) = scan_void_tail(probe, void_cols);
+        let slot = vt_opt.map_or(crate::contract::NONE_LINK, |vt| {
+            probe.push_text(vt.to_string())
+        });
+        (slot, read_end)
+    } else {
+        (
+            crate::contract::NONE_LINK,
+            (content_lp.pos + 4).min(probe.line_bounds.end),
+        )
+    };
     probe.set_out_spaces(content_lp.virt_spaces);
     let flag = encode_status(status) | (u16::from(marker_byte) << 8);
     ProbeOutcome::Claim {
         next_pos: content_lp.pos,
-        read_to: (content_lp.pos + 4).min(probe.line_bounds.end),
+        read_to: vt_read.max((content_lp.pos + 4).min(probe.line_bounds.end)),
         state: ElemState {
             rule: RuleId::LIST_ITEM,
             flag,
             word_a: prefix_cols as u32,
             word_b: start_num,
-            aux: void_cols as u32,
+            aux: vt_slot,
         },
         flow: FlowKind::Container {
             indent_cols: prefix_cols as u16,
         },
     }
+}
+
+fn scan_void_tail(probe: &BlockProbe<'_, '_>, void_cols: usize) -> (Option<usize>, usize) {
+    let doc_len = probe.store.len_bytes();
+    let mut pos = probe.line_bounds.end;
+    let mut read_to = pos;
+    let mut found: Option<usize> = None;
+    while pos < doc_len {
+        let next_end = probe.store.next_line_end(pos).min(doc_len);
+        read_to = read_to.max(next_end);
+        let next_line = Bounds::new(pos, next_end);
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
+            break;
+        };
+        let no_eol = strip_line_end(probe.store, next_line);
+        if !is_blank_range(probe.store, lp.pos, no_eol) {
+            break;
+        }
+        let (rem_cols, _) = scan_indent_at(probe.store, no_eol, lp);
+        if rem_cols == 0 && lp.pos == no_eol && lp.virt_spaces == 0 {
+            if found.is_some() {
+                found = Some(no_eol);
+            } else {
+                break;
+            }
+        } else if rem_cols >= void_cols {
+            found = Some(no_eol);
+        } else {
+            break;
+        }
+        if next_end <= pos {
+            break;
+        }
+        pos = next_end;
+    }
+    (found, read_to)
 }
 
 fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
@@ -228,6 +340,202 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
             read_to: probe.line_bounds.end,
         }
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let doc_len = view.doc_len;
+    let open_line_end = view.text.next_line_end(raw_bounds.start).min(doc_len);
+    let mut status = decode_status(state.flag);
+
+    let mut body_children = Vec::with_capacity(children.len());
+    for c in children {
+        if let Some(BlockSidecar::TaskStatus(st)) = c.sidecar {
+            if status.is_none() {
+                status = Some(st);
+            }
+        } else {
+            body_children.push(c);
+        }
+    }
+
+    let mut item_anchor: Option<String> = None;
+    let seq = view.assemble_blocks(
+        &mut body_children,
+        raw_bounds.end.min(doc_len),
+        Some((open_line_end, &mut item_anchor)),
+    );
+    let content = seq.content;
+    let inner_loose = seq.has_inner_loose;
+    let tail_blank = seq.has_tail_blank;
+    let last_blank_no_eol = seq.tail_blank_end;
+
+    let first_no_eol = strip_line_end(
+        view.text,
+        Bounds::new(lead_start, open_line_end.min(raw_bounds.end)),
+    );
+    let (item_end, untrimmed_end) = if content.is_empty() {
+        let vt_end = if state.aux == crate::contract::NONE_LINK {
+            None
+        } else {
+            view.aux_text(state.aux)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&vt| vt <= raw_bounds.end.max(doc_len))
+        };
+        let end = vt_end.map_or(first_no_eol, |vt| first_no_eol.max(vt));
+        (end, end)
+    } else {
+        let last_c = content.last().map_or(lead_start, Node::end);
+        let untrimmed = seq.last_untrimmed_end.unwrap_or(last_c).max(lead_start);
+        (
+            last_blank_no_eol.map_or(last_c, |b| b.max(last_c)),
+            untrimmed,
+        )
+    };
+    let mut node = Node::new(
+        Kind::ListItem { status, content },
+        Bounds::new(lead_start, item_end.max(lead_start)),
+    );
+    node.anchor = item_anchor;
+
+    let mut built = BuiltChild::block_node(RuleId::LIST_ITEM, state, raw_bounds, node);
+    built.untrimmed_content_end = Some(untrimmed_end);
+    built.item_has_inner_loose = inner_loose;
+    built.item_has_tail_blank = tail_blank;
+    built.tail_blank_end = last_blank_no_eol;
+    built
+}
+
+fn group_blocks(
+    env: &BlockGroupEnv<'_>,
+    children: &mut [BuiltChild],
+    idx: usize,
+    state: &mut BlockSeqState<'_>,
+) -> Option<usize> {
+    if children[idx].rule != RuleId::LIST_ITEM {
+        return None;
+    }
+    state.saw_first_non_blank = true;
+    if state.seen_blank_after_open {
+        state.inner_loose = true;
+    }
+
+    let marker = (children[idx].state.flag >> 8) as u8;
+    let first_state = children[idx].state;
+    let mut items: Vec<Node> = Vec::new();
+    let mut loose = false;
+    let mut scan = idx;
+    let mut blank_between = false;
+    let mut last_item_was_void = false;
+    let mut last_item_untrimmed: Option<usize> = None;
+
+    while scan < children.len() {
+        if children[scan].role == ElemRole::BlankLine {
+            let mut look = scan;
+            while look < children.len() && children[look].role == ElemRole::BlankLine {
+                look += 1;
+            }
+            if look < children.len()
+                && children[look].rule == RuleId::LIST_ITEM
+                && ((children[look].state.flag >> 8) as u8) == marker
+            {
+                blank_between = true;
+                let last_b_no_eol = strip_line_end(env.store, children[look - 1].raw_bounds);
+                if !last_item_was_void {
+                    if let Some(prev_item) = items.last_mut() {
+                        prev_item.span.end = prev_item.span.end.max(last_b_no_eol);
+                    }
+                }
+                scan = look;
+                continue;
+            }
+            break;
+        }
+        if children[scan].rule != RuleId::LIST_ITEM
+            || ((children[scan].state.flag >> 8) as u8) != marker
+        {
+            break;
+        }
+        if blank_between {
+            loose = true;
+            blank_between = false;
+        }
+        if children[scan].item_has_inner_loose {
+            loose = true;
+        }
+        let has_tail_blank = children[scan].item_has_tail_blank;
+        let item_untrimmed = children[scan].untrimmed_content_end;
+
+        if let Some(item_node) = children[scan].node.take() {
+            last_item_was_void = matches!(
+                &item_node.kind,
+                Kind::ListItem { content, .. } if content.is_empty()
+            );
+            last_item_untrimmed = item_untrimmed.or(Some(item_node.span.end));
+            items.push(item_node);
+        }
+        scan += 1;
+        if has_tail_blank {
+            let mut look = scan;
+            while look < children.len() && children[look].role == ElemRole::BlankLine {
+                look += 1;
+            }
+            if look < children.len()
+                && children[look].rule == RuleId::LIST_ITEM
+                && ((children[look].state.flag >> 8) as u8) == marker
+            {
+                loose = true;
+            }
+        }
+    }
+
+    let (flavor, start_val, delim) = if matches!(marker, b'.' | b')') {
+        (
+            Flavor::Ordered,
+            Some(u64::from(first_state.word_b)),
+            Some(if marker == b')' {
+                Delimiter::Parenthesis
+            } else {
+                Delimiter::Period
+            }),
+        )
+    } else {
+        (Flavor::Bullet, None, None)
+    };
+    let list_start = items
+        .first()
+        .map_or(children[idx].raw_bounds.start, Node::start);
+    let tail_b = children[scan - 1].tail_blank_end.unwrap_or(0);
+    let list_end = items.last().map_or(list_start, Node::end).max(tail_b);
+    state.last_untrimmed_end = last_item_untrimmed.or(Some(list_end));
+    state.out.push(Node::new(
+        Kind::List {
+            flavor,
+            start: start_val,
+            delimiter: delim,
+            tight: !loose,
+            items,
+        },
+        Bounds::new(list_start, list_end.max(list_start)),
+    ));
+    let end_has_blank = children[scan - 1].item_has_tail_blank;
+    if end_has_blank {
+        state.seen_blank_after_open = true;
+    }
+    state.tail_blank = end_has_blank;
+    state.last_blank_no_eol = children[scan - 1].tail_blank_end;
+    state.out_had_tail_blank = false;
+    state.can_extend_blank_tail = true;
+    state.out_absorbs_tail_blank = true;
+    state.out_accepts_block_id = true;
+    Some(scan)
 }
 
 fn lower(_view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {

@@ -380,12 +380,7 @@ pub enum CloseTail {
 pub enum TileItem {
     Node(TileNode),
     Open(OpenHead),
-    ItemStep {
-        item_depth: usize,
-        local_loose: bool,
-        has_block: bool,
-        has_blank: bool,
-    },
+    ItemStep {},
     Close(CloseTail),
 }
 
@@ -1405,51 +1400,12 @@ impl TileItem {
     }
 }
 
-/// The summary of each of `items`, the first of which is at depth `entry`,
-/// and the lines of a list item that are summed up after it.
-///
-/// What the lines of a list item do to its list is told by an item step,
-/// which comes before the items of the scope it is of: it is summed up
-/// where the items are at the depth of that scope, at the step or else
-/// after the item that closes down to it.
 #[must_use]
-fn parts(entry: usize, items: &[TileItem]) -> Vec<(TileStats, Option<BodyRun>)> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut depth = entry;
-    let mut waits: Vec<(usize, BodyRun)> = Vec::new();
-    for item in items {
-        let mut piece = TileStats::of_item(item);
-        let mut after = None;
-        match item {
-            TileItem::ItemStep {
-                item_depth,
-                local_loose,
-                has_block,
-                has_blank,
-            } => {
-                let body = BodyRun {
-                    loose: *local_loose,
-                    block: *has_block,
-                    blank: *has_blank,
-                };
-                if item_depth + 1 == depth {
-                    piece = TileStats::of_body(body);
-                } else {
-                    waits.push((item_depth + 1, body));
-                }
-            }
-            TileItem::Open(_) => depth += 1,
-            TileItem::Close(_) => {
-                depth = depth.saturating_sub(1);
-                if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
-                    after = Some(waits.swap_remove(at).1);
-                }
-            }
-            TileItem::Node(_) => {}
-        }
-        out.push((piece, after));
-    }
-    out
+fn parts(_entry: usize, items: &[TileItem]) -> Vec<(TileStats, Option<BodyRun>)> {
+    items
+        .iter()
+        .map(|item| (TileStats::of_item(item), None))
+        .collect()
 }
 
 impl TileStats {

@@ -1755,7 +1755,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     flavor: *flavor,
                     start: *start_value,
                     delimiter: *delimiter,
-                    tight: !(scope.loose || whole.open && scope.tail_body.loose),
+                    tight: !(scope.loose || whole.open && scope.tail_body.is_loose()),
                     items: vec![],
                 },
                 whole.anchor,

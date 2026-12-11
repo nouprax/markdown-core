@@ -11,9 +11,7 @@ pub mod tree;
 
 use crate::ast::{Bounds, Kind, Node};
 pub use crate::contract::{HostId, OwnerId, Revision, SessionError};
-pub use crate::features;
-pub use crate::sum;
-pub use crate::text;
+use crate::text;
 pub use crate::text::{
     CommittedEdit, Edit, Position, Scope, Side, SourceText, TextChunks, TextEdit, Unit,
 };

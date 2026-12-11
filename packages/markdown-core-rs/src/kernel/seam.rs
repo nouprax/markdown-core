@@ -1594,6 +1594,7 @@ impl View<SeamStats> for SeamBytes {
 /// exercised through the exact associative monoids before Stage 4 `TileTree` cutover.
 pub struct SliceAhead<'a> {
     store: &'a TextStore,
+    holes: &'a [Bounds],
     base: usize,
     tree: SumTree<SeamPiece>,
     wide_ticks: WideTickIndex,
@@ -1601,23 +1602,23 @@ pub struct SliceAhead<'a> {
 }
 
 impl<'a> SliceAhead<'a> {
-    /// Builds [`SliceAhead`] over `store` partitioned by monotonic UTF-8 boundaries `cuts`
-    /// (`cuts.len() >= 2`, `cuts[0] <= ... <= cuts[cuts.len() - 1]`).
+    /// Builds [`SliceAhead`] over hole-free `store` partitioned by monotonic UTF-8 boundaries `cuts`.
     pub fn from_cuts(store: &'a TextStore, cuts: &[usize]) -> Self {
+        Self::from_cuts_with_holes(store, cuts, &[])
+    }
+
+    /// Builds [`SliceAhead`] over `store` partitioned by monotonic UTF-8 boundaries `cuts`
+    /// (`cuts.len() >= 2`, `cuts[0] <= ... <= cuts[cuts.len() - 1]`) while skipping `holes`
+    /// zero-copy via [`RopeCursor`].
+    pub fn from_cuts_with_holes(store: &'a TextStore, cuts: &[usize], holes: &'a [Bounds]) -> Self {
         let base = cuts.first().copied().unwrap_or(0);
         let mut wide_ticks = WideTickIndex::default();
         let mut items: Vec<Arc<SeamPiece>> = Vec::with_capacity(cuts.len().saturating_sub(1));
         for (idx, pair) in cuts.windows(2).enumerate() {
             let bounds = Bounds::new(pair[0], pair[1]);
-            let slice_s = store.slice_str(bounds);
+            let slice_s = store.cursor_in_with_holes(bounds, holes).slice_str(bounds);
             let bytes = slice_s.as_bytes();
-            let (ticks, wide) = TickRunStats::from_slice(bytes);
-            for (rel_off, run_len) in wide {
-                wide_ticks.insert(
-                    run_len,
-                    Bounds::new(bounds.start + rel_off, bounds.start + rel_off + run_len),
-                );
-            }
+            let (ticks, _) = TickRunStats::from_slice(bytes);
             let piece = SeamPiece {
                 owner: OwnerId((idx + 1) as u64),
                 bounds,
@@ -1635,10 +1636,9 @@ impl<'a> SliceAhead<'a> {
             };
             items.push(Arc::new(piece));
         }
-        // Also index cross-seam wide backtick runs (`> 64`) in `wide_ticks`!
-        let mut pos = base;
+        // Index all wide backtick runs (`> 64`), including cross-seam runs, in document offsets.
         let end = cuts.last().copied().unwrap_or(base);
-        let mut cur = store.cursor_in(Bounds::new(pos, end));
+        let mut cur = store.cursor_in_with_holes(Bounds::new(base, end), holes);
         while !cur.at_end() {
             if cur.peek() == Some(b'`') {
                 let run_start = cur.pos();
@@ -1646,22 +1646,40 @@ impl<'a> SliceAhead<'a> {
                     cur.step(1);
                 }
                 let run_end = cur.pos();
-                if run_end - run_start > 64 {
+                if run_end.saturating_sub(run_start) > 64 {
                     wide_ticks.insert(run_end - run_start, Bounds::new(run_start, run_end));
                 }
-                pos = run_end;
-                let _ = pos;
             } else {
                 cur.step(1);
             }
         }
         Self {
             store,
+            holes,
             base,
             tree: SumTree::from_items(&items),
             wide_ticks,
             bra_bounds: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    fn cursor(&self, bounds: Bounds) -> RopeCursor<'a> {
+        self.store.cursor_in_with_holes(bounds, self.holes)
+    }
+
+    fn prev_non_hole_steps(&self, floor: usize, from: usize, steps: usize) -> usize {
+        let cur = self.cursor(Bounds::new(floor, from));
+        let mut at = from;
+        let mut rem = steps;
+        while rem > 0 {
+            let Some((prev, _)) = cur.prev_pos_before(floor, at) else {
+                return floor;
+            };
+            at = prev;
+            rem -= 1;
+        }
+        at
     }
 
     pub fn tree(&self) -> &SumTree<SeamPiece> {
@@ -1757,15 +1775,19 @@ impl SpanOps for SliceAhead<'_> {
 
         // 0. If `from` itself sits on a backtick, measure that single leading run first so
         //    `from_pos` afterward is guaranteed either `>= host_end` or at a non-backtick.
-        let mut from_pos = from;
-        if self.store.byte_at(from_pos) == Some(b'`') {
-            let mut lead_cur = self.store.cursor_in(Bounds::new(from_pos, host_end));
+        let mut lead_cur = self.cursor(Bounds::new(from, host_end));
+        let mut from_pos = lead_cur.pos();
+        if from_pos >= host_end {
+            return None;
+        }
+        if lead_cur.peek() == Some(b'`') {
+            let lead_start = lead_cur.pos();
             while lead_cur.peek() == Some(b'`') {
                 lead_cur.step(1);
             }
             let lead_end = lead_cur.pos();
-            if lead_end - from_pos == open_ticks {
-                return Some(Bounds::new(from_pos, lead_end));
+            if lead_end - lead_start == open_ticks {
+                return Some(Bounds::new(lead_start, lead_end));
             }
             from_pos = lead_end;
             if from_pos >= host_end {
@@ -1775,25 +1797,32 @@ impl SpanOps for SliceAhead<'_> {
 
         // 1. Exact `O(log B)` path for wide backtick runs (`> 64`).
         if open_ticks > 64 {
+            let hcur = self.cursor(Bounds::new(from_pos, host_end));
             if let Some(cand) = self.wide_ticks.find_in(from_pos, open_ticks, host_end) {
-                let before_ok =
-                    cand.start == from_pos || self.store.byte_at(cand.start - 1) != Some(b'`');
-                let after_ok = cand.end == host_end || self.store.byte_at(cand.end) != Some(b'`');
+                let before_ok = hcur
+                    .prev_pos_before(from_pos, cand.start)
+                    .is_none_or(|(_, b)| b != b'`');
+                let after_ok = cand.end >= host_end
+                    || self.cursor(Bounds::new(cand.end, host_end)).peek() != Some(b'`');
                 if before_ok && after_ok {
                     return Some(cand);
                 }
             }
             // Check whether `host_end` truncates a wider run at the right border to exact `open_ticks`.
             if host_end - from_pos >= open_ticks {
-                let cand_start = host_end - open_ticks;
-                if (cand_start == from_pos || self.store.byte_at(cand_start - 1) != Some(b'`'))
-                    && self.store.byte_at(cand_start) == Some(b'`')
+                let cand_start = self.prev_non_hole_steps(from_pos, host_end, open_ticks);
+                let mut tc = self.cursor(Bounds::new(cand_start, host_end));
+                if hcur
+                    .prev_pos_before(from_pos, cand_start)
+                    .is_none_or(|(_, b)| b != b'`')
+                    && tc.peek() == Some(b'`')
                 {
-                    let mut tc = self.store.cursor_in(Bounds::new(cand_start, host_end));
+                    let mut count = 0usize;
                     while tc.peek() == Some(b'`') {
                         tc.step(1);
+                        count += 1;
                     }
-                    if tc.pos() == host_end {
+                    if tc.pos() == host_end && count == open_ticks {
                         return Some(Bounds::new(cand_start, host_end));
                     }
                 }
@@ -1806,20 +1835,22 @@ impl SpanOps for SliceAhead<'_> {
         let first_piece = self.tree.item(start_idx)?;
         let first_end = first_piece.bounds.end.min(host_end);
 
-        let mut cur = self.store.cursor_in(Bounds::new(from_pos, first_end));
+        let mut cur = self.cursor(Bounds::new(from_pos, first_end));
         let mut held_ticks = 0usize;
         while !cur.at_end() {
             if cur.peek() == Some(b'`') {
                 let s = cur.pos();
+                let mut count = 0usize;
                 while cur.peek() == Some(b'`') {
                     cur.step(1);
+                    count += 1;
                 }
                 let e = cur.pos();
                 if e == first_end && first_end < host_end {
-                    held_ticks = e - s;
+                    held_ticks = count;
                     break;
                 }
-                if e - s == open_ticks {
+                if count == open_ticks {
                     return Some(Bounds::new(s, e));
                 }
             } else {
@@ -1845,7 +1876,7 @@ impl SpanOps for SliceAhead<'_> {
         };
         let tail_lead = self.tree.item(end_idx).map_or(0, |tp| {
             let lim = tp.bounds.end.min(host_end);
-            let mut tc = self.store.cursor_in(Bounds::new(tp.bounds.start, lim));
+            let mut tc = self.cursor(Bounds::new(tp.bounds.start, lim));
             let mut n = 0u32;
             while tc.peek() == Some(b'`') {
                 tc.step(1);
@@ -1915,11 +1946,11 @@ impl SpanOps for SliceAhead<'_> {
                                 .combine(&item_rw)
                                 .has_inner_len(open_ticks)
                             {
-                                cand_piece_start = Some(
-                                    item.bounds
-                                        .start
-                                        .saturating_sub(held_left.tail_ticks as usize),
-                                );
+                                cand_piece_start = Some(self.prev_non_hole_steps(
+                                    from_pos,
+                                    item.bounds.start,
+                                    held_left.tail_ticks as usize,
+                                ));
                                 Walk::Stop
                             } else {
                                 held_left = held_left.combine(&item.ticks);
@@ -1928,14 +1959,16 @@ impl SpanOps for SliceAhead<'_> {
                         }
                     });
                     if let Some(scan_from) = cand_piece_start {
-                        let mut sc = self.store.cursor_in(Bounds::new(scan_from, host_end));
+                        let mut sc = self.cursor(Bounds::new(scan_from, host_end));
                         while !sc.at_end() {
                             if sc.peek() == Some(b'`') {
                                 let s = sc.pos();
+                                let mut count = 0usize;
                                 while sc.peek() == Some(b'`') {
                                     sc.step(1);
+                                    count += 1;
                                 }
-                                if sc.pos() - s == open_ticks {
+                                if count == open_ticks {
                                     return Some(Bounds::new(s, sc.pos()));
                                 }
                             } else {
@@ -1953,19 +1986,21 @@ impl SpanOps for SliceAhead<'_> {
         if next_piece_idx <= end_idx {
             if let Some(tp) = self.tree.item(end_idx) {
                 if tp.bounds.start < host_end {
-                    let back_start = tp
-                        .bounds
-                        .start
-                        .saturating_sub(held_left.tail_ticks as usize)
-                        .max(from_pos);
-                    let mut tc = self.store.cursor_in(Bounds::new(back_start, host_end));
+                    let back_start = self.prev_non_hole_steps(
+                        from_pos,
+                        tp.bounds.start,
+                        held_left.tail_ticks as usize,
+                    );
+                    let mut tc = self.cursor(Bounds::new(back_start, host_end));
                     while !tc.at_end() {
                         if tc.peek() == Some(b'`') {
                             let s = tc.pos();
+                            let mut count = 0usize;
                             while tc.peek() == Some(b'`') {
                                 tc.step(1);
+                                count += 1;
                             }
-                            if tc.pos() - s == open_ticks {
+                            if count == open_ticks {
                                 return Some(Bounds::new(s, tc.pos()));
                             }
                         } else {
@@ -2007,13 +2042,15 @@ impl SpanOps for SliceAhead<'_> {
         //    in `start_idx` never taints `left_tail.found_mask`!
         let first_piece = self.tree.item(start_idx)?;
         let first_end = first_piece.bounds.end.min(host_end);
-        let mut first_cur = self.store.cursor_in(Bounds::new(from, first_end));
+        let mut first_cur = self.cursor(Bounds::new(from, first_end));
         while first_cur.left() >= pat.len() {
             let p = first_cur.pos();
             if first_cur.peek() == Some(pat[0])
                 && (1..pat.len()).all(|d| first_cur.peek_rel(d) == Some(pat[d]))
             {
-                return Some(Bounds::new(p, p + pat.len()));
+                let mut end_cur = first_cur;
+                end_cur.step(pat.len());
+                return Some(Bounds::new(p, end_cur.pos()));
             }
             first_cur.step(1);
         }
@@ -2021,13 +2058,24 @@ impl SpanOps for SliceAhead<'_> {
             return None;
         }
 
-        // Seed `left_tail` with at most the last 2 bytes of `[from .. first_end)` (`found_mask == 0`).
-        let tail_from = first_end.saturating_sub(2).max(from);
-        let mut tail_bytes = [0u8; 2];
-        let tail_len = first_end - tail_from;
-        for (i, slot) in tail_bytes.iter_mut().take(tail_len).enumerate() {
-            *slot = self.store.byte_at(tail_from + i).unwrap_or(0);
+        // Seed `left_tail` with at most the last 2 non-hole bytes of `[from .. first_end)` (`found_mask == 0`).
+        let hcur = self.cursor(Bounds::new(from, first_end));
+        let mut rev_tail = [0u8; 2];
+        let mut tail_len = 0usize;
+        let mut walk_pos = first_end;
+        while tail_len < 2 {
+            let Some((prev, b)) = hcur.prev_pos_before(from, walk_pos) else {
+                break;
+            };
+            rev_tail[tail_len] = b;
+            tail_len += 1;
+            walk_pos = prev;
         }
+        let tail_bytes = match tail_len {
+            2 => [rev_tail[1], rev_tail[0]],
+            1 => [rev_tail[0], 0],
+            _ => [0, 0],
+        };
         let mut left_tail = RawUnescapedClose {
             len: u32::try_from(tail_len).unwrap_or(0),
             lead: tail_bytes,
@@ -2044,7 +2092,7 @@ impl SpanOps for SliceAhead<'_> {
         }
 
         // 2. Descend `SumTree` in `O(log P)` carrying the clean 2-byte left seam tail!
-        let mut hit_start: Option<usize> = None;
+        let mut hit_bounds: Option<Bounds> = None;
         sub.walk(0, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 let fused = left_tail.combine(&stats.raw_close);
@@ -2058,15 +2106,17 @@ impl SpanOps for SliceAhead<'_> {
             Visit::Item { item, .. } => {
                 let fused = left_tail.combine(&item.raw_close);
                 if (fused.found_mask & bit) != 0 {
-                    let win_start = item.bounds.start.saturating_sub(2).max(from);
+                    let win_start = self.prev_non_hole_steps(from, item.bounds.start, 2);
                     let win_end = item.bounds.end.min(host_end);
-                    let mut cur = self.store.cursor_in(Bounds::new(win_start, win_end));
+                    let mut cur = self.cursor(Bounds::new(win_start, win_end));
                     while cur.left() >= pat.len() {
                         let p = cur.pos();
                         if cur.peek() == Some(pat[0])
                             && (1..pat.len()).all(|d| cur.peek_rel(d) == Some(pat[d]))
                         {
-                            hit_start = Some(p);
+                            let mut end_cur = cur;
+                            end_cur.step(pat.len());
+                            hit_bounds = Some(Bounds::new(p, end_cur.pos()));
                             return Walk::Stop;
                         }
                         cur.step(1);
@@ -2077,7 +2127,7 @@ impl SpanOps for SliceAhead<'_> {
                 Walk::Pass
             }
         });
-        hit_start.map(|s| Bounds::new(s, s + pat.len()))
+        hit_bounds
     }
 
     fn find_autolink_stop(&self, from: usize, host_end: usize) -> Option<(usize, u8)> {
@@ -2103,7 +2153,7 @@ impl SpanOps for SliceAhead<'_> {
                 if item.autolink.first_stop != 0 {
                     let s = item.bounds.start.max(from);
                     let e = item.bounds.end.min(host_end);
-                    let mut cur = self.store.cursor_in(Bounds::new(s, e));
+                    let mut cur = self.cursor(Bounds::new(s, e));
                     while let Some(b) = cur.peek() {
                         if b == b'>' || b == b'<' || b == b' ' || b <= 0x1F || b == 0x7F {
                             found = Some((cur.pos(), b));
@@ -2138,7 +2188,7 @@ impl SpanOps for SliceAhead<'_> {
 
         // Step partial starting piece `[from .. first_end)`.
         if from > first_piece.bounds.start || first_end == host_end {
-            let mut cur = self.store.cursor_in(Bounds::new(from, first_end));
+            let mut cur = self.cursor(Bounds::new(from, first_end));
             while let Some(b) = cur.peek() {
                 let pos = cur.pos();
                 state = step_esc_byte(mode, state, b);
@@ -2189,7 +2239,7 @@ impl SpanOps for SliceAhead<'_> {
                         return Walk::Pass;
                     }
                 }
-                let mut cur = self.store.cursor_in(Bounds::new(item.bounds.start, lim));
+                let mut cur = self.cursor(Bounds::new(item.bounds.start, lim));
                 while let Some(b) = cur.peek() {
                     let pos = cur.pos();
                     state = step_esc_byte(mode, state, b);
@@ -2229,7 +2279,7 @@ impl SpanOps for SliceAhead<'_> {
         };
         let first_end = first_piece.bounds.end.min(host_end);
         if from > first_piece.bounds.start || first_end == host_end {
-            let mut cur = self.store.cursor_in(Bounds::new(from, first_end));
+            let mut cur = self.cursor(Bounds::new(from, first_end));
             while let Some(b) = cur.peek() {
                 let pos = cur.pos();
                 state = step_raw_dest_byte(state, b);
@@ -2283,7 +2333,7 @@ impl SpanOps for SliceAhead<'_> {
                             return Walk::Pass;
                         }
                     }
-                    let mut cur = self.store.cursor_in(Bounds::new(item.bounds.start, lim));
+                    let mut cur = self.cursor(Bounds::new(item.bounds.start, lim));
                     while let Some(b) = cur.peek() {
                         let pos = cur.pos();
                         state = step_raw_dest_byte(state, b);
@@ -2323,7 +2373,7 @@ impl SpanOps for SliceAhead<'_> {
                 hit_ket: false,
             };
         }
-        let mut cur = self.store.cursor_in(Bounds::new(from, host_end));
+        let mut cur = self.cursor(Bounds::new(from, host_end));
         let short = !(cur.left() >= 4
             && matches!(cur.peek(), Some(b'w' | b'W'))
             && matches!(cur.peek_rel(1), Some(b'w' | b'W'))
@@ -2332,13 +2382,17 @@ impl SpanOps for SliceAhead<'_> {
 
         // 0. `WwwPrefixAfter`: skip spaces/tabs across `SumTree` via `UrlStats.all_spaces_tabs`!
         if !short {
-            let mut wp = from + 4;
+            let mut wcur = cur;
+            wcur.step(4);
+            let mut wp = wcur.pos();
             if let Some(w_idx) = self.piece_index_at(wp) {
                 let fp = self.tree.item(w_idx).expect("piece");
                 let fp_lim = fp.bounds.end.min(host_end);
-                while wp < fp_lim && matches!(self.store.byte_at(wp), Some(b' ' | b'\t')) {
-                    wp += 1;
+                let mut fcur = self.cursor(Bounds::new(wp, fp_lim));
+                while matches!(fcur.peek(), Some(b' ' | b'\t')) {
+                    fcur.step(1);
                 }
+                wp = fcur.pos();
                 if wp == fp_lim && wp < host_end {
                     let end_idx = self.piece_index_at(host_end - 1).unwrap_or(w_idx);
                     if w_idx < end_idx {
@@ -2354,11 +2408,11 @@ impl SpanOps for SliceAhead<'_> {
                             }
                             Visit::Item { item, .. } => {
                                 let lim = item.bounds.end.min(host_end);
-                                while wp < lim
-                                    && matches!(self.store.byte_at(wp), Some(b' ' | b'\t'))
-                                {
-                                    wp += 1;
+                                let mut ic = self.cursor(Bounds::new(item.bounds.start, lim));
+                                while matches!(ic.peek(), Some(b' ' | b'\t')) {
+                                    ic.step(1);
                                 }
+                                wp = ic.pos();
                                 if wp < lim || lim == host_end {
                                     Walk::Stop
                                 } else {
@@ -2401,7 +2455,7 @@ impl SpanOps for SliceAhead<'_> {
             let e_idx = self.piece_index_at(host_end - 1).unwrap_or(s_idx);
             let fp = self.tree.item(s_idx).expect("piece");
             let fp_end = fp.bounds.end.min(host_end);
-            let mut dcur = self.store.cursor_in(Bounds::new(after_first, fp_end));
+            let mut dcur = self.cursor(Bounds::new(after_first, fp_end));
             let mut stopped = false;
             while !dcur.at_end() {
                 if dcur.peek() == Some(b'\\') {
@@ -2477,7 +2531,7 @@ impl SpanOps for SliceAhead<'_> {
                             domain_pos = lim;
                             return Walk::Pass;
                         }
-                        let mut ic = self.store.cursor_in(Bounds::new(item.bounds.start, lim));
+                        let mut ic = self.cursor(Bounds::new(item.bounds.start, lim));
                         while !ic.at_end() {
                             if dom_slash {
                                 dom_slash = false;
@@ -2526,14 +2580,14 @@ impl SpanOps for SliceAhead<'_> {
         // Trailing lone `\` at `host_end` was not followed by a byte, so step back 1 byte!
         let mut domain_stop = cur.pos();
         if dom_slash && domain_stop > from {
-            domain_stop -= 1;
+            domain_stop = self.prev_non_hole_steps(from, domain_stop, 1);
         }
         if last_under || penult_under || (!short && dom_dots == 0) {
             return UrlExtent {
                 end: from,
                 read_to: (domain_stop + 1).min(host_end),
                 valid: false,
-                hit_ket: self.store.byte_at(domain_stop) == Some(b']'),
+                hit_ket: self.cursor(Bounds::new(domain_stop, host_end)).peek() == Some(b']'),
             };
         }
 
@@ -2585,7 +2639,7 @@ impl SpanOps for SliceAhead<'_> {
                         return Walk::Pass;
                     }
                 }
-                let mut pc = self.store.cursor_in(Bounds::new(p_start, p_lim));
+                let mut pc = self.cursor(Bounds::new(p_start, p_lim));
                 while !pc.at_end() {
                     let pos = pc.pos();
                     let b = pc.peek().expect("not at end");
@@ -2671,31 +2725,33 @@ impl SpanOps for SliceAhead<'_> {
 
         // 3. Peel trailing `autolink_delim` using accumulated `(open_parens, close_parens)`!
         let read_to = (raw_end + 1).min(host_end);
+        let hcur = self.cursor(Bounds::new(from, raw_end));
         let mut end = raw_end;
-        while end > from {
-            match self.store.byte_at(end - 1) {
-                Some(b')') if close_parens > open_parens => {
+        while let Some((prev_pos, prev_b)) = hcur.prev_pos_before(from, end) {
+            match prev_b {
+                b')' if close_parens > open_parens => {
                     close_parens -= 1;
-                    end -= 1;
+                    end = prev_pos;
                 }
-                Some(b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' | b'\'' | b'"') => {
-                    end -= 1;
+                b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' | b'\'' | b'"' => {
+                    end = prev_pos;
                 }
-                Some(b';') => {
-                    let mut at = end - 1;
-                    while at > from
-                        && self
-                            .store
-                            .byte_at(at - 1)
-                            .is_some_and(|b| b.is_ascii_alphabetic())
-                    {
-                        at -= 1;
+                b';' => {
+                    let mut at = prev_pos;
+                    while let Some((ap, ab)) = hcur.prev_pos_before(from, at) {
+                        if ab.is_ascii_alphabetic() {
+                            at = ap;
+                        } else {
+                            break;
+                        }
                     }
-                    if at < end - 1 && at > from && self.store.byte_at(at - 1) == Some(b'&') {
-                        end = at - 1;
-                    } else {
-                        end -= 1;
+                    if at < prev_pos {
+                        if let Some((amp_pos, b'&')) = hcur.prev_pos_before(from, at) {
+                            end = amp_pos;
+                            continue;
+                        }
                     }
+                    end = prev_pos;
                 }
                 _ => break,
             }
@@ -2709,7 +2765,7 @@ impl SpanOps for SliceAhead<'_> {
     }
 
     fn scan_colon_email(&self, after_colon: usize, limit: usize) -> (bool, usize) {
-        scan_colon_email_in_store(self.store, after_colon, limit)
+        scan_colon_email_in_store(self.store, self.holes, after_colon, limit)
     }
 
     fn bra_open_bounds(&self, piece_owner: OwnerId, local_ord: u32) -> Option<Bounds> {

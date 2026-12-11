@@ -1,17 +1,14 @@
 //! Isolated `L3` ATX heading (`# ... ###### {attrs}`) element.
 
-use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{
-    ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
-};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, CommandHooks, DraftEvent, ElementSpec, FlowKind, LowerView,
-    ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, CommandHooks, ElementSpec,
+    FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    peel_line_tail_attributes, scan_indent_at, skip_spaces_tabs, strip_line_end,
-    trim_end_spaces_tabs, LinePos,
+    scan_indent_at, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -32,13 +29,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks::simple(open, None)),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
+        lower_block: Some(lower_block),
         command: Some(CommandHooks::PREFIX_ATOM),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -75,31 +71,13 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::HEADING_ATX.0,
         );
     }
-    probe.emit_delimiter(
-        Bounds::new(nb.pos, open_end),
-        MarkRole::Open,
-        MarkState::Paired,
-        RuleId::HEADING_ATX,
-    );
 
     let after_open = skip_spaces_tabs(probe.store, open_end, line_no_eol);
-    let mut peeled = None;
-    let mut text_end = if probe.has_feature(Feature::Attributes) {
-        if let Some((te, brace_pos, parsed)) =
-            peel_line_tail_attributes(probe.store, after_open, line_no_eol)
-        {
-            if probe.inline_crosses_cut(Bounds::new(after_open, parsed.end_pos), brace_pos) {
-                trim_end_spaces_tabs(probe.store, after_open, line_no_eol)
-            } else {
-                peeled = Some((Bounds::new(brace_pos, parsed.end_pos), parsed));
-                te
-            }
-        } else {
-            trim_end_spaces_tabs(probe.store, after_open, line_no_eol)
-        }
-    } else {
-        trim_end_spaces_tabs(probe.store, after_open, line_no_eol)
-    };
+    let peeled = probe.peel_tail_inline_attrs(after_open, line_no_eol, true);
+    let mut text_end = peeled.as_ref().map_or_else(
+        || trim_end_spaces_tabs(probe.store, after_open, line_no_eol),
+        |(te, _)| *te,
+    );
 
     let pre_close_end = text_end;
     let mut close_hash_start = text_end;
@@ -120,33 +98,20 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         }
     }
 
+    probe.emit_delimiter(
+        Bounds::new(nb.pos, open_end),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::HEADING_ATX,
+    );
     if after_open < text_end {
         probe.emit_host(Bounds::new(after_open, text_end), 0, false);
     }
     if let Some(cs) = close_seq {
         probe.emit_delimiter(cs, MarkRole::Close, MarkState::Paired, RuleId::HEADING_ATX);
     }
-    if let Some((ab, pa)) = peeled {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.emit_enter(
-            ab.start,
-            ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        );
-        probe.sink.events.push(DraftEvent::Leaf {
-            bounds: ab,
-            tag: RecTag::CONTENT,
-            flag: u8::from(anc_slot != NONE_LINK),
-            rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-            text_slot: anc_slot,
-        });
-        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
+    if let Some((_, attr_sink)) = peeled {
+        probe.emit_claim_sink(attr_sink, false);
     }
 
     ProbeOutcome::Claim {
@@ -161,6 +126,21 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         },
         flow: FlowKind::OneLine,
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let content = view.assemble_inlines(children, true);
+    let level = u8::try_from(state.flag).unwrap_or(1).clamp(1, 6);
+    let span = view.leaf_span(view.lead_start, view.raw_bounds.end);
+    let mut node = Node::new(Kind::Heading { level, content }, span);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    BuiltChild::block_node(RuleId::HEADING_ATX, state, view.raw_bounds, node)
 }
 
 #[allow(clippy::cast_possible_truncation)]

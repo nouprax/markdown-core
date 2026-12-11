@@ -1,19 +1,21 @@
 //! Isolated `L3` fenced code / formula block (```` ``` ```` / `~~~`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, CommandHooks, ContOutcome, DraftEvent, ElementSpec, FlowKind,
-    LowerView, ProbeOutcome, SemanticHooks, SlotSpec,
+    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, CommandHooks, ContOutcome,
+    ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks, SlotSpec,
 };
 use crate::text::CloserMask;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    consume_indent_cols, decode_string_content, is_blank_range, peel_line_tail_attributes,
-    scan_indent_at, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos,
+    consume_indent_cols, decode_string_content, is_blank_range, scan_indent_at, skip_spaces_tabs,
+    strip_line_end, trim_end_spaces_tabs, LinePos,
 };
+
+const TRIM_WS: &[char] = &[' ', '\t', '\n', '\r'];
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::RAW_FLOW,
@@ -35,16 +37,13 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
-    }),
+    block: Some(BlockHooks::simple(open, Some(cont))),
     inline: None,
     semantic: SemanticHooks {
-        lower,
+        lower_block: Some(lower_block),
         slots: &[SlotSpec::one(4, b"```"), SlotSpec::one(4, b"~~~")],
-        spell: None,
         command: Some(CommandHooks::paired("```\n", "\n```")),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -90,28 +89,18 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     let info_start = skip_spaces_tabs(probe.store, after_fence, line_no_eol);
-    let mut peeled_attrs = None;
-    let info_end = if probe.has_feature(Feature::Attributes) {
-        if let Some((text_end, brace_pos, parsed)) =
-            peel_line_tail_attributes(probe.store, info_start, line_no_eol)
-        {
-            peeled_attrs = Some((Bounds::new(brace_pos, parsed.end_pos), parsed));
-            text_end
-        } else {
-            trim_end_spaces_tabs(probe.store, info_start, line_no_eol)
-        }
-    } else {
-        trim_end_spaces_tabs(probe.store, info_start, line_no_eol)
-    };
+    let peeled_attrs = probe.peel_tail_inline_attrs(info_start, line_no_eol, false);
+    let info_end = peeled_attrs.as_ref().map_or_else(
+        || trim_end_spaces_tabs(probe.store, info_start, line_no_eol),
+        |(te, _)| *te,
+    );
 
     let mut info_slot = NONE_LINK;
     let mut is_formula = false;
     if info_start < info_end {
         let raw_info = probe.store.slice_str(Bounds::new(info_start, info_end));
         let decoded = decode_string_content(&raw_info, true, false);
-        if probe.has_feature(Feature::Formulas)
-            && decoded.trim_matches([' ', '\t', '\n', '\r']) == "formula"
-        {
+        if probe.has_feature(Feature::Formulas) && decoded.trim_matches(TRIM_WS) == "formula" {
             is_formula = true;
         }
         info_slot = probe.push_text(decoded);
@@ -140,54 +129,55 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         );
     }
     if info_start < info_end {
-        probe.emit_leaf(
-            Bounds::new(info_start, info_end),
-            RecTag::LITERAL,
-            0,
-            RuleId::RAW_FLOW.0,
-        );
-    }
-    let mut head_cur = info_end.max(after_fence);
-    if !is_formula {
-        if let Some((ab, pa)) = peeled_attrs {
-            if head_cur < ab.start {
-                probe.emit_leaf(
-                    Bounds::new(head_cur, ab.start),
-                    RecTag::SPACE,
-                    0,
-                    RuleId::RAW_FLOW.0,
-                );
+        let allow_esc = probe.has_rule(RuleId::CHAR_ESCAPE);
+        let allow_ref = probe.has_rule(RuleId::CHAR_REFERENCE);
+        let base_cur = probe.store.cursor_in(Bounds::new(info_start, info_end));
+        let mut split_cur = base_cur;
+        while let Some(b) = split_cur.peek() {
+            if matches!(b, b' ' | b'\t') {
+                break;
             }
-            let attr_slot = probe.push_attrs(pa.attrs);
-            let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-            probe.emit_enter(
-                ab.start,
-                ElemState {
-                    rule: RuleId::ATTRIBUTES_INLINE,
-                    flag: 0,
-                    word_a: 0,
-                    word_b: 0,
-                    aux: (1u32 << 31) | attr_slot,
-                },
+            if b == b'\\'
+                && split_cur
+                    .peek_rel(1)
+                    .is_some_and(|n| n.is_ascii_punctuation())
+            {
+                split_cur.step(2);
+            } else {
+                split_cur.step(1);
+            }
+        }
+        let first_part_end = split_cur.pos();
+        probe.sink.push_str_leaves(
+            &base_cur,
+            Bounds::new(info_start, first_part_end),
+            RecTag::LITERAL,
+            RuleId::RAW_FLOW,
+            allow_esc,
+            allow_ref,
+        );
+        let meta_start = skip_spaces_tabs(probe.store, first_part_end, info_end);
+        if first_part_end < meta_start {
+            probe.emit_leaf(
+                Bounds::new(first_part_end, meta_start),
+                RecTag::SPACE,
+                0,
+                RuleId::RAW_FLOW.0,
             );
-            probe.sink.events.push(DraftEvent::Leaf {
-                bounds: ab,
-                tag: RecTag::CONTENT,
-                flag: u8::from(anc_slot != NONE_LINK),
-                rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-                text_slot: anc_slot,
-            });
-            probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
-            head_cur = ab.end;
+        }
+        if meta_start < info_end {
+            probe.sink.push_str_leaves(
+                &base_cur,
+                Bounds::new(meta_start, info_end),
+                RecTag::LITERAL,
+                RuleId::RAW_FLOW,
+                allow_esc,
+                allow_ref,
+            );
         }
     }
-    if head_cur < line_no_eol {
-        probe.emit_leaf(
-            Bounds::new(head_cur, line_no_eol),
-            RecTag::SPACE,
-            0,
-            RuleId::RAW_FLOW.0,
-        );
+    if let Some((_, attr_sink)) = peeled_attrs {
+        probe.emit_claim_sink(attr_sink, false);
     }
     if line_no_eol < probe.line_bounds.end {
         probe.emit_leaf(
@@ -279,7 +269,7 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
     let (_, next_lp) = consume_indent_cols(probe.store, line_no_eol, start_lp, 0, fence_indent)
         .unwrap_or((0, start_lp));
     let cut = if next_lp.virt_spaces > 0 {
-        next_lp.pos.saturating_sub(1)
+        next_lp.pos.saturating_sub(1).max(from)
     } else {
         next_lp.pos
     };
@@ -313,7 +303,6 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
             RuleId::RAW_FLOW.0,
         );
     } else if next_lp.virt_spaces == 0 && next_lp.pos == line_no_eol {
-        // Fully dedented or container-prefixed empty content line at EOF without a line break.
         state.flag |= 1 << 3;
     }
 
@@ -321,6 +310,61 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         next_pos: probe.line_bounds.end,
         state,
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let closed = (state.flag & 1) != 0;
+    let is_formula = (state.flag & 4) != 0 && view.has_feature(Feature::Formulas);
+    let has_vacant_eof_line = !closed && (state.flag & (1 << 3)) != 0;
+    let literal = view.fenced_literal(has_vacant_eof_line);
+    let stop_end = if closed {
+        raw_bounds.end
+    } else {
+        let ended_on_eol = view.leaves.last().is_some_and(|l| {
+            l.tag == RecTag::SPACE && (l.flag == 1 || l.flag == 3) && l.bounds.end == raw_bounds.end
+        });
+        view.stop_at_doc_end(lead_start, raw_bounds.end, ended_on_eol)
+    };
+    let span = view.leaf_span(lead_start, stop_end);
+    if is_formula {
+        let node = Node::new(
+            Kind::FormulaBlock {
+                literal: literal.trim_matches(TRIM_WS).to_string(),
+            },
+            span,
+        );
+        return BuiltChild::block_node(RuleId::RAW_FLOW, state, raw_bounds, node);
+    }
+    let info = (state.aux != NONE_LINK)
+        .then(|| view.aux_text(state.aux).map(str::to_string))
+        .flatten();
+    let language = info.as_deref().and_then(|inf| {
+        inf.trim_start_matches([' ', '\t'])
+            .split([' ', '\t'])
+            .next()
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+    });
+    let mut node = Node::new(
+        Kind::CodeBlock {
+            info,
+            language,
+            literal,
+            fenced: true,
+            closed,
+        },
+        span,
+    );
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    BuiltChild::block_node(RuleId::RAW_FLOW, state, raw_bounds, node)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {

@@ -1,7 +1,8 @@
-//! Pure `L2` callback traits, scoped probes, stack items, and `TapeBuilder`
-//! connecting the sole `L2` scheduler to isolated `L3` syntax elements.
+//! Pure `L2` callback traits, scoped probes, stack items, lowering contracts,
+//! and [`TapeBuilder`] connecting the sole `L2` scheduler to isolated `L3`
+//! syntax elements.
 
-use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node, Status};
 use crate::contract::{
     DefKey, DefRecord, Feature, MarkRole, MarkState, Phase, RecTag, RuleId, TapeAux, TapeRec,
     EXIT_FOLDED, NONE_LINK,
@@ -9,9 +10,14 @@ use crate::contract::{
 pub use crate::contract::{ElemState, Miss, OwnerId};
 use crate::sum::SumTree;
 use crate::text::{RopeCursor, TextStore};
+use crate::util::parts::{
+    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, unpipe_cell, LinePos,
+};
 
 /// Flag bit on `RecTag::EXIT` indicating an inherited frame closed at `prev_end < piece_bounds.start`.
 pub const EXIT_BEFORE_PIECE: u8 = 2;
+/// Flag bit on a delimiter leaf indicating it is the continuation slice of a token split across a piece cut.
+pub const SPLIT_CONT_LEAF: u8 = 1 << 6;
 
 /// 256-bit starter byte mask (`4 * u64`, `Copy`, `const`-constructible).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -499,8 +505,16 @@ impl<'a> SpanAhead<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlowKind {
     OneLine,
-    Container { indent_cols: u16 },
-    RawLeaf { concrete: bool, closer_mask: u16 },
+    /// Single-line container header (e.g. callout `[!NOTE] Title`) that leaves the enclosing
+    /// container open to lazy continuation on the immediately following non-blank line.
+    ContainerHeader,
+    Container {
+        indent_cols: u16,
+    },
+    RawLeaf {
+        concrete: bool,
+        closer_mask: u16,
+    },
     Prose,
     TableRows,
 }
@@ -537,6 +551,9 @@ pub enum DraftEvent {
 /// Transactional scratch sink for one block callback invocation (`open` or `cont`).
 #[derive(Clone, Debug, Default)]
 pub struct ClaimSink {
+    /// Optional events emitted onto a prior prose frame right before [`ProbeOutcome::FoldPrior`]
+    /// (e.g. peeled `{attrs}` on the last line of a Setext heading).
+    pub pre_events: Vec<DraftEvent>,
     pub events: Vec<DraftEvent>,
     pub defs: Vec<DefRecord>,
     pub texts: Vec<Box<str>>,
@@ -545,6 +562,7 @@ pub struct ClaimSink {
 
 impl ClaimSink {
     pub fn clear(&mut self) {
+        self.pre_events.clear();
         self.events.clear();
         self.defs.clear();
         self.texts.clear();
@@ -611,6 +629,154 @@ impl ClaimSink {
     pub fn push_def(&mut self, def: DefRecord) {
         self.defs.push(def);
     }
+
+    pub fn push_parsed_attrs_frame(
+        &mut self,
+        attr_rule: RuleId,
+        flag: u16,
+        bounds: Bounds,
+        parsed: crate::util::parts::ParsedAttrs,
+    ) {
+        let attr_slot = self.push_attrs(parsed.attrs);
+        let mut anc_slot = parsed.anchor.map_or(NONE_LINK, |anc| self.push_text(anc));
+        self.push_enter(
+            bounds.start,
+            ElemState {
+                rule: attr_rule,
+                flag,
+                word_a: 0,
+                word_b: 0,
+                aux: (1u32 << 31) | attr_slot,
+            },
+        );
+        if bounds.start < bounds.end {
+            let open_end = (bounds.start + 1).min(bounds.end);
+            let close_start = bounds.end.saturating_sub(1).max(open_end);
+            self.push_leaf(
+                Bounds::new(bounds.start, open_end),
+                RecTag::delimiter(MarkRole::Open, MarkState::Paired),
+                0,
+                attr_rule.0,
+            );
+            let mut cur_pos = open_end;
+            for &(mark_at, role) in &parsed.inner_marks {
+                if mark_at >= cur_pos && mark_at < close_start {
+                    if cur_pos < mark_at {
+                        self.events.push(DraftEvent::Leaf {
+                            bounds: Bounds::new(cur_pos, mark_at),
+                            tag: RecTag::CONTENT,
+                            flag: u8::from(anc_slot != NONE_LINK),
+                            rule_or_depth: attr_rule.0,
+                            text_slot: anc_slot,
+                        });
+                        anc_slot = NONE_LINK;
+                    }
+                    self.push_leaf(
+                        Bounds::new(mark_at, mark_at + 1),
+                        RecTag::delimiter(role, MarkState::Paired),
+                        0,
+                        attr_rule.0,
+                    );
+                    cur_pos = mark_at + 1;
+                }
+            }
+            if cur_pos < close_start || anc_slot != NONE_LINK {
+                self.events.push(DraftEvent::Leaf {
+                    bounds: Bounds::new(cur_pos, close_start.max(cur_pos)),
+                    tag: RecTag::CONTENT,
+                    flag: u8::from(anc_slot != NONE_LINK),
+                    rule_or_depth: attr_rule.0,
+                    text_slot: anc_slot,
+                });
+            }
+            if close_start < bounds.end {
+                self.push_leaf(
+                    Bounds::new(close_start, bounds.end),
+                    RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+                    0,
+                    attr_rule.0,
+                );
+            }
+        }
+        self.push_exit(bounds.end, attr_rule);
+    }
+
+    pub fn push_str_leaves(
+        &mut self,
+        base_cur: &RopeCursor<'_>,
+        bounds: Bounds,
+        default_tag: RecTag,
+        owner_rule: RuleId,
+        allow_esc: bool,
+        allow_ref: bool,
+    ) {
+        if bounds.start >= bounds.end {
+            return;
+        }
+        let delims =
+            crate::util::parts::scan_str_delims_cur(base_cur, bounds, allow_esc, allow_ref);
+        let mut cur_pos = bounds.start;
+        for (d_bounds, role, st) in delims {
+            if cur_pos < d_bounds.start {
+                self.push_leaf(
+                    Bounds::new(cur_pos, d_bounds.start),
+                    default_tag,
+                    0,
+                    owner_rule.0,
+                );
+            }
+            self.push_leaf(d_bounds, RecTag::delimiter(role, st), 0, 0);
+            cur_pos = d_bounds.end;
+        }
+        if cur_pos < bounds.end {
+            self.push_leaf(
+                Bounds::new(cur_pos, bounds.end),
+                default_tag,
+                0,
+                owner_rule.0,
+            );
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn append_from(&mut self, other: Self, into_pre_events: bool) {
+        let text_base = self.texts.len() as u32;
+        let attr_base = self.attrs.len() as u32;
+        self.texts.extend(other.texts);
+        self.attrs.extend(other.attrs);
+        self.defs.extend(other.defs);
+
+        let remap_event = |mut ev: DraftEvent| -> DraftEvent {
+            match &mut ev {
+                DraftEvent::Enter { state, .. } => {
+                    if state.aux != NONE_LINK {
+                        if (state.aux & (1u32 << 31)) != 0 {
+                            let idx = state.aux & 0x7FFF_FFFF;
+                            state.aux = (1u32 << 31) | (idx + attr_base);
+                        } else {
+                            state.aux += text_base;
+                        }
+                    }
+                }
+                DraftEvent::Leaf { text_slot, .. } => {
+                    if *text_slot != NONE_LINK {
+                        *text_slot += text_base;
+                    }
+                }
+                DraftEvent::Exit { .. } | DraftEvent::Host(_) => {}
+            }
+            ev
+        };
+
+        let dst = if into_pre_events {
+            &mut self.pre_events
+        } else {
+            &mut self.events
+        };
+        for ev in other.pre_events.into_iter().chain(other.events) {
+            dst.push(remap_event(ev));
+        }
+    }
 }
 
 /// Scoped block probe passed from `Kernel` (`L2`) into [`BlockHooks`] (`L3`).
@@ -635,6 +801,8 @@ pub struct BlockProbe<'a, 'b> {
     pub containers: &'b [ElemState],
     pub lazy_containers: &'b [ElemState],
     pub holes: &'b [Bounds],
+    pub prose_lines: &'b [Bounds],
+    pub prose_holes: &'b [Bounds],
     pub sink: &'b mut ClaimSink,
 }
 
@@ -644,6 +812,20 @@ impl BlockProbe<'_, '_> {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
     }
 
+    #[inline]
+    pub fn has_rule(&self, id: RuleId) -> bool {
+        self.table_opt.is_none_or(|t| t.has_rule(id))
+    }
+
+    #[inline]
+    pub fn prior_is_prose_fallback(&self) -> bool {
+        let Some(prior) = self.prior_peer else {
+            return false;
+        };
+        self.table_opt
+            .is_some_and(|t| t.is_prose_fallback(prior.rule))
+    }
+
     pub fn inline_crosses_cut(&self, bounds: Bounds, cut: usize) -> bool {
         let Some(table) = self.table_opt else {
             return false;
@@ -651,12 +833,75 @@ impl BlockProbe<'_, '_> {
         super::inline::inline_crosses_cut(self.store, table, bounds, self.holes, cut)
     }
 
-    pub fn next_line_flow_pos(&self, next_line: Bounds) -> Option<crate::util::parts::LinePos> {
-        let lp = crate::util::parts::continue_containers_on_line(
-            self.store,
-            next_line,
-            self.lazy_containers,
-        )?;
+    /// Simulates continuation of `stack` across `next_line` by invoking each container's
+    /// registered [`BlockHooks::cont`] callback in [`PhaseTable`] (the single unified
+    /// container state machine).
+    pub fn continue_containers_on_line(
+        &self,
+        next_line: Bounds,
+        stack: &[ElemState],
+    ) -> Option<LinePos> {
+        let table = self.table_opt?;
+        let mut pos = next_line.start;
+        let mut col = 1usize;
+        let mut virt_spaces = 0u8;
+        let mut scratch = ClaimSink::default();
+
+        for &frame_state in stack {
+            let spec = table.spec_of(frame_state.rule)?;
+            let cont_fn = spec.block.and_then(|b| b.cont)?;
+            let cur = self.store.cursor_in(Bounds::new(pos, next_line.end));
+            let (raw_indent, _) = super::run::scan_indent(cur, col + usize::from(virt_spaces));
+            let indent_cols = usize::from(virt_spaces) + raw_indent;
+            scratch.clear();
+            let mut child_probe = BlockProbe {
+                features: self.features,
+                table_opt: self.table_opt,
+                store: self.store,
+                cursor: cur,
+                line_bounds: next_line,
+                indent_cols,
+                start_col: col,
+                virt_spaces,
+                out_virt_spaces: 0,
+                at_doc_start: false,
+                blank_before: false,
+                prose_open: false,
+                pierced: false,
+                active_flow: None,
+                prior_peer: None,
+                uncontinued_container: None,
+                containers: stack,
+                lazy_containers: stack,
+                holes: &[],
+                prose_lines: &[],
+                prose_holes: &[],
+                sink: &mut scratch,
+            };
+            match cont_fn(&mut child_probe, frame_state) {
+                ContOutcome::Continue { next_pos, .. } => {
+                    let next_pos = next_pos.max(pos).min(next_line.end);
+                    col = super::run::advance_col_in(
+                        self.store,
+                        pos,
+                        next_pos,
+                        col,
+                        virt_spaces,
+                        child_probe.out_virt_spaces,
+                    );
+                    pos = next_pos;
+                    virt_spaces = child_probe.out_virt_spaces;
+                }
+                ContOutcome::Close { .. } | ContOutcome::End { .. } => return None,
+            }
+        }
+        Some(LinePos::new(pos, col, virt_spaces))
+    }
+
+    /// Continues `self.lazy_containers` on `next_line` via [`Self::continue_containers_on_line`]
+    /// and verifies no new `Phase::Container` pierces at the resulting position.
+    pub fn next_line_flow_pos(&self, next_line: Bounds) -> Option<LinePos> {
+        let lp = self.continue_containers_on_line(next_line, self.lazy_containers)?;
         if let Some(table) = self.table_opt {
             let cur = self.store.cursor_in(Bounds::new(lp.pos, next_line.end));
             let first_byte = if lp.virt_spaces > 0 {
@@ -696,6 +941,8 @@ impl BlockProbe<'_, '_> {
                         containers: self.lazy_containers,
                         lazy_containers: self.lazy_containers,
                         holes: &[],
+                        prose_lines: &[],
+                        prose_holes: &[],
                         sink: &mut scratch,
                     };
                     if matches!((hooks.open)(&mut child_probe), ProbeOutcome::Claim { .. }) {
@@ -705,6 +952,315 @@ impl BlockProbe<'_, '_> {
             }
         }
         Some(lp)
+    }
+
+    /// Checks whether any active `Phase::FlowLeaf` element with [`BlockHooks::preempts_container`]
+    /// claims the current line starting at `at_pos` (e.g. thematic break `- - -` preempting list item).
+    pub fn preempted_at_flow_leaf(&self, at_pos: usize) -> bool {
+        let Some(table) = self.table_opt else {
+            return false;
+        };
+        let Some(byte) = self.store.byte_at(at_pos) else {
+            return false;
+        };
+        let (specs, cand_indices) = table.candidates_at(Phase::FlowLeaf, byte);
+        let cur = self
+            .store
+            .cursor_in(Bounds::new(self.cursor.pos(), self.line_bounds.end));
+        let mut scratch = ClaimSink::default();
+        for &spec_idx in cand_indices {
+            let spec = &specs[spec_idx as usize];
+            let Some(hooks) = spec.block else {
+                continue;
+            };
+            if !hooks.preempts_container {
+                continue;
+            }
+            scratch.clear();
+            let mut child_probe = BlockProbe {
+                features: self.features,
+                table_opt: self.table_opt,
+                store: self.store,
+                cursor: cur,
+                line_bounds: self.line_bounds,
+                indent_cols: self.indent_cols,
+                start_col: self.start_col,
+                virt_spaces: self.virt_spaces,
+                out_virt_spaces: 0,
+                at_doc_start: self.at_doc_start,
+                blank_before: self.blank_before,
+                prose_open: self.prose_open,
+                pierced: self.pierced,
+                active_flow: self.active_flow,
+                prior_peer: self.prior_peer,
+                uncontinued_container: self.uncontinued_container,
+                containers: self.containers,
+                lazy_containers: self.lazy_containers,
+                holes: self.holes,
+                prose_lines: self.prose_lines,
+                prose_holes: self.prose_holes,
+                sink: &mut scratch,
+            };
+            if matches!((hooks.open)(&mut child_probe), ProbeOutcome::Claim { .. }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks whether any active `Phase::ContentDef` element claims `bounds` (used by `def_term`
+    /// so `[ref]: url` yields to active reference definitions solely via [`PhaseTable`]).
+    pub fn matches_content_def(&self, bounds: Bounds) -> bool {
+        let Some(table) = self.table_opt else {
+            return false;
+        };
+        let Some(byte) = self.store.byte_at(bounds.start) else {
+            return false;
+        };
+        let (specs, cand_indices) = table.candidates_at(Phase::ContentDef, byte);
+        let cur = self.store.cursor_in(bounds);
+        let mut scratch = ClaimSink::default();
+        for &spec_idx in cand_indices {
+            let spec = &specs[spec_idx as usize];
+            let Some(hooks) = spec.block else {
+                continue;
+            };
+            scratch.clear();
+            let mut child_probe = BlockProbe {
+                features: self.features,
+                table_opt: self.table_opt,
+                store: self.store,
+                cursor: cur,
+                line_bounds: bounds,
+                indent_cols: 0,
+                start_col: 1,
+                virt_spaces: 0,
+                out_virt_spaces: 0,
+                at_doc_start: false,
+                blank_before: false,
+                prose_open: false,
+                pierced: false,
+                active_flow: None,
+                prior_peer: None,
+                uncontinued_container: None,
+                containers: self.containers,
+                lazy_containers: self.lazy_containers,
+                holes: &[],
+                prose_lines: &[],
+                prose_holes: &[],
+                sink: &mut scratch,
+            };
+            if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
+                if next_pos >= bounds.end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Counts how many leading lines of `self.prose_lines` are consumed by active
+    /// `Phase::ContentDef` rules in [`PhaseTable`].
+    pub fn count_front_prose_defs(&self) -> usize {
+        let Some(table) = self.table_opt else {
+            return 0;
+        };
+        let def_specs = table.rules_in(Phase::ContentDef);
+        if def_specs.is_empty() || self.prose_lines.is_empty() {
+            return 0;
+        }
+        let prose_end = self.prose_lines[self.prose_lines.len() - 1].end;
+        let mut line_idx = 0usize;
+        let mut scratch = ClaimSink::default();
+
+        while line_idx < self.prose_lines.len() {
+            let cur_line = self.prose_lines[line_idx];
+            let (raw_indent, non_blank) =
+                super::run::scan_indent(self.store.cursor_in(cur_line), 1);
+            if raw_indent >= 4 || non_blank >= cur_line.end {
+                break;
+            }
+            let Some(first_byte) = self.store.byte_at(non_blank) else {
+                break;
+            };
+            let (specs, cand_indices) = table.candidates_at(Phase::ContentDef, first_byte);
+            let mut matched_to: Option<usize> = None;
+            for &spec_idx in cand_indices {
+                let spec = &specs[spec_idx as usize];
+                let Some(hooks) = spec.block else {
+                    continue;
+                };
+                scratch.clear();
+                let mut child_probe = BlockProbe {
+                    features: self.features,
+                    table_opt: self.table_opt,
+                    store: self.store,
+                    cursor: self.store.cursor_in(Bounds::new(cur_line.start, prose_end)),
+                    line_bounds: Bounds::new(cur_line.start, prose_end),
+                    indent_cols: raw_indent,
+                    start_col: 1,
+                    virt_spaces: 0,
+                    out_virt_spaces: 0,
+                    at_doc_start: false,
+                    blank_before: false,
+                    prose_open: false,
+                    pierced: false,
+                    active_flow: None,
+                    prior_peer: None,
+                    uncontinued_container: None,
+                    containers: self.containers,
+                    lazy_containers: self.lazy_containers,
+                    holes: self.prose_holes,
+                    prose_lines: &[],
+                    prose_holes: &[],
+                    sink: &mut scratch,
+                };
+                if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
+                    matched_to = Some(next_pos);
+                    break;
+                }
+            }
+            let Some(def_end) = matched_to else {
+                break;
+            };
+            let mut next_idx = line_idx;
+            while next_idx < self.prose_lines.len() && self.prose_lines[next_idx].end <= def_end {
+                next_idx += 1;
+            }
+            if next_idx == line_idx {
+                next_idx += 1;
+            }
+            line_idx = next_idx;
+        }
+        line_idx
+    }
+
+    /// Claims the current line as a fresh `FlowKind::Prose` block using the active
+    /// prose fallback rule from [`PhaseTable`] (or refuses if none is enabled).
+    pub fn claim_prose_fallback(&self) -> ProbeOutcome {
+        if let Some(rule) = self
+            .table_opt
+            .and_then(super::table::PhaseTable::prose_fallback_rule)
+        {
+            ProbeOutcome::Claim {
+                next_pos: self.line_bounds.end,
+                read_to: self.line_bounds.end,
+                state: ElemState {
+                    rule,
+                    ..ElemState::default()
+                },
+                flow: FlowKind::Prose,
+            }
+        } else {
+            ProbeOutcome::Miss(Miss::Refused {
+                at: self.line_bounds.end,
+            })
+        }
+    }
+
+    /// Dispatches single-line trailing `{attrs}` peeling through any active `Phase::InlineLexical`
+    /// element implementing [`InlineHooks::peel_line_tail`], returning `Some((trimmed_content_end, attr_sink))`
+    /// so the caller can emit `attr_sink` at its exact monotonic byte position via [`Self::emit_claim_sink`].
+    pub fn peel_tail_inline_attrs(
+        &self,
+        content_start: usize,
+        line_no_eol: usize,
+        check_inline_cut: bool,
+    ) -> Option<(usize, ClaimSink)> {
+        let table = self.table_opt?;
+        let mut scratch = ClaimSink::default();
+        for spec in table.rules_in(Phase::InlineLexical) {
+            let Some(peel_fn) = spec.inline.and_then(|h| h.peel_line_tail) else {
+                continue;
+            };
+            scratch.clear();
+            if let Some((text_end, attr_bounds)) =
+                peel_fn(self.store, content_start, line_no_eol, &mut scratch)
+            {
+                if check_inline_cut
+                    && self.inline_crosses_cut(
+                        Bounds::new(content_start, attr_bounds.end),
+                        attr_bounds.start,
+                    )
+                {
+                    return None;
+                }
+                return Some((text_end, scratch));
+            }
+        }
+        None
+    }
+
+    pub fn emit_claim_sink(&mut self, other: ClaimSink, into_pre_events: bool) {
+        self.sink.append_from(other, into_pre_events);
+    }
+
+    /// Peels trailing `{attrs}` from the last buffered prose line (`self.prose_lines[front_def_lines..]`)
+    /// into `self.sink.pre_events` when folding a prior prose block (e.g. Setext heading),
+    /// returning `Some(trimmed_prose_end)` when attributes were peeled.
+    pub fn peel_prior_prose_tail_attrs(&mut self, front_def_lines: usize) -> Option<usize> {
+        let table = self.table_opt?;
+        let active_lines = self.prose_lines.get(front_def_lines..)?;
+        let last_idx = active_lines.len().checked_sub(1)?;
+        let last_line = active_lines[last_idx];
+        let last_no_eol = strip_line_end(self.store, last_line);
+        let skip_holes = |mut pos: usize, limit: usize, holes: &[Bounds]| -> usize {
+            let idx = holes.partition_point(|h| h.end <= pos);
+            for h in &holes[idx..] {
+                if h.start <= pos && pos < h.end {
+                    pos = h.end.min(limit);
+                } else {
+                    break;
+                }
+            }
+            pos
+        };
+        let last_start = skip_holes(last_line.start, last_no_eol, self.prose_holes);
+        if last_start >= last_no_eol {
+            return None;
+        }
+
+        let mut scratch = ClaimSink::default();
+        for spec in table.rules_in(Phase::InlineLexical) {
+            let Some(peel_fn) = spec.inline.and_then(|h| h.peel_line_tail) else {
+                continue;
+            };
+            scratch.clear();
+            let Some((text_end, attr_bounds)) =
+                peel_fn(self.store, last_start, last_no_eol, &mut scratch)
+            else {
+                continue;
+            };
+            if self.inline_crosses_cut(
+                Bounds::new(active_lines[0].start, attr_bounds.end),
+                attr_bounds.start,
+            ) {
+                return None;
+            }
+            let first_ink = skip_spaces_tabs(self.store, last_start, attr_bounds.start);
+            let trimmed_end = if text_end > first_ink {
+                text_end
+            } else if last_idx >= 1 {
+                let prev_line = active_lines[last_idx - 1];
+                let prev_no_eol = strip_line_end(self.store, prev_line);
+                let prev_start = skip_holes(prev_line.start, prev_no_eol, self.prose_holes);
+                let mut slashes = 0usize;
+                let mut pos = prev_no_eol;
+                while pos > prev_start && self.store.byte_at(pos - 1) == Some(b'\\') {
+                    slashes += 1;
+                    pos -= 1;
+                }
+                if slashes % 2 == 1 {
+                    return None;
+                }
+                trim_end_spaces_tabs(self.store, prev_start, prev_no_eol)
+            } else {
+                active_lines[0].start
+            };
+            self.sink.append_from(scratch, true);
+            return Some(trimmed_end);
+        }
+        None
     }
 
     #[inline]
@@ -776,6 +1332,7 @@ pub enum ProbeOutcome {
         read_to: usize,
         updated_prior: ElemState,
         close_prior: bool,
+        prose_end: Option<usize>,
     },
     Miss(Miss),
 }
@@ -788,11 +1345,41 @@ pub enum ContOutcome {
     End { read_to: usize },
 }
 
-/// Block-phase callback hooks on an [`ElementSpec`].
+/// Callback invoked when a prose fallback block closes to peel any trailing sidecar
+/// (e.g. `#id#` block identifier at the end of a paragraph).
+pub type PeelProseTailFn =
+    fn(&TextStore, &[Bounds], &[Bounds], usize, &mut ClaimSink) -> Option<usize>;
+
+/// Block-phase callback hooks and declarative properties on an [`ElementSpec`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 pub struct BlockHooks {
     pub open: fn(&mut BlockProbe<'_, '_>) -> ProbeOutcome,
     pub cont: Option<fn(&mut BlockProbe<'_, '_>, ElemState) -> ContOutcome>,
+    pub is_prose_fallback: bool,
+    pub is_blank_line: bool,
+    pub preempts_container: bool,
+    pub excludes_tail_blanks: bool,
+    pub in_table_cell: bool,
+    pub peel_prose_tail: Option<PeelProseTailFn>,
+}
+
+impl BlockHooks {
+    pub const fn simple(
+        open: fn(&mut BlockProbe<'_, '_>) -> ProbeOutcome,
+        cont: Option<fn(&mut BlockProbe<'_, '_>, ElemState) -> ContOutcome>,
+    ) -> Self {
+        Self {
+            open,
+            cont,
+            is_prose_fallback: false,
+            is_blank_line: false,
+            preempts_container: false,
+            excludes_tail_blanks: false,
+            in_table_cell: false,
+            peel_prose_tail: None,
+        }
+    }
 }
 
 /// Transactional scratch sink for one inline callback invocation (`scan`).
@@ -802,6 +1389,7 @@ pub struct InlineSink {
     pub texts: Vec<Box<str>>,
     pub attrs: Vec<Attributes>,
     pub unresolved_defs: Vec<(DefKey, Bounds)>,
+    pub post_marks: Vec<(Bounds, RecTag, u16)>,
 }
 
 impl InlineSink {
@@ -810,10 +1398,17 @@ impl InlineSink {
         self.texts.clear();
         self.attrs.clear();
         self.unresolved_defs.clear();
+        self.post_marks.clear();
     }
 
     pub fn push_unresolved_def(&mut self, probed_def: DefKey, label_bounds: Bounds) {
         self.unresolved_defs.push((probed_def, label_bounds));
+    }
+
+    pub fn push_post_mark(&mut self, bounds: Bounds, tag: RecTag, rule: RuleId) {
+        if bounds.start < bounds.end {
+            self.post_marks.push((bounds, tag, rule.0));
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -829,6 +1424,138 @@ impl InlineSink {
         self.attrs.push(item);
         slot
     }
+
+    pub fn push_leaf(&mut self, bounds: Bounds, tag: RecTag, flag: u8, rule_or_depth: u16) {
+        self.events.push(DraftEvent::Leaf {
+            bounds,
+            tag,
+            flag,
+            rule_or_depth,
+            text_slot: NONE_LINK,
+        });
+    }
+
+    pub fn push_parsed_attrs_leaves(
+        &mut self,
+        attr_rule: RuleId,
+        bounds: Bounds,
+        inner_marks: &[(usize, MarkRole)],
+        mut anc_slot: u32,
+    ) {
+        if bounds.start >= bounds.end {
+            return;
+        }
+        let open_end = (bounds.start + 1).min(bounds.end);
+        let close_start = bounds.end.saturating_sub(1).max(open_end);
+        self.push_leaf(
+            Bounds::new(bounds.start, open_end),
+            RecTag::delimiter(MarkRole::Open, MarkState::Paired),
+            0,
+            attr_rule.0,
+        );
+        let mut cur_pos = open_end;
+        for &(mark_at, role) in inner_marks {
+            if mark_at >= cur_pos && mark_at < close_start {
+                if cur_pos < mark_at {
+                    self.events.push(DraftEvent::Leaf {
+                        bounds: Bounds::new(cur_pos, mark_at),
+                        tag: RecTag::CONTENT,
+                        flag: u8::from(anc_slot != NONE_LINK),
+                        rule_or_depth: attr_rule.0,
+                        text_slot: anc_slot,
+                    });
+                    anc_slot = NONE_LINK;
+                }
+                self.push_leaf(
+                    Bounds::new(mark_at, mark_at + 1),
+                    RecTag::delimiter(role, MarkState::Paired),
+                    0,
+                    attr_rule.0,
+                );
+                cur_pos = mark_at + 1;
+            }
+        }
+        if cur_pos < close_start || anc_slot != NONE_LINK {
+            self.events.push(DraftEvent::Leaf {
+                bounds: Bounds::new(cur_pos, close_start.max(cur_pos)),
+                tag: RecTag::CONTENT,
+                flag: u8::from(anc_slot != NONE_LINK),
+                rule_or_depth: attr_rule.0,
+                text_slot: anc_slot,
+            });
+        }
+        if close_start < bounds.end {
+            self.push_leaf(
+                Bounds::new(close_start, bounds.end),
+                RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+                0,
+                attr_rule.0,
+            );
+        }
+    }
+
+    pub fn push_parsed_attrs_frame(
+        &mut self,
+        attr_rule: RuleId,
+        flag: u16,
+        bounds: Bounds,
+        parsed: crate::util::parts::ParsedAttrs,
+    ) {
+        let attr_slot = self.push_attrs(parsed.attrs);
+        let anc_slot = parsed.anchor.map_or(NONE_LINK, |anc| self.push_text(anc));
+        self.events.push(DraftEvent::Enter {
+            start: bounds.start,
+            state: ElemState {
+                rule: attr_rule,
+                flag,
+                word_a: 0,
+                word_b: 0,
+                aux: (1u32 << 31) | attr_slot,
+            },
+        });
+        self.push_parsed_attrs_leaves(attr_rule, bounds, &parsed.inner_marks, anc_slot);
+        self.events.push(DraftEvent::Exit {
+            end: bounds.end,
+            rule: attr_rule,
+        });
+    }
+
+    pub fn push_str_leaves(
+        &mut self,
+        base_cur: &RopeCursor<'_>,
+        bounds: Bounds,
+        default_tag: RecTag,
+        owner_rule: RuleId,
+        allow_esc: bool,
+        allow_ref: bool,
+    ) {
+        if bounds.start >= bounds.end {
+            return;
+        }
+        let delims =
+            crate::util::parts::scan_str_delims_cur(base_cur, bounds, allow_esc, allow_ref);
+        let mut cur_pos = bounds.start;
+        for (d_bounds, role, st) in delims {
+            if cur_pos < d_bounds.start {
+                self.push_leaf(
+                    Bounds::new(cur_pos, d_bounds.start),
+                    default_tag,
+                    0,
+                    owner_rule.0,
+                );
+            }
+            self.push_leaf(d_bounds, RecTag::delimiter(role, st), 0, 0);
+            cur_pos = d_bounds.end;
+        }
+        if cur_pos < bounds.end {
+            self.push_leaf(
+                Bounds::new(cur_pos, bounds.end),
+                default_tag,
+                0,
+                owner_rule.0,
+            );
+        }
+    }
 }
 
 /// Scoped inline probe passed from `Kernel` (`L2`) into [`InlineHooks`] (`L3`).
@@ -842,9 +1569,12 @@ pub struct InlineProbe<'a, 'b> {
     pub in_label: bool,
     pub in_bracket: bool,
     pub after_note_open: bool,
+    pub prev_attaches_attrs: bool,
+    pub prev_is_escape: bool,
     pub prev_scalar: Option<char>,
     pub prev_atom: Option<RuleId>,
     pub prev_plain_dollars: usize,
+    pub opened_end: Option<usize>,
     pub ahead: SpanAhead<'b>,
     pub defs: DefLookup<'b>,
     pub barren: &'b mut BarrenCache,
@@ -855,6 +1585,14 @@ impl InlineProbe<'_, '_> {
     #[inline]
     pub fn has_feature(&self, feature: Feature) -> bool {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
+    }
+
+    /// Records that the opener prefix `[start..open_end)` of this inline construct is whole
+    /// (matching `Tokenizer::opened`), so if completion fails it is ranked and emitted as an
+    /// unclosed marker (`Miss::Exhausted`) or literal marker (`Miss::Refused`).
+    #[inline]
+    pub fn note_opened(&mut self, open_end: usize) {
+        self.opened_end = Some(open_end);
     }
 
     #[inline]
@@ -926,12 +1664,19 @@ pub enum InlineOutcome {
         read_to: usize,
         token: PairToken,
     },
+    /// Consumes `[pos..next_pos)` as plain text while recording `read_to` lookahead
+    /// (e.g. `mailto:` / `xmpp:` scheme validation before Stage-C email resolution).
+    Plain {
+        next_pos: usize,
+        read_to: usize,
+    },
     Miss(Miss),
 }
 
 /// Context passed to [`InlineHooks::pair`] when evaluating `(open, close)`.
 pub struct PairCheck<'a, 'b> {
     pub features: u64,
+    pub table_opt: Option<&'a super::table::PhaseTable>,
     pub cursor: RopeCursor<'a>,
     pub host_bounds: Bounds,
     pub open_bounds: Option<Bounds>,
@@ -949,6 +1694,11 @@ impl PairCheck<'_, '_> {
     pub fn has_feature(&self, feature: Feature) -> bool {
         (self.features & (1u64 << u32::from(feature.code()))) != 0
     }
+
+    #[inline]
+    pub fn has_rule(&self, id: RuleId) -> bool {
+        self.table_opt.is_none_or(|t| t.has_rule(id))
+    }
 }
 
 /// Verdict of [`InlineHooks::pair`].
@@ -960,30 +1710,415 @@ pub enum PairVerdict {
         close_take: usize,
         suffix_end: Option<usize>,
         read_to: usize,
+        forms_link: bool,
+        lone_close: bool,
+    },
+    UnclosedSuffix {
+        extra_close_len: usize,
+        quote_marks: Vec<usize>,
+        read_to: usize,
     },
     Unresolved {
-        probed_def: DefKey,
-        label_bounds: Bounds,
+        probed_def: Option<(DefKey, Bounds)>,
+        literal_marks: Vec<usize>,
         read_to: usize,
     },
     Pass,
 }
 
-/// Inline-phase callback hooks on an [`ElementSpec`].
+/// Stage-C email autolink post-pass visibility declared by an [`ElementSpec`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EmailMode {
+    /// Post-text email scanning skips the entire construct.
+    Opaque,
+    /// Post-text email scanning traverses inside the construct's prose children.
+    Transparent,
+    /// Transparent inside the label before [`MarkRole::Inner`], opaque inside the resource/ref tail.
+    OpaqueAfterInner,
+    /// Decoded into the post-text prose stream via [`InlineHooks::decode_for_post_text`].
+    DecodedInline,
+}
+
+const fn default_email_mode(_: ElemState) -> EmailMode {
+    EmailMode::Opaque
+}
+
+/// Info record of one Stage-A lexical item passed to [`InlineHooks::settle_brackets`].
+#[derive(Clone, Copy, Debug)]
+pub struct BraItemInfo {
+    pub bounds: Bounds,
+    pub open_ord: Option<u32>,
+    pub close_ord: Option<u32>,
+    pub is_cite_atom: bool,
+    pub is_plain_text: bool,
+}
+
+/// Mutable formed-bracket entry passed into [`InlineHooks::settle_brackets`].
+#[derive(Clone, Copy, Debug)]
+pub struct SettledBra {
+    pub open_ord: u32,
+    pub close_ord: u32,
+    pub open_bounds: Bounds,
+    pub close_bounds: Bounds,
+    pub suffix_end: usize,
+    pub state: ElemState,
+    pub lone_close: bool,
+    pub alive: bool,
+}
+
+/// Single-line trailing `{attrs}` peeler signature on [`InlineHooks`].
+pub type PeelLineTailFn = fn(&TextStore, usize, usize, &mut ClaimSink) -> Option<(usize, Bounds)>;
+
+/// Post-Stage-A nested bracket state reconciliation hook (e.g. Pandoc citation tail downgrading).
+pub type SettleBracketsFn = fn(&TextStore, &[Bounds], &[BraItemInfo], &mut [SettledBra]);
+
+pub const fn accepts_inline_attrs(_: ElemState) -> bool {
+    true
+}
+
+pub const fn no_inline_attrs(_: ElemState) -> bool {
+    false
+}
+
+/// Callback hook decoding an inline element's text into the Stage-C post-text buffer.
+pub type DecodePostTextFn = fn(&TextStore, &TapeAux, ElemState, Bounds, &mut Vec<u8>);
+
+/// Inline-phase callback hooks and declarative properties on an [`ElementSpec`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy)]
 pub struct InlineHooks {
     pub scan: fn(&mut InlineProbe<'_, '_>) -> InlineOutcome,
     pub pair: Option<fn(&mut PairCheck<'_, '_>, PairToken, PairToken) -> PairVerdict>,
+    pub depends_on_bra_ctx_bytes: ByteMask,
+    pub is_word_break: bool,
+    pub forms_link: bool,
+    pub is_cite_atom: bool,
+    pub attaches_inline_attrs: fn(ElemState) -> bool,
+    pub absorbs_tail_attrs: bool,
+    pub is_tail_space_break: bool,
+    pub unpaired_prefix_len: u8,
+    pub email_mode: fn(ElemState) -> EmailMode,
+    pub decode_for_post_text: Option<DecodePostTextFn>,
+    pub peel_line_tail: Option<PeelLineTailFn>,
+    pub splits_scope_on_semi: Option<fn(ElemState) -> bool>,
+    pub settle_brackets: Option<SettleBracketsFn>,
 }
 
-/// Read-only lowering view passed into [`SemanticHooks::lower`].
+impl InlineHooks {
+    pub const fn simple(
+        scan: fn(&mut InlineProbe<'_, '_>) -> InlineOutcome,
+        pair: Option<fn(&mut PairCheck<'_, '_>, PairToken, PairToken) -> PairVerdict>,
+    ) -> Self {
+        Self {
+            scan,
+            pair,
+            depends_on_bra_ctx_bytes: ByteMask::NONE,
+            is_word_break: false,
+            forms_link: false,
+            is_cite_atom: false,
+            attaches_inline_attrs: no_inline_attrs,
+            absorbs_tail_attrs: true,
+            is_tail_space_break: false,
+            unpaired_prefix_len: 0,
+            email_mode: default_email_mode,
+            decode_for_post_text: None,
+            peel_line_tail: None,
+            splits_scope_on_semi: None,
+            settle_brackets: None,
+        }
+    }
+}
+
+/// One tape leaf record materialized during [`super::walk::TapeWalker`] lowering.
+#[derive(Clone, Debug)]
+pub struct WalkLeaf {
+    pub bounds: Bounds,
+    pub tag: RecTag,
+    pub flag: u8,
+    pub rule_or_depth: u16,
+    pub text: Option<Box<str>>,
+}
+
+/// Structural lowering role declared on [`SemanticHooks`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElemRole {
+    Metadata,
+    BlankLine,
+    Block,
+    BlockSidecar,
+    Inline,
+    InlineSidecar,
+}
+
+/// Sidecar payload emitted by a [`ElemRole::BlockSidecar`] or block-attached attribute frame.
+#[derive(Clone, Debug)]
+pub enum BlockSidecar {
+    Attrs {
+        anchor: Option<String>,
+        attrs: Attributes,
+    },
+    BlockId {
+        id: String,
+        token_bounds: Bounds,
+    },
+    TaskStatus(Status),
+    ContainerHeader {
+        variant: Option<String>,
+        collapsed: Option<bool>,
+        title: Option<Vec<Node>>,
+        anchor: Option<String>,
+        attrs: Attributes,
+    },
+}
+
+/// Inline lowering action produced by [`SemanticHooks::lower_inline`].
+#[derive(Clone, Debug)]
+pub enum InlineNodeAction {
+    Node(Node),
+    AppendText {
+        literal: String,
+        written: bool,
+    },
+    SpaceHardBreak(Kind),
+    EscapeHardBreak(Kind),
+    InlineAttrs {
+        anchor: Option<String>,
+        attrs: Attributes,
+        fallback_literal: String,
+    },
+}
+
+/// Lowered frame item passed bottom-up from child frames to parent frames in [`super::walk::TapeWalker`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug)]
+pub struct BuiltChild {
+    pub rule: RuleId,
+    pub role: ElemRole,
+    pub state: ElemState,
+    pub raw_bounds: Bounds,
+    pub node: Option<Node>,
+    pub inline_action: Option<InlineNodeAction>,
+    pub sidecar: Option<BlockSidecar>,
+    pub peeled_block_id: Option<(Bounds, String)>,
+    pub absorbs_tail_blank: bool,
+    pub accepts_tail_block_id: bool,
+    pub suppress_delimiters: bool,
+    pub untrimmed_content_end: Option<usize>,
+    pub item_has_inner_loose: bool,
+    pub item_has_tail_blank: bool,
+    pub def_body_lead_end: Option<usize>,
+    pub tail_blank_end: Option<usize>,
+}
+
+impl BuiltChild {
+    pub fn block_node(rule: RuleId, state: ElemState, raw_bounds: Bounds, node: Node) -> Self {
+        let end = node.span.end;
+        Self {
+            rule,
+            role: ElemRole::Block,
+            state,
+            raw_bounds,
+            node: Some(node),
+            inline_action: None,
+            sidecar: None,
+            peeled_block_id: None,
+            absorbs_tail_blank: false,
+            accepts_tail_block_id: false,
+            suppress_delimiters: false,
+            untrimmed_content_end: Some(end),
+            item_has_inner_loose: false,
+            item_has_tail_blank: false,
+            def_body_lead_end: None,
+            tail_blank_end: None,
+        }
+    }
+
+    pub fn inline_action(
+        rule: RuleId,
+        elem_role: ElemRole,
+        state: ElemState,
+        raw_bounds: Bounds,
+        action: InlineNodeAction,
+    ) -> Self {
+        Self {
+            rule,
+            role: elem_role,
+            state,
+            raw_bounds,
+            node: None,
+            inline_action: Some(action),
+            sidecar: None,
+            peeled_block_id: None,
+            absorbs_tail_blank: false,
+            accepts_tail_block_id: false,
+            suppress_delimiters: false,
+            untrimmed_content_end: None,
+            item_has_inner_loose: false,
+            item_has_tail_blank: false,
+            def_body_lead_end: None,
+            tail_blank_end: None,
+        }
+    }
+
+    pub fn sidecar(
+        rule: RuleId,
+        elem_role: ElemRole,
+        state: ElemState,
+        raw_bounds: Bounds,
+        sidecar: BlockSidecar,
+    ) -> Self {
+        Self {
+            rule,
+            role: elem_role,
+            state,
+            raw_bounds,
+            node: None,
+            inline_action: None,
+            sidecar: Some(sidecar),
+            peeled_block_id: None,
+            absorbs_tail_blank: false,
+            accepts_tail_block_id: false,
+            suppress_delimiters: false,
+            untrimmed_content_end: None,
+            item_has_inner_loose: false,
+            item_has_tail_blank: false,
+            def_body_lead_end: None,
+            tail_blank_end: None,
+        }
+    }
+
+    pub fn blank_line(rule: RuleId, state: ElemState, raw_bounds: Bounds) -> Self {
+        Self {
+            rule,
+            role: ElemRole::BlankLine,
+            state,
+            raw_bounds,
+            node: None,
+            inline_action: None,
+            sidecar: None,
+            peeled_block_id: None,
+            absorbs_tail_blank: false,
+            accepts_tail_block_id: false,
+            suppress_delimiters: false,
+            untrimmed_content_end: None,
+            item_has_inner_loose: false,
+            item_has_tail_blank: false,
+            def_body_lead_end: None,
+            tail_blank_end: None,
+        }
+    }
+}
+
+/// Assembled block sequence returned by [`LowerView::assemble_blocks`].
+#[derive(Debug, Default)]
+pub struct BlockSeqOut {
+    pub metadata: Option<Box<Node>>,
+    pub content: Vec<Node>,
+    pub has_inner_loose: bool,
+    pub has_tail_blank: bool,
+    pub tail_blank_end: Option<usize>,
+    pub last_untrimmed_end: Option<usize>,
+}
+
+/// Environment passed to [`SemanticHooks::group_blocks`].
+pub struct BlockGroupEnv<'a> {
+    pub store: &'a TextStore,
+    pub table: &'a super::table::PhaseTable,
+    pub holes: &'a [Bounds],
+    pub doc_len: usize,
+    pub seq_limit: usize,
+}
+
+impl BlockGroupEnv<'_> {
+    pub fn leaf_span(&self, start: usize, end: usize) -> Bounds {
+        leaf_span_around_holes(start, end, self.holes)
+    }
+}
+
+/// Mutable sequence state passed into [`SemanticHooks::group_blocks`].
+#[allow(clippy::struct_excessive_bools)]
+pub struct BlockSeqState<'a> {
+    pub out: Vec<Node>,
+    pub out_accepts_block_id: bool,
+    pub out_absorbs_tail_blank: bool,
+    pub last_untrimmed_end: Option<usize>,
+    pub out_had_tail_blank: bool,
+    pub can_extend_blank_tail: bool,
+    pub seen_blank_after_open: bool,
+    pub saw_first_non_blank: bool,
+    pub inner_loose: bool,
+    pub tail_blank: bool,
+    pub last_blank_no_eol: Option<usize>,
+    pub item_first_line_hook: Option<(usize, &'a mut Option<String>)>,
+}
+
+/// Coalesced plain-text draft during inline host assembly.
+#[derive(Clone, Debug)]
+pub struct TextDraft {
+    pub start: usize,
+    pub end: usize,
+    pub literal: String,
+    pub tail_spaces: usize,
+}
+
+/// Block sequence grouping callback (e.g. `list_item` -> `List`, `def_term` -> `DefinitionList`,
+/// standalone `block_id` attachment, first-line `paragraph` `#id#` attachment).
+///
+/// Returns `Some(next_idx)` when handled, or `None` to fall back to default single-block emission.
+pub type GroupBlocksFn =
+    fn(&BlockGroupEnv<'_>, &mut [BuiltChild], usize, &mut BlockSeqState<'_>) -> Option<usize>;
+
+/// Custom block frame lowerer receiving the full frame children & leaves.
+pub type LowerBlockFn =
+    fn(&LowerView<'_>, ElemState, Vec<BuiltChild>, Option<String>, Attributes) -> BuiltChild;
+
+/// Custom inline frame lowerer receiving the full frame children & leaves.
+pub type LowerInlineFn =
+    fn(&LowerView<'_>, ElemState, Vec<BuiltChild>, Option<String>, Attributes) -> InlineNodeAction;
+
+/// Reopened cross-piece `FoldPrior` extender (e.g. GFM table body rows across piece seams).
+pub type ExtendFoldedFn = fn(&mut Node, ElemState, Vec<BuiltChild>, usize);
+
+/// Sibling inline coalescing callback (e.g. Pandoc `@author [p. 4]` citation tail fusion).
+///
+/// Returns `None` if `node` was fused into `nodes`, or `Some(node)` to push `node` normally.
+pub type CoalesceInlineFn = fn(
+    ElemState,
+    Node,
+    &mut Vec<Node>,
+    &mut Option<RuleId>,
+    &mut Option<TextDraft>,
+    &[Bounds],
+) -> Option<Node>;
+
+pub fn leaf_span_around_holes(start: usize, end: usize, holes: &[Bounds]) -> Bounds {
+    let end = end.max(start);
+    let mut from = start;
+    let first = holes.partition_point(|hole| hole.end <= from);
+    for hole in &holes[first..] {
+        if hole.start > from {
+            break;
+        }
+        from = hole.end.min(end);
+    }
+    Bounds::new(from, end)
+}
+
+/// Read-only lowering view passed into [`SemanticHooks`].
 pub struct LowerView<'a> {
     pub text: &'a TextStore,
+    pub table_opt: Option<&'a super::table::PhaseTable>,
     pub bounds: Bounds,
+    pub raw_bounds: Bounds,
+    pub lead_start: usize,
     pub content_bounds: Bounds,
     pub aux: &'a TapeAux,
+    pub leaves: &'a [WalkLeaf],
+    pub holes: &'a [Bounds],
+    pub doc_len: usize,
     pub features: u64,
     pub in_table_cell: bool,
+    pub excludes_tail_blanks: bool,
     pub at_doc_end: bool,
 }
 
@@ -1008,6 +2143,305 @@ impl<'a> LowerView<'a> {
     pub fn aux_attrs(&self, slot: u32) -> Option<&'a Attributes> {
         self.aux.attrs.get(slot as usize)
     }
+
+    pub fn leaf_span(&self, start: usize, end: usize) -> Bounds {
+        leaf_span_around_holes(start, end, self.holes)
+    }
+
+    pub fn bracket_label_bounds(&self) -> Bounds {
+        let mut open_end: Option<usize> = None;
+        for l in self.leaves {
+            if let Some((role, MarkState::Paired)) = l.tag.as_delimiter() {
+                if l.flag == 1 || role == MarkRole::Close {
+                    let start = open_end.unwrap_or(self.bounds.start);
+                    return self.leaf_span(start, l.bounds.start.max(start));
+                }
+                if open_end.is_none()
+                    || (role == MarkRole::Inner && open_end == Some(l.bounds.start))
+                {
+                    open_end = Some(l.bounds.end);
+                    continue;
+                }
+                let start = open_end.unwrap_or(self.bounds.start);
+                return self.leaf_span(start, l.bounds.start.max(start));
+            }
+        }
+        self.content_bounds
+    }
+
+    pub fn stop_at_doc_end(&self, start: usize, end: usize, ended_on_eol: bool) -> usize {
+        if ended_on_eol && end == self.doc_len && end > start {
+            if end >= 2
+                && self.text.byte_at(end - 2) == Some(b'\r')
+                && self.text.byte_at(end - 1) == Some(b'\n')
+            {
+                return (end - 2).max(start);
+            }
+            if matches!(self.text.byte_at(end - 1), Some(b'\n' | b'\r')) {
+                return (end - 1).max(start);
+            }
+        }
+        if ended_on_eol {
+            let hole_idx = self.holes.partition_point(|h| h.end <= end);
+            if let Some(h) = self.holes.get(hole_idx) {
+                if h.start <= end && h.end > end {
+                    return h.end;
+                }
+            }
+        }
+        end.max(start)
+    }
+
+    pub fn fenced_literal(&self, has_vacant_eof_line: bool) -> String {
+        let mut literal = String::new();
+        let mut line_open = false;
+        for leaf in self.leaves {
+            if leaf.tag == RecTag::CONTENT {
+                if let Some(ref dec) = leaf.text {
+                    literal.push_str(dec);
+                } else {
+                    literal.push_str(&self.text.slice_str(leaf.bounds));
+                }
+                line_open = true;
+            } else if leaf.tag == RecTag::SPACE && leaf.flag == 3 {
+                literal.push('\n');
+                line_open = false;
+            }
+        }
+        if line_open || has_vacant_eof_line {
+            literal.push('\n');
+        }
+        literal
+    }
+
+    pub fn html_flow_literal(
+        &self,
+        closed_on_line: bool,
+        has_vacant_eof_line: bool,
+        raw_end: usize,
+    ) -> String {
+        let mut literal = String::new();
+        let mut line_open = false;
+        for leaf in self.leaves {
+            if leaf.tag == RecTag::CONTENT || leaf.tag.as_delimiter().is_some() {
+                if let Some(ref dec) = leaf.text {
+                    literal.push_str(dec);
+                } else {
+                    literal.push_str(&self.text.slice_str(leaf.bounds));
+                }
+                line_open = true;
+            } else if leaf.tag == RecTag::SPACE && leaf.flag == 3 {
+                literal.push('\n');
+                line_open = false;
+            }
+        }
+        if line_open || has_vacant_eof_line || (closed_on_line && raw_end > 0 && literal.is_empty())
+        {
+            literal.push('\n');
+        }
+        literal
+    }
+
+    pub fn indented_code_literal(&self) -> String {
+        let mut literal = String::new();
+        let mut ended = false;
+        for leaf in self.leaves {
+            if leaf.tag == RecTag::CONTENT {
+                if let Some(ref dec) = leaf.text {
+                    literal.push_str(dec);
+                } else {
+                    literal.push_str(&self.text.slice_str(leaf.bounds));
+                }
+                ended = false;
+            } else if leaf.tag == RecTag::SPACE && (leaf.flag == 1 || leaf.flag == 3) {
+                literal.push('\n');
+                ended = true;
+            }
+        }
+        if !ended {
+            literal.push('\n');
+        }
+        while literal.ends_with('\n') {
+            let body = &literal[..literal.len() - 1];
+            let line_start = body.rfind('\n').map_or(0, |at| at + 1);
+            if !body.is_empty()
+                && body[line_start..]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t'))
+            {
+                literal.truncate(line_start);
+            } else {
+                break;
+            }
+        }
+        literal
+    }
+
+    pub fn raw_inline_literal(
+        &self,
+        as_code_space: bool,
+        strip_delims: bool,
+        unpipe_in_cell: bool,
+    ) -> String {
+        let mut raw = String::new();
+        let mut after_break = false;
+        let mut prev_cr_end: Option<usize> = None;
+        let do_unpipe = unpipe_in_cell && self.in_table_cell;
+        for leaf in self.leaves {
+            let include = if strip_delims {
+                leaf.tag == RecTag::CONTENT || leaf.tag == RecTag::LITERAL
+            } else {
+                leaf.tag != RecTag::PREFIX && leaf.tag != RecTag::SPACE
+            };
+            if include {
+                let piece = slice_without_lead_line_ws(
+                    self.text,
+                    leaf.bounds,
+                    self.holes,
+                    as_code_space,
+                    &mut after_break,
+                    &mut prev_cr_end,
+                );
+                raw.push_str(&unpipe_cell(&piece, do_unpipe));
+            }
+        }
+        raw
+    }
+
+    pub fn assemble_inlines(&self, children: Vec<BuiltChild>, trim_end: bool) -> Vec<Node> {
+        super::walk::assemble_inline_content(
+            self.text,
+            self.table_opt,
+            self.holes,
+            self.leaves,
+            children,
+            self.in_table_cell,
+            trim_end,
+        )
+    }
+
+    pub fn assemble_inlines_from(
+        &self,
+        leaves: &[WalkLeaf],
+        children: Vec<BuiltChild>,
+        trim_end: bool,
+    ) -> Vec<Node> {
+        super::walk::assemble_inline_content(
+            self.text,
+            self.table_opt,
+            self.holes,
+            leaves,
+            children,
+            self.in_table_cell,
+            trim_end,
+        )
+    }
+
+    pub fn assemble_blocks(
+        &self,
+        children: &mut [BuiltChild],
+        seq_limit: usize,
+        item_first_line_hook: Option<(usize, &mut Option<String>)>,
+    ) -> BlockSeqOut {
+        let Some(table) = self.table_opt else {
+            return BlockSeqOut::default();
+        };
+        let mut seq = super::walk::assemble_block_sequence(
+            self.text,
+            table,
+            self.holes,
+            self.doc_len,
+            seq_limit,
+            children,
+            item_first_line_hook,
+        );
+        if self.excludes_tail_blanks {
+            super::walk::clamp_last_spine(&mut seq.content, seq.last_untrimmed_end);
+        }
+        seq
+    }
+}
+
+fn slice_without_lead_line_ws(
+    store: &TextStore,
+    bounds: Bounds,
+    holes: &[Bounds],
+    as_code_space: bool,
+    after_break: &mut bool,
+    prev_cr_end: &mut Option<usize>,
+) -> String {
+    if bounds.start >= bounds.end {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bounds.end - bounds.start);
+    let mut pos = bounds.start;
+    let mut hole_idx = holes.partition_point(|h| h.end <= pos);
+
+    while pos < bounds.end {
+        while let Some(h) = holes.get(hole_idx) {
+            if h.end <= pos {
+                hole_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(h) = holes.get(hole_idx) {
+            if h.start <= pos && pos < h.end {
+                pos = h.end.min(bounds.end);
+                continue;
+            }
+        }
+        let Some(b) = store.byte_at(pos) else {
+            break;
+        };
+        if b == b'\n' && *prev_cr_end == Some(pos) {
+            *prev_cr_end = None;
+            pos += 1;
+            continue;
+        }
+        *prev_cr_end = None;
+        if *after_break && matches!(b, b' ' | b'\t') {
+            pos += 1;
+            continue;
+        }
+        *after_break = false;
+        if b == b'\r' {
+            if pos + 1 < bounds.end && store.byte_at(pos + 1) == Some(b'\n') {
+                pos += 2;
+            } else {
+                pos += 1;
+                *prev_cr_end = Some(pos);
+            }
+            out.push(if as_code_space { ' ' } else { '\n' });
+            *after_break = true;
+            continue;
+        }
+        if b == b'\n' {
+            pos += 1;
+            out.push(if as_code_space { ' ' } else { '\n' });
+            *after_break = true;
+            continue;
+        }
+        let ch = store
+            .cursor_in(Bounds::new(pos, bounds.end))
+            .peek_char()
+            .unwrap_or(b as char);
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
+pub fn attach_attrs_to_node(node: &mut Node, anchor: Option<String>, attrs: Attributes) {
+    if let Some(anc) = anchor {
+        if anc.is_empty() {
+            node.anchor = None;
+        } else {
+            node.anchor = Some(anc);
+        }
+    }
+    node.attributes.classes.extend(attrs.classes);
+    node.attributes.records.extend(attrs.records);
 }
 
 /// Declarative completion / cursor-context slot descriptor on an [`ElementSpec`].
@@ -1084,13 +2518,51 @@ impl CommandHooks {
 /// Validated serialized callback signature for [`SemanticHooks::spell`].
 pub type SpellFn = fn(&SpellView<'_>, u8, &str, bool) -> Option<SpelledText>;
 
-/// Lowering, completion slot, spelling, and command callbacks on an [`ElementSpec`].
+/// Lowering, grouping, completion slot, spelling, and command callbacks on an [`ElementSpec`].
 #[derive(Clone, Copy)]
 pub struct SemanticHooks {
+    pub role: ElemRole,
     pub lower: fn(&LowerView<'_>, ElemState, Vec<Node>) -> Kind,
+    pub lower_block: Option<LowerBlockFn>,
+    pub lower_inline: Option<LowerInlineFn>,
+    pub extend_folded: Option<ExtendFoldedFn>,
+    pub group_blocks: Option<GroupBlocksFn>,
+    pub coalesce_inline: Option<CoalesceInlineFn>,
     pub slots: &'static [SlotSpec],
     pub spell: Option<SpellFn>,
     pub command: Option<CommandHooks>,
+}
+
+impl SemanticHooks {
+    pub const fn block(lower: fn(&LowerView<'_>, ElemState, Vec<Node>) -> Kind) -> Self {
+        Self {
+            role: ElemRole::Block,
+            lower,
+            lower_block: None,
+            lower_inline: None,
+            extend_folded: None,
+            group_blocks: None,
+            coalesce_inline: None,
+            slots: &[],
+            spell: None,
+            command: None,
+        }
+    }
+
+    pub const fn inline(lower: fn(&LowerView<'_>, ElemState, Vec<Node>) -> Kind) -> Self {
+        Self {
+            role: ElemRole::Inline,
+            lower,
+            lower_block: None,
+            lower_inline: None,
+            extend_folded: None,
+            group_blocks: None,
+            coalesce_inline: None,
+            slots: &[],
+            spell: None,
+            command: None,
+        }
+    }
 }
 
 /// Self-contained static callback descriptor defined in `L2` and implemented in `L3`.
@@ -1123,7 +2595,7 @@ impl core::fmt::Debug for ElementSpec {
 /// plus suffix-invariant `(rule, sub_mode) -> earliest_barren_pos` watermarks.
 #[derive(Clone, Debug, Default)]
 pub struct BarrenCache {
-    entries: std::collections::HashMap<(u16, usize), Miss>,
+    entries: std::collections::HashMap<(u16, usize), (Miss, Option<usize>)>,
     modes: std::collections::HashMap<(u16, u8), (usize, usize)>,
 }
 
@@ -1137,12 +2609,12 @@ impl BarrenCache {
         self.modes.clear();
     }
 
-    pub fn lookup(&self, rule: RuleId, offset: usize) -> Option<Miss> {
+    pub fn lookup(&self, rule: RuleId, offset: usize) -> Option<(Miss, Option<usize>)> {
         self.entries.get(&(rule.0, offset)).copied()
     }
 
-    pub fn insert(&mut self, rule: RuleId, offset: usize, miss: Miss) {
-        self.entries.insert((rule.0, offset), miss);
+    pub fn insert(&mut self, rule: RuleId, offset: usize, miss: Miss, opened_end: Option<usize>) {
+        self.entries.insert((rule.0, offset), (miss, opened_end));
     }
 
     pub fn is_mode_barren(&self, rule: RuleId, sub_mode: u8, from: usize, until: usize) -> bool {
@@ -1184,6 +2656,7 @@ enum TapeOrderSlot {
 #[derive(Clone, Debug)]
 pub struct TapeBuilder {
     piece_bounds: Bounds,
+    doc_len: usize,
     recs: Vec<TapeRec>,
     order: Vec<TapeOrderSlot>,
     host_orders: Vec<Vec<u32>>,
@@ -1199,6 +2672,7 @@ impl TapeBuilder {
     pub fn new(piece_bounds: Bounds) -> Self {
         Self {
             piece_bounds,
+            doc_len: piece_bounds.end,
             recs: Vec::new(),
             order: Vec::new(),
             host_orders: Vec::new(),
@@ -1211,6 +2685,10 @@ impl TapeBuilder {
         }
     }
 
+    pub fn set_doc_len(&mut self, doc_len: usize) {
+        self.doc_len = doc_len;
+    }
+
     pub const fn piece_bounds(&self) -> Bounds {
         self.piece_bounds
     }
@@ -1221,6 +2699,22 @@ impl TapeBuilder {
 
     pub const fn max_read_to(&self) -> usize {
         self.max_read_to
+    }
+
+    pub fn text_at(&self, slot: u32) -> Option<&str> {
+        self.texts.get(slot as usize).map(Box::as_ref)
+    }
+
+    pub fn attr_at(&self, slot: u32) -> Option<&Attributes> {
+        self.attrs.get(slot as usize)
+    }
+
+    pub fn enter_start(&self, handle: OpenTapeHandle) -> usize {
+        self.recs
+            .get(handle.tape_idx as usize)
+            .map_or(self.piece_bounds.start, |r| {
+                self.piece_bounds.start + (r.rel_start as usize)
+            })
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -1396,12 +2890,25 @@ impl TapeBuilder {
     ) -> Option<u32> {
         let start = bounds.start.max(self.piece_bounds.start);
         let end = bounds.end.min(self.piece_bounds.end);
-        if start >= end {
+        let zero_decoded = link != NONE_LINK
+            && tag == RecTag::CONTENT
+            && bounds.start == bounds.end
+            && bounds.start >= self.piece_bounds.start
+            && (bounds.start < self.piece_bounds.end
+                || (bounds.start == self.piece_bounds.end
+                    && self.piece_bounds.end == self.doc_len));
+        if start >= end && !zero_decoded {
             return None;
         }
+        let rel_s = (start - self.piece_bounds.start) as u32;
+        let rel_e = if zero_decoded {
+            rel_s
+        } else {
+            (end - self.piece_bounds.start) as u32
+        };
         let idx = self.push_rec(TapeRec {
-            rel_start: (start - self.piece_bounds.start) as u32,
-            rel_end: (end - self.piece_bounds.start) as u32,
+            rel_start: rel_s,
+            rel_end: rel_e,
             link,
             tag,
             flag,
@@ -1463,13 +2970,16 @@ impl TapeBuilder {
                 let end = rec.rel_end.min(piece_len);
                 if cursor_rel < start {
                     flush_span(cursor_rel, start, &mut out, self.piece_bounds.start);
+                    cursor_rel = start;
                 }
-                if start < end {
+                let keep_zero_decoded =
+                    rec.tag == RecTag::CONTENT && rec.link != NONE_LINK && start == end;
+                if start < end || keep_zero_decoded {
                     rec.rel_start = start;
-                    rec.rel_end = end;
+                    rec.rel_end = end.max(start);
                     remap[old_idx] = out.len() as u32;
                     out.push(rec);
-                    cursor_rel = end;
+                    cursor_rel = rec.rel_end;
                 }
             } else {
                 if rec.tag == RecTag::EXIT && cursor_rel < rec.rel_end.min(piece_len) {

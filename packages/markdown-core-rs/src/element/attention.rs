@@ -8,11 +8,14 @@ use crate::kernel::pair::{
     GROUP_UNDERSCORE,
 };
 use crate::kernel::probe::{
-    ByteMask, CommandHooks, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView,
-    PairCheck, PairToken, PairVerdict, SemanticHooks,
+    ByteMask, CommandHooks, ElemRole, ElementSpec, EmailMode, InlineHooks, InlineOutcome,
+    InlineProbe, LowerView, PairCheck, PairToken, PairVerdict, SemanticHooks,
 };
 use crate::util::classes::{classes, PUNCTUATION, SYMBOL, WHITESPACE};
-use crate::util::parts::script_nbsp_in_nodes;
+
+const fn attention_email_mode(_: ElemState) -> EmailMode {
+    EmailMode::Transparent
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::ATTENTION,
@@ -25,11 +28,17 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
-        scan,
-        pair: Some(pair),
+        email_mode: attention_email_mode,
+        ..InlineHooks::simple(scan, Some(pair))
     }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: None,
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: Some(CommandHooks::twin("*")),
@@ -99,13 +108,17 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let prev_scalar = if skip_tilde && probe.prev_scalar == Some('~') {
         let mut back = pos;
         let mut hit_eol = false;
-        while back > probe.host_bounds.start && cur.store().byte_at(back - 1) == Some(b'~') {
-            back -= 1;
+        while let Some((prev_pos, prev_byte)) = cur.prev_pos_before(probe.host_bounds.start, back) {
+            if prev_byte == b'~' {
+                back = prev_pos;
+            } else {
+                break;
+            }
         }
-        if back > probe.host_bounds.start
-            && matches!(cur.store().byte_at(back - 1), Some(b'\n' | b'\r'))
-        {
-            hit_eol = true;
+        if let Some((_, prev_byte)) = cur.prev_pos_before(probe.host_bounds.start, back) {
+            if matches!(prev_byte, b'\n' | b'\r') {
+                hit_eol = true;
+            }
         }
         if hit_eol {
             Some('\n')
@@ -151,44 +164,50 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             }
         }
         b'~' => {
-            if run_len == 1 && probe.has_feature(Feature::Subscripts) {
+            if run_len == 1 {
+                if probe.has_feature(Feature::Subscripts) {
+                    return InlineOutcome::Candidate {
+                        next_pos: end,
+                        read_to,
+                        token: PairToken {
+                            rule: RuleId::ATTENTION,
+                            group: GROUP_SUBSCRIPT,
+                            can_open: true,
+                            can_close: true,
+                            run_len: 1,
+                            flag: DELIM_WORD_INNER,
+                        },
+                    };
+                }
+                if cur.at_end() && probe.has_feature(Feature::Strikethrough) {
+                    return InlineOutcome::Miss(Miss::Exhausted { read_to });
+                }
                 return InlineOutcome::Candidate {
                     next_pos: end,
                     read_to,
                     token: PairToken {
                         rule: RuleId::ATTENTION,
                         group: GROUP_SUBSCRIPT,
-                        can_open: true,
-                        can_close: true,
+                        can_open: false,
+                        can_close: false,
                         run_len: 1,
-                        flag: DELIM_WORD_INNER,
+                        flag: 0,
                     },
                 };
             }
-            if run_len >= 2 && probe.has_feature(Feature::Strikethrough) {
-                let exact_two = run_len == 2;
-                return InlineOutcome::Candidate {
-                    next_pos: end,
-                    read_to,
-                    token: PairToken {
-                        rule: RuleId::ATTENTION,
-                        group: GROUP_STRIKETHROUGH,
-                        can_open: exact_two && left_flank,
-                        can_close: exact_two && right_flank,
-                        run_len,
-                        flag: DELIM_MIN_TWO | DELIM_MAX_TWO,
-                    },
-                };
+            let exact_two = run_len == 2 && probe.has_feature(Feature::Strikethrough);
+            InlineOutcome::Candidate {
+                next_pos: end,
+                read_to,
+                token: PairToken {
+                    rule: RuleId::ATTENTION,
+                    group: GROUP_STRIKETHROUGH,
+                    can_open: exact_two && left_flank,
+                    can_close: exact_two && right_flank,
+                    run_len,
+                    flag: DELIM_MIN_TWO | DELIM_MAX_TWO,
+                },
             }
-            let miss = if cur.at_end() && run_len == 1 && probe.has_feature(Feature::Strikethrough)
-            {
-                Miss::Exhausted { read_to }
-            } else {
-                Miss::Refused {
-                    at: read_to.min(probe.host_bounds.end),
-                }
-            };
-            InlineOutcome::Miss(miss)
         }
         b'^' => {
             if probe.has_feature(Feature::Superscripts) {
@@ -275,6 +294,25 @@ fn pair(check: &mut PairCheck<'_, '_>, open: PairToken, close: PairToken) -> Pai
         close_take: take,
         suffix_end: None,
         read_to: check.close_bounds.end,
+        forms_link: false,
+        lone_close: false,
+    }
+}
+
+/// Replaces `\ ` inside Pandoc superscript / subscript subtrees with U+00A0 (`\u{00A0}`)
+/// iteratively via an explicit slice stack.
+fn script_nbsp_in_nodes(nodes: &mut [Node]) {
+    let mut left: Vec<&mut Node> = nodes.iter_mut().collect();
+    while let Some(node) = left.pop() {
+        match &mut node.kind {
+            Kind::Text { literal } => {
+                if literal.contains("\\ ") {
+                    *literal = literal.replace("\\ ", "\u{00A0}");
+                }
+            }
+            Kind::Footnote { .. } => {}
+            _ => left.extend(node.owned_mut()),
+        }
     }
 }
 

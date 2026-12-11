@@ -1,8 +1,6 @@
 //! `L3` Syntax Elements registry: assembles all isolated element modules into
 //! the canonical [`ElementSpec`] slice compiled into [`PhaseTable`].
 
-#![allow(dead_code)]
-
 pub mod attention;
 pub mod attributes;
 pub mod autolink;
@@ -71,12 +69,15 @@ pub const ALL_ELEMENTS: &[ElementSpec] = &[
     block_id::SPEC,
     def_term::SPEC,
     table::SPEC,
+    table::ROW_SPEC,
+    table::CELL_SPEC,
     paragraph::SPEC,
     // Phase::ContentDef
     reference_def::SPEC,
     // Phase::InlineLexical
     formula::ESCAPE_SPEC,
     hard_break::SPEC,
+    hard_break::SPACE_SPEC,
     escape::SPEC,
     char_ref::SPEC,
     raw_inline::SPEC,
@@ -88,6 +89,7 @@ pub const ALL_ELEMENTS: &[ElementSpec] = &[
     cross_link::SPEC,
     citation::INLINE_SPEC,
     directive_inline::SPEC,
+    directive_inline::LABEL_SPEC,
     topic::SPEC,
     attributes::SPEC,
     // Phase::Bracket
@@ -100,7 +102,7 @@ pub const ALL_ELEMENTS: &[ElementSpec] = &[
     // Phase::Delimiter
     attention::SPEC,
     // Phase::PostText
-    citation::POST_TEXT_SPEC,
+    citation::EMAIL_AUTOLINK_SPEC,
 ];
 
 /// Compiles the canonical Markdown Core [`PhaseTable`] (all features enabled).

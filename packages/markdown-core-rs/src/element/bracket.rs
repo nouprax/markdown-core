@@ -1,21 +1,36 @@
 //! Isolated `L3` bracket openers (`^[`, `[^`, `![`, `[`) & unified `]` (`LABEL_END`) closer element.
 
-use crate::ast::{note_end, Bounds, Destination, Kind, Mode, Node, Note, Referent};
+use crate::ast::{note_end, Attributes, Bounds, Destination, Kind, Mode, Node, Note, Referent};
 use crate::contract::{
     DefKey, ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
-use crate::kernel::pair::{BRA_GROUP_FOOTNOTE, BRA_GROUP_IMAGE, BRA_GROUP_LINK, BRA_GROUP_NOTE};
-use crate::kernel::probe::{
-    ByteMask, CommandHooks, DraftEvent, ElementSpec, InlineHooks, InlineOutcome, InlineProbe,
-    LowerView, PairCheck, PairToken, PairVerdict, SemanticHooks, SlotSpec,
+use crate::kernel::pair::{
+    BRA_GROUP_FOOTNOTE, BRA_GROUP_IMAGE, BRA_GROUP_LINK, BRA_GROUP_NOTE, PAIR_WALLS_LABEL,
 };
-use crate::text::TextStore;
+use crate::kernel::probe::{
+    attach_attrs_to_node, BuiltChild, ByteMask, CommandHooks, DraftEvent, ElemRole, ElementSpec,
+    EmailMode, InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PairCheck,
+    PairToken, PairVerdict, SemanticHooks, SlotSpec,
+};
+use crate::text::RopeCursor;
 use crate::util::classes::normalize_label;
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::parts::{
-    extract_label_dimensions, scan_attributes, scan_destination, scan_link_label, scan_title,
-    PipeMode,
+    extract_label_dimensions, scan_attributes_cur, scan_destination_cur, scan_link_label_cur,
+    scan_title_cur, PipeMode,
 };
+
+const fn transparent_email_mode(_: ElemState) -> EmailMode {
+    EmailMode::Transparent
+}
+
+const fn link_email_mode(state: ElemState) -> EmailMode {
+    if (state.flag & 0xFF) == 4 {
+        EmailMode::Transparent
+    } else {
+        EmailMode::OpaqueAfterInner
+    }
+}
 
 pub const INLINE_NOTE_SPEC: ElementSpec = ElementSpec {
     id: RuleId::INLINE_NOTE_START,
@@ -33,11 +48,18 @@ pub const INLINE_NOTE_SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::LABEL_END],
     block: None,
     inline: Some(InlineHooks {
-        scan: scan_inline_note_open,
-        pair: None,
+        is_word_break: true,
+        email_mode: transparent_email_mode,
+        ..InlineHooks::simple(scan_inline_note_open, None)
     }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[SlotSpec::enclosed(8, b"^[", b"]")],
         spell: None,
         command: Some(CommandHooks::paired("^[", "]")),
@@ -55,11 +77,18 @@ pub const FOOTNOTE_CALL_SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::LABEL_END],
     block: None,
     inline: Some(InlineHooks {
-        scan: scan_footnote_call_open,
-        pair: None,
+        is_word_break: true,
+        unpaired_prefix_len: 1,
+        ..InlineHooks::simple(scan_footnote_call_open, None)
     }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[SlotSpec::enclosed(3, b"[^", b"]")],
         spell: None,
         command: None,
@@ -77,11 +106,18 @@ pub const IMAGE_START_SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::LABEL_END],
     block: None,
     inline: Some(InlineHooks {
-        scan: scan_image_open,
-        pair: None,
+        attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        email_mode: link_email_mode,
+        ..InlineHooks::simple(scan_image_open, None)
     }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[
             SlotSpec::enclosed(0, b"![", b"]("),
             SlotSpec::enclosed(2, b"![", b"]["),
@@ -102,11 +138,18 @@ pub const LINK_START_SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::LABEL_END],
     block: None,
     inline: Some(InlineHooks {
-        scan: scan_link_open,
-        pair: None,
+        forms_link: true,
+        attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        ..InlineHooks::simple(scan_link_open, None)
     }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[
             SlotSpec::enclosed(0, b"[", b"]("),
             SlotSpec::enclosed(2, b"[", b"]["),
@@ -126,12 +169,15 @@ pub const LABEL_END_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks {
-        scan: scan_label_end,
-        pair: Some(pair_label_end),
-    }),
+    inline: Some(InlineHooks::simple(scan_label_end, Some(pair_label_end))),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: None,
@@ -148,29 +194,46 @@ pub const SPAN_PAIR_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[RuleId::LABEL_END],
     block: None,
-    inline: None,
+    inline: Some(InlineHooks {
+        email_mode: transparent_email_mode,
+        ..InlineHooks::simple(scan_span_stub, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_bracket,
+        lower_block: None,
+        lower_inline: Some(lower_bracket_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[],
         spell: None,
         command: Some(CommandHooks::paired("[", "]{}")),
     },
 };
 
+fn scan_span_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    InlineOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
+
 fn scan_inline_note_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'^') && cur.peek_rel(1) == Some(b'[') {
+        cur.step(2);
+        let end = cur.pos();
         return InlineOutcome::Candidate {
-            next_pos: pos + 2,
-            read_to: pos + 2,
+            next_pos: end,
+            read_to: end,
             token: PairToken {
                 rule: RuleId::INLINE_NOTE_START,
                 group: BRA_GROUP_NOTE,
                 can_open: true,
                 can_close: false,
                 run_len: 2,
-                flag: 0,
+                flag: PAIR_WALLS_LABEL,
             },
         };
     }
@@ -187,18 +250,19 @@ fn scan_inline_note_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn scan_footnote_call_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'[') && cur.peek_rel(1) == Some(b'^') {
-        // `[^[` never opens a footnote call, leaving `[` as a normal `LINK_START` so `^[` can open an inline note.
         if cur.peek_rel(2) == Some(b'[') {
             return InlineOutcome::Miss(Miss::Refused {
                 at: (pos + 3).min(probe.host_bounds.end),
             });
         }
+        cur.step(2);
+        let end = cur.pos();
         return InlineOutcome::Candidate {
-            next_pos: pos + 2,
-            read_to: (pos + 3).min(probe.host_bounds.end),
+            next_pos: end,
+            read_to: (end + 1).min(probe.host_bounds.end),
             token: PairToken {
                 rule: RuleId::FOOTNOTE_CALL_START,
                 group: BRA_GROUP_FOOTNOTE,
@@ -222,23 +286,19 @@ fn scan_footnote_call_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn scan_image_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'!') && cur.peek_rel(1) == Some(b'[') {
-        // When `Footnotes` is enabled, `![^` never opens an image (including before `^[` inline
-        // notes), leaving `!` as plain text so `[` or `[^` parses after it.
-        if probe.has_feature(Feature::Footnotes) && cur.peek_rel(2) == Some(b'^') {
+        if cur.peek_rel(2) == Some(b'^') {
             return InlineOutcome::Miss(Miss::Refused {
                 at: (pos + 3).min(probe.host_bounds.end),
             });
         }
-        let read_to = if probe.has_feature(Feature::Footnotes) {
-            (pos + 3).min(probe.host_bounds.end)
-        } else {
-            pos + 2
-        };
+        cur.step(2);
+        let end = cur.pos();
+        let read_to = (end + 1).min(probe.host_bounds.end);
         return InlineOutcome::Candidate {
-            next_pos: pos + 2,
+            next_pos: end,
             read_to,
             token: PairToken {
                 rule: RuleId::IMAGE_START,
@@ -263,12 +323,14 @@ fn scan_image_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn scan_link_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b'[') {
+        cur.step(1);
+        let end = cur.pos();
         return InlineOutcome::Candidate {
-            next_pos: pos + 1,
-            read_to: pos + 1,
+            next_pos: end,
+            read_to: end,
             token: PairToken {
                 rule: RuleId::LINK_START,
                 group: BRA_GROUP_LINK,
@@ -285,12 +347,14 @@ fn scan_link_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn scan_label_end(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
     if cur.peek() == Some(b']') {
+        cur.step(1);
+        let end = cur.pos();
         return InlineOutcome::Candidate {
-            next_pos: pos + 1,
-            read_to: pos + 1,
+            next_pos: end,
+            read_to: end,
             token: PairToken {
                 rule: RuleId::LABEL_END,
                 group: 0,
@@ -306,11 +370,11 @@ fn scan_label_end(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     })
 }
 
-fn has_non_blank_note(store: &TextStore, bounds: Bounds) -> bool {
+fn has_non_blank_note_cur(base_cur: &RopeCursor<'_>, bounds: Bounds) -> bool {
     if bounds.start >= bounds.end {
         return false;
     }
-    let mut cur = store.cursor_in(bounds);
+    let mut cur = base_cur.with_bounds(bounds);
     while let Some(b) = cur.peek() {
         if !matches!(b, b' ' | b'\t') {
             return true;
@@ -320,16 +384,16 @@ fn has_non_blank_note(store: &TextStore, bounds: Bounds) -> bool {
     false
 }
 
-fn extract_norm_label(store: &TextStore, bounds: Bounds) -> Option<String> {
+fn extract_norm_label_cur(base_cur: &RopeCursor<'_>, bounds: Bounds) -> Option<String> {
     if bounds.start >= bounds.end {
         return None;
     }
     if bounds.end - bounds.start > LINK_REFERENCE_SIZE_MAX * 4
-        && store.line_end_from(bounds.start) >= bounds.end
+        && base_cur.store().line_end_from(bounds.start) >= bounds.end
     {
         return None;
     }
-    let mut cur = store.cursor_in(bounds);
+    let mut cur = base_cur.with_bounds(bounds);
     let mut cleaned = Vec::with_capacity((bounds.end - bounds.start).min(256));
     let mut scalars = 0usize;
     let mut has_ink = false;
@@ -375,65 +439,30 @@ fn extract_norm_label(store: &TextStore, bounds: Bounds) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
-/// Scans `( [ws] [dest] [ws [title]] [ws] )` directly on `store` starting at `start`
-/// (`store.byte_at(start) == Some(b'(')`), returning `(dest, title, used_bytes)` or `Err(read_bytes)`.
-fn parse_resource_suffix(
-    store: &TextStore,
-    start: usize,
-    limit: usize,
-) -> Result<(String, Option<String>, usize), usize> {
-    if start >= limit || store.byte_at(start) != Some(b'(') {
-        return Err(1);
-    }
-    let mut pos = skip_inline_ws_one_blank_check(store, start + 1, limit)
-        .map_err(|err_pos| err_pos.saturating_sub(start))?;
-    if pos < limit && store.byte_at(pos) == Some(b')') {
-        return Ok((String::new(), None, (pos + 1) - start));
-    }
-
-    let (dest, after_dest) = match scan_destination(store, pos, limit, true) {
-        Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => return Err(read_to.saturating_sub(start)),
-        Err(Miss::Refused { at }) => return Err((at + 1).min(limit).saturating_sub(start)),
-    };
-    pos = after_dest;
-    let ws_pos = skip_inline_ws_one_blank_check(store, pos, limit)
-        .map_err(|err_pos| err_pos.saturating_sub(start))?;
-    if ws_pos < limit && store.byte_at(ws_pos) == Some(b')') {
-        return Ok((dest, None, (ws_pos + 1) - start));
-    }
-    if ws_pos == pos {
-        return Err((ws_pos + 1).min(limit).saturating_sub(start));
-    }
-
-    let (title, after_title) = match scan_title(store, ws_pos, limit, false) {
-        Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => return Err(read_to.saturating_sub(start)),
-        Err(Miss::Refused { at }) => return Err((at + 1).min(limit).saturating_sub(start)),
-    };
-    let close_ws = skip_inline_ws_one_blank_check(store, after_title, limit)
-        .map_err(|err_pos| err_pos.saturating_sub(start))?;
-    if close_ws < limit && store.byte_at(close_ws) == Some(b')') {
-        Ok((dest, Some(title), (close_ws + 1) - start))
-    } else {
-        Err((close_ws + 1).min(limit).saturating_sub(start))
-    }
+struct ParsedResource {
+    dest: String,
+    dest_bounds: Option<Bounds>,
+    dest_bracketed: bool,
+    title: Option<(String, Bounds)>,
+    end_pos: usize,
 }
 
-fn skip_inline_ws_one_blank_check(
-    store: &TextStore,
-    mut pos: usize,
-    limit: usize,
-) -> Result<usize, usize> {
+struct ResourceFail {
+    exhausted: bool,
+    read_to: usize,
+    quotes: Vec<usize>,
+}
+
+fn skip_inline_ws_cur(base_cur: &RopeCursor<'_>, pos: usize, limit: usize) -> Result<usize, usize> {
     let mut after_eol = false;
-    let mut cur = store.cursor_in(Bounds::new(pos, limit));
+    let mut cur = base_cur.with_bounds(Bounds::new(pos, limit));
     while let Some(b) = cur.peek() {
-        pos = cur.pos();
+        let at = cur.pos();
         match b {
             b' ' | b'\t' => cur.step(1),
             b'\r' | b'\n' => {
                 if after_eol {
-                    return Err(pos + 1);
+                    return Err(at + 1);
                 }
                 if b == b'\r' && cur.peek_rel(1) == Some(b'\n') {
                     cur.step(2);
@@ -442,12 +471,184 @@ fn skip_inline_ws_one_blank_check(
                 }
                 after_eol = true;
             }
-            _ => {
-                return Ok(pos);
-            }
+            _ => return Ok(at),
         }
     }
     Ok(cur.pos())
+}
+
+fn parse_resource_suffix_cur(
+    base_cur: &RopeCursor<'_>,
+    start: usize,
+    limit: usize,
+) -> Result<ParsedResource, ResourceFail> {
+    let mut open_cur = base_cur.with_bounds(Bounds::new(start, limit));
+    if open_cur.peek() != Some(b'(') {
+        return Err(ResourceFail {
+            exhausted: false,
+            read_to: (start + 1).min(limit),
+            quotes: Vec::new(),
+        });
+    }
+    open_cur.step(1);
+    let after_open = open_cur.pos();
+    let pos = match skip_inline_ws_cur(base_cur, after_open, limit) {
+        Ok(p) => p,
+        Err(err_at) => {
+            return Err(ResourceFail {
+                exhausted: false,
+                read_to: err_at.min(limit),
+                quotes: Vec::new(),
+            });
+        }
+    };
+    let mut pcur = base_cur.with_bounds(Bounds::new(pos, limit));
+    if pcur.peek() == Some(b')') {
+        pcur.step(1);
+        return Ok(ParsedResource {
+            dest: String::new(),
+            dest_bounds: None,
+            dest_bracketed: false,
+            title: None,
+            end_pos: pcur.pos(),
+        });
+    }
+    if pcur.at_end() {
+        return Err(ResourceFail {
+            exhausted: true,
+            read_to: limit,
+            quotes: Vec::new(),
+        });
+    }
+
+    let dest_bracketed = pcur.peek() == Some(b'<');
+    let mut quotes = Vec::new();
+    let (dest, after_dest) = match scan_destination_cur(base_cur, pos, limit, true) {
+        Ok(pair) => pair,
+        Err(Miss::Exhausted { read_to }) => {
+            return Err(ResourceFail {
+                exhausted: true,
+                read_to: read_to.min(limit),
+                quotes,
+            });
+        }
+        Err(Miss::Refused { at }) => {
+            return Err(ResourceFail {
+                exhausted: false,
+                read_to: (at + 1).min(limit),
+                quotes,
+            });
+        }
+    };
+    let dest_bounds = (pos < after_dest).then_some(Bounds::new(pos, after_dest));
+
+    let ws_pos = match skip_inline_ws_cur(base_cur, after_dest, limit) {
+        Ok(p) => p,
+        Err(err_at) => {
+            return Err(ResourceFail {
+                exhausted: false,
+                read_to: err_at.min(limit),
+                quotes,
+            });
+        }
+    };
+    let mut wcur = base_cur.with_bounds(Bounds::new(ws_pos, limit));
+    if wcur.peek() == Some(b')') {
+        wcur.step(1);
+        return Ok(ParsedResource {
+            dest,
+            dest_bounds,
+            dest_bracketed,
+            title: None,
+            end_pos: wcur.pos(),
+        });
+    }
+    if wcur.at_end() {
+        return Err(ResourceFail {
+            exhausted: true,
+            read_to: limit,
+            quotes,
+        });
+    }
+    if ws_pos == after_dest {
+        return Err(ResourceFail {
+            exhausted: false,
+            read_to: (ws_pos + 1).min(limit),
+            quotes,
+        });
+    }
+
+    let has_title_opener = matches!(wcur.peek(), Some(b'"' | b'\'' | b'('));
+    let (title, after_title) = match scan_title_cur(base_cur, ws_pos, limit, false) {
+        Ok(pair) => pair,
+        Err(Miss::Exhausted { read_to }) => {
+            if has_title_opener {
+                quotes.push(ws_pos);
+            }
+            return Err(ResourceFail {
+                exhausted: true,
+                read_to: read_to.min(limit),
+                quotes,
+            });
+        }
+        Err(Miss::Refused { at }) => {
+            if has_title_opener {
+                quotes.push(ws_pos);
+            }
+            return Err(ResourceFail {
+                exhausted: false,
+                read_to: (at + 1).min(limit),
+                quotes,
+            });
+        }
+    };
+    quotes.push(ws_pos);
+    let close_quote_pos = {
+        let mut tc = base_cur.with_bounds(Bounds::new(ws_pos, after_title));
+        let mut last_pos = ws_pos;
+        while tc.peek().is_some() {
+            last_pos = tc.pos();
+            tc.step(1);
+        }
+        last_pos
+    };
+    if close_quote_pos > ws_pos {
+        quotes.push(close_quote_pos);
+    }
+
+    let close_ws = match skip_inline_ws_cur(base_cur, after_title, limit) {
+        Ok(p) => p,
+        Err(err_at) => {
+            return Err(ResourceFail {
+                exhausted: false,
+                read_to: err_at.min(limit),
+                quotes,
+            });
+        }
+    };
+    let mut ccur = base_cur.with_bounds(Bounds::new(close_ws, limit));
+    if ccur.peek() == Some(b')') {
+        ccur.step(1);
+        Ok(ParsedResource {
+            dest,
+            dest_bounds,
+            dest_bracketed,
+            title: Some((title, Bounds::new(ws_pos, after_title))),
+            end_pos: ccur.pos(),
+        })
+    } else if ccur.at_end() {
+        Err(ResourceFail {
+            exhausted: true,
+            read_to: limit,
+            quotes,
+        })
+    } else {
+        Err(ResourceFail {
+            exhausted: false,
+            read_to: (close_ws + 1).min(limit),
+            quotes,
+        })
+    }
 }
 
 fn is_cite_key_char(ch: char) -> bool {
@@ -464,32 +665,22 @@ const fn is_cite_joiner_byte(byte: u8) -> bool {
     )
 }
 
-fn prev_char_in(store: &TextStore, floor: usize, end: usize) -> Option<(usize, char)> {
-    if end <= floor {
-        return None;
-    }
-    let low = end.saturating_sub(4).max(floor);
-    let mut buf = [0u8; 4];
-    let len = end - low;
-    for (slot, off) in (low..end).enumerate() {
-        buf[slot] = store.byte_at(off)?;
-    }
-    let mut start_rel = len - 1;
-    while start_rel > 0 && (buf[start_rel] & 0xC0) == 0x80 {
-        start_rel -= 1;
-    }
-    let ch = core::str::from_utf8(&buf[start_rel..len])
-        .ok()?
-        .chars()
-        .next()?;
-    Some((low + start_rel, ch))
+fn prev_char_cur(base_cur: &RopeCursor<'_>, floor: usize, end: usize) -> Option<(usize, char)> {
+    let (prev_pos, _) = base_cur.prev_pos_before(floor, end)?;
+    let ch = base_cur.prev_char_at(floor, end)?;
+    let start_pos = if ch.len_utf8() == 1 {
+        prev_pos
+    } else {
+        let mut p = end;
+        for _ in 0..ch.len_utf8() {
+            (p, _) = base_cur.prev_pos_before(floor, p)?;
+        }
+        p
+    };
+    Some((start_pos, ch))
 }
 
-/// Evaluates `bounds` for Pandoc citation group (`[@a; @b]`) and citation tail (`@a [p. 4]`)
-/// eligibility in `O(own_tokens)` by skipping already-closed inner brackets and opaque atoms
-/// recorded in `check.cite_spans`.
 fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, bool, bool, bool) {
-    let store = check.cursor.store();
     let mut has_semi = false;
     let mut first_has_key = false;
     let mut mid_has_key = true;
@@ -501,7 +692,7 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
     let mut span_idx = check
         .cite_spans
         .partition_point(|(b, _)| b.end <= bounds.start);
-    let mut cur = store.cursor_in(bounds);
+    let mut cur = check.cursor.with_bounds(bounds);
 
     while let Some(b) = cur.peek() {
         let pos = cur.pos();
@@ -574,31 +765,40 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
             continue;
         }
         if pos < check.cite_from && depth == 0 && matches!(b, b'@' | b'-') {
-            let prev_is_key =
-                prev_char_in(store, bounds.start, pos).is_some_and(|(_, c)| is_cite_key_char(c));
+            let prev_is_key = check
+                .cursor
+                .prev_char_at(bounds.start, pos)
+                .is_some_and(is_cite_key_char);
             if !prev_is_key {
-                let at_idx = if b == b'-' {
-                    (cur.peek_rel(1) == Some(b'@')).then_some(pos + 1)
+                let mut mcur = cur;
+                let has_at = if b == b'-' {
+                    if mcur.peek_rel(1) == Some(b'@') {
+                        mcur.step(2);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    Some(pos)
+                    mcur.step(1);
+                    true
                 };
-                if let Some(at_pos) = at_idx {
-                    let mut p_cur = store.cursor_in(Bounds::new(at_pos + 1, bounds.end));
-                    if let Some(after_at) = p_cur.peek() {
+                if has_at {
+                    if let Some(after_at) = mcur.peek() {
                         if after_at == b'{' {
-                            p_cur.step(1);
-                            let body_start = p_cur.pos();
+                            mcur.step(1);
+                            let body_start = mcur.pos();
                             let mut bdepth = 0usize;
                             let mut closed_at = None;
-                            while let Some(pb) = p_cur.peek() {
-                                let p = p_cur.pos();
+                            while let Some(pb) = mcur.peek() {
+                                let p = mcur.pos();
                                 if matches!(pb, b' ' | b'\t' | b'\r' | b'\n')
                                     || (pb == b'}' && p == body_start)
                                 {
                                     break;
                                 }
                                 if pb == b'}' && bdepth == 0 {
-                                    closed_at = Some(p + 1);
+                                    mcur.step(1);
+                                    closed_at = Some(mcur.pos());
                                     break;
                                 }
                                 if pb == b'{' {
@@ -606,17 +806,18 @@ fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, 
                                 } else if pb == b'}' {
                                     bdepth -= 1;
                                 }
-                                p_cur.step(1);
+                                mcur.step(1);
                             }
                             if let Some(next_p) = closed_at {
                                 cur_sec_has_key = true;
                                 cur.advance_to(next_p);
                                 continue;
                             }
-                        } else if let Some(ch) = p_cur.peek_char() {
+                        } else if let Some(ch) = mcur.peek_char() {
                             if is_cite_key_char(ch) {
+                                mcur.step(ch.len_utf8());
                                 cur_sec_has_key = true;
-                                cur.advance_to(at_pos + 1 + ch.len_utf8());
+                                cur.advance_to(mcur.pos());
                                 continue;
                             }
                         }
@@ -642,22 +843,22 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
     if bra_start <= host_start + 1 {
         return false;
     }
-    let store = check.cursor.store();
+    let base_cur = check.cursor;
     let mut pos = bra_start;
     let mut saw_eol = false;
-    while pos > host_start {
-        match store.byte_at(pos - 1) {
-            Some(b' ' | b'\t') => pos -= 1,
-            Some(b'\n') if !saw_eol => {
+    while let Some((prev_pos, prev_b)) = base_cur.prev_pos_before(host_start, pos) {
+        match prev_b {
+            b' ' | b'\t' => pos = prev_pos,
+            b'\n' if !saw_eol => {
                 saw_eol = true;
-                pos -= 1;
-                if pos > host_start && store.byte_at(pos - 1) == Some(b'\r') {
-                    pos -= 1;
+                pos = prev_pos;
+                if let Some((cr_pos, b'\r')) = base_cur.prev_pos_before(host_start, pos) {
+                    pos = cr_pos;
                 }
             }
-            Some(b'\r') if !saw_eol => {
+            b'\r' if !saw_eol => {
                 saw_eol = true;
-                pos -= 1;
+                pos = prev_pos;
             }
             _ => break,
         }
@@ -670,15 +871,14 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
         return idx > 0 && check.cite_spans[idx - 1].0.end == pos && check.cite_spans[idx - 1].1;
     }
 
-    // Fallback for skipped cross-piece prefix (`pos <= check.cite_from`): local `O(|key|)` walk.
-    if store.byte_at(pos - 1) == Some(b'}') {
-        let mut scan = pos - 1;
+    let Some((last_pos, last_b)) = base_cur.prev_pos_before(host_start, pos) else {
+        return false;
+    };
+    if last_b == b'}' {
+        let mut scan = last_pos;
         let mut depth = 0usize;
-        while scan > host_start {
-            scan -= 1;
-            let Some(b) = store.byte_at(scan) else {
-                return false;
-            };
+        while let Some((prev_p, b)) = base_cur.prev_pos_before(host_start, scan) {
+            scan = prev_p;
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 return false;
             }
@@ -686,30 +886,32 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
                 depth += 1;
             } else if b == b'{' {
                 if depth == 0 {
-                    if scan == host_start
-                        || store.byte_at(scan - 1) != Some(b'@')
-                        || scan + 1 >= pos - 1
-                    {
+                    let Some((at_idx, at_b)) = base_cur.prev_pos_before(host_start, scan) else {
+                        return false;
+                    };
+                    if at_b != b'@' || scan + 1 >= last_pos {
                         return false;
                     }
-                    let at_idx = scan - 1;
-                    let marker_start =
-                        if at_idx > host_start && store.byte_at(at_idx - 1) == Some(b'-') {
-                            at_idx - 1
-                        } else {
-                            at_idx
-                        };
+                    let marker_start = match base_cur.prev_pos_before(host_start, at_idx) {
+                        Some((dp, b'-')) => dp,
+                        _ => at_idx,
+                    };
                     let mut slashes = 0usize;
                     let mut s = marker_start;
-                    while s > host_start && store.byte_at(s - 1) == Some(b'\\') {
-                        slashes += 1;
-                        s -= 1;
+                    while let Some((sp, sb)) = base_cur.prev_pos_before(host_start, s) {
+                        if sb == b'\\' {
+                            slashes += 1;
+                            s = sp;
+                        } else {
+                            break;
+                        }
                     }
-                    if slashes % 2 == 1 {
+                    if !slashes.is_multiple_of(2) {
                         return false;
                     }
-                    return !prev_char_in(store, host_start, marker_start)
-                        .is_some_and(|(_, c)| is_cite_key_char(c));
+                    return !base_cur
+                        .prev_char_at(host_start, marker_start)
+                        .is_some_and(is_cite_key_char);
                 }
                 depth -= 1;
             }
@@ -717,19 +919,19 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
         return false;
     }
 
-    let Some((mut cur_pos, last_ch)) = prev_char_in(store, host_start, pos) else {
+    let Some((mut cur_pos, last_ch)) = prev_char_cur(&base_cur, host_start, pos) else {
         return false;
     };
     if !is_cite_key_char(last_ch) {
         return false;
     }
-    while let Some((prev_pos, ch)) = prev_char_in(store, host_start, cur_pos) {
+    while let Some((prev_pos, ch)) = prev_char_cur(&base_cur, host_start, cur_pos) {
         if is_cite_key_char(ch) {
             cur_pos = prev_pos;
             continue;
         }
         if ch.is_ascii() && is_cite_joiner_byte(ch as u8) {
-            if let Some((before_pos, before_ch)) = prev_char_in(store, host_start, prev_pos) {
+            if let Some((before_pos, before_ch)) = prev_char_cur(&base_cur, host_start, prev_pos) {
                 if is_cite_key_char(before_ch) {
                     cur_pos = before_pos;
                     continue;
@@ -737,43 +939,41 @@ fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
             }
         }
         if ch == '@' {
-            let marker_start = if prev_pos > host_start && store.byte_at(prev_pos - 1) == Some(b'-')
-            {
-                let dash_prev_key = prev_char_in(store, host_start, prev_pos - 1)
-                    .is_some_and(|(_, c)| is_cite_key_char(c));
-                if dash_prev_key {
-                    prev_pos
-                } else {
-                    prev_pos - 1
+            let marker_start = match base_cur.prev_pos_before(host_start, prev_pos) {
+                Some((dp, b'-')) => {
+                    if base_cur
+                        .prev_char_at(host_start, dp)
+                        .is_some_and(is_cite_key_char)
+                    {
+                        prev_pos
+                    } else {
+                        dp
+                    }
                 }
-            } else {
-                prev_pos
+                _ => prev_pos,
             };
             let mut slashes = 0usize;
             let mut s = marker_start;
-            while s > host_start && store.byte_at(s - 1) == Some(b'\\') {
-                slashes += 1;
-                s -= 1;
+            while let Some((sp, sb)) = base_cur.prev_pos_before(host_start, s) {
+                if sb == b'\\' {
+                    slashes += 1;
+                    s = sp;
+                } else {
+                    break;
+                }
             }
-            if slashes % 2 == 1 {
+            if !slashes.is_multiple_of(2) {
                 return false;
             }
-            return !prev_char_in(store, host_start, marker_start)
-                .is_some_and(|(_, c)| is_cite_key_char(c));
+            return !base_cur
+                .prev_char_at(host_start, marker_start)
+                .is_some_and(is_cite_key_char);
         }
         break;
     }
     false
 }
 
-/// `state.flag` modes for paired brackets:
-/// - `0`: `Link` / `Embed` with inline `(dest "title")` resource (`aux = dest_slot`, `flag & (1<<8)` = `has_title` at `aux + 1`)
-/// - `1`: `Link` / `Embed` with `[ref]` / `[]` / shortcut reference (`aux = norm_ref_slot`)
-/// - `2`: `FootnoteCall` (`[^id]` -> `Cite > Citation(Footnote(Label(norm)))`, `aux = norm_slot`)
-/// - `3`: `InlineNote` (`^[...]` -> `Cite > Citation(Footnote(Inline(...)))`)
-/// - `4`: `Span` (`[...]{attrs}` -> `Span`)
-/// - `5`: `CiteGroup` (`[@a; @b]`)
-/// - `6`: `CiteTail` (`@a [p. 4]`; `flag >> 8`: fallback `0 = Data, 1 = Group, 2 = Link` with `aux = fallback_link_norm_slot`)
 #[allow(clippy::too_many_lines)]
 fn pair_label_end(
     check: &mut PairCheck<'_, '_>,
@@ -783,15 +983,14 @@ fn pair_label_end(
     let Some(open_bounds) = check.open_bounds else {
         return PairVerdict::Pass;
     };
-    let store = check.cursor.store();
+    let base_cur = check.cursor;
     let host_end = check.host_bounds.end;
     let close_end = check.close_bounds.end;
     let inner_bounds = Bounds::new(open_bounds.end, check.close_bounds.start);
 
-    // 1. `INLINE_NOTE_START` (`^[...]`): takes NO suffix (even `{attrs}` after `]` does NOT turn `^[a]{.b}` into `Span`!)
-    //    and requires at least one non-blank byte.
+    // 1. `INLINE_NOTE_START` (`^[...]`): takes NO suffix and requires at least one non-blank byte.
     if open.rule == RuleId::INLINE_NOTE_START {
-        if !has_non_blank_note(store, inner_bounds) {
+        if !has_non_blank_note_cur(&base_cur, inner_bounds) {
             return PairVerdict::Pass;
         }
         return PairVerdict::Paired {
@@ -806,67 +1005,66 @@ fn pair_label_end(
             close_take: 1,
             suffix_end: None,
             read_to: close_end,
+            forms_link: false,
+            lone_close: false,
         };
     }
 
     let next_byte = check.cursor.peek();
+    let mut suffix_unclosed: Option<(usize, Vec<usize>)> = None;
+    let mut suffix_literal_marks: Vec<usize> = Vec::new();
 
-    // 2. `Feature::Spans`: `[text]{attrs}` (and `![text]{attrs}` leaving `!` as text via `open_take = 1`,
-    //    and `[^text]{attrs}` taking `[^` via `open_take = 2`!).
-    if check.has_feature(Feature::Spans) && next_byte == Some(b'{') {
-        if let Ok(parsed) = scan_attributes(store, close_end, host_end, false) {
-            let suffix_end = parsed.end_pos;
-            let ab = Bounds::new(close_end, suffix_end);
-            let attr_slot = check.sink.push_attrs(parsed.attrs);
-            let anc_slot = parsed
-                .anchor
-                .map_or(NONE_LINK, |anc| check.sink.push_text(anc));
-            check.sink.events.push(DraftEvent::Enter {
-                start: ab.start,
-                state: ElemState {
-                    rule: RuleId::ATTRIBUTES_INLINE,
-                    flag: 0,
-                    word_a: 0,
-                    word_b: 0,
-                    aux: (1u32 << 31) | attr_slot,
-                },
-            });
-            check.sink.events.push(DraftEvent::Leaf {
-                bounds: ab,
-                tag: RecTag::CONTENT,
-                flag: u8::from(anc_slot != NONE_LINK),
-                rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-                text_slot: anc_slot,
-            });
-            check.sink.events.push(DraftEvent::Exit {
-                end: ab.end,
-                rule: RuleId::ATTRIBUTES_INLINE,
-            });
-            let open_take =
-                if matches!(open.rule, RuleId::IMAGE_START | RuleId::FOOTNOTE_CALL_START) {
-                    1
-                } else {
-                    open.run_len
+    // 2. `Feature::Spans`: `[text]{attrs}`
+    if check.has_feature(Feature::Spans)
+        && check.has_feature(Feature::Attributes)
+        && next_byte == Some(b'{')
+    {
+        match scan_attributes_cur(&base_cur, close_end, host_end, false) {
+            Ok(parsed) => {
+                let suffix_end = parsed.end_pos;
+                let ab = Bounds::new(close_end, suffix_end);
+                check
+                    .sink
+                    .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 0, ab, parsed);
+                let open_take =
+                    if matches!(open.rule, RuleId::IMAGE_START | RuleId::FOOTNOTE_CALL_START) {
+                        1
+                    } else {
+                        open.run_len
+                    };
+                return PairVerdict::Paired {
+                    state: ElemState {
+                        rule: RuleId::SPAN_PAIR,
+                        flag: 4,
+                        word_a: 0,
+                        word_b: 0,
+                        aux: NONE_LINK,
+                    },
+                    open_take,
+                    close_take: 1,
+                    suffix_end: Some(suffix_end),
+                    read_to: suffix_end,
+                    forms_link: false,
+                    lone_close: false,
                 };
-            return PairVerdict::Paired {
-                state: ElemState {
-                    rule: RuleId::SPAN_PAIR,
-                    flag: 4,
-                    word_a: 0,
-                    word_b: 0,
-                    aux: NONE_LINK,
-                },
-                open_take,
-                close_take: 1,
-                suffix_end: Some(suffix_end),
-                read_to: suffix_end,
-            };
+            }
+            Err(Miss::Exhausted { .. }) => {
+                suffix_unclosed = Some((1, Vec::new()));
+            }
+            Err(Miss::Refused { .. }) => {}
         }
     }
 
     let inactive = check.has_inner_link
         && matches!(open.rule, RuleId::LINK_START | RuleId::FOOTNOTE_CALL_START);
     if inactive && open.rule != RuleId::LINK_START {
+        if let Some((extra, quotes)) = suffix_unclosed {
+            return PairVerdict::UnclosedSuffix {
+                extra_close_len: extra,
+                quote_marks: quotes,
+                read_to: host_end,
+            };
+        }
         return PairVerdict::Pass;
     }
 
@@ -875,60 +1073,85 @@ fn pair_label_end(
     let mut max_read = (close_end + 1).min(host_end);
     let mut probed_unresolved: Option<DefKey> = None;
 
-    // Fast path for active `[...](dest "title")` / `![...](dest "title")` before scanning `inner_bounds`!
+    // Fast path for active `[...](dest "title")` / `![...](dest "title")`
     let mut resource_failed = false;
     if !inactive && open.rule != RuleId::FOOTNOTE_CALL_START && next_byte == Some(b'(') {
-        match parse_resource_suffix(store, close_end, host_end) {
-            Ok((dest, title, used)) => {
+        match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+            Ok(res) => {
                 return emit_resource_verdict(
                     check,
                     effective_rule,
                     effective_open_take,
                     close_end,
-                    used,
-                    dest,
-                    title,
+                    res,
                 );
             }
-            Err(read_len) => {
-                max_read = max_read.max((close_end + read_len).min(host_end));
+            Err(fail) => {
+                max_read = max_read.max(fail.read_to);
                 resource_failed = true;
+                if fail.exhausted {
+                    suffix_unclosed = Some((1, fail.quotes));
+                } else {
+                    suffix_literal_marks.push(close_end);
+                    suffix_literal_marks.extend(fail.quotes);
+                }
             }
         }
     }
 
-    let mut norm_id = extract_norm_label(store, inner_bounds);
+    let mut norm_id = extract_norm_label_cur(&base_cur, inner_bounds);
 
     // 3. `FOOTNOTE_CALL_START` (`[^id]`)
+    let mut resource_exhausted_paren = false;
+    if resource_failed && suffix_unclosed.is_some() && next_byte == Some(b'(') {
+        resource_exhausted_paren = true;
+    }
+    let mut open_paren_after_close = base_cur.with_bounds(Bounds::new(close_end, host_end));
+    open_paren_after_close.step(1);
+    let paren_end = open_paren_after_close.pos();
+
     if !inactive && open.rule == RuleId::FOOTNOTE_CALL_START {
         if let Some(ref id) = norm_id {
             if check.defs.has_footnote(id) {
                 if matches!(next_byte, Some(b'(' | b'[')) {
                     if next_byte == Some(b'(') {
-                        if let Ok((dest, title, used)) =
-                            parse_resource_suffix(store, close_end, host_end)
-                        {
-                            return emit_resource_verdict(
-                                check,
-                                RuleId::LINK_START,
-                                1,
-                                close_end,
-                                used,
-                                dest,
-                                title,
-                            );
+                        match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+                            Ok(res) => {
+                                return emit_resource_verdict(
+                                    check,
+                                    RuleId::LINK_START,
+                                    1,
+                                    close_end,
+                                    res,
+                                );
+                            }
+                            Err(fail) => {
+                                max_read = max_read.max(fail.read_to);
+                                if fail.exhausted {
+                                    check.sink.push_post_mark(
+                                        Bounds::new(close_end, paren_end),
+                                        RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
+                                        RuleId::LINK_START,
+                                    );
+                                }
+                            }
                         }
-                    } else if let Some((ref_norm, used, read_len)) =
-                        parse_full_or_collapsed_ref(store, close_end, host_end, &format!("^{id}"))
+                    } else if let Some((ref_norm, outer_b, inner_b)) =
+                        parse_full_or_collapsed_ref_cur(
+                            &base_cur,
+                            close_end,
+                            host_end,
+                            &format!("^{id}"),
+                        )
                     {
-                        max_read = max_read.max((close_end + read_len).min(host_end));
+                        max_read = max_read.max(outer_b.end);
                         if check.defs.has_link_ref(&ref_norm) {
                             return emit_ref_verdict(
                                 check,
                                 RuleId::LINK_START,
                                 1,
-                                close_end,
-                                used,
+                                outer_b,
+                                inner_b,
                                 max_read,
                                 ref_norm,
                             );
@@ -948,17 +1171,18 @@ fn pair_label_end(
                     close_take: 1,
                     suffix_end: None,
                     read_to: max_read,
+                    forms_link: false,
+                    lone_close: false,
                 };
             }
             probed_unresolved = Some(DefKey::Footnote(id.clone()));
         }
-        // Fallback to normal link with caret label `^` + `norm_id`!
         effective_rule = RuleId::LINK_START;
         effective_open_take = 1;
         norm_id = norm_id.map(|id| format!("^{id}"));
     }
 
-    // 4. Inline resource `(dest "title")` or Full `[label]` / Collapsed `[]` reference (when `!inactive`)
+    // 4. Inline resource `(dest "title")` or Full `[label]` / Collapsed `[]` reference
     let mut tail_allowed = !matches!(next_byte, Some(b'(' | b'['));
     let mut has_ref_tail_label = false;
     let mut unresolved_ref_end = close_end;
@@ -967,8 +1191,8 @@ fn pair_label_end(
             if resource_failed {
                 tail_allowed = false;
             } else {
-                match parse_resource_suffix(store, close_end, host_end) {
-                    Ok((dest, title, used)) => {
+                match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+                    Ok(res) => {
                         if let Some(ref missed_def) = probed_unresolved {
                             check.sink.push_unresolved_def(
                                 missed_def.clone(),
@@ -980,20 +1204,29 @@ fn pair_label_end(
                             effective_rule,
                             effective_open_take,
                             close_end,
-                            used,
-                            dest,
-                            title,
+                            res,
                         );
                     }
-                    Err(read_len) => {
-                        max_read = max_read.max((close_end + read_len).min(host_end));
+                    Err(fail) => {
+                        max_read = max_read.max(fail.read_to);
                         tail_allowed = false;
+                        if fail.exhausted {
+                            resource_exhausted_paren = true;
+                            suffix_unclosed = Some((1, fail.quotes));
+                        } else {
+                            suffix_literal_marks.push(close_end);
+                            suffix_literal_marks.extend(fail.quotes);
+                        }
                     }
                 }
             }
         } else if next_byte == Some(b'[') {
-            if close_end + 2 <= host_end && store.byte_at(close_end + 1) == Some(b']') {
-                max_read = max_read.max(close_end + 2);
+            let mut rcur = base_cur.with_bounds(Bounds::new(close_end, host_end));
+            rcur.step(1);
+            if rcur.peek() == Some(b']') {
+                rcur.step(1);
+                let ref_end = rcur.pos();
+                max_read = max_read.max(ref_end);
                 has_ref_tail_label = true;
                 tail_allowed = false;
                 if let Some(ref own_id) = norm_id {
@@ -1008,23 +1241,22 @@ fn pair_label_end(
                             check,
                             effective_rule,
                             effective_open_take,
-                            close_end,
-                            2,
+                            Bounds::new(close_end, ref_end),
+                            None,
                             max_read,
                             own_id.clone(),
                         );
                     }
                     probed_unresolved = Some(DefKey::LinkRef(own_id.clone()));
-                    unresolved_ref_end = close_end + 2;
+                    unresolved_ref_end = ref_end;
                 }
             } else {
-                match scan_link_label(store, close_end, host_end, true) {
+                match scan_link_label_cur(&base_cur, close_end, host_end, true) {
                     Ok((outer, inner)) => {
-                        let used = outer.end - close_end;
                         max_read = max_read.max(outer.end);
                         has_ref_tail_label = true;
                         tail_allowed = false;
-                        let raw_ref = store.slice_str(inner);
+                        let raw_ref = base_cur.slice_str(inner);
                         let ref_norm = normalize_multiline_label(&raw_ref);
                         if check.defs.has_link_ref(&ref_norm) {
                             if let Some(ref missed_def) = probed_unresolved {
@@ -1037,18 +1269,19 @@ fn pair_label_end(
                                 check,
                                 effective_rule,
                                 effective_open_take,
-                                close_end,
-                                used,
+                                outer,
+                                Some(inner),
                                 max_read,
                                 ref_norm,
                             );
                         }
                         probed_unresolved = Some(DefKey::LinkRef(ref_norm));
-                        unresolved_ref_end = close_end + used;
+                        unresolved_ref_end = outer.end;
                     }
                     Err(Miss::Exhausted { read_to }) => {
                         max_read = max_read.max(read_to.min(host_end));
                         tail_allowed = false;
+                        suffix_unclosed = Some((0, Vec::new()));
                     }
                     Err(Miss::Refused { at }) => {
                         max_read = max_read.max((at + 1).min(host_end));
@@ -1082,6 +1315,13 @@ fn pair_label_end(
             scan_bracket_cite_shape(check, inner_bounds);
         if open.rule == RuleId::IMAGE_START {
             if is_cite_group {
+                if resource_exhausted_paren {
+                    check.sink.push_post_mark(
+                        Bounds::new(close_end, paren_end),
+                        RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
+                        effective_rule,
+                    );
+                }
                 if let Some(missed_def) = probed_unresolved {
                     check.sink.push_unresolved_def(
                         missed_def,
@@ -1100,11 +1340,12 @@ fn pair_label_end(
                     close_take: 1,
                     suffix_end: None,
                     read_to: max_read,
+                    forms_link: false,
+                    lone_close: false,
                 };
             }
         } else {
-            let starts_with_caret = inner_bounds.start < inner_bounds.end
-                && store.byte_at(inner_bounds.start) == Some(b'^');
+            let starts_with_caret = base_cur.with_bounds(inner_bounds).peek() == Some(b'^');
             if tail_allowed
                 && is_cite_tail
                 && !starts_with_caret
@@ -1118,7 +1359,7 @@ fn pair_label_end(
                 } else {
                     (0u16, NONE_LINK)
                 };
-                let is_suffix_tail = u16::from(!first_has_key);
+                let is_suffix_tail = !first_has_key;
                 if let Some(missed_def) = probed_unresolved {
                     check.sink.push_unresolved_def(
                         missed_def,
@@ -1128,7 +1369,7 @@ fn pair_label_end(
                 return PairVerdict::Paired {
                     state: ElemState {
                         rule: RuleId::CITATION_INLINE,
-                        flag: 6 | (fb_code << 8) | (is_suffix_tail << 10),
+                        flag: 6 | (fb_code << 8) | (u16::from(is_suffix_tail) << 10),
                         word_a: 0,
                         word_b: 0,
                         aux: fb_slot,
@@ -1137,9 +1378,18 @@ fn pair_label_end(
                     close_take: 1,
                     suffix_end: None,
                     read_to: max_read,
+                    forms_link: false,
+                    lone_close: is_suffix_tail,
                 };
             }
             if is_cite_group {
+                if resource_exhausted_paren {
+                    check.sink.push_post_mark(
+                        Bounds::new(close_end, paren_end),
+                        RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
+                        effective_rule,
+                    );
+                }
                 if let Some(missed_def) = probed_unresolved {
                     check.sink.push_unresolved_def(
                         missed_def,
@@ -1158,13 +1408,22 @@ fn pair_label_end(
                     close_take: 1,
                     suffix_end: None,
                     read_to: max_read,
+                    forms_link: false,
+                    lone_close: false,
                 };
             }
         }
     }
 
-    // 6. Shortcut reference `[label]`!
+    // 6. Shortcut reference `[label]`
     if shortcut_defined {
+        if resource_exhausted_paren {
+            check.sink.push_post_mark(
+                Bounds::new(close_end, paren_end),
+                RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
+                effective_rule,
+            );
+        }
         if let Some(missed_def) = probed_unresolved {
             check.sink.push_unresolved_def(
                 missed_def,
@@ -1184,13 +1443,30 @@ fn pair_label_end(
             close_take: 1,
             suffix_end: None,
             read_to: max_read,
+            forms_link: effective_rule == RuleId::LINK_START,
+            lone_close: false,
         };
     }
 
-    if let Some(probed_def) = probed_unresolved {
+    if let Some((extra_close_len, quote_marks)) = suffix_unclosed {
+        if let Some(probed_def) = probed_unresolved {
+            check.sink.push_unresolved_def(
+                probed_def,
+                Bounds::new(open_bounds.start, unresolved_ref_end),
+            );
+        }
+        return PairVerdict::UnclosedSuffix {
+            extra_close_len,
+            quote_marks,
+            read_to: max_read,
+        };
+    }
+
+    if probed_unresolved.is_some() || !suffix_literal_marks.is_empty() {
         return PairVerdict::Unresolved {
-            probed_def,
-            label_bounds: Bounds::new(open_bounds.start, unresolved_ref_end),
+            probed_def: probed_unresolved
+                .map(|def| (def, Bounds::new(open_bounds.start, unresolved_ref_end))),
+            literal_marks: suffix_literal_marks,
             read_to: max_read,
         };
     }
@@ -1214,23 +1490,21 @@ fn normalize_multiline_label(raw: &str) -> String {
     normalize_label(&cleaned)
 }
 
-fn parse_full_or_collapsed_ref(
-    store: &TextStore,
+fn parse_full_or_collapsed_ref_cur(
+    base_cur: &RopeCursor<'_>,
     start: usize,
     limit: usize,
     default_id: &str,
-) -> Option<(String, usize, usize)> {
-    if start + 2 <= limit
-        && store.byte_at(start) == Some(b'[')
-        && store.byte_at(start + 1) == Some(b']')
-    {
-        return Some((default_id.to_string(), 2, 2));
+) -> Option<(String, Bounds, Option<Bounds>)> {
+    let mut rcur = base_cur.with_bounds(Bounds::new(start, limit));
+    if rcur.peek() == Some(b'[') && rcur.peek_rel(1) == Some(b']') {
+        rcur.step(2);
+        return Some((default_id.to_string(), Bounds::new(start, rcur.pos()), None));
     }
-    let (outer, inner) = scan_link_label(store, start, limit, true).ok()?;
-    let used = outer.end - start;
-    let raw = store.slice_str(inner);
+    let (outer, inner) = scan_link_label_cur(base_cur, start, limit, true).ok()?;
+    let raw = base_cur.slice_str(inner);
     let norm = normalize_multiline_label(&raw);
-    Some((norm, used, used))
+    Some((norm, outer, Some(inner)))
 }
 
 fn emit_resource_verdict(
@@ -1238,41 +1512,130 @@ fn emit_resource_verdict(
     rule: RuleId,
     open_take: usize,
     close_end: usize,
-    used: usize,
-    dest: String,
-    title: Option<String>,
+    res: ParsedResource,
 ) -> PairVerdict {
-    let suffix_end = close_end + used;
-    let base_slot = check.sink.push_text(dest);
-    let has_title = if let Some(t) = title {
+    let suffix_end = res.end_pos;
+    let base_cur = check.cursor;
+    let allow_esc = check.has_rule(RuleId::CHAR_ESCAPE);
+    let allow_ref = check.has_rule(RuleId::CHAR_REFERENCE);
+
+    let mut open_paren_cur = base_cur.with_bounds(Bounds::new(close_end, suffix_end));
+    open_paren_cur.step(1);
+    let after_open_paren = open_paren_cur.pos();
+    let close_paren_start = base_cur
+        .prev_pos_before(close_end, suffix_end)
+        .map_or_else(|| suffix_end.saturating_sub(1), |(p, _)| p);
+
+    let base_slot = check.sink.push_text(res.dest);
+    let has_title = if let Some((t, _)) = res.title.clone() {
         let _ = check.sink.push_text(t);
         true
     } else {
         false
     };
-    check.sink.events.push(DraftEvent::Leaf {
-        bounds: Bounds::new(close_end, close_end + 1),
-        tag: RecTag::delimiter(MarkRole::Inner, MarkState::Paired),
-        flag: 0,
-        rule_or_depth: rule.0,
-        text_slot: NONE_LINK,
-    });
-    if close_end + 1 < suffix_end - 1 {
-        check.sink.events.push(DraftEvent::Leaf {
-            bounds: Bounds::new(close_end + 1, suffix_end - 1),
-            tag: RecTag::LITERAL,
-            flag: 0,
-            rule_or_depth: rule.0,
-            text_slot: NONE_LINK,
-        });
+
+    check.sink.push_leaf(
+        Bounds::new(close_end, after_open_paren),
+        RecTag::delimiter(MarkRole::Inner, MarkState::Paired),
+        0,
+        rule.0,
+    );
+
+    let mut cur_pos = after_open_paren;
+    if let Some(db) = res.dest_bounds {
+        if cur_pos < db.start {
+            check
+                .sink
+                .push_leaf(Bounds::new(cur_pos, db.start), RecTag::LITERAL, 0, rule.0);
+        }
+        if res.dest_bracketed && db.start + 2 <= db.end {
+            let mut dc = base_cur.with_bounds(db);
+            dc.step(1);
+            let inner_s = dc.pos();
+            let inner_e = base_cur
+                .prev_pos_before(db.start, db.end)
+                .map_or_else(|| db.end.saturating_sub(1), |(p, _)| p);
+            check.sink.push_leaf(
+                Bounds::new(db.start, inner_s),
+                RecTag::delimiter(MarkRole::Open, MarkState::Paired),
+                0,
+                rule.0,
+            );
+            if inner_s < inner_e {
+                check.sink.push_str_leaves(
+                    &base_cur,
+                    Bounds::new(inner_s, inner_e),
+                    RecTag::LITERAL,
+                    rule,
+                    allow_esc,
+                    allow_ref,
+                );
+            }
+            check.sink.push_leaf(
+                Bounds::new(inner_e, db.end),
+                RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+                0,
+                rule.0,
+            );
+        } else {
+            check
+                .sink
+                .push_str_leaves(&base_cur, db, RecTag::LITERAL, rule, allow_esc, allow_ref);
+        }
+        cur_pos = db.end;
     }
-    check.sink.events.push(DraftEvent::Leaf {
-        bounds: Bounds::new(suffix_end - 1, suffix_end),
-        tag: RecTag::delimiter(MarkRole::Close, MarkState::Paired),
-        flag: 0,
-        rule_or_depth: rule.0,
-        text_slot: NONE_LINK,
-    });
+
+    if let Some((_, tb)) = res.title {
+        if cur_pos < tb.start {
+            check
+                .sink
+                .push_leaf(Bounds::new(cur_pos, tb.start), RecTag::LITERAL, 0, rule.0);
+        }
+        let mut tc = base_cur.with_bounds(tb);
+        tc.step(1);
+        let t_inner_s = tc.pos();
+        let t_inner_e = base_cur
+            .prev_pos_before(tb.start, tb.end)
+            .map_or_else(|| tb.end.saturating_sub(1), |(p, _)| p);
+        check.sink.push_leaf(
+            Bounds::new(tb.start, t_inner_s),
+            RecTag::delimiter(MarkRole::Open, MarkState::Paired),
+            0,
+            rule.0,
+        );
+        if t_inner_s < t_inner_e {
+            check.sink.push_str_leaves(
+                &base_cur,
+                Bounds::new(t_inner_s, t_inner_e),
+                RecTag::LITERAL,
+                rule,
+                allow_esc,
+                allow_ref,
+            );
+        }
+        check.sink.push_leaf(
+            Bounds::new(t_inner_e, tb.end),
+            RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+            0,
+            rule.0,
+        );
+        cur_pos = tb.end;
+    }
+
+    if cur_pos < close_paren_start {
+        check.sink.push_leaf(
+            Bounds::new(cur_pos, close_paren_start),
+            RecTag::LITERAL,
+            0,
+            rule.0,
+        );
+    }
+    check.sink.push_leaf(
+        Bounds::new(close_paren_start, suffix_end),
+        RecTag::delimiter(MarkRole::Close, MarkState::Paired),
+        0,
+        rule.0,
+    );
 
     PairVerdict::Paired {
         state: ElemState {
@@ -1286,6 +1649,8 @@ fn emit_resource_verdict(
         close_take: 1,
         suffix_end: Some(suffix_end),
         read_to: suffix_end,
+        forms_link: rule == RuleId::LINK_START,
+        lone_close: false,
     }
 }
 
@@ -1293,31 +1658,44 @@ fn emit_ref_verdict(
     check: &mut PairCheck<'_, '_>,
     rule: RuleId,
     open_take: usize,
-    close_end: usize,
-    used: usize,
+    outer: Bounds,
+    inner: Option<Bounds>,
     read_to: usize,
     ref_norm: String,
 ) -> PairVerdict {
-    let suffix_end = close_end + used;
+    let base_cur = check.cursor;
+    let allow_esc = check.has_rule(RuleId::CHAR_ESCAPE);
+    let allow_ref = check.has_rule(RuleId::CHAR_REFERENCE);
     let ref_slot = check.sink.push_text(ref_norm);
+
+    let (open_end, close_start) = if let Some(ib) = inner {
+        (ib.start, ib.end)
+    } else {
+        let mut oc = base_cur.with_bounds(outer);
+        oc.step(1);
+        let mid = oc.pos();
+        (mid, mid)
+    };
+
     check.sink.events.push(DraftEvent::Leaf {
-        bounds: Bounds::new(close_end, close_end + 1),
+        bounds: Bounds::new(outer.start, open_end),
         tag: RecTag::delimiter(MarkRole::Inner, MarkState::Paired),
         flag: 0,
         rule_or_depth: rule.0,
         text_slot: NONE_LINK,
     });
-    if close_end + 1 < suffix_end - 1 {
-        check.sink.events.push(DraftEvent::Leaf {
-            bounds: Bounds::new(close_end + 1, suffix_end - 1),
-            tag: RecTag::LITERAL,
-            flag: 0,
-            rule_or_depth: rule.0,
-            text_slot: NONE_LINK,
-        });
+    if open_end < close_start {
+        check.sink.push_str_leaves(
+            &base_cur,
+            Bounds::new(open_end, close_start),
+            RecTag::LITERAL,
+            rule,
+            allow_esc,
+            allow_ref,
+        );
     }
     check.sink.events.push(DraftEvent::Leaf {
-        bounds: Bounds::new(suffix_end - 1, suffix_end),
+        bounds: Bounds::new(close_start, outer.end),
         tag: RecTag::delimiter(MarkRole::Close, MarkState::Paired),
         flag: 0,
         rule_or_depth: rule.0,
@@ -1334,8 +1712,10 @@ fn emit_ref_verdict(
         },
         open_take,
         close_take: 1,
-        suffix_end: Some(suffix_end),
+        suffix_end: Some(outer.end),
         read_to,
+        forms_link: rule == RuleId::LINK_START,
+        lone_close: false,
     }
 }
 
@@ -1343,11 +1723,14 @@ fn peel_embed_alt_dimensions(
     view: &LowerView<'_>,
     content: &mut Vec<Node>,
 ) -> Option<crate::ast::Dimensions> {
-    let inner = view.content_bounds;
+    let inner = view.bracket_label_bounds();
     if inner.start >= inner.end {
         return None;
     }
-    let raw_label = view.text.slice_str(inner);
+    let raw_label = view
+        .text
+        .cursor_in_with_holes(inner, view.holes)
+        .slice_str(inner);
     let mode = if view.in_table_cell {
         PipeMode::Cell
     } else {
@@ -1357,16 +1740,24 @@ fn peel_embed_alt_dimensions(
     if rest.is_empty() && content.len() > 1 {
         return None;
     }
-    let cut = inner.start + rest.len();
     let last = content.last_mut()?;
     let (from, to) = (last.start(), last.end());
     let Kind::Text { literal } = &mut last.kind else {
         return None;
     };
-    if !(from <= cut && to == inner.end) {
+    if to != inner.end {
         return None;
     }
-    let take_size = inner.end - cut - sep_width.saturating_sub(1);
+    let drop_raw_bytes = raw_label.len() - rest.len();
+    let back_cur = view.text.cursor_in_with_holes(inner, view.holes);
+    let mut cut = inner.end;
+    for _ in 0..drop_raw_bytes {
+        (cut, _) = back_cur.prev_pos_before(inner.start, cut)?;
+    }
+    if from > cut {
+        return None;
+    }
+    let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
     if take_size >= literal.len() {
         content.pop();
     } else {
@@ -1376,6 +1767,34 @@ fn peel_embed_alt_dimensions(
     Some(dims)
 }
 
+fn lower_bracket_inline(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> InlineNodeAction {
+    let label = view.bracket_label_bounds();
+    let open_end = label.start;
+    let label_end = label.end;
+
+    let label_leaves: Vec<_> = view
+        .leaves
+        .iter()
+        .filter(|l| l.bounds.start >= open_end && l.bounds.end <= label_end)
+        .cloned()
+        .collect();
+    let label_children: Vec<_> = children
+        .into_iter()
+        .filter(|c| c.raw_bounds.start >= open_end && c.raw_bounds.end <= label_end)
+        .collect();
+    let inner_nodes = view.assemble_inlines_from(&label_leaves, label_children, false);
+    let kind = lower_bracket(view, state, inner_nodes);
+    let mut node = Node::new(kind, view.bounds);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    InlineNodeAction::Node(node)
+}
+
 fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
     let mode = state.flag & 0xFF;
     match mode {
@@ -1383,14 +1802,14 @@ fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>
         4 => Kind::Span { content: children },
         // `InlineNote` (`^[text]`)
         3 => {
-            let inner = view.content_bounds;
+            let inner = view.bracket_label_bounds();
             let cit_end = if inner.start < inner.end {
                 note_end(|at| view.text.byte_at(at), inner.start, inner.end)
             } else {
                 view.bounds.end
             };
             let cit_span = if inner.start < inner.end {
-                Bounds::new(inner.start, cit_end)
+                view.leaf_span(inner.start, cit_end)
             } else {
                 view.bounds
             };
@@ -1424,13 +1843,13 @@ fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>
                     prefix: Vec::new(),
                     suffix: Vec::new(),
                 },
-                Bounds::new(cit_start, cit_end),
+                view.leaf_span(cit_start, cit_end),
             );
             Kind::Cite {
                 citations: vec![citation],
             }
         }
-        // `CiteGroup` (`5`) or `CiteTail` (`6`) — restructured in `TapeWalker`, fallback safe `Cite`
+        // `CiteGroup` (`5`) or `CiteTail` (`6`) fallback
         5 | 6 => {
             for c in &mut children {
                 if let Kind::Citation {

@@ -1,12 +1,12 @@
 //! Isolated `L3` directive container (`:::name[label]{attrs} ... :::`) element.
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElementSpec,
+    FlowKind, InlineNodeAction, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
@@ -22,17 +22,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     starts: ByteMask::of(b"\t :"),
     before: &[RuleId::DEFINITION_BODY],
     after: &[],
-    requires: &[],
-    block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
-    }),
+    requires: &[RuleId::DIRECTIVE_LABEL],
+    block: Some(BlockHooks::simple(open, Some(cont))),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_block),
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -80,7 +75,10 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     let mut parsed_attrs = None;
-    if probe.has_feature(Feature::Attributes) && probe.store.byte_at(pos) == Some(b'{') {
+    if probe.has_feature(Feature::Attributes)
+        && probe.has_rule(RuleId::ATTRIBUTES_INLINE)
+        && probe.store.byte_at(pos) == Some(b'{')
+    {
         match scan_attributes(probe.store, pos, line_no_eol, true) {
             Ok(pa) => {
                 let ab = Bounds::new(pos, pa.end_pos);
@@ -111,7 +109,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     probe.emit_delimiter(
         Bounds::new(nb.pos, name_bounds.start),
         MarkRole::Open,
-        MarkState::Paired,
+        MarkState::Unclosed,
         RuleId::DIRECTIVE_CONTAINER,
     );
     probe.emit_leaf(
@@ -124,8 +122,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         probe.emit_enter(
             outer.start,
             ElemState {
-                rule: RuleId::DIRECTIVE_LEAF,
-                flag: 2,
+                rule: RuleId::DIRECTIVE_LABEL,
+                flag: 0,
                 word_a: 0,
                 word_b: 0,
                 aux: NONE_LINK,
@@ -135,7 +133,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             Bounds::new(outer.start, inner.start),
             MarkRole::Open,
             MarkState::Paired,
-            RuleId::DIRECTIVE_CONTAINER,
+            RuleId::DIRECTIVE_LABEL,
         );
         if inner.start < inner.end {
             probe.emit_host(inner, 1, false);
@@ -144,34 +142,14 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             Bounds::new(inner.end, outer.end),
             MarkRole::Close,
             MarkState::Paired,
-            RuleId::DIRECTIVE_CONTAINER,
+            RuleId::DIRECTIVE_LABEL,
         );
-        probe.emit_exit(outer.end, RuleId::DIRECTIVE_LEAF);
+        probe.emit_exit(outer.end, RuleId::DIRECTIVE_LABEL);
     }
     if let Some((ab, pa)) = parsed_attrs {
-        let attr_slot = probe.push_attrs(pa.attrs);
-        let anc_slot = pa.anchor.map_or(NONE_LINK, |anc| probe.push_text(anc));
-        probe.emit_enter(
-            ab.start,
-            ElemState {
-                rule: RuleId::ATTRIBUTES_INLINE,
-                flag: 0,
-                word_a: 0,
-                word_b: 0,
-                aux: (1u32 << 31) | attr_slot,
-            },
-        );
         probe
             .sink
-            .events
-            .push(crate::kernel::probe::DraftEvent::Leaf {
-                bounds: ab,
-                tag: RecTag::CONTENT,
-                flag: u8::from(anc_slot != NONE_LINK),
-                rule_or_depth: RuleId::ATTRIBUTES_INLINE.0,
-                text_slot: anc_slot,
-            });
-        probe.emit_exit(ab.end, RuleId::ATTRIBUTES_INLINE);
+            .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 1, ab, pa);
     }
     if pos < probe.line_bounds.end {
         probe.emit_leaf(
@@ -250,6 +228,66 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         next_pos: probe.cursor.pos(),
         state,
     }
+}
+
+fn take_directive_label(child: &mut BuiltChild) -> Option<Box<Node>> {
+    if child.rule != RuleId::DIRECTIVE_LABEL {
+        return None;
+    }
+    if let Some(n) = child.node.take() {
+        return Some(Box::new(n));
+    }
+    if let Some(InlineNodeAction::Node(n)) = child.inline_action.take() {
+        return Some(Box::new(n));
+    }
+    None
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let doc_len = view.doc_len;
+    let name = view.aux_text(state.aux).unwrap_or("").to_string();
+
+    let mut label = None;
+    let mut body_children = Vec::with_capacity(children.len());
+    for mut c in children {
+        if label.is_none() {
+            if let Some(lbl) = take_directive_label(&mut c) {
+                label = Some(lbl);
+                continue;
+            }
+        }
+        body_children.push(c);
+    }
+
+    let closed = (state.flag & 1) != 0;
+    let seq = view.assemble_blocks(&mut body_children, raw_bounds.end.min(doc_len), None);
+    let content = seq.content;
+    let end_pos = if closed {
+        raw_bounds.end
+    } else {
+        let ended_on_eol = raw_bounds.end == doc_len
+            && raw_bounds.end > lead_start
+            && matches!(view.text.byte_at(raw_bounds.end - 1), Some(b'\n' | b'\r'));
+        view.stop_at_doc_end(lead_start, raw_bounds.end, ended_on_eol)
+    };
+    let mut node = Node::new(
+        Kind::DirectiveBlock {
+            name,
+            label,
+            content,
+        },
+        Bounds::new(lead_start, end_pos.max(lead_start)),
+    );
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    BuiltChild::block_node(RuleId::DIRECTIVE_CONTAINER, state, raw_bounds, node)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {

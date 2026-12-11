@@ -2,7 +2,6 @@
 //! `O(log K)` online bracket / attention pairing primitives (`L2`).
 
 use super::probe::{BraEntry, DelimEntry, OwnerId, PairToken, StackBra, StackDelim};
-use crate::contract::RuleId;
 use crate::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
 use std::sync::Arc;
 
@@ -23,6 +22,9 @@ pub const DELIM_RULE_OF_THREE: u16 = 1 << 0;
 pub const DELIM_WORD_INNER: u16 = 1 << 1;
 pub const DELIM_MIN_TWO: u16 = 1 << 2;
 pub const DELIM_MAX_TWO: u16 = 1 << 3;
+/// Flag bit on [`PairToken::flag`] indicating that an open bracket walls off
+/// `in_label` context (e.g. inline note `^[...]` vs link/image label `[...]`).
+pub const PAIR_WALLS_LABEL: u16 = 1 << 4;
 
 /// Associative summary for [`BraEntry`] in `SumTree<BraEntry>`.
 #[allow(clippy::struct_excessive_bools)]
@@ -31,8 +33,7 @@ pub struct BraStats {
     pub is_non_vacant: bool,
     pub bra_count: u32,
     /// Whether the topmost [`BraEntry::Bra`] in this subtree is a label
-    /// (`bra.rule != RuleId::INLINE_NOTE_START`), matching `Tokenizer::in_label`
-    /// which stops at the innermost inline note opener.
+    /// (`(bra.token.flag & PAIR_WALLS_LABEL) == 0`).
     pub top_is_label: bool,
     pub has_link_barrier: bool,
     pub first_is_barrier: bool,
@@ -72,7 +73,7 @@ impl TreeItem for BraEntry {
     fn stats(&self) -> BraStats {
         match self {
             Self::Bra(bra) => {
-                let is_label = bra.rule != RuleId::INLINE_NOTE_START;
+                let is_label = (bra.token.flag & PAIR_WALLS_LABEL) == 0;
                 BraStats {
                     is_non_vacant: true,
                     bra_count: 1,
@@ -130,7 +131,7 @@ pub fn in_label(tree: &SumTree<BraEntry>) -> bool {
 }
 
 /// Returns whether the `(depth_from_top + 1)`-th [`BraEntry::Bra`] from the top
-/// of `tree` exists and is a label (`rule != RuleId::INLINE_NOTE_START`) in `O(log K)`.
+/// of `tree` exists and is a label (`(token.flag & PAIR_WALLS_LABEL) == 0`) in `O(log K)`.
 pub fn bra_label_at_top_depth(tree: &SumTree<BraEntry>, depth_from_top: u32) -> bool {
     let total = bra_stats(tree).bra_count;
     if depth_from_top >= total {
@@ -142,7 +143,7 @@ pub fn bra_label_at_top_depth(tree: &SumTree<BraEntry>, depth_from_top: u32) -> 
     };
     matches!(
         tree.item(place.index).map(Arc::as_ref),
-        Some(BraEntry::Bra(bra)) if bra.rule != RuleId::INLINE_NOTE_START
+        Some(BraEntry::Bra(bra)) if (bra.token.flag & PAIR_WALLS_LABEL) == 0
     )
 }
 

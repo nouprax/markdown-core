@@ -99,7 +99,11 @@ pub struct PhaseTable {
     fast_specs: Box<[Option<ElementSpec>]>,
     upper_specs: Box<[(RuleId, ElementSpec)]>,
     inline_stop_mask: ByteMask,
+    bra_ctx_dep_mask: ByteMask,
     prose_fallback: Option<RuleId>,
+    blank_line_rule: Option<RuleId>,
+    tail_space_break_rule: Option<RuleId>,
+    post_text_rule: Option<RuleId>,
 }
 
 const fn phase_slot(phase: Phase) -> usize {
@@ -246,16 +250,32 @@ impl PhaseTable {
         upper_specs.sort_by_key(|(id, _)| *id);
 
         let mut inline_stop_mask = ByteMask::of(b"\r\n\\");
+        let mut bra_ctx_dep_mask = ByteMask::NONE;
+        let mut tail_space_break_rule = None;
         for phase in [Phase::InlineLexical, Phase::Bracket, Phase::Delimiter] {
             for spec in &phases[phase_slot(phase)].specs {
                 inline_stop_mask = inline_stop_mask.union(spec.starts);
+                if let Some(ih) = spec.inline {
+                    bra_ctx_dep_mask = bra_ctx_dep_mask.union(ih.depends_on_bra_ctx_bytes);
+                    if ih.is_tail_space_break && tail_space_break_rule.is_none() {
+                        tail_space_break_rule = Some(spec.id);
+                    }
+                }
             }
         }
 
         let flow_specs = &phases[phase_slot(Phase::FlowLeaf)].specs;
         let prose_fallback = flow_specs
             .iter()
-            .rfind(|spec| spec.id == RuleId::PARAGRAPH)
+            .rfind(|spec| spec.block.is_some_and(|b| b.is_prose_fallback))
+            .map(|spec| spec.id);
+        let blank_line_rule = flow_specs
+            .iter()
+            .find(|spec| spec.block.is_some_and(|b| b.is_blank_line))
+            .map(|spec| spec.id);
+        let post_text_rule = phases[phase_slot(Phase::PostText)]
+            .specs
+            .first()
             .map(|spec| spec.id);
 
         let id = compute_profile_id(features_mask, &phases, &ov_map);
@@ -266,7 +286,11 @@ impl PhaseTable {
             fast_specs,
             upper_specs: upper_specs.into_boxed_slice(),
             inline_stop_mask,
+            bra_ctx_dep_mask,
             prose_fallback,
+            blank_line_rule,
+            tail_space_break_rule,
+            post_text_rule,
         })
     }
 
@@ -316,6 +340,31 @@ impl PhaseTable {
     #[inline]
     pub const fn inline_stop_mask(&self) -> ByteMask {
         self.inline_stop_mask
+    }
+
+    #[inline]
+    pub const fn bra_ctx_dep_mask(&self) -> ByteMask {
+        self.bra_ctx_dep_mask
+    }
+
+    #[inline]
+    pub const fn prose_fallback_rule(&self) -> Option<RuleId> {
+        self.prose_fallback
+    }
+
+    #[inline]
+    pub const fn blank_line_rule(&self) -> Option<RuleId> {
+        self.blank_line_rule
+    }
+
+    #[inline]
+    pub const fn tail_space_break_rule(&self) -> Option<RuleId> {
+        self.tail_space_break_rule
+    }
+
+    #[inline]
+    pub const fn post_text_rule(&self) -> Option<RuleId> {
+        self.post_text_rule
     }
 
     #[inline]

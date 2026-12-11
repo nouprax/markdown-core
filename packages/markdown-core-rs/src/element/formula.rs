@@ -1,6 +1,6 @@
 //! Isolated `L3` block & inline formula (`$$...$$`, `\\[...\\]`, `\\(...\\)`, `$...$`) elements.
 
-use crate::ast::{formula_whole, Bounds, Kind, Node, Placement};
+use crate::ast::{formula_whole, Attributes, Bounds, Kind, Node, Placement};
 use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
@@ -8,14 +8,17 @@ use crate::kernel::inline::{
     ESC_MODE_FORMULA_PAREN, ESC_MODE_FORMULA_SQUARE, ESC_MODE_FORMULA_TWO,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, CommandHooks, ContOutcome, ElementSpec, FlowKind,
-    InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks, SlotSpec,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, CommandHooks, ContOutcome, ElemRole, ElementSpec,
+    FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks,
+    SlotSpec,
 };
 use crate::text::{CloserMask, TextStore};
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, unpipe_cell, LinePos,
+    is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
+
+const TRIM_WS: &[char] = &[' ', '\t', '\n', '\r'];
 
 pub const FLOW_SPEC: ElementSpec = ElementSpec {
     id: RuleId::FORMULA_FLOW,
@@ -38,16 +41,13 @@ pub const FLOW_SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks {
-        open: open_flow,
-        cont: Some(cont_flow),
-    }),
+    block: Some(BlockHooks::simple(open_flow, Some(cont_flow))),
     inline: None,
     semantic: SemanticHooks {
-        lower: lower_flow,
+        lower_block: Some(lower_flow_block),
         slots: &[SlotSpec::enclosed(5, b"$$", b"$$")],
-        spell: None,
         command: Some(CommandHooks::paired("$$\n", "\n$$")),
+        ..SemanticHooks::block(lower_flow)
     },
 };
 
@@ -76,16 +76,8 @@ pub const ESCAPE_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks {
-        scan: scan_escape,
-        pair: None,
-    }),
-    semantic: SemanticHooks {
-        lower: lower_inline,
-        slots: &[],
-        spell: None,
-        command: None,
-    },
+    inline: Some(InlineHooks::simple(scan_escape, None)),
+    semantic: SemanticHooks::inline(lower_inline),
 };
 
 pub const INLINE_SPEC: ElementSpec = ElementSpec {
@@ -105,12 +97,15 @@ pub const INLINE_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks {
-        scan: scan_dollar,
-        pair: None,
-    }),
+    inline: Some(InlineHooks::simple(scan_dollar, None)),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower: lower_inline,
+        lower_block: None,
+        lower_inline: None,
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[SlotSpec::enclosed(5, b"$", b"$")],
         spell: None,
         command: Some(CommandHooks::twin("$")),
@@ -142,7 +137,6 @@ fn match_flow_fence(
     None
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn open_flow(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     let from = probe.cursor.pos();
@@ -212,6 +206,7 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
     let from = probe.cursor.pos();
     let form = (state.flag >> 1) & 1;
 
+    state.flag &= !(1 << 3);
     let c_start = skip_spaces_tabs(probe.store, from, line_no_eol);
     if let Some((_, c_end)) = match_flow_fence(probe.store, c_start, line_no_eol, Some(form)) {
         state.flag |= 1;
@@ -248,9 +243,8 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
         if from < line_no_eol {
             s.push_str(&probe.store.slice_str(Bounds::new(from, line_no_eol)));
         }
-        let span_start = from.saturating_sub(1);
         probe.emit_decoded(
-            Bounds::new(span_start, line_no_eol.max(span_start)),
+            Bounds::new(from, line_no_eol.max(from)),
             s,
             false,
             RuleId::FORMULA_FLOW,
@@ -270,11 +264,41 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
             3,
             RuleId::FORMULA_FLOW.0,
         );
+    } else if probe.virt_spaces == 0 && from == line_no_eol {
+        state.flag |= 1 << 3;
     }
     ContOutcome::Continue {
         next_pos: probe.line_bounds.end,
         state,
     }
+}
+
+fn lower_flow_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let closed = (state.flag & 1) != 0;
+    let has_vacant_eof_line = !closed && (state.flag & (1 << 3)) != 0;
+    let literal = view
+        .fenced_literal(has_vacant_eof_line)
+        .trim_matches(TRIM_WS)
+        .to_string();
+    let stop_end = if closed {
+        raw_bounds.end
+    } else {
+        let ended_on_eol = view.leaves.last().is_some_and(|l| {
+            l.tag == RecTag::SPACE && (l.flag == 1 || l.flag == 3) && l.bounds.end == raw_bounds.end
+        });
+        view.stop_at_doc_end(lead_start, raw_bounds.end, ended_on_eol)
+    };
+    let span = view.leaf_span(lead_start, stop_end);
+    let node = Node::new(Kind::FormulaBlock { literal }, span);
+    BuiltChild::block_node(RuleId::FORMULA_FLOW, state, raw_bounds, node)
 }
 
 fn lower_flow(_view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
@@ -284,24 +308,46 @@ fn lower_flow(_view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) ->
 }
 
 fn scan_escape(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    let cur = probe.cursor;
+    let mut cur = probe.cursor;
     let pos = cur.pos();
-    if cur.left() < 3 || cur.peek() != Some(b'\\') || cur.peek_rel(1) != Some(b'\\') {
+    if cur.peek() != Some(b'\\') {
         return InlineOutcome::Miss(Miss::Refused {
-            at: (pos + 2).min(probe.host_bounds.end),
+            at: (pos + 1).min(probe.host_bounds.end),
         });
     }
-    let (esc_mode, form_code) = match cur.peek_rel(2) {
+    cur.step(1);
+    match cur.peek() {
+        None => {
+            return InlineOutcome::Miss(Miss::Exhausted {
+                read_to: probe.host_bounds.end,
+            });
+        }
+        Some(b) if b != b'\\' => {
+            return InlineOutcome::Miss(Miss::Refused {
+                at: (cur.pos() + 1).min(probe.host_bounds.end),
+            });
+        }
+        Some(_) => {}
+    }
+    cur.step(1);
+    let (esc_mode, form_code) = match cur.peek() {
         Some(b'(') => (ESC_MODE_FORMULA_PAREN, 2u16),
         Some(b'[') => (ESC_MODE_FORMULA_SQUARE, 3u16),
-        _ => {
+        None => {
+            return InlineOutcome::Miss(Miss::Exhausted {
+                read_to: probe.host_bounds.end,
+            });
+        }
+        Some(_) => {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 3).min(probe.host_bounds.end),
+                at: (cur.pos() + 1).min(probe.host_bounds.end),
             });
         }
     };
+    cur.step(1);
+    let open_end = cur.pos();
+    probe.note_opened(open_end);
 
-    let open_end = pos + 3;
     let Some(close_bounds) =
         probe
             .ahead
@@ -358,12 +404,17 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     // suppress opening on odd runs (e.g. `$$x$` where `$$` had no closer);
     // dollars already consumed by earlier formulas or escapes are never rescanned.
     if !probe.prev_plain_dollars.is_multiple_of(2) {
-        return InlineOutcome::Miss(Miss::Refused { at: pos + 1 });
+        return InlineOutcome::Miss(Miss::Refused {
+            at: (pos + 1).min(probe.host_bounds.end),
+        });
     }
 
-    let is_double = cur.peek_rel(1) == Some(b'$');
-    if is_double {
-        let open_end = pos + 2;
+    cur.step(1);
+    let after_first = cur.pos();
+    if cur.peek() == Some(b'$') {
+        cur.step(1);
+        let open_end = cur.pos();
+        probe.note_opened(open_end);
         let Some(close_bounds) = probe.ahead.find_esc_close(
             open_end,
             ESC_MODE_FORMULA_TWO,
@@ -403,16 +454,19 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     // Single `$`:
-    let open_end = pos + 1;
-    cur.advance_to(open_end);
+    let open_end = after_first;
     let Some(first_body) = cur.peek() else {
+        probe.note_opened(open_end);
         return InlineOutcome::Miss(Miss::Exhausted {
             read_to: probe.host_bounds.end,
         });
     };
     if is_formula_ws(Some(first_body)) {
-        return InlineOutcome::Miss(Miss::Refused { at: open_end + 1 });
+        return InlineOutcome::Miss(Miss::Refused {
+            at: (open_end + 1).min(probe.host_bounds.end),
+        });
     }
+    probe.note_opened(open_end);
 
     let starts_with_tick = first_body == b'`';
     let sub_mode = u8::from(starts_with_tick);
@@ -465,10 +519,11 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                 && !matches!(next_after, Some(b'$' | b'0'..=b'9'));
             if can_close {
                 let tick_ok = !starts_with_tick || (body_bytes > 1 && prev_byte == Some(b'`'));
+                cur.step(1);
+                let close_end = cur.pos();
                 if !tick_ok {
-                    return InlineOutcome::Miss(Miss::Refused { at: at + 1 });
+                    return InlineOutcome::Miss(Miss::Refused { at: close_end });
                 }
-                let close_end = at + 1;
                 let read_to = (close_end + 1).min(probe.host_bounds.end);
                 probe.emit_delimiter(
                     Bounds::new(pos, open_end),
@@ -497,7 +552,7 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     },
                 };
             }
-            // Skipped `$`: if part of `$$`, consume both `$`s together!
+            // Skipped `$`: if part of `$$`, consume both `$`s together.
             if next_after == Some(b'$') {
                 cur.step(2);
                 body_bytes += 2;
@@ -519,26 +574,8 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     })
 }
 
-fn normalize_multiline_inline_raw(raw: &str, in_cell: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut first = true;
-    for part in raw.split('\n') {
-        let clean = part.strip_suffix('\r').unwrap_or(part);
-        if first {
-            out.push_str(&unpipe_cell(clean, in_cell));
-            first = false;
-        } else {
-            out.push('\n');
-            let trimmed = clean.trim_start_matches([' ', '\t']);
-            out.push_str(&unpipe_cell(trimmed, in_cell));
-        }
-    }
-    out
-}
-
 fn lower_inline(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
-    let raw = view.content_str();
-    let mut body = normalize_multiline_inline_raw(&raw, view.in_table_cell);
+    let mut body = view.raw_inline_literal(false, true, true);
     let mode = match state.flag {
         0 => Placement::Embedded,
         4 => {

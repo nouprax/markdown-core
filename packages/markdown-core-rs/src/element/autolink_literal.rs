@@ -25,13 +25,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
-    semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
-    },
+    inline: Some(InlineHooks {
+        depends_on_bra_ctx_bytes: ByteMask::of(b"hHfFwW"),
+        forms_link: true,
+        ..InlineHooks::simple(scan, None)
+    }),
+    semantic: SemanticHooks::inline(lower),
 };
 
 fn valid_www_prev(prev: Option<char>) -> bool {
@@ -45,38 +44,35 @@ fn valid_protocol_prev(prev: Option<char>) -> bool {
     !prev.is_some_and(|ch| ch.is_ascii_alphabetic())
 }
 
-fn match_ci_prefix(probe: &InlineProbe<'_, '_>, prefix_lower: &[u8]) -> bool {
-    let cur = probe.cursor;
+fn match_ci_prefix(probe: &InlineProbe<'_, '_>, prefix_lower: &[u8]) -> Option<usize> {
+    let mut cur = probe.cursor;
     if cur.left() < prefix_lower.len() {
-        return false;
+        return None;
     }
-    for (idx, &want) in prefix_lower.iter().enumerate() {
-        let Some(seen) = cur.peek_rel(idx) else {
-            return false;
-        };
+    for &want in prefix_lower {
+        let seen = cur.peek()?;
         if seen.to_ascii_lowercase() != want {
-            return false;
+            return None;
         }
+        cur.step(1);
     }
-    true
+    Some(cur.pos())
 }
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let pos = probe.cursor.pos();
     if probe.cursor.peek() == Some(b':') {
-        let (ok, read_to) = probe.ahead.scan_colon_email(pos + 1, probe.host_bounds.end);
-        let reach = read_to.max(pos + 1);
+        let mut after_cur = probe.cursor;
+        after_cur.step(1);
+        let after_colon = after_cur.pos();
+        let (ok, read_to) = probe
+            .ahead
+            .scan_colon_email(after_colon, probe.host_bounds.end);
+        let reach = read_to.max(after_colon);
         return if ok {
-            InlineOutcome::Atom {
-                next_pos: pos + 1,
+            InlineOutcome::Plain {
+                next_pos: after_colon,
                 read_to: reach,
-                state: ElemState {
-                    rule: RuleId::AUTOLINK_LITERAL,
-                    flag: 2,
-                    word_a: 0,
-                    word_b: 0,
-                    aux: NONE_LINK,
-                },
             }
         } else {
             InlineOutcome::Miss(Miss::Refused { at: reach })
@@ -89,34 +85,34 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
 
-    let (is_www, domain_from) = if match_ci_prefix(probe, b"www.") {
+    let (is_www, domain_from) = if let Some(after_www) = match_ci_prefix(probe, b"www.") {
         if !valid_www_prev(probe.prev_scalar) && !probe.after_note_open {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 4).min(probe.host_bounds.end),
+                at: after_www.min(probe.host_bounds.end),
             });
         }
         (true, pos)
-    } else if match_ci_prefix(probe, b"https://") {
+    } else if let Some(after_https) = match_ci_prefix(probe, b"https://") {
         if !valid_protocol_prev(probe.prev_scalar) {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 8).min(probe.host_bounds.end),
+                at: after_https.min(probe.host_bounds.end),
             });
         }
-        (false, pos + 8)
-    } else if match_ci_prefix(probe, b"http://") {
+        (false, after_https)
+    } else if let Some(after_http) = match_ci_prefix(probe, b"http://") {
         if !valid_protocol_prev(probe.prev_scalar) {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 7).min(probe.host_bounds.end),
+                at: after_http.min(probe.host_bounds.end),
             });
         }
-        (false, pos + 7)
-    } else if match_ci_prefix(probe, b"ftp://") {
+        (false, after_http)
+    } else if let Some(after_ftp) = match_ci_prefix(probe, b"ftp://") {
         if !valid_protocol_prev(probe.prev_scalar) {
             return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 6).min(probe.host_bounds.end),
+                at: after_ftp.min(probe.host_bounds.end),
             });
         }
-        (false, pos + 6)
+        (false, after_ftp)
     } else {
         let read_to = (pos + 8).min(probe.host_bounds.end);
         return InlineOutcome::Miss(Miss::Refused { at: read_to });

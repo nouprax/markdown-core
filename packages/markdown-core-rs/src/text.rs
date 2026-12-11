@@ -102,6 +102,7 @@ pub struct CommittedEdit {
 pub struct CloserMask(pub u16);
 
 impl CloserMask {
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const NONE: Self = Self(0);
     pub const FENCE_BACKTICK: u16 = 1 << 0;
     pub const FENCE_TILDE: u16 = 1 << 1;
@@ -113,22 +114,27 @@ impl CloserMask {
     pub const HTML_PI_END: u16 = 1 << 7;
     pub const HTML_CDATA_END: u16 = 1 << 8;
     pub const HTML_RAW_TAG_END: u16 = 1 << 9;
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const BLANK_LINE: u16 = 1 << 10;
     pub const HTML_DECL_END: u16 = 1 << 11;
 
+    #[cfg(any(test, feature = "kernel-harness"))]
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn has_bit(self, bit: u16) -> bool {
         (self.0 & bit) != 0
     }
 
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn bits(self) -> u16 {
         self.0
     }
@@ -361,6 +367,7 @@ impl CloserStats {
 
     /// Project the 11-bit [`CloserMask`] over a complete line-aligned span
     /// `[first_line_start .. last_line_content_end]`.
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn mask_for_lines(self) -> CloserMask {
         let blank = if self.has_break {
             self.head_blank || self.mid_blank || self.tail_blank
@@ -715,7 +722,7 @@ fn text_from(tree: &TextTree, at: usize) -> TextTree {
     }
 }
 
-/// Zero-copy iterator over the text chunks of a byte range of a [`TextStore`].
+/// Zero-copy iterator over the text chunks of a byte range of a [`SourceText`].
 ///
 /// Every chunk is valid UTF-8: leaves hold whole scalars and the range was
 /// checked to start and end on scalar borders.
@@ -781,6 +788,29 @@ impl TextStore {
         }
     }
 
+    /// Construct a `TextStore` whose physical leaf boundaries preserve every valid cut in `cuts`.
+    #[cfg(any(test, feature = "kernel-harness"))]
+    pub fn from_pieces(source: &str, cuts: &[usize]) -> Self {
+        let bytes = source.as_bytes();
+        if bytes.is_empty() {
+            return Self::default();
+        }
+        let mut leaves = Vec::new();
+        for pair in cuts.windows(2) {
+            let start = pair[0].min(bytes.len());
+            let end = pair[1].min(bytes.len());
+            if start < end {
+                leaves.extend(leaves_of(&bytes[start..end]));
+            }
+        }
+        if leaves.is_empty() {
+            return Self::from_text(source);
+        }
+        Self {
+            tree: TextTree::from_items(&leaves),
+        }
+    }
+
     fn stats(&self) -> TextStats {
         self.tree.all()
     }
@@ -810,6 +840,7 @@ impl TextStore {
     }
 
     /// Count of tiers above the leaves (`0` for at most one leaf).
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn tier_count(&self) -> usize {
         if self.tree.count() <= 1 {
             0
@@ -829,6 +860,7 @@ impl TextStore {
     }
 
     /// The leaf slice holding `offset`, paired with the byte start of that leaf (`O(log n)`).
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn leaf_at(&self, offset: usize) -> (&[u8], usize) {
         match self.seek(offset) {
             Some((leaf, before)) => (&leaf.data, before.bytes),
@@ -837,8 +869,19 @@ impl TextStore {
     }
 
     /// Create a zero-copy [`RopeCursor`] bounded to `bounds` (`O(log n)`).
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn cursor_in(&self, bounds: Bounds) -> RopeCursor<'_> {
         RopeCursor::new(self, bounds)
+    }
+
+    /// Create a zero-copy [`RopeCursor`] bounded to `bounds` that skips sorted disjoint `holes`.
+    #[cfg(any(test, feature = "kernel-harness"))]
+    pub fn cursor_in_with_holes<'a>(
+        &'a self,
+        bounds: Bounds,
+        holes: &'a [Bounds],
+    ) -> RopeCursor<'a> {
+        RopeCursor::with_holes(self, bounds, holes)
     }
 
     /// The bytes from `start` to `end`, one after another: `O(log n)` to
@@ -1030,6 +1073,7 @@ impl TextStore {
     }
 
     /// Seam-fused [`CloserStats`] over `bounds` in `O(log n)`.
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn closer_stats(&self, bounds: Bounds) -> CloserStats {
         let end = bounds.end.min(self.len_bytes());
         if bounds.start >= end {
@@ -1068,6 +1112,7 @@ impl TextStore {
     }
 
     /// Evaluate the complete 11-bit [`CloserMask`] over complete line-aligned `bounds` in `O(log n)`.
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn closer_mask(&self, bounds: Bounds) -> CloserMask {
         let first_start = self.line_start_from(bounds.start);
         let last_end = self.line_end_from(bounds.end.min(self.len_bytes()));
@@ -1076,6 +1121,7 @@ impl TextStore {
     }
 
     /// Evaluate the union [`CloserMask`] across the complete post-edit lines of `edits` in `O(k log n)`.
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn affected_lines_closer_mask(&self, edits: &[CommittedEdit]) -> CloserMask {
         let mut mask = CloserMask::NONE;
         for edit in edits {
@@ -1633,6 +1679,7 @@ impl PositionMap {
     }
 
     /// Map an offset from new coordinates back to old coordinates with border `side` bias (`O(log E)`).
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn new_to_old(&self, new_offset: usize, side: Side) -> usize {
         let at = self
             .edits
@@ -1733,6 +1780,7 @@ impl<'a> SourceText<'a> {
     }
 
     /// Complete 11-bit [`CloserMask`] over the complete line-aligned span of `bounds` (`O(log n)`).
+    #[cfg(any(test, feature = "kernel-harness"))]
     pub fn closer_mask(&self, bounds: Bounds) -> CloserMask {
         self.store.closer_mask(bounds)
     }
@@ -1774,9 +1822,18 @@ impl<'a> SourceText<'a> {
     }
 }
 
-/// Zero-copy cursor reading directly across [`TextStore`] leaf slices (`512..=2048` B).
+#[cfg(any(test, feature = "kernel-harness"))]
+fn hole_span_len(hole: Bounds, limit: usize) -> usize {
+    hole.end.min(limit).saturating_sub(hole.start)
+}
+
+/// Zero-copy cursor reading directly across [`TextStore`] leaf slices (`512..=2048` B)
+/// while transparently skipping sorted disjoint container continuation `holes`.
 ///
-/// Fast-path byte and scalar peeks read from `chunk: &'a [u8]` in `O(1)` without copying windows.
+/// `chunk` is clamped between the preceding hole end and the next hole start, so fast-path
+/// byte peeks, scalar peeks, steps, and backward peeks inside `chunk` execute in `O(1)`
+/// without copying or remapping host text.
+#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Copy, Debug)]
 pub struct RopeCursor<'a> {
     store: &'a TextStore,
@@ -1784,31 +1841,111 @@ pub struct RopeCursor<'a> {
     chunk_base: usize,
     pos: usize,
     limit: usize,
+    holes: &'a [Bounds],
+    hole_idx: usize,
+    rem_hole_bytes: usize,
 }
 
+#[cfg(any(test, feature = "kernel-harness"))]
 impl<'a> RopeCursor<'a> {
     pub fn new(store: &'a TextStore, bounds: Bounds) -> Self {
+        Self::with_holes(store, bounds, &[])
+    }
+
+    pub fn with_holes(store: &'a TextStore, bounds: Bounds, holes: &'a [Bounds]) -> Self {
         let total = store.len_bytes();
         let limit = bounds.end.min(total);
-        let pos = bounds.start.min(limit);
-        let (chunk, chunk_base) = if pos < limit {
-            let (leaf, base) = store.leaf_at(pos);
-            let clamp = (limit - base).min(leaf.len());
-            (&leaf[..clamp], base)
+        let mut pos = bounds.start.min(limit);
+        let mut hole_idx = if holes.is_empty() || pos >= limit {
+            holes.len()
         } else {
-            (&[][..], pos)
+            holes.partition_point(|h| h.end <= pos)
         };
-        Self {
+        while hole_idx < holes.len() && pos < limit {
+            let hole = holes[hole_idx];
+            if hole.end <= pos {
+                hole_idx += 1;
+            } else if hole.start <= pos {
+                pos = hole.end.min(limit);
+                hole_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let last = if holes.is_empty() || pos >= limit {
+            hole_idx
+        } else {
+            holes.partition_point(|h| h.start < limit).max(hole_idx)
+        };
+        let mut rem_hole_bytes = 0usize;
+        for &hole in &holes[hole_idx..last] {
+            rem_hole_bytes += hole_span_len(hole, limit);
+        }
+        let mut cur = Self {
             store,
-            chunk,
-            chunk_base,
+            chunk: &[],
+            chunk_base: pos,
             pos,
             limit,
+            holes,
+            hole_idx,
+            rem_hole_bytes,
+        };
+        cur.reload_chunk();
+        cur
+    }
+
+    fn reload_chunk(&mut self) {
+        if self.pos < self.limit {
+            let (leaf, base) = self.store.leaf_at(self.pos);
+            let floor = if self.hole_idx > 0 {
+                base.max(self.holes[self.hole_idx - 1].end)
+            } else {
+                base
+            };
+            let stop = self
+                .holes
+                .get(self.hole_idx)
+                .map_or(self.limit, |h| self.limit.min(h.start));
+            let from_in_leaf = floor.saturating_sub(base).min(leaf.len());
+            let to_in_leaf = stop.saturating_sub(base).min(leaf.len());
+            self.chunk = &leaf[from_in_leaf.min(to_in_leaf)..to_in_leaf];
+            self.chunk_base = floor;
+        } else {
+            self.chunk = &[];
+            self.chunk_base = self.pos;
         }
+    }
+
+    fn step_across_holes(&self, mut cur_pos: usize, mut cur_idx: usize, mut rem: usize) -> usize {
+        while cur_idx < self.holes.len() && cur_pos < self.limit {
+            let hole = self.holes[cur_idx];
+            if hole.end <= cur_pos {
+                cur_idx += 1;
+                continue;
+            }
+            if cur_pos < hole.start {
+                let avail = hole.start - cur_pos;
+                if rem < avail {
+                    return (cur_pos + rem).min(self.limit);
+                }
+                rem -= avail;
+                cur_pos = hole.end.min(self.limit);
+                cur_idx += 1;
+            } else {
+                cur_pos = hole.end.min(self.limit);
+                cur_idx += 1;
+            }
+        }
+        cur_pos.saturating_add(rem).min(self.limit)
     }
 
     pub const fn store(&self) -> &'a TextStore {
         self.store
+    }
+
+    pub const fn holes(&self) -> &'a [Bounds] {
+        self.holes
     }
 
     pub const fn pos(&self) -> usize {
@@ -1824,7 +1961,9 @@ impl<'a> RopeCursor<'a> {
     }
 
     pub const fn left(&self) -> usize {
-        self.limit.saturating_sub(self.pos)
+        self.limit
+            .saturating_sub(self.pos)
+            .saturating_sub(self.rem_hole_bytes)
     }
 
     #[inline]
@@ -1853,8 +1992,21 @@ impl<'a> RopeCursor<'a> {
         self.store.byte_at(offset)
     }
 
+    #[inline]
     pub fn peek_rel(&self, delta: usize) -> Option<u8> {
-        self.peek_at(self.pos.saturating_add(delta))
+        if self.pos >= self.limit {
+            return None;
+        }
+        let rel = self.pos - self.chunk_base;
+        if let Some(&b) = rel.checked_add(delta).and_then(|at| self.chunk.get(at)) {
+            return Some(b);
+        }
+        if self.holes.is_empty() {
+            self.peek_at(self.pos.saturating_add(delta))
+        } else {
+            let off = self.step_across_holes(self.pos, self.hole_idx, delta);
+            self.peek_at(off)
+        }
     }
 
     pub fn peek_char(&self) -> Option<char> {
@@ -1903,11 +2055,62 @@ impl<'a> RopeCursor<'a> {
         core::str::from_utf8(&buf[..width]).ok()?.chars().next()
     }
 
-    pub fn prev_char_at(&self, floor: usize, offset: usize) -> Option<char> {
+    /// Returns the non-hole `(byte_offset, byte)` immediately preceding `offset` and `>= floor`.
+    pub fn prev_pos_before(&self, floor: usize, mut offset: usize) -> Option<(usize, u8)> {
         if offset <= floor || offset > self.store.len_bytes() {
             return None;
         }
-        let byte_of = |at: usize| -> Option<u8> {
+        if offset > self.chunk_base && offset <= self.chunk_base + self.chunk.len() {
+            let back_pos = offset - 1;
+            if back_pos >= floor {
+                return Some((back_pos, self.chunk[back_pos - self.chunk_base]));
+            }
+            return None;
+        }
+        if !self.holes.is_empty() {
+            let idx = self.holes.partition_point(|h| h.start < offset);
+            for &hole in self.holes[..idx].iter().rev() {
+                if offset > hole.start && offset <= hole.end {
+                    offset = hole.start;
+                    if offset <= floor {
+                        return None;
+                    }
+                } else if offset > hole.end {
+                    break;
+                }
+            }
+        }
+        if offset <= floor {
+            return None;
+        }
+        let back_pos = offset - 1;
+        let found_byte = self.store.byte_at(back_pos)?;
+        Some((back_pos, found_byte))
+    }
+
+    pub fn prev_char_at(&self, floor: usize, mut offset: usize) -> Option<char> {
+        if offset <= floor || offset > self.store.len_bytes() {
+            return None;
+        }
+        if !(self.holes.is_empty()
+            || offset > self.chunk_base && offset <= self.chunk_base + self.chunk.len())
+        {
+            let idx = self.holes.partition_point(|h| h.start < offset);
+            for &hole in self.holes[..idx].iter().rev() {
+                if offset > hole.start && offset <= hole.end {
+                    offset = hole.start;
+                    if offset <= floor {
+                        return None;
+                    }
+                } else if offset > hole.end {
+                    break;
+                }
+            }
+        }
+        if offset <= floor {
+            return None;
+        }
+        let byte_at_pos = |at: usize| -> Option<u8> {
             if at >= self.chunk_base {
                 let rel = at - self.chunk_base;
                 if let Some(&b) = self.chunk.get(rel) {
@@ -1918,7 +2121,7 @@ impl<'a> RopeCursor<'a> {
         };
         let mut back = 1usize;
         while back < 4 && offset - back > floor {
-            let b = byte_of(offset - back)?;
+            let b = byte_at_pos(offset - back)?;
             if (b & 0xC0) != 0x80 {
                 break;
             }
@@ -1935,42 +2138,152 @@ impl<'a> RopeCursor<'a> {
         }
         let mut buf = [0u8; 4];
         for (idx, slot) in buf.iter_mut().enumerate().take(back) {
-            *slot = byte_of(start + idx)?;
+            *slot = byte_at_pos(start + idx)?;
         }
         core::str::from_utf8(&buf[..back]).ok()?.chars().next_back()
     }
 
+    #[inline]
     pub fn step(&mut self, n: usize) {
-        self.advance_to(self.pos.saturating_add(n));
+        if self.pos < self.limit {
+            let rel = self.pos - self.chunk_base;
+            if let Some(next_rel) = rel.checked_add(n) {
+                if next_rel < self.chunk.len() {
+                    self.pos += n;
+                    return;
+                }
+            }
+        }
+        if self.holes.is_empty() {
+            self.advance_to(self.pos.saturating_add(n));
+        } else {
+            let next_pos = self.step_across_holes(self.pos, self.hole_idx, n);
+            self.advance_to(next_pos);
+        }
     }
 
     pub fn advance_to(&mut self, next_pos: usize) {
-        self.pos = next_pos.min(self.limit);
+        let mut aim = next_pos.min(self.limit);
+        if aim >= self.chunk_base && aim < self.chunk_base + self.chunk.len() {
+            self.pos = aim;
+            return;
+        }
+        if !self.holes.is_empty() {
+            while self.hole_idx > 0 && self.holes[self.hole_idx - 1].end > aim {
+                let prev = self.holes[self.hole_idx - 1];
+                if aim >= prev.start {
+                    aim = prev.end.min(self.limit);
+                    break;
+                }
+                self.hole_idx -= 1;
+                self.rem_hole_bytes += hole_span_len(prev, self.limit);
+            }
+            while self.hole_idx < self.holes.len() && aim < self.limit {
+                let hole = self.holes[self.hole_idx];
+                if hole.end <= aim {
+                    self.rem_hole_bytes = self
+                        .rem_hole_bytes
+                        .saturating_sub(hole_span_len(hole, self.limit));
+                    self.hole_idx += 1;
+                } else if hole.start <= aim {
+                    aim = hole.end.min(self.limit);
+                    self.rem_hole_bytes = self
+                        .rem_hole_bytes
+                        .saturating_sub(hole_span_len(hole, self.limit));
+                    self.hole_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.pos = aim;
         if (self.pos < self.chunk_base || self.pos >= self.chunk_base + self.chunk.len())
             && self.pos < self.limit
         {
-            let (leaf, base) = self.store.leaf_at(self.pos);
-            let clamp = (self.limit - base).min(leaf.len());
-            self.chunk = &leaf[..clamp];
-            self.chunk_base = base;
+            self.reload_chunk();
         }
     }
 
     #[must_use]
     pub fn with_bounds(&self, bounds: Bounds) -> Self {
-        Self::new(self.store, bounds)
+        Self::with_holes(self.store, bounds, self.holes)
     }
 
     pub fn slice_eq(&self, bounds: Bounds, expected: &[u8]) -> bool {
-        self.store.slice_eq(bounds, expected)
+        if self.holes.is_empty() {
+            return self.store.slice_eq(bounds, expected);
+        }
+        if bounds.end < bounds.start || bounds.end > self.store.len_bytes() {
+            return false;
+        }
+        let mut checked = 0usize;
+        let mut cur_pos = bounds.start;
+        let idx = self.holes.partition_point(|h| h.end <= cur_pos);
+        for &hole in &self.holes[idx..] {
+            if hole.start >= bounds.end {
+                break;
+            }
+            if cur_pos < hole.start {
+                let part = Bounds::new(cur_pos, hole.start);
+                let part_len = part.end - part.start;
+                if checked + part_len > expected.len()
+                    || !self
+                        .store
+                        .slice_eq(part, &expected[checked..checked + part_len])
+                {
+                    return false;
+                }
+                checked += part_len;
+            }
+            cur_pos = cur_pos.max(hole.end);
+        }
+        if cur_pos < bounds.end {
+            let part = Bounds::new(cur_pos, bounds.end);
+            let part_len = part.end - part.start;
+            if checked + part_len != expected.len()
+                || !self
+                    .store
+                    .slice_eq(part, &expected[checked..checked + part_len])
+            {
+                return false;
+            }
+            checked += part_len;
+        }
+        checked == expected.len()
     }
 
     pub fn slice_str(&self, bounds: Bounds) -> String {
-        self.store.slice_str(bounds)
+        if self.holes.is_empty() {
+            return self.store.slice_str(bounds);
+        }
+        let mut buf = Vec::new();
+        self.read_into(bounds, &mut buf);
+        String::from_utf8(buf).expect("valid UTF-8 slice")
     }
 
     pub fn read_into(&self, bounds: Bounds, out: &mut Vec<u8>) {
-        self.store.read_into(bounds, out);
+        if self.holes.is_empty() {
+            self.store.read_into(bounds, out);
+            return;
+        }
+        if bounds.start >= bounds.end {
+            return;
+        }
+        let mut cur_pos = bounds.start;
+        let idx = self.holes.partition_point(|h| h.end <= cur_pos);
+        for &hole in &self.holes[idx..] {
+            if hole.start >= bounds.end {
+                break;
+            }
+            if cur_pos < hole.start {
+                self.store
+                    .read_into(Bounds::new(cur_pos, hole.start.min(bounds.end)), out);
+            }
+            cur_pos = cur_pos.max(hole.end);
+        }
+        if cur_pos < bounds.end {
+            self.store.read_into(Bounds::new(cur_pos, bounds.end), out);
+        }
     }
 
     pub fn line_end(&self, from: usize) -> usize {

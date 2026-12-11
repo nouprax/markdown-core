@@ -1,14 +1,16 @@
 //! Isolated `L3` definition body (`: ...`) container element.
 
-use crate::ast::{Kind, Node};
-use crate::contract::{ElemState, Feature, Miss, Phase, RuleId, NONE_LINK};
+use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::contract::{
+    ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
+};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole, ElementSpec, FlowKind,
+    LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    consume_indent_cols, is_blank_range, scan_indent_at, strip_line_end, LinePos,
+    consume_indent_cols, is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
 
 pub const SPEC: ElementSpec = ElementSpec {
@@ -21,17 +23,46 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
-        open,
-        cont: Some(cont),
+        excludes_tail_blanks: true,
+        ..BlockHooks::simple(open, Some(cont))
     }),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        lower_block: Some(lower_block),
+        ..SemanticHooks::block(lower)
     },
 };
+
+#[allow(clippy::cast_possible_truncation)]
+fn emit_body_open_prefix(
+    probe: &mut BlockProbe<'_, '_>,
+    from: usize,
+    colon_pos: usize,
+    next_pos: usize,
+) {
+    if from < colon_pos {
+        probe.emit_leaf(
+            Bounds::new(from, colon_pos),
+            RecTag::SPACE,
+            0,
+            RuleId::DEFINITION_BODY.0,
+        );
+    }
+    probe.emit_delimiter(
+        Bounds::new(colon_pos, colon_pos + 1),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::DEFINITION_BODY,
+    );
+    if colon_pos + 1 < next_pos {
+        probe.emit_leaf(
+            Bounds::new(colon_pos + 1, next_pos),
+            RecTag::PREFIX,
+            0,
+            probe.containers.len() as u16,
+        );
+    }
+}
 
 #[allow(clippy::cast_possible_truncation)]
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
@@ -68,6 +99,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     if is_blank_range(probe.store, after_colon.pos, line_no_eol) {
         let prefix_cols = (after_colon.col - probe.start_col) + 1;
         probe.set_out_spaces(0);
+        emit_body_open_prefix(probe, start_lp.pos, nb.pos, after_colon.pos);
         return ProbeOutcome::Claim {
             next_pos: after_colon.pos,
             read_to: probe.line_bounds.end,
@@ -95,6 +127,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     };
     let prefix_cols = (after_colon.col - probe.start_col) + take_cols;
     probe.set_out_spaces(content_lp.virt_spaces);
+    emit_body_open_prefix(probe, start_lp.pos, nb.pos, content_lp.pos);
 
     ProbeOutcome::Claim {
         next_pos: content_lp.pos,
@@ -139,6 +172,63 @@ fn cont(probe: &mut BlockProbe<'_, '_>, state: ElemState) -> ContOutcome {
             read_to: probe.line_bounds.end,
         }
     }
+}
+
+fn lower_block(
+    view: &LowerView<'_>,
+    state: ElemState,
+    mut children: Vec<BuiltChild>,
+    _block_anc: Option<String>,
+    _block_attrs: Attributes,
+) -> BuiltChild {
+    let raw_bounds = view.raw_bounds;
+    let lead_start = view.lead_start;
+    let doc_len = view.doc_len;
+
+    let mut popped_blank_end: Option<usize> = None;
+    while children
+        .last()
+        .is_some_and(|c| c.role == ElemRole::BlankLine)
+    {
+        if let Some(popped) = children.pop() {
+            if popped_blank_end.is_none() {
+                popped_blank_end = Some(strip_line_end(view.text, popped.raw_bounds));
+            }
+        }
+    }
+    if popped_blank_end.is_none() {
+        popped_blank_end = children.last().and_then(|c| c.tail_blank_end);
+    }
+
+    let open_line_end = view.text.next_line_end(raw_bounds.start).min(doc_len);
+    let open_no_eol = strip_line_end(view.text, Bounds::new(raw_bounds.start, open_line_end));
+    let colon_at = skip_spaces_tabs(view.text, raw_bounds.start, open_no_eol);
+    let after_colon_ws = if view.text.byte_at(colon_at) == Some(b':') {
+        skip_spaces_tabs(view.text, colon_at + 1, open_no_eol)
+    } else {
+        colon_at
+    };
+
+    // `view.assemble_blocks` automatically clamps the rightmost spine using `excludes_tail_blanks: true`.
+    let seq = view.assemble_blocks(&mut children, raw_bounds.end.min(doc_len), None);
+    let content = seq.content;
+    let body_end = content
+        .last()
+        .map_or(after_colon_ws, |n| n.span.end.max(after_colon_ws));
+    let holder = Node::new(
+        Kind::Definition {
+            term: Vec::new(),
+            bodies: vec![content],
+            compact: state.flag == 0,
+        },
+        Bounds::new(lead_start, body_end.max(lead_start)),
+    );
+    let mut built = BuiltChild::block_node(RuleId::DEFINITION_BODY, state, raw_bounds, holder);
+    built.untrimmed_content_end = seq.last_untrimmed_end.or(Some(after_colon_ws));
+    built.def_body_lead_end = Some(body_end);
+    built.item_has_tail_blank = popped_blank_end.is_some();
+    built.tail_blank_end = popped_blank_end;
+    built
 }
 
 fn lower(_view: &LowerView<'_>, state: ElemState, children: Vec<Node>) -> Kind {

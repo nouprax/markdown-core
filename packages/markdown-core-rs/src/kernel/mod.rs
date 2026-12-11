@@ -2,8 +2,6 @@
 //! [`pair`] monoids, two-stage [`inline`] cursor & pairing engine, and sole
 //! line/piece scheduler [`run::Kernel`].
 
-#![allow(dead_code)]
-
 pub mod inline;
 pub mod pair;
 pub mod probe;
@@ -19,18 +17,20 @@ mod tests {
         bra_stats, compose_bra_transfer, concat_bra, concat_delim, delim_stats, match_delim_closer,
         push_bra, push_delim, push_idempotent_link_barrier, push_idempotent_word_break,
         push_scope_floor, split_last_bra, split_last_scope_floor, DELIM_MAX_TWO, DELIM_MIN_TWO,
-        DELIM_RULE_OF_THREE, DELIM_WORD_INNER, GROUP_ASTERISK, GROUP_SUBSCRIPT,
+        DELIM_RULE_OF_THREE, DELIM_WORD_INNER, GROUP_ASTERISK, GROUP_SUBSCRIPT, PAIR_WALLS_LABEL,
     };
     use super::probe::{
         BarrenCache, BlockHooks, BlockProbe, ByteMask, ContOutcome, DefLookup, ElemState,
-        ElementSpec, EmailStats, FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView,
-        Miss, PairCheck, PairToken, PairVerdict, ProbeOutcome, SemanticHooks, StackBra, StackDelim,
+        ElementSpec, EmailMode, EmailStats, FlowKind, InlineHooks, InlineOutcome, InlineProbe,
+        LowerView, Miss, PairCheck, PairToken, PairVerdict, ProbeOutcome, SemanticHooks, StackBra,
+        StackDelim,
     };
     use super::run::{is_blank_rest, scan_indent, Kernel};
     use super::table::{all_features_mask, feature_bit, PhaseTable, RuleOrderOverride};
     use crate::ast::{Bounds, Destination, Kind, Node};
     use crate::contract::{
-        Feature, MarkRole, MarkState, OwnerId, Phase, ProfileError, RecTag, RuleId, NONE_LINK,
+        Feature, MarkRole, MarkState, OwnerId, Phase, ProfileError, RecTag, RuleId, TapeAux,
+        NONE_LINK,
     };
     use crate::sum::{SumTree, TreeItem, TreeStats};
     use crate::text::TextStore;
@@ -39,12 +39,44 @@ mod tests {
         Kind::Paragraph { content: children }
     }
 
-    const STUB_SEMANTIC: SemanticHooks = SemanticHooks {
-        lower: stub_lower,
-        slots: &[],
-        spell: None,
-        command: None,
-    };
+    const STUB_BLOCK_SEMANTIC: SemanticHooks = SemanticHooks::block(stub_lower);
+    const STUB_INLINE_SEMANTIC: SemanticHooks = SemanticHooks::inline(stub_lower);
+
+    const fn transparent_email(_: ElemState) -> EmailMode {
+        EmailMode::Transparent
+    }
+
+    const fn opaque_after_inner_email(_: ElemState) -> EmailMode {
+        EmailMode::OpaqueAfterInner
+    }
+
+    const fn decoded_inline_email(_: ElemState) -> EmailMode {
+        EmailMode::DecodedInline
+    }
+
+    fn decode_esc_post(
+        store: &TextStore,
+        _aux: &TapeAux,
+        _state: ElemState,
+        bounds: Bounds,
+        out: &mut Vec<u8>,
+    ) {
+        if bounds.start + 1 < bounds.end {
+            store.read_into(Bounds::new(bounds.start + 1, bounds.end), out);
+        }
+    }
+
+    fn decode_aux_post(
+        _store: &TextStore,
+        aux: &TapeAux,
+        state: ElemState,
+        _bounds: Bounds,
+        out: &mut Vec<u8>,
+    ) {
+        if let Some(val) = aux.texts.get(state.aux as usize) {
+            out.extend_from_slice(val.as_bytes());
+        }
+    }
 
     fn open_quote(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         let mut cur = probe.cursor;
@@ -196,7 +228,7 @@ mod tests {
                 at: probe.cursor.pos(),
             });
         };
-        if prior.rule != RuleId::PARAGRAPH || probe.indent_cols >= 4 {
+        if !probe.prior_is_prose_fallback() || probe.indent_cols >= 4 {
             return ProbeOutcome::Miss(Miss::Refused {
                 at: probe.cursor.pos(),
             });
@@ -229,6 +261,7 @@ mod tests {
                 ..prior
             },
             close_prior: true,
+            prose_end: None,
         }
     }
 
@@ -343,12 +376,14 @@ mod tests {
                 let raw = cur.slice_str(Bounds::new(start, end));
                 if let Some((val, len)) = crate::util::character_reference::decode_at(&raw, 0) {
                     if len == end - start {
+                        let aux_slot = probe.push_text(val.clone());
                         probe.emit_decoded(Bounds::new(start, end), val, true);
                         return InlineOutcome::Atom {
                             next_pos: end,
                             read_to: end,
                             state: ElemState {
                                 rule: RuleId::CHAR_REFERENCE,
+                                aux: aux_slot,
                                 ..ElemState::default()
                             },
                         };
@@ -377,7 +412,7 @@ mod tests {
                     can_open: true,
                     can_close: false,
                     run_len: 2,
-                    flag: 0,
+                    flag: PAIR_WALLS_LABEL,
                 },
             };
         }
@@ -447,6 +482,8 @@ mod tests {
                 close_take: 1,
                 suffix_end: None,
                 read_to: check.close_bounds.end,
+                forms_link: false,
+                lone_close: false,
             };
         }
         let mut cur = check.cursor;
@@ -484,6 +521,8 @@ mod tests {
                 close_take: 1,
                 suffix_end: Some(paren_close),
                 read_to: paren_close,
+                forms_link: open.rule == RuleId::LINK_START,
+                lone_close: false,
             };
         }
         if cur.peek() == Some(b'{') && check.has_feature(Feature::Attributes) {
@@ -509,6 +548,8 @@ mod tests {
                     close_take: 1,
                     suffix_end: Some(close_brace.end),
                     read_to: close_brace.end,
+                    forms_link: false,
+                    lone_close: false,
                 };
             }
         }
@@ -570,11 +611,8 @@ mod tests {
             after: &[],
             requires: &[],
             block: None,
-            inline: Some(InlineHooks {
-                scan: scan_custom_hash_a,
-                pair: None,
-            }),
-            semantic: STUB_SEMANTIC,
+            inline: Some(InlineHooks::simple(scan_custom_hash_a, None)),
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const RULE_B: ElementSpec = ElementSpec {
             id: RuleId(201),
@@ -586,11 +624,8 @@ mod tests {
             after: &[],
             requires: &[],
             block: None,
-            inline: Some(InlineHooks {
-                scan: scan_custom_hash_b,
-                pair: None,
-            }),
-            semantic: STUB_SEMANTIC,
+            inline: Some(InlineHooks::simple(scan_custom_hash_b, None)),
+            semantic: STUB_INLINE_SEMANTIC,
         };
 
         // 1. Shared starter '#' without ordering edge -> UnorderedConflict!
@@ -869,12 +904,9 @@ mod tests {
             before: &[RuleId::DIRECTIVE_CONTAINER],
             after: &[],
             requires: &[],
-            block: Some(BlockHooks {
-                open: open_quote,
-                cont: Some(cont_quote),
-            }),
+            block: Some(BlockHooks::simple(open_quote, Some(cont_quote))),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const DIR_BOX: ElementSpec = ElementSpec {
             id: RuleId::DIRECTIVE_CONTAINER,
@@ -885,12 +917,12 @@ mod tests {
             before: &[],
             after: &[RuleId::BLOCK_QUOTE],
             requires: &[],
-            block: Some(BlockHooks {
-                open: open_directive_box,
-                cont: Some(cont_directive_box),
-            }),
+            block: Some(BlockHooks::simple(
+                open_directive_box,
+                Some(cont_directive_box),
+            )),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const FENCE: ElementSpec = ElementSpec {
             id: RuleId::RAW_FLOW,
@@ -905,12 +937,9 @@ mod tests {
             ],
             after: &[],
             requires: &[],
-            block: Some(BlockHooks {
-                open: open_fence,
-                cont: Some(cont_fence),
-            }),
+            block: Some(BlockHooks::simple(open_fence, Some(cont_fence))),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const SETEXT: ElementSpec = ElementSpec {
             id: RuleId::HEADING_SETEXT,
@@ -921,12 +950,9 @@ mod tests {
             before: &[RuleId::THEMATIC_BREAK, RuleId::PARAGRAPH],
             after: &[RuleId::RAW_FLOW],
             requires: &[],
-            block: Some(BlockHooks {
-                open: open_setext,
-                cont: None,
-            }),
+            block: Some(BlockHooks::simple(open_setext, None)),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const THEMATIC: ElementSpec = ElementSpec {
             id: RuleId::THEMATIC_BREAK,
@@ -938,11 +964,11 @@ mod tests {
             after: &[RuleId::HEADING_SETEXT],
             requires: &[],
             block: Some(BlockHooks {
-                open: open_thematic,
-                cont: None,
+                preempts_container: true,
+                ..BlockHooks::simple(open_thematic, None)
             }),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const PARA: ElementSpec = ElementSpec {
             id: RuleId::PARAGRAPH,
@@ -958,11 +984,11 @@ mod tests {
             ],
             requires: &[],
             block: Some(BlockHooks {
-                open: open_paragraph,
-                cont: None,
+                is_prose_fallback: true,
+                ..BlockHooks::simple(open_paragraph, None)
             }),
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_BLOCK_SEMANTIC,
         };
         const ESC: ElementSpec = ElementSpec {
             id: RuleId::CHAR_ESCAPE,
@@ -975,10 +1001,11 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_esc,
-                pair: None,
+                email_mode: decoded_inline_email,
+                decode_for_post_text: Some(decode_esc_post),
+                ..InlineHooks::simple(scan_esc, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const CREF: ElementSpec = ElementSpec {
             id: RuleId::CHAR_REFERENCE,
@@ -991,10 +1018,11 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_char_ref,
-                pair: None,
+                email_mode: decoded_inline_email,
+                decode_for_post_text: Some(decode_aux_post),
+                ..InlineHooks::simple(scan_char_ref, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const NOTE_OPEN: ElementSpec = ElementSpec {
             id: RuleId::INLINE_NOTE_START,
@@ -1007,10 +1035,11 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_note_start,
-                pair: None,
+                unpaired_prefix_len: 1,
+                email_mode: transparent_email,
+                ..InlineHooks::simple(scan_note_start, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const IMAGE_OPEN: ElementSpec = ElementSpec {
             id: RuleId::IMAGE_START,
@@ -1023,10 +1052,10 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_image_start,
-                pair: None,
+                email_mode: opaque_after_inner_email,
+                ..InlineHooks::simple(scan_image_start, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const LINK_OPEN: ElementSpec = ElementSpec {
             id: RuleId::LINK_START,
@@ -1039,10 +1068,10 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_link_start,
-                pair: None,
+                forms_link: true,
+                ..InlineHooks::simple(scan_link_start, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const KET: ElementSpec = ElementSpec {
             id: RuleId::LABEL_END,
@@ -1054,11 +1083,8 @@ mod tests {
             after: &[RuleId::LINK_START],
             requires: &[],
             block: None,
-            inline: Some(InlineHooks {
-                scan: scan_ket,
-                pair: Some(pair_ket),
-            }),
-            semantic: STUB_SEMANTIC,
+            inline: Some(InlineHooks::simple(scan_ket, Some(pair_ket))),
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const ATTN: ElementSpec = ElementSpec {
             id: RuleId::ATTENTION,
@@ -1071,23 +1097,23 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
-                scan: scan_attention_mini,
-                pair: None,
+                email_mode: transparent_email,
+                ..InlineHooks::simple(scan_attention_mini, None)
             }),
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
         const POST: ElementSpec = ElementSpec {
-            id: RuleId::TEXT_POST,
+            id: RuleId::EMAIL_AUTOLINK,
             name: "post",
             phase: Phase::PostText,
-            feature: None,
+            feature: Some(Feature::AutolinkLiteral),
             starts: ByteMask::of(b"@"),
             before: &[],
             after: &[],
             requires: &[],
             block: None,
             inline: None,
-            semantic: STUB_SEMANTIC,
+            semantic: STUB_INLINE_SEMANTIC,
         };
 
         let table = PhaseTable::compile(

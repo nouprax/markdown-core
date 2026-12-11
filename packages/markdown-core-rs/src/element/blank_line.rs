@@ -1,9 +1,10 @@
 //! Isolated `L3` blank line (`Phase::FlowLeaf`) element.
 
-use crate::ast::{Kind, Node};
+use crate::ast::{Bounds, Kind, Node};
 use crate::contract::{ElemState, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    BlockHooks, BlockProbe, ByteMask, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    SemanticHooks,
 };
 use crate::util::parts::is_blank_range;
 
@@ -31,13 +32,14 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks { open, cont: None }),
+    block: Some(BlockHooks {
+        is_blank_line: true,
+        ..BlockHooks::simple(open, None)
+    }),
     inline: None,
     semantic: SemanticHooks {
-        lower,
-        slots: &[],
-        spell: None,
-        command: None,
+        role: ElemRole::BlankLine,
+        ..SemanticHooks::block(lower)
     },
 };
 
@@ -50,7 +52,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
     if from < probe.line_bounds.end {
         probe.emit_leaf(
-            crate::ast::Bounds::new(from, probe.line_bounds.end),
+            Bounds::new(from, probe.line_bounds.end),
             RecTag::SPACE,
             1,
             RuleId::BLANK_LINE.0,

@@ -1,16 +1,27 @@
-//! Isolated `L3` Pandoc citation key (`@key`, `-@key`, `@{braced}`) & Stage-C post-text email element.
+//! Isolated `L3` Pandoc citation (`@key`, `-@key`, `@{braced}`, `[@a; @b]`, `@a [p. 4]`) & Stage-C post-text email element.
 
-use crate::ast::{Bounds, Destination, Kind, Mode, Node, Referent};
-use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RuleId};
+use std::collections::BTreeSet;
+
+use crate::ast::{Attributes, Bounds, Destination, Kind, Mode, Node, Referent};
+use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::inline::{RAW_CLOSE_HTML_CDATA, RAW_CLOSE_HTML_COMMENT, RAW_CLOSE_HTML_PI};
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
-    SlotSpec,
+    attach_attrs_to_node, BraItemInfo, BuiltChild, ByteMask, ElemRole, ElementSpec, EmailMode,
+    InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
+    SettledBra, SlotSpec, TextDraft, WalkLeaf,
 };
-use crate::text::RopeCursor;
+use crate::text::{RopeCursor, TextStore};
 use crate::util::classes::{classes, LETTER, NUMBER};
 use crate::util::constant::HTML_CDATA_PREFIX;
-use crate::util::parts::{match_autolink_kind, scan_attributes, scan_html_tag_alone};
+use crate::util::parts::{match_autolink_kind, scan_attributes_cur, scan_html_tag_alone_cur};
+
+const fn cite_email_mode(state: ElemState) -> EmailMode {
+    if matches!(state.flag & 0xFF, 5 | 6) {
+        EmailMode::Transparent
+    } else {
+        EmailMode::Opaque
+    }
+}
 
 pub const INLINE_SPEC: ElementSpec = ElementSpec {
     id: RuleId::CITATION_INLINE,
@@ -26,33 +37,54 @@ pub const INLINE_SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        depends_on_bra_ctx_bytes: ByteMask::of(b"@"),
+        is_cite_atom: true,
+        email_mode: cite_email_mode,
+        splits_scope_on_semi: Some(splits_scope_on_semi),
+        settle_brackets: Some(settle_brackets),
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: Some(coalesce_inline),
         slots: &[SlotSpec::one(7, b"@"), SlotSpec::enclosed(7, b"@{", b"}")],
         spell: None,
         command: None,
     },
 };
 
-pub const POST_TEXT_SPEC: ElementSpec = ElementSpec {
-    id: RuleId::TEXT_POST,
-    name: "text_post_resolve",
+pub const EMAIL_AUTOLINK_SPEC: ElementSpec = ElementSpec {
+    id: RuleId::EMAIL_AUTOLINK,
+    name: "email_autolink",
     phase: Phase::PostText,
-    feature: None,
-    starts: ByteMask::of(b"@#:"),
+    feature: Some(Feature::AutolinkLiteral),
+    starts: ByteMask::NONE,
     before: &[],
     after: &[],
     requires: &[],
     block: None,
-    inline: None,
-    semantic: SemanticHooks {
-        lower: lower_email_autolink,
-        slots: &[],
-        spell: None,
-        command: None,
-    },
+    inline: Some(InlineHooks {
+        forms_link: true,
+        ..InlineHooks::simple(scan_post_stub, None)
+    }),
+    semantic: SemanticHooks::inline(lower_email_autolink),
 };
+
+fn scan_post_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    InlineOutcome::Miss(Miss::Refused {
+        at: probe.cursor.pos(),
+    })
+}
+
+const fn splits_scope_on_semi(state: ElemState) -> bool {
+    matches!(state.flag & 0xFF, 5 | 6)
+}
 
 pub fn is_cite_key_char(ch: Option<char>) -> bool {
     ch.is_some_and(|c| c == '_' || (classes(c) & (LETTER | NUMBER)) != 0)
@@ -73,13 +105,13 @@ enum OpaqueInBrace {
 }
 
 fn extend_with_inline_attrs(probe: &InlineProbe<'_, '_>, end: usize) -> usize {
-    let store = probe.cursor.store();
-    if probe.has_feature(Feature::Attributes)
-        && end < probe.host_bounds.end
-        && store.byte_at(end) == Some(b'{')
-    {
-        if let Ok(parsed) = scan_attributes(store, end, probe.host_bounds.end, false) {
-            return parsed.end_pos;
+    if probe.has_feature(Feature::Attributes) && end < probe.host_bounds.end {
+        let mut cur = probe.cursor;
+        cur.advance_to(end);
+        if cur.peek() == Some(b'{') {
+            if let Ok(parsed) = scan_attributes_cur(&cur, end, probe.host_bounds.end, false) {
+                return parsed.end_pos;
+            }
         }
     }
     end
@@ -125,8 +157,9 @@ fn probe_opaque_code_in_brace(
 }
 
 fn probe_autolink_in_brace(probe: &InlineProbe<'_, '_>, cur: RopeCursor<'_>) -> Option<usize> {
-    let start = cur.pos();
-    let inner_start = start + 1;
+    let mut open_cur = cur;
+    open_cur.step(1);
+    let inner_start = open_cur.pos();
     let (stop_pos, stop_byte) = probe
         .ahead
         .find_autolink_stop(inner_start, probe.host_bounds.end)?;
@@ -134,8 +167,7 @@ fn probe_autolink_in_brace(probe: &InlineProbe<'_, '_>, cur: RopeCursor<'_>) -> 
         return None;
     }
     let mut raw = Vec::with_capacity(stop_pos - inner_start);
-    let mut scan_cur = cur;
-    scan_cur.advance_to(inner_start);
+    let mut scan_cur = open_cur;
     while scan_cur.pos() < stop_pos {
         if let Some(b) = scan_cur.peek() {
             raw.push(b);
@@ -143,7 +175,8 @@ fn probe_autolink_in_brace(probe: &InlineProbe<'_, '_>, cur: RopeCursor<'_>) -> 
         scan_cur.step(1);
     }
     match_autolink_kind(&raw)?;
-    Some(extend_with_inline_attrs(probe, stop_pos + 1))
+    scan_cur.step(1);
+    Some(extend_with_inline_attrs(probe, scan_cur.pos()))
 }
 
 fn probe_opaque_chevron_in_brace(
@@ -158,21 +191,31 @@ fn probe_opaque_chevron_in_brace(
         return OpaqueInBrace::Unmatched;
     };
     let html_end_opt = if second == b'?' {
+        let mut pcur = cur;
+        pcur.step(2);
         probe
             .ahead
-            .find_raw_close(start + 2, RAW_CLOSE_HTML_PI, probe.host_bounds.end)
+            .find_raw_close(pcur.pos(), RAW_CLOSE_HTML_PI, probe.host_bounds.end)
             .map(|b| b.end)
     } else if second == b'!' {
         match cur.peek_rel(2) {
             Some(b'-') if cur.peek_rel(3) == Some(b'-') => {
-                if cur.peek_rel(4) == Some(b'>') {
-                    Some(start + 5)
-                } else if cur.peek_rel(4) == Some(b'-') && cur.peek_rel(5) == Some(b'>') {
-                    Some(start + 6)
+                let mut scan_cur = cur;
+                scan_cur.step(4);
+                if scan_cur.peek() == Some(b'>') {
+                    scan_cur.step(1);
+                    Some(scan_cur.pos())
+                } else if scan_cur.peek() == Some(b'-') && scan_cur.peek_rel(1) == Some(b'>') {
+                    scan_cur.step(2);
+                    Some(scan_cur.pos())
                 } else {
                     probe
                         .ahead
-                        .find_raw_close(start + 4, RAW_CLOSE_HTML_COMMENT, probe.host_bounds.end)
+                        .find_raw_close(
+                            scan_cur.pos(),
+                            RAW_CLOSE_HTML_COMMENT,
+                            probe.host_bounds.end,
+                        )
                         .map(|b| b.end)
                 }
             }
@@ -213,7 +256,7 @@ fn probe_opaque_chevron_in_brace(
             _ => None,
         }
     } else {
-        scan_html_tag_alone(cur.store(), start, probe.host_bounds.end).ok()
+        scan_html_tag_alone_cur(&cur, start, probe.host_bounds.end).ok()
     };
 
     let Some(end) = html_end_opt.or_else(|| probe_autolink_in_brace(probe, cur)) else {
@@ -232,7 +275,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 
     let suppress = cur.peek() == Some(b'-');
-    let marker_end = if suppress {
+    if suppress {
         if cur.peek_rel(1) != Some(b'@') {
             let miss = if cur.left() < 2 {
                 Miss::Exhausted {
@@ -245,16 +288,16 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             };
             return InlineOutcome::Miss(miss);
         }
-        pos + 2
+        cur.step(2);
     } else if cur.peek() == Some(b'@') {
-        pos + 1
+        cur.step(1);
     } else {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
         });
-    };
+    }
 
-    cur.advance_to(marker_end);
+    let marker_end = cur.pos();
     // 1. Braced key: `@{...}`
     if cur.peek() == Some(b'{') {
         cur.step(1);
@@ -272,12 +315,19 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             }
             if b == b'}' && depth == 0 {
                 let key_end = at;
-                let close_end = at + 1;
-                let key_str = extract_cursor_str(probe.cursor, key_start, key_end);
+                cur.step(1);
+                let close_end = cur.pos();
+                let key_str = probe.cursor.slice_str(Bounds::new(key_start, key_end));
                 let key_slot = probe.push_text(key_str);
                 probe.emit_delimiter(
-                    Bounds::new(pos, key_start),
+                    Bounds::new(pos, marker_end),
                     MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::CITATION_INLINE,
+                );
+                probe.emit_delimiter(
+                    Bounds::new(marker_end, key_start),
+                    MarkRole::Inner,
                     MarkState::Paired,
                     RuleId::CITATION_INLINE,
                 );
@@ -402,7 +452,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         break;
     }
 
-    let key_str = extract_cursor_str(probe.cursor, key_start, key_end);
+    let key_str = probe.cursor.slice_str(Bounds::new(key_start, key_end));
     let key_slot = probe.push_text(key_str);
     probe.emit_delimiter(
         Bounds::new(pos, key_start),
@@ -425,16 +475,671 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     }
 }
 
-fn extract_cursor_str(mut cur: RopeCursor<'_>, start: usize, end: usize) -> String {
-    cur.advance_to(start);
-    let mut raw = Vec::with_capacity(end.saturating_sub(start));
-    while cur.pos() < end {
-        if let Some(b) = cur.peek() {
-            raw.push(b);
+fn find_prior_cite_atom_start(
+    store: &TextStore,
+    holes: &[Bounds],
+    items: &[BraItemInfo],
+    bra_start: usize,
+) -> Option<usize> {
+    let idx = items.partition_point(|it| it.bounds.end <= bra_start);
+    let mut k = idx;
+    let mut saw_eol = false;
+    while k > 0 {
+        k -= 1;
+        let it = items[k];
+        if it.is_cite_atom {
+            return Some(it.bounds.start);
         }
-        cur.step(1);
+        let mut cur = store.cursor_in_with_holes(it.bounds, holes);
+        while let Some(b) = cur.peek() {
+            match b {
+                b' ' | b'\t' => cur.step(1),
+                b'\r' => {
+                    if saw_eol {
+                        return None;
+                    }
+                    saw_eol = true;
+                    if cur.peek_rel(1) == Some(b'\n') {
+                        cur.step(2);
+                    } else {
+                        cur.step(1);
+                    }
+                }
+                b'\n' => {
+                    if saw_eol {
+                        return None;
+                    }
+                    saw_eol = true;
+                    cur.step(1);
+                }
+                _ => return None,
+            }
+        }
     }
-    String::from_utf8(raw).unwrap_or_default()
+    None
+}
+
+fn collect_section_first_names(
+    store: &TextStore,
+    holes: &[Bounds],
+    items: &[BraItemInfo],
+    inner_settled: &[SettledBra],
+    inner_bounds: Bounds,
+    referents: &mut BTreeSet<usize>,
+) {
+    let start_i = items.partition_point(|it| it.bounds.end <= inner_bounds.start);
+    let end_i = items.partition_point(|it| it.bounds.start < inner_bounds.end);
+    let mut sec_has_key = false;
+    let mut depth = 0usize;
+    let mut idx = start_i;
+    while idx < end_i {
+        let it = items[idx];
+        if depth == 0 {
+            if let Some(open_ord) = it.open_ord {
+                if let Some(pair) = inner_settled
+                    .iter()
+                    .find(|sb| sb.alive && sb.open_ord == open_ord)
+                {
+                    idx = items.partition_point(|x| x.bounds.start < pair.suffix_end);
+                    continue;
+                }
+            }
+        }
+        if it.open_ord.is_some() {
+            depth += 1;
+            idx += 1;
+            continue;
+        }
+        if it.close_ord.is_some() {
+            depth = depth.saturating_sub(1);
+            idx += 1;
+            continue;
+        }
+        if depth == 0 && it.is_cite_atom {
+            if !sec_has_key {
+                referents.insert(it.bounds.start);
+                sec_has_key = true;
+            }
+            idx += 1;
+            continue;
+        }
+        if depth == 0 && it.is_plain_text {
+            let mut cur = store.cursor_in_with_holes(it.bounds, holes);
+            while let Some(b) = cur.peek() {
+                if b == b';' {
+                    sec_has_key = false;
+                }
+                cur.step(1);
+            }
+        }
+        idx += 1;
+    }
+}
+
+/// Reconciles nested Pandoc citation tails (`@a [p. 4]`) outer-to-inner: a tail whose author `@key`
+/// is already the section-referent key of an enclosing `CiteGroup` or `CiteTail` downgrades to its
+/// recorded fallback (`Link`, `CiteGroup`, or unresolved plain brackets).
+fn settle_brackets(
+    store: &TextStore,
+    holes: &[Bounds],
+    items: &[BraItemInfo],
+    settled: &mut [SettledBra],
+) {
+    let mut referents: BTreeSet<usize> = BTreeSet::new();
+    let mut idx = settled.len();
+    while idx > 0 {
+        idx -= 1;
+        let entry = settled[idx];
+        if !entry.alive {
+            continue;
+        }
+        if entry.state.rule == RuleId::CITATION_INLINE && (entry.state.flag & 0xFF) == 6 {
+            if let Some(author_start) =
+                find_prior_cite_atom_start(store, holes, items, entry.open_bounds.start)
+            {
+                if referents.contains(&author_start) {
+                    let fb_code = (entry.state.flag >> 8) & 0x3;
+                    match fb_code {
+                        2 => {
+                            settled[idx].state = ElemState {
+                                rule: RuleId::LINK_START,
+                                flag: 1,
+                                word_a: 0,
+                                word_b: 0,
+                                aux: entry.state.aux,
+                            };
+                            settled[idx].lone_close = false;
+                        }
+                        1 => {
+                            settled[idx].state.flag = 5;
+                            settled[idx].lone_close = false;
+                        }
+                        _ => {
+                            settled[idx].alive = false;
+                            settled[idx].lone_close = false;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let updated = settled[idx];
+        if updated.alive
+            && updated.state.rule == RuleId::CITATION_INLINE
+            && matches!(updated.state.flag & 0xFF, 5 | 6)
+        {
+            let inner = Bounds::new(updated.open_bounds.end, updated.close_bounds.start);
+            collect_section_first_names(
+                store,
+                holes,
+                items,
+                &settled[..idx],
+                inner,
+                &mut referents,
+            );
+        }
+    }
+}
+
+enum CiteItem {
+    Leaf(WalkLeaf),
+    Child(Box<BuiltChild>),
+}
+
+impl CiteItem {
+    fn bounds(&self) -> Bounds {
+        match self {
+            Self::Leaf(l) => l.bounds,
+            Self::Child(c) => c.raw_bounds,
+        }
+    }
+}
+
+fn split_leaf_at_semis(
+    store: &TextStore,
+    holes: &[Bounds],
+    leaf: WalkLeaf,
+    out: &mut Vec<CiteItem>,
+) {
+    if !matches!(leaf.tag, RecTag::CONTENT | RecTag::LITERAL) || leaf.text.is_some() {
+        out.push(CiteItem::Leaf(leaf));
+        return;
+    }
+    let mut cur = store.cursor_in_with_holes(leaf.bounds, holes);
+    let mut part_start = leaf.bounds.start;
+    let mut saw_semi = false;
+    while let Some(b) = cur.peek() {
+        if b == b';' {
+            saw_semi = true;
+            let at = cur.pos();
+            if part_start < at {
+                out.push(CiteItem::Leaf(WalkLeaf {
+                    bounds: Bounds::new(part_start, at),
+                    tag: leaf.tag,
+                    flag: leaf.flag,
+                    rule_or_depth: leaf.rule_or_depth,
+                    text: None,
+                }));
+            }
+            cur.step(1);
+            let after = cur.pos();
+            out.push(CiteItem::Leaf(WalkLeaf {
+                bounds: Bounds::new(at, after),
+                tag: leaf.tag,
+                flag: leaf.flag,
+                rule_or_depth: leaf.rule_or_depth,
+                text: None,
+            }));
+            part_start = after;
+        } else {
+            cur.step(1);
+        }
+    }
+    if !saw_semi {
+        out.push(CiteItem::Leaf(leaf));
+    } else if part_start < leaf.bounds.end {
+        out.push(CiteItem::Leaf(WalkLeaf {
+            bounds: Bounds::new(part_start, leaf.bounds.end),
+            tag: leaf.tag,
+            flag: leaf.flag,
+            rule_or_depth: leaf.rule_or_depth,
+            text: None,
+        }));
+    }
+}
+
+fn is_bare_cite_key_child(child: &BuiltChild) -> bool {
+    child.rule == RuleId::CITATION_INLINE && (child.state.flag & 0xFF) < 4
+}
+
+fn extract_key_from_child(child: &mut BuiltChild) -> Option<(String, Mode, Bounds)> {
+    let action = child.inline_action.as_ref()?;
+    let InlineNodeAction::Node(cite_node) = action else {
+        return None;
+    };
+    let Kind::Cite { citations } = &cite_node.kind else {
+        return None;
+    };
+    let first = citations.first()?;
+    let Kind::Citation {
+        referent: Referent::Bib { key, mode },
+        ..
+    } = &first.kind
+    else {
+        return None;
+    };
+    let resolved_mode = if *mode == Mode::SuppressAuthor {
+        Mode::SuppressAuthor
+    } else {
+        Mode::Normal
+    };
+    Some((key.clone(), resolved_mode, first.span))
+}
+
+fn trim_part_items(
+    store: &TextStore,
+    holes: &[Bounds],
+    mut part: Vec<CiteItem>,
+) -> (Vec<CiteItem>, Option<Bounds>) {
+    // Trim leading spaces, tabs, and line-ending `SPACE` leaves.
+    let mut start_idx = 0usize;
+    while start_idx < part.len() {
+        let prev_end_slash = if start_idx > 0 {
+            match &part[start_idx - 1] {
+                CiteItem::Leaf(pl) if store.byte_at(pl.bounds.start) == Some(b'\\') => {
+                    Some(pl.bounds.end)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match &mut part[start_idx] {
+            CiteItem::Leaf(l) if l.tag == RecTag::PREFIX || l.tag == RecTag::SPACE => {
+                start_idx += 1;
+            }
+            CiteItem::Leaf(l)
+                if l.tag
+                    .as_delimiter()
+                    .is_some_and(|(_, st)| st == MarkState::Paired) =>
+            {
+                start_idx += 1;
+            }
+            CiteItem::Leaf(l) if l.text.is_none() => {
+                let prev_lit_slash = prev_end_slash == Some(l.bounds.start);
+                let mut cur = store.cursor_in_with_holes(l.bounds, holes);
+                let mut first_at = true;
+                while let Some(b) = cur.peek() {
+                    if b == b'\t' || (b == b' ' && !(first_at && prev_lit_slash)) {
+                        cur.step(1);
+                        first_at = false;
+                    } else {
+                        break;
+                    }
+                }
+                let trimmed_start = cur.pos();
+                if trimmed_start >= l.bounds.end {
+                    start_idx += 1;
+                } else {
+                    l.bounds.start = trimmed_start;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if start_idx > 0 {
+        part.drain(0..start_idx);
+    }
+
+    // Trim trailing spaces, tabs, and soft line-ending `SPACE` leaves (preserving `HardBreakEscape`'s line ending!).
+    while !part.is_empty() {
+        let len = part.len();
+        let keep_for_hard_escape = len >= 2
+            && matches!(&part[len - 1], CiteItem::Leaf(l) if l.tag == RecTag::SPACE && l.flag == 1)
+            && matches!(&part[len - 2], CiteItem::Child(c) if matches!(c.inline_action, Some(InlineNodeAction::EscapeHardBreak(_))));
+        if keep_for_hard_escape {
+            break;
+        }
+        let prev_end_slash = if len >= 2 {
+            match &part[len - 2] {
+                CiteItem::Leaf(pl) if store.byte_at(pl.bounds.start) == Some(b'\\') => {
+                    Some(pl.bounds.end)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match &mut part[len - 1] {
+            CiteItem::Leaf(l) if l.tag == RecTag::PREFIX || l.tag == RecTag::SPACE => {
+                part.pop();
+            }
+            CiteItem::Leaf(l)
+                if l.tag
+                    .as_delimiter()
+                    .is_some_and(|(_, st)| st == MarkState::Paired) =>
+            {
+                part.pop();
+            }
+            CiteItem::Child(c)
+                if matches!(c.inline_action, Some(InlineNodeAction::SpaceHardBreak(_))) =>
+            {
+                part.pop();
+            }
+            CiteItem::Leaf(l) if l.text.is_none() => {
+                let prev_lit_slash = prev_end_slash == Some(l.bounds.start);
+                let mut cur = store.cursor_in_with_holes(l.bounds, holes);
+                let mut last_non_ws_end: Option<usize> = None;
+                let mut prev_b: Option<u8> = prev_lit_slash.then_some(b'\\');
+                while let Some(b) = cur.peek() {
+                    cur.step(1);
+                    let after = cur.pos();
+                    let is_ws = b == b'\t' || (b == b' ' && prev_b != Some(b'\\'));
+                    if !is_ws {
+                        last_non_ws_end = Some(after);
+                    }
+                    prev_b = Some(b);
+                }
+                if let Some(cut_end) = last_non_ws_end {
+                    l.bounds.end = cut_end;
+                    break;
+                }
+                part.pop();
+            }
+            _ => break,
+        }
+    }
+
+    let bounds = match (part.first(), part.last()) {
+        (Some(f), Some(l)) => Some(Bounds::new(f.bounds().start, l.bounds().end)),
+        _ => None,
+    };
+    (part, bounds)
+}
+
+fn assemble_part_nodes(view: &LowerView<'_>, items: Vec<CiteItem>) -> Vec<Node> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut leaves = Vec::new();
+    let mut children = Vec::new();
+    for it in items {
+        match it {
+            CiteItem::Leaf(l) => leaves.push(l),
+            CiteItem::Child(c) => children.push(*c),
+        }
+    }
+    view.assemble_inlines_from(&leaves, children, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn lower_inline(
+    view: &LowerView<'_>,
+    state: ElemState,
+    children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> InlineNodeAction {
+    let mode_code = state.flag & 0xFF;
+    if mode_code < 4 {
+        let mut node = Node::new(lower(view, state, Vec::new()), view.bounds);
+        attach_attrs_to_node(&mut node, block_anc, block_attrs);
+        return InlineNodeAction::Node(node);
+    }
+
+    // `CiteGroup` (`5`) or `CiteTail` (`6`): partition inner leaves & children into sections at depth-0 `;`.
+    let mut open_end = view.bounds.start;
+    let mut close_start = view.bounds.end;
+    let mut saw_open = false;
+    for l in view.leaves {
+        if !saw_open {
+            if l.tag
+                .as_delimiter()
+                .is_some_and(|(r, st)| r == MarkRole::Open && st == MarkState::Paired)
+            {
+                open_end = l.bounds.end;
+                saw_open = true;
+            }
+        } else if l.tag.as_delimiter().is_some_and(|(r, st)| {
+            matches!(r, MarkRole::Close | MarkRole::Open) && st == MarkState::Paired
+        }) && l.bounds.end == view.raw_bounds.end
+        {
+            close_start = l.bounds.start;
+        }
+    }
+
+    let mut merged: Vec<CiteItem> = Vec::with_capacity(view.leaves.len() + children.len());
+    let mut l_idx = 0usize;
+    for c in children {
+        while l_idx < view.leaves.len() && view.leaves[l_idx].bounds.end <= c.raw_bounds.start {
+            let lf = &view.leaves[l_idx];
+            if lf.bounds.start >= open_end && lf.bounds.end <= close_start {
+                split_leaf_at_semis(view.text, view.holes, lf.clone(), &mut merged);
+            }
+            l_idx += 1;
+        }
+        if c.raw_bounds.start >= open_end && c.raw_bounds.end <= close_start {
+            merged.push(CiteItem::Child(Box::new(c)));
+        }
+    }
+    while l_idx < view.leaves.len() {
+        let lf = &view.leaves[l_idx];
+        if lf.bounds.start >= open_end && lf.bounds.end <= close_start {
+            split_leaf_at_semis(view.text, view.holes, lf.clone(), &mut merged);
+        }
+        l_idx += 1;
+    }
+
+    let mut sections: Vec<Vec<CiteItem>> = vec![Vec::new()];
+    let mut bra_depth = 0usize;
+    for item in merged {
+        if let CiteItem::Leaf(ref lf) = item {
+            if let Some((_, mstate)) = lf.tag.as_delimiter() {
+                if mstate != MarkState::Paired && lf.bounds.end == lf.bounds.start + 1 {
+                    match view.text.byte_at(lf.bounds.start) {
+                        Some(b'[') => bra_depth += 1,
+                        Some(b']') => bra_depth = bra_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            } else if bra_depth == 0
+                && lf.text.is_none()
+                && lf.bounds.end == lf.bounds.start + 1
+                && view.text.byte_at(lf.bounds.start) == Some(b';')
+            {
+                sections.push(Vec::new());
+                continue;
+            }
+        }
+        if let Some(cur_sec) = sections.last_mut() {
+            cur_sec.push(item);
+        }
+    }
+
+    let is_suffix_tail = mode_code == 6 && ((state.flag >> 10) & 1) != 0;
+    let mut citations: Vec<Node> = Vec::with_capacity(sections.len());
+    for (sec_idx, sec_items) in sections.into_iter().enumerate() {
+        if is_suffix_tail && sec_idx == 0 {
+            let (trimmed, part_bounds) = trim_part_items(view.text, view.holes, sec_items);
+            let suffix_nodes = assemble_part_nodes(view, trimmed);
+            let span_end = part_bounds.map_or(open_end, |b| b.end);
+            let span_start = part_bounds.map_or(open_end, |b| b.start);
+            citations.push(Node::new(
+                Kind::Citation {
+                    referent: Referent::Bib {
+                        key: String::new(),
+                        mode: Mode::AuthorInText,
+                    },
+                    prefix: Vec::new(),
+                    suffix: suffix_nodes,
+                },
+                view.leaf_span(span_start, span_end),
+            ));
+            continue;
+        }
+
+        // Find the first depth-0 bare citation key child in this section.
+        let mut depth = 0usize;
+        let mut key_pos: Option<usize> = None;
+        for (i, it) in sec_items.iter().enumerate() {
+            match it {
+                CiteItem::Leaf(lf) => {
+                    if let Some((_, mstate)) = lf.tag.as_delimiter() {
+                        if mstate != MarkState::Paired && lf.bounds.end == lf.bounds.start + 1 {
+                            match view.text.byte_at(lf.bounds.start) {
+                                Some(b'[') => depth += 1,
+                                Some(b']') => depth = depth.saturating_sub(1),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                CiteItem::Child(c) if depth == 0 && is_bare_cite_key_child(c) => {
+                    key_pos = Some(i);
+                    break;
+                }
+                CiteItem::Child(_) => {}
+            }
+        }
+
+        let Some(k_idx) = key_pos else {
+            continue;
+        };
+        let mut after_items = sec_items;
+        let mut key_and_after = after_items.split_off(k_idx);
+        let CiteItem::Child(mut key_child) = key_and_after.remove(0) else {
+            continue;
+        };
+        let Some((key_str, cite_mode, key_span)) = extract_key_from_child(&mut key_child) else {
+            continue;
+        };
+
+        let (pre_trimmed, pre_bounds) = trim_part_items(view.text, view.holes, after_items);
+        let (suf_trimmed, suf_bounds) = trim_part_items(view.text, view.holes, key_and_after);
+        let prefix = assemble_part_nodes(view, pre_trimmed);
+        let suffix = assemble_part_nodes(view, suf_trimmed);
+
+        let cit_start = prefix
+            .first()
+            .map_or(key_span.start, |n| n.span.start.min(key_span.start));
+        let cit_end = suf_bounds
+            .map(|b| b.end)
+            .or(Some(key_span.end))
+            .or_else(|| pre_bounds.map(|b| b.end))
+            .unwrap_or(key_span.end);
+        citations.push(Node::new(
+            Kind::Citation {
+                referent: Referent::Bib {
+                    key: key_str,
+                    mode: cite_mode,
+                },
+                prefix,
+                suffix,
+            },
+            view.leaf_span(cit_start, cit_end),
+        ));
+    }
+
+    let mut node = Node::new(Kind::Cite { citations }, view.bounds);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    InlineNodeAction::Node(node)
+}
+
+/// Fuses a Pandoc `CiteTail` (`@author [p. 4]`) into the preceding `@author` `Kind::Cite` node,
+/// absorbing intervening spaces/tabs or a single soft line break.
+fn coalesce_inline(
+    state: ElemState,
+    mut node: Node,
+    nodes: &mut Vec<Node>,
+    last_node_rule: &mut Option<RuleId>,
+    draft: &mut Option<TextDraft>,
+    holes: &[Bounds],
+) -> Option<Node> {
+    if (state.flag & 0xFF) != 6 {
+        return Some(node);
+    }
+
+    let draft_is_ws = draft
+        .as_ref()
+        .is_none_or(|d| d.literal.bytes().all(|b| matches!(b, b' ' | b'\t')));
+    if !draft_is_ws {
+        return Some(node);
+    }
+
+    let has_line_break = matches!(
+        nodes.last().map(|n| &n.kind),
+        Some(Kind::SoftBreak | Kind::LineBreak)
+    );
+    let author_idx = if has_line_break {
+        nodes.len().checked_sub(2)
+    } else {
+        nodes.len().checked_sub(1)
+    };
+    let Some(a_idx) = author_idx else {
+        return Some(node);
+    };
+    let is_one_author_cite = matches!(
+        &nodes[a_idx].kind,
+        Kind::Cite { citations }
+            if citations.len() == 1
+                && matches!(
+                    citations[0].kind,
+                    Kind::Citation {
+                        referent: Referent::Bib { .. },
+                        ref prefix,
+                        ref suffix,
+                    } if prefix.is_empty() && suffix.is_empty()
+                )
+    );
+    if !is_one_author_cite {
+        return Some(node);
+    }
+
+    // Drop intervening whitespace draft and optional single line break.
+    *draft = None;
+    if has_line_break {
+        nodes.pop();
+    }
+
+    let Kind::Cite {
+        citations: mut tail_cites,
+    } = core::mem::replace(&mut node.kind, Kind::ThematicBreak)
+    else {
+        return None;
+    };
+    let is_suffix_tail = ((state.flag >> 10) & 1) != 0;
+    let tail_end = node.span.end;
+    if let Some(author_node) = nodes.last_mut() {
+        author_node.span =
+            crate::kernel::probe::leaf_span_around_holes(author_node.span.start, tail_end, holes);
+        if let Kind::Cite { ref mut citations } = author_node.kind {
+            if is_suffix_tail && !tail_cites.is_empty() {
+                let mut first_tail = tail_cites.remove(0);
+                let tail_sec_end = first_tail.span.end;
+                if let Kind::Citation { ref mut suffix, .. } = first_tail.kind {
+                    let taken_suf = core::mem::take(suffix);
+                    if let Some(author_cit) = citations.first_mut() {
+                        author_cit.span = crate::kernel::probe::leaf_span_around_holes(
+                            author_cit.span.start,
+                            tail_sec_end.max(author_cit.span.end),
+                            holes,
+                        );
+                        if let Kind::Citation {
+                            suffix: ref mut a_suf,
+                            ..
+                        } = author_cit.kind
+                        {
+                            *a_suf = taken_suf;
+                        }
+                    }
+                }
+            }
+            citations.extend(tail_cites);
+        }
+    }
+    *last_node_rule = Some(RuleId::CITATION_INLINE);
+    None
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {

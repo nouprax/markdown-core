@@ -1,10 +1,10 @@
 //! Isolated `L3` wiki/cross link & cross embed (`[[path#anchor|label]]`, `![[img.png|100x200]]`) element.
 
-use crate::ast::{Bounds, Destination, Kind, Node};
+use crate::ast::{Attributes, Bounds, Destination, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
-    SlotSpec,
+    attach_attrs_to_node, BuiltChild, ByteMask, ElemRole, ElementSpec, InlineHooks,
+    InlineNodeAction, InlineOutcome, InlineProbe, LowerView, SemanticHooks, SlotSpec,
 };
 use crate::util::parts::{extract_label_dimensions, unpipe_cell, PipeMode};
 
@@ -23,9 +23,19 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks { scan, pair: None }),
+    inline: Some(InlineHooks {
+        forms_link: true,
+        attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks {
+        role: ElemRole::Inline,
         lower,
+        lower_block: None,
+        lower_inline: Some(lower_inline),
+        extend_folded: None,
+        group_blocks: None,
+        coalesce_inline: None,
         slots: &[
             SlotSpec::enclosed(0, b"[[", b"]]"),
             SlotSpec::enclosed(0, b"![[", b"]]"),
@@ -47,7 +57,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
     let pos = cur.pos();
     let is_embed = cur.peek() == Some(b'!');
-    let open_len = if is_embed {
+    if is_embed {
         if cur.peek_rel(1) != Some(b'[') || cur.peek_rel(2) != Some(b'[') {
             let miss = if cur.left() < 3 && (cur.left() < 2 || cur.peek_rel(1) == Some(b'[')) {
                 Miss::Exhausted {
@@ -60,7 +70,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             };
             return InlineOutcome::Miss(miss);
         }
-        3
+        cur.step(3);
     } else {
         if cur.peek() != Some(b'[') || cur.peek_rel(1) != Some(b'[') {
             let miss = if cur.left() < 2 {
@@ -74,11 +84,11 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             };
             return InlineOutcome::Miss(miss);
         }
-        2
-    };
+        cur.step(2);
+    }
 
-    let dest_start = pos + open_len;
-    cur.advance_to(dest_start);
+    let dest_start = cur.pos();
+    probe.note_opened(dest_start);
     let mut part = DestPart::Bare;
     let mut sep_bounds: Option<Bounds> = None;
     let dest_end;
@@ -116,8 +126,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     return InlineOutcome::Miss(Miss::Refused { at: at + 1 });
                 }
                 dest_end = at;
-                sep_bounds = Some(Bounds::new(at, at + 1));
                 cur.step(1);
+                sep_bounds = Some(Bounds::new(at, cur.pos()));
                 break;
             }
             b'\\' => {
@@ -136,8 +146,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                         return InlineOutcome::Miss(Miss::Refused { at: at + slen });
                     }
                     dest_end = at;
-                    sep_bounds = Some(Bounds::new(at, at + slen));
                     cur.step(slen);
+                    sep_bounds = Some(Bounds::new(at, cur.pos()));
                     break;
                 }
                 part = DestPart::Filled;
@@ -194,7 +204,8 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         close_start = dest_end;
     }
 
-    let close_end = close_start + 2;
+    cur.step(2);
+    let close_end = cur.pos();
     probe.emit_delimiter(
         Bounds::new(pos, dest_start),
         MarkRole::Open,
@@ -231,6 +242,18 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             aux: NONE_LINK,
         },
     }
+}
+
+fn lower_inline(
+    view: &LowerView<'_>,
+    state: ElemState,
+    _children: Vec<BuiltChild>,
+    block_anc: Option<String>,
+    block_attrs: Attributes,
+) -> InlineNodeAction {
+    let mut node = Node::new(lower(view, state, Vec::new()), view.bounds);
+    attach_attrs_to_node(&mut node, block_anc, block_attrs);
+    InlineNodeAction::Node(node)
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {

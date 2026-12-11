@@ -559,3 +559,71 @@ fn utf16_offsets_are_counted_in_the_text_module_alone() {
         bad.join("\n")
     );
 }
+
+fn non_test_code(text: &str) -> &str {
+    match text.find("#[cfg(test)]") {
+        Some(cut_at) => &text[..cut_at],
+        None => text,
+    }
+}
+
+/// Callback-kernel invariant (§2.2.3, G-ARCH-3/4): non-test `L2` `src/kernel/*.rs`
+/// code contains zero `RuleId::*` branches and zero construct `Kind::*` variants
+/// (only `Kind::{Document, Text, SoftBreak}` root/text/soft-break assembly in `walk.rs`).
+#[test]
+fn kernel_is_free_of_construct_exceptions() {
+    let mut bad = vec![];
+    for (file, full_text) in sources() {
+        if !file.starts_with("kernel/") {
+            continue;
+        }
+        let text = non_test_code(&full_text);
+        for (index, line) in text.lines().enumerate() {
+            if line.contains("RuleId::") {
+                bad.push(format!("{file}:{}: names RuleId:: in L2 kernel", index + 1));
+            }
+            let mut rest = line;
+            while let Some(at) = rest.find("Kind::") {
+                let word_start = at == 0 || !rest.as_bytes()[at - 1].is_ascii_alphanumeric();
+                let after = &rest[(at + 6)..];
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                let variant = &after[..end];
+                if word_start
+                    && !variant.is_empty()
+                    && !matches!(variant, "Document" | "Text" | "SoftBreak")
+                {
+                    bad.push(format!(
+                        "{file}:{}: constructs Kind::{variant} in L2 kernel",
+                        index + 1
+                    ));
+                }
+                rest = &after[end..];
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "construct-specific branches in L2 kernel:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// No file under `src/` suppresses dead-code warnings via `allow(dead_code)`.
+#[test]
+fn no_dead_code_allows_in_src() {
+    let mut bad = vec![];
+    for (file, text) in sources() {
+        for (index, line) in text.lines().enumerate() {
+            if line.contains("allow(dead_code)") {
+                bad.push(format!("{file}:{}: allow(dead_code)", index + 1));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "dead_code suppressions in src/:\n{}",
+        bad.join("\n")
+    );
+}
