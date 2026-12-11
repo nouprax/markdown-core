@@ -129,9 +129,10 @@ fn lower_block(
     }
     let last_hole_in_quote = view
         .holes
-        .iter()
-        .rev()
-        .find(|h| h.start >= raw_bounds.start && h.end <= raw_bounds.end);
+        .partition_end_le(raw_bounds.end)
+        .checked_sub(1)
+        .and_then(|idx| view.holes.get(idx))
+        .filter(|h| h.start >= raw_bounds.start);
     if let Some(lh) = last_hole_in_quote {
         let lh_line_end = view.text.next_line_end(lh.start).min(doc_len);
         let lh_no_eol = strip_line_end(view.text, Bounds::new(lh.start, lh_line_end));

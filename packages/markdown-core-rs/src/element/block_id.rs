@@ -72,9 +72,10 @@ fn scan_block_id_token(
     ))
 }
 
-fn skip_line_holes(mut pos: usize, limit: usize, holes: &[Bounds]) -> usize {
-    let idx = holes.partition_point(|h| h.end <= pos);
-    for h in &holes[idx..] {
+fn skip_line_holes(mut pos: usize, limit: usize, holes: crate::text::HoleSlice<'_>) -> usize {
+    let idx = holes.partition_end_le(pos);
+    for slot in &holes.spans()[idx..] {
+        let h = slot.bounds;
         if h.start <= pos && pos < h.end {
             pos = h.end.min(limit);
         } else {
@@ -88,7 +89,7 @@ fn skip_line_holes(mut pos: usize, limit: usize, holes: &[Bounds]) -> usize {
 fn peel_prose_tail(
     store: &TextStore,
     prose_lines: &[Bounds],
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     clean_end: usize,
     sink: &mut ClaimSink,
 ) -> Option<usize> {

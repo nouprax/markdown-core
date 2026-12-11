@@ -440,7 +440,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
 fn find_prior_cite_atom_start(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     items: &[BraItemInfo],
     bra_start: usize,
 ) -> Option<usize> {
@@ -484,7 +484,7 @@ fn find_prior_cite_atom_start(
 
 fn collect_section_first_names(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     items: &[BraItemInfo],
     inner_settled: &[SettledBra],
     inner_bounds: Bounds,
@@ -544,7 +544,7 @@ fn collect_section_first_names(
 /// recorded fallback (`Link`, `CiteGroup`, or unresolved plain brackets).
 fn settle_brackets(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     items: &[BraItemInfo],
     settled: &mut [SettledBra],
 ) {
@@ -620,7 +620,7 @@ impl CiteItem {
 
 fn split_leaf_at_semis(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     leaf: WalkLeaf,
     out: &mut Vec<CiteItem>,
 ) {
@@ -701,7 +701,7 @@ fn extract_key_from_child(child: &mut BuiltChild) -> Option<(String, Mode, Bound
 
 fn trim_part_items(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     mut part: Vec<CiteItem>,
 ) -> (Vec<CiteItem>, Option<Bounds>) {
     // Trim leading spaces, tabs, and line-ending `SPACE` leaves.
@@ -1017,7 +1017,7 @@ fn coalesce_inline(
     nodes: &mut Vec<Node>,
     last_node_rule: &mut Option<RuleId>,
     draft: &mut Option<TextDraft>,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
 ) -> Option<Node> {
     if (state.flag & 0xFF) != 6 {
         return Some(node);

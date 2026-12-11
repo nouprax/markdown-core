@@ -21,7 +21,7 @@ use crate::contract::{
     NONE_LINK,
 };
 use crate::sum::TreeStats;
-use crate::text::TextStore;
+use crate::text::{HoleList, HoleSlice, TextStore};
 use crate::util::parts::strip_line_end;
 use std::collections::BTreeMap;
 
@@ -178,7 +178,7 @@ pub struct TapeWalker;
 struct WalkEnv<'a> {
     store: &'a TextStore,
     table: &'a PhaseTable,
-    holes: &'a [Bounds],
+    holes: HoleSlice<'a>,
     doc_len: usize,
 }
 
@@ -206,23 +206,17 @@ impl TapeWalker {
         pieces: &[(Bounds, &[TapeRec], &TapeAux)],
     ) -> (Node, Vec<WalkToken>) {
         let doc_len = store.len_bytes();
-        let mut holes: Vec<Bounds> = Vec::new();
+        let mut holes = HoleList::new();
 
         // Pass 1 over tape records: collect container prefix holes across all pieces.
         for &(piece_bounds, records, _aux) in pieces {
             let base = piece_bounds.start;
             for rec in records {
                 if rec.tag == RecTag::PREFIX {
-                    let b = Bounds::new(base + rec.rel_start as usize, base + rec.rel_end as usize);
-                    if b.start < b.end {
-                        if let Some(last) = holes.last_mut() {
-                            if b.start <= last.end {
-                                last.end = last.end.max(b.end);
-                                continue;
-                            }
-                        }
-                        holes.push(b);
-                    }
+                    holes.push_merged(Bounds::new(
+                        base + rec.rel_start as usize,
+                        base + rec.rel_end as usize,
+                    ));
                 }
             }
         }
@@ -231,7 +225,7 @@ impl TapeWalker {
         let env = WalkEnv {
             store,
             table,
-            holes: &holes,
+            holes: holes.as_slice(),
             doc_len,
         };
         let mut tokens: Vec<WalkToken> = Vec::new();
@@ -454,7 +448,7 @@ impl TapeWalker {
         let seq = assemble_block_sequence(
             store,
             table,
-            &holes,
+            env.holes,
             doc_len,
             doc_len,
             &mut root_children,
@@ -756,7 +750,7 @@ fn clamp_last_spine_in_owner(owner: &mut Node, clamp_end: usize) {
 pub(crate) fn assemble_inline_content(
     store: &TextStore,
     table_opt: Option<&PhaseTable>,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     leaves: &[WalkLeaf],
     children: Vec<BuiltChild>,
     host_delim: Option<u8>,
@@ -1014,7 +1008,7 @@ pub(crate) fn flush_text_draft(
     nodes: &mut Vec<Node>,
     last_rule: &mut Option<RuleId>,
     draft: &mut Option<TextDraft>,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
 ) {
     if let Some(d) = draft.take() {
         if !d.literal.is_empty() {
@@ -1031,7 +1025,7 @@ pub(crate) fn flush_text_draft(
 pub(crate) fn assemble_block_sequence(
     store: &TextStore,
     table: &PhaseTable,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     doc_len: usize,
     seq_limit: usize,
     children: &mut [BuiltChild],

@@ -11,7 +11,7 @@ use crate::contract::{
     DefKey, DefRecord, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId, TapeAux, TapeRec,
     NONE_LINK,
 };
-use crate::text::{RopeCursor, TextStore};
+use crate::text::{HoleList, HoleSlice, RopeCursor, TextStore};
 use crate::util::constant::TAB_SIZE;
 
 #[derive(Clone, Debug)]
@@ -81,7 +81,7 @@ pub enum MidTapeOp {
 pub struct MidHost {
     pub id: u64,
     pub span: HostSpan,
-    pub holes: Vec<Bounds>,
+    pub holes: HoleList,
 }
 
 /// Open `FlowKind::Prose` lines and container prefix holes carried across a piece seam.
@@ -90,7 +90,7 @@ pub struct HeldProse {
     pub state: ElemState,
     pub start: usize,
     pub lines: Vec<Bounds>,
-    pub holes: Vec<Bounds>,
+    pub holes: HoleList,
 }
 
 /// Settled cross-piece prose or `ContentDef` construct whose opening offset preceded `piece_bounds.start`.
@@ -102,9 +102,9 @@ pub struct SettledProse {
     pub raw_state: ElemState,
     pub prev_aux: Option<u32>,
     pub claimed: ClaimSink,
-    pub claimed_holes: Vec<Bounds>,
-    pub host_opt: Option<(Bounds, Vec<Bounds>)>,
-    pub tail_holes: Vec<Bounds>,
+    pub claimed_holes: HoleList,
+    pub host_opt: Option<(Bounds, HoleList)>,
+    pub tail_holes: HoleList,
     pub fold_prefixes: Vec<(u16, Bounds)>,
 }
 
@@ -148,7 +148,7 @@ pub struct Kernel<'a> {
     stack_handles: Vec<Option<OpenTapeHandle>>,
     active_leaf: Option<ActiveLeaf>,
     prose_lines: Vec<Bounds>,
-    prose_holes: Vec<Bounds>,
+    prose_holes: HoleList,
     peer_at_depth: Vec<Option<PeerSlot>>,
     blank_at_depth: Vec<bool>,
     headed_at_depth: Vec<bool>,
@@ -158,7 +158,7 @@ pub struct Kernel<'a> {
     unresolved_defs: Vec<(DefKey, Bounds)>,
     folded_cross_prior: Option<ElemState>,
     sink: ClaimSink,
-    queued_hosts: Vec<(u32, HostSpan, Vec<Bounds>)>,
+    queued_hosts: Vec<(u32, HostSpan, HoleList)>,
     settled_cross_prose: Vec<SettledProse>,
     settled_mid_hosts: Vec<MidHost>,
     mid_host_slots: Vec<(u64, u32)>,
@@ -191,7 +191,7 @@ impl<'a> Kernel<'a> {
             stack_handles: Vec::new(),
             active_leaf: None,
             prose_lines: Vec::new(),
-            prose_holes: Vec::new(),
+            prose_holes: HoleList::new(),
             peer_at_depth: vec![None],
             blank_at_depth: vec![false],
             headed_at_depth: vec![false],
@@ -588,7 +588,7 @@ impl<'a> Kernel<'a> {
         local_idx
     }
 
-    fn schedule_host(&mut self, span: HostSpan, holes: Vec<Bounds>) {
+    fn schedule_host(&mut self, span: HostSpan, holes: HoleList) {
         let b_lo = self.piece_bounds.start;
         let b_hi = self.piece_bounds.end;
         if span.bounds.start >= b_lo && span.bounds.end <= b_hi {
@@ -682,7 +682,7 @@ impl<'a> Kernel<'a> {
 
         let prev_end = strip_line_break_end(self.text, Bounds::new(0, line.start));
         let mut matched_depth = 0usize;
-        let mut line_holes: Vec<Bounds> = Vec::new();
+        let mut line_holes = HoleList::new();
         let mut held_prefixes: Vec<(u16, Bounds)> = Vec::new();
         let mut deferred_close: Option<(usize, usize, usize, ElemState, ClaimSink)> = None;
 
@@ -712,7 +712,7 @@ impl<'a> Kernel<'a> {
                     if prefix_start < next_pos {
                         let p_bounds = Bounds::new(prefix_start, next_pos);
                         held_prefixes.push((matched_depth as u16, p_bounds));
-                        push_merged_hole(&mut line_holes, p_bounds);
+                        line_holes.push_merged(p_bounds);
                     }
                     self.commit_sink_side();
                     cur.advance_to(next_pos);
@@ -750,7 +750,7 @@ impl<'a> Kernel<'a> {
                     self.close_containers_from(close_depth + 1, prev_end);
                     self.flush_prefixes(&mut held_prefixes);
                     if !claimed.events.is_empty() {
-                        self.commit_claimed_events(claimed, &[]);
+                        self.commit_claimed_events(claimed, HoleSlice::NONE);
                     } else if close_at < next_pos {
                         let _ = self.tape_push_leaf(
                             Bounds::new(close_at, next_pos),
@@ -874,7 +874,7 @@ impl<'a> Kernel<'a> {
         ) {
             FlowPick::Claim { rule, .. } if prose_open && self.table.is_prose_fallback(rule) => {
                 self.sink.clear();
-                self.append_prose_line(flow_start, line.end, &line_holes);
+                self.append_prose_line(flow_start, line.end, line_holes.as_slice());
             }
             FlowPick::Claim {
                 rule,
@@ -890,7 +890,7 @@ impl<'a> Kernel<'a> {
                     state,
                     flow,
                     claimed,
-                    &[],
+                    HoleSlice::NONE,
                 );
             }
             FlowPick::Claim {
@@ -916,7 +916,7 @@ impl<'a> Kernel<'a> {
                     state,
                     flow,
                     claimed,
-                    &line_holes,
+                    line_holes.as_slice(),
                 );
             }
             FlowPick::FoldPrior {
@@ -999,7 +999,7 @@ impl<'a> Kernel<'a> {
                 .extend(inline_out.unresolved_defs.iter().cloned());
         }
         self.tape.set_active_host(Some(slot));
-        self.commit_partitioned_inline_out(inline_out, &host.holes);
+        self.commit_partitioned_inline_out(inline_out, host.holes.as_slice());
         self.tape.set_active_host(None);
     }
 
@@ -1074,7 +1074,7 @@ impl<'a> Kernel<'a> {
                 self.text,
                 self.table,
                 self.piece_owner,
-                (host_span.bounds, host_span.host_delim, &holes),
+                (host_span.bounds, host_span.host_delim, holes.as_slice()),
                 defs,
                 (ahead_opt, cuts_opt),
                 &mut self.barren,
@@ -1082,7 +1082,7 @@ impl<'a> Kernel<'a> {
             self.tape.note_read(inline_out.max_read_to);
             self.unresolved_defs.append(&mut inline_out.unresolved_defs);
             self.tape.set_active_host(Some(host_id));
-            self.commit_inline_out(inline_out, &holes);
+            self.commit_inline_out(inline_out, holes.as_slice());
             self.tape.set_active_host(None);
         }
 
@@ -1151,9 +1151,9 @@ impl<'a> Kernel<'a> {
                     uncontinued_container: None,
                     containers: &[],
                     lazy_containers: &[],
-                    holes: &[],
+                    holes: HoleSlice::NONE,
                     prose_lines: &[],
-                    prose_holes: &[],
+                    prose_holes: HoleSlice::NONE,
                     sink: &mut self.sink,
                 };
                 (hooks.open)(&mut probe)
@@ -1167,7 +1167,14 @@ impl<'a> Kernel<'a> {
                 } => {
                     self.tape.note_read(read_to);
                     let claimed = core::mem::take(&mut self.sink);
-                    self.commit_flow_claim(0, (0, next_pos, line.end), state, flow, claimed, &[]);
+                    self.commit_flow_claim(
+                        0,
+                        (0, next_pos, line.end),
+                        state,
+                        flow,
+                        claimed,
+                        HoleSlice::NONE,
+                    );
                     return true;
                 }
                 ProbeOutcome::FoldPrior { .. } => {}
@@ -1224,9 +1231,9 @@ impl<'a> Kernel<'a> {
             uncontinued_container: None,
             containers: &self.stack[..depth],
             lazy_containers: &self.stack[..depth],
-            holes: &[],
+            holes: HoleSlice::NONE,
             prose_lines: &[],
-            prose_holes: &[],
+            prose_holes: HoleSlice::NONE,
             sink: &mut self.sink,
         };
         let res = cont_fn(&mut probe, frame);
@@ -1288,9 +1295,9 @@ impl<'a> Kernel<'a> {
                     uncontinued_container,
                     containers: &self.stack[..depth],
                     lazy_containers: &self.stack[..depth],
-                    holes: &[],
+                    holes: HoleSlice::NONE,
                     prose_lines: &[],
-                    prose_holes: &[],
+                    prose_holes: HoleSlice::NONE,
                     sink: &mut self.sink,
                 };
                 let out = (hooks.open)(&mut probe);
@@ -1375,9 +1382,9 @@ impl<'a> Kernel<'a> {
                 uncontinued_container: None,
                 containers: &self.stack[..depth],
                 lazy_containers: &self.stack[..depth],
-                holes: &[],
+                holes: HoleSlice::NONE,
                 prose_lines: &[],
-                prose_holes: &[],
+                prose_holes: HoleSlice::NONE,
                 sink: &mut self.sink,
             };
             cont_fn(&mut probe, active.state)
@@ -1391,7 +1398,7 @@ impl<'a> Kernel<'a> {
                 self.flush_prefixes(held_prefixes);
                 let mut claimed = core::mem::take(&mut self.sink);
                 state = self.remap_state_side(state, Some(active.state.aux), &mut claimed);
-                self.commit_claimed_events(claimed, &[]);
+                self.commit_claimed_events(claimed, HoleSlice::NONE);
                 if cur.pos() < next_pos && next_pos <= line.end {
                     cur.advance_to(next_pos);
                 }
@@ -1417,7 +1424,7 @@ impl<'a> Kernel<'a> {
                 self.flush_prefixes(held_prefixes);
                 let mut claimed = core::mem::take(&mut self.sink);
                 state = self.remap_state_side(state, Some(active.state.aux), &mut claimed);
-                self.commit_claimed_events(claimed, &[]);
+                self.commit_claimed_events(claimed, HoleSlice::NONE);
                 if let Some(leaf) = self.active_leaf.as_mut() {
                     leaf.state = state;
                     if let Some(handle) = leaf.handle {
@@ -1503,9 +1510,9 @@ impl<'a> Kernel<'a> {
                     uncontinued_container: None,
                     containers: &self.stack[..depth],
                     lazy_containers: probe_containers,
-                    holes: &[],
+                    holes: HoleSlice::NONE,
                     prose_lines: &self.prose_lines,
-                    prose_holes: &self.prose_holes,
+                    prose_holes: self.prose_holes.as_slice(),
                     sink: &mut self.sink,
                 };
                 (hooks.open)(&mut probe)
@@ -1578,7 +1585,7 @@ impl<'a> Kernel<'a> {
             }
             self.commit_claimed_defs(claimed);
         } else {
-            self.commit_claimed_events(claimed, &[]);
+            self.commit_claimed_events(claimed, HoleSlice::NONE);
         }
         self.stack.push(state);
         self.stack_flows.push(flow);
@@ -1618,7 +1625,7 @@ impl<'a> Kernel<'a> {
         mut state: ElemState,
         flow: FlowKind,
         mut claimed: ClaimSink,
-        line_holes: &[Bounds],
+        line_holes: HoleSlice<'_>,
     ) {
         self.ensure_depth_slots(depth);
         self.blank_at_depth[depth] = false;
@@ -1630,13 +1637,11 @@ impl<'a> Kernel<'a> {
             self.prose_lines.clear();
             self.prose_holes.clear();
             self.prose_lines.push(Bounds::new(flow_start, line_end));
-            for &h in line_holes {
-                if h.end > flow_start {
-                    push_merged_hole(
-                        &mut self.prose_holes,
-                        Bounds::new(h.start.max(flow_start), h.end),
-                    );
-                }
+            let first = line_holes.partition_end_le(flow_start);
+            for slot in &line_holes.spans()[first..] {
+                let h = slot.bounds;
+                self.prose_holes
+                    .push_merged(Bounds::new(h.start.max(flow_start), h.end));
             }
             self.active_leaf = Some(ActiveLeaf {
                 state,
@@ -1654,12 +1659,13 @@ impl<'a> Kernel<'a> {
 
         state = self.remap_state_side(state, None, &mut claimed);
         let handle = self.tape_enter(flow_start, state, false);
-        let post_holes: Vec<Bounds> = line_holes
-            .iter()
-            .filter(|h| h.end > flow_start)
-            .map(|h| Bounds::new(h.start.max(flow_start), h.end))
-            .collect();
-        self.commit_claimed_events(claimed, &post_holes);
+        let mut post_holes = HoleList::new();
+        let first = line_holes.partition_end_le(flow_start);
+        for slot in &line_holes.spans()[first..] {
+            let h = slot.bounds;
+            post_holes.push_merged(Bounds::new(h.start.max(flow_start), h.end));
+        }
+        self.commit_claimed_events(claimed, post_holes.as_slice());
 
         match flow {
             FlowKind::OneLine | FlowKind::ContainerHeader => {
@@ -1712,7 +1718,7 @@ impl<'a> Kernel<'a> {
                     .max(prose_start)
                     .min(default_end);
                 let all_holes = core::mem::take(&mut self.prose_holes);
-                let (host_holes, tail_holes) = split_holes_at(&all_holes, prose_end);
+                let (host_holes, tail_holes) = all_holes.split_at(prose_end);
                 self.prose_lines.clear();
 
                 if prose_start < self.piece_bounds.start {
@@ -1727,7 +1733,7 @@ impl<'a> Kernel<'a> {
                         raw_state: updated_prior,
                         prev_aux,
                         claimed,
-                        claimed_holes: Vec::new(),
+                        claimed_holes: HoleList::new(),
                         host_opt: (prose_start < prose_end)
                             .then(|| (Bounds::new(prose_start, prose_end), host_holes)),
                         tail_holes,
@@ -1759,7 +1765,7 @@ impl<'a> Kernel<'a> {
                         host_holes,
                     );
                 }
-                self.emit_hole_bounds(&tail_holes);
+                self.emit_hole_bounds(tail_holes.as_slice());
                 if !claimed.pre_events.is_empty() {
                     let pre_sink = ClaimSink {
                         pre_events: Vec::new(),
@@ -1768,10 +1774,10 @@ impl<'a> Kernel<'a> {
                         texts: Vec::new(),
                         attrs: Vec::new(),
                     };
-                    self.commit_claimed_events(pre_sink, &[]);
+                    self.commit_claimed_events(pre_sink, HoleSlice::NONE);
                 }
                 self.flush_prefixes(held_prefixes);
-                self.commit_claimed_events(claimed, &[]);
+                self.commit_claimed_events(claimed, HoleSlice::NONE);
                 if close_prior {
                     self.tape_exit(handle, prose_start, end_at, updated_prior.rule, None);
                     self.peer_at_depth[depth] = Some(PeerSlot {
@@ -1801,7 +1807,7 @@ impl<'a> Kernel<'a> {
             handle.rule = updated_prior.rule;
             self.tape.reopen_for_fold(handle, updated_prior);
             self.flush_prefixes(held_prefixes);
-            self.commit_claimed_events(claimed, &[]);
+            self.commit_claimed_events(claimed, HoleSlice::NONE);
             if close_prior {
                 let open_at = self.tape.enter_start(handle);
                 self.tape_exit(Some(handle), open_at, end_at, updated_prior.rule, None);
@@ -1815,7 +1821,7 @@ impl<'a> Kernel<'a> {
             self.flush_prefixes(held_prefixes);
             if depth < self.peer_at_depth.len() && self.peer_at_depth[depth].is_some() {
                 let _ = self.tape_enter(flow_start, updated_prior, true);
-                self.commit_claimed_events(claimed, &[]);
+                self.commit_claimed_events(claimed, HoleSlice::NONE);
                 if let Some(peer) = self.peer_at_depth[depth].as_mut() {
                     peer.state = updated_prior;
                 }
@@ -1828,7 +1834,7 @@ impl<'a> Kernel<'a> {
                     Some(updated_prior),
                 );
             } else {
-                self.commit_claimed_events(claimed, &[]);
+                self.commit_claimed_events(claimed, HoleSlice::NONE);
             }
         }
         if close_prior && self.active_leaf.is_some() {
@@ -1837,11 +1843,9 @@ impl<'a> Kernel<'a> {
         self.blank_at_depth[depth] = false;
     }
 
-    fn append_prose_line(&mut self, start: usize, end: usize, line_holes: &[Bounds]) {
+    fn append_prose_line(&mut self, start: usize, end: usize, line_holes: HoleSlice<'_>) {
         self.prose_lines.push(Bounds::new(start, end));
-        for &h in line_holes {
-            push_merged_hole(&mut self.prose_holes, h);
-        }
+        self.prose_holes.extend_from_slice(line_holes);
     }
 
     fn settle_front_content_defs(&mut self, depth: usize) {
@@ -1890,9 +1894,9 @@ impl<'a> Kernel<'a> {
                         uncontinued_container: None,
                         containers: &self.stack[..depth.min(self.stack.len())],
                         lazy_containers: &self.stack[..depth.min(self.stack.len())],
-                        holes: &self.prose_holes,
+                        holes: self.prose_holes.as_slice(),
                         prose_lines: &[],
-                        prose_holes: &[],
+                        prose_holes: HoleSlice::NONE,
                         sink: &mut self.sink,
                     };
                     (hooks.open)(&mut probe)
@@ -1914,7 +1918,7 @@ impl<'a> Kernel<'a> {
                 break;
             };
             let close_pos = strip_line_break_end(self.text, Bounds::new(first_line.start, def_end));
-            let (def_holes, rest_holes) = split_holes_at(&self.prose_holes, close_pos);
+            let (def_holes, rest_holes) = self.prose_holes.split_at(close_pos);
             self.prose_holes = rest_holes;
 
             while let Some(front) = self.prose_lines.first() {
@@ -1928,7 +1932,7 @@ impl<'a> Kernel<'a> {
                 }
             }
             let rem_tail_holes = if let Some(next_front) = self.prose_lines.first() {
-                let (before_next, after_next) = split_holes_at(&self.prose_holes, next_front.start);
+                let (before_next, after_next) = self.prose_holes.split_at(next_front.start);
                 self.prose_holes = after_next;
                 before_next
             } else {
@@ -1960,9 +1964,9 @@ impl<'a> Kernel<'a> {
             } else {
                 def_state = self.remap_state_side(def_state, None, &mut claimed);
                 let handle = self.tape_enter(first_line.start, def_state, false);
-                self.commit_claimed_events(claimed, &def_holes);
+                self.commit_claimed_events(claimed, def_holes.as_slice());
                 self.tape_exit(handle, first_line.start, close_pos, def_state.rule, None);
-                self.emit_hole_bounds(&rem_tail_holes);
+                self.emit_hole_bounds(rem_tail_holes.as_slice());
                 self.ensure_depth_slots(depth);
                 self.peer_at_depth[depth] = Some(PeerSlot {
                     state: def_state,
@@ -2022,7 +2026,7 @@ impl<'a> Kernel<'a> {
                     if let Some(trimmed_end) = peel_fn(
                         self.text,
                         &self.prose_lines,
-                        &self.prose_holes,
+                        self.prose_holes.as_slice(),
                         clean_end,
                         &mut tail_sink,
                     ) {
@@ -2034,7 +2038,7 @@ impl<'a> Kernel<'a> {
             }
 
             let all_holes = core::mem::take(&mut self.prose_holes);
-            let (host_holes, tail_holes) = split_holes_at(&all_holes, host_end);
+            let (host_holes, tail_holes) = all_holes.split_at(host_end);
             self.prose_lines.clear();
 
             if start < self.piece_bounds.start {
@@ -2048,7 +2052,7 @@ impl<'a> Kernel<'a> {
                     raw_state: leaf.state,
                     prev_aux: None,
                     claimed: tail_sink,
-                    claimed_holes: Vec::new(),
+                    claimed_holes: HoleList::new(),
                     host_opt: (start < host_end)
                         .then(|| (Bounds::new(start, host_end), host_holes)),
                     tail_holes,
@@ -2074,9 +2078,9 @@ impl<'a> Kernel<'a> {
                     host_holes,
                 );
             }
-            self.emit_hole_bounds(&tail_holes);
+            self.emit_hole_bounds(tail_holes.as_slice());
             if !tail_sink.events.is_empty() || !tail_sink.pre_events.is_empty() {
-                self.commit_claimed_events(tail_sink, &[]);
+                self.commit_claimed_events(tail_sink, HoleSlice::NONE);
             }
             self.tape_exit(handle, start, clean_end, leaf.state.rule, None);
             self.ensure_depth_slots(depth);
@@ -2229,8 +2233,8 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    fn emit_hole_bounds(&mut self, holes: &[Bounds]) {
-        for &h in holes {
+    fn emit_hole_bounds(&mut self, holes: HoleSlice<'_>) {
+        for h in holes.iter_bounds() {
             let _ = self.tape_push_leaf(h, RecTag::PREFIX, 0, 0, NONE_LINK);
         }
     }
@@ -2277,10 +2281,14 @@ impl<'a> Kernel<'a> {
 
         if let (Some((_hb, ref h_holes)), Some(inline_out)) = (&sp.host_opt, inline_out_opt) {
             self.tape.note_read(inline_out.max_read_to);
-            self.commit_partitioned_inline_out(inline_out, h_holes);
+            self.commit_partitioned_inline_out(inline_out, h_holes.as_slice());
         }
 
-        for &h in &sp.tail_holes {
+        let tail_slice = sp.tail_holes.as_slice();
+        let t_lo = tail_slice.partition_end_le(b_lo);
+        let t_hi = tail_slice.partition_start_lt(b_hi);
+        for slot in &tail_slice.spans()[t_lo..t_hi] {
+            let h = slot.bounds;
             if h.end <= sp.exit_at {
                 self.tape.push_leaf(h, RecTag::PREFIX, 0, 0, NONE_LINK);
             }
@@ -2293,20 +2301,21 @@ impl<'a> Kernel<'a> {
                 texts: Vec::new(),
                 attrs: Vec::new(),
             };
-            self.commit_partitioned_events(pre_sink, &[]);
+            self.commit_partitioned_events(pre_sink, HoleSlice::NONE);
         }
         for &(depth, p_bounds) in &sp.fold_prefixes {
             self.tape
                 .push_leaf(p_bounds, RecTag::PREFIX, 0, depth, NONE_LINK);
         }
-        self.commit_partitioned_events(local_claimed, &sp.claimed_holes);
+        self.commit_partitioned_events(local_claimed, sp.claimed_holes.as_slice());
 
         let emit_outer_exit = (sp.exit_at > sp.enter_at && sp.exit_at > b_lo && sp.exit_at <= b_hi)
             || (sp.exit_at == sp.enter_at && sp.exit_at >= b_lo && sp.exit_at < b_hi);
         if emit_outer_exit {
             self.tape.exit(outer_handle, sp.exit_at, local_state.rule);
         }
-        for &h in &sp.tail_holes {
+        for slot in &tail_slice.spans()[t_lo..t_hi] {
+            let h = slot.bounds;
             if h.end > sp.exit_at {
                 let s = h.start.max(sp.exit_at);
                 if s < h.end {
@@ -2319,21 +2328,15 @@ impl<'a> Kernel<'a> {
         self.tape.set_active_host(None);
     }
 
-    fn commit_partitioned_events(&mut self, mut sink: ClaimSink, holes: &[Bounds]) {
+    fn commit_partitioned_events(&mut self, mut sink: ClaimSink, holes: HoleSlice<'_>) {
         if !sink.texts.is_empty() || !sink.attrs.is_empty() {
             let _ = self.remap_state_side(ElemState::default(), None, &mut sink);
         }
         let b_lo = self.piece_bounds.start;
         let b_hi = self.piece_bounds.end;
         let doc_len = self.text.len_bytes();
-        let piece_holes: Vec<Bounds> = holes
-            .iter()
-            .filter_map(|h| {
-                let s = h.start.max(b_lo);
-                let e = h.end.min(b_hi);
-                (s < e).then(|| Bounds::new(s, e))
-            })
-            .collect();
+        let piece_holes = holes_in_piece(holes, b_lo, b_hi);
+        let piece_slice = piece_holes.as_slice();
         let mut local_stack: Vec<(usize, Option<OpenTapeHandle>)> = Vec::new();
         let mut hole_cursor = 0usize;
 
@@ -2343,7 +2346,7 @@ impl<'a> Kernel<'a> {
                     if start >= b_lo && start < b_hi {
                         emit_local_holes_before(
                             &mut self.tape,
-                            &piece_holes,
+                            piece_slice,
                             &mut hole_cursor,
                             start,
                         );
@@ -2358,12 +2361,7 @@ impl<'a> Kernel<'a> {
                     let emit_exit = (end > open_at && end > b_lo && end <= b_hi)
                         || (end == open_at && end >= b_lo && end < b_hi);
                     if emit_exit {
-                        emit_local_holes_before(
-                            &mut self.tape,
-                            &piece_holes,
-                            &mut hole_cursor,
-                            end,
-                        );
+                        emit_local_holes_before(&mut self.tape, piece_slice, &mut hole_cursor, end);
                         self.tape.exit(h_opt, end, rule);
                     }
                 }
@@ -2383,7 +2381,7 @@ impl<'a> Kernel<'a> {
                         {
                             let _ = push_local_leaf_around_holes(
                                 &mut self.tape,
-                                &piece_holes,
+                                piece_slice,
                                 &mut hole_cursor,
                                 bounds,
                                 (tag, flag, rule_or_depth, text_slot),
@@ -2398,7 +2396,7 @@ impl<'a> Kernel<'a> {
                         if text_slot != NONE_LINK && bounds.start < b_lo {
                             let _ = push_local_leaf_around_holes(
                                 &mut self.tape,
-                                &piece_holes,
+                                piece_slice,
                                 &mut hole_cursor,
                                 clamped,
                                 (RecTag::SPACE, 2, 0, NONE_LINK),
@@ -2412,7 +2410,7 @@ impl<'a> Kernel<'a> {
                             }
                             let _ = push_local_leaf_around_holes(
                                 &mut self.tape,
-                                &piece_holes,
+                                piece_slice,
                                 &mut hole_cursor,
                                 clamped,
                                 (tag, f, rule_or_depth, text_slot),
@@ -2423,12 +2421,13 @@ impl<'a> Kernel<'a> {
                 DraftEvent::Host(_) => {}
             }
         }
-        for &h in &piece_holes[hole_cursor..] {
-            self.tape.push_leaf(h, RecTag::PREFIX, 0, 0, NONE_LINK);
+        for slot in &piece_slice.spans()[hole_cursor..] {
+            self.tape
+                .push_leaf(slot.bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
         }
     }
 
-    fn commit_partitioned_inline_out(&mut self, inline_out: &InlineHostOut, holes: &[Bounds]) {
+    fn commit_partitioned_inline_out(&mut self, inline_out: &InlineHostOut, holes: HoleSlice<'_>) {
         let mut cloned_texts = inline_out.texts.clone();
         let mut cloned_attrs = inline_out.attrs.clone();
         let text_base = self.push_sink_texts(&mut cloned_texts);
@@ -2436,14 +2435,8 @@ impl<'a> Kernel<'a> {
         let b_lo = self.piece_bounds.start;
         let b_hi = self.piece_bounds.end;
         let doc_len = self.text.len_bytes();
-        let piece_holes: Vec<Bounds> = holes
-            .iter()
-            .filter_map(|h| {
-                let s = h.start.max(b_lo);
-                let e = h.end.min(b_hi);
-                (s < e).then(|| Bounds::new(s, e))
-            })
-            .collect();
+        let piece_holes = holes_in_piece(holes, b_lo, b_hi);
+        let piece_slice = piece_holes.as_slice();
         let mut open_stack: Vec<(usize, Option<OpenTapeHandle>)> = Vec::new();
         let mut open_delim_stack: Vec<Option<u32>> = Vec::new();
         let mut hole_cursor = 0usize;
@@ -2454,7 +2447,7 @@ impl<'a> Kernel<'a> {
                     if start >= b_lo && start < b_hi {
                         emit_local_holes_before(
                             &mut self.tape,
-                            &piece_holes,
+                            piece_slice,
                             &mut hole_cursor,
                             start,
                         );
@@ -2477,12 +2470,7 @@ impl<'a> Kernel<'a> {
                     let emit_exit = (end > open_at && end > b_lo && end <= b_hi)
                         || (end == open_at && end >= b_lo && end < b_hi);
                     if emit_exit {
-                        emit_local_holes_before(
-                            &mut self.tape,
-                            &piece_holes,
-                            &mut hole_cursor,
-                            end,
-                        );
+                        emit_local_holes_before(&mut self.tape, piece_slice, &mut hole_cursor, end);
                         self.tape.exit(h_opt, end, rule);
                     }
                 }
@@ -2502,7 +2490,7 @@ impl<'a> Kernel<'a> {
                         {
                             push_local_leaf_around_holes(
                                 &mut self.tape,
-                                &piece_holes,
+                                piece_slice,
                                 &mut hole_cursor,
                                 bounds,
                                 (tag, flag, rule_or_depth, text_base + text_slot),
@@ -2518,7 +2506,7 @@ impl<'a> Kernel<'a> {
                             if text_slot != NONE_LINK && bounds.start < b_lo {
                                 let _ = push_local_leaf_around_holes(
                                     &mut self.tape,
-                                    &piece_holes,
+                                    piece_slice,
                                     &mut hole_cursor,
                                     clamped,
                                     (RecTag::SPACE, 2, 0, NONE_LINK),
@@ -2538,7 +2526,7 @@ impl<'a> Kernel<'a> {
                                 }
                                 push_local_leaf_around_holes(
                                     &mut self.tape,
-                                    &piece_holes,
+                                    piece_slice,
                                     &mut hole_cursor,
                                     clamped,
                                     (tag, f, rule_or_depth, mapped_slot),
@@ -2564,15 +2552,17 @@ impl<'a> Kernel<'a> {
                 DraftEvent::Host(_) => {}
             }
         }
-        for &h in &piece_holes[hole_cursor..] {
-            self.tape.push_leaf(h, RecTag::PREFIX, 0, 0, NONE_LINK);
+        for slot in &piece_slice.spans()[hole_cursor..] {
+            self.tape
+                .push_leaf(slot.bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
         }
     }
 
-    fn commit_claimed_events(&mut self, mut sink: ClaimSink, line_holes: &[Bounds]) {
+    fn commit_claimed_events(&mut self, mut sink: ClaimSink, line_holes: HoleSlice<'_>) {
         if !sink.texts.is_empty() || !sink.attrs.is_empty() {
             let _ = self.remap_state_side(ElemState::default(), None, &mut sink);
         }
+        let spans = line_holes.spans();
         let mut local_stack: Vec<(usize, Option<OpenTapeHandle>)> = Vec::new();
         let mut hole_cursor = 0usize;
         for ev in sink.pre_events.into_iter().chain(sink.events) {
@@ -2607,15 +2597,15 @@ impl<'a> Kernel<'a> {
                         &mut hole_cursor,
                         host.bounds.start,
                     );
-                    let mut host_holes = Vec::new();
-                    while hole_cursor < line_holes.len()
-                        && line_holes[hole_cursor].start < host.bounds.end
+                    let mut host_holes = HoleList::new();
+                    while hole_cursor < spans.len()
+                        && spans[hole_cursor].bounds.start < host.bounds.end
                     {
-                        let h = line_holes[hole_cursor];
+                        let h = spans[hole_cursor].bounds;
                         let clamped =
                             Bounds::new(h.start.max(host.bounds.start), h.end.min(host.bounds.end));
                         if clamped.start < clamped.end {
-                            host_holes.push(clamped);
+                            host_holes.push_merged(clamped);
                         }
                         if h.end <= host.bounds.end {
                             hole_cursor += 1;
@@ -2627,32 +2617,37 @@ impl<'a> Kernel<'a> {
                 }
             }
         }
-        self.emit_hole_bounds(&line_holes[hole_cursor..]);
+        for slot in &spans[hole_cursor..] {
+            let _ = self.tape_push_leaf(slot.bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
+        }
         self.drain_defs_into_emitted(&mut sink.defs);
     }
 
     fn emit_holes_before_via_tape(
         &mut self,
-        holes: &[Bounds],
+        holes: HoleSlice<'_>,
         hole_cursor: &mut usize,
         limit: usize,
     ) {
-        while *hole_cursor < holes.len() && holes[*hole_cursor].end <= limit {
-            let _ = self.tape_push_leaf(holes[*hole_cursor], RecTag::PREFIX, 0, 0, NONE_LINK);
+        let spans = holes.spans();
+        while *hole_cursor < spans.len() && spans[*hole_cursor].bounds.end <= limit {
+            let _ =
+                self.tape_push_leaf(spans[*hole_cursor].bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
             *hole_cursor += 1;
         }
     }
 
     fn push_leaf_around_holes_via_tape(
         &mut self,
-        holes: &[Bounds],
+        holes: HoleSlice<'_>,
         hole_cursor: &mut usize,
         mut bounds: Bounds,
         (kind_rec, rec_bits, rule_or_depth, mut text_slot): (RecTag, u8, u16, u32),
     ) {
         self.emit_holes_before_via_tape(holes, hole_cursor, bounds.start);
-        while *hole_cursor < holes.len() && holes[*hole_cursor].start < bounds.end {
-            let h = holes[*hole_cursor];
+        let spans = holes.spans();
+        while *hole_cursor < spans.len() && spans[*hole_cursor].bounds.start < bounds.end {
+            let h = spans[*hole_cursor].bounds;
             if bounds.start < h.start {
                 let _ = self.tape_push_leaf(
                     Bounds::new(bounds.start, h.start),
@@ -2674,7 +2669,7 @@ impl<'a> Kernel<'a> {
         }
     }
 
-    fn commit_inline_out(&mut self, mut inline_out: InlineHostOut, holes: &[Bounds]) {
+    fn commit_inline_out(&mut self, mut inline_out: InlineHostOut, holes: HoleSlice<'_>) {
         let text_base = self.push_sink_texts(&mut inline_out.texts);
         let attr_base = self.push_sink_attrs(&mut inline_out.attrs);
         let mut open_stack: Vec<OpenTapeHandle> = Vec::new();
@@ -2734,8 +2729,9 @@ impl<'a> Kernel<'a> {
                 DraftEvent::Host(_) => {}
             }
         }
-        for &h in &holes[hole_cursor..] {
-            self.tape.push_leaf(h, RecTag::PREFIX, 0, 0, NONE_LINK);
+        for slot in &holes.spans()[hole_cursor..] {
+            self.tape
+                .push_leaf(slot.bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
         }
     }
 }
@@ -2753,7 +2749,7 @@ pub fn run_settled_prose_host(
         text,
         table,
         owner,
-        (*host_bounds, None, host_holes),
+        (*host_bounds, None, host_holes.as_slice()),
         defs,
         (ahead_opt, cuts_opt),
         &mut barren,
@@ -2772,7 +2768,11 @@ pub fn run_mid_host(
         text,
         table,
         owner,
-        (host.span.bounds, host.span.host_delim, &host.holes),
+        (
+            host.span.bounds,
+            host.span.host_delim,
+            host.holes.as_slice(),
+        ),
         defs,
         (ahead_opt, cuts_opt),
         &mut barren,
@@ -2850,58 +2850,48 @@ fn strip_line_break_end(store: &TextStore, bounds: Bounds) -> usize {
     end
 }
 
-fn push_merged_hole(holes: &mut Vec<Bounds>, next: Bounds) {
-    if next.start >= next.end {
-        return;
+fn holes_in_piece(holes: HoleSlice<'_>, b_lo: usize, b_hi: usize) -> HoleList {
+    let lo_idx = holes.partition_end_le(b_lo);
+    let hi_idx = holes.partition_start_lt(b_hi);
+    let mut out = HoleList::new();
+    if lo_idx >= hi_idx {
+        return out;
     }
-    if let Some(last) = holes.last_mut() {
-        if next.start <= last.end {
-            last.end = last.end.max(next.end);
-            return;
+    for slot in &holes.spans()[lo_idx..hi_idx] {
+        let s = slot.bounds.start.max(b_lo);
+        let e = slot.bounds.end.min(b_hi);
+        if s < e {
+            out.push_merged(Bounds::new(s, e));
         }
     }
-    holes.push(next);
-}
-
-fn split_holes_at(holes: &[Bounds], cut_at: usize) -> (Vec<Bounds>, Vec<Bounds>) {
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for &h in holes {
-        if h.end <= cut_at {
-            before.push(h);
-        } else if h.start >= cut_at {
-            after.push(h);
-        } else {
-            before.push(Bounds::new(h.start, cut_at));
-            after.push(Bounds::new(cut_at, h.end));
-        }
-    }
-    (before, after)
+    out
 }
 
 fn emit_local_holes_before(
     tape: &mut TapeBuilder,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     hole_cursor: &mut usize,
     limit: usize,
 ) {
-    while *hole_cursor < holes.len() && holes[*hole_cursor].end <= limit {
-        tape.push_leaf(holes[*hole_cursor], RecTag::PREFIX, 0, 0, NONE_LINK);
+    let spans = holes.spans();
+    while *hole_cursor < spans.len() && spans[*hole_cursor].bounds.end <= limit {
+        tape.push_leaf(spans[*hole_cursor].bounds, RecTag::PREFIX, 0, 0, NONE_LINK);
         *hole_cursor += 1;
     }
 }
 
 fn push_local_leaf_around_holes(
     tape: &mut TapeBuilder,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     hole_cursor: &mut usize,
     mut bounds: Bounds,
     (kind_rec, rec_bits, rule_or_depth, mut text_slot): (RecTag, u8, u16, u32),
 ) -> Option<u32> {
     emit_local_holes_before(tape, holes, hole_cursor, bounds.start);
+    let spans = holes.spans();
     let mut first_idx = None;
-    while *hole_cursor < holes.len() && holes[*hole_cursor].start < bounds.end {
-        let h = holes[*hole_cursor];
+    while *hole_cursor < spans.len() && spans[*hole_cursor].bounds.start < bounds.end {
+        let h = spans[*hole_cursor].bounds;
         if bounds.start < h.start {
             let sub = tape.push_leaf(
                 Bounds::new(bounds.start, h.start),

@@ -24,7 +24,7 @@ use crate::contract::{
     DefKey, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId, TapeAux, NONE_LINK,
 };
 use crate::sum::SumTree;
-use crate::text::{RopeCursor, TextStore};
+use crate::text::{HoleSlice, RopeCursor, TextStore};
 use crate::util::classes::{classes, PUNCTUATION};
 use crate::util::constant::RESOURCE_DESTINATION_BALANCE_MAX;
 use std::collections::BTreeMap;
@@ -160,16 +160,16 @@ pub const fn is_atext_byte(byte: u8) -> bool {
 /// [`RopeCursor`]) for single-host execution and baseline tests.
 pub struct StoreAhead<'a> {
     store: &'a TextStore,
-    holes: &'a [Bounds],
+    holes: HoleSlice<'a>,
     bra_bounds: BTreeMap<(OwnerId, u32), Bounds>,
 }
 
 impl<'a> StoreAhead<'a> {
     pub fn new(store: &'a TextStore) -> Self {
-        Self::with_holes(store, &[])
+        Self::with_holes(store, HoleSlice::NONE)
     }
 
-    pub fn with_holes(store: &'a TextStore, holes: &'a [Bounds]) -> Self {
+    pub fn with_holes(store: &'a TextStore, holes: HoleSlice<'a>) -> Self {
         Self {
             store,
             holes,
@@ -411,7 +411,7 @@ impl SpanOps for StoreAhead<'_> {
 /// `autolink_literal::address`, returning `(matched, read_to)`.
 pub fn scan_colon_email_in_store(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     after_colon: usize,
     limit: usize,
 ) -> (bool, usize) {
@@ -457,7 +457,7 @@ pub fn scan_colon_email_in_store(
 /// `short = false`) URL extent across `store` without copying the enclosing paragraph.
 pub fn scan_url_extent_in_store(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     from: usize,
     stop_on_ket: bool,
     host_end: usize,
@@ -609,7 +609,7 @@ fn url_host_char_width(cur: &RopeCursor<'_>) -> usize {
     }
 }
 
-fn peel_url_trail(store: &TextStore, holes: &[Bounds], start: usize, mut end: usize) -> usize {
+fn peel_url_trail(store: &TextStore, holes: HoleSlice<'_>, start: usize, mut end: usize) -> usize {
     if end <= start {
         return start;
     }
@@ -743,7 +743,7 @@ struct InlineCtx<'a> {
     piece_owner: OwnerId,
     host: Bounds,
     host_delim: Option<u8>,
-    holes: &'a [Bounds],
+    holes: HoleSlice<'a>,
     defs: DefLookup<'a>,
     barren: &'a mut BarrenCache,
 }
@@ -793,7 +793,7 @@ pub fn run_inline_host(
     text: &TextStore,
     table: &PhaseTable,
     piece_owner: OwnerId,
-    (host, host_delim, holes): (Bounds, Option<u8>, &[Bounds]),
+    (host, host_delim, holes): (Bounds, Option<u8>, HoleSlice<'_>),
     defs: DefLookup<'_>,
     ahead_opt: Option<SpanAhead<'_>>,
     barren: &mut BarrenCache,
@@ -832,7 +832,7 @@ pub fn run_inline_host_with_cuts(
     text: &TextStore,
     table: &PhaseTable,
     piece_owner: OwnerId,
-    (host, host_delim, holes): (Bounds, Option<u8>, &[Bounds]),
+    (host, host_delim, holes): (Bounds, Option<u8>, HoleSlice<'_>),
     defs: DefLookup<'_>,
     (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
     barren: &mut BarrenCache,
@@ -1016,7 +1016,7 @@ pub fn build_host_slice_ahead<'a>(
             piece_owner: OwnerId(1),
             host,
             host_delim: None,
-            holes: &[],
+            holes: HoleSlice::NONE,
             defs,
             barren: &mut barren,
         };
@@ -1030,7 +1030,7 @@ pub fn build_host_slice_ahead<'a>(
         piece_owner: OwnerId(1),
         host,
         host_delim: None,
-        holes: &[],
+        holes: HoleSlice::NONE,
         defs,
         barren: &mut done_barren,
     };
@@ -1051,7 +1051,7 @@ pub fn inline_crosses_cut(
     text: &TextStore,
     table: &PhaseTable,
     host: Bounds,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     cut: usize,
 ) -> bool {
     if cut <= host.start || cut >= host.end {
@@ -1140,7 +1140,7 @@ fn clamp_before_eol(cur: &RopeCursor<'_>, aim_end: usize, next_hole_start: usize
 
 fn update_plain_dollars(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     bounds: Bounds,
     plain_dollars: &mut usize,
 ) {
@@ -1203,7 +1203,7 @@ fn lex_inline_pass_core(
     let stop_mask = ctx.table.inline_stop_mask();
     let bra_ctx_mask = ctx.table.bra_ctx_dep_mask();
     let mut cur = ctx.text.cursor_in_with_holes(ctx.host, ctx.holes);
-    let mut hole_idx = ctx.holes.partition_point(|h| h.end <= ctx.host.start);
+    let mut hole_idx = ctx.holes.partition_end_le(ctx.host.start);
 
     let cuts_buf = [ctx.host.start, ctx.host.end];
     let piece_count = slice_opt
@@ -3104,7 +3104,7 @@ fn is_decoded_inline_rule(table: &PhaseTable, rule: RuleId) -> bool {
 fn compute_piece_decoded_email_stats(
     store: &TextStore,
     table: &PhaseTable,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     events: &[DraftEvent],
     texts: &[Box<str>],
     attrs: &[Attributes],
@@ -3397,7 +3397,7 @@ fn remap_sink_slots(
 
 fn plain_range_has_word_space(
     store: &TextStore,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     bounds: Bounds,
     prev_slash_at_start: bool,
 ) -> bool {
@@ -3442,7 +3442,7 @@ fn reset_top_scope_floor(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
 fn resolve_post_text(
     store: &TextStore,
     table: &PhaseTable,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     events: &mut Vec<DraftEvent>,
     out_texts: &mut Vec<Box<str>>,
     attrs: &[Attributes],
@@ -3591,7 +3591,7 @@ fn resolve_post_text(
 fn collect_post_text_run(
     store: &TextStore,
     table: &PhaseTable,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     events: &[DraftEvent],
     aux: &TapeAux,
     start_idx: usize,
@@ -3698,7 +3698,7 @@ fn collect_post_text_run(
 
 #[allow(clippy::cast_possible_truncation)]
 fn splice_post_text_hits(
-    (store, holes): (&TextStore, &[Bounds]),
+    (store, holes): (&TextStore, HoleSlice<'_>),
     events: &[DraftEvent],
     out_texts: &mut Vec<Box<str>>,
     pieces: &[PostTextPiece],

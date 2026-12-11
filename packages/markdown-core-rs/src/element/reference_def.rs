@@ -95,15 +95,16 @@ fn bound_until_blank_line(
     store: &TextStore,
     start: usize,
     limit: usize,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
 ) -> usize {
     let mut pos = start;
     while pos < limit {
         let next_eol = store.next_line_end(pos).min(limit);
         let content_start = {
-            let idx = holes.partition_point(|h| h.end <= pos);
+            let idx = holes.partition_end_le(pos);
             let mut p = pos;
-            for h in &holes[idx..] {
+            for slot in &holes.spans()[idx..] {
+                let h = slot.bounds;
                 if h.start <= p && p < h.end {
                     p = h.end.min(next_eol);
                 } else {
@@ -126,7 +127,7 @@ fn bound_until_blank_line(
 fn scan_reference_def(
     store: &TextStore,
     bounds: Bounds,
-    holes: &[Bounds],
+    holes: crate::text::HoleSlice<'_>,
     allow_attrs: bool,
 ) -> Result<ParsedRefDef, Miss> {
     let limit = bounds.end;

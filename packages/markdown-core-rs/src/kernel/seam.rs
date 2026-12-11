@@ -1594,7 +1594,7 @@ impl View<SeamStats> for SeamBytes {
 /// exercised through the exact associative monoids before Stage 4 `TileTree` cutover.
 pub struct SliceAhead<'a> {
     store: &'a TextStore,
-    holes: &'a [Bounds],
+    holes: crate::text::HoleSlice<'a>,
     base: usize,
     tree: SumTree<SeamPiece>,
     wide_ticks: WideTickIndex,
@@ -1604,13 +1604,17 @@ pub struct SliceAhead<'a> {
 impl<'a> SliceAhead<'a> {
     /// Builds [`SliceAhead`] over hole-free `store` partitioned by monotonic UTF-8 boundaries `cuts`.
     pub fn from_cuts(store: &'a TextStore, cuts: &[usize]) -> Self {
-        Self::from_cuts_with_holes(store, cuts, &[])
+        Self::from_cuts_with_holes(store, cuts, crate::text::HoleSlice::NONE)
     }
 
     /// Builds [`SliceAhead`] over `store` partitioned by monotonic UTF-8 boundaries `cuts`
     /// (`cuts.len() >= 2`, `cuts[0] <= ... <= cuts[cuts.len() - 1]`) while skipping `holes`
     /// zero-copy via [`RopeCursor`].
-    pub fn from_cuts_with_holes(store: &'a TextStore, cuts: &[usize], holes: &'a [Bounds]) -> Self {
+    pub fn from_cuts_with_holes(
+        store: &'a TextStore,
+        cuts: &[usize],
+        holes: crate::text::HoleSlice<'a>,
+    ) -> Self {
         let base = cuts.first().copied().unwrap_or(0);
         let mut wide_ticks = WideTickIndex::default();
         let mut items: Vec<Arc<SeamPiece>> = Vec::with_capacity(cuts.len().saturating_sub(1));

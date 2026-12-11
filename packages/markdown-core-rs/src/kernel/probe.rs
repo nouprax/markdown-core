@@ -9,7 +9,7 @@ use crate::contract::{
 };
 pub use crate::contract::{ElemState, Miss, OwnerId};
 use crate::sum::SumTree;
-use crate::text::{RopeCursor, TextStore};
+use crate::text::{HoleSlice, RopeCursor, TextStore};
 use crate::util::parts::{skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos};
 
 pub(crate) fn unescape_host_delim(text: &str, host_delim: Option<u8>) -> String {
@@ -813,9 +813,9 @@ pub struct BlockProbe<'a, 'b> {
     pub uncontinued_container: Option<ElemState>,
     pub containers: &'b [ElemState],
     pub lazy_containers: &'b [ElemState],
-    pub holes: &'b [Bounds],
+    pub holes: HoleSlice<'b>,
     pub prose_lines: &'b [Bounds],
-    pub prose_holes: &'b [Bounds],
+    pub prose_holes: HoleSlice<'b>,
     pub sink: &'b mut ClaimSink,
 }
 
@@ -886,9 +886,9 @@ impl BlockProbe<'_, '_> {
                 uncontinued_container: None,
                 containers: stack,
                 lazy_containers: stack,
-                holes: &[],
+                holes: HoleSlice::NONE,
                 prose_lines: &[],
-                prose_holes: &[],
+                prose_holes: HoleSlice::NONE,
                 sink: &mut scratch,
             };
             match cont_fn(&mut child_probe, frame_state) {
@@ -953,9 +953,9 @@ impl BlockProbe<'_, '_> {
                         uncontinued_container: None,
                         containers: self.lazy_containers,
                         lazy_containers: self.lazy_containers,
-                        holes: &[],
+                        holes: HoleSlice::NONE,
                         prose_lines: &[],
-                        prose_holes: &[],
+                        prose_holes: HoleSlice::NONE,
                         sink: &mut scratch,
                     };
                     if matches!((hooks.open)(&mut child_probe), ProbeOutcome::Claim { .. }) {
@@ -1058,9 +1058,9 @@ impl BlockProbe<'_, '_> {
                 uncontinued_container: None,
                 containers: self.containers,
                 lazy_containers: self.lazy_containers,
-                holes: &[],
+                holes: HoleSlice::NONE,
                 prose_lines: &[],
-                prose_holes: &[],
+                prose_holes: HoleSlice::NONE,
                 sink: &mut scratch,
             };
             if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
@@ -1125,7 +1125,7 @@ impl BlockProbe<'_, '_> {
                     lazy_containers: self.lazy_containers,
                     holes: self.prose_holes,
                     prose_lines: &[],
-                    prose_holes: &[],
+                    prose_holes: HoleSlice::NONE,
                     sink: &mut scratch,
                 };
                 if let ProbeOutcome::Claim { next_pos, .. } = (hooks.open)(&mut child_probe) {
@@ -1217,9 +1217,10 @@ impl BlockProbe<'_, '_> {
         let last_idx = active_lines.len().checked_sub(1)?;
         let last_line = active_lines[last_idx];
         let last_no_eol = strip_line_end(self.store, last_line);
-        let skip_holes = |mut pos: usize, limit: usize, holes: &[Bounds]| -> usize {
-            let idx = holes.partition_point(|h| h.end <= pos);
-            for h in &holes[idx..] {
+        let skip_holes = |mut pos: usize, limit: usize, holes: HoleSlice<'_>| -> usize {
+            let idx = holes.partition_end_le(pos);
+            for slot in &holes.spans()[idx..] {
+                let h = slot.bounds;
                 if h.start <= pos && pos < h.end {
                     pos = h.end.min(limit);
                 } else {
@@ -1361,7 +1362,7 @@ pub enum ContOutcome {
 /// Callback invoked when a prose fallback block closes to peel any trailing sidecar
 /// (e.g. `#id#` block identifier at the end of a paragraph).
 pub type PeelProseTailFn =
-    fn(&TextStore, &[Bounds], &[Bounds], usize, &mut ClaimSink) -> Option<usize>;
+    fn(&TextStore, &[Bounds], HoleSlice<'_>, usize, &mut ClaimSink) -> Option<usize>;
 
 /// Block-phase callback hooks and declarative properties on an [`ElementSpec`].
 #[allow(clippy::struct_excessive_bools)]
@@ -1793,7 +1794,7 @@ pub struct SettledBra {
 pub type PeelLineTailFn = fn(&TextStore, usize, usize, &mut ClaimSink) -> Option<(usize, Bounds)>;
 
 /// Post-Stage-A nested bracket state reconciliation hook.
-pub type SettleBracketsFn = fn(&TextStore, &[Bounds], &[BraItemInfo], &mut [SettledBra]);
+pub type SettleBracketsFn = fn(&TextStore, HoleSlice<'_>, &[BraItemInfo], &mut [SettledBra]);
 
 pub const fn accepts_inline_attrs(_: ElemState) -> bool {
     true
@@ -2069,7 +2070,7 @@ pub struct BlockSeqOut {
 pub struct BlockGroupEnv<'a> {
     pub store: &'a TextStore,
     pub table: &'a super::table::PhaseTable,
-    pub holes: &'a [Bounds],
+    pub holes: HoleSlice<'a>,
     pub doc_len: usize,
     pub seq_limit: usize,
 }
@@ -2133,14 +2134,15 @@ pub type CoalesceInlineFn = fn(
     &mut Vec<Node>,
     &mut Option<RuleId>,
     &mut Option<TextDraft>,
-    &[Bounds],
+    HoleSlice<'_>,
 ) -> Option<Node>;
 
-pub fn leaf_span_around_holes(start: usize, end: usize, holes: &[Bounds]) -> Bounds {
+pub fn leaf_span_around_holes(start: usize, end: usize, holes: HoleSlice<'_>) -> Bounds {
     let end = end.max(start);
     let mut from = start;
-    let first = holes.partition_point(|hole| hole.end <= from);
-    for hole in &holes[first..] {
+    let first = holes.partition_end_le(from);
+    for slot in &holes.spans()[first..] {
+        let hole = slot.bounds;
         if hole.start > from {
             break;
         }
@@ -2159,7 +2161,7 @@ pub struct LowerView<'a> {
     pub content_bounds: Bounds,
     pub aux: &'a TapeAux,
     pub leaves: &'a [WalkLeaf],
-    pub holes: &'a [Bounds],
+    pub holes: HoleSlice<'a>,
     pub doc_len: usize,
     pub features: u64,
     pub host_delim: Option<u8>,
@@ -2231,7 +2233,7 @@ impl<'a> LowerView<'a> {
             }
         }
         if ended_on_eol {
-            let hole_idx = self.holes.partition_point(|h| h.end <= end);
+            let hole_idx = self.holes.partition_end_le(end);
             if let Some(h) = self.holes.get(hole_idx) {
                 if h.start <= end && h.end > end {
                     return h.end;
@@ -2414,7 +2416,7 @@ impl<'a> LowerView<'a> {
 fn slice_without_lead_line_ws(
     store: &TextStore,
     bounds: Bounds,
-    holes: &[Bounds],
+    holes: HoleSlice<'_>,
     as_code_space: bool,
     after_break: &mut bool,
     prev_cr_end: &mut Option<usize>,
@@ -2424,7 +2426,7 @@ fn slice_without_lead_line_ws(
     }
     let mut out = String::with_capacity(bounds.end - bounds.start);
     let mut pos = bounds.start;
-    let mut hole_idx = holes.partition_point(|h| h.end <= pos);
+    let mut hole_idx = holes.partition_end_le(pos);
 
     while pos < bounds.end {
         while let Some(h) = holes.get(hole_idx) {

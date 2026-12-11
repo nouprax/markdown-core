@@ -593,6 +593,8 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "@a [@k][\n\n[@k]: /u",
         "[^k][]\n\n[^k]: note\n[^k]: /u\n",
         "[^k][\n\n[^k]: /u\n",
+        "> `a\n> b` [c\n> d](u)",
+        "> - `a\n>   b` *c\n>   d*",
     ];
 
     for &md in cases {
@@ -1312,6 +1314,42 @@ fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
         );
 
         let cuts = char_cuts_of(doc);
+        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+    }
+}
+
+#[test]
+fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
+    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
+
+    // Adversarial container-prefix hole shapes (`O(H)` lines in a single `Paragraph` host):
+    // 1. 4,000 quoted lines with inline code spans, links, and emphasis (`4,000` holes, `12,000` inline nodes).
+    // 2. 1,000 nested quote+list lines where code spans straddle 2-container continuation holes.
+    let doc_quoted = "> `x` [a](u) *e*\n".repeat(4_000);
+    let doc_nested = "> - `x\n>   z` [k\n>   m](u)\n".repeat(1_000);
+
+    for (case_name, doc, step) in [
+        ("quoted-multiline-4k", doc_quoted.as_str(), 127usize),
+        ("nested-hole-straddle-1k", doc_nested.as_str(), 97usize),
+    ] {
+        let session = Session::open(doc, core_profile.clone()).expect("core session");
+        let snap = session.snapshot();
+        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
+
+        let unsplit = parse_with_kernel(doc, &table);
+        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        assert_eq!(
+            unsplit_dump, session_dump,
+            "{case_name}: unsplit AST vs Session::open"
+        );
+        assert_eq!(
+            kernel_delims(&unsplit),
+            session_delims(&snap),
+            "{case_name}: unsplit delimiter tokens vs Session::open"
+        );
+
+        let cuts = step_cuts_of(doc, step);
         assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
     }
 }
