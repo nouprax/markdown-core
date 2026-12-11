@@ -585,6 +585,14 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         "[a  \n](u)",
         "![a  \n](u)",
         "^[a  \n]",
+        "[@k][\n\n[@k]: /u",
+        "[@k][  ]\n\n[@k]: /u",
+        "[@k][undef]\n\n[@k]: /u",
+        "![@k][\n\n[@k]: /u",
+        "![@k][undef]\n\n[@k]: /u",
+        "@a [@k][\n\n[@k]: /u",
+        "[^k][]\n\n[^k]: note\n[^k]: /u\n",
+        "[^k][\n\n[^k]: /u\n",
     ];
 
     for &md in cases {

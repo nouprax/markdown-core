@@ -1099,27 +1099,6 @@ pub fn extract_label_dimensions(
     ))
 }
 
-/// Unescapes `\<delim>` to `<delim>` inside an inline host enclosed by a block
-/// delimiter byte `host_delim` (such as `Some(b'|')`).
-pub fn unescape_host_delim(text: &str, host_delim: Option<u8>) -> String {
-    let Some(delim) = host_delim else {
-        return text.to_string();
-    };
-    let delim_ch = char::from(delim);
-    let mut needle = [0u8; 2];
-    needle[0] = b'\\';
-    needle[1] = delim;
-    let Ok(pat) = core::str::from_utf8(&needle) else {
-        return text.to_string();
-    };
-    if text.contains(pat) {
-        let mut rep = [0u8; 4];
-        text.replace(pat, delim_ch.encode_utf8(&mut rep))
-    } else {
-        text.to_string()
-    }
-}
-
 const fn is_email_atext(byte: u8) -> bool {
     matches!(
         byte,

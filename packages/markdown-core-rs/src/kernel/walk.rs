@@ -5,9 +5,9 @@
 //! on AST or document depth (`check-rust-recursion.mjs`).
 
 use super::probe::{
-    attach_attrs_to_node, leaf_span_around_holes, BlockGroupEnv, BlockSeqOut, BlockSeqState,
-    BlockSidecar, BuiltChild, DefLookup, ElemRole, ElemState, InlineNodeAction, LowerView,
-    SpanAhead, TextDraft, WalkLeaf, EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
+    attach_attrs_to_node, leaf_span_around_holes, unescape_host_delim, BlockGroupEnv, BlockSeqOut,
+    BlockSeqState, BlockSidecar, BuiltChild, DefLookup, ElemRole, ElemState, InlineNodeAction,
+    LowerView, SpanAhead, TextDraft, WalkLeaf, EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
 };
 use super::run::{
     run_mid_host, run_settled_prose_host, BlockExitState, Kernel, KernelPieceOut, MidHost,
@@ -22,7 +22,7 @@ use crate::contract::{
 };
 use crate::sum::TreeStats;
 use crate::text::TextStore;
-use crate::util::parts::{strip_line_end, unescape_host_delim};
+use crate::util::parts::strip_line_end;
 use std::collections::BTreeMap;
 
 /// Delimiter / syntax marker token projected from the tape.

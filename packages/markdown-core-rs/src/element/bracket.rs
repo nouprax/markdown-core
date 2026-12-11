@@ -1138,22 +1138,19 @@ fn pair_label_end(
                                 }
                             }
                         }
-                    } else if let Some((ref_norm, outer_b, inner_b)) =
-                        parse_full_or_collapsed_ref_cur(
-                            &base_cur,
-                            close_end,
-                            host_end,
-                            &format!("^{id}"),
-                        )
+                    } else if let Ok((outer_b, inner_b)) =
+                        scan_link_label_cur(&base_cur, close_end, host_end, true)
                     {
                         max_read = max_read.max(outer_b.end);
+                        let raw_ref = base_cur.slice_str(inner_b);
+                        let ref_norm = normalize_multiline_label(&raw_ref);
                         if check.defs.has_link_ref(&ref_norm) {
                             return emit_ref_verdict(
                                 check,
                                 RuleId::LINK_START,
                                 1,
                                 outer_b,
-                                inner_b,
+                                Some(inner_b),
                                 max_read,
                                 ref_norm,
                             );
@@ -1184,11 +1181,23 @@ fn pair_label_end(
         norm_id = norm_id.map(|id| format!("^{id}"));
     }
 
-    // 4. Inline resource `(dest "title")` or Full `[label]` / Collapsed `[]` reference
+    // 4. Inline resource `(dest "title")` or Full `[label]` / Collapsed `[]` / Shortcut `[label]`
+    //    reference order (`full -> collapsed -> shortcut` when `]` is followed by `[`).
     let mut tail_allowed = !matches!(next_byte, Some(b'(' | b'['));
     let mut has_ref_tail_label = false;
     let mut unresolved_ref_end = close_end;
+    let own_defined = !inactive
+        && norm_id
+            .as_deref()
+            .is_some_and(|own_id| check.defs.has_link_ref(own_id));
     if !inactive {
+        if !own_defined {
+            if let Some(ref own_id) = norm_id {
+                if probed_unresolved.is_none() {
+                    probed_unresolved = Some(DefKey::LinkRef(own_id.clone()));
+                }
+            }
+        }
         if next_byte == Some(b'(') {
             if resource_failed {
                 tail_allowed = false;
@@ -1232,7 +1241,7 @@ fn pair_label_end(
                 has_ref_tail_label = true;
                 tail_allowed = false;
                 if let Some(ref own_id) = norm_id {
-                    if check.defs.has_link_ref(own_id) {
+                    if own_defined {
                         if let Some(ref missed_def) = probed_unresolved {
                             check.sink.push_unresolved_def(
                                 missed_def.clone(),
@@ -1279,35 +1288,60 @@ fn pair_label_end(
                         }
                         probed_unresolved = Some(DefKey::LinkRef(ref_norm));
                         unresolved_ref_end = outer.end;
+                        if own_defined {
+                            return PairVerdict::Unresolved {
+                                probed_def: probed_unresolved.map(|def| {
+                                    (def, Bounds::new(open_bounds.start, unresolved_ref_end))
+                                }),
+                                literal_marks: suffix_literal_marks,
+                                read_to: max_read,
+                            };
+                        }
                     }
-                    Err(Miss::Exhausted { read_to }) => {
-                        max_read = max_read.max(read_to.min(host_end));
+                    Err(miss) => {
+                        match miss {
+                            Miss::Exhausted { read_to } => {
+                                max_read = max_read.max(read_to.min(host_end));
+                                if !own_defined {
+                                    suffix_unclosed = Some((0, Vec::new()));
+                                }
+                            }
+                            Miss::Refused { at } => {
+                                max_read = max_read.max((at + 1).min(host_end));
+                            }
+                        }
                         tail_allowed = false;
-                        suffix_unclosed = Some((0, Vec::new()));
-                    }
-                    Err(Miss::Refused { at }) => {
-                        max_read = max_read.max((at + 1).min(host_end));
-                        tail_allowed = false;
+                        if own_defined {
+                            if let Some(missed_def) = probed_unresolved {
+                                check.sink.push_unresolved_def(
+                                    missed_def,
+                                    Bounds::new(open_bounds.start, unresolved_ref_end),
+                                );
+                            }
+                            let ref_slot = check.sink.push_text(norm_id.unwrap_or_default());
+                            return PairVerdict::Paired {
+                                state: ElemState {
+                                    rule: effective_rule,
+                                    flag: 1,
+                                    word_a: 0,
+                                    word_b: 0,
+                                    aux: ref_slot,
+                                },
+                                open_take: effective_open_take,
+                                close_take: 1,
+                                suffix_end: None,
+                                read_to: max_read,
+                                forms_link: effective_rule == RuleId::LINK_START,
+                                lone_close: false,
+                            };
+                        }
                     }
                 }
             }
         }
     }
 
-    let shortcut_defined = if inactive || has_ref_tail_label {
-        false
-    } else if let Some(ref own_id) = norm_id {
-        if check.defs.has_link_ref(own_id) {
-            true
-        } else {
-            if probed_unresolved.is_none() {
-                probed_unresolved = Some(DefKey::LinkRef(own_id.clone()));
-            }
-            false
-        }
-    } else {
-        false
-    };
+    let shortcut_defined = own_defined && !has_ref_tail_label;
 
     // 5. Pandoc citation tail (`@author [p. 4]`) & citation group (`[@a; @b]` or `![@a]`)
     if check.has_feature(Feature::Citations)
@@ -1490,23 +1524,6 @@ fn normalize_multiline_label(raw: &str) -> String {
         }
     }
     normalize_label(&cleaned)
-}
-
-fn parse_full_or_collapsed_ref_cur(
-    base_cur: &RopeCursor<'_>,
-    start: usize,
-    limit: usize,
-    default_id: &str,
-) -> Option<(String, Bounds, Option<Bounds>)> {
-    let mut rcur = base_cur.with_bounds(Bounds::new(start, limit));
-    if rcur.peek() == Some(b'[') && rcur.peek_rel(1) == Some(b']') {
-        rcur.step(2);
-        return Some((default_id.to_string(), Bounds::new(start, rcur.pos()), None));
-    }
-    let (outer, inner) = scan_link_label_cur(base_cur, start, limit, true).ok()?;
-    let raw = base_cur.slice_str(inner);
-    let norm = normalize_multiline_label(&raw);
-    Some((norm, outer, Some(inner)))
 }
 
 fn emit_resource_verdict(

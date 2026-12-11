@@ -10,9 +10,26 @@ use crate::contract::{
 pub use crate::contract::{ElemState, Miss, OwnerId};
 use crate::sum::SumTree;
 use crate::text::{RopeCursor, TextStore};
-use crate::util::parts::{
-    skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, unescape_host_delim, LinePos,
-};
+use crate::util::parts::{skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos};
+
+pub(crate) fn unescape_host_delim(text: &str, host_delim: Option<u8>) -> String {
+    let Some(delim) = host_delim else {
+        return text.to_string();
+    };
+    let delim_ch = char::from(delim);
+    let mut needle = [0u8; 2];
+    needle[0] = b'\\';
+    needle[1] = delim;
+    let Ok(pat) = core::str::from_utf8(&needle) else {
+        return text.to_string();
+    };
+    if text.contains(pat) {
+        let mut rep = [0u8; 4];
+        text.replace(pat, delim_ch.encode_utf8(&mut rep))
+    } else {
+        text.to_string()
+    }
+}
 
 /// Flag bit on `RecTag::EXIT` indicating an inherited frame closed at `prev_end < piece_bounds.start`.
 pub const EXIT_BEFORE_PIECE: u8 = 2;
