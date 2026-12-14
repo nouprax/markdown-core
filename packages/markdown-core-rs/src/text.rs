@@ -144,42 +144,51 @@ fn starts_ignore_case(slice: &[u8], pat: &[u8]) -> bool {
     slice.len() >= pat.len() && slice[..pat.len()].eq_ignore_ascii_case(pat)
 }
 
-fn scan_closer_bits(slice: &[u8]) -> u16 {
+#[inline]
+fn closer_bit_at(rest: &[u8]) -> u16 {
+    match rest[0] {
+        b'`' if rest.starts_with(b"```") => CloserMask::FENCE_BACKTICK,
+        b'~' if rest.starts_with(b"~~~") => CloserMask::FENCE_TILDE,
+        b':' if rest.starts_with(b":::") => CloserMask::FENCE_COLON,
+        b'$' if rest.starts_with(b"$$") => CloserMask::FORMULA_CLOSE,
+        b'\\' if rest.starts_with(b"\\]") => CloserMask::FORMULA_CLOSE,
+        b'-' => {
+            let mut bits = 0u16;
+            if rest.starts_with(b"---") {
+                bits |= CloserMask::FRONT_RULE;
+            }
+            if rest.starts_with(b"-->") {
+                bits |= CloserMask::HTML_COMMENT_END;
+            }
+            bits
+        }
+        b'.' if rest.starts_with(b"...") => CloserMask::FRONT_RULE,
+        b'%' if rest.starts_with(b"%%") => CloserMask::COMMENT_PERCENT,
+        b'?' if rest.starts_with(b"?>") => CloserMask::HTML_PI_END,
+        b']' if rest.starts_with(b"]]>") => CloserMask::HTML_CDATA_END,
+        b'>' => CloserMask::HTML_DECL_END,
+        b'<' if rest.len() >= 5 && rest[1] == b'/' => {
+            let name = &rest[2..];
+            if starts_ignore_case(name, b"pre")
+                || starts_ignore_case(name, b"style")
+                || starts_ignore_case(name, b"script")
+                || starts_ignore_case(name, b"textarea")
+            {
+                CloserMask::HTML_RAW_TAG_END
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn scan_closer_bits_until(slice: &[u8], limit: usize) -> u16 {
+    let stop = limit.min(slice.len());
     let mut bits = 0u16;
     let mut idx = 0usize;
-    while idx < slice.len() {
-        let rest = &slice[idx..];
-        match rest[0] {
-            b'`' if rest.starts_with(b"```") => bits |= CloserMask::FENCE_BACKTICK,
-            b'~' if rest.starts_with(b"~~~") => bits |= CloserMask::FENCE_TILDE,
-            b':' if rest.starts_with(b":::") => bits |= CloserMask::FENCE_COLON,
-            b'$' if rest.starts_with(b"$$") => bits |= CloserMask::FORMULA_CLOSE,
-            b'\\' if rest.starts_with(b"\\]") => bits |= CloserMask::FORMULA_CLOSE,
-            b'-' => {
-                if rest.starts_with(b"---") {
-                    bits |= CloserMask::FRONT_RULE;
-                }
-                if rest.starts_with(b"-->") {
-                    bits |= CloserMask::HTML_COMMENT_END;
-                }
-            }
-            b'.' if rest.starts_with(b"...") => bits |= CloserMask::FRONT_RULE,
-            b'%' if rest.starts_with(b"%%") => bits |= CloserMask::COMMENT_PERCENT,
-            b'?' if rest.starts_with(b"?>") => bits |= CloserMask::HTML_PI_END,
-            b']' if rest.starts_with(b"]]>") => bits |= CloserMask::HTML_CDATA_END,
-            b'>' => bits |= CloserMask::HTML_DECL_END,
-            b'<' if rest.len() >= 5 && rest[1] == b'/' => {
-                let name = &rest[2..];
-                if starts_ignore_case(name, b"pre")
-                    || starts_ignore_case(name, b"style")
-                    || starts_ignore_case(name, b"script")
-                    || starts_ignore_case(name, b"textarea")
-                {
-                    bits |= CloserMask::HTML_RAW_TAG_END;
-                }
-            }
-            _ => {}
-        }
+    while idx < stop {
+        bits |= closer_bit_at(&slice[idx..]);
         idx += 1;
     }
     bits
@@ -190,7 +199,6 @@ fn scan_closer_bits(slice: &[u8]) -> u16 {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CloserStats {
-    pub len: usize,
     pub head_len: u8,
     pub head_bytes: [u8; 9],
     pub tail_len: u8,
@@ -207,7 +215,6 @@ pub struct CloserStats {
 impl Default for CloserStats {
     fn default() -> Self {
         Self {
-            len: 0,
             head_len: 0,
             head_bytes: [0; 9],
             tail_len: 0,
@@ -237,9 +244,9 @@ impl CloserStats {
         let mut tail_bytes = [0u8; 9];
         tail_bytes[..take_tail].copy_from_slice(&slice[slice.len() - take_tail..]);
 
-        let bits = scan_closer_bits(slice);
         let starts_lf = slice[0] == b'\n';
         let ends_cr = slice[slice.len() - 1] == b'\r';
+        let mut bits = 0u16;
         let mut has_break = false;
         let mut head_blank = true;
         let mut cur_blank = true;
@@ -263,6 +270,7 @@ impl CloserStats {
             } else {
                 if b != b' ' && b != b'\t' {
                     cur_blank = false;
+                    bits |= closer_bit_at(&slice[idx..]);
                 }
                 idx += 1;
             }
@@ -272,7 +280,6 @@ impl CloserStats {
             head_blank = cur_blank;
         }
         Self {
-            len: slice.len(),
             head_len: take_head as u8,
             head_bytes,
             tail_len: take_tail as u8,
@@ -290,10 +297,10 @@ impl CloserStats {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn combine(self, right: Self) -> Self {
-        if self.len == 0 {
+        if self.head_len == 0 {
             return right;
         }
-        if right.len == 0 {
+        if right.head_len == 0 {
             return self;
         }
 
@@ -325,7 +332,8 @@ impl CloserStats {
         let right_n = right.head_len as usize;
         seam[..left_n].copy_from_slice(&self.tail_bytes[..left_n]);
         seam[left_n..left_n + right_n].copy_from_slice(&right.head_bytes[..right_n]);
-        let bits = self.bits | right.bits | scan_closer_bits(&seam[..left_n + right_n]);
+        let bits =
+            self.bits | right.bits | scan_closer_bits_until(&seam[..left_n + right_n], left_n);
 
         let (has_break, head_blank, tail_blank, mid_blank) = if self.ends_cr && right.starts_lf {
             (
@@ -350,7 +358,6 @@ impl CloserStats {
         };
 
         Self {
-            len: self.len + right.len,
             head_len: head_len as u8,
             head_bytes,
             tail_len: tail_len as u8,

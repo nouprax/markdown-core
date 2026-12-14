@@ -128,96 +128,142 @@ pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
     }
 }
 
+const BODY_VACANT: u8 = 0;
+const BODY_LEFT_PLAIN: u8 = 1;
+const BODY_RIGHT_PLAIN: u8 = 2;
+const BODY_DEFS: u8 = 3;
+const BODY_TABLE: u8 = 4;
+const BODY_LEAF: u8 = 5;
+
+const LOOSE_BIT: u8 = 1 << 0;
+const HAS_BLOCK_BIT: u8 = 1 << 1;
+const LEAD_BLANK_BIT: u8 = 1 << 2;
+const TAIL_BLANK_BIT: u8 = 1 << 3;
+
+const fn encode_left_border(border: LeftBorder) -> u8 {
+    match border {
+        LeftBorder::Vacant => BODY_VACANT,
+        LeftBorder::Plain | LeftBorder::Anchor { .. } => BODY_LEFT_PLAIN,
+        LeftBorder::DefTerm | LeftBorder::DefBody => BODY_DEFS,
+        LeftBorder::TableRow => BODY_TABLE,
+        LeftBorder::LeafLines => BODY_LEAF,
+        LeftBorder::List { marker } => 0x80 | (marker & 0x7F),
+    }
+}
+
+const fn encode_right_border(border: RightBorder) -> u8 {
+    match border {
+        RightBorder::Vacant => BODY_VACANT,
+        RightBorder::Plain { .. } => BODY_RIGHT_PLAIN,
+        RightBorder::Defs => BODY_DEFS,
+        RightBorder::Table => BODY_TABLE,
+        RightBorder::Leaf => BODY_LEAF,
+        RightBorder::List { marker } => 0x80 | (marker & 0x7F),
+    }
+}
+
 /// What the lines of a list item's content do to its list.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BodyRun {
-    /// Two unfused peer blocks with a blank line between them are in it.
-    pub loose: bool,
-    /// At least one peer block is in it.
-    pub has_block: bool,
-    /// A blank line is before its first peer block (or in a block-less stretch).
-    pub lead_blank: bool,
-    /// A blank line is after its last peer block (or in a block-less stretch).
-    pub tail_blank: bool,
-    pub first: LeftBorder,
-    pub last: RightBorder,
+    bits: u8,
+    first: u8,
+    last: u8,
 }
 
 impl BodyRun {
     #[must_use]
     pub const fn blank() -> Self {
         Self {
-            loose: false,
-            has_block: false,
-            lead_blank: true,
-            tail_blank: true,
-            first: LeftBorder::Vacant,
-            last: RightBorder::Vacant,
+            bits: LEAD_BLANK_BIT | TAIL_BLANK_BIT,
+            first: BODY_VACANT,
+            last: BODY_VACANT,
         }
     }
 
     #[must_use]
     pub const fn block(first: LeftBorder, last: RightBorder) -> Self {
         Self {
-            loose: false,
-            has_block: true,
-            lead_blank: false,
-            tail_blank: false,
-            first,
-            last,
+            bits: HAS_BLOCK_BIT,
+            first: encode_left_border(first),
+            last: encode_right_border(last),
         }
+    }
+
+    pub const fn mark_tail_blank(&mut self) {
+        self.bits |= TAIL_BLANK_BIT;
     }
 
     /// Whether a complete list item body represented by `self` makes its list loose.
     #[must_use]
     pub const fn is_loose(self) -> bool {
-        self.loose || (self.lead_blank && self.has_block)
+        (self.bits & LOOSE_BIT) != 0
+            || (self.bits & (LEAD_BLANK_BIT | HAS_BLOCK_BIT)) == (LEAD_BLANK_BIT | HAS_BLOCK_BIT)
     }
 
     /// The lines of `self` and then those of `next`: a blank line between two
     /// peer blocks makes the item loose unless those two peers fuse into one
     /// wrapper block (`List` or `DefinitionList`).
     #[must_use]
-    pub fn then(self, next: Self) -> Self {
-        match (self.has_block, next.has_block) {
+    #[inline]
+    pub const fn then(self, next: Self) -> Self {
+        let l_block = (self.bits & HAS_BLOCK_BIT) != 0;
+        let r_block = (next.bits & HAS_BLOCK_BIT) != 0;
+        let base_loose = (self.bits | next.bits) & LOOSE_BIT;
+        match (l_block, r_block) {
             (false, false) => {
-                let has_blank = self.lead_blank || next.lead_blank;
+                let blank = if ((self.bits | next.bits) & LEAD_BLANK_BIT) != 0 {
+                    LEAD_BLANK_BIT | TAIL_BLANK_BIT
+                } else {
+                    0
+                };
                 Self {
-                    loose: self.loose || next.loose,
-                    has_block: false,
-                    lead_blank: has_blank,
-                    tail_blank: has_blank,
-                    first: LeftBorder::Vacant,
-                    last: RightBorder::Vacant,
+                    bits: base_loose | blank,
+                    first: BODY_VACANT,
+                    last: BODY_VACANT,
                 }
             }
-            (true, false) => Self {
-                loose: self.loose || next.loose,
-                has_block: true,
-                lead_blank: self.lead_blank,
-                tail_blank: self.tail_blank || next.lead_blank,
-                first: self.first,
-                last: self.last,
-            },
-            (false, true) => Self {
-                loose: self.loose || next.loose,
-                has_block: true,
-                lead_blank: self.lead_blank || next.lead_blank,
-                tail_blank: next.tail_blank,
-                first: next.first,
-                last: next.last,
-            },
-            (true, true) => {
-                let between_blank = self.tail_blank || next.lead_blank;
-                let wraps_as_one = !matches!(next.first, LeftBorder::Anchor { .. })
-                    && peer_fuses(self.last, next.first);
-                let seam_loose = between_blank && !wraps_as_one;
+            (true, false) => {
+                let lead = self.bits & LEAD_BLANK_BIT;
+                let tail = if (self.bits & TAIL_BLANK_BIT) != 0 || (next.bits & LEAD_BLANK_BIT) != 0
+                {
+                    TAIL_BLANK_BIT
+                } else {
+                    0
+                };
                 Self {
-                    loose: self.loose || next.loose || seam_loose,
-                    has_block: true,
-                    lead_blank: self.lead_blank,
-                    tail_blank: next.tail_blank,
+                    bits: base_loose | HAS_BLOCK_BIT | lead | tail,
+                    first: self.first,
+                    last: self.last,
+                }
+            }
+            (false, true) => {
+                let lead = if ((self.bits | next.bits) & LEAD_BLANK_BIT) != 0 {
+                    LEAD_BLANK_BIT
+                } else {
+                    0
+                };
+                let tail = next.bits & TAIL_BLANK_BIT;
+                Self {
+                    bits: base_loose | HAS_BLOCK_BIT | lead | tail,
+                    first: next.first,
+                    last: next.last,
+                }
+            }
+            (true, true) => {
+                let between_blank =
+                    (self.bits & TAIL_BLANK_BIT) != 0 || (next.bits & LEAD_BLANK_BIT) != 0;
+                let wraps_as_one = self.last >= BODY_DEFS && self.last == next.first;
+                let seam_loose = if between_blank && !wraps_as_one {
+                    LOOSE_BIT
+                } else {
+                    0
+                };
+                Self {
+                    bits: base_loose
+                        | seam_loose
+                        | HAS_BLOCK_BIT
+                        | (self.bits & LEAD_BLANK_BIT)
+                        | (next.bits & TAIL_BLANK_BIT),
                     first: self.first,
                     last: next.last,
                 }
@@ -516,7 +562,9 @@ impl ScopeStats {
             }
         }
         let mut body = BodyRun::block(out.first, out.last);
-        body.tail_blank = out.tail_blank;
+        if out.tail_blank {
+            body.mark_tail_blank();
+        }
         out.outer_body = body;
         out
     }
@@ -973,17 +1021,7 @@ impl TileStats {
         }
     }
 
-    /// The summary of the lines `body` of a list item, in the scope that
-    /// is its content.
-    #[must_use]
-    pub fn of_body(body: BodyRun) -> Self {
-        let mut out = Self::level();
-        out.scope.outer_body = body;
-        out
-    }
-
-    /// The summary of the one item `item`. What an item step tells is of
-    /// the scope it names: [`TileStats::of_body`].
+    /// The summary of the one item `item`.
     #[must_use]
     pub fn of_item(item: &TileItem) -> Self {
         let mut out = Self::level();
@@ -1534,7 +1572,7 @@ impl Peers {
             scope.lead_blank = left.lead_blank;
             scope.tail_blank = next.tail_blank;
             if next.tail_blank {
-                scope.outer_body.tail_blank = true;
+                scope.outer_body.mark_tail_blank();
             }
         } else {
             if next_end.is_some() {

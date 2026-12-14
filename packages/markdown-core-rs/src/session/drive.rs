@@ -1392,19 +1392,22 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             return;
         };
         // A row has a cell for each column of its table, and no more: a
-        // absent one takes its last byte.
+        // absent one takes its last byte. A sink that passes pieces drops
+        // the cells of a whole row.
         if let (CloseTail::TableRow { rel_end }, Some(room)) =
             (tail, level.frame.as_ref().and_then(Frame::room))
         {
-            let cell = Node::new(
-                Kind::TableCell { content: vec![] },
-                Bounds::new(rel_end.saturating_sub(1), *rel_end),
-            );
-            level.items.truncate(room);
-            while level.items.len() < room {
-                level
-                    .items
-                    .push(place(self.sink, &mut self.cursor, &cell, base));
+            if !(S::PASSES && level.frame.as_ref().is_some_and(|frame| frame.local)) {
+                let cell = Node::new(
+                    Kind::TableCell { content: vec![] },
+                    Bounds::new(rel_end.saturating_sub(1), *rel_end),
+                );
+                level.items.truncate(room);
+                while level.items.len() < room {
+                    level
+                        .items
+                        .push(place(self.sink, &mut self.cursor, &cell, base));
+                }
             }
         }
         let end = base
