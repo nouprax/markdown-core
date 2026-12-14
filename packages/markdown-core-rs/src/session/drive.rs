@@ -19,12 +19,12 @@ use crate::ast::{Attributes, Bounds, Flow, Kind, Mode, Node, Note, Referent};
 use crate::session::scope::{
     Balance, Blocks, DefRun, Depths, LeftBorder, Peers, Roots, ScopeStats, Spans,
 };
-use crate::session::sum::View;
-use crate::session::text::TextStore;
 use crate::session::tree::{
     anchor_text, clone_shifted, CloseTail, LeafLines, OpenHead, Spot, TextHost, TileItem, TileNode,
     TileRecord, TileTree,
 };
+use crate::sum::View;
+use crate::text::TextStore;
 use crate::to_ast::{comment_whole, metadata_whole, script_text};
 use core::ops::Range;
 
@@ -1392,19 +1392,22 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
             return;
         };
         // A row has a cell for each column of its table, and no more: a
-        // absent one takes its last byte.
+        // absent one takes its last byte. A sink that passes pieces drops
+        // the cells of a whole row.
         if let (CloseTail::TableRow { rel_end }, Some(room)) =
             (tail, level.frame.as_ref().and_then(Frame::room))
         {
-            let cell = Node::new(
-                Kind::TableCell { content: vec![] },
-                Bounds::new(rel_end.saturating_sub(1), *rel_end),
-            );
-            level.items.truncate(room);
-            while level.items.len() < room {
-                level
-                    .items
-                    .push(place(self.sink, &mut self.cursor, &cell, base));
+            if !(S::PASSES && level.frame.as_ref().is_some_and(|frame| frame.local)) {
+                let cell = Node::new(
+                    Kind::TableCell { content: vec![] },
+                    Bounds::new(rel_end.saturating_sub(1), *rel_end),
+                );
+                level.items.truncate(room);
+                while level.items.len() < room {
+                    level
+                        .items
+                        .push(place(self.sink, &mut self.cursor, &cell, base));
+                }
             }
         }
         let end = base
@@ -1755,7 +1758,7 @@ impl<'a, 'b, S: ScopeSink> ScopeDriver<'a, 'b, S> {
                     flavor: *flavor,
                     start: *start_value,
                     delimiter: *delimiter,
-                    tight: !(scope.loose || whole.open && scope.tail_body.loose),
+                    tight: !(scope.loose || whole.open && scope.tail_body.is_loose()),
                     items: vec![],
                 },
                 whole.anchor,

@@ -69,8 +69,11 @@
             "status": "bounded",
             "why": "Dropping a tree node drops its children, one tier lower. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
             "functions": [
-                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::text::TextLeaf>>",
-                "core::ptr::drop_glue::<markdown_core::session::sum::TreeNode<markdown_core::session::tree::TileRecord>>"
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::text::TextLeaf>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::tree::TileRecord>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::BraEntry>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::DelimEntry>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::seam::SeamPiece>>"
             ]
         },
         {
@@ -83,31 +86,31 @@
             "id": "sum-tree-concat",
             "status": "bounded",
             "why": "concat calls itself on one edge child of the taller tree, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
-            "functions": ["markdown_core::session::sum::concat::"]
+            "functions": ["markdown_core::sum::concat::"]
         },
         {
             "id": "sum-tree-prefix",
             "status": "bounded",
             "why": "prefix calls itself on the one child the cut falls in, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
-            "functions": ["markdown_core::session::sum::prefix::"]
+            "functions": ["markdown_core::sum::prefix::"]
         },
         {
             "id": "sum-tree-suffix",
             "status": "bounded",
             "why": "suffix calls itself on the one child the cut falls in, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
-            "functions": ["markdown_core::session::sum::suffix::"]
+            "functions": ["markdown_core::sum::suffix::"]
         },
         {
             "id": "sum-tree-walk",
             "status": "bounded",
             "why": "walk_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
-            "functions": ["markdown_core::session::sum::walk_in::"]
+            "functions": ["markdown_core::sum::walk_in::"]
         },
         {
             "id": "sum-tree-walk-back",
             "status": "bounded",
             "why": "walk_back_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
-            "functions": ["markdown_core::session::sum::walk_back_in::"]
+            "functions": ["markdown_core::sum::walk_back_in::"]
         }
     ]
 }

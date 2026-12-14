@@ -1154,10 +1154,10 @@ impl<'a> Compiler<'a> {
             items.push(self.list_item(child));
         }
         let start = items.first().map_or(self.start(index), Node::start);
-        let end = items.last().map_or(self.end(index), Node::end).max(
-            self.blank_tail(self.exits[index])
-                .unwrap_or_else(|| self.stop(index)),
-        );
+        let end = items
+            .last()
+            .map_or_else(|| self.stop(index), Node::end)
+            .max(self.blank_tail(self.exits[index]).unwrap_or(0));
         let prefix = first.and_then(|child| self.child(child, Name::ListItemPrefix));
         let (flavor, start_value, delimiter) =
             match prefix.and_then(|prefix| self.child(prefix, Name::ListItemValue)) {
@@ -1249,17 +1249,21 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    fn list_item(&mut self, index: usize) -> Node {
+    fn item_end(&self, index: usize) -> usize {
         let (last, content_end) = self.last(index);
         // An item with no content is closed by the blank line after it,
         // unless that line is indented to its content: the item goes on to
         // the end of the line's whitespace.
-        let end = if self.name(last) == Name::ListItemPrefix {
+        if self.name(last) == Name::ListItemPrefix {
             self.void_tail(index)
                 .unwrap_or_else(|| line_stop(self.bytes, content_end))
         } else {
             self.blank_tail(last).unwrap_or(content_end)
-        };
+        }
+    }
+
+    fn list_item(&mut self, index: usize) -> Node {
+        let end = self.item_end(index);
         let runs = Self::whole(self.lead(index), end);
         let status = self.status(index);
         if let Some(first) = self.item_first(index) {
@@ -2741,11 +2745,7 @@ enum SpineTask {
     ScopeSlice {
         from: usize,
         to: usize,
-    },
-    EmitItemStep {
-        item_depth: usize,
-        from: usize,
-        to: usize,
+        in_list_item: bool,
     },
     EmitClose {
         enter: usize,
@@ -2964,6 +2964,7 @@ pub(crate) fn compile_tile_items(
         tasks.push(SpineTask::ScopeSlice {
             from: 0,
             to: input.events.len(),
+            in_list_item: false,
         });
     } else {
         let kept_parent = kept - 1;
@@ -2971,35 +2972,20 @@ pub(crate) fn compile_tile_items(
         tasks.push(SpineTask::ScopeSlice {
             from: kept,
             to: p_to,
+            in_list_item: in_frames.get(kept_parent).map(|f| f.kind) == Some(Container::ListItem),
         });
-        if in_frames.get(kept_parent).map(|f| f.kind) == Some(Container::ListItem) {
-            tasks.push(SpineTask::EmitItemStep {
-                item_depth: kept_parent,
-                from: kept,
-                to: p_to,
-            });
-        }
     }
 
     while let Some(task) = tasks.pop() {
         match task {
-            SpineTask::EmitItemStep {
-                item_depth,
-                from,
-                to,
-            } => {
-                let (local_loose, has_block, has_blank) = compiler.eval_item_slice_step(from, to);
-                out.push(TileItem::ItemStep {
-                    item_depth,
-                    local_loose,
-                    has_block,
-                    has_blank,
-                });
-            }
             SpineTask::EmitClose { enter, kind } => {
                 out.push(TileItem::Close(compiler.build_close_tail(enter, kind)));
             }
-            SpineTask::ScopeSlice { from, to } => {
+            SpineTask::ScopeSlice {
+                from,
+                to,
+                in_list_item,
+            } => {
                 let kids = compiler.children(from, to);
                 for ch in kids {
                     // 1. Closing inherited container (`kept <= ch < d_in`)
@@ -3010,6 +2996,7 @@ pub(crate) fn compile_tile_items(
                             tasks.push(SpineTask::ScopeSlice {
                                 from: ch_exit + 1,
                                 to,
+                                in_list_item,
                             });
                         }
                         tasks.push(SpineTask::EmitClose {
@@ -3019,14 +3006,8 @@ pub(crate) fn compile_tile_items(
                         tasks.push(SpineTask::ScopeSlice {
                             from: ch + 1,
                             to: ch_exit,
+                            in_list_item: ch_kind == Container::ListItem,
                         });
-                        if ch_kind == Container::ListItem {
-                            tasks.push(SpineTask::EmitItemStep {
-                                item_depth: ch,
-                                from: ch + 1,
-                                to: ch_exit,
-                            });
-                        }
                         break;
                     }
 
@@ -3043,19 +3024,14 @@ pub(crate) fn compile_tile_items(
                             tasks.push(SpineTask::ScopeSlice {
                                 from: oe_exit + 1,
                                 to,
+                                in_list_item,
                             });
                         }
                         tasks.push(SpineTask::ScopeSlice {
                             from: oe + 1,
                             to: oe_exit,
+                            in_list_item: input.exit_frames[open_pos].kind == Container::ListItem,
                         });
-                        if input.exit_frames[open_pos].kind == Container::ListItem {
-                            tasks.push(SpineTask::EmitItemStep {
-                                item_depth: open_pos,
-                                from: oe + 1,
-                                to: oe_exit,
-                            });
-                        }
                         break;
                     }
 
@@ -3067,21 +3043,13 @@ pub(crate) fn compile_tile_items(
                                 if compiler.name(li) != Name::ListItem {
                                     continue;
                                 }
-                                if let Some(open_pos) = open_enters[kept..]
-                                    .iter()
-                                    .position(|&oe| oe == li)
-                                    .map(|p| kept + p)
-                                {
+                                if open_enters[kept..].contains(&li) {
                                     let oe_exit = compiler.exits[li];
                                     out.push(TileItem::Open(compiler.build_open_list_item(li)));
                                     tasks.push(SpineTask::ScopeSlice {
                                         from: li + 1,
                                         to: oe_exit,
-                                    });
-                                    tasks.push(SpineTask::EmitItemStep {
-                                        item_depth: open_pos,
-                                        from: li + 1,
-                                        to: oe_exit,
+                                        in_list_item: true,
                                     });
                                     break;
                                 }
@@ -3104,6 +3072,7 @@ pub(crate) fn compile_tile_items(
                                     tasks.push(SpineTask::ScopeSlice {
                                         from: open_body + 1,
                                         to: ob_exit,
+                                        in_list_item: false,
                                     });
                                     break;
                                 }
@@ -3115,6 +3084,13 @@ pub(crate) fn compile_tile_items(
 
                     // 3. Complete or piecewise construct inside `(from .. to)`!
                     let ch_name = compiler.name(ch);
+                    if in_list_item && ch_name == Name::BlankLineEnding {
+                        let exit_idx = compiler.exits[ch];
+                        if exit_idx >= 2 && !infer_filled(compiler.events, exit_idx - 2) {
+                            out.push(TileItem::ItemStep {});
+                        }
+                        continue;
+                    }
                     if ch_name == Name::BlockIdentifierLine {
                         if compiler.item_paragraph == Some(ch) {
                             compiler.item_paragraph = None;
@@ -3572,27 +3548,6 @@ impl Compiler<'_> {
         false
     }
 
-    fn eval_item_slice_step(&self, from: usize, to: usize) -> (bool, bool, bool) {
-        let mut local_loose = false;
-        let mut has_block = false;
-        let mut seen_blank = false;
-        for ch in self.children(from, to) {
-            let ch_name = self.name(ch);
-            if ch_name == Name::BlankLineEnding {
-                let exit_idx = self.exits[ch];
-                if exit_idx >= 2 && !infer_filled(self.events, exit_idx - 2) {
-                    seen_blank = true;
-                }
-            } else if !item_between_token(ch_name) {
-                has_block = true;
-                if seen_blank {
-                    local_loose = true;
-                }
-            }
-        }
-        (local_loose, has_block, seen_blank)
-    }
-
     fn build_list_item_tile_node(&mut self, li: usize, outer_to: usize) -> TileNode {
         let (marker, flavor, start_value, delimiter) = self.list_item_prefix_meta(li);
         let item_loose = list_item_loose(self.events, &self.exits, li);
@@ -3610,10 +3565,7 @@ impl Compiler<'_> {
         } else {
             self.exits[li]
         };
-        let rel_list_end = node
-            .span
-            .end
-            .max(self.blank_tail(check_exit).unwrap_or_else(|| self.stop(li)));
+        let rel_list_end = node.span.end.max(self.blank_tail(check_exit).unwrap_or(0));
         TileNode::ListItem {
             marker,
             flavor,
@@ -3809,10 +3761,8 @@ impl Compiler<'_> {
             Container::ListItem => {
                 let (last, content_end) = self.last(enter);
                 let rel_item_end = self.blank_tail(last).unwrap_or(content_end);
-                let rel_list_end = rel_item_end.max(
-                    self.blank_tail(self.exits[enter])
-                        .unwrap_or_else(|| self.stop(enter)),
-                );
+                let rel_list_end =
+                    rel_item_end.max(self.blank_tail(self.exits[enter]).unwrap_or(0));
                 let parent_enter = self.parents[enter];
                 let scope_to = if parent_enter == usize::MAX {
                     self.events.len()
@@ -3890,6 +3840,23 @@ impl Compiler<'_> {
                 Some(inner) => body = inner,
                 None if self.name(child) == Name::FootnoteDefinition => {
                     return self.note_end(child);
+                }
+                None if matches!(self.name(child), Name::ListOrdered | Name::ListUnordered) => {
+                    let last_li = self
+                        .inside(child)
+                        .into_iter()
+                        .rfind(|li| self.name(*li) == Name::ListItem);
+                    return match last_li {
+                        Some(li) => self
+                            .item_end(li)
+                            .max(self.blank_tail(self.exits[child]).unwrap_or(0)),
+                        None => self.stop(child),
+                    };
+                }
+                None if self.name(child) == Name::ListItem => {
+                    return self
+                        .item_end(child)
+                        .max(self.blank_tail(self.exits[child]).unwrap_or(0));
                 }
                 None => return self.stop(child),
             }

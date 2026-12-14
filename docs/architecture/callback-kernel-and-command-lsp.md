@@ -677,7 +677,7 @@ pub struct InlineProbe<'a, 'b> {
     pub features: u64,
     pub cursor: RopeCursor<'a>,
     pub host_bounds: Bounds,
-    pub in_table_cell: bool,
+    pub host_delim: Option<u8>,
     pub prev_scalar: Option<char>,
     pub ahead: SpanAhead<'b>,
     sink: &'b mut InlineSink,
@@ -1873,6 +1873,17 @@ pub enum RichFormatCommand {
      `Kernel::step_line` + `Kernel::run_inline_host` over `SliceAhead` and
      asserting **100% AST, `Token`, and `MarkState` invariance** against unsplit
      single-piece execution and `oracle::baseline_parse` prior to Stage 4.
+   - **Whole-Host Multi-Line `MarkState` Behavioral Correction (Stage 4 Cutover)**:
+     Where the legacy `Session` per-line `Scan::Prose` tile tokenizer disagreed
+     with whole-host inline parsing on multi-line prose constructs (e.g. a `<tag`
+     or `("title` / `<dest` opener refuted after a line break such as `"<a\n]"`
+     or `"[](<x\\>\n"`), the `Kernel` whole-host tape emits the true whole-host
+     delimiter `MarkState` (`Text` when refuted across lines, `Unclosed` while
+     genuinely open at host EOF, `Closed` when closed on a subsequent line).
+     Pre-cutover `tests/block_skeleton.rs` pins exact `(Bounds, MarkRole, MarkState)`
+     vectors for those 39 multi-line fixtures alongside prefix-by-prefix
+     multi-line scripts, and Stage 4 promotes those scripts into
+     `specs/editor/mark-states.json` once `Session` reads directly from `TapeWalker`.
 3. **Three-Way Differential Oracle, `A2.1` Diff Completeness, & EOF-Closer Fuzz Gate (`tests/edits.rs`, `tests/diffs/mod.rs`, `fuzz/`)**:
    - At every edit step across all seeded fuzzers and dedicated
      `eof_edits_under_unclosed_openers` sequences (appending/deleting bytes

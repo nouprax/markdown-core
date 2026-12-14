@@ -14,12 +14,12 @@ use crate::construct::raw_lines;
 use crate::event::{Event, Kind as Step, Name, Sort};
 use crate::session::index::{DefKey, DefRecord, OrderKey};
 use crate::session::scope::{
-    Balance, Bares, Blocks, BodyRun, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats,
-    Tiles, TokenRun, Tokens, Width,
+    Balance, Bares, Blocks, Bytes, Depths, Peers, RowCells, Seal, Seals, Side, TileStats, Tiles,
+    TokenRun, Tokens, Width,
 };
-use crate::session::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
-use crate::session::text::TextStore;
 use crate::session::{HostId, OwnerId, ProfileId};
+use crate::sum::{SumTree, TreeItem, TreeStats, View, Visit, Walk};
+use crate::text::TextStore;
 use crate::to_ast::raw_held;
 use crate::tokenizer::{
     Ask, Brackets, Container, ContainerState, FlowState, LexMode, LinePos, RowSort, SpanEnds,
@@ -380,12 +380,7 @@ pub enum CloseTail {
 pub enum TileItem {
     Node(TileNode),
     Open(OpenHead),
-    ItemStep {
-        item_depth: usize,
-        local_loose: bool,
-        has_block: bool,
-        has_blank: bool,
-    },
+    ItemStep {},
     Close(CloseTail),
 }
 
@@ -903,21 +898,13 @@ impl TileRecord {
     /// What `V` makes of each of the items, where raw text is open where
     /// the tile starts (`raw`), or is not: each as it reads from what it
     /// starts in.
-    #[must_use]
-    pub(crate) fn views<V: View<TileStats>>(&self, raw: bool) -> Vec<V> {
-        let mut raw = raw;
-        parts(self.entry_state.depth(), &self.rel_items)
-            .iter()
-            .map(|(item, body)| {
-                let mut view = V::of(item, raw);
-                raw = item.flows(raw);
-                if let Some(body) = body {
-                    // Text goes on through the lines of a list item.
-                    view = view.then(&V::of(&TileStats::of_body(*body), raw));
-                }
-                view
-            })
-            .collect()
+    pub(crate) fn views<V: View<TileStats>>(&self, mut raw: bool) -> impl Iterator<Item = V> + '_ {
+        self.rel_items.iter().map(move |item| {
+            let stats = TileStats::of_item(item);
+            let view = V::of(&stats, raw);
+            raw = stats.flows(raw);
+            view
+        })
     }
 
     /// What `V` makes of the end of the tile, with no item: `raw` tells
@@ -1405,53 +1392,6 @@ impl TileItem {
     }
 }
 
-/// The summary of each of `items`, the first of which is at depth `entry`,
-/// and the lines of a list item that are summed up after it.
-///
-/// What the lines of a list item do to its list is told by an item step,
-/// which comes before the items of the scope it is of: it is summed up
-/// where the items are at the depth of that scope, at the step or else
-/// after the item that closes down to it.
-#[must_use]
-fn parts(entry: usize, items: &[TileItem]) -> Vec<(TileStats, Option<BodyRun>)> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut depth = entry;
-    let mut waits: Vec<(usize, BodyRun)> = Vec::new();
-    for item in items {
-        let mut piece = TileStats::of_item(item);
-        let mut after = None;
-        match item {
-            TileItem::ItemStep {
-                item_depth,
-                local_loose,
-                has_block,
-                has_blank,
-            } => {
-                let body = BodyRun {
-                    loose: *local_loose,
-                    block: *has_block,
-                    blank: *has_blank,
-                };
-                if item_depth + 1 == depth {
-                    piece = TileStats::of_body(body);
-                } else {
-                    waits.push((item_depth + 1, body));
-                }
-            }
-            TileItem::Open(_) => depth += 1,
-            TileItem::Close(_) => {
-                depth = depth.saturating_sub(1);
-                if let Some(at) = waits.iter().position(|(scope, _)| *scope == depth) {
-                    after = Some(waits.swap_remove(at).1);
-                }
-            }
-            TileItem::Node(_) => {}
-        }
-        out.push((piece, after));
-    }
-    out
-}
-
 impl TileStats {
     /// The summary of the one tile `rec`.
     #[must_use]
@@ -1466,11 +1406,8 @@ impl TileStats {
         let reach = if ahead > 0 { rec.tile_bytes + ahead } else { 0 };
         let entry = rec.entry_state.depth();
         let mut stats = TileStats::level();
-        for (piece, body) in parts(entry, &rec.rel_items) {
-            stats = stats.combine(&piece);
-            if let Some(body) = body {
-                stats = stats.combine(&TileStats::of_body(body));
-            }
+        for item in rec.rel_items.iter() {
+            stats = stats.combine(&TileStats::of_item(item));
         }
         debug_assert_eq!(
             stats.balance.exit_from(entry),
@@ -1919,8 +1856,8 @@ impl TileTree {
         }
         let place = self.tree.seek(|(scope, _): &(Blocks, Bytes)| past(scope))?;
         let (mut scope, Bytes(start)) = place.before;
-        for (item, piece) in place.item.views::<Blocks>(place.flow).iter().enumerate() {
-            scope = scope.then(piece);
+        for (item, piece) in place.item.views::<Blocks>(place.flow).enumerate() {
+            scope = scope.then(&piece);
             if past(&scope) {
                 let spot = Spot {
                     tile: place.index,
@@ -1959,9 +1896,8 @@ impl TileTree {
             return entry;
         }
         rec.views::<Depths>(false)
-            .iter()
             .take(spot.item)
-            .fold(Depths::default(), |all, piece| all.then(piece))
+            .fold(Depths::default(), |all, piece| all.then(&piece))
             .0
             .exit_from(entry)
     }
@@ -2012,9 +1948,9 @@ impl TileTree {
             base = place.before.0;
             if from.item > 0 {
                 let rec = place.item;
-                let list = rec.views::<V>(place.flow);
-                for (item, piece) in list.iter().enumerate().skip(from.item) {
-                    let next = stats.then(piece);
+                let item_len = rec.rel_items.len();
+                for (item, piece) in rec.views::<V>(place.flow).enumerate().skip(from.item) {
+                    let next = stats.then(&piece);
                     if !fits(&next) {
                         let spot = Spot {
                             tile: from.tile,
@@ -2023,13 +1959,13 @@ impl TileTree {
                         return Run {
                             stats,
                             base,
-                            stop: Some((spot, *piece)),
+                            stop: Some((spot, piece)),
                             cut: spot,
                         };
                     }
                     stats = next;
                 }
-                if from.item < list.len() {
+                if from.item < item_len {
                     stats = stats.then(&rec.tail_as(place.flow));
                 } else {
                     base += rec.tile_bytes;
@@ -2059,10 +1995,10 @@ impl TileTree {
                     stats = next;
                     return Walk::Pass;
                 }
-                for (item, piece) in rec.views::<V>(flow).iter().enumerate() {
-                    let next = stats.then(piece);
+                for (item, piece) in rec.views::<V>(flow).enumerate() {
+                    let next = stats.then(&piece);
                     if !fits(&next) {
-                        stop = Some((Spot { tile: index, item }, *piece));
+                        stop = Some((Spot { tile: index, item }, piece));
                         return Walk::Stop;
                     }
                     stats = next;
@@ -2103,9 +2039,10 @@ impl TileTree {
             limit = before.tile;
             if before.item > 0 {
                 let rec = place.item;
-                let list = rec.views::<V>(place.flow);
-                let to = before.item.min(list.len());
-                if to == list.len() {
+                let item_len = rec.rel_items.len();
+                let to = before.item.min(item_len);
+                let list: Vec<V> = rec.views::<V>(place.flow).take(to).collect();
+                if to == item_len {
                     stats = rec.tail_as(place.flow);
                 }
                 for item in (0..to).rev() {
@@ -2153,7 +2090,7 @@ impl TileTree {
                     base -= rec.tile_bytes;
                     return Walk::Pass;
                 }
-                let list = rec.views::<V>(flow);
+                let list: Vec<V> = rec.views::<V>(flow).collect();
                 let mut part: V = rec.tail_as(flow);
                 for item in (0..list.len()).rev() {
                     let next = list[item].then(&part);

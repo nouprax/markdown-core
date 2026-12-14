@@ -138,6 +138,88 @@ impl Feature {
         }
     }
 
+    /// The feature's name in `docs/specs/features.json`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tables => "Tables",
+            Self::Strikethrough => "Strikethrough",
+            Self::TaskList => "TaskList",
+            Self::AutolinkLiteral => "AutolinkLiteral",
+            Self::Footnotes => "Footnotes",
+            Self::InlineNotes => "InlineNotes",
+            Self::CrossLinks => "CrossLinks",
+            Self::Callouts => "Callouts",
+            Self::Comments => "Comments",
+            Self::Marks => "Marks",
+            Self::Insertions => "Insertions",
+            Self::Superscripts => "Superscripts",
+            Self::Subscripts => "Subscripts",
+            Self::Spans => "Spans",
+            Self::Attributes => "Attributes",
+            Self::BlockIdentifiers => "BlockIdentifiers",
+            Self::Properties => "Properties",
+            Self::Formulas => "Formulas",
+            Self::Directives => "Directives",
+            Self::DefinitionLists => "DefinitionLists",
+            Self::Citations => "Citations",
+            Self::Topics => "Topics",
+            Self::LooseFlanks => "LooseFlanks",
+        }
+    }
+
+    /// The feature named `name` (ASCII case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("Tables") {
+            Some(Self::Tables)
+        } else if name.eq_ignore_ascii_case("Strikethrough") {
+            Some(Self::Strikethrough)
+        } else if name.eq_ignore_ascii_case("TaskList") {
+            Some(Self::TaskList)
+        } else if name.eq_ignore_ascii_case("AutolinkLiteral") {
+            Some(Self::AutolinkLiteral)
+        } else if name.eq_ignore_ascii_case("Footnotes") {
+            Some(Self::Footnotes)
+        } else if name.eq_ignore_ascii_case("InlineNotes") {
+            Some(Self::InlineNotes)
+        } else if name.eq_ignore_ascii_case("CrossLinks") {
+            Some(Self::CrossLinks)
+        } else if name.eq_ignore_ascii_case("Callouts") {
+            Some(Self::Callouts)
+        } else if name.eq_ignore_ascii_case("Comments") {
+            Some(Self::Comments)
+        } else if name.eq_ignore_ascii_case("Marks") {
+            Some(Self::Marks)
+        } else if name.eq_ignore_ascii_case("Insertions") {
+            Some(Self::Insertions)
+        } else if name.eq_ignore_ascii_case("Superscripts") {
+            Some(Self::Superscripts)
+        } else if name.eq_ignore_ascii_case("Subscripts") {
+            Some(Self::Subscripts)
+        } else if name.eq_ignore_ascii_case("Spans") {
+            Some(Self::Spans)
+        } else if name.eq_ignore_ascii_case("Attributes") {
+            Some(Self::Attributes)
+        } else if name.eq_ignore_ascii_case("BlockIdentifiers") {
+            Some(Self::BlockIdentifiers)
+        } else if name.eq_ignore_ascii_case("Properties") {
+            Some(Self::Properties)
+        } else if name.eq_ignore_ascii_case("Formulas") {
+            Some(Self::Formulas)
+        } else if name.eq_ignore_ascii_case("Directives") {
+            Some(Self::Directives)
+        } else if name.eq_ignore_ascii_case("DefinitionLists") {
+            Some(Self::DefinitionLists)
+        } else if name.eq_ignore_ascii_case("Citations") {
+            Some(Self::Citations)
+        } else if name.eq_ignore_ascii_case("Topics") {
+            Some(Self::Topics)
+        } else if name.eq_ignore_ascii_case("LooseFlanks") {
+            Some(Self::LooseFlanks)
+        } else {
+            None
+        }
+    }
+
     /// The features this one cannot be enabled without.
     pub const fn requires(self) -> &'static [Self] {
         match self {

@@ -12,14 +12,17 @@
 //! sizes step from 64 KiB to 16 MiB, so the gate covers 64 KiB up to 64 MiB.
 
 use markdown_core::ast::Bounds;
-use markdown_core::session::text::TextStore;
 use markdown_core::session::{DialectProfile, Edit, EditDiff, Revision, Session, Snapshot, Unit};
+use markdown_core::text::TextStore;
 use std::env;
 use std::hint::black_box;
 
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
-use shapes::{edit_at, spread, AROUND, BATCH, CASES, FIXED, LINES, LISTED, SCRIPT, SPREAD};
+use shapes::{
+    edit_at, spread, AROUND, BATCH, CASCADE_CASES, CASES, FIXED, LINES, LISTED, NEXT_CASES,
+    NEXT_FIXED, NEXT_SPREAD, SCRIPT, SPREAD,
+};
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -192,6 +195,21 @@ fn main() {
                 println!("{name} {size}");
             }
         }
+        [flag] if flag == "--report-pending" => {
+            for (name, size, _) in NEXT_CASES {
+                println!("{name} {size} constant-output");
+                if NEXT_SPREAD.contains(name) {
+                    println!("max-spread:{name} {size} constant-output");
+                } else if !NEXT_FIXED.contains(name) {
+                    for place in ["start", "end"] {
+                        println!("{name}@{place} {size} constant-output");
+                    }
+                }
+            }
+            for (name, size, _) in CASCADE_CASES {
+                println!("{name} {size} cascade");
+            }
+        }
         [name, size] if name.starts_with("text-") => {
             let source = text_of(size.parse().expect("expected a size"));
             let store = TextStore::from_text(&source);
@@ -219,9 +237,13 @@ fn main() {
             drop(black_box(out));
         }
         [name, size] => {
-            let (flip, name) = match name.strip_prefix("flip:") {
+            let (max_spread, name) = match name.strip_prefix("max-spread:") {
                 Some(name) => (true, name),
                 None => (false, name.as_str()),
+            };
+            let (flip, name) = match name.strip_prefix("flip:") {
+                Some(name) => (true, name),
+                None => (false, name),
             };
             let (write, name) = match name.strip_prefix("write:") {
                 Some(name) => (true, name),
@@ -234,21 +256,28 @@ fn main() {
             let (name, place) = name.split_once('@').unwrap_or((name, "middle"));
             let (_, _, builder) = CASES
                 .iter()
+                .chain(NEXT_CASES.iter())
+                .chain(CASCADE_CASES.iter())
                 .find(|(each, _, _)| *each == name)
                 .expect("expected a shape");
             let (source, edit) = builder(size.parse().expect("expected a size"));
+            let is_spread = SPREAD.contains(&name) || NEXT_SPREAD.contains(&name);
             let mut session =
                 Session::open(&source, DialectProfile::core()).expect("expected open session");
+            if max_spread {
+                let mut worst = 0usize;
+                for edit in spread(&source) {
+                    let mut one = Session::open(&source, DialectProfile::core())
+                        .expect("expected open session");
+                    let out = run(black_box(&mut one), black_box(std::slice::from_ref(&edit)));
+                    worst = worst.max(out.1.tiles.len());
+                    drop(black_box(out));
+                }
+                println!("{worst}");
+                return;
+            }
             if write {
-                // A3.4: a script, a character a transaction.
-                // In one long line the script is written at four places.
-                // The first place first: each mark that opens has what
-                // closes it written after it, and nothing of the line
-                // turns into another construct. The last place first
-                // (`flip:`): the mark that opens raw text finds the one
-                // that the place after it holds, and what is between the
-                // two places turns into raw text and back.
-                let places: Vec<usize> = if SPREAD.contains(&name) {
+                let places: Vec<usize> = if is_spread {
                     let all = spread(&source);
                     let place = |step: usize| all[(all.len() - 1) * step / 3].range.start;
                     if flip {
@@ -273,7 +302,7 @@ fn main() {
                 }
                 return;
             }
-            if SPREAD.contains(&name) && !read {
+            if is_spread && !read {
                 for edit in spread(&source) {
                     let out = run(
                         black_box(&mut session),
@@ -286,7 +315,7 @@ fn main() {
             }
             if read {
                 let snapshot = session.snapshot();
-                let places: Vec<usize> = if SPREAD.contains(&name) {
+                let places: Vec<usize> = if is_spread {
                     spread(&source)
                         .iter()
                         .map(|edit| edit.range.start)
@@ -299,13 +328,12 @@ fn main() {
                 };
                 let mut sum = 0;
                 for (step, at) in places.iter().enumerate() {
-                    // A token of the tile, further on in it at each place.
                     let tile = snapshot.tile_at_byte(*at).expect("expected a tile");
                     let count = snapshot.tile_tokens(tile).expect("expected a tile").len();
                     let token =
                         u32::try_from(count * step / places.len()).expect("expected a token");
                     sum += run_read_part(black_box(&snapshot), *at, token);
-                    if !LINES.contains(&name) {
+                    if !LINES.contains(&name) && !NEXT_SPREAD.contains(&name) {
                         sum += run_read(black_box(&snapshot), *at);
                     }
                     if AROUND.contains(&name) {
@@ -319,12 +347,10 @@ fn main() {
                     black_box(&mut session),
                     black_box(std::slice::from_ref(&edit)),
                 );
-                // How much tiles the edit lists: what a listed shape is
-                // given for.
                 println!("{}", out.1.tiles.len());
                 drop(black_box(out));
             }
         }
-        _ => panic!("expected no arguments, or a shape and a size"),
+        _ => panic!("expected no arguments, --report-pending, or a shape and a size"),
     }
 }

@@ -127,6 +127,7 @@ pub unsafe extern "C" fn markdown_core_session_open(
     let unit_val = match unit {
         0 => Unit::Utf8,
         1 => Unit::Utf16,
+        2 => Unit::Utf32,
         _ => return core::ptr::null_mut(),
     };
     let bytes = if size == 0 {
@@ -341,6 +342,7 @@ pub unsafe extern "C" fn markdown_core_session_open_with_profile(
     let unit_val = match unit {
         0 => Unit::Utf8,
         1 => Unit::Utf16,
+        2 => Unit::Utf32,
         _ => return boxed_wire(wire::failure_wire(wire::BOUNDS)),
     };
     if u32::try_from(size).is_err() {

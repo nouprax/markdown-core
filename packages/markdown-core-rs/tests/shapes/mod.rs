@@ -664,3 +664,276 @@ pub fn edit_at(source: &str, edit: Edit, place: &str) -> Edit {
     let at = at.expect("expected a number");
     Edit::replace(at, at + 1, "X")
 }
+
+/// Stage 0–4 constant-output local adversarial shapes (`|delta_pieces| = O(1)`).
+pub const NEXT_CASES: &[Case] = &[
+    ("repeated-bof-insert", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!(
+                "Paragraph {idx:05} holds plain deterministic text."
+            ));
+        }
+        (doc, Edit::insert(0, "Head 00000 paragraph.\n\n"))
+    }),
+    ("repeated-midpoint-insert", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            if idx > 0 {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(&format!(
+                "Paragraph {idx:05} holds plain deterministic text."
+            ));
+        }
+        let needle = format!("Paragraph {:05}", n / 2);
+        let mid = doc.find(&needle).expect("expected midpoint paragraph");
+        (doc, Edit::insert(mid, "Mid 00000 paragraph.\n\n"))
+    }),
+    ("duplicate-def-winner-edit", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        doc.push_str("Consumer [dup] at top.\n\n");
+        let first_url = doc.len() + 8;
+        for idx in 0..n {
+            doc.push_str(&format!("[dup]: /url_{idx:05}\n"));
+        }
+        (doc, Edit::replace(first_url, first_url + 9, "url_XXXXX"))
+    }),
+    ("fenced-info-edit", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 28 + 32);
+        doc.push_str("```rust\n");
+        for idx in 0..n {
+            doc.push_str(&format!("let item_{idx:05} = {idx};\n"));
+        }
+        doc.push_str("```\n");
+        (doc, Edit::replace(3, 7, "ts"))
+    }),
+    ("callout-header-edit", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 32);
+        doc.push_str("> [!NOTE] Callout\n");
+        for idx in 0..n {
+            doc.push_str(&format!(">\n> Callout block {idx:05} text.\n"));
+        }
+        (doc, Edit::replace(4, 8, "TIP"))
+    }),
+    ("trailing-anchor-attach", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32 + 16);
+        for idx in 0..n {
+            doc.push_str(&format!("- Item {idx:05} text.\n"));
+        }
+        doc.push_str("#list-id\n");
+        let at = doc.len() - 1;
+        (doc, Edit::insert(at, "#"))
+    }),
+    ("wide-table-body-pipe", 40_000, |n| {
+        let source = wide_table(n);
+        let at = source.rfind("\n| c").expect("expected body row") + 4;
+        (source, Edit::insert(at, " | "))
+    }),
+    ("long-dest-line", 4_000, |n| {
+        let mut doc = String::with_capacity(n * 16 + 64);
+        doc.push_str("lead\n\n[label](/path/");
+        for idx in 0..n {
+            doc.push_str(&format!("part_{idx:05}/"));
+        }
+        doc.push_str("end)\n\nafter\n");
+        let needle = format!("part_{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle destination") + 5;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("long-attr-line", 4_000, |n| {
+        let mut doc = String::with_capacity(n * 16 + 64);
+        doc.push_str("lead\n\n[span]{");
+        for idx in 0..n {
+            doc.push_str(&format!(".cls_{idx:05} "));
+        }
+        doc.push_str("#end}\n\nafter\n");
+        let needle = format!(".cls_{:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle class") + 5;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("long-wide-backtick-code", 4_000, |n| {
+        let ticks = "`".repeat(72);
+        let head = format!("{ticks} ");
+        let tail = format!(" {ticks}\n\nafter\n");
+        one_line(n, &head, "code", &tail)
+    }),
+    ("long-paragraph-with-email", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 64);
+        let mid = n / 2;
+        for idx in 0..n {
+            if idx == mid {
+                doc.push_str(&format!("line {idx:05} contact user@example.com in text\n"));
+            } else {
+                doc.push_str(&format!("line {idx:05} plain words without mail\n"));
+            }
+        }
+        let needle = format!("line {:05}", mid / 2);
+        let pos = doc.find(&needle).expect("expected quarter line") + 5;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("long-unbroken-word-no-at", 4_000, |n| {
+        solid(n, "", "atextword", "\n\nafter\n")
+    }),
+    ("loose-end-paragraph", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 48);
+        for idx in 0..n {
+            doc.push_str(&format!("line {idx:05} with [ open and * star\n"));
+        }
+        let needle = format!("line {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle line") + 5;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("nested-cross-pairs", 500, |n| {
+        let half = (n / 2).max(2);
+        let mut doc = String::with_capacity(half * 64);
+        for idx in 0..half {
+            doc.push_str(&format!("**a {idx:05} [open\n"));
+        }
+        for idx in 0..half {
+            doc.push_str(&format!("close] b {:05}**\n", half + idx));
+        }
+        let needle = format!("**a {:05}", half / 2);
+        let pos = doc.find(&needle).expect("expected middle opener") + 4;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("deferred-closers-single", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 12 + 32);
+        doc.push_str("*a 00000 [ ");
+        for idx in 1..=n {
+            doc.push_str(&format!("b{idx:05}* "));
+        }
+        doc.push_str("\n\nafter\n");
+        let needle = format!("b{:05}*", n / 2);
+        let pos = doc.find(&needle).expect("expected middle closer") + 1;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("deferred-closers-nested", 500, |n| {
+        let half = (n / 2).max(2);
+        let mut doc = String::with_capacity(half * 24 + 32);
+        for idx in 0..half {
+            doc.push_str(&format!("*a{idx:05} "));
+        }
+        doc.push_str("[ ");
+        for idx in 0..half {
+            doc.push_str(&format!("b{:05}* ", half + idx));
+        }
+        doc.push_str("\n\nafter\n");
+        let needle = format!("b{:05}*", half + half / 2);
+        let pos = doc.find(&needle).expect("expected middle closer") + 1;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("eof-append-under-unclosed", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 48);
+        doc.push_str("> %%\n> open 00000\n\n");
+        for idx in 1..=n {
+            doc.push_str(&format!("Tail block {idx:05} plain text.\n\n"));
+        }
+        let at = doc.len();
+        (doc, Edit::insert(at, "z"))
+    }),
+    ("titled-reference-defs", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 42 + 32);
+        for idx in 0..n {
+            doc.push_str(&format!("[k{idx:05}]: /url \"title {idx:05}\" {{.cls}}\n"));
+        }
+        doc.push_str("Tail prose line.\n");
+        let needle = format!("title {:05}", n / 2);
+        let pos = doc.find(&needle).expect("expected middle title") + 6;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+    ("quoted-inline-paragraph", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 32);
+        for idx in 0..n {
+            doc.push_str(&format!("> `c{idx:05}` [a{idx:05}](u)\n"));
+        }
+        let needle = format!("`c{:05}`", n / 2);
+        let pos = doc.find(&needle).expect("expected middle quoted code") + 2;
+        (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+    }),
+];
+
+/// Genuinely cascading adversarial shapes (`|delta_pieces| = Theta(K)`), gated on
+/// bounded instructions per changed piece/part and oracle-exact diff tightness.
+pub const CASCADE_CASES: &[Case] = &[
+    ("wide-cell-pipe-split", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 14 + 64);
+        doc.push_str("| H1 | H2 |\n| - | - |\n| *a ");
+        let split_at = doc.len();
+        for idx in 0..n {
+            doc.push_str(&format!("word {idx:05} "));
+        }
+        doc.push_str("b* | tail |\n");
+        (doc, Edit::insert(split_at, "| "))
+    }),
+    ("wide-table-col-count-change", 1_000, |n| {
+        let head = "| H1 | H2 |\n| - | - |\n";
+        let mut doc = String::with_capacity(n * 36 + 32);
+        doc.push_str(head);
+        for idx in 0..n {
+            doc.push_str(&format!("| a{idx:05} | b{idx:05} | c{idx:05} |\n"));
+        }
+        (
+            doc,
+            Edit::replace(0, head.len(), "| H1 | H2 | H3 |\n| - | - | - |\n"),
+        )
+    }),
+    ("setext-underline-toggle", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 36 + 16);
+        for idx in 0..n {
+            doc.push_str(&format!("line {idx:05} of multi-tile prose\n"));
+        }
+        let at = doc.len();
+        doc.push_str("x\n\nafter\n");
+        (doc, Edit::replace(at, at + 1, "==="))
+    }),
+    ("toggle-leading-backtick", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 10 + 16);
+        for idx in 0..n {
+            doc.push_str(&format!("`c{idx:05}` "));
+        }
+        doc.push('\n');
+        (doc, Edit::insert(0, "`"))
+    }),
+    ("toggle-leading-emphasis", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 10 + 16);
+        for idx in 0..n {
+            doc.push_str(&format!("*e{idx:05}* "));
+        }
+        doc.push('\n');
+        (doc, Edit::insert(0, "*"))
+    }),
+    ("unclosed-bof-fence-toggle", 1_000, |n| {
+        let mut doc = String::with_capacity(n * 44 + 16);
+        doc.push_str("``\n\n");
+        for idx in 0..n {
+            doc.push_str(&format!("Paragraph {idx:05} under toggled fence.\n\n"));
+        }
+        (doc, Edit::insert(2, "`"))
+    }),
+];
+
+/// `NEXT_CASES` shapes whose primary edit targets a fixed structural boundary.
+pub const NEXT_FIXED: &[&str] = &[
+    "repeated-bof-insert",
+    "repeated-midpoint-insert",
+    "duplicate-def-winner-edit",
+    "fenced-info-edit",
+    "callout-header-edit",
+    "trailing-anchor-attach",
+    "wide-table-body-pipe",
+    "eof-append-under-unclosed",
+];
+
+/// `NEXT_CASES` shapes of one long line evaluated across `SPREAD_EDITS` positions.
+pub const NEXT_SPREAD: &[&str] = &[
+    "long-dest-line",
+    "long-attr-line",
+    "long-wide-backtick-code",
+    "long-unbroken-word-no-at",
+    "deferred-closers-single",
+    "deferred-closers-nested",
+];

@@ -20,10 +20,11 @@ const crate = join(repo, "packages/markdown-core-rs");
 const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 const LIMIT = 4.5;
 
-execFileSync("cargo", ["build", "--release", "--quiet", "--example", "linear", "--target-dir", target], {
-    cwd: crate,
-    stdio: "inherit"
-});
+execFileSync(
+    "cargo",
+    ["build", "--release", "--quiet", "--features", "kernel-harness", "--example", "linear", "--target-dir", target],
+    { cwd: crate, stdio: "inherit" }
+);
 const binary = join(target, "release/examples/linear");
 const only = new Set(process.argv.slice(2));
 const shapes = execFileSync(binary, { encoding: "utf8" })
@@ -40,8 +41,8 @@ async function count(name, size) {
         "valgrind",
         [
             "--tool=callgrind",
-            `--callgrind-out-file=${join(scratch, `${name}-${size}.out`)}`,
-            "--toggle-collect=linear::run",
+            `--callgrind-out-file=${join(scratch, `${name.replaceAll(":", "-")}-${size}.out`)}`,
+            "--toggle-collect=*linear*run*",
             binary,
             name,
             String(size)
@@ -77,7 +78,7 @@ for (const { name, size } of shapes) {
     const over = ratio > LIMIT;
     if (over) failed += 1;
     console.log(
-        `${over ? "FAIL" : "ok  "} ${name.padEnd(24)} ${String(small).padStart(12)} Ir at ${size}, ` +
+        `${over ? "FAIL" : "ok  "} ${name.padEnd(32)} ${String(small).padStart(12)} Ir at ${size}, ` +
             `${String(wide).padStart(13)} at ${4 * size}: ${ratio.toFixed(2)}x`
     );
 }

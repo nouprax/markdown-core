@@ -13,8 +13,13 @@
 use crate::ast::{Kind, Node};
 use crate::construct::citation::CiteScan;
 use crate::event::Name;
-use crate::session::sum::View;
+#[cfg(test)]
+pub use crate::kernel::seam::{
+    AutolinkClose, BraTransfer, CiteScan as SeamCiteScan, DelimTransfer, EscCloseStats, PeerTail,
+    RawDestStats, RawUnescapedClose, SliceAhead, TickRunStats, UrlStats, UrlTrans, WideTickIndex,
+};
 use crate::session::tree::{CloseTail, LeafLines, OpenHead, TileItem, TileNode};
+use crate::sum::View;
 
 /// What a peer leaves for the peer after it to fuse with: for a container
 /// that is still open, what it leaves once it closes.
@@ -123,26 +128,146 @@ pub fn peer_fuses(left: RightBorder, right: LeftBorder) -> bool {
     }
 }
 
+const BODY_VACANT: u8 = 0;
+const BODY_LEFT_PLAIN: u8 = 1;
+const BODY_RIGHT_PLAIN: u8 = 2;
+const BODY_DEFS: u8 = 3;
+const BODY_TABLE: u8 = 4;
+const BODY_LEAF: u8 = 5;
+
+const LOOSE_BIT: u8 = 1 << 0;
+const HAS_BLOCK_BIT: u8 = 1 << 1;
+const LEAD_BLANK_BIT: u8 = 1 << 2;
+const TAIL_BLANK_BIT: u8 = 1 << 3;
+
+const fn encode_left_border(border: LeftBorder) -> u8 {
+    match border {
+        LeftBorder::Vacant => BODY_VACANT,
+        LeftBorder::Plain | LeftBorder::Anchor { .. } => BODY_LEFT_PLAIN,
+        LeftBorder::DefTerm | LeftBorder::DefBody => BODY_DEFS,
+        LeftBorder::TableRow => BODY_TABLE,
+        LeftBorder::LeafLines => BODY_LEAF,
+        LeftBorder::List { marker } => 0x80 | (marker & 0x7F),
+    }
+}
+
+const fn encode_right_border(border: RightBorder) -> u8 {
+    match border {
+        RightBorder::Vacant => BODY_VACANT,
+        RightBorder::Plain { .. } => BODY_RIGHT_PLAIN,
+        RightBorder::Defs => BODY_DEFS,
+        RightBorder::Table => BODY_TABLE,
+        RightBorder::Leaf => BODY_LEAF,
+        RightBorder::List { marker } => 0x80 | (marker & 0x7F),
+    }
+}
+
 /// What the lines of a list item's content do to its list.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BodyRun {
-    /// The item is loose.
-    pub loose: bool,
-    /// A block is in it.
-    pub block: bool,
-    /// A blank line is in it.
-    pub blank: bool,
+    bits: u8,
+    first: u8,
+    last: u8,
 }
 
 impl BodyRun {
-    /// The lines of `self` and then those of `next`: a block after a blank
-    /// line makes the item loose.
     #[must_use]
-    pub fn then(self, next: Self) -> Self {
+    pub const fn blank() -> Self {
         Self {
-            loose: self.loose || next.loose || (self.blank && next.block),
-            block: self.block || next.block,
-            blank: self.blank || next.blank,
+            bits: LEAD_BLANK_BIT | TAIL_BLANK_BIT,
+            first: BODY_VACANT,
+            last: BODY_VACANT,
+        }
+    }
+
+    #[must_use]
+    pub const fn block(first: LeftBorder, last: RightBorder) -> Self {
+        Self {
+            bits: HAS_BLOCK_BIT,
+            first: encode_left_border(first),
+            last: encode_right_border(last),
+        }
+    }
+
+    pub const fn mark_tail_blank(&mut self) {
+        self.bits |= TAIL_BLANK_BIT;
+    }
+
+    /// Whether a complete list item body represented by `self` makes its list loose.
+    #[must_use]
+    pub const fn is_loose(self) -> bool {
+        (self.bits & LOOSE_BIT) != 0
+            || (self.bits & (LEAD_BLANK_BIT | HAS_BLOCK_BIT)) == (LEAD_BLANK_BIT | HAS_BLOCK_BIT)
+    }
+
+    /// The lines of `self` and then those of `next`: a blank line between two
+    /// peer blocks makes the item loose unless those two peers fuse into one
+    /// wrapper block (`List` or `DefinitionList`).
+    #[must_use]
+    #[inline]
+    pub const fn then(self, next: Self) -> Self {
+        let l_block = (self.bits & HAS_BLOCK_BIT) != 0;
+        let r_block = (next.bits & HAS_BLOCK_BIT) != 0;
+        let base_loose = (self.bits | next.bits) & LOOSE_BIT;
+        match (l_block, r_block) {
+            (false, false) => {
+                let blank = if ((self.bits | next.bits) & LEAD_BLANK_BIT) != 0 {
+                    LEAD_BLANK_BIT | TAIL_BLANK_BIT
+                } else {
+                    0
+                };
+                Self {
+                    bits: base_loose | blank,
+                    first: BODY_VACANT,
+                    last: BODY_VACANT,
+                }
+            }
+            (true, false) => {
+                let lead = self.bits & LEAD_BLANK_BIT;
+                let tail = if (self.bits & TAIL_BLANK_BIT) != 0 || (next.bits & LEAD_BLANK_BIT) != 0
+                {
+                    TAIL_BLANK_BIT
+                } else {
+                    0
+                };
+                Self {
+                    bits: base_loose | HAS_BLOCK_BIT | lead | tail,
+                    first: self.first,
+                    last: self.last,
+                }
+            }
+            (false, true) => {
+                let lead = if ((self.bits | next.bits) & LEAD_BLANK_BIT) != 0 {
+                    LEAD_BLANK_BIT
+                } else {
+                    0
+                };
+                let tail = next.bits & TAIL_BLANK_BIT;
+                Self {
+                    bits: base_loose | HAS_BLOCK_BIT | lead | tail,
+                    first: next.first,
+                    last: next.last,
+                }
+            }
+            (true, true) => {
+                let between_blank =
+                    (self.bits & TAIL_BLANK_BIT) != 0 || (next.bits & LEAD_BLANK_BIT) != 0;
+                let wraps_as_one = self.last >= BODY_DEFS && self.last == next.first;
+                let seam_loose = if between_blank && !wraps_as_one {
+                    LOOSE_BIT
+                } else {
+                    0
+                };
+                Self {
+                    bits: base_loose
+                        | seam_loose
+                        | HAS_BLOCK_BIT
+                        | (self.bits & LEAD_BLANK_BIT)
+                        | (next.bits & TAIL_BLANK_BIT),
+                    first: self.first,
+                    last: next.last,
+                }
+            }
         }
     }
 }
@@ -301,6 +426,7 @@ impl ScopeStats {
             first,
             last,
             open_least_end,
+            outer_body: BodyRun::block(first, last),
             defs,
             ..Self::default()
         }
@@ -435,6 +561,11 @@ impl ScopeStats {
                 out.end = Some(rel_line_span.end);
             }
         }
+        let mut body = BodyRun::block(out.first, out.last);
+        if out.tail_blank {
+            body.mark_tail_blank();
+        }
+        out.outer_body = body;
         out
     }
 }
@@ -787,7 +918,7 @@ impl Lex {
 ///
 /// Two summaries are summed up where a node of the tree is built
 /// ([`TileStats::combine`]). A reader sums up the part that it reads
-/// ([`View`]): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
+/// (`View`): [`Bytes`], [`Depths`], [`Blocks`], [`Peers`], [`Spans`],
 /// [`Tiles`], [`Tokens`], [`Seals`], [`Loose`], [`Bares`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TileStats {
@@ -890,17 +1021,7 @@ impl TileStats {
         }
     }
 
-    /// The summary of the lines `body` of a list item, in the scope that
-    /// is its content.
-    #[must_use]
-    pub fn of_body(body: BodyRun) -> Self {
-        let mut out = Self::level();
-        out.scope.outer_body = body;
-        out
-    }
-
-    /// The summary of the one item `item`. What an item step tells is of
-    /// the scope it names: [`TileStats::of_body`].
+    /// The summary of the one item `item`.
     #[must_use]
     pub fn of_item(item: &TileItem) -> Self {
         let mut out = Self::level();
@@ -910,7 +1031,9 @@ impl TileStats {
             out.veil.open = false;
         }
         match item {
-            TileItem::ItemStep { .. } => {}
+            TileItem::ItemStep { .. } => {
+                out.scope.outer_body = BodyRun::blank();
+            }
             TileItem::Open(head) => {
                 out.balance.opens = 1;
                 out.scope = ScopeStats::of_open(head);
@@ -1441,13 +1564,16 @@ impl Peers {
                 scope.end = next_end;
             }
             scope.end_leads = false;
-            scope.loose |= left.tail_body.then(next.lead_body).loose;
+            scope.loose |= left.tail_body.then(next.lead_body).is_loose();
             // A blank line after the list item that `right` closes first
             // and before the next one of its list.
             scope.loose |=
                 fused && next.lead_blank && matches!(next.first, LeftBorder::List { .. });
             scope.lead_blank = left.lead_blank;
             scope.tail_blank = next.tail_blank;
+            if next.tail_blank {
+                scope.outer_body.mark_tail_blank();
+            }
         } else {
             if next_end.is_some() {
                 scope.end = if fused {
