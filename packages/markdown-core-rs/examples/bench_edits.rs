@@ -1,13 +1,13 @@
 //! End-to-end release benchmark across all 6 required document shapes (Spec §7.2.F).
 //!
-//! Compares `oracle::baseline_parse` (isolated pre-rewrite batch parser),
+//! Compares `markdown_core_oracle::baseline_parse` (isolated pre-rewrite batch parser),
 //! `markdown_core::parse` (unified new full parse), and `Session::submit_edits`
 //! (incremental edit transaction) over 120 edits per shape, reporting p50/p95 latencies,
 //! average work counters, RSS memory, and enforcing the 10k-short-paragraph hard gate
 //! (`incremental p95 <= 20%` of `new_full p95`).
 
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::{DialectProfile, Edit, Session};
+use markdown_core_oracle::baseline_parse;
 use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
@@ -416,7 +416,7 @@ fn main() {
         mat_ratio,
         mat_ratio * 100.0
     );
-    for st in [&s1, &s7, &s8, &s9, &s10, &s11, &s12] {
+    for st in [&s1, &s2, &s3, &s5, &s7, &s8, &s9, &s10, &s11, &s12] {
         assert!(
             st.inc_p95_us <= st.full_p95_us * 0.20,
             "Hard performance target missed on {}: incremental p95 ({:.1} us) > 20% of new_full p95 ({:.1} us)",

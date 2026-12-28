@@ -7,7 +7,7 @@ use crate::kernel::probe::{
     ByteMask, ElementSpec, InlineHooks, InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
 use crate::util::constant::HTML_CDATA_PREFIX;
-use crate::util::parts::scan_html_tag_alone_cur;
+use crate::util::parts::{scan_html_tag_alone_cur, veto_html_cut_at};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::HTML_INLINE,
@@ -28,9 +28,34 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: None,
-    inline: Some(InlineHooks::simple(scan, None)),
+    inline: Some(InlineHooks {
+        veto_cut_at: Some(veto_html_inline_cut),
+        ..InlineHooks::simple(scan, None)
+    }),
     semantic: SemanticHooks::inline(lower),
 };
+
+fn veto_html_inline_cut(
+    store: &crate::text::TextStore,
+    (from, line_no_eol, pos): (usize, usize, usize),
+    (prev2, prev1, cur_b): (u8, u8, u8),
+) -> bool {
+    let in_cdata_pair = matches!(
+        (prev1, cur_b),
+        (b'<', b'!')
+            | (b'!' | b'A', b'[')
+            | (b'[', b'C')
+            | (b'C', b'D')
+            | (b'D' | b'T', b'A')
+            | (b'A', b'T')
+    );
+    let in_close_pair = (cur_b.is_ascii_alphabetic() || cur_b == b'>')
+        && ((prev2 == b'<' && prev1 == b'/') || prev1.is_ascii_alphabetic());
+    if !in_cdata_pair && !in_close_pair {
+        return false;
+    }
+    veto_html_cut_at(store, from, line_no_eol, pos)
+}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;

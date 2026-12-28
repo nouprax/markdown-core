@@ -30,10 +30,15 @@ pub const SPEC: ElementSpec = ElementSpec {
     inline: Some(InlineHooks {
         forms_link: true,
         attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        allow_sub_cut: Some(allow_url_path_cut),
         ..InlineHooks::simple(scan, None)
     }),
     semantic: SemanticHooks::inline(lower),
 };
+
+const fn allow_url_path_cut(prev2: u8, prev1: u8, byte: u8) -> bool {
+    prev1 == b'/' && !matches!(prev2, b'/' | b':' | b'<' | b'\\') && byte.is_ascii_alphanumeric()
+}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
@@ -48,10 +53,14 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let inner_start = cur.pos();
     probe.note_opened(inner_start);
 
-    let (stop_pos, is_email) = match scan_autolink_inner_cur(&mut cur, probe.host_bounds.end) {
-        Ok(found) => found,
-        Err(miss) => return InlineOutcome::Miss(miss),
-    };
+    let ahead = probe.ahead;
+    let (stop_pos, is_email) =
+        match scan_autolink_inner_cur(&mut cur, probe.host_bounds.end, |from, end| {
+            ahead.find_autolink_stop(from, end)
+        }) {
+            Ok(found) => found,
+            Err(miss) => return InlineOutcome::Miss(miss),
+        };
 
     cur.step(1);
     let close_end = cur.pos();
@@ -85,16 +94,28 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
-    let raw_inner = view.content_str();
-    let decoded = decode_escaped_str(&raw_inner, false);
-    let dest = if state.flag == 1 {
-        format!("mailto:{decoded}")
+    let full_decoded = if view.whole_in_window {
+        decode_escaped_str(&view.content_str(), false)
     } else {
-        decoded.clone()
+        let full_s = (view.actual_bounds.start + 1).min(view.actual_bounds.end);
+        let full_e = view.actual_bounds.end.saturating_sub(1).max(full_s);
+        decode_escaped_str(&view.text.slice_str(Bounds::new(full_s, full_e)), false)
+    };
+    let dest = if state.flag == 1 {
+        format!("mailto:{full_decoded}")
+    } else {
+        full_decoded.clone()
     };
     let content = if view.content_bounds.start < view.content_bounds.end {
+        let part_decoded = if view.whole_in_window {
+            full_decoded
+        } else {
+            decode_escaped_str(&view.content_str(), false)
+        };
         vec![Node::new(
-            Kind::Text { literal: decoded },
+            Kind::Text {
+                literal: part_decoded,
+            },
             view.content_bounds,
         )]
     } else {

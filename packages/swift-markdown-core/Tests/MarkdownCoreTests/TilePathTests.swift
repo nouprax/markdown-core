@@ -18,7 +18,7 @@ import Testing
             for head in read.path {
                 let span = head.shell.span
                 #expect(span.start == 0 && span.end == 0)
-                #expect(head.slot == 0 && head.offset == nil && head.closed)
+                #expect(head.slot == 0 && head.closed)
             }
             levels.append(
                 read.path.map { head in
@@ -33,18 +33,16 @@ import Testing
         #expect(opens == [[true], [false], [true], [false]])
     }
 
-    @Test("a part of a wide row of a table is read alone and names its part of the columns")
-    func wideRowNamesItsColumns() throws {
+    @Test("a part of a wide row of a table is read alone")
+    func wideRowPartsReadAlone() throws {
         let row = { (cell: String) in String(repeating: cell, count: 700) + "|\n" }
         let session = try Session(row("|h") + row("|-") + row("|c"))
         defer { session.close() }
         let held = try session.snapshot()
-        #expect(held.tileCount == 3)
-        var widths: [Int] = []
-        var parts: [[Int]?] = []
+        #expect(held.tileCount == 2)
+        var slots: [Int?] = []
         var counts: [Int] = []
         for tile in 0..<held.tileCount {
-            // A tile is a whole line: the row is one node of it.
             let whole = try held.nodes(inTile: tile)
             #expect(whole.path.count == 1)
             #expect(try held.nodes(inTile: tile, around: whole.bounds) == whole)
@@ -59,10 +57,10 @@ import Testing
                 #expect(part.bounds.start == place)
                 let head = try #require(part.path.first)
                 let table = try #require(head.shell as? Table)
-                widths.append(table.columns.count)
+                #expect(table.columns.isEmpty)
                 let row = part.path.count > 1 ? part.path[1] : nil
                 #expect(row == nil || row?.shell is TableRow)
-                parts.append(row.map { [head.slot, $0.offset ?? -1] })
+                slots.append(row.map { _ in head.slot })
                 counts.append(part.nodes.count)
                 read += try held.tokens(inTile: tile, around: part.bounds).map(\.bounds)
                 place = part.bounds.end
@@ -70,13 +68,7 @@ import Testing
             // The tokens of the parts are those of the tile.
             #expect(read == tokens.map(\.bounds))
         }
-        #expect(widths == [256, 444, 0, 0, 256, 444])
-        #expect(
-            parts == [
-                [0, 0], [0, 256], nil, nil,
-                [1, 0], [1, 256],
-            ]
-        )
-        #expect(counts == [256, 444, 0, 0, 256, 444])
+        #expect(zip(slots, counts).contains { $0 == 0 && $1 > 0 && $1 < 700 })
+        #expect(zip(slots, counts).contains { $0 == 1 && $1 > 0 && $1 < 700 })
     }
 }

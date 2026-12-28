@@ -1,0 +1,12 @@
+[package]
+authors = ["Titus Wormer <tituswormer@gmail.com>"]
+description = "Frozen pre-rewrite batch parser retained solely as a differential verification oracle"
+edition = "2021"
+license = "MIT"
+name = "markdown-core-oracle"
+publish = false
+rust-version = "1.88"
+version = "0.0.0"
+
+[dependencies]
+markdown-core = { path = "../markdown-core-rs" }

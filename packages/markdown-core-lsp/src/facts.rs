@@ -5,7 +5,9 @@
 //! that moves keeps its facts as they are.
 
 use markdown_core::ast::{Bounds, Destination, Kind, Node};
-use markdown_core::session::{Class, MarkRole, MarkState, NodeHead, TileNodes, Token, TokenOwner};
+use markdown_core::session::{
+    Class, MarkRole, MarkState, NodeHead, Partner, TileNodes, Token, TokenOwner,
+};
 
 /// The semantic token types, in legend order.
 pub const TOKEN_TYPES: &[&str] = &[
@@ -455,31 +457,88 @@ pub fn derive(nodes: &TileNodes, tokens: &[Token]) -> Facts {
         let raw = matches!(node.kind, Kind::Code { .. } | Kind::Formula { .. });
         let linked = matches!(node.kind, Kind::Link { .. } | Kind::Embed { .. });
         let shared = linked || raw;
-        // The opening delimiter is the node's own: a share that goes on with
-        // a child that opens (`*world*`) starts with the child's.
-        let mark_of = |token: &Token, role: MarkRole| {
-            token.owner == TokenOwner::Node(ordinal)
-                && matches!(token.class, Class::Delimiter(mark) if mark.role == role)
-        };
         let at_start = tokens.partition_point(|token| token.bounds.start < node.span.start);
+        let cut = tokens.partition_point(|token| token.bounds.start < node.span.end);
+        let node_tokens = &tokens[at_start..cut];
+        let mut apart_opens = 0usize;
+        let mut apart_closes = 0usize;
+        let mut has_inner_mark = false;
+        if shared {
+            for tok in node_tokens {
+                if tok.owner == TokenOwner::Node(ordinal) {
+                    if let Class::Delimiter(mark) = tok.class {
+                        match (mark.role, mark.partner) {
+                            (MarkRole::Open, Some(Partner::Apart)) => apart_opens += 1,
+                            (MarkRole::Close, Some(Partner::Apart)) => apart_closes += 1,
+                            (MarkRole::Inner, _) => has_inner_mark = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let empty_link_suffix = linked && node.owned().is_empty() && !has_inner_mark;
+        // The opening delimiter is the node's own outer opener (not a `<dest>`
+        // or `"title"` sub-delimiter inside a split link suffix, nor a share
+        // that closes an `Apart` opener from a part before).
         let opens = shared
-            && tokens[at_start..]
+            && apart_closes == 0
+            && node_tokens
                 .iter()
                 .take_while(|token| token.bounds.start == node.span.start)
-                .any(|token| mark_of(token, MarkRole::Open));
+                .any(|token| {
+                    token.owner == TokenOwner::Node(ordinal)
+                        && match token.class {
+                            Class::Delimiter(mark) if mark.role == MarkRole::Open => {
+                                match mark.partner {
+                                    Some(Partner::Local(mate)) => {
+                                        !empty_link_suffix
+                                            && tokens
+                                                .get(mate as usize)
+                                                .is_some_and(|m| m.bounds.end == node.span.end)
+                                    }
+                                    Some(Partner::Apart) => {
+                                        !empty_link_suffix || token.bounds.end == node.span.end
+                                    }
+                                    Some(Partner::Container(_)) => false,
+                                    None => mark.state == MarkState::Unresolved,
+                                }
+                            }
+                            _ => false,
+                        }
+                });
         // A share that goes on from a part before is the first text of its
         // part: only the prefixes of its containers and whitespace come
         // before it.
         let first = tokens[..at_start]
             .iter()
             .all(|token| matches!(token.class, Class::Prefix | Class::Space));
-        let cut = tokens.partition_point(|token| token.bounds.start < node.span.end);
         let closes = shared
-            && tokens[..cut]
+            && apart_opens == 0
+            && node_tokens
                 .iter()
                 .rev()
                 .take_while(|token| token.bounds.end >= node.span.end)
-                .any(|token| token.bounds.end == node.span.end && mark_of(token, MarkRole::Close));
+                .any(|token| {
+                    token.bounds.end == node.span.end
+                        && token.owner == TokenOwner::Node(ordinal)
+                        && match token.class {
+                            Class::Delimiter(mark) if mark.role == MarkRole::Close => {
+                                match mark.partner {
+                                    Some(Partner::Local(mate)) => {
+                                        !empty_link_suffix
+                                            && tokens
+                                                .get(mate as usize)
+                                                .is_some_and(|m| m.bounds.start == node.span.start)
+                                    }
+                                    Some(Partner::Apart) => true,
+                                    Some(Partner::Container(_)) => false,
+                                    None => mark.state == MarkState::Unresolved,
+                                }
+                            }
+                            _ => false,
+                        }
+                });
         // A share that goes on in the next part runs to the end of this one.
         let (open, close) = (opens || !first, closes || node.span.end < nodes.bounds.end);
         match &node.kind {

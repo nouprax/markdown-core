@@ -3,8 +3,8 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild, ByteMask,
-    ClaimSink, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    BlockGroupEnv, BlockHooks, BlockPeerKind, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild,
+    ByteMask, ClaimSink, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::kernel::run::{advance_col_in, scan_indent};
 use crate::text::TextStore;
@@ -12,6 +12,13 @@ use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     is_blank_range, scan_indent_at, strip_line_end, trim_end_spaces_tabs, LinePos,
 };
+
+const fn peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::AnchorLine {
+        alone: (state.flag & 2) != 0,
+        blank_before: (state.flag & 4) != 0,
+    }
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLOCK_IDENTIFIER,
@@ -23,7 +30,11 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        peer_kind,
+        can_interrupt_prose: false,
         peel_prose_tail: Some(peel_prose_tail),
+        find_tail_start: Some(find_tail_block_id_open),
+        tail_end_bytes: ByteMask::of(b"#"),
         ..BlockHooks::simple(open, None)
     }),
     inline: None,
@@ -33,6 +44,30 @@ pub const SPEC: ElementSpec = ElementSpec {
         ..SemanticHooks::block(lower)
     },
 };
+
+fn find_tail_block_id_open(store: &TextStore, from: usize, line_no_eol: usize) -> Option<usize> {
+    let trim_e = trim_end_spaces_tabs(store, from, line_no_eol);
+    if trim_e < from + 3 || store.byte_at(trim_e - 1) != Some(b'#') {
+        return None;
+    }
+    let scan_lim = trim_e.saturating_sub(257);
+    let mut val_s = trim_e - 1;
+    while val_s > scan_lim && store.byte_at(val_s - 1).is_some_and(is_block_id_char) {
+        val_s -= 1;
+    }
+    if val_s == trim_e - 1 || val_s == 0 || store.byte_at(val_s - 1) != Some(b'#') {
+        return None;
+    }
+    let hash_at = val_s - 1;
+    let line_s = store.line_start_from(from);
+    if crate::util::parts::skip_spaces_tabs(store, line_s, hash_at) == hash_at {
+        return Some(from);
+    }
+    if hash_at > line_s && matches!(store.byte_at(hash_at - 1), Some(b' ' | b'\t')) {
+        return Some(trim_end_spaces_tabs(store, from, hash_at).max(from));
+    }
+    None
+}
 
 const fn is_block_id_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-'
@@ -151,8 +186,8 @@ fn peel_prose_tail(
         ElemState {
             rule: RuleId::BLOCK_IDENTIFIER,
             flag: u16::from(alone),
-            word_a: id_bounds.start as u32,
-            word_b: id_bounds.end as u32,
+            word_a: 0,
+            word_b: (id_bounds.end - id_bounds.start) as u32,
             aux: text_slot,
         },
     );
@@ -298,8 +333,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         state: ElemState {
             rule: RuleId::BLOCK_IDENTIFIER,
             flag,
-            word_a: token_bounds.start as u32,
-            word_b: token_bounds.end as u32,
+            word_a: (token_bounds.start - from) as u32,
+            word_b: (token_bounds.end - token_bounds.start) as u32,
             aux: id_slot,
         },
         flow: FlowKind::OneLine,
@@ -450,8 +485,10 @@ fn group_blocks(
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let id = view.aux_text(state.aux).unwrap_or("");
-    let tok_start = (state.word_a as usize).max(view.bounds.start);
-    let tok_end = (state.word_b as usize).max(tok_start).min(view.bounds.end);
+    let tok_start = (view.raw_bounds.start + state.word_a as usize).max(view.bounds.start);
+    let tok_end = (tok_start + state.word_b as usize)
+        .max(tok_start)
+        .min(view.bounds.end);
     Kind::Paragraph {
         content: vec![Node::new(
             Kind::Text {

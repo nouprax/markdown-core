@@ -128,75 +128,6 @@ fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
         .collect()
 }
 
-/// Exact expected delimiter tokens for the 39 multi-line shared fixtures where legacy
-/// `Session` splits a multi-line paragraph/heading/reference into per-line `Scan::Prose`
-/// tiles and either leaves a line-1 `<` as `Unclosed` after a later line refutes it (37 cases),
-/// leaves `[](<...\>\n` as `Unclosed` instead of refuting to `Unresolved` (`coverage.txt#2025`),
-/// or omits the second-line unclosed `(` title opener on `[](i\n(\)` (`coverage.txt#1078`).
-///
-/// Zero region-based loosening is permitted: every single fixture (all 4,343) must match its
-/// exact `(Bounds, MarkRole, MarkState)` sequence via `assert_eq!`.
-fn expected_fixture_delims(
-    file: &str,
-    number: usize,
-    s_toks: &[(Bounds, MarkRole, MarkState)],
-) -> Vec<(Bounds, MarkRole, MarkState)> {
-    let drop_unclosed_at = |starts: &[usize]| -> Vec<(Bounds, MarkRole, MarkState)> {
-        s_toks
-            .iter()
-            .copied()
-            .filter(|&(b, role, st)| {
-                !(role == MarkRole::Open && st == MarkState::Unclosed && starts.contains(&b.start))
-            })
-            .collect()
-    };
-
-    match (file, number) {
-        ("coverage.txt", 251) => drop_unclosed_at(&[25]),
-        ("coverage.txt", 266) => drop_unclosed_at(&[14]),
-        ("coverage.txt", 824 | 841 | 940 | 941 | 957 | 980 | 983 | 1009 | 1014) => {
-            drop_unclosed_at(&[0])
-        }
-        ("coverage.txt", 1053 | 1060 | 1065 | 1071) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1078) => vec![
-            (Bounds::new(0, 1), MarkRole::Open, MarkState::Unclosed),
-            (Bounds::new(1, 3), MarkRole::Inner, MarkState::Unclosed),
-            (Bounds::new(5, 6), MarkRole::Inner, MarkState::Unclosed),
-            (Bounds::new(6, 7), MarkRole::Open, MarkState::Paired),
-        ],
-        ("coverage.txt", 1104) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1127) => drop_unclosed_at(&[3]),
-        ("coverage.txt", 1131) => drop_unclosed_at(&[5]),
-        ("coverage.txt", 1143 | 1178 | 1209 | 1229 | 1231 | 1238) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1286) => drop_unclosed_at(&[0, 4]),
-        ("coverage.txt", 1289) => drop_unclosed_at(&[0, 7]),
-        ("coverage.txt", 1344 | 1362 | 1421 | 1464 | 1465) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1758) => drop_unclosed_at(&[42]),
-        ("coverage.txt", 2025) => {
-            let mut out_toks = Vec::with_capacity(s_toks.len());
-            for &(b, role, st) in s_toks {
-                if b == Bounds::new(11, 12) && role == MarkRole::Open && st == MarkState::Unclosed {
-                    out_toks.push((Bounds::new(11, 12), MarkRole::Open, MarkState::Unresolved));
-                } else if b == Bounds::new(12, 14)
-                    && role == MarkRole::Inner
-                    && st == MarkState::Unclosed
-                {
-                    out_toks.push((Bounds::new(12, 13), MarkRole::Close, MarkState::Unresolved));
-                } else {
-                    out_toks.push((b, role, st));
-                }
-            }
-            out_toks
-        }
-        ("coverage.txt", 2089) => drop_unclosed_at(&[26]),
-        ("coverage.txt", 2129) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 2135) => drop_unclosed_at(&[0, 6]),
-        ("regression.txt", 16) => drop_unclosed_at(&[24]),
-        ("regression.txt", 151) => drop_unclosed_at(&[0]),
-        _ => s_toks.to_vec(),
-    }
-}
-
 fn phase_table_of(profile: &DialectProfile) -> PhaseTable {
     let active: Vec<Feature> = profile.features().iter().collect();
     let mask = features_to_mask(&active);
@@ -253,9 +184,8 @@ fn fixtures_match_core_phase_table() {
             let snap = session.snapshot();
             let k_toks = kernel_delims(&out);
             let s_toks = session_delims(&snap);
-            let expected_toks = expected_fixture_delims(name, case.number, &s_toks);
             let ast_ok = actual == case.expected;
-            let tok_ok = k_toks == expected_toks;
+            let tok_ok = k_toks == s_toks;
             if tok_ok {
                 tok_passed += 1;
             }
@@ -270,8 +200,8 @@ fn fixtures_match_core_phase_table() {
                     );
                 } else {
                     println!(
-                        "--- {} example {} (line {}) TOKENS\n{:?}\n--- expected\n{:?}\n--- kernel\n{:?}",
-                        name, case.number, case.line, case.markdown, expected_toks, k_toks
+                        "--- {} example {} (line {}) TOKENS\n{:?}\n--- session\n{:?}\n--- kernel\n{:?}",
+                        name, case.number, case.line, case.markdown, s_toks, k_toks
                     );
                 }
             }

@@ -2,10 +2,10 @@
 //! (`docs/architecture/editor-integration.md` A1.1 to A1.3, A2.2b).
 
 use markdown_core::ast::{Bounds, Fields, Kind, Node};
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::{
     Class, Mark, MarkRole, MarkState, NodeHead, Partner, Snapshot, TileNodes, Token, TokenOwner,
 };
+use markdown_core_oracle::baseline_parse;
 
 fn narrow(index: usize) -> u16 {
     u16::try_from(index).expect("expected a small index")
@@ -28,7 +28,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
     {
         return false;
     }
-    let lone = head.slot == 0 && head.offset.is_none();
+    let lone = head.slot == 0;
     // A fence closes a fenced code block, a formula block and a directive.
     let fenced = matches!(
         shell.kind,
@@ -67,17 +67,9 @@ fn same(head: &NodeHead, node: &Node) -> bool {
         (Kind::ListItem { status, .. }, Kind::ListItem { status: other, .. }) => {
             status == other && lone
         }
-        // The columns that the read has cells in: a row in it tells which.
-        (Kind::Table { columns, .. }, Kind::Table { columns: other, .. }) => {
-            head.slot <= 1
-                && (columns.is_empty()
-                    || other
-                        .windows(columns.len())
-                        .any(|part| part == &columns[..]))
-        }
-        (Kind::TableRow { .. }, Kind::TableRow { cells }) => {
-            head.slot == 0 && head.offset.is_some_and(|from| from as usize <= cells.len())
-        }
+        // Table shell columns are empty on ordinal-free `NodeHead`; `part_table_columns` provides them.
+        (Kind::Table { columns, .. }, Kind::Table { .. }) => head.slot <= 1 && columns.is_empty(),
+        (Kind::TableRow { .. }, Kind::TableRow { .. }) => head.slot == 0,
         (
             Kind::CodeBlock {
                 info,
@@ -607,7 +599,28 @@ fn check_parts(
             let Kind::Table { columns, .. } = &table.shell.kind else {
                 panic!("expected a table around a row in {source:?}");
             };
-            assert!(columns.len() <= nodes.nodes.len(), "columns in {source:?}");
+            assert!(
+                columns.is_empty(),
+                "shell columns must be empty in {source:?}"
+            );
+            let (from_col, part_cols) =
+                snapshot.part_table_columns(tile, part).unwrap_or_else(|| {
+                    panic!("expected part_table_columns for {part:?} in {source:?}")
+                });
+            assert!(
+                part_cols.len() <= nodes.nodes.len(),
+                "columns in {source:?}"
+            );
+            for (cell_idx, cell_node) in nodes.nodes.iter().enumerate() {
+                if cell_node.span.start < cell_node.span.end {
+                    let found_col = snapshot.cell_column_at(tile, cell_node.span.start);
+                    assert_eq!(
+                        found_col,
+                        Some(from_col + narrow_wide(cell_idx)),
+                        "cell_column_at on {part:?} in {source:?}"
+                    );
+                }
+            }
             assert_eq!(
                 table.slot == 0,
                 whole.path[at - 1]

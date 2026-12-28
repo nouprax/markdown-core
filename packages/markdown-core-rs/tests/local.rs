@@ -104,11 +104,9 @@ fn one_character_lists_two_tiles_at_most() {
                     let diff = commit(&mut session, &profile, &[edit]);
                     assert!(diff.tiles.len() <= 2, "{name} at {place}: {:?}", diff.tiles);
                     assert!(
-                        diff.tiles
-                            .iter()
-                            .all(|tile| !tile.causes.has(Cause::Container)),
+                        diff.containers.is_empty(),
                         "{name} at {place}: {:?}",
-                        diff.tiles
+                        diff.containers
                     );
                 }
             }
@@ -165,6 +163,10 @@ const VERBATIM: &[&str] = &[
     "quoted-comment-line",
     "metadata",
     "long-solid-code",
+    "long-dest-line",
+    "long-attr-line",
+    "long-wide-backtick-code",
+    "quoted-inline-paragraph",
 ];
 
 /// Shapes whose numbers are in inline text only where a feature is on:
@@ -206,6 +208,10 @@ fn inline_scripts_in_each_shape() {
                 let mut session =
                     Session::open(&source, profile.clone()).expect("expected a session");
                 for count in 0..script.len() {
+                    let was_snap = session.snapshot();
+                    let was_host = was_snap
+                        .tile_at_byte(at + count)
+                        .and_then(|tile| was_snap.tile_bounds_at(tile));
                     let diff = commit(
                         &mut session,
                         &profile,
@@ -214,6 +220,12 @@ fn inline_scripts_in_each_shape() {
                     let snapshot = session.snapshot();
                     let host = snapshot.tile_at_byte(at).expect("expected a tile");
                     let host = snapshot.tile_bounds_at(host);
+                    let floor = match (was_host, host) {
+                        (Some(was_b), Some(now_b)) => Some(was_b.start.min(now_b.start)),
+                        (_, now_opt) => now_opt.map(|b| b.start),
+                    };
+                    let host_item = diff.tiles.iter().find(|tile| tile.after == host);
+                    let host_split = host_item.is_some_and(|tile| tile.before.is_none());
                     // Lines of a paragraph that a loose end ties are
                     // one tile: the host's tile takes those lines in, or
                     // lets them go, and no other tile is listed.
@@ -222,9 +234,10 @@ fn inline_scripts_in_each_shape() {
                         .iter()
                         .filter(|tile| tile.after != host)
                         .all(|tile| {
-                            tile.before.is_none() != tile.after.is_none()
+                            let split_head = host_split && tile.before == was_host;
+                            (split_head || (tile.before.is_none() != tile.after.is_none()))
                                 && tile.before.or(tile.after).is_some_and(|bounds| {
-                                    host.is_some_and(|host| bounds.start >= host.start)
+                                    floor.is_some_and(|lo| bounds.start >= lo)
                                 })
                         });
                     assert!(
@@ -390,57 +403,79 @@ fn first_tile_of_a_container_of_10000_lines() {
     }
 }
 
-/// The tiles of `diff` with `Cause::Container`, as their new bounds.
+/// The container bounds reported in `diff.containers`.
 fn contained(diff: &EditDiff) -> Vec<Bounds> {
-    diff.tiles
-        .iter()
-        .filter(|tile| tile.causes.has(Cause::Container))
-        .filter_map(|tile| tile.after)
-        .collect()
+    diff.containers.iter().map(|item| item.bounds).collect()
 }
 
 /// A2.2a: an identifier line that comes after a list, a callout and a
 /// table, and goes, and the attributes of an opener that become others:
-/// each tile of that container is listed with `Cause::Container`, and the
-/// path of each reads as a fresh parse's (`commit` checks both).
+/// `diff.containers` reports the surviving multi-tile container in `O(1)`
+/// without flooding untouched interior tiles in `diff.tiles`, and the path
+/// of each tile reads as a fresh parse's (`commit` checks both).
 #[test]
 fn container_fields_reach_each_tile() {
+    use markdown_core::session::ShellField;
     let profile = DialectProfile::core();
-    for (name, body, tiles) in [
-        ("list", "- one\n- two\n- three\n", 3),
-        ("callout", "> [!note] Title\n> one\n>\n> two\n", 2),
-        ("table", "| a | b |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n", 3),
+    for (name, body) in [
+        ("list", "- one\n- two\n- three\n"),
+        ("callout", "> [!note] Title\n> one\n>\n> two\n"),
+        ("table", "| a | b |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n"),
     ] {
         let source = format!("Lead.\n\n{body}\nTail.\n");
         let mut session = Session::open(&source, profile.clone()).expect("expected a session");
         let at = 7 + body.len();
         let line = "\n#name#\n";
         let came = commit(&mut session, &profile, &[Edit::insert(at, line)]);
-        assert!(
-            contained(&came).len() >= tiles,
+        assert_eq!(
+            contained(&came),
+            vec![Bounds::new(7, at + 7)],
             "{name}: an identifier came: {:?}",
-            came.tiles
+            came.containers
         );
         assert!(
-            contained(&came)
-                .iter()
-                .all(|tile| tile.start >= 7 && tile.end <= at + 1),
+            came.containers[0].altered_fields.has(ShellField::Anchor),
             "{name}: {:?}",
-            came.tiles
+            came.containers
         );
+        assert!(came.tiles.len() <= 3, "{name}: {:?}", came.tiles);
         let went = commit(&mut session, &profile, &[Edit::delete(at, at + line.len())]);
-        assert!(
-            contained(&went).len() >= tiles,
+        let want_bounds = session
+            .snapshot()
+            .container_bounds(1, 0)
+            .expect("expected container");
+        assert_eq!(
+            contained(&went),
+            vec![want_bounds],
             "{name}: an identifier went: {:?}",
-            went.tiles
+            went.containers
         );
+        assert!(
+            went.containers[0].altered_fields.has(ShellField::Anchor),
+            "{name}: {:?}",
+            went.containers
+        );
+        assert!(went.tiles.len() <= 3, "{name}: {:?}", went.tiles);
     }
 
     let source = ":::box{.one}\nfirst\n\nsecond\n\nthird\n:::\n\nTail.\n";
     let mut session = Session::open(source, profile.clone()).expect("expected a session");
     let at = source.find("one").expect("expected the class");
     let diff = commit(&mut session, &profile, &[Edit::replace(at, at + 3, "two")]);
-    assert!(contained(&diff).len() >= 3, "attributes: {:?}", diff.tiles);
+    assert_eq!(
+        diff.containers.len(),
+        1,
+        "attributes: {:?}",
+        diff.containers
+    );
+    assert!(
+        diff.containers[0]
+            .altered_fields
+            .has(ShellField::Attributes),
+        "attributes: {:?}",
+        diff.containers
+    );
+    assert_eq!(diff.tiles.len(), 1, "attributes: {:?}", diff.tiles);
 }
 
 /// What a link of `snapshot` named `label` leads to.
@@ -636,6 +671,7 @@ fn diff_offsets_in_wide_units() {
     for (find, with) in [
         ("猫 Head", "🦀🦀 Head"),
         ("/v1", "/𝒳2"),
+        ("- 🦀 one\n", "- 🦀 one\n\n"),
         ("- 猫 two\n", "- 猫 two\n\n- 🦀\n"),
         ("𝒳 [ref]", "[ref]"),
         ("# ", ""),
@@ -683,10 +719,22 @@ fn diff_offsets_in_wide_units() {
             assert_eq!(read(1), usize::from(tile.after.is_some()));
             if let Some(new) = tile.after {
                 assert_eq!((read(4), read(4)), want(&next, new), "{find:?}");
-                let part = tile.touched.expect("expected a part");
-                assert_eq!((read(4), read(4)), want(&next, part), "{find:?}");
+                assert_eq!(read(4), tile.touched_parts.len(), "{find:?}");
+                for &part in &tile.touched_parts {
+                    assert_eq!((read(4), read(4)), want(&next, part), "{find:?}");
+                }
             }
             assert_eq!(read(1), usize::from(tile.causes.bits()));
+        }
+        assert_eq!(read(4), diff.containers.len(), "{find:?}");
+        for item in &diff.containers {
+            assert_eq!(
+                read(8),
+                usize::try_from(item.opener_owner.0).expect("expected an owner")
+            );
+            assert_eq!((read(4), read(4)), want(&next, item.bounds), "{find:?}");
+            assert_eq!(read(2), usize::from(item.depth), "{find:?}");
+            assert_eq!(read(1), usize::from(item.altered_fields.bits()), "{find:?}");
         }
         assert_eq!(cursor, sent.len());
         text = next;
@@ -800,10 +848,6 @@ fn token_and_node_offsets_in_wide_units() {
             for head in &nodes.path {
                 heads += 1;
                 assert_eq!(fields.number(4), head.slot as usize);
-                assert_eq!(fields.flag(), head.offset.is_some());
-                if let Some(offset) = head.offset {
-                    assert_eq!(fields.number(4), offset as usize);
-                }
                 assert_eq!(fields.flag(), head.closed);
                 assert_eq!(fields.flag(), head.opener.is_some());
                 if let Some(opener) = head.opener {
@@ -1077,4 +1121,520 @@ fn a_block_whose_lines_start_elsewhere_is_read_anew() {
         commit(&mut session, &profile, &[Edit::replace(0, 6, "[^x]: ")]);
         assert_eq!(session.snapshot().text(), source);
     }
+}
+
+/// Fast deterministic `N` vs `4N` work-counter gate: local edits across single-line,
+/// multi-line, multi-piece formula/link/citation, nested cross-bracket, deferred-closer,
+/// and email-seam shapes must touch `O(1)` pieces and `O(log N)` tree steps.
+#[test]
+fn local_edit_work_counters_are_bounded() {
+    let profile = DialectProfile::core();
+    let mut base_counters: std::collections::BTreeMap<String, markdown_core::session::Counters> =
+        std::collections::BTreeMap::new();
+    let mut check_bounded = |case_id: String, size: usize, snap: &Snapshot| {
+        let label = format!("{case_id}({size})");
+        let c = snap.counters();
+        assert_eq!(
+            c.full_fallbacks, 0,
+            "{label}: fallback {:?}",
+            c.fallback_reasons
+        );
+        assert!(
+            c.created_blocks <= 8,
+            "{label}: created_blocks={} exceeded O(1) bound ({c:?})",
+            c.created_blocks
+        );
+        assert!(
+            c.created_inlines <= 128,
+            "{label}: created_inlines={} exceeded O(1) bound ({c:?})",
+            c.created_inlines
+        );
+        assert!(
+            c.scanned_bytes <= 16_384,
+            "{label}: scanned_bytes={} exceeded O(1) bound ({c:?})",
+            c.scanned_bytes
+        );
+        assert!(
+            c.materialized_nodes <= 16,
+            "{label}: materialized_nodes={} exceeded O(1) bound ({c:?})",
+            c.materialized_nodes
+        );
+        assert!(
+            c.tree_steps <= 512,
+            "{label}: tree_steps={} exceeded O(log N) bound ({c:?})",
+            c.tree_steps
+        );
+        if size == 400 {
+            base_counters.insert(case_id, c.clone());
+        } else if let Some(base) = base_counters.get(&case_id) {
+            assert!(
+                c.created_blocks <= base.created_blocks + 2,
+                "{label}: created_blocks grew linearly from {} at 400 to {} at {size} ({c:?})",
+                base.created_blocks,
+                c.created_blocks
+            );
+            assert!(
+                c.created_inlines <= base.created_inlines.max(4) * 2 + 8,
+                "{label}: created_inlines grew linearly from {} at 400 to {} at {size} ({c:?})",
+                base.created_inlines,
+                c.created_inlines
+            );
+            assert!(
+                c.scanned_bytes <= base.scanned_bytes.max(1_024) * 2,
+                "{label}: scanned_bytes grew linearly from {} at 400 to {} at {size} ({c:?})",
+                base.scanned_bytes,
+                c.scanned_bytes
+            );
+            assert!(
+                c.materialized_nodes <= base.materialized_nodes + 6,
+                "{label}: materialized_nodes grew linearly from {} at 400 to {} at {size} ({c:?})",
+                base.materialized_nodes,
+                c.materialized_nodes
+            );
+            assert!(
+                c.tree_steps <= base.tree_steps.max(16) * 2 + 16,
+                "{label}: tree_steps grew faster than O(log N) from {} at 400 to {} at {size} ({c:?})",
+                base.tree_steps,
+                c.tree_steps
+            );
+        }
+    };
+
+    for size in [400usize, 1_600] {
+        for shape_name in [
+            "long-paragraph",
+            "quoted-comment",
+            "quoted-comment-line",
+            "wide-table",
+            "wide-table-head",
+            "wide-table-pipe",
+            "wide-table-body-pipe",
+            "long-line-anchor",
+            "long-line-pipes",
+            "long-line-cell",
+            "long-link-open",
+            "long-link-close",
+            "long-cite-open",
+            "long-cite-close",
+            "long-formula-open",
+            "long-formula-close",
+            "long-dest-line",
+            "long-attr-line",
+            "long-wide-backtick-code",
+            "nested-cross-pairs",
+        ] {
+            let (_, _, build) = shapes::CASES
+                .iter()
+                .find(|(each, _, _)| *each == shape_name)
+                .expect("expected shape");
+            let (source, base_edit) = build(size);
+            let places: &[&str] = if shapes::FIXED.contains(&shape_name) {
+                &["middle"]
+            } else {
+                &["start", "middle", "end"]
+            };
+            for &place in places {
+                let step = shapes::edit_at(&source, base_edit.clone(), place);
+                let mut session =
+                    Session::open(&source, profile.clone()).expect("expected session");
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, std::slice::from_ref(&step))
+                    .expect("expected valid edit");
+                check_bounded(format!("{shape_name}@{place}"), size, &after);
+            }
+        }
+
+        // BOF `*` and `[` marker insert/delete on `nested-cross-pairs` and `deferred-closers-*`.
+        for shape_name in [
+            "nested-cross-pairs",
+            "deferred-closers-single",
+            "deferred-closers-nested",
+        ] {
+            let (_, _, build) = shapes::CASES
+                .iter()
+                .find(|(each, _, _)| *each == shape_name)
+                .expect("expected shape");
+            let (source, _) = build(size);
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            for (step_ord, step) in [
+                Edit::insert(0, "*"),
+                Edit::delete(0, 1),
+                Edit::insert(0, "["),
+                Edit::delete(0, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(format!("bof:{shape_name}#{step_ord}"), size, &after);
+            }
+        }
+
+        // Spread edits on `deferred-closers-single` and `deferred-closers-nested`.
+        for shape_name in ["deferred-closers-single", "deferred-closers-nested"] {
+            let (_, _, build) = shapes::CASES
+                .iter()
+                .find(|(each, _, _)| *each == shape_name)
+                .expect("expected shape");
+            let (source, _) = build(size);
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            for (step_ord, step) in shapes::spread(&source).into_iter().enumerate() {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(format!("spread:{shape_name}#{step_ord}"), size, &after);
+            }
+        }
+
+        // Email seam insert/delete on `long-paragraph-with-email`.
+        {
+            let (_, _, build) = shapes::CASES
+                .iter()
+                .find(|(each, _, _)| *each == "long-paragraph-with-email")
+                .expect("expected email shape");
+            let (source, _) = build(size);
+            let at_pos = source.find("@example.com").expect("expected email");
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            for (step_ord, step) in [Edit::insert(at_pos, " "), Edit::delete(at_pos, at_pos + 1)]
+                .into_iter()
+                .enumerate()
+            {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(
+                    format!("seam:long-paragraph-with-email#{step_ord}"),
+                    size,
+                    &after,
+                );
+            }
+        }
+
+        // Adversarial multi-piece inline formulas containing periods, colons, operators, and URL
+        // trigger letters whose interior prose remains plain content (`|Δpieces| = O(1)` on veil/unveil),
+        // plus interior edits inside multi-piece formulas containing `+`, `=`, `*` delimiter characters.
+        for (kind_label, chunk) in [
+            ("period-words", "with 0.5 "),
+            ("plain-ops", "f(x, 0.5) / 2 "),
+        ] {
+            let mut doc = String::with_capacity(size * chunk.len() + 16);
+            doc.push_str("$$");
+            for _ in 0..size {
+                doc.push_str(chunk);
+            }
+            doc.push_str("end$$\n");
+            let mut session = Session::open(&doc, profile.clone()).expect("expected session");
+            let close_pos = doc.len() - 2;
+            for (step_ord, step) in [
+                Edit::replace(0, 1, "x"),
+                Edit::replace(0, 1, "$"),
+                Edit::replace(close_pos, close_pos + 1, "x"),
+                Edit::replace(close_pos, close_pos + 1, "$"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(
+                    format!("adversarial-formula:{kind_label}#{step_ord}"),
+                    size,
+                    &after,
+                );
+                let text = after.text();
+                let fresh = Session::open(&text, profile.clone()).expect("expected fresh session");
+                checks::check_same(&text, &after, &fresh.snapshot());
+            }
+        }
+
+        {
+            let chunk = "a + b = c * d ";
+            let mut doc = String::with_capacity(size * chunk.len() + 16);
+            doc.push_str("$$");
+            for _ in 0..size {
+                doc.push_str(chunk);
+            }
+            doc.push_str("end$$\n");
+            let mid_pos = 2 + (size / 2) * chunk.len();
+            let close_inner = doc.len() - 6;
+            let mut session = Session::open(&doc, profile.clone()).expect("expected session");
+            for (step_ord, step) in [
+                Edit::insert(2, "x "),
+                Edit::delete(2, 4),
+                Edit::insert(mid_pos, "x "),
+                Edit::delete(mid_pos, mid_pos + 2),
+                Edit::insert(close_inner, "x "),
+                Edit::delete(close_inner, close_inner + 2),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(
+                    format!("adversarial-formula:rich-ops-inner#{step_ord}"),
+                    size,
+                    &after,
+                );
+                let text = after.text();
+                let fresh = Session::open(&text, profile.clone()).expect("expected fresh session");
+                checks::check_same(&text, &after, &fresh.snapshot());
+            }
+        }
+
+        // `DELIM_WORD_INNER` (`Subscripts`) across an untouched multi-piece formula containing
+        // spaces (`is_word_break == false`): edits on an earlier piece before the formula must
+        // touch `O(1)` pieces while pairing `~...~` identically to a fresh full parse.
+        {
+            let mut doc = String::with_capacity(size * 10 + 1_400);
+            for _ in 0..70 {
+                doc.push_str("leadword ");
+            }
+            let mark_at = doc.len();
+            doc.push('x');
+            for _ in 0..600 {
+                doc.push('a');
+            }
+            doc.push_str("$$");
+            for _ in 0..size {
+                doc.push_str("with 0.5 ");
+            }
+            doc.push_str("end$$b~\n");
+            let mut session = Session::open(&doc, profile.clone()).expect("expected session");
+            for (step_ord, step) in [
+                Edit::replace(mark_at, mark_at + 1, "~"),
+                Edit::replace(mark_at, mark_at + 1, "x"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rev = session.snapshot().revision();
+                let (after, _) = session
+                    .submit_edits(rev, &[step])
+                    .expect("expected valid edit");
+                check_bounded(format!("subscript-across-formula#{step_ord}"), size, &after);
+                let text = after.text();
+                let fresh = Session::open(&text, profile.clone()).expect("expected fresh session");
+                checks::check_same(&text, &after, &fresh.snapshot());
+            }
+        }
+
+        // `flip:*` multi-piece inline veil/unveil toggles (`**x** [x](u "t") `x`` typed back-to-front)
+        // plus an edit inside the folded veiled interior (`O(1)` `PieceRecord` updates & `O(log N)` `tree_steps`).
+        const FLIP_SCRIPT: &str = "**x** [x](u \"t\") `x`";
+        for shape_name in [
+            "long-line-runs",
+            "long-line-unresolved",
+            "long-links-unresolved",
+            "long-solid",
+            "long-solid-pairs",
+            "long-dest-line",
+            "long-attr-line",
+            "long-wide-backtick-code",
+        ] {
+            let (_, _, build) = shapes::CASES
+                .iter()
+                .find(|(each, _, _)| *each == shape_name)
+                .expect("expected flip shape");
+            let (source, _) = build(size);
+            let all = shapes::spread(&source);
+            let places: Vec<usize> = (0..4)
+                .rev()
+                .map(|step| all[(all.len() - 1) * step / 3].range.start)
+                .collect();
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            let mut prev_at: Option<usize> = None;
+            for (p_ord, at) in places.into_iter().enumerate() {
+                for count in 0..FLIP_SCRIPT.len() {
+                    let step_edit = Edit::insert(at + count, &FLIP_SCRIPT[count..=count]);
+                    let rev = session.snapshot().revision();
+                    let (after, _) = session
+                        .submit_edits(rev, std::slice::from_ref(&step_edit))
+                        .expect("expected valid flip edit");
+                    check_bounded(format!("flip:{shape_name}@p{p_ord}c{count}"), size, &after);
+
+                    if count == 17 && p_ord == 1 {
+                        let text_veiled = after.text();
+                        let fresh_v = Session::open(&text_veiled, profile.clone())
+                            .expect("expected fresh veiled session");
+                        checks::check_same(&text_veiled, &after, &fresh_v.snapshot());
+
+                        if let Some(far_at) = prev_at {
+                            if far_at > at + 64 {
+                                let mut mid_veil = at + (far_at - at) / 2;
+                                while mid_veil < far_at
+                                    && (!text_veiled.is_char_boundary(mid_veil)
+                                        || text_veiled.as_bytes().get(mid_veil) == Some(&b'`'))
+                                {
+                                    mid_veil += 1;
+                                }
+                                if mid_veil < far_at {
+                                    let rev_m1 = session.snapshot().revision();
+                                    let (after_m1, _) = session
+                                        .submit_edits(rev_m1, &[Edit::insert(mid_veil, "z")])
+                                        .expect("expected mid-veil insert");
+                                    check_bounded(
+                                        format!("flip-mid-ins:{shape_name}"),
+                                        size,
+                                        &after_m1,
+                                    );
+                                    let text_m1 = after_m1.text();
+                                    let fresh_m1 = Session::open(&text_m1, profile.clone())
+                                        .expect("expected fresh mid-veil session");
+                                    checks::check_same(&text_m1, &after_m1, &fresh_m1.snapshot());
+
+                                    let rev_m2 = session.snapshot().revision();
+                                    let (after_m2, _) = session
+                                        .submit_edits(
+                                            rev_m2,
+                                            &[Edit::delete(mid_veil, mid_veil + 1)],
+                                        )
+                                        .expect("expected mid-veil delete");
+                                    check_bounded(
+                                        format!("flip-mid-del:{shape_name}"),
+                                        size,
+                                        &after_m2,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if p_ord == 1 {
+                    let snap = session.snapshot();
+                    let text_done = snap.text();
+                    let fresh_done = Session::open(&text_done, profile.clone())
+                        .expect("expected fresh unveiled session");
+                    checks::check_same(&text_done, &snap, &fresh_done.snapshot());
+                }
+                prev_at = Some(at);
+            }
+        }
+    }
+
+    // Full benchmark scale (`4_000 -> 16_000`) gate for `wide-table-body-pipe`.
+    let mut wide_base: std::collections::BTreeMap<String, markdown_core::session::Counters> =
+        std::collections::BTreeMap::new();
+    for size in [4_000usize, 16_000] {
+        let (_, _, build) = shapes::CASES
+            .iter()
+            .find(|(each, _, _)| *each == "wide-table-body-pipe")
+            .expect("expected wide-table-body-pipe");
+        let (source, base_edit) = build(size);
+        for place in ["start", "middle", "end"] {
+            let step = shapes::edit_at(&source, base_edit.clone(), place);
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            let rev = session.snapshot().revision();
+            let (after, _) = session
+                .submit_edits(rev, std::slice::from_ref(&step))
+                .expect("expected valid edit");
+            let c = after.counters();
+            let key = format!("wide-table-body-pipe@{place}");
+            if place != "end" {
+                assert!(!c.ran_to_eof, "{key}@{size}: ran_to_eof ({c:?})");
+            }
+            assert!(
+                c.tree_steps <= 512,
+                "{key}@{size}: tree_steps={} ({c:?})",
+                c.tree_steps
+            );
+            if size == 4_000 {
+                wide_base.insert(key, c.clone());
+            } else if let Some(base) = wide_base.get(&key) {
+                assert!(
+                    c.created_blocks <= base.created_blocks + 2
+                        && c.created_inlines <= base.created_inlines.max(4) * 2 + 8
+                        && c.tree_steps <= base.tree_steps.max(16) * 2 + 16,
+                    "{key}: 4000->16000 counters grew ({base:?} -> {c:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn directive_opener_on_comment_block_unveils_lines() {
+    let profile = DialectProfile::core();
+    let (source, _) = shapes::CASES
+        .iter()
+        .find(|(each, _, _)| *each == "comment-block")
+        .expect("expected comment-block")
+        .2(SIZE);
+    let opener = ":::\n";
+    let mut session = Session::open(&source, profile.clone()).expect("expected session");
+    let first = session.snapshot();
+    for count in 0..opener.len() {
+        commit(
+            &mut session,
+            &profile,
+            &[Edit::insert(count, &opener[count..=count])],
+        );
+    }
+    for count in (0..opener.len()).rev() {
+        commit(&mut session, &profile, &[Edit::delete(count, count + 1)]);
+    }
+    let last = session.snapshot();
+    assert_eq!(last.text(), source);
+    checks::check_same(&source, &last, &first);
+}
+
+#[test]
+fn quoted_comment_container_breaks_unveil() {
+    let profile = DialectProfile::core();
+    let span_lines = 400usize;
+    let (source, _) = shapes::CASES
+        .iter()
+        .find(|(each, _, _)| *each == "quoted-comment")
+        .expect("expected quoted-comment")
+        .2(span_lines);
+    let mid_line = source
+        .find("> comment line 00200\n")
+        .expect("expected mid line");
+    let mut session = Session::open(&source, profile.clone()).expect("expected session");
+    let first = session.snapshot();
+    // Break the enclosing blockquote at line 200 without touching `%`, then restore `>`.
+    commit(
+        &mut session,
+        &profile,
+        &[Edit::delete(mid_line, mid_line + 2)],
+    );
+    commit(&mut session, &profile, &[Edit::insert(mid_line, "> ")]);
+    let last = session.snapshot();
+    assert_eq!(last.text(), source);
+    checks::check_same(&source, &last, &first);
+
+    // Same invariant inside a `:::box` directive container when `:::\n` closes the box mid-comment.
+    let mut boxed = String::from(":::box\n%%\n");
+    for idx in 0..span_lines {
+        boxed.push_str(&format!("comment line {idx:05}\n"));
+    }
+    boxed.push_str("%%\n:::\n");
+    let box_mid = boxed
+        .find("comment line 00200\n")
+        .expect("expected mid line");
+    let mut box_session = Session::open(&boxed, profile.clone()).expect("expected session");
+    let box_first = box_session.snapshot();
+    commit(
+        &mut box_session,
+        &profile,
+        &[Edit::insert(box_mid, ":::\n")],
+    );
+    commit(
+        &mut box_session,
+        &profile,
+        &[Edit::delete(box_mid, box_mid + 4)],
+    );
+    let box_last = box_session.snapshot();
+    assert_eq!(box_last.text(), boxed);
+    checks::check_same(&boxed, &box_last, &box_first);
 }

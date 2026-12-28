@@ -21,6 +21,9 @@ pub const SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         peel_line_tail: Some(peel_line_tail),
+        find_tail_start: Some(find_tail_attr_open),
+        veto_cut_at: Some(veto_attr_cut),
+        tail_end_bytes: ByteMask::of(b"}"),
         ..InlineHooks::simple(scan, None)
     }),
     semantic: SemanticHooks {
@@ -37,6 +40,64 @@ pub const SPEC: ElementSpec = ElementSpec {
     },
 };
 
+const fn veto_attr_cut(
+    _store: &TextStore,
+    _span: (usize, usize, usize),
+    (_prev2, prev1, byte): (u8, u8, u8),
+) -> bool {
+    matches!(prev1, b' ' | b'\t') && byte == b'{'
+}
+
+fn find_tail_attr_open(store: &TextStore, from: usize, line_no_eol: usize) -> Option<usize> {
+    let trim_e = trim_end_spaces_tabs(store, from, line_no_eol);
+    if trim_e <= from || store.byte_at(trim_e - 1) != Some(b'}') {
+        return None;
+    }
+    if has_odd_prior_slashes(store, from, trim_e - 1) {
+        return None;
+    }
+
+    let line_s = store.line_start_from(from);
+    let mut search_hi = trim_e - 1;
+    let has_quotes = store.has_quote_in(Bounds::new(line_s, trim_e));
+    let mut cand_open: Option<usize> = None;
+    let mut attempts = 0usize;
+
+    while let Some(brace_at) = store.rfind_open_brace(line_s, search_hi) {
+        if !has_odd_prior_slashes(store, line_s, brace_at) {
+            if cand_open.is_none() {
+                cand_open = Some(brace_at);
+            }
+            if !has_quotes {
+                return Some(brace_at);
+            }
+            let cur = store.cursor_in(Bounds::new(brace_at, trim_e));
+            if scan_attributes_cur(&cur, brace_at, trim_e, false).is_ok_and(|p| p.end_pos == trim_e)
+            {
+                return Some(brace_at);
+            }
+            attempts += 1;
+            if attempts >= 4 {
+                break;
+            }
+        }
+        if brace_at <= line_s {
+            break;
+        }
+        search_hi = brace_at;
+    }
+    cand_open
+}
+
+fn has_odd_prior_slashes(store: &TextStore, floor: usize, mut pos: usize) -> bool {
+    let mut slashes = 0usize;
+    while pos > floor && store.byte_at(pos - 1) == Some(b'\\') {
+        slashes += 1;
+        pos -= 1;
+    }
+    slashes % 2 == 1
+}
+
 fn peel_line_tail_attributes(
     store: &TextStore,
     content_start: usize,
@@ -46,22 +107,30 @@ fn peel_line_tail_attributes(
     if trimmed_end <= content_start || store.byte_at(trimmed_end - 1) != Some(b'}') {
         return None;
     }
-    let mut cur = store.cursor_in(Bounds::new(content_start, trimmed_end));
-    while let Some(b) = cur.peek() {
-        let pos = cur.pos();
-        if b == b'\\' && cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation()) {
-            cur.step(2);
-            continue;
-        }
-        if b == b'{' {
-            if let Ok(parsed) = scan_attributes(store, pos, trimmed_end, true) {
-                if parsed.end_pos == trimmed_end {
-                    let text_end = trim_end_spaces_tabs(store, content_start, pos);
-                    return Some((text_end, pos, parsed));
-                }
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut search_before = trimmed_end - 1;
+    while let Some(brace_pos) = store.rfind_open_brace(content_start, search_before) {
+        if !has_odd_prior_slashes(store, content_start, brace_pos) {
+            candidates.push(brace_pos);
+            let after_ws_or_start = brace_pos == content_start
+                || matches!(store.byte_at(brace_pos - 1), Some(b' ' | b'\t'));
+            if after_ws_or_start && !store.has_quote_in(Bounds::new(brace_pos + 1, trimmed_end - 1))
+            {
+                break;
             }
         }
-        cur.step(1);
+        if brace_pos <= content_start {
+            break;
+        }
+        search_before = brace_pos;
+    }
+    for &pos in candidates.iter().rev() {
+        if let Ok(parsed) = scan_attributes(store, pos, trimmed_end, true) {
+            if parsed.end_pos == trimmed_end {
+                let text_end = trim_end_spaces_tabs(store, content_start, pos);
+                return Some((text_end, pos, parsed));
+            }
+        }
     }
     None
 }
@@ -96,6 +165,41 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         });
     }
     probe.note_opened((pos + 1).min(probe.host_bounds.end));
+
+    if let Some(ahead_res) = probe.ahead.find_attr_close(pos + 1, probe.host_bounds.end) {
+        match ahead_res {
+            Err(Miss::Exhausted { .. }) => {
+                return InlineOutcome::Miss(Miss::Exhausted {
+                    read_to: probe.host_bounds.end,
+                });
+            }
+            Err(Miss::Refused { at }) => {
+                return InlineOutcome::Miss(Miss::Refused {
+                    at: (at + 1).min(probe.host_bounds.end),
+                });
+            }
+            Ok((end, false)) => {
+                probe.sink.push_parsed_attrs_leaves(
+                    RuleId::ATTRIBUTES_INLINE,
+                    Bounds::new(pos, end),
+                    &[],
+                    NONE_LINK,
+                );
+                return InlineOutcome::Atom {
+                    next_pos: end,
+                    read_to: end,
+                    state: ElemState {
+                        rule: RuleId::ATTRIBUTES_INLINE,
+                        flag: 0,
+                        word_a: 0,
+                        word_b: 0,
+                        aux: NONE_LINK,
+                    },
+                };
+            }
+            Ok((_end, true)) => {}
+        }
+    }
 
     let parsed = match scan_attributes_cur(&cur, pos, probe.host_bounds.end, false) {
         Ok(pa) => pa,
@@ -141,18 +245,36 @@ fn lower_inline(
     _block_anc: Option<String>,
     _block_attrs: Attributes,
 ) -> InlineNodeAction {
-    let attrs = if (state.aux & (1u32 << 31)) != 0 {
-        view.aux_attrs(state.aux & 0x7FFF_FFFF)
+    if !view.whole_in_window || view.omit_text_data {
+        return InlineNodeAction::InlineAttrs {
+            anchor: None,
+            attrs: Attributes::default(),
+            fallback_literal: view.raw_inline_literal(false, false, false),
+        };
+    }
+    let (anchor, attrs) = if state.aux != NONE_LINK && (state.aux & (1u32 << 31)) != 0 {
+        let attrs = view
+            .aux_attrs(state.aux & 0x7FFF_FFFF)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let anchor = view.leaves.iter().find_map(|leaf| {
+            (leaf.flag == 1)
+                .then(|| leaf.text.as_deref().map(str::to_string))
+                .flatten()
+        });
+        (anchor, attrs)
     } else {
-        Attributes::default()
+        let cur = view.text.cursor_in_with_holes(view.raw_bounds, view.holes);
+        match scan_attributes_cur(
+            &cur,
+            view.raw_bounds.start,
+            view.raw_bounds.end,
+            state.flag != 0,
+        ) {
+            Ok(parsed) => (parsed.anchor, parsed.attrs),
+            Err(_) => (None, Attributes::default()),
+        }
     };
-    let anchor = view.leaves.iter().find_map(|leaf| {
-        (leaf.flag == 1)
-            .then(|| leaf.text.as_deref().map(str::to_string))
-            .flatten()
-    });
     InlineNodeAction::InlineAttrs {
         anchor,
         attrs,

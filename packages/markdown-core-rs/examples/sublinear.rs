@@ -11,18 +11,31 @@
 //! and every unit conversion and line lookup, on `<size>` bytes. Their base
 //! sizes step from 64 KiB to 16 MiB, so the gate covers 64 KiB up to 64 MiB.
 
-use markdown_core::ast::Bounds;
-use markdown_core::session::{DialectProfile, Edit, EditDiff, Revision, Session, Snapshot, Unit};
+use markdown_core::ast::{Bounds, Node};
+use markdown_core::session::{
+    Class, DialectProfile, Edit, EditDiff, Revision, Session, Snapshot, Unit,
+};
 use markdown_core::text::TextStore;
 use std::env;
 use std::hint::black_box;
 
+#[path = "../tests/diffs/mod.rs"]
+mod diffs;
 #[path = "../tests/shapes/mod.rs"]
 mod shapes;
 use shapes::{
-    edit_at, spread, AROUND, BATCH, CASCADE_CASES, CASES, FIXED, LINES, LISTED, NEXT_CASES,
-    NEXT_FIXED, NEXT_SPREAD, SCRIPT, SPREAD,
+    edit_at, spread, AROUND, BATCH, CASCADE_CASES, CASES, DEEP_READ, FIXED, LINES, SCRIPT, SPREAD,
 };
+
+fn count_tree_nodes(roots: &[Node]) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&Node> = roots.iter().collect();
+    while let Some(cur) = stack.pop() {
+        total += 1;
+        stack.extend(cur.owned());
+    }
+    total
+}
 
 /// Every reader of the tile at byte `at`: what is counted.
 #[inline(never)]
@@ -58,7 +71,7 @@ fn run_read(snapshot: &Snapshot, at: usize) -> usize {
 /// its token `token`: what is counted in each shape, and all that is in a
 /// shape of one long line, where a tile is as long as its line.
 #[inline(never)]
-fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
+fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> (usize, usize) {
     let tile = snapshot
         .tile_at_byte(black_box(at))
         .expect("expected a tile");
@@ -67,6 +80,7 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     let tokens = snapshot
         .tile_tokens_in(tile, part)
         .expect("expected a part");
+    let node_count = count_tree_nodes(&nodes.nodes) + nodes.path.len();
     let mut sum = nodes.nodes.len() + nodes.path.len() + tokens.len();
     // The containers of the tile: a part has the nodes of its tile that
     // it is cut in after them.
@@ -87,6 +101,19 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> usize {
     }
     let owner = snapshot.tile_owner_at(tile).expect("expected a tile");
     sum += snapshot.tile_index_of(owner).expect("expected a tile");
+    (black_box(sum), node_count)
+}
+
+/// Delimiter partner lookup across fixed-count token ordinals (`O(log B + piece)`
+/// independent of inline AST nesting depth `d`).
+#[inline(never)]
+fn run_partner(snapshot: &Snapshot, tile: usize, ords: &[u32]) -> usize {
+    let mut sum = 0usize;
+    for &ord in ords {
+        if let Some((far_tile, far_ord)) = snapshot.partner_of(tile, black_box(ord)) {
+            sum += far_tile + far_ord as usize;
+        }
+    }
     black_box(sum)
 }
 
@@ -113,6 +140,14 @@ const TEXT_CASES: &[(&str, usize)] = &[
     ("text-1m", 1 << 20),
     ("text-4m", 4 << 20),
     ("text-16m", 16 << 20),
+];
+
+/// Shapes additionally exercised under BOF `*`/`[` insert/delete flips.
+const BOF_MARKER_SHAPES: &[&str] = &[
+    "loose-end-paragraph",
+    "nested-cross-pairs",
+    "deferred-closers-single",
+    "deferred-closers-nested",
 ];
 
 /// Text of about `size` bytes with every scalar width and line ending.
@@ -162,52 +197,97 @@ fn run(session: &mut Session, edits: &[Edit]) -> (Snapshot, EditDiff) {
     (snap, diff)
 }
 
+fn count_altered_parts(after_snap: &Snapshot, diff: &EditDiff) -> usize {
+    let mut altered_parts = 0usize;
+    for tile_item in &diff.tiles {
+        if let Some(after_bounds) = tile_item.after {
+            let tile_idx = after_snap
+                .tile_index_of(tile_item.owner)
+                .expect("expected surviving or added tile");
+            if tile_item.touched_parts.is_empty() {
+                let mut at = after_bounds.start;
+                if at == after_bounds.end {
+                    altered_parts += 1;
+                } else {
+                    while at < after_bounds.end {
+                        let part_bounds = after_snap
+                            .tile_part_bounds(tile_idx, Bounds::new(at, at))
+                            .expect("expected part");
+                        altered_parts += 1;
+                        at = part_bounds.end.max(at + 1);
+                    }
+                }
+            } else {
+                for &part_span in &tile_item.touched_parts {
+                    let mut at = part_span.start;
+                    if at >= part_span.end {
+                        altered_parts += 1;
+                    } else {
+                        while at < part_span.end {
+                            let part_bounds = after_snap
+                                .tile_part_bounds(tile_idx, Bounds::new(at, at))
+                                .expect("expected part");
+                            altered_parts += 1;
+                            at = part_bounds.end.max(at + 1);
+                        }
+                    }
+                }
+            }
+        } else {
+            altered_parts += 1;
+        }
+    }
+    altered_parts
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() {
     let arguments: Vec<String> = env::args().skip(1).collect();
     match arguments.as_slice() {
         [] => {
             for (name, size, _) in CASES {
-                let sort = |name: &str| {
-                    if LISTED.contains(&name) {
-                        " listed"
-                    } else {
-                        ""
-                    }
+                let read_sort = if DEEP_READ.contains(name) {
+                    " deep-read"
+                } else {
+                    ""
                 };
-                println!("{name} {size}{}", sort(name));
+                let write_sort = if DEEP_READ.contains(name) || *name == "quoted-inline-paragraph" {
+                    " cascade"
+                } else {
+                    ""
+                };
                 if SPREAD.contains(name) {
+                    println!("{name} {size} spread");
                     for kind in ["write", "flip"] {
-                        let each = format!("{kind}:{name}");
-                        println!("{each} {size}{}", sort(&each));
+                        println!("{kind}:{name} {size}{write_sort}");
                     }
-                    println!("read:{name} {size}");
+                    println!("read:{name} {size}{read_sort}");
                 } else if !FIXED.contains(name) {
+                    println!("{name} {size}");
                     for place in ["start", "end"] {
-                        let each = format!("{name}@{place}");
-                        println!("{each} {size}{}", sort(&each));
+                        println!("{name}@{place} {size}");
                     }
-                    println!("write:{name} {size}{}", sort(name));
-                    println!("read:{name} {size}");
+                    println!("write:{name} {size}{write_sort}");
+                    println!("read:{name} {size}{read_sort}");
+                } else {
+                    println!("{name} {size}");
                 }
-            }
-            println!("{} {}", BATCH.0, BATCH.1);
-            for (name, size) in TEXT_CASES {
-                println!("{name} {size}");
-            }
-        }
-        [flag] if flag == "--report-pending" => {
-            for (name, size, _) in NEXT_CASES {
-                println!("{name} {size} constant-output");
-                if NEXT_SPREAD.contains(name) {
-                    println!("max-spread:{name} {size} constant-output");
-                } else if !NEXT_FIXED.contains(name) {
-                    for place in ["start", "end"] {
-                        println!("{name}@{place} {size} constant-output");
-                    }
+                if DEEP_READ.contains(name) {
+                    println!("partner:{name} {size}");
+                }
+                if BOF_MARKER_SHAPES.contains(name) {
+                    println!("bof-markers:{name} {size}");
+                }
+                if *name == "long-paragraph-with-email" {
+                    println!("seam:{name} {size}");
                 }
             }
             for (name, size, _) in CASCADE_CASES {
                 println!("{name} {size} cascade");
+            }
+            println!("{} {}", BATCH.0, BATCH.1);
+            for (name, size) in TEXT_CASES {
+                println!("{name} {size}");
             }
         }
         [name, size] if name.starts_with("text-") => {
@@ -237,45 +317,136 @@ fn main() {
             drop(black_box(out));
         }
         [name, size] => {
-            let (max_spread, name) = match name.strip_prefix("max-spread:") {
-                Some(name) => (true, name),
+            let (partner_mode, name) = match name.strip_prefix("partner:") {
+                Some(rest) => (true, rest),
                 None => (false, name.as_str()),
             };
+            let (bof_markers, name) = match name.strip_prefix("bof-markers:") {
+                Some(rest) => (true, rest),
+                None => (false, name),
+            };
+            let (email_seam, name) = match name.strip_prefix("seam:") {
+                Some(rest) => (true, rest),
+                None => (false, name),
+            };
             let (flip, name) = match name.strip_prefix("flip:") {
-                Some(name) => (true, name),
+                Some(rest) => (true, rest),
                 None => (false, name),
             };
             let (write, name) = match name.strip_prefix("write:") {
-                Some(name) => (true, name),
+                Some(rest) => (true, rest),
                 None => (flip, name),
             };
             let (read, name) = match name.strip_prefix("read:") {
-                Some(name) => (true, name),
+                Some(rest) => (true, rest),
                 None => (false, name),
             };
             let (name, place) = name.split_once('@').unwrap_or((name, "middle"));
+            let is_cascade = CASCADE_CASES.iter().any(|(each, _, _)| *each == name);
             let (_, _, builder) = CASES
                 .iter()
-                .chain(NEXT_CASES.iter())
                 .chain(CASCADE_CASES.iter())
                 .find(|(each, _, _)| *each == name)
                 .expect("expected a shape");
-            let (source, edit) = builder(size.parse().expect("expected a size"));
-            let is_spread = SPREAD.contains(&name) || NEXT_SPREAD.contains(&name);
+            let parsed_size: usize = size.parse().expect("expected a size");
+            let (source, edit) = builder(parsed_size);
+            let is_spread = SPREAD.contains(&name);
             let mut session =
                 Session::open(&source, DialectProfile::core()).expect("expected open session");
-            if max_spread {
-                let mut worst = 0usize;
-                for edit in spread(&source) {
-                    let mut one = Session::open(&source, DialectProfile::core())
-                        .expect("expected open session");
-                    let out = run(black_box(&mut one), black_box(std::slice::from_ref(&edit)));
-                    worst = worst.max(out.1.tiles.len());
-                    drop(black_box(out));
-                }
-                println!("{worst}");
+
+            if partner_mode {
+                let snapshot = session.snapshot();
+                let mid = edit_at(&source, edit, "middle").range.start;
+                let tile = snapshot.tile_at_byte(mid).expect("expected a tile");
+                let tokens = snapshot.tile_tokens(tile).expect("expected tokens");
+                let all_delims: Vec<u32> = tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tok)| matches!(tok.class, Class::Delimiter(_)))
+                    .map(|(tok_idx, _)| u32::try_from(tok_idx).expect("expected u32"))
+                    .collect();
+                assert!(!all_delims.is_empty(), "expected delimiters in {name}");
+                let chosen: Vec<u32> = (0..16)
+                    .map(|slot| all_delims[(all_delims.len() - 1) * slot / 15])
+                    .collect();
+                let sum = run_partner(black_box(&snapshot), tile, black_box(&chosen));
+                black_box(sum);
                 return;
             }
+
+            if bof_markers {
+                for step_edit in [
+                    Edit::insert(0, "*"),
+                    Edit::delete(0, 1),
+                    Edit::insert(0, "["),
+                    Edit::delete(0, 1),
+                ] {
+                    let out = run(
+                        black_box(&mut session),
+                        black_box(std::slice::from_ref(&step_edit)),
+                    );
+                    drop(black_box(out));
+                }
+                if name == "deferred-closers-single" {
+                    let line_end = source.find("\n\nafter\n").expect("expected tail");
+                    for step_edit in [
+                        Edit::insert(line_end, "](/url)"),
+                        Edit::delete(line_end, line_end + 7),
+                    ] {
+                        let out = run(
+                            black_box(&mut session),
+                            black_box(std::slice::from_ref(&step_edit)),
+                        );
+                        drop(black_box(out));
+                    }
+                }
+                return;
+            }
+
+            if email_seam {
+                let at_mark = source.find("@example.com").expect("expected email");
+                for step_edit in [
+                    Edit::insert(at_mark, " "),
+                    Edit::delete(at_mark, at_mark + 1),
+                ] {
+                    let out = run(
+                        black_box(&mut session),
+                        black_box(std::slice::from_ref(&step_edit)),
+                    );
+                    drop(black_box(out));
+                }
+                return;
+            }
+
+            if name == "repeated-bof-insert" && !write && !read {
+                for step_idx in 0..32 {
+                    let step_edit = Edit::insert(0, format!("Head {step_idx:05} paragraph.\n\n"));
+                    let out = run(
+                        black_box(&mut session),
+                        black_box(std::slice::from_ref(&step_edit)),
+                    );
+                    drop(black_box(out));
+                }
+                println!("1");
+                return;
+            }
+
+            if name == "repeated-midpoint-insert" && !write && !read {
+                let needle = format!("Paragraph {:05}", parsed_size / 2);
+                let mid_pos = source.find(&needle).expect("expected midpoint paragraph");
+                for step_idx in 0..32 {
+                    let step_edit =
+                        Edit::insert(mid_pos, format!("Mid {step_idx:05} paragraph.\n\n"));
+                    let out = run(
+                        black_box(&mut session),
+                        black_box(std::slice::from_ref(&step_edit)),
+                    );
+                    drop(black_box(out));
+                }
+                println!("1");
+                return;
+            }
+
             if write {
                 let places: Vec<usize> = if is_spread {
                     let all = spread(&source);
@@ -290,23 +461,32 @@ fn main() {
                 } else {
                     vec![edit_at(&source, edit, "middle").range.start]
                 };
+                let is_write_cascade =
+                    DEEP_READ.contains(&name) || name == "quoted-inline-paragraph";
+                let mut total_parts = 0usize;
                 for at in places {
                     for count in 0..SCRIPT.len() {
-                        let edit = Edit::insert(at + count, &SCRIPT[count..=count]);
-                        let out = run(
+                        let step_edit = Edit::insert(at + count, &SCRIPT[count..=count]);
+                        let (after_snap, diff) = run(
                             black_box(&mut session),
-                            black_box(std::slice::from_ref(&edit)),
+                            black_box(std::slice::from_ref(&step_edit)),
                         );
-                        drop(black_box(out));
+                        if is_write_cascade {
+                            total_parts += count_altered_parts(&after_snap, &diff);
+                        }
+                        drop(black_box((after_snap, diff)));
                     }
+                }
+                if is_write_cascade {
+                    println!("{total_parts}");
                 }
                 return;
             }
             if is_spread && !read {
-                for edit in spread(&source) {
+                for step_edit in spread(&source) {
                     let out = run(
                         black_box(&mut session),
-                        black_box(std::slice::from_ref(&edit)),
+                        black_box(std::slice::from_ref(&step_edit)),
                     );
                     drop(black_box(out));
                 }
@@ -318,39 +498,61 @@ fn main() {
                 let places: Vec<usize> = if is_spread {
                     spread(&source)
                         .iter()
-                        .map(|edit| edit.range.start)
+                        .map(|step_edit| step_edit.range.start)
                         .collect()
                 } else {
                     ["start", "middle", "end"]
                         .iter()
-                        .map(|place| edit_at(&source, edit.clone(), place).range.start)
+                        .map(|p| edit_at(&source, edit.clone(), p).range.start)
                         .collect()
                 };
                 let mut sum = 0;
+                let mut returned_nodes = 0usize;
                 for (step, at) in places.iter().enumerate() {
                     let tile = snapshot.tile_at_byte(*at).expect("expected a tile");
                     let count = snapshot.tile_tokens(tile).expect("expected a tile").len();
                     let token =
                         u32::try_from(count * step / places.len()).expect("expected a token");
-                    sum += run_read_part(black_box(&snapshot), *at, token);
-                    if !LINES.contains(&name) && !NEXT_SPREAD.contains(&name) {
+                    let (part_sum, part_nodes) = run_read_part(black_box(&snapshot), *at, token);
+                    sum += part_sum;
+                    returned_nodes += part_nodes;
+                    if !LINES.contains(&name) {
                         sum += run_read(black_box(&snapshot), *at);
                     }
                     if AROUND.contains(&name) {
                         sum += run_read_around(black_box(&snapshot), *at);
                     }
                 }
+                if DEEP_READ.contains(&name) {
+                    println!("{returned_nodes}");
+                }
                 black_box(sum);
-            } else {
-                let edit = edit_at(&source, edit, place);
-                let out = run(
+            } else if is_cascade {
+                let before_snap = session.snapshot();
+                let (after_snap, diff) = run(
                     black_box(&mut session),
                     black_box(std::slice::from_ref(&edit)),
+                );
+                let after_text = after_snap.text();
+                diffs::check_diff(&after_text, &before_snap, &after_snap, &diff);
+                let fresh_sess = Session::open(&after_text, DialectProfile::core())
+                    .expect("expected open session");
+                assert_eq!(
+                    after_snap.materialize_ast(),
+                    fresh_sess.snapshot().materialize_ast()
+                );
+                let altered_parts = count_altered_parts(&after_snap, &diff);
+                println!("{altered_parts}");
+            } else {
+                let step_edit = edit_at(&source, edit, place);
+                let out = run(
+                    black_box(&mut session),
+                    black_box(std::slice::from_ref(&step_edit)),
                 );
                 println!("{}", out.1.tiles.len());
                 drop(black_box(out));
             }
         }
-        _ => panic!("expected no arguments, --report-pending, or a shape and a size"),
+        _ => panic!("expected no arguments or a shape and a size"),
     }
 }

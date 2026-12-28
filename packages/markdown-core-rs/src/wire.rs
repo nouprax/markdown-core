@@ -172,10 +172,6 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
     let mut content = core::mem::take(&mut tile.nodes);
     for head in tile.path {
         out.u32(head.slot);
-        out.bool(head.offset.is_some());
-        if let Some(offset) = head.offset {
-            out.u32(offset);
-        }
         out.bool(head.closed);
         out.bool(head.opener.is_some());
         if let Some(opener) = head.opener {
@@ -227,13 +223,22 @@ pub fn encode_diff(
         if let Some(old) = tile.before {
             out.bounds(old, before, unit);
         }
-        // A tile that is has a part that reads otherwise.
         out.bool(tile.after.is_some());
-        if let (Some(new), Some(part)) = (tile.after, tile.touched) {
+        if let Some(new) = tile.after {
             out.bounds(new, after, unit);
-            out.bounds(part, after, unit);
+            out.count(tile.touched_parts.len());
+            for &part in &tile.touched_parts {
+                out.bounds(part, after, unit);
+            }
         }
         out.u8(tile.causes.bits());
+    }
+    out.count(diff.containers.len());
+    for container in &diff.containers {
+        out.u64(container.opener_owner.0);
+        out.bounds(container.bounds, after, unit);
+        out.bytes.extend_from_slice(&container.depth.to_le_bytes());
+        out.u8(container.altered_fields.bits());
     }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }

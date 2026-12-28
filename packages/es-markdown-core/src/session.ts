@@ -96,35 +96,45 @@ export interface CommittedEdit {
  *   leaf, its container openers or its tokens) changed.
  * - `reference`: a definition one of its hosts looks up appeared, went or
  *   resolves to another target.
- * - `container`: a field of a container around the tile changed (a list's
- *   `tight`, a table's columns, a fence's `closed`, opener attributes or a
- *   block identifier), with the tile's own source unchanged.
  */
-export type Cause = "text" | "structure" | "reference" | "container";
+export type Cause = "text" | "structure" | "reference";
+
+/** Which shell field of an enclosing container changed in a `ContainerDelta`. */
+export type ShellField = "anchor" | "attributes" | "callout" | "codeInfo" | "closed" | "tight" | "columns" | "level";
+
+/** One container shell whose properties changed without invalidating untouched interior tiles. */
+export interface ContainerDelta {
+    readonly openerOwner: number;
+    readonly bounds: Bounds;
+    readonly depth: number;
+    readonly alteredFields: readonly ShellField[];
+}
 
 /** One changed tile. `before` is `null` for an inserted tile and `after` is
- * `null` for a removed one. `touched` is the part of `after` that does not
- * read as it did: `Snapshot.tileNodesIn` and `Snapshot.tileTokensIn` read it
- * alone, and what the tile holds before it and after it reads as it did, but
- * for where it is. All are in the session's `TextUnit`. */
+ * `null` for a removed one. `touchedParts` lists the disjoint sub-ranges of
+ * `after` that do not read as they did: `Snapshot.tileNodesIn` and
+ * `Snapshot.tileTokensIn` read them alone, and what the tile holds outside them
+ * reads as it did, but for where it is. All are in the session's `TextUnit`. */
 export interface TileDelta {
     readonly owner: number;
     readonly before: Bounds | null;
     readonly after: Bounds | null;
-    readonly touched: Bounds | null;
+    readonly touchedParts: readonly Bounds[];
     readonly causes: readonly Cause[];
 }
 
 /**
- * What `Session.applyEdits` committed: the text edits and every tile that is
- * not what it was, ordered by new position, then old. A tile that is not
- * listed is unchanged except for the shift `textEdits` gives.
+ * What `Session.applyEdits` committed: the text edits, every tile that is
+ * not what it was (ordered by new position, then old), and every enclosing
+ * container whose shell fields changed. A tile that is not listed is unchanged
+ * except for the shift `textEdits` gives.
  */
 export interface EditDiff {
     readonly baseRevision: number;
     readonly newRevision: number;
     readonly textEdits: readonly CommittedEdit[];
     readonly tiles: readonly TileDelta[];
+    readonly containers: readonly ContainerDelta[];
 }
 
 /** Options when opening an incremental `Session`. */

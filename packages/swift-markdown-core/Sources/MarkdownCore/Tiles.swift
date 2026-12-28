@@ -106,9 +106,6 @@ public struct NodeHead: Sendable, Hashable {
     /// `0` and the content after them `1`, each `: ` of a definition is one
     /// more, and a node that holds one list has `0`.
     public let slot: Int
-    /// How many nodes of that list are before the read, where the node
-    /// counts them: the column of the first cell, in a row of a table.
-    public let offset: Int?
     /// Whether the fence that closes the node is there, where a fence
     /// does: a fenced code block, a formula block, a directive. A node
     /// that no fence closes is closed.
@@ -119,14 +116,13 @@ public struct NodeHead: Sendable, Hashable {
     /// Whether two heads tell the same of nodes that are the same.
     public static func == (one: NodeHead, other: NodeHead) -> Bool {
         AnyHashable(one.shell) == AnyHashable(other.shell) && one.slot == other.slot
-            && one.offset == other.offset && one.closed == other.closed && one.opener == other.opener
+            && one.closed == other.closed && one.opener == other.opener
     }
 
     /// Hashes what ``==`` tells apart.
     public func hash(into hasher: inout Hasher) {
         hasher.combine(AnyHashable(shell))
         hasher.combine(slot)
-        hasher.combine(offset)
         hasher.combine(closed)
         hasher.combine(opener)
     }

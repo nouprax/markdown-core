@@ -1,15 +1,33 @@
 //! Isolated `L3` block quote (`> ...`) container element.
 
 use crate::ast::{Attributes, Bounds, Kind, Node};
-use crate::contract::{ElemState, Miss, Phase, RuleId, NONE_LINK};
+use crate::contract::{ElemState, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BlockHooks, BlockProbe, BlockSidecar, BuiltChild, ByteMask, CommandHooks,
-    ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockPeerKind, BlockProbe, BlockSidecar, BuiltChild,
+    ByteMask, CommandHooks, ContOutcome, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    SemanticHooks, PREFIX_SPACE_LEAF,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     consume_indent_cols, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::Plain { takes_anchor: true }
+}
+
+fn shell_of(_view: &LowerView<'_>, _state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Callout {
+            variant: None,
+            collapsed: None,
+            title: None,
+            content: Vec::new(),
+        },
+        0,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLOCK_QUOTE,
@@ -25,7 +43,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks::simple(open, Some(cont))),
+    block: Some(BlockHooks {
+        cont_prefix_bytes: ByteMask::of(b" \t>"),
+        peer_kind,
+        shell_of: Some(shell_of),
+        ..BlockHooks::simple(open, Some(cont))
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),
@@ -34,6 +57,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     },
 };
 
+#[allow(clippy::cast_possible_truncation)]
 fn scan_quote_prefix(probe: &mut BlockProbe<'_, '_>) -> Result<usize, usize> {
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     let start_lp = LinePos::new(probe.cursor.pos(), probe.start_col, probe.virt_spaces);
@@ -44,6 +68,29 @@ fn scan_quote_prefix(probe: &mut BlockProbe<'_, '_>) -> Result<usize, usize> {
     let after_mark = LinePos::new(non_blank.pos + 1, non_blank.col + 1, 0);
     let (_, next_lp) =
         consume_indent_cols(probe.store, line_no_eol, after_mark, 0, 1).unwrap_or((0, after_mark));
+    let depth = probe.containers.len() as u16;
+    if start_lp.pos < non_blank.pos {
+        probe.emit_leaf(
+            Bounds::new(start_lp.pos, non_blank.pos),
+            RecTag::SPACE,
+            PREFIX_SPACE_LEAF,
+            depth,
+        );
+    }
+    probe.emit_leaf(
+        Bounds::new(non_blank.pos, after_mark.pos),
+        RecTag::PREFIX,
+        0,
+        depth,
+    );
+    if after_mark.pos < next_lp.pos {
+        probe.emit_leaf(
+            Bounds::new(after_mark.pos, next_lp.pos),
+            RecTag::SPACE,
+            PREFIX_SPACE_LEAF,
+            depth,
+        );
+    }
     probe.set_out_spaces(next_lp.virt_spaces);
     Ok(next_lp.pos)
 }

@@ -122,16 +122,14 @@ public data class ContainerOpener(
  * ([ContainerOpener.headNodes]): the title of a callout, the head of a table,
  * the label of a directive and the term of a definition are `0` and the
  * content after them `1`, each `: ` of a definition is one more, and a node
- * that holds one list has `0`. [offset] tells how many nodes of that list are
- * before the read, where the node counts them: the column of the first cell,
- * in a row of a table. [closed] tells whether the fence that closes the node
- * is there, where a fence does: a fenced code block, a formula block, a
- * directive; a node that no fence closes is closed. [opener] is present in the read that the node starts in.
+ * that holds one list has `0`. [closed] tells whether the fence that closes
+ * the node is there, where a fence does: a fenced code block, a formula block,
+ * a directive; a node that no fence closes is closed. [opener] is present in
+ * the read that the node starts in.
  */
 public data class NodeHead(
     public val shell: Markup,
     public val slot: Int,
-    public val offset: Int?,
     public val closed: Boolean,
     public val opener: ContainerOpener?,
 )

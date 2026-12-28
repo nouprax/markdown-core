@@ -257,12 +257,13 @@ fn lower_inline(
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
+    let full = view.actual_bounds;
     let is_embed = (state.flag & 1) != 0;
     let open_len = if is_embed { 3 } else { 2 };
-    let dest_start = (view.bounds.start + open_len).min(view.bounds.end);
-    let dest_end = (view.bounds.start + state.word_a as usize)
+    let dest_start = (full.start + open_len).min(full.end);
+    let dest_end = (full.start + state.word_a as usize)
         .max(dest_start)
-        .min(view.bounds.end);
+        .min(full.end);
     let written = view.text.slice_str(Bounds::new(dest_start, dest_end));
 
     let dest = match written.find('#') {
@@ -287,8 +288,8 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let mut label = if state.word_b == u32::MAX {
         None
     } else {
-        let l_start = (view.bounds.start + state.word_b as usize).min(view.bounds.end);
-        let l_end = view.bounds.end.saturating_sub(2).max(l_start);
+        let l_start = (full.start + state.word_b as usize).min(full.end);
+        let l_end = full.end.saturating_sub(2).max(l_start);
         let raw_label = view.text.slice_str(Bounds::new(l_start, l_end));
         if is_embed {
             Some(raw_label)

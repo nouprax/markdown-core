@@ -1,9 +1,8 @@
 //! Print the canonical AST dump of a Markdown file.
 //!
-//! `markdown-core FILE` prints the dump; `markdown-core --events FILE`
-//! prints the event stream; `markdown-core --batch FILE` reads records, each
-//! a byte count, a line ending, and that many bytes of Markdown, and prints
-//! the dump of each as a record too.
+//! `markdown-core FILE` prints the dump; `markdown-core --batch FILE` reads
+//! records, each a byte count, a line ending, and that many bytes of Markdown,
+//! and prints the dump of each as a record too.
 
 use std::io::Write;
 use std::{env, fs, io, process};
@@ -11,10 +10,10 @@ use std::{env, fs, io, process};
 fn main() {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let (mode, path) = match arguments.as_slice() {
-        [flag, path] if flag == "--events" || flag == "--batch" => (flag.as_str(), path),
+        [flag, path] if flag == "--batch" => (flag.as_str(), path),
         [path] => ("", path),
         _ => {
-            eprintln!("usage: markdown-core [--events | --batch] FILE");
+            eprintln!("usage: markdown-core [--batch] FILE");
             process::exit(2);
         }
     };
@@ -36,12 +35,8 @@ fn main() {
             process::exit(1);
         }
     };
-    if mode == "--events" {
-        print!("{}", markdown_core::events(&source));
-    } else {
-        let document = markdown_core::parse(&source);
-        print!("{}", markdown_core::dump::dump(&document, &source));
-    }
+    let document = markdown_core::parse(&source);
+    print!("{}", markdown_core::dump::dump(&document, &source));
 }
 
 /// Parse each record of `input` and print its dump as a record.

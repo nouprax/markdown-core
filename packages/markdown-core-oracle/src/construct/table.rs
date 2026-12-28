@@ -401,11 +401,7 @@ fn flow_start(
         let part = ParseState {
             bytes: &bytes,
             definitions: Definitions::default(),
-            profile: text.profile,
-            lookup: None,
-            store: None,
             known: &[],
-            prior: None,
         };
         let first = Point {
             index: 0,

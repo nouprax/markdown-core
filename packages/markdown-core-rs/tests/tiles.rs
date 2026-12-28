@@ -249,14 +249,14 @@ fn tiles_end_before_what_leaves_their_chain() {
     let cases: [(&str, &[&str]); 8] = [
         ("a\n```\nx\n", &["a\n", "```\n", "x\n"]),
         ("x\n    o|p\n-|-\n", &["x\n", "    o|p\n-|-\n"]),
-        ("t\n: a\n: b\n", &["t\n: a\n", ": b\n"]),
+        ("t\n: a\n: b\n", &["t\n", ": a\n", ": b\n"]),
         (
             "a\n| h |\n| - |\n| 1 |\nb\n",
             &["a\n", "| h |\n| - |\n", "| 1 |\n", "b\n"],
         ),
         ("- a\n\n  b\n# h\n", &["- a\n\n", "  b\n", "# h\n"]),
         ("a\n$$\nx\n$$\n", &["a\n", "$$\n", "x\n", "$$\n"]),
-        ("a\n# b\n", &["a\n# b\n"]),
+        ("a\n# b\n", &["a\n", "# b\n"]),
         ("- a\n\n#id#\n\nb\n", &["- a\n\n", "#id#\n\n", "b\n"]),
     ];
     for (source, tiles) in cases {
@@ -265,7 +265,7 @@ fn tiles_end_before_what_leaves_their_chain() {
         checks::check_tokens(source, &snapshot);
         assert_eq!(
             snapshot.materialize_ast(),
-            markdown_core::oracle::baseline_parse(source),
+            markdown_core_oracle::baseline_parse(source),
             "in {source:?}"
         );
         let found: Vec<&str> = (0..snapshot.tile_count())
@@ -769,7 +769,7 @@ fn lines_of_a_paragraph_are_tiles() {
         checks::check_tokens(source, &snapshot);
         assert_eq!(
             snapshot.materialize_ast(),
-            markdown_core::oracle::baseline_parse(source),
+            markdown_core_oracle::baseline_parse(source),
             "in {source:?}"
         );
         assert_eq!(&tiles_of(source, &snapshot), tiles, "in {source:?}");
@@ -826,7 +826,7 @@ fn loose_ends_take_lines_in_and_free_them() {
         checks::check_tokens(source, &snapshot);
         assert_eq!(
             snapshot.materialize_ast(),
-            markdown_core::oracle::baseline_parse(source),
+            markdown_core_oracle::baseline_parse(source),
             "in {source:?}"
         );
         (snapshot.tile_count(), diff.tiles.len())
@@ -931,4 +931,206 @@ fn a_list_is_as_loose_in_each_tile() {
             assert!(seen > 1, "tiles of the list in {source:?}");
         }
     }
+}
+
+#[test]
+fn nested_list_tail_blank_makes_outer_list_loose() {
+    use markdown_core::session::driver::FaultSwitch;
+    use markdown_core::session::Unit;
+    for source in [
+        "   > >* 1.  one\n>>\n>>     two\n",
+        "- text #item#\n  | h |\n  | - |\n",
+        "> [!note] T\n> # heading\n>\n> - item\n>\n> <!--body-->\n>\n> :::box\n> body\n> :::\n",
+        "> - [[中文#标题\\|别名]]\n>   ![[image.png|32]] #话题/子项 [^中文] <https://example.com/中文> https://example.com/路径\n",
+        "> ![é\n> **字**|200x300](/i \"t\") after\n\n- ![é&amp;|100][r]\n\n| image | next |\n| -- | -- |\n| ![é\\|100](/i) | ![200x300][r] |\n\n[r]: /i\n",
+        "- | image | next |\n  | -- | -- |\n  | alpha | beta |\n",
+        "[^^]{} [^^](u) ![^^](i) :d[^^] ^[^^]\n",
+    ] {
+        for short in [false, true] {
+            let switches = FaultSwitch {
+                row_tile: short.then_some((2, 16)),
+                prose_span: short.then_some(4),
+                window: short.then_some(24),
+                ..FaultSwitch::default()
+            };
+            let session =
+                Session::open_with_switches(source, DialectProfile::core(), Unit::Utf8, switches)
+                    .expect("open");
+            let snapshot = session.snapshot();
+            checks::check_nodes(source, &snapshot);
+            checks::check_tokens(source, &snapshot);
+        }
+    }
+}
+
+#[test]
+fn perturbed_inline_attributes_unveil_inner_constructs() {
+    use markdown_core::session::driver::FaultSwitch;
+    use markdown_core::session::{parse_oneshot, Unit};
+    for (source, split) in [
+        (
+            "[text](https://example.com){target=\"_blank\"}\n\n![image](foo.jpg){#hero .wide width=50%}\n\n<https://example.com>{.external}\n",
+            61usize,
+        ),
+        (
+            "%%~~s~~ https://x.y/z www.x.y a@b.cd $f$ $$g$$ \\(h\\) [[w]] ![[e]] ==m== :d[l]{.c} [^n] ^[i] ++x++%%\n",
+            26usize,
+        ),
+        ("Term\n:\n    body\n", 8usize),
+    ] {
+        for short in [false, true] {
+            let switches = FaultSwitch {
+                row_tile: short.then_some((2, 16)),
+                prose_span: short.then_some(4),
+                window: short.then_some(24),
+                ..FaultSwitch::default()
+            };
+            let mut session = Session::open_with_switches(
+                &source[..split],
+                DialectProfile::core(),
+                Unit::Utf8,
+                switches,
+            )
+            .expect("open");
+            let mut rev = session.snapshot().revision();
+            let (s1, _) = session
+                .submit_edits(rev, &[Edit::insert(split, &source[split..])])
+                .expect("append");
+            rev = s1.revision();
+            let (s_mut, _) = session
+                .submit_edits(rev, &[Edit::insert(split, "\n\nprobe\n\n")])
+                .expect("perturb");
+            let mut_text = s_mut.text();
+            assert_eq!(s_mut.materialize_ast(), parse_oneshot(&mut_text));
+            checks::check_nodes(&mut_text, &s_mut);
+            checks::check_tokens(&mut_text, &s_mut);
+        }
+    }
+}
+
+#[test]
+fn unclosed_span_suffix_wakes_on_tail_edits() {
+    use markdown_core::session::driver::FaultSwitch;
+    use markdown_core::session::Unit;
+    for (source, split) in [
+        ("[text]{.c [text] {.c} [text]{.}\n", 16usize),
+        ("[shortcut]: /u1\n[other]: /u2\n\n[shortcut][othe]\n", 45usize),
+        ("@a[x] [@a[x]] [@a[x]][r]\n\n[x]: /x\n[r]: /r\n", 21usize),
+        (
+            "x ++a ++foo+++++++++++bar++ b++\n\nx ++a ++foo++++++++++++bar++ b++\n",
+            32usize,
+        ),
+        ("x **a **foo***********bar** b**\n", 16usize),
+        (
+            "^a`x y`b^ ~a<i title=\"x y\">b~ ^a%%x y%%b^ ~a$x y$b~ ^a[[x y]]b^\n",
+            31usize,
+        ),
+        (
+            "~~**_`this`_**~~  \n~~***`this`***~~  \n~~___`this`___~~\n\n**_`this`_**  \n***`this`***  \n___`this`___\n\n~~**_this_**~~  \n~~***this***~~  \n~~___this___~~\n\n**_this_**  \n***this***  \n___this___\n",
+            93usize,
+        ),
+        ("x \\_@b.c a&#64;b.c\n", 9usize),
+        ("a&#64;b.c\n", 6usize),
+        (
+            "[x](/url){.own} ![image](/img){.wide width=50% height=2in}\n\n<\tmailto:a@b.com>{.email <https://example.com>{.external}\n\n[x](/url){\"broken} ![image](/img){#unclosed\n",
+            81usize,
+        ),
+        ("[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]\n", 20usize),
+        (
+            "Term 1\n\n:   Definition 1\n\nTerm 2 with *inline markup*\n\n:   Definition 2\n\n        { some code, part of Definition 2 }\n\n    Third paragraph of definition 2.\n",
+            77usize,
+        ),
+        (
+            "Term 1\n\n:   Definition 2\n\n        { some code at tail }\n\n",
+            30usize,
+        ),
+    ] {
+        let expected_ast = markdown_core_oracle::baseline_parse(source);
+        for short in [false, true] {
+            let switches = FaultSwitch {
+                row_tile: short.then_some((2, 16)),
+                prose_span: short.then_some(4),
+                window: short.then_some(24),
+                ..FaultSwitch::default()
+            };
+            let fresh =
+                Session::open_with_switches(source, DialectProfile::core(), Unit::Utf8, switches)
+                    .expect("open fresh")
+                    .snapshot();
+            assert_eq!(
+                fresh.materialize_ast(),
+                expected_ast,
+                "fresh mismatch source={source:?} short={short}"
+            );
+            checks::check_nodes(source, &fresh);
+            checks::check_tokens(source, &fresh);
+            let mut session = Session::open_with_switches(
+                &source[..split],
+                DialectProfile::core(),
+                Unit::Utf8,
+                switches,
+            )
+            .expect("open prefix");
+            let rev = session.snapshot().revision();
+            let (inc_snap, _) = session
+                .submit_edits(rev, &[Edit::insert(split, &source[split..])])
+                .expect("append suffix");
+            assert_eq!(
+                inc_snap.materialize_ast(),
+                expected_ast,
+                "inc mismatch source={source:?} short={short}"
+            );
+            checks::check_same(source, &inc_snap, &fresh);
+        }
+    }
+}
+
+#[test]
+fn wide_table_head_and_delimiter_share_one_tile() {
+    let make_row = |cell: &str| format!("{}{}", cell.repeat(700), "|\n");
+    let source = format!("{}{}{}", make_row("|h"), make_row("|-"), make_row("|c"));
+    let session = open(&source);
+    let held = session.snapshot();
+    assert_eq!(held.tile_count(), 2);
+    checks::check_nodes(&source, &held);
+    checks::check_tokens(&source, &held);
+}
+
+#[test]
+fn wide_reference_definition_forms_one_reference_node() {
+    let count = 1024usize;
+    let destination = format!("/{}", "u".repeat(count));
+    let classes = vec![".c"; count].join(" ");
+    let source = format!(
+        "[a]: {destination} {{#{anchor} {classes} k={destination}}}\n\n[a]\n",
+        anchor = "a".repeat(count),
+    );
+    let expected = markdown_core_oracle::baseline_parse(&source);
+    let first_is_ref = match &expected.kind {
+        Kind::Document { content, .. } => {
+            matches!(
+                content.first().map(|n| &n.kind),
+                Some(Kind::Reference { .. })
+            )
+        }
+        _ => false,
+    };
+    assert!(first_is_ref);
+    let mut session = open(&source);
+    let snap = session.snapshot();
+    assert_eq!(snap.materialize_ast(), expected);
+    checks::check_nodes(&source, &snap);
+    checks::check_tokens(&source, &snap);
+
+    let rev = snap.revision();
+    let (after_edit, _) = session
+        .submit_edits(rev, &[Edit::insert(source.len(), "\n[a]\n")])
+        .expect("append link");
+    let after_text = after_edit.text();
+    assert_eq!(
+        after_edit.materialize_ast(),
+        markdown_core_oracle::baseline_parse(&after_text)
+    );
+    checks::check_nodes(&after_text, &after_edit);
+    checks::check_tokens(&after_text, &after_edit);
 }

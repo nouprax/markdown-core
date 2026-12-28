@@ -57,6 +57,8 @@ const ROW_SAME: u32 = {
     }
     turns
 };
+/// The turns of a dead stretch: each place ends in [`ROW_DEAD`].
+const ROW_ALL_DEAD: u32 = 0x00FF_FFFF;
 
 /// Where a delimiter row is after `byte`, from `place`.
 const fn row_turn(place: u32, byte: u8) -> u32 {
@@ -216,6 +218,9 @@ impl RowScan {
 
 /// The turns of a stretch and then the turns `right` of the next.
 const fn turned(left: u32, right: u32) -> u32 {
+    if left == ROW_ALL_DEAD || right == ROW_ALL_DEAD {
+        return ROW_ALL_DEAD;
+    }
     let mut out = 0;
     let mut place = 0;
     while place < 8 {

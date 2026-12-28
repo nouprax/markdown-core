@@ -3,11 +3,36 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BuiltChild,
-    ByteMask, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockGroupEnv, BlockHooks, BlockPeerKind, BlockProbe, BlockSeqState,
+    BuiltChild, ByteMask, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    SliceResume, SliceStepOut,
 };
 use crate::util::constant::TAB_SIZE;
-use crate::util::parts::{is_blank_range, scan_indent_at, strip_line_end, LinePos};
+use crate::util::parts::{
+    is_blank_range, scan_indent_at, strip_line_end, trim_end_spaces_tabs, LinePos,
+};
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::DefTerm
+}
+
+fn wrap_shell(_state: ElemState, _tight: bool) -> Kind {
+    Kind::DefinitionList {
+        definitions: Vec::new(),
+    }
+}
+
+fn shell_of(_view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Definition {
+            term: Vec::new(),
+            bodies: Vec::new(),
+            compact: state.flag == 0,
+        },
+        1,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DEFINITION_TERM,
@@ -18,7 +43,14 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::TABLE, RuleId::PARAGRAPH],
     after: &[],
     requires: &[RuleId::DEFINITION_BODY],
-    block: Some(BlockHooks::simple(open, None)),
+    block: Some(BlockHooks {
+        step_slice: Some(step_slice),
+        peer_kind,
+        wrap_shell: Some(wrap_shell),
+        shell_of: Some(shell_of),
+        can_interrupt_prose: false,
+        ..BlockHooks::simple(open, None)
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),
@@ -26,6 +58,46 @@ pub const SPEC: ElementSpec = ElementSpec {
         ..SemanticHooks::block(lower)
     },
 };
+
+fn find_body_after_line(probe: &BlockProbe<'_, '_>) -> Result<(usize, usize), Miss> {
+    let doc_len = probe.store.len_bytes();
+    let mut pos = probe.line_bounds.end;
+    let mut blanks = 0usize;
+
+    while pos < doc_len && blanks <= 1 {
+        let next_end = probe.store.next_line_end(pos).min(doc_len);
+        let next_line = Bounds::new(pos, next_end);
+        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
+            return Err(Miss::Refused { at: next_end });
+        };
+        let next_no_eol = strip_line_end(probe.store, next_line);
+        if is_blank_range(probe.store, lp.pos, next_no_eol) {
+            blanks += 1;
+            if next_end <= pos {
+                break;
+            }
+            pos = next_end;
+            continue;
+        }
+        let (ind, c_nb) = scan_indent_at(probe.store, next_no_eol, lp);
+        if ind < TAB_SIZE
+            && probe.store.byte_at(c_nb.pos) == Some(b':')
+            && (c_nb.pos + 1 >= next_no_eol
+                || matches!(probe.store.byte_at(c_nb.pos + 1), Some(b' ' | b'\t')))
+        {
+            return Ok((next_end, blanks));
+        }
+        break;
+    }
+
+    if pos >= doc_len {
+        Err(Miss::Exhausted { read_to: doc_len })
+    } else {
+        Err(Miss::Refused {
+            at: (pos + 4).min(doc_len),
+        })
+    }
+}
 
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let from = probe.cursor.pos();
@@ -62,48 +134,9 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         return ProbeOutcome::Miss(Miss::Refused { at: line_no_eol });
     }
 
-    // Lookahead 1 or 2 lines (allowing at most 1 blank line) under the exact same active containers
-    // via the unified `PhaseTable` container continuation callback entry point.
-    let doc_len = probe.store.len_bytes();
-    let mut pos = probe.line_bounds.end;
-    let mut blanks = 0usize;
-    let mut found_body_at: Option<usize> = None;
-
-    while pos < doc_len && blanks <= 1 {
-        let next_end = probe.store.next_line_end(pos).min(doc_len);
-        let next_line = Bounds::new(pos, next_end);
-        let Some(lp) = probe.continue_containers_on_line(next_line, probe.containers) else {
-            return ProbeOutcome::Miss(Miss::Refused { at: next_end });
-        };
-        let next_no_eol = strip_line_end(probe.store, next_line);
-        if is_blank_range(probe.store, lp.pos, next_no_eol) {
-            blanks += 1;
-            if next_end <= pos {
-                break;
-            }
-            pos = next_end;
-            continue;
-        }
-        let (ind, c_nb) = scan_indent_at(probe.store, next_no_eol, lp);
-        if ind < TAB_SIZE
-            && probe.store.byte_at(c_nb.pos) == Some(b':')
-            && (c_nb.pos + 1 >= next_no_eol
-                || matches!(probe.store.byte_at(c_nb.pos + 1), Some(b' ' | b'\t')))
-        {
-            found_body_at = Some(next_end);
-        }
-        break;
-    }
-
-    let Some(read_to) = found_body_at else {
-        let miss = if pos >= doc_len {
-            Miss::Exhausted { read_to: doc_len }
-        } else {
-            Miss::Refused {
-                at: (pos + 4).min(doc_len),
-            }
-        };
-        return ProbeOutcome::Miss(miss);
+    let (read_to, blanks) = match find_body_after_line(probe) {
+        Ok(pair) => pair,
+        Err(miss) => return ProbeOutcome::Miss(miss),
     };
 
     if from < nb.pos {
@@ -114,7 +147,32 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::DEFINITION_TERM.0,
         );
     }
-    let trimmed_end = crate::util::parts::trim_end_spaces_tabs(probe.store, nb.pos, line_no_eol);
+
+    let state = ElemState {
+        rule: RuleId::DEFINITION_TERM,
+        flag: u16::from(blanks > 0),
+        word_a: 0,
+        word_b: 0,
+        aux: NONE_LINK,
+    };
+
+    if let Some(cut_at) = probe.pick_slice_cut(nb.pos, line_no_eol, false, RuleId::DEFINITION_TERM)
+    {
+        probe.emit_linked_host(Bounds::new(nb.pos, cut_at), 0, None, (false, true));
+        return ProbeOutcome::ClaimSlice {
+            cut_at,
+            read_to: cut_at,
+            state,
+            flow: FlowKind::OneLine,
+            resume: SliceResume::inline(state),
+            leaf_kept: Some((state, FlowKind::OneLine)),
+            enter_folded: None,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+
+    let trimmed_end = trim_end_spaces_tabs(probe.store, nb.pos, line_no_eol);
     if nb.pos < trimmed_end {
         probe.emit_host(Bounds::new(nb.pos, trimmed_end), 0, None);
     }
@@ -130,14 +188,71 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     ProbeOutcome::Claim {
         next_pos: line_no_eol,
         read_to,
-        state: ElemState {
-            rule: RuleId::DEFINITION_TERM,
-            flag: 0,
-            word_a: 0,
-            word_b: 0,
-            aux: NONE_LINK,
-        },
+        state,
         flow: FlowKind::OneLine,
+    }
+}
+
+fn step_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
+    let mut state = resume.state.unwrap_or(ElemState {
+        rule: RuleId::DEFINITION_TERM,
+        ..ElemState::default()
+    });
+    let from = probe.cursor.pos();
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, false, RuleId::DEFINITION_TERM) {
+        probe.emit_linked_host(Bounds::new(from, cut_at), 0, None, (true, true));
+        return SliceStepOut {
+            slice_end: cut_at,
+            read_to: cut_at,
+            resume: SliceResume::inline(state),
+            leaf_after: Some((state, FlowKind::OneLine)),
+            enter_frame: None,
+            exit_frame: None,
+            exit_sub_frame: None,
+            record_peer: None,
+            is_header: false,
+            check_prose_after: false,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+
+    let (body_read_to, blanks) =
+        find_body_after_line(probe).unwrap_or((probe.line_bounds.end, usize::from(state.flag)));
+    let folded_flag = u16::from(blanks > 0);
+    let state_altered = state.flag != folded_flag;
+    state.flag = folded_flag;
+
+    let trimmed_end = trim_end_spaces_tabs(probe.store, from, line_no_eol);
+    probe.emit_linked_host(
+        Bounds::new(from, trimmed_end.max(from)),
+        0,
+        None,
+        (true, false),
+    );
+    if trimmed_end < line_no_eol {
+        probe.emit_leaf(
+            Bounds::new(trimmed_end, line_no_eol),
+            RecTag::SPACE,
+            0,
+            RuleId::DEFINITION_TERM.0,
+        );
+    }
+
+    SliceStepOut {
+        slice_end: probe.line_bounds.end,
+        read_to: body_read_to,
+        resume: SliceResume::LINE_START,
+        leaf_after: None,
+        enter_frame: None,
+        exit_frame: Some((line_no_eol, state, state_altered)),
+        exit_sub_frame: None,
+        record_peer: Some(state),
+        is_header: false,
+        check_prose_after: false,
+        closed_cells: 0,
+        row_fresh: false,
     }
 }
 

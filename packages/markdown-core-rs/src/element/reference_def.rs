@@ -143,12 +143,20 @@ fn scan_reference_def(
             Some(b'"' | b'\'' | b'(')
         )
     {
-        if let Ok((title_val, abs_end)) = scan_title_cur(&base_cur, after_dest_ws, limit, false) {
-            max_read = max_read.max(abs_end);
-            let direct_eol = at_line_end_or_limit(store, abs_end, limit);
-            chosen_title = Some((title_val, Bounds::new(after_dest_ws, abs_end)));
-            pos_after_title = abs_end;
-            line_next_after_title = direct_eol;
+        match scan_title_cur(&base_cur, after_dest_ws, limit, false) {
+            Ok((title_val, abs_end)) => {
+                max_read = max_read.max(abs_end);
+                let direct_eol = at_line_end_or_limit(store, abs_end, limit);
+                chosen_title = Some((title_val, Bounds::new(after_dest_ws, abs_end)));
+                pos_after_title = abs_end;
+                line_next_after_title = direct_eol;
+            }
+            Err(Miss::Exhausted { read_to }) => {
+                max_read = max_read.max(read_to);
+            }
+            Err(Miss::Refused { at }) => {
+                max_read = max_read.max(at);
+            }
         }
     }
 
@@ -164,23 +172,31 @@ fn scan_reference_def(
         if (saw_ws_for_attr || chosen_title.is_some() || dest_was_bracketed)
             && base_cur.with_bounds(Bounds::new(attr_ws_pos, limit)).peek() == Some(b'{')
         {
-            if let Ok(parsed_attr) = scan_attributes_cur(&base_cur, attr_ws_pos, limit, false) {
-                let abs_attr_end = parsed_attr.end_pos;
-                max_read = max_read.max(abs_attr_end);
-                if let Some(next_line) = at_line_end_or_limit(store, abs_attr_end, limit) {
-                    let raw_label = base_cur.slice_str(label_inner);
-                    return Ok(ParsedRefDef {
-                        label_outer,
-                        colon_pos,
-                        label_norm: normalize_label(&raw_label),
-                        destination,
-                        dest_bounds,
-                        dest_was_bracketed,
-                        title: chosen_title,
-                        attrs: Some((parsed_attr, Bounds::new(attr_ws_pos, abs_attr_end))),
-                        next_pos: next_line,
-                        read_to: max_read.max(next_line),
-                    });
+            match scan_attributes_cur(&base_cur, attr_ws_pos, limit, false) {
+                Ok(parsed_attr) => {
+                    let abs_attr_end = parsed_attr.end_pos;
+                    max_read = max_read.max(abs_attr_end);
+                    if let Some(next_line) = at_line_end_or_limit(store, abs_attr_end, limit) {
+                        let raw_label = base_cur.slice_str(label_inner);
+                        return Ok(ParsedRefDef {
+                            label_outer,
+                            colon_pos,
+                            label_norm: normalize_label(&raw_label),
+                            destination,
+                            dest_bounds,
+                            dest_was_bracketed,
+                            title: chosen_title,
+                            attrs: Some((parsed_attr, Bounds::new(attr_ws_pos, abs_attr_end))),
+                            next_pos: next_line,
+                            read_to: max_read.max(next_line),
+                        });
+                    }
+                }
+                Err(Miss::Exhausted { read_to }) => {
+                    max_read = max_read.max(read_to);
+                }
+                Err(Miss::Refused { at }) => {
+                    max_read = max_read.max(at);
                 }
             }
         }

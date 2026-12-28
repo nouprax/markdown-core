@@ -684,6 +684,7 @@ mod tests {
             all_features_mask(),
             &[],
             &[RuleOrderOverride {
+                schema_version: 1,
                 id: RuleId(200),
                 extra_before: vec![RuleId(201)],
                 extra_after: Vec::new(),
@@ -714,6 +715,7 @@ mod tests {
             all_features_mask(),
             &[],
             &[RuleOrderOverride {
+                schema_version: 1,
                 id: RuleId(201),
                 extra_before: vec![RuleId(200)],
                 extra_after: Vec::new(),
@@ -765,12 +767,14 @@ mod tests {
             &[],
             &[
                 RuleOrderOverride {
+                    schema_version: 1,
                     id: RuleId(200),
                     extra_before: vec![RuleId(201)],
                     extra_after: Vec::new(),
                     extra_requires: Vec::new(),
                 },
                 RuleOrderOverride {
+                    schema_version: 1,
                     id: RuleId(201),
                     extra_before: vec![RuleId(200)],
                     extra_after: Vec::new(),
@@ -1039,6 +1043,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
+                is_escape_prefix: true,
                 post_text_mode: decoded_inline_post_text,
                 decode_for_post_text: Some(decode_esc_post),
                 ..InlineHooks::simple(scan_esc, None)
@@ -1151,6 +1156,7 @@ mod tests {
             requires: &[],
             block: None,
             inline: Some(InlineHooks {
+                is_cross_seam_post_text: true,
                 scan_post_text: Some(stub_scan_post_text),
                 ..InlineHooks::simple(stub_noop_scan, None)
             }),

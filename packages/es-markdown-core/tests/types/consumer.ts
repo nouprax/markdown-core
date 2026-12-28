@@ -3,8 +3,10 @@ import {
     Session,
     type ApplyEditsOptions,
     type CommittedEdit,
+    type ContainerDelta,
     type Edit,
     type EditDiff,
+    type ShellField,
     type TileDelta,
     type Cause,
     type SessionOptions,
@@ -65,11 +67,14 @@ const applyOptions: ApplyEditsOptions = { baseRevision: sessionRev };
 const editDiff: EditDiff = session.applyEdits([editItem], applyOptions);
 const committedEdit: CommittedEdit | undefined = editDiff.textEdits[0];
 const tileDelta: TileDelta | undefined = editDiff.tiles[0];
+const touchedParts: readonly Bounds[] | undefined = tileDelta?.touchedParts;
 const tileCause: Cause | undefined = tileDelta?.causes[0];
+const containerDelta: ContainerDelta | undefined = editDiff.containers[0];
+const alteredField: ShellField | undefined = containerDelta?.alteredFields[0];
 const sessionDoc: Document = session.document();
 const sessionText: string = session.text();
 session.close();
-void [committedEdit, tileDelta, tileCause, sessionDoc, sessionText];
+void [committedEdit, tileDelta, touchedParts, tileCause, containerDelta, alteredField, sessionDoc, sessionText];
 const profile: Profile = Profile.commonMark.enabling("tables").disabling("citations");
 const base: ProfileBase = profile.base;
 const enabled: readonly Feature[] = profile.enable;

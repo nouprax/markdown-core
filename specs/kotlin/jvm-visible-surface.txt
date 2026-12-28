@@ -14,21 +14,23 @@
 # message method carries @JvmSynthetic, and the audit checks both properties.
 
 # `when` over an enum compiles to a lookup table in a nested class.
+Feature$WhenMappings
 MarkupDumperKt$WhenMappings
 WireDecoder$Reader$WhenMappings
 
-# File facades for top-level declarations. The class is public because the file
-# has top-level members; the members themselves are internal and name-mangled.
+# File facades and internal native-handle / companion helpers for top-level and
+# cross-file internal declarations; members are internal and name-mangled.
+Feature$Companion
+Handle
+NodeKind$Companion
+PlatformParserKt
 PlatformParser_jvmKt
 MarkupDumperKt
 
-# The private MCB3 reader (docs/architecture/wire-format.md). commonMain
-# declares these internal types, so Kotlin emits public bytecode even though
-# they are absent from the Kotlin API. None of these names or bytes are stable
-# API.
+# The private MCB4 reader (docs/architecture/wire-format.md). commonMain
+# declares this internal object, so Kotlin emits public bytecode even though
+# it is absent from the Kotlin API. None of these names or bytes are stable API.
 WireDecoder
-WireNodeKind
-WireNodeKind$Companion
 
 # The canonical walk and the scope rule are shared by the walker, the dumper,
 # equality and Document's scope queries across files, so these internal classes
@@ -38,4 +40,4 @@ MarkupTraversal
 MarkupTraversal$Step
 Relation
 SourceLines
-Place
+

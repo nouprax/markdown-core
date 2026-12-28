@@ -128,7 +128,7 @@ fn imports(text: &str) -> Vec<(usize, String)> {
 /// - `driver` (L4) is never reachable from a reader, and never reaches one.
 /// - `read` (L5) reads L0–L3 and stores nothing; it never reaches the driver.
 ///
-/// Exact-file downward-import prohibitions across the 8-tier DAG (`L0..L6`).
+/// Exact-file downward-import prohibitions across the 8-tier DAG (`L0..L7`).
 const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "ast.rs",
@@ -140,15 +140,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::util",
             "crate::kernel",
             "crate::element",
-            "crate::to_ast",
             "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
             "crate::wire",
             "crate::ffi",
         ],
@@ -164,14 +156,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::kernel",
             "crate::element",
             "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
             "crate::wire",
             "crate::ffi",
         ],
@@ -185,14 +169,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::kernel",
             "crate::element",
             "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
             "crate::wire",
             "crate::ffi",
         ],
@@ -205,14 +181,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::kernel",
             "crate::element",
             "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
             "crate::wire",
             "crate::ffi",
         ],
@@ -223,14 +191,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
             "crate::kernel",
             "crate::element",
             "crate::session",
-            "crate::event",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::parser",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
             "crate::wire",
             "crate::ffi",
         ],
@@ -238,7 +198,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/tree.rs",
         &[
-            "crate::session::drive",
             "crate::session::driver",
             "crate::session::read",
             "crate::session::context",
@@ -251,7 +210,6 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     (
         "session/scope.rs",
         &[
-            "crate::session::drive",
             "crate::session::driver",
             "crate::session::read",
             "crate::session::context",
@@ -299,33 +257,7 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
     ),
     (
         "session/read.rs",
-        &[
-            "crate::session::driver",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::wire",
-            "crate::ffi",
-        ],
-    ),
-    (
-        "session/drive.rs",
-        &[
-            "crate::session::driver",
-            "crate::session::read",
-            "crate::session::index",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::wire",
-            "crate::ffi",
-        ],
+        &["crate::session::driver", "crate::wire", "crate::ffi"],
     ),
 ];
 
@@ -346,36 +278,11 @@ const FORBIDDEN_DIRS: &[(&str, &[&str])] = &[
         &[
             "crate::element",
             "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
-            "crate::oracle",
             "crate::wire",
             "crate::ffi",
         ],
     ),
-    (
-        "element/",
-        &[
-            "crate::session",
-            "crate::parser",
-            "crate::tokenizer",
-            "crate::construct",
-            "crate::event",
-            "crate::state",
-            "crate::resolve",
-            "crate::subtokenize",
-            "crate::to_ast",
-            "crate::oracle",
-            "crate::wire",
-            "crate::ffi",
-        ],
-    ),
+    ("element/", &["crate::session", "crate::wire", "crate::ffi"]),
 ];
 
 fn module_of(file: &str) -> String {
@@ -585,9 +492,22 @@ fn kernel_is_free_of_construct_exceptions() {
         "cite_spans",
         "cite_from",
         "item_has_",
+        "LINK_REFERENCE_SIZE_MAX",
     ];
     let mut bad = vec![];
     for (file, full_text) in sources() {
+        if file.starts_with("session/") {
+            let text = non_test_code(&full_text);
+            for (index, line) in text.lines().enumerate() {
+                if line.contains("RuleId::") {
+                    bad.push(format!(
+                        "{file}:{}: names RuleId:: in L4/L5 session",
+                        index + 1
+                    ));
+                }
+            }
+            continue;
+        }
         if !file.starts_with("kernel/") {
             continue;
         }
@@ -636,7 +556,7 @@ fn kernel_is_free_of_construct_exceptions() {
     }
     assert!(
         bad.is_empty(),
-        "construct-specific branches in L2 kernel:\n{}",
+        "construct-specific branches in L2/L4/L5:\n{}",
         bad.join("\n")
     );
 }
@@ -655,6 +575,229 @@ fn no_dead_code_allows_in_src() {
     assert!(
         bad.is_empty(),
         "dead_code suppressions in src/:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Single-scheduler & syntax-blind `L2`/`L4`/`L5` invariant:
+/// - `session/{driver,tree,scope,read}.rs` never reference `TapeBuilder`, `BlockProbe`, or `ClaimSink`
+///   (`Kernel` in `L2` is the sole block scheduler and sole `TapeBuilder` writer).
+/// - Every `L2` scheduler file (`kernel/{mod,table,run,inline,pair,probe,walk}.rs`, i.e. all of
+///   `src/kernel/` outside §3.4 byte-stream monoids in `kernel/seam.rs`) and every `L4`/`L5`
+///   session file (`session/{mod,profile,index,scope,tree,driver,read}.rs`) contains zero
+///   non-whitespace character byte literals (`b'...'`) and zero non-whitespace byte-string
+///   literals (`b"..."`).
+#[test]
+fn kernel_is_sole_block_scheduler_and_tape_writer() {
+    const SESSION_FILES: &[&str] = &[
+        "session/driver.rs",
+        "session/tree.rs",
+        "session/scope.rs",
+        "session/read.rs",
+    ];
+    const FORBIDDEN_SESSION_ITEMS: &[&str] = &["TapeBuilder", "BlockProbe", "ClaimSink"];
+    const BLIND_RULE_FILES: &[&str] = &[
+        "kernel/mod.rs",
+        "kernel/table.rs",
+        "kernel/run.rs",
+        "kernel/inline.rs",
+        "kernel/pair.rs",
+        "kernel/probe.rs",
+        "kernel/walk.rs",
+        "session/mod.rs",
+        "session/profile.rs",
+        "session/index.rs",
+        "session/scope.rs",
+        "session/tree.rs",
+        "session/driver.rs",
+        "session/read.rs",
+    ];
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut bad = vec![];
+
+    for &file in SESSION_FILES {
+        let raw_src = fs::read_to_string(root.join(file)).expect("session source");
+        let clean = code(non_test_code(&raw_src));
+        for (line_num, word) in words(&clean) {
+            if FORBIDDEN_SESSION_ITEMS.contains(&word.as_str()) {
+                bad.push(format!("{file}:{line_num}: references {word} outside L2"));
+            }
+        }
+    }
+
+    let is_pure_ws_slice = |inner: &str| -> bool {
+        let bytes = inner.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b' ' | b'\t' => idx += 1,
+                b'\\' => match bytes.get(idx + 1).copied() {
+                    Some(b't' | b'r' | b'n') => idx += 2,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        true
+    };
+
+    for &file in BLIND_RULE_FILES {
+        let raw_src = fs::read_to_string(root.join(file)).expect("syntax-blind source");
+        let raw_non_test = non_test_code(&raw_src);
+        for (idx, line) in raw_non_test.lines().enumerate() {
+            let line_num = idx + 1;
+            let code_part = line.split("//").next().unwrap_or("");
+            let bytes = code_part.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                if bytes[pos] == b'"'
+                    && (pos == 0 || (bytes[pos - 1] != b'b' && bytes[pos - 1] != b'r'))
+                {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'"' {
+                        pos += if bytes[pos] == b'\\' { 2 } else { 1 };
+                    }
+                    pos += 1;
+                    continue;
+                }
+                if bytes[pos] == b'b'
+                    && pos + 1 < bytes.len()
+                    && bytes[pos + 1] == b'"'
+                    && (pos == 0
+                        || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_'))
+                {
+                    let start = pos;
+                    pos += 2;
+                    while pos < bytes.len() && bytes[pos] != b'"' {
+                        pos += if bytes[pos] == b'\\' { 2 } else { 1 };
+                    }
+                    if pos < bytes.len() {
+                        let inner = &code_part[(start + 2)..pos];
+                        if !is_pure_ws_slice(inner) {
+                            let lit = &code_part[start..=pos];
+                            bad.push(format!(
+                                "{file}:{line_num}: non-whitespace syntax byte-string literal {lit}"
+                            ));
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                }
+                if pos + 3 < bytes.len()
+                    && bytes[pos] == b'b'
+                    && bytes[pos + 1] == b'\''
+                    && (pos == 0
+                        || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_'))
+                {
+                    let end_q = if bytes[pos + 2] == b'\\' {
+                        pos + 4
+                    } else {
+                        pos + 3
+                    };
+                    if end_q < bytes.len() && bytes[end_q] == b'\'' {
+                        let lit = &code_part[pos..=end_q];
+                        if !matches!(lit, "b' '" | "b'\\t'" | "b'\\r'" | "b'\\n'") {
+                            bad.push(format!(
+                                "{file}:{line_num}: non-whitespace syntax byte literal {lit}"
+                            ));
+                        }
+                        pos = end_q + 1;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "scheduler or syntax-boundary violations:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Ownership & anti-drift invariant:
+/// - `src/` contains zero shadow unveiled caches (`unveiled_cache`), selective veil-stamping patches
+///   (`collect_veil_stamp_pieces`, `needs_veil_stamp`), or line-tail byte-guessing heuristics
+///   (`next_line_has_setext_mark`, `is_inline_span_attr`).
+/// - `session/{tree,driver,read}.rs` contain zero ad-hoc linear piece-index decrement walks;
+///   cross-piece range predicates must execute via `SumTree` monoid views in `O(log B)`.
+#[test]
+fn no_shadow_caches_or_linear_piece_walks_in_session() {
+    const FORBIDDEN_SHADOW_TERMS: &[&str] = &[
+        "unveiled_cache",
+        "collect_veil_stamp_pieces",
+        "needs_veil_stamp",
+        "next_line_has_setext_mark",
+        "is_inline_span_attr",
+    ];
+    const SESSION_WALK_FILES: &[&str] =
+        &["session/tree.rs", "session/driver.rs", "session/read.rs"];
+    const FORBIDDEN_STEP_LOOPS: &[&str] = &[
+        "cur_hp -= 1",
+        "cur_tp -= 1",
+        "p_walk -= 1",
+        "group.start_piece -= 1",
+        "while pref > 0",
+        "while suff > 0",
+        "while s_old > 0",
+    ];
+
+    const FORBIDDEN_SIZE_BRANCHES: &[&str] = &[
+        "span >= 512",
+        "t_hi.saturating_sub(t_lo) <=",
+        "> 4096",
+        "<= 4096",
+        "saturating_add(4096)",
+    ];
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut bad = vec![];
+
+    for (file, _) in sources() {
+        let raw_src = fs::read_to_string(root.join(&file)).expect("src file");
+        let clean = non_test_code(&raw_src);
+        for (idx, line) in clean.lines().enumerate() {
+            let line_num = idx + 1;
+            let code_part = line.split("//").next().unwrap_or("");
+            for term in FORBIDDEN_SHADOW_TERMS {
+                if code_part.contains(term) {
+                    bad.push(format!(
+                        "{file}:{line_num}: forbidden shadow/heuristic `{term}`"
+                    ));
+                }
+            }
+            for pat in FORBIDDEN_SIZE_BRANCHES {
+                if code_part.contains(pat) {
+                    bad.push(format!(
+                        "{file}:{line_num}: forbidden size/cardinality branch `{pat}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    for &file in SESSION_WALK_FILES {
+        let raw_src = fs::read_to_string(root.join(file)).expect("session file");
+        let clean = non_test_code(&raw_src);
+        for (idx, line) in clean.lines().enumerate() {
+            let line_num = idx + 1;
+            let code_part = line.split("//").next().unwrap_or("");
+            for pat in FORBIDDEN_STEP_LOOPS {
+                if code_part.contains(pat) {
+                    bad.push(format!(
+                        "{file}:{line_num}: forbidden linear piece walk `{pat}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "anti-drift ownership or complexity violations:\n{}",
         bad.join("\n")
     );
 }

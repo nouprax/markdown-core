@@ -221,12 +221,21 @@ fn decode_string_inner(
 
 /// Scans `Content::String` (`CharacterReference` and `CharacterEscape`) delimiter tokens
 /// within `bounds` over a hole-aware [`RopeCursor`].
+/// Sub-string delimiter token produced inside destinations, titles, labels, or fence info strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrMark {
+    pub bounds: Bounds,
+    pub role: MarkRole,
+    pub state: MarkState,
+    pub lone: bool,
+}
+
 pub fn scan_str_delims_cur(
     base_cur: &RopeCursor<'_>,
     bounds: Bounds,
     allow_esc: bool,
     allow_ref: bool,
-) -> Vec<(Bounds, MarkRole, MarkState)> {
+) -> Vec<StrMark> {
     let mut out = Vec::new();
     if (!allow_esc && !allow_ref) || bounds.start >= bounds.end {
         return out;
@@ -241,11 +250,12 @@ pub fn scan_str_delims_cur(
                 break;
             };
             if next.is_ascii_punctuation() {
-                out.push((
-                    Bounds::new(pos, slash_end),
-                    MarkRole::Open,
-                    MarkState::Paired,
-                ));
+                out.push(StrMark {
+                    bounds: Bounds::new(pos, slash_end),
+                    role: MarkRole::Open,
+                    state: MarkState::Paired,
+                    lone: true,
+                });
                 cur.step(1);
             }
             continue;
@@ -316,14 +326,34 @@ pub fn scan_str_delims_cur(
                     .and_then(|s| decode_at(s, 0))
                     .is_some_and(|(_, taken)| taken == len);
                 if valid {
-                    out.push((Bounds::new(pos, amp_end), MarkRole::Open, MarkState::Paired));
+                    out.push(StrMark {
+                        bounds: Bounds::new(pos, amp_end),
+                        role: MarkRole::Open,
+                        state: MarkState::Paired,
+                        lone: false,
+                    });
                     if let Some(nb) = num_bounds {
-                        out.push((nb, MarkRole::Inner, MarkState::Paired));
+                        out.push(StrMark {
+                            bounds: nb,
+                            role: MarkRole::Inner,
+                            state: MarkState::Paired,
+                            lone: false,
+                        });
                     }
                     if let Some(xb) = hex_bounds {
-                        out.push((xb, MarkRole::Inner, MarkState::Paired));
+                        out.push(StrMark {
+                            bounds: xb,
+                            role: MarkRole::Inner,
+                            state: MarkState::Paired,
+                            lone: false,
+                        });
                     }
-                    out.push((sb, MarkRole::Close, MarkState::Paired));
+                    out.push(StrMark {
+                        bounds: sb,
+                        role: MarkRole::Close,
+                        state: MarkState::Paired,
+                        lone: false,
+                    });
                     cur = look;
                     continue;
                 }
@@ -340,7 +370,7 @@ pub struct ParsedAttrs {
     pub anchor: Option<String>,
     pub attrs: Attributes,
     pub end_pos: usize,
-    pub inner_marks: Vec<(usize, MarkRole)>,
+    pub inner_marks: Vec<(usize, MarkRole, bool)>,
 }
 
 const fn is_attr_name_byte(byte: u8) -> bool {
@@ -374,7 +404,7 @@ pub fn scan_attributes_cur(
     let mut anchor: Option<String> = None;
     let mut classes: Vec<String> = Vec::new();
     let mut records: Vec<Record> = Vec::new();
-    let mut inner_marks: Vec<(usize, MarkRole)> = Vec::new();
+    let mut inner_marks: Vec<(usize, MarkRole, bool)> = Vec::new();
 
     loop {
         let mut saw_eol = one_line;
@@ -447,7 +477,7 @@ pub fn scan_attributes_cur(
         let val = match cur.peek() {
             None => return Err(Miss::Exhausted { read_to: cur.pos() }),
             Some(b'=') => {
-                inner_marks.push((cur.pos(), MarkRole::Open));
+                inner_marks.push((cur.pos(), MarkRole::Open, true));
                 cur.step(1);
                 let val_pos = cur.pos();
                 let mut parsed_quoted: Option<String> = None;
@@ -499,8 +529,8 @@ pub fn scan_attributes_cur(
                         }
                     }
                     if let Some(cq_pos) = close_quote_pos {
-                        inner_marks.push((val_pos, MarkRole::Open));
-                        inner_marks.push((cq_pos, MarkRole::Close));
+                        inner_marks.push((val_pos, MarkRole::Open, false));
+                        inner_marks.push((cq_pos, MarkRole::Close, false));
                         cur = q_cur;
                         parsed_quoted = Some(raw_val);
                     }
@@ -1159,6 +1189,7 @@ fn finish_email_tail(cur: &mut RopeCursor<'_>, host_end: usize) -> Result<usize,
 pub fn scan_autolink_inner_cur(
     cur: &mut RopeCursor<'_>,
     host_end: usize,
+    find_stop: impl FnOnce(usize, usize) -> Option<(usize, u8)>,
 ) -> Result<(usize, bool), Miss> {
     let Some(first) = cur.peek() else {
         return Err(Miss::Exhausted { read_to: host_end });
@@ -1177,20 +1208,16 @@ pub fn scan_autolink_inner_cur(
             };
             if b == b':' && scheme_len >= 2 {
                 cur.step(1);
-                loop {
-                    let Some(ub) = cur.peek() else {
-                        return Err(Miss::Exhausted { read_to: host_end });
-                    };
-                    if ub == b'>' {
-                        return Ok((cur.pos(), false));
+                return match find_stop(cur.pos(), host_end) {
+                    Some((stop_pos, b'>')) => {
+                        cur.advance_to(stop_pos);
+                        Ok((stop_pos, false))
                     }
-                    if ub <= 0x1F || matches!(ub, b' ' | b'<' | 0x7F) {
-                        return Err(Miss::Refused {
-                            at: (cur.pos() + 1).min(host_end),
-                        });
-                    }
-                    cur.step(1);
-                }
+                    Some((stop_pos, _)) => Err(Miss::Refused {
+                        at: (stop_pos + 1).min(host_end),
+                    }),
+                    None => Err(Miss::Exhausted { read_to: host_end }),
+                };
             }
             if (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
                 && scheme_len < AUTOLINK_SCHEME_SIZE_MAX
@@ -1226,4 +1253,63 @@ pub fn scan_autolink_inner_cur(
             });
         }
     }
+}
+
+/// True when `pos` lies inside a `<![CDATA[` opener prefix or `</name>` HTML closing marker.
+#[must_use]
+pub fn veto_html_cut_at(store: &TextStore, from: usize, line_no_eol: usize, pos: usize) -> bool {
+    if pos <= from || pos >= line_no_eol {
+        return false;
+    }
+    let lo = pos.saturating_sub(11).max(from);
+    let hi = (pos + 9).min(line_no_eol);
+    let span = hi - lo;
+    let mut win = [0u8; 20];
+    let (leaf, base) = store.leaf_at(lo);
+    let rel_lo = lo.saturating_sub(base);
+    let slice: &[u8] = if rel_lo + span <= leaf.len() {
+        &leaf[rel_lo..rel_lo + span]
+    } else {
+        let mut len = 0usize;
+        let mut chunks = store.raw_chunks(lo, hi);
+        while let Some(ch) = chunks.next_bytes() {
+            win[len..len + ch.len()].copy_from_slice(ch);
+            len += ch.len();
+        }
+        &win[..len]
+    };
+    let rel_pos = pos - lo;
+    if rel_pos == 0 || rel_pos >= slice.len() {
+        return false;
+    }
+    let cur_b = slice[rel_pos];
+    let want_cdata = matches!(cur_b, b'!' | b'[' | b'C' | b'D' | b'A' | b'T');
+    let want_close = cur_b.is_ascii_alphabetic() || cur_b == b'>';
+    if (!want_cdata && !want_close) || !slice[..rel_pos].contains(&b'<') {
+        return false;
+    }
+    if want_cdata && slice.len() >= 9 {
+        let c_lo = rel_pos.saturating_sub(8);
+        let c_hi = (rel_pos - 1).min(slice.len() - 9);
+        let mut s = c_lo;
+        while s <= c_hi {
+            if &slice[s..s + 9] == b"<![CDATA[" {
+                return true;
+            }
+            s += 1;
+        }
+    }
+    if want_close && rel_pos >= 2 {
+        let mut s = 0usize;
+        while s + 1 < rel_pos && lo + s + 2 < line_no_eol {
+            if slice[s] == b'<'
+                && slice[s + 1] == b'/'
+                && slice[s + 2..rel_pos].iter().all(u8::is_ascii_alphabetic)
+            {
+                return true;
+            }
+            s += 1;
+        }
+    }
+    false
 }

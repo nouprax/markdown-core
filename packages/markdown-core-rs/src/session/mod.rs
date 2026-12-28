@@ -1,7 +1,6 @@
 //! Versioned document editing session, immutable snapshots, coordinate mapping,
 //! incremental diff notifications, and locality metrics.
 
-mod drive;
 pub mod driver;
 pub mod index;
 pub mod profile;
@@ -9,14 +8,13 @@ pub mod read;
 pub mod scope;
 pub mod tree;
 
-use crate::ast::{Bounds, Kind, Node};
+use crate::ast::{Bounds, Flow, Node};
 pub use crate::contract::{HostId, OwnerId, Revision, SessionError};
 use crate::text;
 pub use crate::text::{
     CommittedEdit, Edit, Position, Scope, Side, SourceText, TextChunks, TextEdit, Unit,
 };
 pub use crate::util::classes::normalize_label;
-pub use drive::{ContainerOpener, NodeHead};
 use driver::{
     commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
 };
@@ -27,6 +25,7 @@ pub use profile::{
 pub use read::{
     Class, LeafPiece, Mark, MarkRole, MarkState, Partner, TileNodes, Token, TokenOwner,
 };
+pub use scope::{ContainerOpener, NodeHead, ShellField, ShellFields};
 use std::sync::Arc;
 
 /// Explicit reason why a parse fell back to a whole-document pass.
@@ -72,8 +71,6 @@ pub enum Cause {
     /// A definition that one of its hosts probed came, went, or names
     /// another target.
     Reference = 4,
-    /// A field of a container the tile is in changed.
-    Container = 8,
 }
 
 /// A set of [`Cause`]s.
@@ -104,21 +101,33 @@ impl Causes {
 }
 
 /// One changed tile of an [`EditDiff`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TileDelta {
     pub owner: OwnerId,
     /// Where the tile was; `None` for an inserted tile.
     pub before: Option<Bounds>,
     /// Where the tile is; `None` for a removed tile.
     pub after: Option<Bounds>,
-    /// The part of `after` that reads otherwise: each part of the tile
-    /// before it and after it reads as it did, moved (its bytes, tokens,
-    /// path and nodes). It is the whole tile,
-    /// or a part of a long line of it, which
-    /// [`Snapshot::tile_nodes_in`] and [`Snapshot::tile_tokens_in`] read
-    /// alone. `None` for a removed tile.
-    pub touched: Option<Bounds>,
+    /// Disjoint sub-parts of `after` that read otherwise: each part of the
+    /// tile outside them reads as it did, moved (its bytes, tokens, path and
+    /// nodes). Empty when `after` is `None`; non-empty disjoint bounds inside
+    /// `after` when `after` is `Some(_)`, each readable alone through
+    /// [`Snapshot::tile_nodes_in`] and [`Snapshot::tile_tokens_in`].
+    pub touched_parts: Box<[Bounds]>,
     pub causes: Causes,
+}
+
+/// Metadata change on a surviving enclosing container in an [`EditDiff`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerDelta {
+    /// Owner of the tile where this container opens.
+    pub opener_owner: OwnerId,
+    /// Full span of the container in the new snapshot.
+    pub bounds: Bounds,
+    /// Zero-based container depth from the document root.
+    pub depth: u16,
+    /// Which [`ShellField`] metadata values changed on the container shell.
+    pub altered_fields: ShellFields,
 }
 
 /// Incremental notification emitted alongside a new [`Snapshot`].
@@ -131,6 +140,9 @@ pub struct EditDiff {
     pub text_edits: Vec<CommittedEdit>,
     /// The changed tiles, in the order of where each is, then was.
     pub tiles: Vec<TileDelta>,
+    /// Surviving enclosing containers whose shell metadata changed, ordered by
+    /// `(bounds.start, depth)`.
+    pub containers: Vec<ContainerDelta>,
 }
 
 impl EditDiff {
@@ -141,12 +153,13 @@ impl EditDiff {
             new_revision: revision,
             text_edits: Vec::new(),
             tiles: Vec::new(),
+            containers: Vec::new(),
         }
     }
 
     /// True when neither text nor syntax changed.
     pub fn is_vacant(&self) -> bool {
-        self.text_edits.is_empty() && self.tiles.is_empty()
+        self.text_edits.is_empty() && self.tiles.is_empty() && self.containers.is_empty()
     }
 }
 
@@ -209,15 +222,21 @@ impl Snapshot {
         SourceText::new(&self.state.text)
     }
 
-    fn reader(&self) -> drive::Reader<'_> {
-        drive::Reader::new(&self.state.tree, &self.state.text, self.state.doc_span_end)
+    fn reader(&self) -> read::Reader<'_> {
+        read::Reader::new(
+            &self.state.tree,
+            &self.state.text,
+            &self.state.relations,
+            self.profile.phase_table(),
+            self.state.doc_span_end,
+        )
     }
 
     /// The index of the tile of `owner`, in `O(log B)`.
     pub fn tile_index_of(&self, owner: OwnerId) -> Option<usize> {
-        let order = self.state.relations.owner_order(owner)?;
+        let &order = self.state.relations.owner_order(owner)?;
         let tree = &self.state.tree;
-        let (piece, _, rec) = tree.tile_at_order_key(order)?;
+        let (piece, _, rec) = tree.piece_at_order_key(order)?;
         let tile = tree.tile_of(piece)?;
         // A tile is of the owner of its first piece.
         (rec.owner_id == owner && tree.tile_pieces(tile)?.start == piece).then_some(tile)
@@ -230,7 +249,7 @@ impl Snapshot {
         if offset > self.len_bytes() {
             return None;
         }
-        let (piece, _, _) = self.state.tree.tile_at_byte(offset)?;
+        let (piece, _, _) = self.state.tree.piece_at_byte(offset)?;
         let last = self.tile_count().checked_sub(1)?;
         Some(
             self.state
@@ -263,7 +282,7 @@ impl Snapshot {
     pub fn tile_nodes_in(&self, tile: usize, bounds: Bounds) -> Option<TileNodes> {
         let reader = self.reader();
         reader
-            .plan(reader.pieces_in(tile, bounds)?)
+            .plan_part(reader.part_in(tile, bounds)?, false)
             .map(read::Plan::into_nodes)
     }
 
@@ -273,9 +292,25 @@ impl Snapshot {
     /// in the part. `O(log B + part)`.
     pub fn tile_tokens_in(&self, tile: usize, bounds: Bounds) -> Option<Vec<Token>> {
         let reader = self.reader();
-        reader
-            .read(reader.pieces_in(tile, bounds)?)
-            .map(|(_, tokens)| tokens)
+        reader.tokens_in_part(&reader.part_in(tile, bounds)?)
+    }
+
+    /// The [`Bounds`] of the part of `tile` that [`Snapshot::tile_nodes_in`]
+    /// and [`Snapshot::tile_tokens_in`] read for `bounds`, resolved in `O(log B)`.
+    pub fn tile_part_bounds(&self, tile: usize, bounds: Bounds) -> Option<Bounds> {
+        self.reader().part_bounds_in(tile, bounds)
+    }
+
+    /// Zero-based table column index of the cell containing `offset` inside
+    /// `tile`, resolved in `O(log B + piece)`.
+    pub fn cell_column_at(&self, tile: usize, offset: usize) -> Option<u32> {
+        self.reader().cell_column_at(tile, offset)
+    }
+
+    /// Starting column index and column alignment vector for the part of a
+    /// table row read around `bounds` in `tile`, resolved in `O(log B + part)`.
+    pub fn part_table_columns(&self, tile: usize, bounds: Bounds) -> Option<(u32, Vec<Flow>)> {
+        self.reader().part_table_columns(tile, bounds)
     }
 
     /// The delimiter that token `token` of tile `tile` pairs with, as a
@@ -374,61 +409,69 @@ impl Snapshot {
     /// Where piece `piece` is, in absolute UTF-8 bytes.
     #[doc(hidden)]
     pub fn piece_bounds_at(&self, piece: usize) -> Option<Bounds> {
-        let (start, rec) = self.state.tree.tile_at(piece)?;
-        Some(Bounds::new(start, start + rec.tile_bytes))
+        let (start, rec) = self.state.tree.piece_at(piece)?;
+        Some(Bounds::new(start, start + rec.piece_bytes()))
     }
 
     /// Absolute UTF-8 byte [`Bounds`] of syntax tile `tile_index`, computed in `O(log B)`.
     pub fn tile_bounds_at(&self, tile_index: usize) -> Option<Bounds> {
         let tree = &self.state.tree;
         let pieces = tree.tile_pieces(tile_index)?;
-        let (start, _) = tree.tile_at(pieces.start)?;
-        let (last, rec) = tree.tile_at(pieces.end - 1)?;
-        Some(Bounds::new(start, last + rec.tile_bytes))
+        let (start, _) = tree.piece_at(pieces.start)?;
+        let (last, rec) = tree.piece_at(pieces.end - 1)?;
+        Some(Bounds::new(start, last + rec.piece_bytes()))
     }
 
     /// Owner of syntax tile `tile_index`, in `O(log B)`: the inverse of
     /// [`Snapshot::tile_index_of`].
     pub fn tile_owner_at(&self, tile_index: usize) -> Option<OwnerId> {
         let first = self.state.tree.tile_pieces(tile_index)?.start;
-        let (_, rec) = self.state.tree.tile_at(first)?;
+        let (_, rec) = self.state.tree.piece_at(first)?;
         Some(rec.owner_id)
     }
 
     /// Shared allocation address of syntax tile `tile_index` in `O(log B)`.
     pub fn shared_tile_addr(&self, tile_index: usize) -> Option<usize> {
         let first = self.state.tree.tile_pieces(tile_index)?.start;
-        let (_, rec) = self.state.tree.tile_at(first)?;
+        let (_, rec) = self.state.tree.piece_at(first)?;
         Some(Arc::as_ptr(rec) as usize)
     }
 
     /// Shared allocation address of the first inline artifact of syntax tile `tile_index` in `O(log B)`.
     pub fn shared_tile_inline_addr(&self, tile_index: usize) -> Option<usize> {
         let first = self.state.tree.tile_pieces(tile_index)?.start;
-        let (_, rec) = self.state.tree.tile_at(first)?;
-        rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
+        let (_, rec) = self.state.tree.piece_at(first)?;
+        rec.hosts.first().map(|h| Arc::as_ptr(&h.cache) as usize)
     }
 
     /// Total count of top-level AST blocks in `O(1)`.
     pub fn block_count(&self) -> usize {
-        self.state.tree.ast_block_count()
+        self.state.tree.ast_block_count(self.profile.phase_table())
     }
 
-    /// Absolute UTF-8 byte [`Bounds`] of top-level AST block at `index`, computed in `O(log B)`.
+    /// Absolute UTF-8 byte [`Bounds`] of top-level AST block at `index`, computed in `O(log^2 B)`.
     pub fn block_bounds_at(&self, index: usize) -> Option<Bounds> {
-        self.state.tree.ast_block_bounds(index)
+        self.state
+            .tree
+            .ast_block_bounds(self.profile.phase_table(), self.state.doc_span_end, index)
     }
 
     /// Shared allocation address of top-level block `index` for subtree-sharing verification.
     pub fn shared_block_addr(&self, index: usize) -> Option<usize> {
-        let (_, _, rec) = self.state.tree.block_spot(index)?;
+        let (_, _, rec) = self
+            .state
+            .tree
+            .block_spot(self.profile.phase_table(), index)?;
         Some(Arc::as_ptr(rec) as usize)
     }
 
     /// Shared allocation address of the inline artifact of top-level block `index`.
     pub fn shared_inline_addr(&self, index: usize) -> Option<usize> {
-        let (_, _, rec) = self.state.tree.block_spot(index)?;
-        rec.hosts.first().map(|h| Arc::as_ptr(&h.data) as usize)
+        let (_, _, rec) = self
+            .state
+            .tree
+            .block_spot(self.profile.phase_table(), index)?;
+        rec.hosts.first().map(|h| Arc::as_ptr(&h.cache) as usize)
     }
 
     /// Shared allocation addresses of the semantic index roots `(defs, owners, hosts)`.
@@ -445,16 +488,18 @@ impl Snapshot {
 
     /// Physical UTF-8 byte segments of the first inline host of top-level block `index`.
     pub fn host_pieces_at(&self, index: usize) -> Vec<Bounds> {
-        let Some((_, tile_start, rec)) = self.state.tree.block_spot(index) else {
+        let Some((_, tile_start, rec)) = self
+            .state
+            .tree
+            .block_spot(self.profile.phase_table(), index)
+        else {
             return Vec::new();
         };
         rec.hosts
             .first()
             .map(|h| {
-                h.rel_pieces
-                    .iter()
-                    .map(|b| Bounds::new(tile_start + b.start, tile_start + b.end))
-                    .collect()
+                let rel = h.slot.rel_bounds;
+                vec![Bounds::new(tile_start + rel.start, tile_start + rel.end)]
             })
             .unwrap_or_default()
     }
@@ -467,18 +512,7 @@ impl Snapshot {
 
     /// Explicitly materialize the canonical [`Node`] AST (`O(n)` on-demand projection).
     pub fn materialize_ast(&self) -> Node {
-        let reader = self.reader();
-        let tiles = 0..self.state.tree.piece_count();
-        let mut content = drive::ScopeDriver::run(&reader, tiles, &mut drive::AstSink);
-        // The metadata of the document is the first node of its tiles.
-        let metadata = content
-            .first()
-            .is_some_and(|node| matches!(node.kind, Kind::Metadata { .. }))
-            .then(|| Box::new(content.remove(0)));
-        Node::new(
-            Kind::Document { metadata, content },
-            Bounds::new(0, self.state.doc_span_end),
-        )
+        self.reader().materialize_ast()
     }
 
     /// Convert UTF-8 byte [`Bounds`] into 1-based line/column [`Scope`] in `unit`.
@@ -628,6 +662,7 @@ impl Session {
             new_revision: next.revision,
             text_edits: outcome.text_edits,
             tiles: outcome.tiles,
+            containers: outcome.containers,
         }
     }
 

@@ -15,8 +15,5 @@ version = "3.0.0"
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
-[features]
-kernel-harness = []
-
 [dev-dependencies]
-markdown-core = { path = ".", features = ["kernel-harness"] }
+markdown-core-oracle = { path = "../markdown-core-oracle" }

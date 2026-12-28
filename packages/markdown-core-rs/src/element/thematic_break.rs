@@ -28,6 +28,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: Some(BlockHooks {
         preempts_container: true,
+        absorbs_tail_blank: true,
         ..BlockHooks::simple(open, None)
     }),
     inline: None,

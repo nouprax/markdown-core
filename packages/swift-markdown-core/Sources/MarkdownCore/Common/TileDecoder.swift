@@ -74,7 +74,6 @@ extension WireDecoder {
                 NodeHead(
                     shell: document.content[count + place],
                     slot: head.slot,
-                    offset: head.offset,
                     closed: head.closed,
                     opener: head.opener
                 )
@@ -116,16 +115,14 @@ extension WireDecoder {
     /// What a head of a path tells beside its node.
     private struct Head {
         let slot: Int
-        let offset: Int?
         let closed: Bool
         let opener: ContainerOpener?
     }
 
     private mutating func head() -> Head {
         let slot = count()
-        let offset = optional { $0.count() }
         let closed = u8() != 0
         let opener = optional { ContainerOpener(bounds: $0.bounds(), headNodes: $0.count()) }
-        return Head(slot: slot, offset: offset, closed: closed, opener: opener)
+        return Head(slot: slot, closed: closed, opener: opener)
     }
 }

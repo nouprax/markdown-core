@@ -452,221 +452,6 @@ pub const CASES: &[Case] = &[
     ("long-solid-cell", 4_000, |n| {
         solid(n, "| h |\n| - |\n| ", ";k,", " |\n\nafter\n")
     }),
-];
-
-/// A document of a leaf whose lines are kept as written: `head`, `n`
-/// numbered lines that are `line.0`, the number and `line.1`, and `tail`,
-/// and the edit of its middle line.
-fn raw_lines(n: usize, head: &str, line: (&str, &str), tail: &str) -> (String, Edit) {
-    let mut doc = String::with_capacity(n * 24 + 16);
-    doc.push_str(head);
-    for idx in 0..n {
-        doc.push_str(&format!("{}{idx:05}{}", line.0, line.1));
-    }
-    doc.push_str(tail);
-    let needle = format!("{}{:05}", line.0, n / 2);
-    let pos = doc.find(&needle).expect("expected middle line") + line.0.len();
-    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
-}
-
-/// A document of one line that starts with `head`, of `n` numbered parts
-/// that start with `part`, with `tail` after it, and the edit of its
-/// middle part.
-fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
-    let mut doc = String::with_capacity(n * 16 + 64);
-    doc.push_str("lead\n\n");
-    doc.push_str(head);
-    for idx in 0..n {
-        doc.push_str(&format!("{part} {idx:05} "));
-    }
-    doc.push_str("end");
-    doc.push_str(tail);
-    let needle = format!("{part} {:05}", n / 2);
-    let pos = doc.find(&needle).expect("expected middle part") + part.len() + 1;
-    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
-}
-
-/// `source`, with the byte `skip` after the first place of `needle`
-/// replaced with `with`.
-fn at_first(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
-    let at = source.find(needle).expect("expected the needle") + skip;
-    (source, Edit::replace(at, at + 1, with))
-}
-
-/// `source`, with the byte `skip` after the last place of `needle`
-/// replaced with `with`.
-fn at_last(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
-    let at = source.rfind(needle).expect("expected the needle") + skip;
-    (source, Edit::replace(at, at + 1, with))
-}
-
-/// A table of a head row, a delimiter row and one row, each of `n` cells.
-fn wide_table(n: usize) -> String {
-    let mut doc = String::with_capacity(n * 24);
-    for row in ["h", "-", "c"] {
-        for idx in 0..n {
-            doc.push_str(&if row == "-" {
-                "| - ".to_string()
-            } else {
-                format!("| {row}{idx:05} ")
-            });
-        }
-        doc.push_str("|\n");
-    }
-    doc
-}
-
-/// A document of one line with no space in it that starts with `head`, of
-/// `n` numbered parts that start with `part`, with `tail` after it, and
-/// the edit of its middle part.
-fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
-    let mut doc = String::with_capacity(n * 16 + 64);
-    doc.push_str("lead\n\n");
-    doc.push_str(head);
-    for idx in 0..n {
-        doc.push_str(&format!("{part}{idx:05}"));
-    }
-    doc.push_str(tail);
-    let needle = format!("{part}{:05}", n / 2);
-    let pos = doc.find(&needle).expect("expected middle part") + part.len();
-    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
-}
-
-/// Shapes whose one edit is not in the text of a block: they are edited
-/// where they say alone, not at the start and the end too.
-pub const FIXED: &[&str] = &[
-    "long-line-setext",
-    "long-line-unsetext",
-    "long-line-anchor",
-    "long-link-open",
-    "long-link-close",
-    "long-cite-open",
-    "long-cite-close",
-    "long-formula-open",
-    "long-formula-close",
-    "wide-table-head",
-    "wide-table-pipe",
-    "quoted-comment-first",
-    "quoted-comment-undone",
-    "quoted-comment-apart",
-    "listed-comment-first",
-    "nested-list-tight-flip",
-    "table-align-flip",
-    "remote-reference",
-    "ten-dependents",
-];
-
-/// Shapes of one long line: where a line is cut turns on what is in it,
-/// so what one edit costs turns on where it is. Such a shape is edited at
-/// `SPREAD_EDITS` places from its start to its end, a transaction each,
-/// and what is held to the limit is what all of them cost.
-pub const SPREAD: &[&str] = &[
-    "long-line",
-    "long-line-pipes",
-    "long-line-heading",
-    "long-line-atx",
-    "long-line-cell",
-    "long-line-title",
-    "long-line-emphasis",
-    "long-line-runs",
-    "long-solid",
-    "long-solid-fields",
-    "long-solid-pairs",
-    "long-line-marks",
-    "long-solid-word",
-    "long-solid-wide",
-    "long-solid-code",
-    "long-solid-cell",
-    "long-line-unresolved",
-    "long-link-unresolved",
-    "long-links-unresolved",
-];
-
-/// Shapes of one line as long as the shape is big: a tile of it is the
-/// line, so it is read a part at a time, and not whole.
-pub const LINES: &[&str] = &[
-    "wide-table",
-    "long-line",
-    "long-line-pipes",
-    "long-line-heading",
-    "long-line-atx",
-    "long-line-cell",
-    "long-line-title",
-    "long-line-emphasis",
-    "long-line-runs",
-    "long-solid",
-    "long-solid-fields",
-    "long-solid-pairs",
-    "long-line-marks",
-    "long-solid-word",
-    "long-solid-wide",
-    "long-solid-code",
-    "long-solid-cell",
-    "quoted-comment-line",
-    "long-line-unresolved",
-    "long-link-unresolved",
-    "long-links-unresolved",
-];
-
-/// Shapes of one long line with few references that no definition
-/// resolves: the diagnostics of the line, every unresolved reference of
-/// the run of tiles that its brackets span, read in time of the pieces
-/// with brackets of no construct, and not of the line.
-pub const AROUND: &[&str] = &["long-link-unresolved", "long-links-unresolved"];
-
-/// How much places a shape of one long line is edited at.
-pub const SPREAD_EDITS: usize = 16;
-
-/// The edits of a shape of one long line: each replaces a digit of a
-/// number, from the first of the document to the last.
-pub fn spread(source: &str) -> Vec<Edit> {
-    let bytes = source.as_bytes();
-    let number = |at: &usize| bytes[*at..].iter().take(5).all(u8::is_ascii_digit);
-    let first = (0..bytes.len() - 5)
-        .find(number)
-        .expect("expected a number");
-    let last = (0..bytes.len() - 5)
-        .rev()
-        .find(number)
-        .expect("expected a number");
-    (0..SPREAD_EDITS)
-        .map(|step| {
-            let from = first + (last - first) * step / (SPREAD_EDITS - 1);
-            let at = (from..=last).find(number).expect("expected a number");
-            Edit::replace(at, at + 1, "X")
-        })
-        .collect()
-}
-
-/// Shapes whose one edit changes a field of a container: each tile of the
-/// container is listed, so the diff is as long as the container is. The
-/// edit is held to the limit as each other is, but for a fixed cost of
-/// each tile that it lists more at the larger size: the tiles are walked
-/// once, and none of them is read.
-pub const LISTED: &[&str] = &["nested-list-tight-flip", "table-align-flip"];
-
-/// What is written, a character a transaction, in a shape (A3.4).
-pub const SCRIPT: &str = "**x** [x](u \"t\") `x`";
-
-/// The shape of 16 edits spread over a document in one transaction.
-pub const BATCH: (&str, usize) = ("batch", 1_000);
-
-/// The edit of `source` at `place`: `middle` is `edit`, and `start` and
-/// `end` replace a digit of the first and the last number of the document.
-pub fn edit_at(source: &str, edit: Edit, place: &str) -> Edit {
-    let bytes = source.as_bytes();
-    let number = |at: usize| bytes[at..].iter().take(5).all(u8::is_ascii_digit);
-    let at = match place {
-        "start" => (0..bytes.len() - 5).find(|at| number(*at)),
-        "end" => (0..bytes.len() - 5).rev().find(|at| number(*at)),
-        _ => return edit,
-    };
-    let at = at.expect("expected a number");
-    Edit::replace(at, at + 1, "X")
-}
-
-/// Stage 0–4 constant-output local adversarial shapes (`|delta_pieces| = O(1)`).
-pub const NEXT_CASES: &[Case] = &[
     ("repeated-bof-insert", 1_000, |n| {
         let mut doc = String::with_capacity(n * 48);
         for idx in 0..n {
@@ -856,6 +641,240 @@ pub const NEXT_CASES: &[Case] = &[
     }),
 ];
 
+/// A document of a leaf whose lines are kept as written: `head`, `n`
+/// numbered lines that are `line.0`, the number and `line.1`, and `tail`,
+/// and the edit of its middle line.
+fn raw_lines(n: usize, head: &str, line: (&str, &str), tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 24 + 16);
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{}{idx:05}{}", line.0, line.1));
+    }
+    doc.push_str(tail);
+    let needle = format!("{}{:05}", line.0, n / 2);
+    let pos = doc.find(&needle).expect("expected middle line") + line.0.len();
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
+
+/// A document of one line that starts with `head`, of `n` numbered parts
+/// that start with `part`, with `tail` after it, and the edit of its
+/// middle part.
+fn one_line(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 16 + 64);
+    doc.push_str("lead\n\n");
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{part} {idx:05} "));
+    }
+    doc.push_str("end");
+    doc.push_str(tail);
+    let needle = format!("{part} {:05}", n / 2);
+    let pos = doc.find(&needle).expect("expected middle part") + part.len() + 1;
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
+
+/// `source`, with the byte `skip` after the first place of `needle`
+/// replaced with `with`.
+fn at_first(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
+    let at = source.find(needle).expect("expected the needle") + skip;
+    (source, Edit::replace(at, at + 1, with))
+}
+
+/// `source`, with the byte `skip` after the last place of `needle`
+/// replaced with `with`.
+fn at_last(source: String, needle: &str, skip: usize, with: &str) -> (String, Edit) {
+    let at = source.rfind(needle).expect("expected the needle") + skip;
+    (source, Edit::replace(at, at + 1, with))
+}
+
+/// A table of a head row, a delimiter row and one row, each of `n` cells.
+fn wide_table(n: usize) -> String {
+    let mut doc = String::with_capacity(n * 24);
+    for row in ["h", "-", "c"] {
+        for idx in 0..n {
+            doc.push_str(&if row == "-" {
+                "| - ".to_string()
+            } else {
+                format!("| {row}{idx:05} ")
+            });
+        }
+        doc.push_str("|\n");
+    }
+    doc
+}
+
+/// A document of one line with no space in it that starts with `head`, of
+/// `n` numbered parts that start with `part`, with `tail` after it, and
+/// the edit of its middle part.
+fn solid(n: usize, head: &str, part: &str, tail: &str) -> (String, Edit) {
+    let mut doc = String::with_capacity(n * 16 + 64);
+    doc.push_str("lead\n\n");
+    doc.push_str(head);
+    for idx in 0..n {
+        doc.push_str(&format!("{part}{idx:05}"));
+    }
+    doc.push_str(tail);
+    let needle = format!("{part}{:05}", n / 2);
+    let pos = doc.find(&needle).expect("expected middle part") + part.len();
+    (doc, Edit::replace(pos, pos + 5, "XXXXX"))
+}
+
+/// Shapes whose one edit is not in the text of a block: they are edited
+/// where they say alone, not at the start and the end too.
+pub const FIXED: &[&str] = &[
+    "long-line-setext",
+    "long-line-unsetext",
+    "long-line-anchor",
+    "long-link-open",
+    "long-link-close",
+    "long-cite-open",
+    "long-cite-close",
+    "long-formula-open",
+    "long-formula-close",
+    "wide-table-head",
+    "wide-table-pipe",
+    "quoted-comment-first",
+    "quoted-comment-undone",
+    "quoted-comment-apart",
+    "listed-comment-first",
+    "nested-list-tight-flip",
+    "table-align-flip",
+    "remote-reference",
+    "ten-dependents",
+    "repeated-bof-insert",
+    "repeated-midpoint-insert",
+    "duplicate-def-winner-edit",
+    "fenced-info-edit",
+    "callout-header-edit",
+    "trailing-anchor-attach",
+    "wide-table-body-pipe",
+    "eof-append-under-unclosed",
+    "titled-reference-defs",
+];
+
+/// Shapes of one long line: where a line is cut turns on what is in it,
+/// so what one edit costs turns on where it is. Such a shape is edited at
+/// `SPREAD_EDITS` places from its start to its end, a transaction each,
+/// and what is held to the limit is what all of them cost.
+pub const SPREAD: &[&str] = &[
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+    "long-line-atx",
+    "long-line-cell",
+    "long-line-title",
+    "long-line-emphasis",
+    "long-line-runs",
+    "long-solid",
+    "long-solid-fields",
+    "long-solid-pairs",
+    "long-line-marks",
+    "long-solid-word",
+    "long-solid-wide",
+    "long-solid-code",
+    "long-solid-cell",
+    "long-line-unresolved",
+    "long-link-unresolved",
+    "long-links-unresolved",
+    "long-dest-line",
+    "long-attr-line",
+    "long-wide-backtick-code",
+    "long-unbroken-word-no-at",
+    "deferred-closers-single",
+    "deferred-closers-nested",
+];
+
+/// Shapes whose single tile is as big as the shape (one long line, or
+/// lines fused into one tile by cross-line inline spans), so it is read
+/// a part at a time, and not whole.
+pub const LINES: &[&str] = &[
+    "wide-table",
+    "wide-table-body-pipe",
+    "long-line",
+    "long-line-pipes",
+    "long-line-heading",
+    "long-line-atx",
+    "long-line-cell",
+    "long-line-title",
+    "long-line-emphasis",
+    "long-line-runs",
+    "long-solid",
+    "long-solid-fields",
+    "long-solid-pairs",
+    "long-line-marks",
+    "long-solid-word",
+    "long-solid-wide",
+    "long-solid-code",
+    "long-solid-cell",
+    "quoted-comment-line",
+    "long-line-unresolved",
+    "long-link-unresolved",
+    "long-links-unresolved",
+    "long-dest-line",
+    "long-attr-line",
+    "long-wide-backtick-code",
+    "long-unbroken-word-no-at",
+    "nested-cross-pairs",
+    "deferred-closers-single",
+    "deferred-closers-nested",
+];
+
+/// Shapes whose inline AST nesting depth `d` at the midpoint scales linearly
+/// with `n` (`d = Theta(n)`), so `TileNodes::nodes` of a midpoint part returns
+/// `Theta(n)` nested AST nodes (`deep-read`, `<= 1.5x` per returned node) while
+/// `Snapshot::partner_of` remains `O(log B)` (`partner:<shape>`, `<= 1.5x` raw).
+pub const DEEP_READ: &[&str] = &["nested-cross-pairs", "deferred-closers-nested"];
+
+/// Shapes of one long line with few references that no definition
+/// resolves: the diagnostics of the line, every unresolved reference of
+/// the run of tiles that its brackets span, read in time of the pieces
+/// with brackets of no construct, and not of the line.
+pub const AROUND: &[&str] = &["long-link-unresolved", "long-links-unresolved"];
+
+/// How much places a shape of one long line is edited at.
+pub const SPREAD_EDITS: usize = 16;
+
+/// The edits of a shape of one long line: each replaces a digit of a
+/// number, from the first of the document to the last.
+pub fn spread(source: &str) -> Vec<Edit> {
+    let bytes = source.as_bytes();
+    let number = |at: &usize| bytes[*at..].iter().take(5).all(u8::is_ascii_digit);
+    let first = (0..bytes.len() - 5)
+        .find(number)
+        .expect("expected a number");
+    let last = (0..bytes.len() - 5)
+        .rev()
+        .find(number)
+        .expect("expected a number");
+    (0..SPREAD_EDITS)
+        .map(|step| {
+            let from = first + (last - first) * step / (SPREAD_EDITS - 1);
+            let at = (from..=last).find(number).expect("expected a number");
+            Edit::replace(at, at + 1, "X")
+        })
+        .collect()
+}
+
+/// What is written, a character a transaction, in a shape (A3.4).
+pub const SCRIPT: &str = "**x** [x](u \"t\") `x`";
+
+/// The shape of 16 edits spread over a document in one transaction.
+pub const BATCH: (&str, usize) = ("batch", 1_000);
+
+/// The edit of `source` at `place`: `middle` is `edit`, and `start` and
+/// `end` replace a digit of the first and the last number of the document.
+pub fn edit_at(source: &str, edit: Edit, place: &str) -> Edit {
+    let bytes = source.as_bytes();
+    let number = |at: usize| bytes[at..].iter().take(5).all(u8::is_ascii_digit);
+    let at = match place {
+        "start" => (0..bytes.len() - 5).find(|at| number(*at)),
+        "end" => (0..bytes.len() - 5).rev().find(|at| number(*at)),
+        _ => return edit,
+    };
+    let at = at.expect("expected a number");
+    Edit::replace(at, at + 1, "X")
+}
+
 /// Genuinely cascading adversarial shapes (`|delta_pieces| = Theta(K)`), gated on
 /// bounded instructions per changed piece/part and oracle-exact diff tightness.
 pub const CASCADE_CASES: &[Case] = &[
@@ -900,8 +919,9 @@ pub const CASCADE_CASES: &[Case] = &[
     }),
     ("toggle-leading-emphasis", 1_000, |n| {
         let mut doc = String::with_capacity(n * 10 + 16);
+        doc.push('a');
         for idx in 0..n {
-            doc.push_str(&format!("*e{idx:05}* "));
+            doc.push_str(&format!("b*e{idx:05}*"));
         }
         doc.push('\n');
         (doc, Edit::insert(0, "*"))
@@ -914,26 +934,4 @@ pub const CASCADE_CASES: &[Case] = &[
         }
         (doc, Edit::insert(2, "`"))
     }),
-];
-
-/// `NEXT_CASES` shapes whose primary edit targets a fixed structural boundary.
-pub const NEXT_FIXED: &[&str] = &[
-    "repeated-bof-insert",
-    "repeated-midpoint-insert",
-    "duplicate-def-winner-edit",
-    "fenced-info-edit",
-    "callout-header-edit",
-    "trailing-anchor-attach",
-    "wide-table-body-pipe",
-    "eof-append-under-unclosed",
-];
-
-/// `NEXT_CASES` shapes of one long line evaluated across `SPREAD_EDITS` positions.
-pub const NEXT_SPREAD: &[&str] = &[
-    "long-dest-line",
-    "long-attr-line",
-    "long-wide-backtick-code",
-    "long-unbroken-word-no-at",
-    "deferred-closers-single",
-    "deferred-closers-nested",
 ];

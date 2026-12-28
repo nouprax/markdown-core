@@ -5,13 +5,35 @@ use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole, ElementSpec, FlowKind,
-    LowerView, ProbeOutcome, SemanticHooks,
+    BlockHooks, BlockPeerKind, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole,
+    ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     consume_indent_cols, is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::DefBody
+}
+
+fn wrap_shell(_state: ElemState, _tight: bool) -> Kind {
+    Kind::DefinitionList {
+        definitions: Vec::new(),
+    }
+}
+
+fn shell_of(_view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Definition {
+            term: Vec::new(),
+            bodies: Vec::new(),
+            compact: state.flag == 0,
+        },
+        1,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DEFINITION_BODY,
@@ -23,6 +45,10 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        peer_kind,
+        wrap_shell: Some(wrap_shell),
+        shell_of: Some(shell_of),
+        can_interrupt_prose: false,
         excludes_tail_blanks: true,
         ..BlockHooks::simple(open, Some(cont))
     }),
@@ -57,9 +83,9 @@ fn emit_body_open_prefix(
     if colon_pos + 1 < next_pos {
         probe.emit_leaf(
             Bounds::new(colon_pos + 1, next_pos),
-            RecTag::PREFIX,
+            RecTag::SPACE,
             0,
-            probe.containers.len() as u16,
+            RuleId::DEFINITION_BODY.0,
         );
     }
 }
@@ -99,15 +125,15 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     if is_blank_range(probe.store, after_colon.pos, line_no_eol) {
         let prefix_cols = (after_colon.col - probe.start_col) + 1;
         probe.set_out_spaces(0);
-        emit_body_open_prefix(probe, start_lp.pos, nb.pos, after_colon.pos);
+        emit_body_open_prefix(probe, start_lp.pos, nb.pos, line_no_eol);
         return ProbeOutcome::Claim {
-            next_pos: after_colon.pos,
+            next_pos: line_no_eol,
             read_to: probe.line_bounds.end,
             state: ElemState {
                 rule: RuleId::DEFINITION_BODY,
                 flag: u16::from(probe.blank_before),
                 word_a: prefix_cols as u32,
-                word_b: after_colon.pos as u32,
+                word_b: 0,
                 aux: NONE_LINK,
             },
             flow: FlowKind::Container {
@@ -136,7 +162,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             rule: RuleId::DEFINITION_BODY,
             flag: u16::from(probe.blank_before),
             word_a: prefix_cols as u32,
-            word_b: content_lp.pos as u32,
+            word_b: 0,
             aux: NONE_LINK,
         },
         flow: FlowKind::Container {

@@ -3,10 +3,25 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Miss, Phase, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar,
-    BuiltChild, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockGroupEnv, BlockHooks, BlockPeerKind, BlockProbe, BlockSeqState,
+    BlockSidecar, BuiltChild, ByteMask, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    SemanticHooks, SliceResume, SliceStepOut,
 };
-use crate::util::parts::is_blank_range;
+use crate::util::parts::{is_blank_range, strip_line_end};
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::ProseLines { closed: false }
+}
+
+fn shell_of(_view: &LowerView<'_>, _state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Paragraph {
+            content: Vec::new(),
+        },
+        0,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::PARAGRAPH,
@@ -18,6 +33,10 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        step_slice: Some(step_slice),
+        peer_kind,
+        shell_of: Some(shell_of),
+        can_interrupt_prose: false,
         is_prose_fallback: true,
         ..BlockHooks::simple(open, None)
     }),
@@ -36,17 +55,79 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             at: probe.line_bounds.end,
         });
     }
+    let state = ElemState {
+        rule: RuleId::PARAGRAPH,
+        flag: 0,
+        word_a: 0,
+        word_b: 0,
+        aux: NONE_LINK,
+    };
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, true, RuleId::PARAGRAPH) {
+        probe.emit_linked_host(
+            Bounds::new(from, cut_at),
+            0,
+            None,
+            (probe.prior_prose_started, true),
+        );
+        return ProbeOutcome::ClaimSlice {
+            cut_at,
+            read_to: cut_at,
+            state,
+            flow: FlowKind::Prose,
+            resume: SliceResume::inline(state),
+            leaf_kept: Some((state, FlowKind::Prose)),
+            enter_folded: None,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
     ProbeOutcome::Claim {
         next_pos: probe.line_bounds.end,
         read_to: probe.line_bounds.end,
-        state: ElemState {
-            rule: RuleId::PARAGRAPH,
-            flag: 0,
-            word_a: 0,
-            word_b: 0,
-            aux: NONE_LINK,
-        },
+        state,
         flow: FlowKind::Prose,
+    }
+}
+
+fn step_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
+    let state = resume.state.unwrap_or(ElemState {
+        rule: RuleId::PARAGRAPH,
+        ..ElemState::default()
+    });
+    let from = probe.cursor.pos();
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, true, RuleId::PARAGRAPH) {
+        probe.emit_linked_host(Bounds::new(from, cut_at), 0, None, (true, true));
+        return SliceStepOut {
+            slice_end: cut_at,
+            read_to: cut_at,
+            resume: SliceResume::inline(state),
+            leaf_after: Some((state, FlowKind::Prose)),
+            enter_frame: None,
+            exit_frame: None,
+            exit_sub_frame: None,
+            record_peer: None,
+            is_header: false,
+            check_prose_after: false,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+
+    SliceStepOut {
+        slice_end: probe.line_bounds.end,
+        read_to: probe.line_bounds.end,
+        resume: SliceResume::LINE_START,
+        leaf_after: Some((state, FlowKind::Prose)),
+        enter_frame: None,
+        exit_frame: None,
+        exit_sub_frame: None,
+        record_peer: None,
+        is_header: false,
+        check_prose_after: true,
+        closed_cells: 0,
+        row_fresh: false,
     }
 }
 

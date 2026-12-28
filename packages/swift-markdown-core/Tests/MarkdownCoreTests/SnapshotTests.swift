@@ -344,7 +344,7 @@ private struct Units {
             let other = byteNodes.path[depth]
             #expect(type(of: head.shell) == type(of: other.shell))
             #expect(head.shell.span == other.shell.span)
-            #expect(head.slot == other.slot && head.offset == other.offset && head.closed == other.closed)
+            #expect(head.slot == other.slot && head.closed == other.closed)
             #expect(head.opener?.bounds == other.opener.map { convert($0.bounds) })
             #expect(head.opener?.headNodes == other.opener?.headNodes)
             let whole = try #require(held.containerBounds(inTile: tile, depth: depth))

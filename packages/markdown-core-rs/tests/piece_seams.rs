@@ -8,9 +8,11 @@ use markdown_core::ast::Bounds;
 use markdown_core::contract::{ElemState, RuleId};
 use markdown_core::element::{commonmark_phase_table, core_phase_table};
 use markdown_core::kernel::inline::build_host_slice_ahead;
-use markdown_core::kernel::probe::{BraState, DefLookup, DelimState, EmailStats, SpanOps};
+use markdown_core::kernel::probe::{
+    BraSpan, BraState, CiteScan, DefLookup, DelimState, EmailStats, SpanOps,
+};
 use markdown_core::kernel::seam::{
-    AutolinkClose, BraTransfer, CiteScan, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
+    AutolinkClose, BraTransfer, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
     RawUnescapedClose, TickRunStats, UrlStats,
 };
 use markdown_core::kernel::walk::{parse_pieces_with_kernel, parse_with_kernel, WalkOutput};
@@ -362,7 +364,7 @@ fn monoid_combine_and_vacant_laws_hold() {
         .collect();
     assert_monoid_laws(&EmailStats::default(), &email_samples, "EmailStats");
 
-    // 8. CiteScan (all 5^3 triples)
+    // 8. CiteScan & BraSpan (all 5^3 and 7^3 triples)
     let cite_samples = [
         CiteScan::VACANT,
         CiteScan::KEY_TOKEN,
@@ -371,6 +373,16 @@ fn monoid_combine_and_vacant_laws_hold() {
         CiteScan::BLANK_TOKEN,
     ];
     assert_monoid_laws(&CiteScan::VACANT, &cite_samples, "CiteScan");
+    let bra_span_samples = [
+        BraSpan::VACANT,
+        BraSpan::SPACE_TAB,
+        BraSpan::LINE_BREAK,
+        BraSpan::INK,
+        BraSpan::SEMI,
+        BraSpan::KEY,
+        BraSpan::LINK_BARRIER,
+    ];
+    assert_monoid_laws(&BraSpan::VACANT, &bra_span_samples, "BraSpan");
 
     // 9. PeerTail
     let peer_samples = [
@@ -1508,4 +1520,742 @@ fn citations_with_nested_links_scale() {
         &unsplit_2k,
         "citations-with-links-2k",
     );
+}
+
+fn catalan_peer_folds(
+    items: &[markdown_core::session::scope::Peers],
+) -> Vec<markdown_core::session::scope::Peers> {
+    use markdown_core::sum::View;
+    if items.len() == 1 {
+        return vec![items[0]];
+    }
+    let mut out = Vec::new();
+    for cut in 1..items.len() {
+        let left_part = catalan_peer_folds(&items[..cut]);
+        let right_part = catalan_peer_folds(&items[cut..]);
+        for l_val in &left_part {
+            for r_val in &right_part {
+                out.push(<markdown_core::session::scope::Peers as View<
+                    markdown_core::session::scope::TileStats,
+                >>::then(l_val, r_val));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn peers_and_blocks_catalan_and_split_blank_laws_hold() {
+    use markdown_core::session::scope::{
+        Balance, Blocks, BodyRun, DefRun, LeftBorder, Peers, RightBorder, ScopeStats,
+        TileSpanStats, TileStats,
+    };
+    use markdown_core::session::Edit;
+    use markdown_core::sum::View;
+
+    // 1. Balance and TileSpanStats monoid laws.
+    let balances = [
+        Balance::default(),
+        Balance {
+            closes: 0,
+            opens: 1,
+        },
+        Balance {
+            closes: 1,
+            opens: 0,
+        },
+        Balance {
+            closes: 1,
+            opens: 1,
+        },
+        Balance {
+            closes: 0,
+            opens: 2,
+        },
+        Balance {
+            closes: 2,
+            opens: 0,
+        },
+        Balance {
+            closes: 2,
+            opens: 1,
+        },
+        Balance {
+            closes: 1,
+            opens: 2,
+        },
+    ];
+    for a in &balances {
+        assert_eq!(Balance::default().combine(*a), *a);
+        assert_eq!(a.combine(Balance::default()), *a);
+        for b in &balances {
+            for c in &balances {
+                assert_eq!(a.combine(*b).combine(*c), a.combine(b.combine(*c)));
+            }
+        }
+    }
+
+    let tile_spans = [
+        TileSpanStats::default(),
+        TileSpanStats::of_piece(0, true),
+        TileSpanStats::of_piece(0, false),
+        TileSpanStats::of_piece(1, false),
+        TileSpanStats::of_piece(1, true),
+        TileSpanStats::of_piece(-1, true),
+        TileSpanStats::of_piece(-1, false),
+        TileSpanStats::of_piece(2, false),
+        TileSpanStats::of_piece(-2, true),
+    ];
+    for a in &tile_spans {
+        assert_eq!(TileSpanStats::default().combine(*a), *a);
+        assert_eq!(a.combine(TileSpanStats::default()), *a);
+        for b in &tile_spans {
+            for c in &tile_spans {
+                assert_eq!(a.combine(*b).combine(*c), a.combine(b.combine(*c)));
+            }
+        }
+    }
+
+    let bodies = [
+        BodyRun::default(),
+        BodyRun::blank(),
+        BodyRun::block(
+            LeftBorder::Plain,
+            RightBorder::Plain {
+                accepts_anchor: true,
+            },
+        ),
+        BodyRun::block(
+            LeftBorder::List { marker: b'-' },
+            RightBorder::List { marker: b'-' },
+        ),
+        BodyRun::block(LeftBorder::DefTerm, RightBorder::Defs),
+        BodyRun::block(LeftBorder::DefBody, RightBorder::Defs),
+        BodyRun::block(
+            LeftBorder::Plain,
+            RightBorder::Plain {
+                accepts_anchor: true,
+            },
+        )
+        .then(BodyRun::blank()),
+    ];
+    for a in &bodies {
+        assert_eq!(BodyRun::default().then(*a), *a);
+        assert_eq!(a.then(BodyRun::default()), *a);
+        for b in &bodies {
+            for c in &bodies {
+                assert_eq!(a.then(*b).then(*c), a.then(b.then(*c)));
+            }
+        }
+    }
+
+    // 2. Representative single-piece Peers across list items, lazy lines, split vs absorbed
+    //    blanks, nested containers, explicit `:::` fence barriers, quote barriers, and `#id#`.
+    let p_list_open = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 0,
+            opens: 1,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            open_least_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_cont_line = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::LeafLines,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::LeafLines,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_cont_with_blank = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 5,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: Some(0),
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::LeafLines,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            blank_no_eol: Some(4),
+            tail_blank: true,
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::LeafLines,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            )
+            .then(BodyRun::blank()),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_lone_blank = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 1,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: Some(0),
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blank_no_eol: Some(0),
+            tail_blank: true,
+            lead_blank: true,
+            clear_to_least: true,
+            clear_to_inner: true,
+            all_blank: true,
+            outer_body: BodyRun::blank(),
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_next_item = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 1,
+            opens: 1,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            open_least_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_anchor_after_item = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 5,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: Some(4),
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Anchor {
+                quotes: 0,
+                blank: None,
+            },
+            last: RightBorder::Plain {
+                accepts_anchor: false,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Anchor {
+                    quotes: 0,
+                    blank: None,
+                },
+                RightBorder::Plain {
+                    accepts_anchor: false,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_nested_open = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 6,
+        balance: Balance {
+            closes: 0,
+            opens: 2,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(6),
+            end: Some(6),
+            content_end: Some(6),
+            open_least_end: Some(6),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::List { marker: b'*' },
+                RightBorder::List { marker: b'*' },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_dedent_one = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 7,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Plain,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(6),
+            end: Some(6),
+            content_end: Some(6),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_fence_close = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            first_end: Some(4),
+            lead_close_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            end_leads: true,
+            clear_to_least: false,
+            clear_to_inner: true,
+            sealed: true,
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_dedent_two = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 6,
+        balance: Balance {
+            closes: 2,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Plain,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(5),
+            end: Some(5),
+            content_end: Some(5),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    // Split-piece homomorphism: `p_cont_with_blank` == `p_cont_line · p_lone_blank`,
+    // and across an entire list `[p_list_open, p_cont_line, p_lone_blank, p_next_item, p_anchor_after_item]`
+    // all 14 Catalan B-tree groupings agree AND match the fused-blank sequence!
+    let split_pair = <Peers as View<TileStats>>::then(&p_cont_line, &p_lone_blank);
+    assert_eq!(split_pair, p_cont_with_blank);
+
+    let seq_split = [
+        p_list_open,
+        p_cont_line,
+        p_lone_blank,
+        p_next_item,
+        p_anchor_after_item,
+    ];
+    let folds_split = catalan_peer_folds(&seq_split);
+    assert_eq!(folds_split.len(), 14);
+    for alt_res in &folds_split[1..] {
+        assert_eq!(alt_res, &folds_split[0]);
+    }
+    assert!(folds_split[0].scope.loose);
+    // No blank line between `p_next_item` and `p_anchor_after_item`, so `#id#` does not attach.
+    assert!(!folds_split[0].scope.anchored);
+
+    let seq_fused = [
+        p_list_open,
+        p_cont_with_blank,
+        p_next_item,
+        p_anchor_after_item,
+    ];
+    let folds_fused = catalan_peer_folds(&seq_fused);
+    assert_eq!(folds_fused.len(), 5);
+    for alt_res in &folds_fused {
+        assert_eq!(alt_res, &folds_split[0]);
+    }
+
+    // With a blank line after `p_next_item`, `#id#` attaches across all 14 Catalan 5-piece trees.
+    let seq_loose_anchored = [
+        p_list_open,
+        p_cont_with_blank,
+        p_next_item,
+        p_lone_blank,
+        p_anchor_after_item,
+    ];
+    let folds_loose_anchored = catalan_peer_folds(&seq_loose_anchored);
+    assert_eq!(folds_loose_anchored.len(), 14);
+    for alt_res in &folds_loose_anchored {
+        assert_eq!(alt_res, &folds_loose_anchored[0]);
+        assert!(alt_res.scope.loose);
+        assert!(alt_res.scope.anchored);
+    }
+
+    // Tight list with trailing `#id#` anchor across a blank line stays `!loose` (`tight == true`)
+    // across all 5 Catalan 4-piece B-tree groupings!
+    let seq_tight_anchored = [p_list_open, p_cont_line, p_lone_blank, p_anchor_after_item];
+    let folds_tight_anchored = catalan_peer_folds(&seq_tight_anchored);
+    assert_eq!(folds_tight_anchored.len(), 5);
+    for alt_res in &folds_tight_anchored {
+        assert_eq!(alt_res, &folds_tight_anchored[0]);
+        assert!(!alt_res.scope.loose);
+        assert!(alt_res.scope.anchored);
+    }
+
+    // Nested list blank propagation vs explicit fence barrier across all 14 Catalan 5-piece trees.
+    let seq_nested_loose = [
+        p_nested_open,
+        p_cont_line,
+        p_lone_blank,
+        p_dedent_one,
+        p_dedent_one,
+    ];
+    let folds_nested_loose = catalan_peer_folds(&seq_nested_loose);
+    assert_eq!(folds_nested_loose.len(), 14);
+    for alt_res in &folds_nested_loose {
+        assert_eq!(alt_res, &folds_nested_loose[0]);
+        assert!(alt_res.scope.loose);
+    }
+
+    let seq_fenced_tight = [
+        p_nested_open,
+        p_lone_blank,
+        p_fence_close,
+        p_dedent_one,
+        p_dedent_one,
+    ];
+    let folds_fenced_tight = catalan_peer_folds(&seq_fenced_tight);
+    assert_eq!(folds_fenced_tight.len(), 14);
+    for alt_res in &folds_fenced_tight {
+        assert_eq!(alt_res, &folds_fenced_tight[0]);
+        assert!(!alt_res.scope.loose);
+    }
+
+    let seq_double_drop = [
+        p_nested_open,
+        p_cont_line,
+        p_lone_blank,
+        p_dedent_two,
+        p_next_item,
+    ];
+    let folds_double_drop = catalan_peer_folds(&seq_double_drop);
+    assert_eq!(folds_double_drop.len(), 14);
+    for alt_res in &folds_double_drop {
+        assert_eq!(alt_res, &folds_double_drop[0]);
+        assert!(alt_res.scope.loose);
+    }
+
+    // Blocks monoid associativity across all sample triples.
+    let block_samples = [
+        Blocks::default(),
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 0,
+                opens: 1,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 0,
+                opens: 0,
+            },
+            last_tail_quotes: Some(0),
+            nodes: 0,
+            first: LeftBorder::Vacant,
+            last: RightBorder::Vacant,
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 1,
+                opens: 1,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 1,
+                opens: 0,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::Anchor {
+                quotes: 0,
+                blank: None,
+            },
+            last: RightBorder::Plain {
+                accepts_anchor: false,
+            },
+        },
+    ];
+    for a in &block_samples {
+        assert_eq!(<Blocks as View<TileStats>>::then(&Blocks::default(), a), *a);
+        assert_eq!(<Blocks as View<TileStats>>::then(a, &Blocks::default()), *a);
+        for b in &block_samples {
+            let ab = <Blocks as View<TileStats>>::then(a, b);
+            for c in &block_samples {
+                let ab_c = <Blocks as View<TileStats>>::then(&ab, c);
+                let bc = <Blocks as View<TileStats>>::then(b, c);
+                let a_bc = <Blocks as View<TileStats>>::then(a, &bc);
+                assert_eq!(ab_c, a_bc);
+            }
+        }
+    }
+
+    // End-to-end Session incremental edit producing split blank pieces inside/around lists & anchors.
+    let mut session =
+        Session::open("- a\nc[*\n- b\n\n#list#\n", DialectProfile::core()).expect("core session");
+    let (snap1, _) = session
+        .submit_edits(session.revision(), &[Edit::insert(8, "\n")])
+        .expect("insert blank line");
+    let fresh1 = Session::open(&snap1.text(), DialectProfile::core())
+        .expect("fresh session")
+        .snapshot();
+    assert_eq!(snap1.materialize_ast(), fresh1.materialize_ast());
+    for tile in 0..snap1.tile_count() {
+        assert_eq!(snap1.tile_nodes(tile), fresh1.tile_nodes(tile));
+        assert_eq!(snap1.tile_tokens(tile), fresh1.tile_tokens(tile));
+    }
+    let (snap2, _) = session
+        .submit_edits(session.revision(), &[Edit::delete(8, 9)])
+        .expect("delete blank line");
+    let fresh2 = Session::open(&snap2.text(), DialectProfile::core())
+        .expect("fresh session")
+        .snapshot();
+    assert_eq!(snap2.materialize_ast(), fresh2.materialize_ast());
+    for tile in 0..snap2.tile_count() {
+        assert_eq!(snap2.tile_nodes(tile), fresh2.tile_nodes(tile));
+        assert_eq!(snap2.tile_tokens(tile), fresh2.tile_tokens(tile));
+    }
+}
+
+#[test]
+fn short_piece_citation_nested_brackets_settle_across_edits() {
+    use markdown_core::session::driver::FaultSwitch;
+    use markdown_core::session::{parse_oneshot, Edit, Unit};
+
+    let switches = FaultSwitch {
+        row_tile: Some((2, 16)),
+        prose_span: Some(4),
+        window: Some(24),
+        ..FaultSwitch::default()
+    };
+
+    for src in [
+        "@a[x] [@a[x]] [@a[x]][r]\n\n[x]: /x\n[r]: /r\n",
+        "[[[[ [@a [x]] @b [x]\n\n[x]: /x\n",
+        "[@a [x]] @b       [p. 4]\n\n[x]: /x\n",
+    ] {
+        let split = src.len() / 2;
+        let mut session = Session::open_with_switches(
+            &src[..split],
+            DialectProfile::core(),
+            Unit::Utf8,
+            switches,
+        )
+        .expect("open");
+        let rev0 = session.snapshot().revision();
+        let (snap1, _) = session
+            .submit_edits(rev0, &[Edit::insert(split, &src[split..])])
+            .expect("append second half");
+        assert_eq!(snap1.materialize_ast(), parse_oneshot(src));
+
+        let (snap2, _) = session
+            .submit_edits(snap1.revision(), &[Edit::insert(split, "\n\nprobe\n\n")])
+            .expect("insert perturbation");
+        let mut_text = snap2.text();
+        assert_eq!(snap2.materialize_ast(), parse_oneshot(&mut_text));
+
+        let (snap3, _) = session
+            .submit_edits(
+                snap2.revision(),
+                &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
+            )
+            .expect("undo perturbation");
+        assert_eq!(snap3.materialize_ast(), parse_oneshot(src));
+    }
+
+    // Fusable `@author` edit propagating across a pure-whitespace piece into `[p. 4]`.
+    let doc = "@a          [p. 4]\n";
+    let mut session =
+        Session::open_with_switches(doc, DialectProfile::core(), Unit::Utf8, switches)
+            .expect("open");
+    let (after, _) = session
+        .submit_edits(session.revision(), &[Edit::insert(2, "b")])
+        .expect("rename author");
+    let next_text = after.text();
+    assert_eq!(after.materialize_ast(), parse_oneshot(&next_text));
 }

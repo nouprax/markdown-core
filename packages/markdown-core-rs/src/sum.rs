@@ -71,6 +71,12 @@ pub trait TreeItem: core::fmt::Debug {
 
     /// The summary of this item alone.
     fn stats(&self) -> Self::Stats;
+
+    /// Project from a borrowed summary when cached inline on the item.
+    fn with_stats<R>(&self, f: impl FnOnce(&Self::Stats) -> R) -> R {
+        let stats = self.stats();
+        f(&stats)
+    }
 }
 
 /// The children of a node: items, or nodes one tier lower.
@@ -303,10 +309,62 @@ fn prefix<T: TreeItem>(node: &Arc<TreeNode<T>>, at: usize) -> Option<Arc<TreeNod
     }
     match &node.kids {
         Kids::Items(items) => Some(node_of_items(items[..at].to_vec())),
-        Kids::Nodes { list, .. } => {
+        Kids::Nodes { tier, list, .. } => {
             let (index, before) = node.child_at(at);
-            let whole = (index > 0).then(|| node_of_nodes(list[..index].to_vec()));
-            concat_opt(whole, prefix(&list[index], at - before))
+            let sub_opt = prefix(&list[index], at - before);
+            if index == 0 {
+                return sub_opt;
+            }
+            match sub_opt {
+                None => {
+                    if index == 1 {
+                        Some(Arc::clone(&list[0]))
+                    } else {
+                        Some(node_of_nodes(list[..index].to_vec()))
+                    }
+                }
+                Some(sub) if sub.tier() + 1 == *tier && sub.filled() => {
+                    let mut keep = Vec::with_capacity(index + 1);
+                    keep.extend_from_slice(&list[..index]);
+                    keep.push(sub);
+                    Some(node_of_nodes(keep))
+                }
+                Some(sub) if sub.tier() + 1 == *tier => {
+                    let fused = match (&list[index - 1].kids, &sub.kids) {
+                        (Kids::Items(prev_items), Kids::Items(sub_items)) => {
+                            fuse_items(prev_items, sub_items)
+                        }
+                        (
+                            Kids::Nodes {
+                                list: prev_kids, ..
+                            },
+                            Kids::Nodes { list: sub_kids, .. },
+                        ) => fuse_nodes(prev_kids, sub_kids),
+                        _ => unreachable!("siblings of one tier share kind"),
+                    };
+                    Some(if index == 1 {
+                        fused
+                    } else if fused.tier() + 1 == *tier {
+                        let mut keep = Vec::with_capacity(index);
+                        keep.extend_from_slice(&list[..index - 1]);
+                        keep.push(fused);
+                        node_of_nodes(keep)
+                    } else {
+                        let Kids::Nodes { list: pair, .. } = &fused.kids else {
+                            unreachable!("split fusion holds nodes");
+                        };
+                        fuse_nodes(&list[..index - 1], pair)
+                    })
+                }
+                Some(sub) => {
+                    let whole = if index == 1 {
+                        Arc::clone(&list[0])
+                    } else {
+                        node_of_nodes(list[..index].to_vec())
+                    };
+                    Some(concat(&whole, &sub))
+                }
+            }
         }
     }
 }
@@ -322,10 +380,127 @@ fn suffix<T: TreeItem>(node: &Arc<TreeNode<T>>, at: usize) -> Option<Arc<TreeNod
     }
     match &node.kids {
         Kids::Items(items) => Some(node_of_items(items[at..].to_vec())),
-        Kids::Nodes { list, .. } => {
+        Kids::Nodes { tier, list, .. } => {
             let (index, before) = node.child_at(at);
-            let whole = (index + 1 < list.len()).then(|| node_of_nodes(list[index + 1..].to_vec()));
-            concat_opt(suffix(&list[index], at - before), whole)
+            let sub_opt = suffix(&list[index], at - before);
+            let rem = list.len() - (index + 1);
+            if rem == 0 {
+                return sub_opt;
+            }
+            match sub_opt {
+                None => {
+                    if rem == 1 {
+                        Some(Arc::clone(&list[index + 1]))
+                    } else {
+                        Some(node_of_nodes(list[index + 1..].to_vec()))
+                    }
+                }
+                Some(sub) if sub.tier() + 1 == *tier && sub.filled() => {
+                    let mut keep = Vec::with_capacity(rem + 1);
+                    keep.push(sub);
+                    keep.extend_from_slice(&list[index + 1..]);
+                    Some(node_of_nodes(keep))
+                }
+                Some(sub) if sub.tier() + 1 == *tier => {
+                    let fused = match (&sub.kids, &list[index + 1].kids) {
+                        (Kids::Items(sub_items), Kids::Items(next_items)) => {
+                            fuse_items(sub_items, next_items)
+                        }
+                        (
+                            Kids::Nodes { list: sub_kids, .. },
+                            Kids::Nodes {
+                                list: next_kids, ..
+                            },
+                        ) => fuse_nodes(sub_kids, next_kids),
+                        _ => unreachable!("siblings of one tier share kind"),
+                    };
+                    Some(if rem == 1 {
+                        fused
+                    } else if fused.tier() + 1 == *tier {
+                        let mut keep = Vec::with_capacity(rem);
+                        keep.push(fused);
+                        keep.extend_from_slice(&list[index + 2..]);
+                        node_of_nodes(keep)
+                    } else {
+                        let Kids::Nodes { list: pair, .. } = &fused.kids else {
+                            unreachable!("split fusion holds nodes");
+                        };
+                        fuse_nodes(pair, &list[index + 2..])
+                    })
+                }
+                Some(sub) => {
+                    let whole = if rem == 1 {
+                        Arc::clone(&list[index + 1])
+                    } else {
+                        node_of_nodes(list[index + 1..].to_vec())
+                    };
+                    Some(concat(&sub, &whole))
+                }
+            }
+        }
+    }
+}
+
+/// A copy of `node` with `items.len()` items starting at `from` replaced in place.
+fn replace_same<T: TreeItem>(
+    node: &Arc<TreeNode<T>>,
+    from: usize,
+    items: &[Arc<T>],
+) -> Arc<TreeNode<T>> {
+    match &node.kids {
+        Kids::Items(old_items) => {
+            let mut next_items = old_items.clone();
+            next_items[from..from + items.len()].clone_from_slice(items);
+            let mut sums = Vec::with_capacity(next_items.len());
+            sums.extend_from_slice(&node.sums[..from]);
+            let mut acc = if from == 0 {
+                T::Stats::default()
+            } else {
+                node.sums[from - 1].clone()
+            };
+            for item in &next_items[from..] {
+                acc = acc.combine(&item.stats());
+                sums.push(acc.clone());
+            }
+            Arc::new(TreeNode {
+                sums,
+                kids: Kids::Items(next_items),
+            })
+        }
+        Kids::Nodes { tier, list, counts } => {
+            let (first_idx, first_base) = node.child_at(from);
+            let mut next_list = list.clone();
+            let mut idx = first_idx;
+            let mut rel_s = from - first_base;
+            let mut rem = items;
+            while !rem.is_empty() {
+                let child_cnt = list[idx].count();
+                let avail = child_cnt - rel_s;
+                let take = rem.len().min(avail);
+                next_list[idx] = replace_same(&list[idx], rel_s, &rem[..take]);
+                rem = &rem[take..];
+                idx += 1;
+                rel_s = 0;
+            }
+            let mut sums = Vec::with_capacity(next_list.len());
+            sums.extend_from_slice(&node.sums[..first_idx]);
+            let mut acc = if first_idx == 0 {
+                T::Stats::default()
+            } else {
+                node.sums[first_idx - 1].clone()
+            };
+            for child in &next_list[first_idx..] {
+                acc = acc.combine(child.stats());
+                sums.push(acc.clone());
+            }
+            Arc::new(TreeNode {
+                sums,
+                kids: Kids::Nodes {
+                    tier: *tier,
+                    list: next_list,
+                    counts: counts.clone(),
+                },
+            })
         }
     }
 }
@@ -355,10 +530,11 @@ pub enum Walk {
 /// What a walk is at.
 pub enum Visit<'a, T: TreeItem> {
     /// A whole subtree, with its summary, the index of its first item,
-    /// and what it starts in.
+    /// its item count, and what it starts in.
     Tree {
         stats: &'a T::Stats,
         first: usize,
+        count: usize,
         flow: <T::Stats as TreeStats>::Flow,
     },
     /// An item, with its index and what it starts in.
@@ -396,13 +572,15 @@ fn walk_in<'a, T: TreeItem>(
             }
             Kids::Nodes { list, .. } => {
                 let child = &list[index];
-                if start + child.count() <= from {
+                let count = child.count();
+                if start + count <= from {
                     continue;
                 }
                 let step = if start >= from {
                     visit(Visit::Tree {
                         stats: child.stats(),
                         first: start,
+                        count,
                         flow,
                     })
                 } else {
@@ -450,10 +628,12 @@ fn walk_back_in<'a, T: TreeItem>(
             }
             Kids::Nodes { list, .. } => {
                 let child = &list[index];
-                let step = if start + child.count() <= before {
+                let count = child.count();
+                let step = if start + count <= before {
                     visit(Visit::Tree {
                         stats: child.stats(),
                         first: start,
+                        count,
                         flow,
                     })
                 } else {
@@ -504,18 +684,91 @@ impl<T: TreeItem> Default for SumTree<T> {
     }
 }
 
+fn nodes_eq<T: TreeItem + PartialEq>(a: &Arc<TreeNode<T>>, b: &Arc<TreeNode<T>>) -> bool {
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.count() != b.count() {
+        return false;
+    }
+    let mut stack_a: Vec<(&TreeNode<T>, usize)> = Vec::with_capacity(8);
+    let mut stack_b: Vec<(&TreeNode<T>, usize)> = Vec::with_capacity(8);
+    stack_a.push((a.as_ref(), 0));
+    stack_b.push((b.as_ref(), 0));
+
+    loop {
+        while let Some(&(na, ia)) = stack_a.last() {
+            if ia >= na.width() {
+                stack_a.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(nb, ib)) = stack_b.last() {
+            if ib >= nb.width() {
+                stack_b.pop();
+            } else {
+                break;
+            }
+        }
+        let (Some((na, ia)), Some((nb, ib))) = (stack_a.last_mut(), stack_b.last_mut()) else {
+            return stack_a.is_empty() && stack_b.is_empty();
+        };
+        match (&na.kids, &nb.kids) {
+            (Kids::Items(la), Kids::Items(lb)) => {
+                let take = (la.len() - *ia).min(lb.len() - *ib);
+                for off in 0..take {
+                    let xa = &la[*ia + off];
+                    let xb = &lb[*ib + off];
+                    if !Arc::ptr_eq(xa, xb) && **xa != **xb {
+                        return false;
+                    }
+                }
+                *ia += take;
+                *ib += take;
+            }
+            (Kids::Nodes { list: la, .. }, Kids::Items(_)) => {
+                let child = la[*ia].as_ref();
+                *ia += 1;
+                stack_a.push((child, 0));
+            }
+            (Kids::Items(_), Kids::Nodes { list: lb, .. }) => {
+                let child = lb[*ib].as_ref();
+                *ib += 1;
+                stack_b.push((child, 0));
+            }
+            (Kids::Nodes { list: la, .. }, Kids::Nodes { list: lb, .. }) => {
+                let ca = &la[*ia];
+                let cb = &lb[*ib];
+                if Arc::ptr_eq(ca, cb) {
+                    *ia += 1;
+                    *ib += 1;
+                } else if ca.tier() > cb.tier() {
+                    let child = ca.as_ref();
+                    *ia += 1;
+                    stack_a.push((child, 0));
+                } else if cb.tier() > ca.tier() {
+                    let child = cb.as_ref();
+                    *ib += 1;
+                    stack_b.push((child, 0));
+                } else {
+                    let child_a = ca.as_ref();
+                    let child_b = cb.as_ref();
+                    *ia += 1;
+                    *ib += 1;
+                    stack_a.push((child_a, 0));
+                    stack_b.push((child_b, 0));
+                }
+            }
+        }
+    }
+}
+
 impl<T: TreeItem + PartialEq> PartialEq for SumTree<T> {
     fn eq(&self, right: &Self) -> bool {
         match (&self.root, &right.root) {
             (None, None) => true,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
-            (Some(a), Some(b)) => {
-                a.count() == b.count()
-                    && self
-                        .items(0)
-                        .zip(right.items(0))
-                        .all(|(x, z)| Arc::ptr_eq(x, z) || **x == **z)
-            }
+            (Some(a), Some(b)) => nodes_eq(a, b),
             _ => false,
         }
     }
@@ -569,7 +822,6 @@ impl<T: TreeItem> SumTree<T> {
     }
 
     /// Count of tiers above the items' nodes (`0` for at most one node).
-    #[cfg(any(test, feature = "kernel-harness"))]
     #[must_use]
     pub fn tier_count(&self) -> usize {
         self.root
@@ -747,7 +999,6 @@ impl<T: TreeItem> SumTree<T> {
     }
 
     /// The tree of the items in `from..to`.
-    #[cfg(any(test, feature = "kernel-harness"))]
     #[must_use]
     pub fn slice_range(&self, from: usize, to: usize) -> Self {
         if from >= to {
@@ -757,9 +1008,130 @@ impl<T: TreeItem> SumTree<T> {
         }
     }
 
+    /// What `V` makes of the items in `from..to`, starting in the default
+    /// flow at `from`, without allocating a sliced tree (`O(log n)`).
+    #[must_use]
+    pub fn sum_range<V: View<T::Stats>>(&self, from: usize, to: usize) -> V {
+        if from >= to {
+            return V::default();
+        }
+        let mut acc = V::default();
+        let mut cur_flow = <T::Stats as TreeStats>::Flow::default();
+        self.walk(from, &mut |visit| match visit {
+            Visit::Tree {
+                stats,
+                first,
+                count,
+                ..
+            } => {
+                if first >= to {
+                    Walk::Stop
+                } else if first + count <= to {
+                    acc = acc.then(&V::of(stats, cur_flow));
+                    cur_flow = stats.flow(cur_flow);
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, index, .. } => {
+                if index >= to {
+                    Walk::Stop
+                } else {
+                    item.with_stats(|stats| {
+                        acc = acc.then(&V::of(stats, cur_flow));
+                        cur_flow = stats.flow(cur_flow);
+                    });
+                    Walk::Pass
+                }
+            }
+        });
+        acc
+    }
+
+    /// The first item in `from..to` with which what `V` makes of `from..=index`
+    /// (starting in the default flow at `from`) meets `met`, or the last item
+    /// in `from..to` when none does (`O(log n)` without allocating).
+    pub fn seek_range<V: View<T::Stats>>(
+        &self,
+        from: usize,
+        to: usize,
+        met: impl Fn(&V) -> bool,
+    ) -> Option<Place<'_, T, V>> {
+        let clamped_to = to.min(self.count());
+        if from >= clamped_to {
+            return None;
+        }
+        let mut before = V::default();
+        let mut cur_flow = <T::Stats as TreeStats>::Flow::default();
+        let mut found: Option<Place<'_, T, V>> = None;
+        self.walk(from, &mut |visit| match visit {
+            Visit::Tree {
+                stats,
+                first,
+                count,
+                ..
+            } => {
+                if first >= clamped_to {
+                    Walk::Stop
+                } else if first + count < clamped_to {
+                    let next = before.then(&V::of(stats, cur_flow));
+                    if met(&next) {
+                        Walk::Open
+                    } else {
+                        before = next;
+                        cur_flow = stats.flow(cur_flow);
+                        Walk::Pass
+                    }
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, index, .. } => {
+                if index >= clamped_to {
+                    return Walk::Stop;
+                }
+                let (hit, next_v, next_flow) = item.with_stats(|stats| {
+                    let nv = before.then(&V::of(stats, cur_flow));
+                    let nf = stats.flow(cur_flow);
+                    (met(&nv), nv, nf)
+                });
+                if hit || index + 1 == clamped_to {
+                    found = Some(Place {
+                        item,
+                        index,
+                        before,
+                        flow: cur_flow,
+                    });
+                    Walk::Stop
+                } else {
+                    before = next_v;
+                    cur_flow = next_flow;
+                    Walk::Pass
+                }
+            }
+        });
+        found
+    }
+
     /// The tree with items `from..to` replaced by `items`.
     #[must_use]
     pub fn splice(&self, from: usize, to: usize, items: &[Arc<T>]) -> Self {
+        if from <= to {
+            if let Some(root) = self.root.as_ref() {
+                let total = root.count();
+                let clamped_to = to.min(total);
+                let clamped_from = from.min(clamped_to);
+                if clamped_to - clamped_from == items.len() {
+                    if items.is_empty() {
+                        return self.clone();
+                    }
+                    return Self {
+                        root: Some(replace_same(root, clamped_from, items)),
+                    };
+                }
+            }
+        }
         self.prefix(from)
             .concat(&Self::from_items(items))
             .concat(&self.suffix(to))

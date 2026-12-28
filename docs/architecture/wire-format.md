@@ -132,15 +132,19 @@ a reader that received only a pointer knows where the message ends.
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
 - Status 2 is a session edit diff: `u64 base_revision`, `u64 new_revision`,
-  `[(Bounds, Bounds)]` committed text edits (old range, new range), and the
-  changed tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the
-  `Bounds` it had when the flag is set (unset: the tile was inserted), `Bool`
-  then, when the flag is set, the `Bounds` it has and the `Bounds` of the part
-  of it that does not read as it did (unset: the tile was removed), and `u8`
-  causes, a bit set: `1` text, `2` structure, `4` reference, `8`
-  container. Tiles are ordered by new position, then old. Every offset is in
-  the session's unit: one of the text before the edit counts in that text,
-  and one of the text after it in the new text.
+  `[(Bounds, Bounds)]` committed text edits (old range, new range), the changed
+  tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the `Bounds` it
+  had when the flag is set (unset: the tile was inserted), `Bool` then, when
+  the flag is set, the `Bounds` it has followed by a `u32` count and `[Bounds]`
+  of the disjoint touched parts of it that do not read as they did (unset: the
+  tile was removed), and `u8` causes, a bit set: `1` text, `2` structure, `4`
+  reference; followed by the changed container shells: a `u32` count, then per
+  container `u64 opener_owner`, `Bounds` of the container in the new text,
+  `u16` depth (little-endian), and `u8` altered shell fields (`1` anchor, `2`
+  attributes, `4` callout, `8` code_info, `16` closed, `32` tight, `64`
+  columns, `128` level). Tiles are ordered by new position, then old. Every
+  offset is in the session's unit: one of the text before the edit counts in
+  that text, and one of the text after it in the new text.
 - Status 3 is a session source text export: one `String`.
 - Status 4 is the tokens of one tile: the tile's `Bounds`, a `u32` count, then
   per token its `Bounds`, `u8` class (`0` content, `1` delimiter, `2` prefix,
@@ -155,16 +159,15 @@ a reader that received only a pointer knows where the message ends.
   order and partition the tile.
 - Status 5 is what one tile, or a part of one, adds to the document: the
   `Bounds` that were read; its path, a `u32` count of heads, outermost first,
-  each written as what it tells beside its node: `u32` slot, `Bool` then the
-  `u32` offset where the node counts one, `Bool` closed (the fence that
-  closes the node is there, or no fence closes such a node), and `Bool` then the
-  opener's `Bounds` and `u32` head node count when the node starts in what
-  was read; `Bool` then the `Bounds` and `String` literal of the lines the
-  tile holds of a fenced block; then the body of a status `0` message: the
-  records, in post-order, of a `Document` whose span is what was read, and
-  its tables. The content of that document is the nodes that were read and,
-  after them, the node of each head in the order of the path, as the record
-  of that node with no node in it. A node's pre-order ordinal among the
+  each written as what it tells beside its node: `u32` slot, `Bool` closed
+  (the fence that closes the node is there, or no fence closes such a node),
+  and `Bool` then the opener's `Bounds` and `u32` head node count when the node
+  starts in what was read; `Bool` then the `Bounds` and `String` literal of the
+  lines the tile holds of a fenced block; then the body of a status `0`
+  message: the records, in post-order, of a `Document` whose span is what was
+  read, and its tables. The content of that document is the nodes that were
+  read and, after them, the node of each head in the order of the path, as the
+  record of that node with no node in it. A node's pre-order ordinal among the
   nodes that were read, which a token's owner names, is its id less 2.
 
 The span of a node is a range of the UTF-8 text wherever a node is: in a

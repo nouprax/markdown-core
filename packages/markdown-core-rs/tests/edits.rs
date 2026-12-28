@@ -9,7 +9,6 @@
 
 use markdown_core::ast::{Bounds, Kind, Node, Referent};
 use markdown_core::dump::dump;
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::{
     normalize_label, parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature,
@@ -18,6 +17,7 @@ use markdown_core::session::{
 };
 use markdown_core::text::TextStore;
 use markdown_core::wire;
+use markdown_core_oracle::baseline_parse;
 use std::{env, fs, path::Path, thread};
 
 mod checks;
@@ -978,7 +978,15 @@ fn check_trace(initial: &str, steps: &[FuzzStep], short: bool) -> Result<(), (us
         if mode_minimal == 0 {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
-                return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
+                return Err((
+                    idx,
+                    format!(
+                        "step {idx} oracle mismatch on {:?}\ninc:\n{}\noracle:\n{}",
+                        cur_text,
+                        dump(&inc_ast, &cur_text),
+                        dump(&oracle_ast, &cur_text)
+                    ),
+                ));
             }
         }
     }
@@ -1022,14 +1030,18 @@ fn remote(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
         .collect()
 }
 
-/// The tiles of `diff` that are in a container which is another, with
-/// where each is.
+/// The surviving enclosing containers reported in `diff.containers`, as
+/// `(opener_owner, bounds)`.
 fn held(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
-    diff.tiles
+    diff.containers
         .iter()
-        .filter(|tile| tile.causes.has(Cause::Container))
-        .filter_map(|tile| Some((tile.owner, tile.after?)))
+        .map(|item| (item.opener_owner, item.bounds))
         .collect()
+}
+
+/// The convex hull covering non-empty `touched_parts` on a `TileDelta`.
+fn touched_hull(parts: &[Bounds]) -> Option<Bounds> {
+    Some(Bounds::new(parts.first()?.start, parts.last()?.end))
 }
 
 /// The bounds that the tiles of `list` cover, from the first to the last.
@@ -1810,9 +1822,9 @@ fn container_list_tight_semantic_flip_and_splits() {
         "block_lines={}",
         snap1.counters().block_lines
     );
-    // The list is loose now: each of its tiles is in a list that is another.
-    assert!(held(&diff1).len() >= 4_999, "{}", held(&diff1).len());
-    let outer_list_bounds = hull(&held(&diff1)).expect("expected tiles");
+    // The list is loose now: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff1).len(), 1, "{diff1:?}");
+    let outer_list_bounds = hull(&held(&diff1)).expect("expected container");
     assert!(outer_list_bounds.end - outer_list_bounds.start > 50_000);
     diffs::check_diff("loose list", &snap0, &snap1, &diff1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1823,7 +1835,8 @@ fn container_list_tight_semantic_flip_and_splits() {
         .submit_edits(rev2, &[Edit::delete(mid_bounds.end, mid_bounds.end + 2)])
         .expect("delete blank line in loose list");
     assert!(snap2.counters().block_lines <= 12);
-    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
+    diffs::check_diff("tight list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 2. Container-splitting & re-joining edits (`BlockQuote` split & merge, `Directive` early close)
@@ -1932,10 +1945,10 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         )
         .expect("insert second block inside outer item");
     assert!(snap2.counters().block_lines <= 8);
-    // The outer list is loose now: each tile of the document is in it.
-    assert!(held(&diff2).len() >= 14_999, "{}", held(&diff2).len());
-    let outer_bounds = hull(&held(&diff2)).expect("expected tiles");
-    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes()));
+    // The outer list is loose now: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
+    let outer_bounds = hull(&held(&diff2)).expect("expected container");
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
     diffs::check_diff("loose outer list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
@@ -1945,7 +1958,8 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
         .expect("remove extra block inside outer item");
     assert!(snap3.counters().block_lines <= 8);
-    assert!(held(&diff3).len() >= 14_999, "{}", held(&diff3).len());
+    assert_eq!(held(&diff3).len(), 1, "{diff3:?}");
+    diffs::check_diff("tight outer list", &snap2, &snap3, &diff3);
     assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
 }
 
@@ -2002,8 +2016,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("flip table alignment");
     assert!(snap2.counters().block_lines <= 6);
     assert!(snap2.counters().reused_blocks >= 4_999);
-    // Each row is in a table whose columns are others.
-    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    // Table columns changed: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
     diffs::check_diff("table columns", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
@@ -2018,7 +2032,7 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("insert blank line before #row2#");
     assert_eq!(ts1.materialize_ast(), baseline_parse(&ts1.text()));
 
-    // 4. Preceding content + table header alignment edit reports outer table span in semantic_owners!
+    // 4. Preceding content + table header alignment edit reports outer table span in diff.containers!
     let lead_tbl = "a\n\n|h|\n|--|\n|x|\n|y|\n";
     let mut lt_sess = Session::open(lead_tbl, DialectProfile::core()).expect("open lead tbl");
     let lts0 = lt_sess.snapshot();
@@ -2026,11 +2040,11 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
         .expect("replace lead block and header alignment");
     assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
-    assert_eq!(remote(&lt_diff).len(), 2, "{lt_diff:?}");
-    assert_eq!(hull(&remote(&lt_diff)), Some(Bounds::new(12, 20)));
+    assert_eq!(held(&lt_diff).len(), 1, "{lt_diff:?}");
+    assert_eq!(held(&lt_diff)[0].1, Bounds::new(3, 19));
     diffs::check_diff(lead_tbl, &lts0, &lts1, &lt_diff);
 
-    // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
+    // 5. Splitting a table mid-body with new alignments reports the re-anchored tail rows!
     let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
     let mut sp_sess = Session::open(split_tbl, DialectProfile::core()).expect("open split tbl");
     let sps0 = sp_sess.snapshot();
@@ -2042,10 +2056,10 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("split table mid-body");
     assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
-    assert_eq!(held(&sp_diff).len(), 2, "{sp_diff:?}");
+    assert_eq!(held(&sp_diff).len(), 1, "{sp_diff:?}");
     diffs::check_diff(split_tbl, &sps0, &sps1, &sp_diff);
 
-    // 6. Merging two tables by deleting the second header reports the merged outer table span!
+    // 6. Merging two tables by deleting the second header reports the outer Table container delta!
     let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
     let mut fu_sess = Session::open(fuse_tbl, DialectProfile::core()).expect("open fuse tbl");
     let fus0 = fu_sess.snapshot();
@@ -2054,10 +2068,10 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
         .expect("delete second header");
     assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
-    assert_eq!(held(&fu_diff).len(), 2, "{fu_diff:?}");
+    assert_eq!(held(&fu_diff).len(), 1, "{fu_diff:?}");
     diffs::check_diff(fuse_tbl, &fus0, &fus1, &fu_diff);
 
-    // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
+    // 7. Preceding content + first list-item blank-line insertion reports outer List in diff.containers!
     let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
     let mut ll_sess = Session::open(lead_list, DialectProfile::core()).expect("open lead list");
     let lls0 = ll_sess.snapshot();
@@ -2068,7 +2082,7 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("replace lead block and flip list tight");
     assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
-    assert_eq!(held(&ll_diff).len(), 3, "{ll_diff:?}");
+    assert_eq!(held(&ll_diff).len(), 1, "{ll_diff:?}");
     diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
 }
 
@@ -2894,7 +2908,8 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
     assert!(replaced(&sl_diff).is_empty());
     assert!(inserted(&sl_diff).is_empty());
-    assert_eq!(held(&sl_diff).len(), 1, "{sl_diff:?}");
+    assert!(held(&sl_diff).is_empty(), "{sl_diff:?}");
+    assert!(sl_diff.tiles[0].causes.has(Cause::Structure), "{sl_diff:?}");
     diffs::check_diff("shrunk list", &sl_s0, &sl_s1, &sl_diff);
 
     let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
@@ -2907,7 +2922,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         )
         .expect("replace lead block and flip nested callout list tight");
     assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
-    assert_eq!(held(&dl_diff).len(), 3, "{dl_diff:?}");
+    assert_eq!(held(&dl_diff).len(), 1, "{dl_diff:?}");
     diffs::check_diff(deep_lead, &dl_s0, &dl_s1, &dl_diff);
 }
 
@@ -5341,7 +5356,11 @@ fn a_part_of_a_row_holds_its_cells_as_nodes() {
                 else {
                     panic!("{source:?}: {part:?}");
                 };
-                assert_eq!(columns.len(), 1, "{source:?}: {part:?}");
+                assert!(columns.is_empty(), "{source:?}: {part:?}");
+                let (_, part_cols) = snapshot
+                    .part_table_columns(tile, Bounds::new(at, at))
+                    .expect("part_table_columns");
+                assert_eq!(part_cols.len(), 1, "{source:?}: {part_cols:?}");
             }
         }
     }
@@ -5393,7 +5412,7 @@ fn a_construct_that_spans_pieces_of_a_cell_reads_whole_in_each_part() {
     let touched = diff
         .tiles
         .iter()
-        .find_map(|tile| tile.touched)
+        .find_map(|tile| touched_hull(&tile.touched_parts))
         .expect("touched");
     assert!(touched.start <= open && touched.end > url, "{diff:?}");
     let steps = [
@@ -6609,8 +6628,10 @@ fn the_causes_of_a_cut_head_row_are_those_of_a_whole_one() {
                 &[Edit::insert(2, "xx"), Edit::replace(rule, rule + 2, "-:")],
             )
             .expect("edit");
-        [Cause::Text, Cause::Structure, Cause::Container]
-            .map(|cause| diff.tiles[0].causes.has(cause))
+        (
+            [Cause::Text, Cause::Structure].map(|cause| diff.tiles[0].causes.has(cause)),
+            !diff.containers.is_empty(),
+        )
     };
     for short in [false, true] {
         assert_eq!(causes(10, short), causes(2500, short), "short {short}");
@@ -6641,7 +6662,7 @@ fn a_cut_title_line_of_a_callout_reads_as_a_whole_one() {
     let (_, diff) = session
         .submit_edits(session.revision(), &[Edit::insert(10, "x")])
         .expect("edit");
-    let touched = diff.tiles[0].touched.expect("touched");
+    let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
     assert!(touched.end - touched.start < 2 << 10, "{touched:?}");
 }
 
@@ -6700,7 +6721,7 @@ fn a_suffix_on_lines_after_its_key_is_of_that_key() {
             .submit_edits(session.revision(), std::slice::from_ref(&edit))
             .expect("edit");
         assert_eq!(
-            diff.tiles[0].touched,
+            touched_hull(&diff.tiles[0].touched_parts),
             Some(Bounds::new(0, source.len())),
             "{source:?} {diff:?}"
         );
@@ -6749,7 +6770,7 @@ fn a_suffix_after_a_key_is_of_the_innermost_citation() {
         let (_, diff) = session
             .submit_edits(session.revision(), std::slice::from_ref(&edit))
             .expect("edit");
-        let touched = diff.tiles[0].touched.expect("touched");
+        let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
         assert!(touched.end > at, "{diff:?}");
         let steps = [FuzzStep::Lone(edit)];
         for short in [false, true] {
@@ -6772,7 +6793,7 @@ fn a_link_in_a_group_of_citations_touches_its_own_pieces() {
     let (_, diff) = session
         .submit_edits(session.revision(), std::slice::from_ref(&edit))
         .expect("edit");
-    let touched = diff.tiles[0].touched.expect("touched");
+    let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
     assert_eq!(
         touched.start,
         source.find("@b").expect("the key"),
@@ -6833,10 +6854,7 @@ fn a_caret_label_with_a_space_is_the_one_its_definition_names() {
 #[test]
 fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
     for short in [false, true] {
-        for (name, _, build) in shapes::NEXT_CASES
-            .iter()
-            .chain(shapes::CASCADE_CASES.iter())
-        {
+        for (name, _, build) in shapes::CASES.iter().chain(shapes::CASCADE_CASES.iter()) {
             let count = if *name == "wide-table-body-pipe" {
                 48
             } else {
@@ -6845,7 +6863,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
             let (source, middle) = build(count);
             for place in ["start", "middle", "end"] {
                 if place != "middle"
-                    && (shapes::NEXT_FIXED.contains(name)
+                    && (shapes::FIXED.contains(name)
                         || shapes::CASCADE_CASES.iter().any(|(c, _, _)| c == name))
                 {
                     continue;
@@ -6858,14 +6876,14 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
         }
 
         // Sustained 64-step repeated BOF and exact-midpoint insertions (`G-PERF-1` order-key stress).
-        let (bof_doc, _) = (shapes::NEXT_CASES[0].2)(16);
+        let (bof_doc, _) = (shapes::CASES[0].2)(16);
         let bof_steps: Vec<FuzzStep> = (0..64)
             .map(|idx| FuzzStep::Lone(Edit::insert(0, format!("Head {idx:03} prose.\n\n"))))
             .collect();
         check_trace(&bof_doc, &bof_steps, short)
             .unwrap_or_else(|(_, what)| panic!("repeated-bof short={short}: {what}"));
 
-        let (mid_doc, _) = (shapes::NEXT_CASES[1].2)(16);
+        let (mid_doc, _) = (shapes::CASES[0].2)(16);
         let mid_pos = mid_doc.find("Paragraph 00008").expect("midpoint");
         let mid_steps: Vec<FuzzStep> = (0..64)
             .map(|idx| FuzzStep::Lone(Edit::insert(mid_pos, format!("Mid {idx:03} prose.\n\n"))))
@@ -6901,7 +6919,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
             "deferred-closers-single",
             "deferred-closers-nested",
         ] {
-            let (_, _, builder) = shapes::NEXT_CASES
+            let (_, _, builder) = shapes::CASES
                 .iter()
                 .find(|(each, _, _)| *each == shape_name)
                 .expect("shape");
@@ -6930,7 +6948,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
         }
 
         // Email seam edits on `long-paragraph-with-email`.
-        let (_, _, email_builder) = shapes::NEXT_CASES
+        let (_, _, email_builder) = shapes::CASES
             .iter()
             .find(|(each, _, _)| *each == "long-paragraph-with-email")
             .expect("email shape");

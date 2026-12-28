@@ -15,6 +15,17 @@ use crate::util::parts::{
     strip_line_end, LinePos,
 };
 
+fn shell_of(view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Footnote {
+            label: view.aux_text(state.aux).map(str::to_string),
+            content: Vec::new(),
+        },
+        0,
+        true,
+    )
+}
+
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::FOOTNOTE_DEF,
     name: "footnote_definition",
@@ -24,7 +35,10 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::DIRECTIVE_CONTAINER, RuleId::DEFINITION_BODY],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks::simple(open, Some(cont))),
+    block: Some(BlockHooks {
+        shell_of: Some(shell_of),
+        ..BlockHooks::simple(open, Some(cont))
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),

@@ -277,9 +277,9 @@ one host tile (A3.2).
 
 ### 4.1 One change model
 
-`EditDiff` currently splits changes over four lists whose meanings overlap
-(a host reparsed because a definition appeared is only in `semantic_owners`).
-It becomes one list:
+`EditDiff` reports changed tiles (`tiles`) alongside `O(1)` enclosing container
+shell changes (`containers`), separating tile-local changes from container
+metadata updates:
 
 ```rust
 pub struct EditDiff {
@@ -287,17 +287,25 @@ pub struct EditDiff {
     pub new_revision: Revision,
     pub text_edits: Vec<CommittedEdit>,
     pub tiles: Vec<TileDelta>,             // ordered by new position, then old
+    pub containers: Vec<ContainerDelta>,   // changed enclosing container shells
 }
 
 pub struct TileDelta {
     pub owner: OwnerId,
     pub before: Option<Bounds>,            // None: inserted
     pub after: Option<Bounds>,             // None: removed
-    pub touched: Option<Bounds>,           // the part of `after` to read again
+    pub touched_parts: Box<[Bounds]>,      // disjoint parts of `after` to read again
     pub causes: Causes,                    // bit set
 }
 
-pub enum Cause { Text, Structure, Reference, Container }
+pub enum Cause { Text, Structure, Reference }
+
+pub struct ContainerDelta {
+    pub opener_owner: OwnerId,
+    pub bounds: Bounds,
+    pub depth: u16,
+    pub altered_fields: ShellFields,       // Anchor | Attributes | Callout | CodeInfo | Closed | Tight | Columns | Level
+}
 ```
 
 - `Text`: source bytes inside the tile changed.
@@ -313,42 +321,24 @@ pub enum Cause { Text, Structure, Reference, Container }
   (`[^n](url)`, the `a` of `[a][b]`) has the host read again and lists
   nothing: the test oracle names the tiles by their nodes, with no
   exemption.
-- `Container`: an inherited `NodeHead` field in `tile_nodes(...).path`
-  changed (a field of `shell` but its `span`, `slot`, `offset` or `closed`—including list `tight`,
-  table `columns`, fence `closed`, opener attributes, or a standalone `#id#`
-  block identifier attaching to or detaching from an enclosing `List`,
-  `Callout` or `Table`), without the tile's own bytes changing.
 
-A change of a field of a container lists each tile of the container, so
-that diff is as long as the container. The tiles that are as they were,
-between two that are, are walked once beside those of the other side and
-listed with no read of what is around them (`Finder::sweep`): the gate holds
-such an edit to the limit of each other, but for a fixed cost of each tile
-that it lists more at the larger size (`PER_TILE`). Where an edit parts a
-container in two, the tiles of the part whose fields are as they were are
-each looked at with what is around them still.
+A change to an enclosing container's shell metadata (list `tight`, table
+`columns`, fence `closed` or `code_info`, callout variant/fold, heading
+`level`, opener `attributes`, or an attached `#id#` `anchor`) emits one
+`ContainerDelta` in `EditDiff::containers` in `O(changed_containers)` without
+sweeping or listing untouched interior tiles of the container.
 
-`touched` is inside `after` and is read alone (`tile_nodes_in(tile, touched)`
-returns exactly it). Each part of the tile before it and after it reads as it
-did, shifted: its bytes, its tokens, its path and its nodes, so a host that
-keeps what it read of each part reads none of them again, and an edit in a
-line of any length costs the host the part and not the line. A part copies
-fields of nodes around it (the kind of a block cut in parts, the column of
-the first cell of a part of a row, the fields of a citation), so where one of
-those is another, `touched` holds each part that shows it
-([language server](language-server.md) §6.1). It is the whole of `after` for a tile that
-came, and wherever a change is not of one place in the tile (a `Container`
-field, another shape of the path, the block the line is of).
+Each range in `touched_parts` is inside `after`, sorted and disjoint, and is
+read alone (`tile_nodes_in(tile, part)`). Every kept stretch of `after` outside
+`touched_parts` reads as it did, shifted: its bytes, its tokens, its path and
+its nodes, so a host that keeps what it read of each part reads none of them
+again, and an edit in a line or wide table row of any length costs the host the
+touched parts (`[part_edit, part_trunc]` when inserting `|` in a wide table
+row) and not the whole tile.
 
-A tile not listed is unchanged except for a shift given by `text_edits`. The
-diff is **complete** (every tile for which any of the four predicates above
-holds is listed with all matching cause bits) and **tight** (no listed tile
-carries a cause bit whose predicate did not occur, and untouched shifted tiles
-are omitted). Both are checked against a fresh parse (A2).
-
-This replaces `removed_owners`, `inserted_owners`, `replaced_owners` and
-`semantic_owners`; the old lists are removed, not kept beside it. The MCB4
-diff message changes accordingly (decision D2).
+A tile not listed is unchanged except for a shift given by `text_edits`. Both
+`tiles` (`A2.1-Tile`) and `containers` (`A2.1-Container`) are **complete** and
+**tight**, checked against a fresh parse (A2).
 
 ### 4.2 Per-tile nodes
 
@@ -368,7 +358,6 @@ pub struct LeafPiece {
 pub struct NodeHead {
     pub shell: Node,                       // the node with none of the nodes it holds, span `0..0`
     pub slot: u32,                         // which list of `shell` takes what the read has of it
-    pub offset: Option<u32>,               // nodes of that list before the read, where counted
     pub closed: bool,                      // the fence that closes it is there, where a fence does
     pub opener: Option<ContainerOpener>,   // present when this read opens it
 }
@@ -382,6 +371,8 @@ pub struct ContainerOpener {
 
 impl Snapshot {
     pub fn container_bounds(&self, tile: usize, depth: u16) -> Option<Bounds>; // O(log B)
+    pub fn cell_column_at(&self, tile: usize, byte: usize) -> Option<u32>;     // O(log B + piece)
+    pub fn part_table_columns(&self, tile: usize, bounds: Bounds) -> Option<(u32, Vec<Flow>)>; // O(log B + part)
 }
 ```
 
@@ -392,65 +383,41 @@ node whose span is inside the bounds that were read is a complete node of
 (§2.3) are read by that law, so a row of a table is a node of its tile and a
 head of a part of it, and the same holds for any node of a line.
 
-`shell.span` is `0..0` in each head: a head tells neither where its node
-starts nor where it ends, so no head of an inner tile changes when its
-container grows or moves, and the whole is `container_bounds`. `slot` is `0` for the title of a callout, the head
-of a table, the label of a directive and the term of a definition, `1` for the
-content after them, `1 + k` for the `k`-th `: ` of a definition, and `0` in a
-node that holds one list. `offset` is told where the node counts it in bounded
-time: the column of the first cell that a part of a row holds, with the
-`columns` of the `Table` head around it cut to the columns of those cells, so
-cell `i` of `nodes` is in column `i` of `columns`. No other node counts it:
-the place of an item in its list would change in each tile after an item
-that is typed, which is the cost that a head with no span is there to avoid.
-`closed` tells whether the fence of a fenced code block, a formula block or a
-directive is there, and is `true` for a node that no fence closes.
+`shell.span` is `0..0` in each head and `NodeHead` is strictly ordinal-free: a
+head tells neither where its node starts nor where it ends nor any running
+child ordinal, and a `Table` shell in `NodeHead.shell` leaves `columns` empty
+(queried on demand via `Snapshot::{cell_column_at, part_table_columns}` in
+`O(log B + part)`), so no head of an untouched part changes when siblings or
+columns before it are edited. `slot` is `0` for the title of a callout, the
+head of a table, the label of a directive and the term of a definition, `1` for
+the content after them, `1 + k` for the `k`-th `: ` of a definition, and `0` in
+a node that holds one list. `closed` tells whether the fence of a fenced code
+block, a formula block or a directive is there, and is `true` for a node that
+no fence closes.
 
 Each leaf whose lines are kept as written is a leaf in the canonical AST and
 one tile a line in the block tree: fenced code, a formula block (`$$` / `\[`
 and ```` ```formula ````), a block comment (`%%`), frontmatter, indented code
-and an HTML block. One state says which leaf is open across a cut
-(`FlowState::Raw(RawLeaf)`), one construct reads a line of any of them
-(`construct::raw_lines`), and one item holds the lines of a tile
-(`TileNode::Leaf` with `LeafLines::Raw`). In the tile reading the leaf is the
-innermost `NodeHead` (a `CodeBlock`, `FormulaBlock`, `Comment`, `Metadata` or
-`HtmlBlock` shell) plus a `LeafPiece` holding only that tile's untrimmed
-lines, so an interior tile is redrawn in `O(log B + tile)` without
-materializing the whole block. Concatenating `LeafPiece::literal` in order
-equals the canonical literal of the leaf (after trimming outer block
-whitespace for a `FormulaBlock`). A leaf of one tile is a complete `Node` in
-`nodes`. What closes a block comment and frontmatter is a line far from the
-line that opens them: whether such a line is there is asked of the text,
-which keeps of each stretch of a line what it is to those lines
-(`util::line::LineScan` in `TextStats`), so the opening line is read with no
-scan to the closer. In no container the text tells where the first such
-line is, with no line between read. In containers (`raw_lines::closes_at`)
-the tiles of the parse before tell how far the lines go on in those
-containers (`TileStats::firm`, summed up of `TileRecord::held_depth`, which
-`TileTree::firm_ahead` walks in `O(log B)`), and the text tells which of
-those lines end as a fence does (`Line::TailFence` in `LineScan`): only
-those are read, so an edit that opens such a leaf reads no line of the
-containers that it did not touch. A line that no tile tells of yet, as the
-lines of the edit itself and each line of a first parse, is read as far as
-its containers go, and what is after them is summed up, so no line is read
-for its length. The answer is kept with the tile (`Ask::Closes`): an edit after the tile asks
-again of the lines that it wrote alone (`LineSort`), and the tile is read
-again where one of them closes the leaf, is in no such container, or is
-the line that told. A tile that is read again for another reason is told
-the answers it had that the text tells still (`ParseState::known`), so the
-lines between are read once, when the opening line is first read.
+and an HTML block. In the tile reading the leaf is the innermost `NodeHead` (a
+`CodeBlock`, `FormulaBlock`, `Comment`, `Metadata` or `HtmlBlock` shell) plus a
+`LeafPiece` holding only that tile's untrimmed lines, so an interior tile is
+redrawn in `O(log B + tile)` without materializing the whole block.
+Concatenating `LeafPiece::literal` in order equals the canonical literal of the
+leaf (after trimming outer block whitespace for a `FormulaBlock`). A leaf of
+one tile is a complete `Node` in `nodes`. Unclosed multi-line openers seek
+closers in `O(log B)` via `TextStore` `CloserMask` summaries and `TileTree`
+container-run queries without scanning untouched lines.
 
 A paragraph, and a setext heading, of more than one line is split the same
-way: one tile per line, or per group of lines that an inline construct could
-span (`incremental-engine.md` §3.2.1 and §3.3). So is each other leaf that
-holds text when its line is cut in pieces (§4.3): an ATX heading, the title
-of a callout, and a cell of a row, each with `LeafLines::Text`. In the tile reading it is the
-innermost `NodeHead` (a `Paragraph` shell, or a `Heading` with its `level`), whose
-`anchor` and `attributes` are those of the whole node, and `nodes` holds the
-inline nodes of the tile's lines, each line ending included as the `SoftBreak`
-or `LineBreak` that it is. Putting the `nodes` of its tiles side to side gives
-the canonical node's content. A paragraph of one tile stays a complete `Node`
-in `nodes`.
+way: one tile per line, or per group of lines that an inline construct spans.
+So is each other leaf that holds text when its line is cut in pieces (§4.3): an
+ATX heading, the title of a callout, and a cell of a row. In the tile reading
+it is the innermost `NodeHead` (a `Paragraph` shell, or a `Heading` with its
+`level`), whose `anchor` and `attributes` are those of the whole node, and
+`nodes` holds the inline nodes of the tile's lines, each line ending included
+as the `SoftBreak` or `LineBreak` that it is. Putting the `nodes` of its tiles
+side to side gives the canonical node's content. A paragraph of one tile stays
+a complete `Node` in `nodes`.
 
 When a tile opens a container (`opener.is_some()`), any inline or row subtrees
 owned by the opener's named header slot (`Callout::title`,
@@ -459,34 +426,19 @@ owned by the opener's named header slot (`Callout::title`,
 `ContainerOpener::head_nodes`, before `content` nodes; interior tiles have
 `opener: None` and never clone opener subtrees. The `slot` of a `Definition`
 head names which peer `: body` inside `Definition::bodies` the tile contributes
-to (`1 + k`), nested inside a `DefinitionList` head. When a standalone `#id#` tile
-(`TileNode::AnchorLine`) attaches to a preceding `List`, `Callout` or `Table`,
-that container appears as the innermost `NodeHead` in the `#id#` tile's
-`path` with `nodes` empty, matching its canonical `span`.
+to (`1 + k`), nested inside a `DefinitionList` head. When a standalone `#id#`
+tile attaches to a preceding `List`, `Callout` or `Table`, that container
+appears as the innermost `NodeHead` in the `#id#` tile's `path` with `nodes`
+empty, matching its canonical `span`.
 
-The `shell` of a head is the canonical node itself with each list of nodes and
-each literal it holds left empty, so it carries the non-child fields of that
-node (for example a fence's
-`.numberLines startFrom="10"` or a directive's `.box role="note"`), so a tile
-reported with `Cause::Container` (list `tight` flipped, table columns
-realigned, fence closed, opener attributes edited, or a trailing `#id#`
-attached or detached) can be redrawn from `tile_nodes` alone. A tile's own
-`nodes`, `piece` and `opener` come from `TileRecord::rel_items` and its
-hosts; inherited `NodeHead` fields and `container_bounds` come from
-`TileTree` opener/tail lookups and the one associative summary of the peers
-of a scope at any depth (`TileStats` and `ScopeStats` in `session/scope.rs`,
-fused by the single rule `peer_fuses`) in `O(log B)`. The projection layer
-redraws exactly the tiles in `EditDiff::tiles`.
-
-One walk makes nodes of items: `ScopeDriver` (`session/drive.rs`) goes over
-the items of a stretch of tiles once, with no recursion, and hands each
-container to a `ScopeSink` as its head and the nodes right in it. The peers
-that fuse are a run, and what a run is as a whole is the sum of its parts:
-the driver sums up the parts that pass by, and for a run that goes on before
-or after the stretch the tiles have the sum. `tile_nodes` is that walk over
-one tile with a sink that lists the heads as `path`; `materialize_ast` is the
-same walk over all tiles with a sink that makes each container's node from
-its head, so the document is what the tiles say it is.
+The `shell` of a head is the canonical node itself with each list of nodes,
+table `columns`, and each literal it holds left empty, so it carries the
+non-child fields of that node; when any shell field changes (list `tight`
+flipped, table columns realigned, fence closed, opener attributes edited, or a
+trailing `#id#` attached or detached), `EditDiff::containers` reports the
+affected container shell in `O(1)` while `tile_nodes` on any queried tile
+reflects the updated shell in `O(log B + tile)` via `TapeWalker` in
+`session/read.rs` over `TileTree` associative `ScopeStats` summaries.
 
 `path` is a chain because a tile holds one chain of containers: it opens
 containers, each in the one before; has peers in the innermost one, which are
@@ -913,18 +865,21 @@ middle and end, and inside the deepest container.
 
 - A2.1 Completeness and tightness (§4.1) hold at every fuzz step against a
   fresh parse, comparing `tile_nodes`, `tile_tokens` and resolved references
-  tile by tile.
+  tile by tile (`A2.1-Tile`) and enclosing container shell fields container by
+  container (`A2.1-Container`).
 - A2.2 A single-character edit whose effect is local (it adds, removes or
   changes no definition, and opens or closes no multi-line construct) lists at
-  most 2 tiles in every shape, plus `Container` tiles only when a container
-  property actually changed. Edits with non-local effects are bounded by A4
-  instead: their tile count equals the tiles whose parse really changed.
-- A2.2a For each tile reported with `Cause::Container`, `tile_nodes(...).path`
-  alone reproduces the tile's rendering state from a fresh parse
+  most 2 tiles in every shape, plus `ContainerDelta` entries in
+  `EditDiff::containers` only when an enclosing container's shell fields
+  actually changed. Edits with non-local effects are bounded by A4 instead:
+  their tile count equals the tiles whose parse really changed.
+- A2.2a For each container reported in `EditDiff::containers`, `tile_nodes(...).path`
+  alone reproduces the container shell's rendering state from a fresh parse
   (each head equal but for the `span` of its `shell`), with no
   whole-document materialization; editing an opener's attributes or attaching /
   detaching a trailing standalone `#id#` on a `List`, `Callout` or `Table`
-  reports every affected tile of that container with `Cause::Container`.
+  emits one `ContainerDelta` naming the exact altered `ShellFields` without
+  sweeping untouched interior tiles.
 - A2.2b For every fenced code block and fenced formula block (`$$` / `\[` and
   ```` ```formula ````) in every fixture and fuzz step, concatenating the
   `LeafPiece::literal` of its tiles equals `CodeBlock::literal` (or, after

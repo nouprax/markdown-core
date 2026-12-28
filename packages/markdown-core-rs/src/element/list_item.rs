@@ -3,8 +3,8 @@
 use crate::ast::{Attributes, Bounds, Delimiter, Flavor, Kind, Node, Status};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild, ByteMask,
-    CommandHooks, ContOutcome, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome,
+    BlockGroupEnv, BlockHooks, BlockPeerKind, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild,
+    ByteMask, CommandHooks, ContOutcome, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome,
     SemanticHooks,
 };
 use crate::text::TextStore;
@@ -12,6 +12,47 @@ use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     consume_indent_cols, is_blank_range, scan_indent_at, skip_spaces_tabs, strip_line_end, LinePos,
 };
+
+const fn peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::ListItem {
+        marker: (state.flag >> 8) as u8,
+    }
+}
+
+fn wrap_shell(first_state: ElemState, tight: bool) -> Kind {
+    let marker = (first_state.flag >> 8) as u8;
+    let (flavor, start, delimiter) = if matches!(marker, b'.' | b')') {
+        (
+            Flavor::Ordered,
+            Some(u64::from(first_state.word_b)),
+            Some(if marker == b')' {
+                Delimiter::Parenthesis
+            } else {
+                Delimiter::Period
+            }),
+        )
+    } else {
+        (Flavor::Bullet, None, None)
+    };
+    Kind::List {
+        flavor,
+        start,
+        delimiter,
+        tight,
+        items: Vec::new(),
+    }
+}
+
+fn shell_of(_view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::ListItem {
+            status: decode_status(state.flag),
+            content: Vec::new(),
+        },
+        0,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::LIST_ITEM,
@@ -26,7 +67,13 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks::simple(open, Some(cont))),
+    block: Some(BlockHooks {
+        peer_kind,
+        wrap_shell: Some(wrap_shell),
+        shell_of: Some(shell_of),
+        absorbs_tail_blank: true,
+        ..BlockHooks::simple(open, Some(cont))
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),
@@ -152,6 +199,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         });
     }
 
+    let depth = probe.containers.len() as u16;
     let void_cols = (after_m.col - probe.start_col) + 1;
     if is_blank_range(probe.store, after_m.pos, line_no_eol) {
         if probe.prose_open {
@@ -159,9 +207,18 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
                 at: probe.line_bounds.end,
             });
         }
+        if start_lp.pos < m_lp.pos {
+            probe.emit_leaf(
+                Bounds::new(start_lp.pos, m_lp.pos),
+                RecTag::SPACE,
+                crate::kernel::probe::PREFIX_SPACE_LEAF,
+                depth,
+            );
+        }
+        probe.emit_leaf(Bounds::new(m_lp.pos, after_m.pos), RecTag::PREFIX, 0, depth);
         let (vt_opt, vt_read) = scan_void_tail(probe, void_cols);
         let vt_slot = vt_opt.map_or(crate::contract::NONE_LINK, |vt| {
-            probe.push_text(vt.to_string())
+            probe.push_text(vt.saturating_sub(start_lp.pos).to_string())
         });
         probe.set_out_spaces(0);
         let flag = 1u16 | (u16::from(marker_byte) << 8);
@@ -192,6 +249,24 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     };
     let prefix_cols = (after_m.col - probe.start_col) + take_cols;
 
+    if start_lp.pos < m_lp.pos {
+        probe.emit_leaf(
+            Bounds::new(start_lp.pos, m_lp.pos),
+            RecTag::SPACE,
+            crate::kernel::probe::PREFIX_SPACE_LEAF,
+            depth,
+        );
+    }
+    probe.emit_leaf(Bounds::new(m_lp.pos, after_m.pos), RecTag::PREFIX, 0, depth);
+    if after_m.pos < content_lp.pos {
+        probe.emit_leaf(
+            Bounds::new(after_m.pos, content_lp.pos),
+            RecTag::SPACE,
+            crate::kernel::probe::PREFIX_SPACE_LEAF,
+            depth,
+        );
+    }
+
     let mut status = None;
     if probe.has_feature(Feature::TaskList)
         && probe.has_rule(RuleId::TASK_CHECK)
@@ -202,14 +277,6 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             scan_task_check_prefix(probe.store, check_pos, line_no_eol)
         {
             status = Some(st);
-            if start_lp.pos < check_pos {
-                probe.emit_leaf(
-                    Bounds::new(start_lp.pos, check_pos),
-                    RecTag::PREFIX,
-                    0,
-                    probe.containers.len() as u16,
-                );
-            }
             probe.emit_delimiter(
                 Bounds::new(check_pos, check_pos + 1),
                 MarkRole::Open,
@@ -244,7 +311,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let (vt_slot, vt_read) = if is_blank_range(probe.store, content_lp.pos, line_no_eol) {
         let (vt_opt, read_end) = scan_void_tail(probe, void_cols);
         let slot = vt_opt.map_or(crate::contract::NONE_LINK, |vt| {
-            probe.push_text(vt.to_string())
+            probe.push_text(vt.saturating_sub(start_lp.pos).to_string())
         });
         (slot, read_end)
     } else {
@@ -412,6 +479,7 @@ fn lower_block(
         } else {
             view.aux_text(state.aux)
                 .and_then(|s| s.parse::<usize>().ok())
+                .map(|rel_vt| raw_bounds.start + rel_vt)
                 .filter(|&vt| vt <= raw_bounds.end.max(doc_len))
         };
         let end = vt_end.map_or(first_no_eol, |vt| first_no_eol.max(vt));

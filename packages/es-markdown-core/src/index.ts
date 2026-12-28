@@ -4,10 +4,12 @@ export type {
     ApplyEditsOptions,
     Cause,
     CommittedEdit,
+    ContainerDelta,
     Edit,
     EditDiff,
     ProfileBase,
     SessionOptions,
+    ShellField,
     TileDelta
 } from "./session.js";
 export type { Feature } from "./feature.js";

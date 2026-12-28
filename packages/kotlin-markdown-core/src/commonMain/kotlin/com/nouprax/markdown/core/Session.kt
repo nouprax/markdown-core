@@ -59,40 +59,70 @@ public enum class Cause {
      * resolves to another target.
      */
     REFERENCE,
-
-    /**
-     * A field of a container around the tile changed (a list's `tight`, a
-     * table's columns, a fence's `closed`, opener attributes or a block
-     * identifier), with the tile's own source unchanged.
-     */
-    CONTAINER,
 }
+
+/** Which shell field of an enclosing container changed in a [ContainerDelta]. */
+public enum class ShellField {
+    /** The container's anchor changed. */
+    ANCHOR,
+
+    /** The container's attributes changed. */
+    ATTRIBUTES,
+
+    /** A callout's variant or fold state changed. */
+    CALLOUT,
+
+    /** A fenced code block's info or language changed. */
+    CODE_INFO,
+
+    /** Whether a fenced container is closed by a closing fence changed. */
+    CLOSED,
+
+    /** Whether a list is tight or loose changed. */
+    TIGHT,
+
+    /** A table's column count or alignments changed. */
+    COLUMNS,
+
+    /** A heading's level changed. */
+    LEVEL,
+}
+
+/** One enclosing container shell whose properties changed in an [EditDiff]. */
+public data class ContainerDelta(
+    public val openerOwner: Long,
+    public val bounds: Bounds,
+    public val depth: Int,
+    public val alteredFields: Set<ShellField>,
+)
 
 /**
  * One changed tile. [before] is `null` for an inserted tile and [after] is
- * `null` for a removed one. [touched] is the part of [after] that does not
- * read as it did: [Snapshot.tileNodesIn] and [Snapshot.tileTokensIn] read it
- * alone, and what the tile holds before it and after it reads as it did, but
- * for where it is. All are in the session's [TextUnit].
+ * `null` for a removed one. [touchedParts] lists the disjoint parts of [after]
+ * that do not read as they did: [Snapshot.tileNodesIn] and
+ * [Snapshot.tileTokensIn] read them alone, and what the tile holds outside them
+ * reads as it did, but for where it is. All are in the session's [TextUnit].
  */
 public data class TileDelta(
     public val owner: Long,
     public val before: Bounds?,
     public val after: Bounds?,
-    public val touched: Bounds?,
+    public val touchedParts: kotlin.collections.List<Bounds>,
     public val causes: Set<Cause>,
 )
 
 /**
- * What [Session.applyEdits] committed: the text edits and every tile that is
- * not what it was, ordered by new position, then old. A tile that is not
- * listed is unchanged except for the shift [textEdits] gives.
+ * What [Session.applyEdits] committed: the text edits, every tile that is
+ * not what it was (ordered by new position, then old), and every enclosing
+ * container whose shell fields changed. A tile that is not listed is unchanged
+ * except for the shift [textEdits] gives.
  */
 public data class EditDiff(
     public val baseRevision: Long,
     public val newRevision: Long,
     public val textEdits: kotlin.collections.List<CommittedEdit>,
     public val tiles: kotlin.collections.List<TileDelta>,
+    public val containers: kotlin.collections.List<ContainerDelta>,
 )
 
 /**

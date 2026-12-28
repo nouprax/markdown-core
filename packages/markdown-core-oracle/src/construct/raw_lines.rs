@@ -48,7 +48,6 @@ use crate::construct::{
 };
 use crate::event::{Name, Point};
 use crate::parser::ParseState;
-use crate::session::tree::Prior;
 use crate::state::{Name as StateName, State};
 use crate::tokenizer::{Ask, ContainerState, FlowState, Tokenizer};
 use crate::util::constant::TAB_SIZE;
@@ -286,22 +285,14 @@ pub fn closes_at(
             None => (false, len, len),
         };
     }
-    let found = closes_in(text, point, (stack, line), text.prior);
-    debug_assert_eq!(
-        found,
-        closes_in(text, point, (stack, line), None),
-        "expected what each line tells"
-    );
-    found
+    closes_in(text, point, (stack, line))
 }
 
-/// What [`closes_at`] tells in the containers `stack`, with the tiles
-/// `prior` of a parse before, or by each line where there are none.
+/// What [`closes_at`] tells in the containers `stack`, line by line.
 fn closes_in(
     text: &ParseState,
     point: &Point,
     (stack, line): (&[ContainerState], Line),
-    prior: Option<Prior>,
 ) -> (bool, usize, usize) {
     let len = text.end();
     let sort = |at: usize| {
@@ -314,35 +305,11 @@ fn closes_in(
     };
     let mut at = point.index;
     while at < len {
-        // The lines that tiles of a parse before tell to go on in the
-        // containers end none: of those, the ones that the text tells
-        // to be the line in some containers are read alone.
-        let held = prior
-            .zip(text.store)
-            .and_then(|(prior, (_, base))| Some(prior.holds(base + at, stack)? - base));
-        let (end, within) = match held {
-            // A tile that starts in a line tells of the lines after it.
-            Some(end) if end < len && text.line_back(end) < end => {
-                (text.line_after(text.line_end(end)).min(len), line.within())
-            }
-            Some(end) => (end.min(len), line.within()),
-            None => (text.line_after(text.line_end(at)).min(len), None),
-        };
-        while at < end {
-            let from = match within {
-                Some(tail) => text.line_from(at, tail).filter(|from| *from < end),
-                None => Some(at),
-            };
-            let Some(from) = from else {
-                break;
-            };
-            match sort(from) {
-                (LineSort::Closes, next) => return (true, from, next),
-                (LineSort::Ends, next) => return (false, from, next),
-                (LineSort::Holds, next) => at = next,
-            }
+        match sort(at) {
+            (LineSort::Closes, next) => return (true, at, next),
+            (LineSort::Ends, next) => return (false, at, next),
+            (LineSort::Holds, next) => at = next,
         }
-        at = end;
     }
     (false, len, len)
 }

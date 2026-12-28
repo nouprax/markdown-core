@@ -80,13 +80,14 @@ const fn is_name_stop(byte: Option<u8>) -> bool {
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
     let pos = cur.pos();
-    if cur.peek() != Some(b':') || probe.prev_scalar == Some(':') {
+    if cur.peek() != Some(b':') || probe.prev_scalar == Some(':') || cur.peek_rel(1) == Some(b':') {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
         });
     }
     cur.step(1);
     let name_start = cur.pos();
+    probe.note_partial(name_start);
     if is_name_stop(cur.peek()) {
         let miss = if cur.at_end() {
             Miss::Exhausted {
@@ -170,7 +171,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let raw_name = cur.slice_str(Bounds::new(name_start, name_end));
     let name_slot = probe.push_text(probe.unescape_host(&raw_name));
 
-    probe.emit_delimiter(
+    probe.emit_lone_delimiter(
         Bounds::new(pos, name_start),
         MarkRole::Open,
         MarkState::Paired,
@@ -204,6 +205,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                 bounds: inner,
                 slot: 1,
                 host_delim: probe.host_delim,
+                links: None,
             }));
         }
         probe.emit_delimiter(

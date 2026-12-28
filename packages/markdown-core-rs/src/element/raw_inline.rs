@@ -127,6 +127,8 @@ fn lower_inline(
 
 fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
     let mut out = view.raw_inline_literal(true, true, true);
-    code_whole(&mut out);
+    if view.whole_in_window {
+        code_whole(&mut out);
+    }
     Kind::Code { literal: out }
 }

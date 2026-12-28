@@ -12,13 +12,8 @@ use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
 use crate::tokenizer::Tokenizer;
 
-fn marks_token(tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
+fn marks_token(_tokenizer: &Tokenizer, list: List, byte: u8) -> bool {
     list.choice().marks(byte)
-        || (list == List::Text
-            && tokenizer
-                .parse_state
-                .profile
-                .is_some_and(|p| p.marks_custom_inline(byte)))
 }
 
 /// At beginning of data.

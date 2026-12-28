@@ -135,7 +135,6 @@ export class Decoder {
         const bounds = this.bounds();
         const heads = this.list(() => ({
             slot: this.u32(),
-            offset: this.optional(() => this.u32()),
             closed: this.bool(),
             opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
         }));
