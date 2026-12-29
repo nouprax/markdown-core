@@ -29,6 +29,9 @@ internal object WireDecoder {
         unit: TextUnit,
     ): TileNodes = Reader(message, unit).decodeTile()
 
+    /** Decodes a table column message (`status = 6`) or throws on failure (`status = 1`). */
+    fun decodeTableColumns(message: ByteArray): PartTableColumns? = Reader(message, TextUnit.UTF8).decodeTableColumns()
+
     /** Encodes [edits] into the binary request buffer read by `markdown_core_session_edit`. */
     fun encodeEdits(edits: kotlin.collections.List<Edit>): ByteArray {
         val textArrays =
@@ -171,6 +174,15 @@ internal object WireDecoder {
             offset = STATUS_OFFSET
             if (u8() == FAILURE) throw failure()
             return string()
+        }
+
+        fun decodeTableColumns(): PartTableColumns? {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            if (u8() == 0) return null
+            val startColumn = count()
+            val columns = list { TableColumn(index(flows)) }
+            return PartTableColumns(startColumn, columns)
         }
 
         fun decodeTokens(): kotlin.collections.List<Token> {

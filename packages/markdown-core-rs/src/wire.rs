@@ -32,6 +32,8 @@ const TEXT: u8 = 3;
 const TOKENS: u8 = 4;
 /// The status of a message that holds the nodes of a tile.
 const NODES: u8 = 5;
+/// The status of a message that holds the table columns of a tile or part.
+const COLUMNS: u8 = 6;
 /// The failure a message reports when an offset or document size is out of bounds.
 pub const BOUNDS: u32 = 2;
 /// The failure a message reports when a session edit's `base_revision` is stale.
@@ -195,6 +197,19 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
         },
     };
     out.document(&document);
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// Encode the table columns of a tile or a part of a tile into an `MCB4`
+/// message (`status = 6`): `Bool` present, and when present `u32` starting
+/// column index followed by `[TableColumn]`.
+pub fn encode_table_columns(columns: Option<(u32, &[Flow])>) -> Vec<u8> {
+    let mut out = Out::new(COLUMNS);
+    out.bool(columns.is_some());
+    if let Some((start_col, cols)) = columns {
+        out.u32(start_col);
+        out.columns(cols);
+    }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }
 

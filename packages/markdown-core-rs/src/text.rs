@@ -1196,6 +1196,83 @@ impl TextStore {
         out
     }
 
+    /// Byte offset of the `nth` (zero-based) unescaped `|` within single-line
+    /// `bounds`, resolved in `O(log n)` using [`RowScan`] subtree summaries.
+    #[must_use]
+    pub fn nth_row_pipe(&self, bounds: Bounds, nth: usize) -> Option<usize> {
+        let end = bounds.end.min(self.len_bytes());
+        if bounds.start >= end {
+            return None;
+        }
+        let place = self.tree.seek(|sum: &OffsetSum| sum.0 > bounds.start)?;
+        let mut base = place.before.0;
+        let mut seen = 0usize;
+        let mut prev_esc = false;
+        let mut found = None;
+        self.tree.walk(place.index, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if base >= end {
+                    return Walk::Stop;
+                }
+                let full_line_head =
+                    base >= bounds.start && stats.fed && base + stats.head_len == end;
+                let full_span = base >= bounds.start && !stats.fed && base + stats.bytes <= end;
+                if full_line_head || full_span {
+                    let kept = prev_esc && matches!(stats.row.ends(), Some((b'|', _)));
+                    let sub_pipes = (stats.row.pipes() as usize).saturating_sub(usize::from(kept));
+                    if seen + sub_pipes <= nth {
+                        seen += sub_pipes;
+                        if let Some((_, last_b)) = stats.row.ends() {
+                            prev_esc = last_b == b'\\';
+                        }
+                        if full_line_head {
+                            base = end;
+                            return Walk::Stop;
+                        }
+                        base += stats.bytes;
+                        return Walk::Pass;
+                    }
+                }
+                Walk::Open
+            }
+            Visit::Item { item, .. } => {
+                if base >= end {
+                    return Walk::Stop;
+                }
+                let from = bounds.start.saturating_sub(base);
+                let to = (end - base).min(item.data.len());
+                if from < to {
+                    if from == 0 && to == item.stats.head_len {
+                        let kept = prev_esc && matches!(item.stats.row.ends(), Some((b'|', _)));
+                        let leaf_pipes =
+                            (item.stats.row.pipes() as usize).saturating_sub(usize::from(kept));
+                        if seen + leaf_pipes <= nth {
+                            seen += leaf_pipes;
+                            if let Some((_, last_b)) = item.stats.row.ends() {
+                                prev_esc = last_b == b'\\';
+                            }
+                            base += item.data.len();
+                            return Walk::Pass;
+                        }
+                    }
+                    for (rel_i, &b) in item.data[from..to].iter().enumerate() {
+                        if b == b'|' && !prev_esc {
+                            if seen == nth {
+                                found = Some(base + from + rel_i);
+                                return Walk::Stop;
+                            }
+                            seen += 1;
+                        }
+                        prev_esc = b == b'\\';
+                    }
+                }
+                base += item.data.len();
+                Walk::Pass
+            }
+        });
+        found
+    }
+
     /// What the bytes of `bounds`, which no line ends in, are to the lines
     /// that the text tells of, in `O(log n)`, as [`row`][Self::row] is.
     pub fn scan(&self, bounds: Bounds) -> LineScan {

@@ -840,6 +840,16 @@ pub fn scan_destination_cur(
     Ok((decode_escaped_str(&raw, true), end))
 }
 
+/// Parsed title value, its closing byte offset, the furthest byte inspected (`read_to`),
+/// and whether scanning reached `limit` before falling back to an escaped closing marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedTitle {
+    pub value: String,
+    pub end_pos: usize,
+    pub read_to: usize,
+    pub exhausted: bool,
+}
+
 /// Scans a link/definition title (`"..."`, `'...'`, or `(...)`) over a hole-aware [`RopeCursor`],
 /// including `cmark`'s exact fallback (`parts::title::rerun`) to the last escaped closing marker.
 ///
@@ -851,7 +861,7 @@ pub fn scan_title_cur(
     start: usize,
     limit: usize,
     allow_blank_line: bool,
-) -> Result<(String, usize), Miss> {
+) -> Result<ParsedTitle, Miss> {
     let mut cur = base_cur.with_bounds(Bounds::new(start, limit));
     let Some(open) = cur.peek() else {
         return Err(Miss::Exhausted { read_to: start });
@@ -882,15 +892,22 @@ pub fn scan_title_cur(
         }
         if b == close {
             let raw = cur.slice_str(Bounds::new(inner_start.min(pos), pos));
-            return Ok((decode_string_inner(&raw, true, true, true), pos + 1));
+            return Ok(ParsedTitle {
+                value: decode_string_inner(&raw, true, true, true),
+                end_pos: pos + 1,
+                read_to: pos + 1,
+                exhausted: false,
+            });
         }
         if open == b'(' && b == b'(' {
             if let Some(esc_close_pos) = last_escaped_close {
                 let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                return Ok((
-                    decode_string_inner(&raw, true, true, true),
-                    esc_close_pos + 1,
-                ));
+                return Ok(ParsedTitle {
+                    value: decode_string_inner(&raw, true, true, true),
+                    end_pos: esc_close_pos + 1,
+                    read_to: pos + 1,
+                    exhausted: false,
+                });
             }
             return Err(Miss::Refused { at: pos });
         }
@@ -908,10 +925,12 @@ pub fn scan_title_cur(
                 if let Some(esc_close_pos) = last_escaped_close {
                     let raw =
                         cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                    return Ok((
-                        decode_string_inner(&raw, true, true, true),
-                        esc_close_pos + 1,
-                    ));
+                    return Ok(ParsedTitle {
+                        value: decode_string_inner(&raw, true, true, true),
+                        end_pos: esc_close_pos + 1,
+                        read_to: look.pos(),
+                        exhausted: false,
+                    });
                 }
                 return Err(Miss::Refused { at: look.pos() });
             }
@@ -922,10 +941,12 @@ pub fn scan_title_cur(
 
     if let Some(esc_close_pos) = last_escaped_close {
         let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-        return Ok((
-            decode_string_inner(&raw, true, true, true),
-            esc_close_pos + 1,
-        ));
+        return Ok(ParsedTitle {
+            value: decode_string_inner(&raw, true, true, true),
+            end_pos: esc_close_pos + 1,
+            read_to: cur.pos(),
+            exhausted: true,
+        });
     }
     Err(Miss::Exhausted { read_to: cur.pos() })
 }

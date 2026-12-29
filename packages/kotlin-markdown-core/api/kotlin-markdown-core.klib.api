@@ -1338,6 +1338,22 @@ final class com.nouprax.markdown.core/Paragraph : com.nouprax.markdown.core/Mark
         final fun <get-span>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/Paragraph.span.<get-span>|<get-span>(){}[0]
 }
 
+final class com.nouprax.markdown.core/PartTableColumns { // com.nouprax.markdown.core/PartTableColumns|null[0]
+    constructor <init>(kotlin/Int, kotlin.collections/List<com.nouprax.markdown.core/TableColumn>) // com.nouprax.markdown.core/PartTableColumns.<init>|<init>(kotlin.Int;kotlin.collections.List<com.nouprax.markdown.core.TableColumn>){}[0]
+
+    final val columns // com.nouprax.markdown.core/PartTableColumns.columns|{}columns[0]
+        final fun <get-columns>(): kotlin.collections/List<com.nouprax.markdown.core/TableColumn> // com.nouprax.markdown.core/PartTableColumns.columns.<get-columns>|<get-columns>(){}[0]
+    final val startColumn // com.nouprax.markdown.core/PartTableColumns.startColumn|{}startColumn[0]
+        final fun <get-startColumn>(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.startColumn.<get-startColumn>|<get-startColumn>(){}[0]
+
+    final fun component1(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/List<com.nouprax.markdown.core/TableColumn> // com.nouprax.markdown.core/PartTableColumns.component2|component2(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin.collections/List<com.nouprax.markdown.core/TableColumn> = ...): com.nouprax.markdown.core/PartTableColumns // com.nouprax.markdown.core/PartTableColumns.copy|copy(kotlin.Int;kotlin.collections.List<com.nouprax.markdown.core.TableColumn>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/PartTableColumns.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/PartTableColumns.toString|toString(){}[0]
+}
+
 final class com.nouprax.markdown.core/Position { // com.nouprax.markdown.core/Position|null[0]
     constructor <init>(kotlin/Int, kotlin/Int) // com.nouprax.markdown.core/Position.<init>|<init>(kotlin.Int;kotlin.Int){}[0]
 
@@ -1453,10 +1469,13 @@ final class com.nouprax.markdown.core/Snapshot : kotlin/AutoCloseable { // com.n
     final val unit // com.nouprax.markdown.core/Snapshot.unit|{}unit[0]
         final fun <get-unit>(): com.nouprax.markdown.core/TextUnit // com.nouprax.markdown.core/Snapshot.unit.<get-unit>|<get-unit>(){}[0]
 
+    final fun cellColumnAt(kotlin/Int, kotlin/Long): kotlin/Int? // com.nouprax.markdown.core/Snapshot.cellColumnAt|cellColumnAt(kotlin.Int;kotlin.Long){}[0]
     final fun close() // com.nouprax.markdown.core/Snapshot.close|close(){}[0]
     final fun containerBounds(kotlin/Int, kotlin/Int): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/Snapshot.containerBounds|containerBounds(kotlin.Int;kotlin.Int){}[0]
     final fun document(): com.nouprax.markdown.core/Document // com.nouprax.markdown.core/Snapshot.document|document(){}[0]
+    final fun partTableColumns(kotlin/Int, com.nouprax.markdown.core/Bounds): com.nouprax.markdown.core/PartTableColumns? // com.nouprax.markdown.core/Snapshot.partTableColumns|partTableColumns(kotlin.Int;com.nouprax.markdown.core.Bounds){}[0]
     final fun partnerOf(kotlin/Int, kotlin/Int): com.nouprax.markdown.core/TokenPlace? // com.nouprax.markdown.core/Snapshot.partnerOf|partnerOf(kotlin.Int;kotlin.Int){}[0]
+    final fun tableColumns(kotlin/Int): kotlin.collections/List<com.nouprax.markdown.core/TableColumn>? // com.nouprax.markdown.core/Snapshot.tableColumns|tableColumns(kotlin.Int){}[0]
     final fun text(): kotlin/String // com.nouprax.markdown.core/Snapshot.text|text(){}[0]
     final fun tileAt(kotlin/Long): kotlin/Int? // com.nouprax.markdown.core/Snapshot.tileAt|tileAt(kotlin.Long){}[0]
     final fun tileNodes(kotlin/Int): com.nouprax.markdown.core/TileNodes // com.nouprax.markdown.core/Snapshot.tileNodes|tileNodes(kotlin.Int){}[0]

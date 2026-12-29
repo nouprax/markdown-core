@@ -64,6 +64,9 @@ fn run_read(snapshot: &Snapshot, at: usize) -> usize {
     for found in snapshot.unresolved_in(tile) {
         sum += found.whole.end - found.whole.start + found.key.len();
     }
+    if let Some(cols) = snapshot.table_columns(tile) {
+        sum += cols.len();
+    }
     black_box(sum)
 }
 
@@ -95,6 +98,12 @@ fn run_read_part(snapshot: &Snapshot, at: usize, token: u32) -> (usize, usize) {
     }
     if let Some((far, _)) = snapshot.partner_at(tile, black_box(at)) {
         sum += far;
+    }
+    if let Some(col) = snapshot.cell_column_at(tile, black_box(at)) {
+        sum += col as usize;
+    }
+    if let Some((start_col, cols)) = snapshot.part_table_columns(tile, part) {
+        sum += start_col as usize + cols.len();
     }
     for found in snapshot.unresolved_at(tile, part) {
         sum += found.whole.end - found.whole.start + found.key.len();

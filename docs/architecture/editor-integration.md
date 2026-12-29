@@ -173,6 +173,9 @@ impl Snapshot {
     pub fn tile_tokens_in(&self, tile: usize, bounds: Bounds) -> Option<Vec<Token>>;
     pub fn tile_nodes_in(&self, tile: usize, bounds: Bounds) -> Option<TileNodes>;
     pub fn partner_of(&self, tile: usize, token: u32) -> Option<(usize, u32)>; // (tile, token_index)
+    pub fn cell_column_at(&self, tile: usize, offset: usize) -> Option<u32>;   // O(log B + piece)
+    pub fn table_columns(&self, tile: usize) -> Option<Vec<Flow>>;             // O(log B + cols)
+    pub fn part_table_columns(&self, tile: usize, bounds: Bounds) -> Option<(u32, Vec<Flow>)>;
 }
 ```
 
@@ -386,7 +389,7 @@ head of a part of it, and the same holds for any node of a line.
 `shell.span` is `0..0` in each head and `NodeHead` is strictly ordinal-free: a
 head tells neither where its node starts nor where it ends nor any running
 child ordinal, and a `Table` shell in `NodeHead.shell` leaves `columns` empty
-(queried on demand via `Snapshot::{cell_column_at, part_table_columns}` in
+(queried on demand via `Snapshot::{cell_column_at, table_columns, part_table_columns}` in
 `O(log B + part)`), so no head of an untouched part changes when siblings or
 columns before it are edited. `slot` is `0` for the title of a callout, the
 head of a table, the label of a directive and the term of a definition, `1` for

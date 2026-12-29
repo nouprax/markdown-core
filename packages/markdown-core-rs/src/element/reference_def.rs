@@ -133,6 +133,7 @@ fn scan_reference_def(
     let mut chosen_title: Option<(String, Bounds)> = None;
     let mut pos_after_title = after_dest;
     let mut line_next_after_title: Option<usize> = None;
+    let mut title_exhausted = false;
 
     if saw_ws_after_dest
         && after_dest_ws < limit
@@ -144,15 +145,18 @@ fn scan_reference_def(
         )
     {
         match scan_title_cur(&base_cur, after_dest_ws, limit, false) {
-            Ok((title_val, abs_end)) => {
-                max_read = max_read.max(abs_end);
+            Ok(parsed_title) => {
+                let abs_end = parsed_title.end_pos;
+                max_read = max_read.max(parsed_title.read_to);
+                title_exhausted = parsed_title.exhausted;
                 let direct_eol = at_line_end_or_limit(store, abs_end, limit);
-                chosen_title = Some((title_val, Bounds::new(after_dest_ws, abs_end)));
+                chosen_title = Some((parsed_title.value, Bounds::new(after_dest_ws, abs_end)));
                 pos_after_title = abs_end;
                 line_next_after_title = direct_eol;
             }
             Err(Miss::Exhausted { read_to }) => {
                 max_read = max_read.max(read_to);
+                title_exhausted = true;
             }
             Err(Miss::Refused { at }) => {
                 max_read = max_read.max(at);
@@ -194,6 +198,7 @@ fn scan_reference_def(
                 }
                 Err(Miss::Exhausted { read_to }) => {
                     max_read = max_read.max(read_to);
+                    title_exhausted = true;
                 }
                 Err(Miss::Refused { at }) => {
                     max_read = max_read.max(at);
@@ -236,9 +241,15 @@ fn scan_reference_def(
         }
     }
 
-    Err(Miss::Refused {
-        at: max_read.min(limit),
-    })
+    if title_exhausted {
+        Err(Miss::Exhausted {
+            read_to: max_read.min(limit),
+        })
+    } else {
+        Err(Miss::Refused {
+            at: max_read.min(limit),
+        })
+    }
 }
 
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {

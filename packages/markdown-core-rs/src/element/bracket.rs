@@ -446,14 +446,14 @@ fn scan_label_end(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn extract_norm_label_cur(
-    base_cur: &RopeCursor<'_>,
+    open_cur: &RopeCursor<'_>,
     bounds: Bounds,
     for_footnote: bool,
-) -> (Option<String>, bool) {
+) -> (Option<String>, bool, usize) {
     if bounds.start >= bounds.end {
-        return (for_footnote.then(String::new), false);
+        return (for_footnote.then(String::new), false, bounds.start);
     }
-    let mut cur = base_cur.with_bounds(bounds);
+    let mut cur = open_cur.with_bounds(bounds);
     let mut cleaned = Vec::with_capacity((bounds.end - bounds.start).min(256));
     let mut scalars = 0usize;
     let mut has_ink = false;
@@ -476,7 +476,7 @@ fn extract_norm_label_cur(
             }
             scalars += 1;
             if scalars > LINK_REFERENCE_SIZE_MAX {
-                return (None, has_open_bra);
+                return (None, has_open_bra, cur.pos());
             }
             cleaned.push(b' ');
             after_eol = true;
@@ -485,11 +485,13 @@ fn extract_norm_label_cur(
         }
         if !escaped {
             if b == b']' {
-                return (None, has_open_bra);
+                cur.step(1);
+                return (None, has_open_bra, cur.pos());
             }
             if b == b'[' {
                 if !for_footnote {
-                    return (None, true);
+                    cur.step(1);
+                    return (None, true, cur.pos());
                 }
                 has_open_bra = true;
             }
@@ -497,23 +499,25 @@ fn extract_norm_label_cur(
         if !matches!(b, b' ' | b'\t') {
             has_ink = true;
         }
+        cur.step(1);
         if (b & 0xC0) != 0x80 {
             scalars += 1;
             if scalars > LINK_REFERENCE_SIZE_MAX {
-                return (None, has_open_bra);
+                return (None, has_open_bra, cur.pos());
             }
         }
         cleaned.push(b);
         escaped = !escaped && b == b'\\';
-        cur.step(1);
     }
+    let read_to = cur.pos();
     if !has_ink {
-        return (for_footnote.then(String::new), has_open_bra);
+        return (for_footnote.then(String::new), has_open_bra, read_to);
     }
     let norm = normalize_label(&String::from_utf8_lossy(&cleaned));
     (
         (for_footnote || !norm.is_empty()).then_some(norm),
         has_open_bra,
+        read_to,
     )
 }
 
@@ -523,6 +527,7 @@ struct ParsedResource {
     dest_bracketed: bool,
     title: Option<(Option<String>, Bounds)>,
     end_pos: usize,
+    read_to: usize,
 }
 
 struct ResourceFail {
@@ -585,12 +590,14 @@ fn parse_resource_suffix_cur(
     let mut pcur = base_cur.with_bounds(Bounds::new(pos, limit));
     if pcur.peek() == Some(b')') {
         pcur.step(1);
+        let end_p = pcur.pos();
         return Ok(ParsedResource {
             dest: Some(String::new()),
             dest_bounds: None,
             dest_bracketed: false,
             title: None,
-            end_pos: pcur.pos(),
+            end_pos: end_p,
+            read_to: end_p,
         });
     }
     if pcur.at_end() {
@@ -655,12 +662,14 @@ fn parse_resource_suffix_cur(
     let mut wcur = base_cur.with_bounds(Bounds::new(ws_pos, limit));
     if wcur.peek() == Some(b')') {
         wcur.step(1);
+        let end_p = wcur.pos();
         return Ok(ParsedResource {
             dest,
             dest_bounds,
             dest_bracketed,
             title: None,
-            end_pos: wcur.pos(),
+            end_pos: end_p,
+            read_to: end_p,
         });
     }
     if wcur.at_end() {
@@ -715,53 +724,60 @@ fn parse_resource_suffix_cur(
         });
     }
 
-    let (title, after_title, close_quote_pos) = if let Some(cb) = fast_one_line_title {
-        quotes.push(ws_pos);
-        if cb.start > ws_pos {
-            quotes.push(cb.start);
-        }
-        (None, cb.end, cb.start)
-    } else {
-        let (t_val, end_t) = match scan_title_cur(base_cur, ws_pos, limit, false) {
-            Ok(pair) => pair,
-            Err(Miss::Exhausted { read_to }) => {
-                if has_title_opener {
-                    quotes.push(ws_pos);
-                }
-                return Err(ResourceFail {
-                    exhausted: true,
-                    read_to: read_to.min(limit),
-                    quotes,
-                });
+    let (title, after_title, close_quote_pos, title_read_to, title_exhausted) =
+        if let Some(cb) = fast_one_line_title {
+            quotes.push(ws_pos);
+            if cb.start > ws_pos {
+                quotes.push(cb.start);
             }
-            Err(Miss::Refused { at }) => {
-                if has_title_opener {
-                    quotes.push(ws_pos);
+            (None, cb.end, cb.start, cb.end, false)
+        } else {
+            let parsed_title = match scan_title_cur(base_cur, ws_pos, limit, false) {
+                Ok(parsed) => parsed,
+                Err(Miss::Exhausted { read_to }) => {
+                    if has_title_opener {
+                        quotes.push(ws_pos);
+                    }
+                    return Err(ResourceFail {
+                        exhausted: true,
+                        read_to: read_to.min(limit),
+                        quotes,
+                    });
                 }
-                return Err(ResourceFail {
-                    exhausted: false,
-                    read_to: (at + 1).min(limit),
-                    quotes,
-                });
+                Err(Miss::Refused { at }) => {
+                    if has_title_opener {
+                        quotes.push(ws_pos);
+                    }
+                    return Err(ResourceFail {
+                        exhausted: false,
+                        read_to: (at + 1).min(limit),
+                        quotes,
+                    });
+                }
+            };
+            quotes.push(ws_pos);
+            let cq_pos = base_cur
+                .prev_pos_before(ws_pos, parsed_title.end_pos)
+                .map_or(ws_pos, |(p, _)| p);
+            if !parsed_title.exhausted && cq_pos > ws_pos {
+                quotes.push(cq_pos);
             }
+            (
+                Some(parsed_title.value),
+                parsed_title.end_pos,
+                cq_pos,
+                parsed_title.read_to,
+                parsed_title.exhausted,
+            )
         };
-        quotes.push(ws_pos);
-        let cq_pos = base_cur
-            .prev_pos_before(ws_pos, end_t)
-            .map_or(ws_pos, |(p, _)| p);
-        if cq_pos > ws_pos {
-            quotes.push(cq_pos);
-        }
-        (Some(t_val), end_t, cq_pos)
-    };
     let _ = close_quote_pos;
 
     let close_ws = match skip_inline_ws_cur(base_cur, after_title, limit) {
         Ok(p) => p,
         Err(err_at) => {
             return Err(ResourceFail {
-                exhausted: false,
-                read_to: err_at.min(limit),
+                exhausted: title_exhausted,
+                read_to: err_at.max(title_read_to).min(limit),
                 quotes,
             });
         }
@@ -769,14 +785,16 @@ fn parse_resource_suffix_cur(
     let mut ccur = base_cur.with_bounds(Bounds::new(close_ws, limit));
     if ccur.peek() == Some(b')') {
         ccur.step(1);
+        let end_p = ccur.pos();
         Ok(ParsedResource {
             dest,
             dest_bounds,
             dest_bracketed,
             title: Some((title, Bounds::new(ws_pos, after_title))),
-            end_pos: ccur.pos(),
+            end_pos: end_p,
+            read_to: end_p.max(title_read_to),
         })
-    } else if ccur.at_end() {
+    } else if ccur.at_end() || title_exhausted {
         Err(ResourceFail {
             exhausted: true,
             read_to: limit,
@@ -785,7 +803,7 @@ fn parse_resource_suffix_cur(
     } else {
         Err(ResourceFail {
             exhausted: false,
-            read_to: (close_ws + 1).min(limit),
+            read_to: (close_ws + 1).max(title_read_to).min(limit),
             quotes,
         })
     }
@@ -1018,7 +1036,9 @@ fn pair_label_end(
     let paren_end = open_paren_after_close.pos();
 
     if !inactive && open.rule == RuleId::FOOTNOTE_CALL_START {
-        let (fn_norm, has_open_bra) = extract_norm_label_cur(&base_cur, inner_bounds, true);
+        let (fn_norm, has_open_bra, open_read_to) =
+            extract_norm_label_cur(&check.open_cursor, inner_bounds, true);
+        check.sink.note_open_read(open_read_to);
         if let Some(id) = fn_norm.as_ref().filter(|s| !s.is_empty()) {
             if check.check_footnote(id) {
                 if matches!(next_byte, Some(b'(' | b'[')) {
@@ -1118,8 +1138,12 @@ fn pair_label_end(
             cached_own_defined = Some(false);
             return false;
         }
-        let own_opt = norm_slot
-            .get_or_insert_with(|| extract_norm_label_cur(&base_cur, inner_bounds, false).0);
+        let own_opt = norm_slot.get_or_insert_with(|| {
+            let (norm_val, _, open_read_to) =
+                extract_norm_label_cur(&chk.open_cursor, inner_bounds, false);
+            chk.sink.note_open_read(open_read_to);
+            norm_val
+        });
         let defined = own_opt
             .as_deref()
             .is_some_and(|own_id| chk.check_link_ref(own_id));
@@ -1701,7 +1725,7 @@ fn emit_resource_verdict(
         open_take,
         close_take: 1,
         suffix_end: Some(suffix_end),
-        read_to: suffix_end,
+        read_to: res.read_to.max(suffix_end),
         forms_link: rule == RuleId::LINK_START,
         lone_close: false,
     }

@@ -71,4 +71,47 @@ import Testing
         #expect(zip(slots, counts).contains { $0 == 0 && $1 > 0 && $1 < 700 })
         #expect(zip(slots, counts).contains { $0 == 1 && $1 > 0 && $1 < 700 })
     }
+
+    @Test("table columns and cell indices are queried on demand per tile and per part")
+    func tableColumnsAndCellIndicesReadOnDemand() throws {
+        let flows: [Flow] = [.none, .left, .center, .right]
+        let cells = [" --- |", " :--- |", " :---: |", " ---: |"]
+        let header = "|" + (0..<160).map { " 🦀\($0) |" }.joined()
+        let delim = "|" + (0..<160).map { cells[$0 % 4] }.joined()
+        let body = "|" + (0..<160).map { " c\($0) |" }.joined()
+        let source = "# Intro\n\n\(header)\n\(delim)\n\(body)\n"
+        let expected = (0..<160).map { TableColumn(flow: flows[$0 % 4]) }
+
+        let session = try Session(source)
+        defer { session.close() }
+        let held = try session.snapshot()
+        #expect(try held.tableColumns(inTile: 0) == nil)
+        #expect(try held.tableColumns(inTile: 0, around: Bounds(start: 0, end: 1)) == nil)
+        #expect(held.cellColumn(inTile: 0, at: 0) == nil)
+
+        var sawSubPart = false
+        var sawColumn = false
+        for tile in 1..<held.tileCount {
+            guard let cols = try held.tableColumns(inTile: tile) else { continue }
+            #expect(cols == expected)
+            let whole = try held.nodes(inTile: tile)
+            var place = whole.bounds.start
+            while place < whole.bounds.end {
+                let part = try held.nodes(inTile: tile, around: Bounds(start: place, end: place))
+                let partCols = try #require(try held.tableColumns(inTile: tile, around: part.bounds))
+                if partCols.columns.count < expected.count { sawSubPart = true }
+                let endCol = partCols.startColumn + partCols.columns.count
+                #expect(partCols.columns == Array(expected[partCols.startColumn..<endCol]))
+                if let colAt = held.cellColumn(inTile: tile, at: Int(place + 2)) {
+                    sawColumn = true
+                    #expect(colAt >= partCols.startColumn && colAt < endCol)
+                }
+                place = part.bounds.end
+            }
+        }
+        #expect(sawSubPart)
+        #expect(sawColumn)
+        #expect((try? held.tableColumns(inTile: held.tileCount)) == nil)
+        #expect((try? held.tableColumns(inTile: 0, around: Bounds(start: 5, end: 2))) == nil)
+    }
 }

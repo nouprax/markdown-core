@@ -30,11 +30,14 @@ const crate = join(repo, "packages/markdown-core-rs");
 const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 const LIMIT = 1.5;
 
-execFileSync("cargo", ["build", "--release", "--quiet", "--example", "sublinear", "--target-dir", target], {
-    cwd: crate,
-    stdio: "inherit"
-});
-const binary = join(target, "release/examples/sublinear");
+const prebuilt = process.env.MARKDOWN_CORE_SUBLINEAR_BINARY;
+if (!prebuilt) {
+    execFileSync("cargo", ["build", "--release", "--quiet", "--example", "sublinear", "--target-dir", target], {
+        cwd: crate,
+        stdio: "inherit"
+    });
+}
+const binary = prebuilt ?? join(target, "release/examples/sublinear");
 const only = new Set(process.argv.slice(2));
 const shapes = execFileSync(binary, { encoding: "utf8" })
     .trim()

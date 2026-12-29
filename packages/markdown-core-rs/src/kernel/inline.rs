@@ -385,6 +385,7 @@ fn run_inline_host_with_word_break(
                 unresolved_defs: Vec::new(),
                 probed_defs: Vec::new(),
                 post_marks: Vec::new(),
+                open_read_to: 0,
             };
             let mut stub_state = ElemState {
                 aux: NONE_LINK,
@@ -1456,11 +1457,17 @@ fn lex_inline_pass_core(
                                                 ahead_opt
                                                     .unwrap_or_else(|| SpanAhead::of(&*local_ahead))
                                             };
+                                            let open_start = open_bounds
+                                                .map_or(cand_bounds.start, |ob| ob.start);
                                             let mut check = PairCheck {
                                                 features: ctx.table.features_mask(),
                                                 table_opt: Some(ctx.table),
                                                 cursor: ctx.text.cursor_in_with_holes(
                                                     Bounds::new(next_pos, ctx.host.end),
+                                                    ctx.holes,
+                                                ),
+                                                open_cursor: ctx.text.cursor_in_with_holes(
+                                                    Bounds::new(open_start, cand_bounds.start),
                                                     ctx.holes,
                                                 ),
                                                 host_bounds: ctx.host,
@@ -3289,15 +3296,15 @@ fn resolve_delim_pair_state(
                 let mut close_in = close_tok;
                 open_in.run_len = take;
                 close_in.run_len = take;
+                let end_bounds = Bounds::new(ctx.host.end, ctx.host.end);
                 let mut check = PairCheck {
                     features: ctx.table.features_mask(),
                     table_opt: Some(ctx.table),
-                    cursor: ctx
-                        .text
-                        .cursor_in_with_holes(Bounds::new(ctx.host.end, ctx.host.end), ctx.holes),
+                    cursor: ctx.text.cursor_in_with_holes(end_bounds, ctx.holes),
+                    open_cursor: ctx.text.cursor_in_with_holes(end_bounds, ctx.holes),
                     host_bounds: ctx.host,
                     open_bounds: None,
-                    close_bounds: Bounds::new(ctx.host.end, ctx.host.end),
+                    close_bounds: end_bounds,
                     has_inner_link: false,
                     inner_span: BraSpan::VACANT,
                     piece_start: ctx.host.end,
@@ -6363,20 +6370,12 @@ pub fn update_inline_host_pieces(
                 if aim_lo < *cur_lo {
                     let first_loaded_start = pieces.piece_at(*cur_lo).bounds.start;
                     let mut prefix_holes = crate::text::HoleList::new();
-                    let mut p_end = pieces.piece_at(aim_lo).bounds.start;
-                    for h_i in aim_lo..*cur_lo {
-                        let hp = pieces.piece_at(h_i);
-                        if h_i > aim_lo && p_end < hp.bounds.start {
-                            prefix_holes.push_merged(Bounds::new(p_end, hp.bounds.start));
-                        }
-                        for rh in &hp.rel_holes {
-                            prefix_holes.push_merged(Bounds::new(
-                                hp.bounds.start + rh.start,
-                                hp.bounds.start + rh.end,
-                            ));
-                        }
-                        p_end = hp.bounds.end.max(p_end);
-                    }
+                    let mut p_end = if aim_lo == 0 {
+                        host.start
+                    } else {
+                        pieces.piece_at(aim_lo).bounds.start
+                    };
+                    pieces.collect_piece_holes(aim_lo..*cur_lo, &mut p_end, &mut prefix_holes);
                     if p_end < first_loaded_start {
                         prefix_holes.push_merged(Bounds::new(p_end, first_loaded_start));
                     }
@@ -6397,19 +6396,11 @@ pub fn update_inline_host_pieces(
             } else {
                 pieces.piece_at(hole_lo_idx).bounds.start
             };
-            for h_i in hole_lo_idx..=hole_hi_idx {
-                let hp = pieces.piece_at(h_i);
-                if h_i > hole_lo_idx && hole_prev_end < hp.bounds.start {
-                    hole_list.push_merged(Bounds::new(hole_prev_end, hp.bounds.start));
-                }
-                for rh in &hp.rel_holes {
-                    hole_list.push_merged(Bounds::new(
-                        hp.bounds.start + rh.start,
-                        hp.bounds.start + rh.end,
-                    ));
-                }
-                hole_prev_end = hp.bounds.end.max(hole_prev_end);
-            }
+            pieces.collect_piece_holes(
+                hole_lo_idx..(hole_hi_idx + 1),
+                &mut hole_prev_end,
+                &mut hole_list,
+            );
             hole_span_loaded = true;
             barren.clear();
         } else {
@@ -7089,6 +7080,7 @@ pub fn update_inline_host_pieces(
                                         unresolved_defs: Vec::new(),
                                         probed_defs: Vec::new(),
                                         post_marks: Vec::new(),
+                                        open_read_to: 0,
                                     };
                                     let mut stub = ElemState {
                                         aux: NONE_LINK,
@@ -7162,6 +7154,7 @@ pub fn update_inline_host_pieces(
                                     unresolved_defs: Vec::new(),
                                     probed_defs: Vec::new(),
                                     post_marks: Vec::new(),
+                                    open_read_to: 0,
                                 };
                                 let abs_head = remap_sink_slots(
                                     &mut state,
@@ -7433,22 +7426,26 @@ pub fn update_inline_host_pieces(
                                         let has_inner_link = inner_span.has_link_barrier;
                                         let open_bounds = fresh_ahead
                                             .bra_open_bounds(open.piece_owner, open.local_ord);
-                                        if open.piece_owner != info.owner {
-                                            if let Some(open_idx) =
-                                                pieces.piece_index_of_owner(open.piece_owner)
-                                            {
-                                                ensure_holes_back_to(
-                                                    open_idx.saturating_sub(1),
-                                                    &mut hole_lo_idx,
-                                                    &mut hole_list,
-                                                );
-                                            }
-                                        }
+                                        let open_start =
+                                            open_bounds.map_or(cand_bounds.start, |ob| ob.start);
+                                        let far_open_idx = (open.piece_owner != info.owner)
+                                            .then(|| pieces.piece_index_of_owner(open.piece_owner))
+                                            .flatten()
+                                            .filter(|&oi| oi < hole_lo_idx);
 
                                         let verdict = if let Some(pair_fn) = hooks.pair {
+                                            let mut open_hole_list = crate::text::HoleList::new();
+                                            let mut open_hole_hi: Option<usize> = None;
+                                            let mut open_hole_prev_end = 0usize;
+                                            let mut open_leaf_cache = crate::text::LeafCache::new();
                                             loop {
                                                 sink.clear();
                                                 let ahead_view = SpanAhead::of(&fresh_ahead);
+                                                let open_holes_slice = if far_open_idx.is_some() {
+                                                    open_hole_list.as_slice()
+                                                } else {
+                                                    hole_list.as_slice()
+                                                };
                                                 let mut check = PairCheck {
                                                     features: table.features_mask(),
                                                     table_opt: Some(table),
@@ -7456,6 +7453,11 @@ pub fn update_inline_host_pieces(
                                                         Bounds::new(cand_bounds.end, host.end),
                                                         hole_list.as_slice(),
                                                         &mut leaf_cache,
+                                                    ),
+                                                    open_cursor: text.cursor_cached(
+                                                        Bounds::new(open_start, cand_bounds.start),
+                                                        open_holes_slice,
+                                                        &mut open_leaf_cache,
                                                     ),
                                                     host_bounds: host,
                                                     open_bounds,
@@ -7468,6 +7470,73 @@ pub fn update_inline_host_pieces(
                                                     sink: &mut sink,
                                                 };
                                                 let v = pair_fn(&mut check, open.token, token);
+                                                if let Some(oi) = far_open_idx {
+                                                    if sink.open_read_to > open_start
+                                                        && host.end > 0
+                                                    {
+                                                        let need_open_reach = sink
+                                                            .open_read_to
+                                                            .min(cand_bounds.start);
+                                                        if open_hole_hi.is_none()
+                                                            || need_open_reach > open_hole_prev_end
+                                                        {
+                                                            let next_from = if let Some(cur_hi) =
+                                                                open_hole_hi
+                                                            {
+                                                                cur_hi + 1
+                                                            } else {
+                                                                open_hole_prev_end = if oi == 0 {
+                                                                    host.start
+                                                                } else {
+                                                                    pieces.piece_at(oi).bounds.start
+                                                                };
+                                                                oi
+                                                            };
+                                                            if next_from <= p_idx {
+                                                                let span_w = open_hole_prev_end
+                                                                    .saturating_sub(open_start)
+                                                                    .max(256);
+                                                                let expand_to = need_open_reach
+                                                                    .max(
+                                                                        open_hole_prev_end + span_w,
+                                                                    )
+                                                                    .min(cand_bounds.start)
+                                                                    .min(host.end);
+                                                                let aim_open_hi =
+                                                                    (pieces.piece_index_of_offset(
+                                                                        expand_to.saturating_sub(1),
+                                                                    ) + 1)
+                                                                        .min(p_idx)
+                                                                        .max(next_from);
+                                                                let prev_open_snap = (
+                                                                    open_hole_list.as_slice().len(),
+                                                                    open_hole_list
+                                                                        .as_slice()
+                                                                        .spans()
+                                                                        .last()
+                                                                        .map(|s| s.bounds),
+                                                                );
+                                                                pieces.collect_piece_holes(
+                                                                    next_from..(aim_open_hi + 1),
+                                                                    &mut open_hole_prev_end,
+                                                                    &mut open_hole_list,
+                                                                );
+                                                                open_hole_hi = Some(aim_open_hi);
+                                                                let cur_open_snap = (
+                                                                    open_hole_list.as_slice().len(),
+                                                                    open_hole_list
+                                                                        .as_slice()
+                                                                        .spans()
+                                                                        .last()
+                                                                        .map(|s| s.bounds),
+                                                                );
+                                                                if cur_open_snap != prev_open_snap {
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 let v_reach = match v {
                                                     PairVerdict::Paired {
                                                         suffix_end,
@@ -7494,13 +7563,28 @@ pub fn update_inline_host_pieces(
                                                     let expand_to = v_reach
                                                         .max(hole_prev_end + span_w)
                                                         .min(host.end);
-                                                    let prev_holes = hole_list.as_slice().len();
+                                                    let prev_snap = (
+                                                        hole_list.as_slice().len(),
+                                                        hole_list
+                                                            .as_slice()
+                                                            .spans()
+                                                            .last()
+                                                            .map(|s| s.bounds),
+                                                    );
                                                     ensure_holes_to(
                                                         expand_to,
                                                         (&mut hole_hi_idx, &mut hole_prev_end),
                                                         &mut hole_list,
                                                     );
-                                                    if hole_list.as_slice().len() != prev_holes {
+                                                    let cur_snap = (
+                                                        hole_list.as_slice().len(),
+                                                        hole_list
+                                                            .as_slice()
+                                                            .spans()
+                                                            .last()
+                                                            .map(|s| s.bounds),
+                                                    );
+                                                    if cur_snap != prev_snap {
                                                         continue;
                                                     }
                                                 }

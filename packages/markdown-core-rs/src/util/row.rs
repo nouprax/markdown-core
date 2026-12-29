@@ -201,6 +201,18 @@ impl RowScan {
         self.lone && self.first == Mark::Pipe
     }
 
+    /// Count of unescaped pipes in the stretch.
+    #[must_use]
+    pub const fn pipes(&self) -> u32 {
+        self.pipes
+    }
+
+    /// First and last byte of the stretch when non-vacant.
+    #[must_use]
+    pub const fn ends(&self) -> Option<(u8, u8)> {
+        self.ends
+    }
+
     /// How much cells the stretch has as the delimiter row of a table,
     /// when it is one: cells of `-` with an optional `:` at either end,
     /// between pipes, with a pipe or a colon in the row.

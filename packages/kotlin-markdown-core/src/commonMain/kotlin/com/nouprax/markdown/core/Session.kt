@@ -329,6 +329,34 @@ public class Snapshot internal constructor(
     }
 
     /**
+     * Zero-based table column index of the cell containing [offset] inside
+     * [tile], or `null` when [offset] is not inside a table cell of [tile].
+     */
+    public fun cellColumnAt(
+        tile: Int,
+        offset: Long,
+    ): Int? {
+        if (tile < 0 || offset < 0L || offset >= NO_INDEX) return null.also { number(HELD_REVISION, 0L, 0L) }
+        return index(number(HELD_CELL_COLUMN_AT, tile.toLong(), offset))
+    }
+
+    /**
+     * Full column alignment list of the enclosing table when [tile] belongs to
+     * a table, or `null` when [tile] is not in a table.
+     */
+    public fun tableColumns(tile: Int): kotlin.collections.List<TableColumn>? =
+        WireDecoder.decodeTableColumns(message(HELD_TABLE_COLUMNS, checked(tile), null))?.columns
+
+    /**
+     * Starting zero-based column index and column alignment slice for the part
+     * of [tile] read around [bounds], or `null` when not in a table.
+     */
+    public fun partTableColumns(
+        tile: Int,
+        bounds: Bounds,
+    ): PartTableColumns? = WireDecoder.decodeTableColumns(message(HELD_PART_TABLE_COLUMNS, checked(tile), bounds))
+
+    /**
      * Releases the held revision, once no read is in it. Idempotent, and
      * safe beside a read from another thread, which is answered or refused.
      */

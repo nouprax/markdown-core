@@ -79,6 +79,7 @@ node --test scripts/shared/tests/ci-changes.test.mjs
 for adapter in \
     es \
     kotlin-host \
+    rust \
     swift; do
     test -x "scripts/build/create-${adapter}-tests.sh"
     test -x "scripts/shared/run-${adapter}-test-artifact.sh"
@@ -248,6 +249,16 @@ done
 search '^        name: Health Check - ES$' "$ci"
 search '^        name: Health Check - Kotlin$' "$ci"
 search '^        name: Health Check - Swift$' "$ci"
+search '^        name: Health Check - Rust$' "$ci"
+rust_health_job=$(job_body health-check-rust "$ci")
+if grep -Eq 'cargo test|valgrind|check-rust-linear|check-rust-sublinear' <<<"$rust_health_job"; then
+    echo "Health Check - Rust must not execute test suites or Callgrind complexity gates" >&2
+    exit 1
+fi
+rust_test_job=$(job_body rust-test "$ci")
+grep -Fq 'valgrind' <<<"$rust_test_job"
+grep -Fq 'MARKDOWN_CORE_LINEAR_BINARY=' scripts/shared/run-rust-test-artifact.sh
+grep -Fq 'MARKDOWN_CORE_SUBLINEAR_BINARY=' scripts/shared/run-rust-test-artifact.sh
 search '^        name: Build - ES / WASM Package$' "$ci"
 search '^        name: Build - Kotlin ' "$ci"
 search '^        name: Build - Swift / Product$' "$ci"

@@ -2383,3 +2383,61 @@ test("robustness: held snapshots equal fresh parses across 10,000 edits and in o
     snapshot.close();
     session.close();
 });
+
+test("api: snapshot tableColumns, partTableColumns, and cellColumnAt read table alignments on demand", () => {
+    const flows = ["none", "left", "center", "right"];
+    const header = "|" + Array.from({ length: 160 }, (_, i) => ` 🦀${i} |`).join("");
+    const delim =
+        "|" + Array.from({ length: 160 }, (_, i) => [" --- |", " :--- |", " :---: |", " ---: |"][i % 4]).join("");
+    const body = "|" + Array.from({ length: 160 }, (_, i) => ` c${i} |`).join("");
+    const source = `# Intro\n\n${header}\n${delim}\n${body}\n`;
+    const expected = Array.from({ length: 160 }, (_, i) => ({ flow: flows[i % 4] }));
+
+    const session = new Session(source);
+    const held = session.snapshot();
+    assert.equal(held.tableColumns(0), null);
+    assert.equal(held.partTableColumns(0, { start: 0, end: 1 }), null);
+    assert.equal(held.cellColumnAt(0, 0), null);
+
+    let sawSubPart = false;
+    let sawColumn = false;
+    for (let tile = 1; tile < held.tileCount; tile += 1) {
+        const cols = held.tableColumns(tile);
+        if (!cols) continue;
+        assert.deepEqual(cols, expected);
+        const whole = held.tileNodes(tile);
+        let at = whole.bounds.start;
+        while (at < whole.bounds.end) {
+            const part = held.tileNodesIn(tile, { start: at, end: at });
+            const partCols = held.partTableColumns(tile, part.bounds);
+            assert.ok(partCols);
+            if (partCols.columns.length < expected.length) sawSubPart = true;
+            assert.deepEqual(
+                partCols.columns,
+                expected.slice(partCols.startColumn, partCols.startColumn + partCols.columns.length)
+            );
+            const colAt = held.cellColumnAt(tile, at + 2);
+            if (colAt !== null) {
+                sawColumn = true;
+                assert.ok(colAt >= partCols.startColumn && colAt < partCols.startColumn + partCols.columns.length);
+            }
+            at = part.bounds.end;
+        }
+    }
+    assert.ok(sawSubPart);
+    assert.ok(sawColumn);
+    assert.throws(
+        () => held.tableColumns(held.tileCount),
+        (err) => err instanceof MarkdownCoreError && err.code === "outOfBounds"
+    );
+    assert.throws(
+        () => held.partTableColumns(0, { start: 5, end: 2 }),
+        (err) => err instanceof MarkdownCoreError && err.code === "outOfBounds"
+    );
+    held.close();
+    assert.throws(
+        () => held.tableColumns(0),
+        (err) => err instanceof MarkdownCoreError && err.code === "sessionClosed"
+    );
+    session.close();
+});

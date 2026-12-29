@@ -1638,3 +1638,257 @@ fn quoted_comment_container_breaks_unveil() {
     assert_eq!(box_last.text(), boxed);
     checks::check_same(&boxed, &box_last, &box_first);
 }
+
+#[test]
+fn escaped_close_multiline_titles_and_unclosed_resources() {
+    use markdown_core::session::MarkState;
+    use markdown_core_oracle::baseline_parse;
+
+    let profile = DialectProfile::core();
+    let wide_tail = "x".repeat(1300);
+    let cases = [
+        String::from("[a]: /u \"say \\\"hi\nthere\"\n\n[a]\n"),
+        String::from("[a]: /u 'say \\'hi\nthere'\n\n[a]\n"),
+        String::from("[a]: /u (say \\)hi\nthere)\n\n[a]\n"),
+        format!("[a]: /u \"say \\\"hi\n{wide_tail}\"\n\n[a]\n"),
+    ];
+    for source in &cases {
+        let oracle = baseline_parse(source);
+        assert_eq!(markdown_core::parse(source), oracle, "parse: {source:?}");
+        let mut session = Session::open(source, profile.clone()).expect("expected session");
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), oracle, "session: {source:?}");
+        let close_at = source.find("\n\n[a]\n").expect("expected close") - 1;
+        let close_ch = &source[close_at..=close_at];
+        commit(
+            &mut session,
+            &profile,
+            &[Edit::delete(close_at, close_at + 1)],
+        );
+        commit(&mut session, &profile, &[Edit::insert(close_at, close_ch)]);
+        assert_eq!(session.snapshot().materialize_ast(), oracle);
+    }
+
+    let unclosed = "[a](/u \"say \\\"hi";
+    let mut session = Session::open(unclosed, profile.clone()).expect("expected session");
+    let snap = session.snapshot();
+    let toks = snap.tile_tokens(0).expect("expected tokens");
+    let has_unclosed = toks.iter().any(|tok| {
+        tok.bounds == Bounds::new(2, 4)
+            && matches!(tok.class, Class::Delimiter(mark) if mark.state == MarkState::Unclosed)
+    });
+    assert!(has_unclosed, "expected unclosed '](' token in {toks:?}");
+    commit(
+        &mut session,
+        &profile,
+        &[Edit::insert(unclosed.len(), "\")")],
+    );
+    assert_eq!(
+        session.snapshot().materialize_ast(),
+        baseline_parse("[a](/u \"say \\\"hi\")")
+    );
+}
+
+#[test]
+fn bare_list_marker_table_interruption_across_seams() {
+    use markdown_core_oracle::baseline_parse;
+
+    let profile = DialectProfile::core();
+    let wide_para = "p".repeat(1300);
+    for prefix in ["Text", wide_para.as_str()] {
+        for marker in ["*", "+", "1."] {
+            let source = format!("{prefix}\n{marker}\n|---|\n| x |\n");
+            let oracle = baseline_parse(&source);
+            assert_eq!(markdown_core::parse(&source), oracle, "marker={marker}");
+            let mut session = Session::open(&source, profile.clone()).expect("expected session");
+            assert_eq!(session.snapshot().materialize_ast(), oracle);
+            let bar_at = source.find("|---|\n").expect("expected delimiter row");
+            commit(&mut session, &profile, &[Edit::delete(bar_at, bar_at + 6)]);
+            commit(&mut session, &profile, &[Edit::insert(bar_at, "|---|\n")]);
+            assert_eq!(session.snapshot().materialize_ast(), oracle);
+        }
+    }
+}
+
+#[test]
+fn content_def_past_piece_cut_after_closed_leaves() {
+    use markdown_core_oracle::baseline_parse;
+
+    let profile = DialectProfile::core();
+    let url = "x".repeat(1300);
+    let openers = [">```\n", "- ```\n", "    code\n", "| h |\n| - |\n"];
+    for lead in openers {
+        let source = format!("{lead}[d]: /{url}\n\n[d]\n");
+        let oracle = baseline_parse(&source);
+        assert_eq!(markdown_core::parse(&source), oracle, "lead={lead:?}");
+        let mut session = Session::open(&source, profile.clone()).expect("expected session");
+        assert_eq!(session.snapshot().materialize_ast(), oracle);
+        let def_at = source.find("[d]: /").expect("expected def");
+        commit(&mut session, &profile, &[Edit::delete(def_at, def_at + 1)]);
+        commit(&mut session, &profile, &[Edit::insert(def_at, "[")]);
+        assert_eq!(session.snapshot().materialize_ast(), oracle);
+    }
+}
+
+#[test]
+fn quoted_nested_cross_pairs_incremental() {
+    use markdown_core_oracle::baseline_parse;
+
+    let profile = DialectProfile::core();
+    let lines = 64usize;
+    let mut source = String::new();
+    for idx in 0..lines {
+        source.push_str(&format!("> **a {idx:05} [open\n"));
+    }
+    for idx in 0..lines {
+        source.push_str(&format!("> close] b {idx:05}**\n"));
+    }
+    let oracle = baseline_parse(&source);
+    assert_eq!(markdown_core::parse(&source), oracle);
+    let mut session = Session::open(&source, profile.clone()).expect("expected session");
+    assert_eq!(session.snapshot().materialize_ast(), oracle);
+    for at in [2usize, source.len() / 2, source.len() - 4] {
+        commit(&mut session, &profile, &[Edit::insert(at, "z")]);
+        commit(&mut session, &profile, &[Edit::delete(at, at + 1)]);
+    }
+    assert_eq!(session.snapshot().materialize_ast(), oracle);
+}
+
+#[test]
+fn table_column_readers_and_ffi() {
+    use markdown_core::ast::Flow;
+    use markdown_core::{ffi, text::TextStore, wire};
+
+    let mut row_text = String::from("lead\n");
+    let mut pipes = Vec::new();
+    for idx in 0..300usize {
+        if idx % 5 == 2 {
+            row_text.push_str("cell\\|kept");
+        } else {
+            row_text.push_str("cell-item");
+        }
+        pipes.push(row_text.len());
+        row_text.push('|');
+    }
+    row_text.push_str("tail\nnext\n");
+    let store = TextStore::from_text(&row_text);
+    let bounds = Bounds::new(5, row_text.len() - 6);
+    for (ord, &found) in pipes.iter().enumerate() {
+        assert_eq!(store.nth_row_pipe(bounds, ord), Some(found), "pipe {ord}");
+    }
+    assert_eq!(store.nth_row_pipe(bounds, pipes.len()), None);
+
+    let mut source = String::from("# Head\n\n|");
+    let mut expected_full = Vec::new();
+    for idx in 0..120usize {
+        source.push_str(&format!(" 🦀{idx} |"));
+    }
+    source.push_str("\n|");
+    for idx in 0..120usize {
+        let (cell, flow) = match idx % 4 {
+            0 => (" --- |", Flow::None),
+            1 => (" :--- |", Flow::Left),
+            2 => (" :---: |", Flow::Center),
+            _ => (" ---: |", Flow::Right),
+        };
+        source.push_str(cell);
+        expected_full.push(flow);
+    }
+    source.push_str("\n|");
+    for idx in 0..120usize {
+        source.push_str(&format!(" v{idx} |"));
+    }
+    source.push('\n');
+
+    let narrow = |val: usize| u32::try_from(val).expect("expected u32");
+    unsafe {
+        let null_held: *const ffi::Held = core::ptr::null();
+        assert_eq!(
+            ffi::markdown_core_snapshot_cell_column_at(null_held, 0, 0),
+            u32::MAX
+        );
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_table_columns(null_held, 0))[8],
+            1
+        );
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_part_table_columns(
+                null_held, 0, 0, 0
+            ))[8],
+            1
+        );
+
+        let c_sess = ffi::markdown_core_session_open(source.as_ptr(), source.len(), 1);
+        let held = ffi::markdown_core_session_snapshot(c_sess);
+        let first = c_sess.as_ref().expect("expected session").snapshot();
+
+        let non_table = 0usize;
+        assert_eq!(first.table_columns(non_table), None);
+        assert_eq!(first.part_table_columns(non_table, Bounds::new(0, 1)), None);
+        let none_wire = taken(ffi::markdown_core_snapshot_table_columns(
+            held,
+            narrow(non_table),
+        ));
+        assert_eq!(none_wire, wire::encode_table_columns(None));
+
+        for t_idx in 0..first.tile_count() {
+            let place = first.tile_bounds_at(t_idx).expect("expected tile");
+            if let Some(cols) = first.table_columns(t_idx) {
+                assert_eq!(cols, expected_full);
+                assert_eq!(
+                    taken(ffi::markdown_core_snapshot_table_columns(
+                        held,
+                        narrow(t_idx)
+                    )),
+                    wire::encode_table_columns(Some((0, &expected_full)))
+                );
+                let mut at_b = place.start;
+                while at_b < place.end {
+                    let part = first
+                        .tile_part_bounds(t_idx, Bounds::new(at_b, at_b))
+                        .expect("expected part");
+                    let (start_col, sub_cols) = first
+                        .part_table_columns(t_idx, part)
+                        .expect("expected table columns");
+                    let lo = start_col as usize;
+                    assert_eq!(sub_cols.as_slice(), &expected_full[lo..lo + sub_cols.len()]);
+                    let u16_s = narrow(wide(&source, part.start));
+                    let u16_e = narrow(wide(&source, part.end));
+                    assert_eq!(
+                        taken(ffi::markdown_core_snapshot_part_table_columns(
+                            held,
+                            narrow(t_idx),
+                            u16_s,
+                            u16_e
+                        )),
+                        wire::encode_table_columns(Some((start_col, &sub_cols)))
+                    );
+                    if source.is_char_boundary(at_b) {
+                        let u16_at = narrow(wide(&source, at_b));
+                        let expected_col = first.cell_column_at(t_idx, at_b).unwrap_or(u32::MAX);
+                        assert_eq!(
+                            ffi::markdown_core_snapshot_cell_column_at(held, narrow(t_idx), u16_at),
+                            expected_col
+                        );
+                    }
+                    at_b = part.end.max(at_b + 1);
+                }
+            }
+        }
+
+        let bad_tile = narrow(first.tile_count());
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_table_columns(held, bad_tile))[8],
+            1
+        );
+        assert_eq!(
+            taken(ffi::markdown_core_snapshot_part_table_columns(
+                held, 0, 5, 2
+            ))[8],
+            1
+        );
+
+        ffi::markdown_core_snapshot_close(held);
+        ffi::markdown_core_session_close(c_sess);
+    }
+}

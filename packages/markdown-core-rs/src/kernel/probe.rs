@@ -2282,8 +2282,9 @@ pub type ShellOfFn = fn(&LowerView<'_>, ElemState, bool) -> (Kind, u32, bool);
 /// Per-piece verbatim literal extractor `(piece_bounds, piece_literal)` for `RawLines` leaves.
 pub type PieceLiteralFn = fn(&LowerView<'_>, ElemState, bool) -> Option<(Bounds, String)>;
 
-/// Table column alignment extractor on a table opener state.
-pub type TableColumnsFn = fn(&LowerView<'_>, ElemState) -> Vec<crate::ast::Flow>;
+/// Table column alignment extractor over a requested half-open column span on a table opener state.
+pub type TableColumnsFn =
+    fn(&LowerView<'_>, ElemState, core::ops::Range<usize>) -> Vec<crate::ast::Flow>;
 
 /// Construct-owned locator returning the delimiter-row byte bounds of a table shell.
 pub type TableDelimBoundsFn = fn(&TextStore, Bounds, ElemState) -> Bounds;
@@ -2398,6 +2399,7 @@ pub struct InlineSink {
     pub unresolved_defs: Vec<(DefKey, Bounds)>,
     pub probed_defs: Vec<DefKey>,
     pub post_marks: Vec<(Bounds, RecTag, u16)>,
+    pub open_read_to: usize,
 }
 
 fn emit_parsed_attrs_leaf_events(
@@ -2478,6 +2480,11 @@ impl InlineSink {
         self.unresolved_defs.clear();
         self.probed_defs.clear();
         self.post_marks.clear();
+        self.open_read_to = 0;
+    }
+
+    pub fn note_open_read(&mut self, read_to: usize) {
+        self.open_read_to = self.open_read_to.max(read_to);
     }
 
     pub fn push_unresolved_def(&mut self, probed_def: DefKey, label_bounds: Bounds) {
@@ -2764,6 +2771,7 @@ pub struct PairCheck<'a, 'b> {
     pub features: u64,
     pub table_opt: Option<&'a super::table::PhaseTable>,
     pub cursor: RopeCursor<'a>,
+    pub open_cursor: RopeCursor<'a>,
     pub host_bounds: Bounds,
     pub open_bounds: Option<Bounds>,
     pub close_bounds: Bounds,

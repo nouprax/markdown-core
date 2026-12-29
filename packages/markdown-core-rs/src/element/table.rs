@@ -76,25 +76,46 @@ fn table_columns_in_delim(
     delim_bounds: Bounds,
     holes: crate::text::HoleSlice<'_>,
     state: ElemState,
+    cols: core::ops::Range<usize>,
 ) -> Vec<Flow> {
-    if (state.flag & 2) != 0 {
-        return parse_align_flows_in(store, delim_bounds, holes);
+    if cols.start >= cols.end {
+        return Vec::new();
     }
-    if delim_bounds.start < delim_bounds.end {
-        let mut flows = parse_align_flows_in(store, delim_bounds, holes);
-        if state.word_a > 0 {
-            flows.truncate(state.word_a as usize);
-        }
+    if (state.flag & 2) != 0 {
+        return parse_align_flows_slice(store, delim_bounds, holes, cols);
+    }
+    let end = if state.word_a > 0 {
+        cols.end.min(state.word_a as usize)
+    } else {
+        cols.end
+    };
+    let start = cols.start.min(end);
+    if start < end && delim_bounds.start < delim_bounds.end {
+        let flows = parse_align_flows_slice(store, delim_bounds, holes, start..end);
         if !flows.is_empty() {
             return flows;
         }
+        if start > 0 && !parse_align_flows_slice(store, delim_bounds, holes, 0..1).is_empty() {
+            return Vec::new();
+        }
     }
-    vec![Flow::None; state.word_a as usize]
+    if state.word_a > 0 {
+        let total = state.word_a as usize;
+        let fb_end = cols.end.min(total);
+        let fb_start = cols.start.min(fb_end);
+        vec![Flow::None; fb_end - fb_start]
+    } else {
+        Vec::new()
+    }
 }
 
-fn table_columns(view: &LowerView<'_>, state: ElemState) -> Vec<Flow> {
+fn table_columns(
+    view: &LowerView<'_>,
+    state: ElemState,
+    cols: core::ops::Range<usize>,
+) -> Vec<Flow> {
     let delim = table_delim_bounds(view.text, view.raw_bounds, state);
-    table_columns_in_delim(view.text, delim, view.holes, state)
+    table_columns_in_delim(view.text, delim, view.holes, state, cols)
 }
 
 fn same_rel_holes(
@@ -158,8 +179,8 @@ fn same_table_columns(
     let old_len = old_d.end.saturating_sub(old_d.start);
     let new_len = new_d.end.saturating_sub(new_d.start);
     let Some(hole_rel_end) = same_rel_holes(old_d, old_holes, new_d, new_holes) else {
-        return table_columns_in_delim(old_store, old_d, old_holes, old_state)
-            == table_columns_in_delim(new_store, new_d, new_holes, new_state);
+        return table_columns_in_delim(old_store, old_d, old_holes, old_state, 0..usize::MAX)
+            == table_columns_in_delim(new_store, new_d, new_holes, new_state, 0..usize::MAX);
     };
     let pref = kept_pref.min(old_len).min(new_len);
     let suff = kept_suff
@@ -209,8 +230,8 @@ fn same_table_columns(
     }
 
     if pipe_lo == 0 && cut_suff == 0 {
-        return table_columns_in_delim(old_store, old_d, old_holes, old_state)
-            == table_columns_in_delim(new_store, new_d, new_holes, new_state);
+        return table_columns_in_delim(old_store, old_d, old_holes, old_state, 0..usize::MAX)
+            == table_columns_in_delim(new_store, new_d, new_holes, new_state, 0..usize::MAX);
     }
 
     let sub_old_holes = if pipe_lo > 0 {
@@ -743,6 +764,18 @@ fn parse_align_flows_in(
     bounds: Bounds,
     holes: crate::text::HoleSlice<'_>,
 ) -> Vec<Flow> {
+    parse_align_flows_slice(store, bounds, holes, 0..usize::MAX)
+}
+
+fn parse_align_flows_slice(
+    store: &TextStore,
+    bounds: Bounds,
+    holes: crate::text::HoleSlice<'_>,
+    cols: core::ops::Range<usize>,
+) -> Vec<Flow> {
+    if cols.start >= cols.end {
+        return Vec::new();
+    }
     let mut cur = store.cursor_in_with_holes(bounds, holes);
     while matches!(cur.peek(), Some(b' ' | b'\t')) {
         cur.step(1);
@@ -750,8 +783,27 @@ fn parse_align_flows_in(
     if cur.peek() == Some(b'|') {
         cur.step(1);
     }
+    let cells_start = cur.pos();
+    let has_mid_holes = holes
+        .spans()
+        .iter()
+        .any(|h| h.bounds.end > cells_start && h.bounds.start < bounds.end);
+    let mut skip_before = cols.start;
+    if skip_before > 0 && !has_mid_holes {
+        let Some(pipe_pos) =
+            store.nth_row_pipe(Bounds::new(cells_start, bounds.end), skip_before - 1)
+        else {
+            return Vec::new();
+        };
+        cur = store.cursor_in_with_holes(
+            Bounds::new(pipe_pos + 1, bounds.end),
+            crate::text::HoleSlice::NONE,
+        );
+        skip_before = 0;
+    }
+    let take = cols.end - cols.start;
     let mut out = Vec::new();
-    while !cur.at_end() {
+    while !cur.at_end() && out.len() < take {
         while matches!(cur.peek(), Some(b' ' | b'\t')) {
             cur.step(1);
         }
@@ -774,14 +826,18 @@ fn parse_align_flows_in(
             cur.step(1);
         }
         if saw_dash {
-            let right_colon = last_non_ws == b':';
-            let flow = match (left_colon, right_colon) {
-                (true, true) => Flow::Center,
-                (true, false) => Flow::Left,
-                (false, true) => Flow::Right,
-                (false, false) => Flow::None,
-            };
-            out.push(flow);
+            if skip_before > 0 {
+                skip_before -= 1;
+            } else {
+                let right_colon = last_non_ws == b':';
+                let flow = match (left_colon, right_colon) {
+                    (true, true) => Flow::Center,
+                    (true, false) => Flow::Left,
+                    (false, true) => Flow::Right,
+                    (false, false) => Flow::None,
+                };
+                out.push(flow);
+            }
         }
         if cur.peek() == Some(b'|') {
             cur.step(1);
@@ -1391,7 +1447,7 @@ fn lower_cell_block(
 }
 
 fn lower(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>) -> Kind {
-    let columns = table_columns(view, state);
+    let columns = table_columns(view, state, 0..usize::MAX);
     let head = if children.is_empty() {
         Vec::new()
     } else {

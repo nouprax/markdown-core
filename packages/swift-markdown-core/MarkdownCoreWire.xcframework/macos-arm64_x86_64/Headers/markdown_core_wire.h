@@ -136,6 +136,24 @@ uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *s
  * NULL. */
 uint32_t markdown_core_snapshot_unit_at(const markdown_core_snapshot *snapshot, uint32_t offset);
 
+/* Returns the zero-based table column index of the cell containing `offset`
+ * (counted in the session's unit) inside `tile`, or UINT32_MAX when `offset`
+ * is not in a table cell of `tile`, is out of bounds, or `snapshot` is NULL. */
+uint32_t markdown_core_snapshot_cell_column_at(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t offset);
+
+/* Returns the full logical column alignment vector of the enclosing table when
+ * `tile` belongs to a table as one MCB4 table column message (status 6), or a
+ * failure message (status 1) where there is no such tile or `snapshot` is
+ * NULL. */
+uint8_t *markdown_core_snapshot_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile);
+
+/* Returns the starting zero-based column index and column alignment slice for
+ * the part of `tile` read for `start` to `end` (in the session's unit) as one
+ * MCB4 table column message (status 6), or a failure message (status 1) where
+ * there is no such tile, the offsets are not in it, or `snapshot` is NULL. */
+uint8_t *markdown_core_snapshot_part_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                                   uint32_t start, uint32_t end);
+
 #ifdef __cplusplus
 }
 #endif

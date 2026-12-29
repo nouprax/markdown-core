@@ -135,6 +135,37 @@ public final class Snapshot: @unchecked Sendable {
         return found == UInt64.max ? nil : Bounds(start: UInt32(found >> 32), end: UInt32(found & 0xffff_ffff))
     }
 
+    /// Zero-based table column index of the cell containing `offset` inside
+    /// `tile`, or `nil` when `offset` is not inside a table cell of `tile`.
+    public func cellColumn(inTile tile: Int, at offset: Int) -> Int? {
+        guard let tile = UInt32(exactly: tile), let offset = UInt32(exactly: offset) else { return nil }
+        return index(markdown_core_snapshot_cell_column_at(held, tile, offset))
+    }
+
+    /// Full logical column list of the enclosing table when `tile` belongs to a
+    /// table, or `nil` when `tile` is outside any table.
+    ///
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the revision has no such tile.
+    public func tableColumns(inTile tile: Int) throws -> [TableColumn]? {
+        let tile = try checked(tile)
+        return try message(markdown_core_snapshot_table_columns(held, tile)) {
+            try WireDecoder.decodeTableColumns($0)?.columns
+        }
+    }
+
+    /// Zero-based starting column index and column slice for the part of `tile`
+    /// read around `bounds`, or `nil` when that part is outside any table.
+    ///
+    /// - Throws: ``MarkdownCoreError`` with ``ErrorCode/outOfBounds`` when
+    ///   the revision has no such tile or `bounds` are not in it.
+    public func tableColumns(inTile tile: Int, around bounds: Bounds) throws -> PartTableColumns? {
+        let tile = try checked(tile)
+        return try message(markdown_core_snapshot_part_table_columns(held, tile, bounds.start, bounds.end)) {
+            try WireDecoder.decodeTableColumns($0)
+        }
+    }
+
     /// `tile` as the C ABI counts tiles.
     private func checked(_ tile: Int) throws -> UInt32 {
         guard let tile = UInt32(exactly: tile) else { throw MarkdownCoreError(code: .outOfBounds) }

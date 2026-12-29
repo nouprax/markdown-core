@@ -1627,6 +1627,50 @@ impl TileTree {
         Some((found.index, found.before.0, found.item))
     }
 
+    /// Appends every `skeleton.rel_holes` span intersecting `span` into `out` in `O(log B + h)`,
+    /// skipping hole-free interior subtrees via `SeamSummary::has_holes`.
+    pub fn collect_span_holes(&self, span: Bounds, out: &mut crate::text::HoleList) {
+        if span.start >= span.end {
+            return;
+        }
+        let Some((start_idx, mut cur_pos, _)) = self.piece_at_byte(span.start) else {
+            return;
+        };
+        self.tree.walk(start_idx, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if cur_pos >= span.end {
+                    Walk::Stop
+                } else if cur_pos >= span.start
+                    && cur_pos + stats.seam.bytes <= span.end
+                    && !stats.seam.has_holes
+                {
+                    cur_pos += stats.seam.bytes;
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, .. } => {
+                if cur_pos >= span.end {
+                    Walk::Stop
+                } else {
+                    let p_len = item.piece_bytes();
+                    if cur_pos + p_len > span.start {
+                        for &rh in &item.skeleton.rel_holes {
+                            let abs_s = (cur_pos + rh.start).max(span.start);
+                            let abs_e = (cur_pos + rh.end).min(span.end);
+                            if abs_s < abs_e {
+                                out.push_merged(Bounds::new(abs_s, abs_e));
+                            }
+                        }
+                    }
+                    cur_pos += p_len;
+                    Walk::Pass
+                }
+            }
+        });
+    }
+
     /// Returns `(piece_index, piece_start_byte, &Arc<PieceRecord>)` matching `key` in `O(log B)`.
     #[must_use]
     pub fn piece_at_order_key(&self, key: OrderKey) -> Option<(usize, usize, &Arc<PieceRecord>)> {

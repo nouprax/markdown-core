@@ -1274,9 +1274,20 @@ impl<'a> Kernel<'a> {
         }
         self.min_held_depth = self.min_held_depth.min(matched_depth);
 
+        let full_depth = self.stack.len();
+        let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
+        let headed_open = self.active_flow().is_none()
+            && !self.blank_before_at(full_depth)
+            && self.headed_before_at(full_depth);
+        let prior_prose_interrupted = self.active_flow().is_none()
+            && !self.blank_before_at(full_depth)
+            && self
+                .prior_peer_at(full_depth)
+                .is_some_and(|p| self.table.is_prose_fallback(p.rule));
+
         let mut pierced = false;
         if !concrete_raw {
-            let prose_open = matches!(self.active_flow(), Some(FlowKind::Prose));
+            let interrupts_prose_at_full = prose_open || prior_prose_interrupted;
             while let Some((open_start, next_pos, next_virt, state, flow, claimed)) = self
                 .probe_open_container(
                     &mut cur,
@@ -1284,7 +1295,7 @@ impl<'a> Kernel<'a> {
                     (col, virt_spaces),
                     matched_depth,
                     (
-                        matched_depth == self.stack.len() && prose_open && !pierced,
+                        matched_depth == full_depth && interrupts_prose_at_full && !pierced,
                         pierced,
                     ),
                     &mut ws_cache,
@@ -1307,18 +1318,7 @@ impl<'a> Kernel<'a> {
         // 3. Unmatched container teardown: neither non-prose leaves nor blank lines can
         //    continue lazily across missing container prefixes (`matched_depth < stack.len()`),
         //    except immediately after a `FlowKind::ContainerHeader` (`headed_open`).
-        let full_depth = self.stack.len();
-        let headed_open = self.active_flow().is_none()
-            && !self.blank_before_at(full_depth)
-            && self.headed_before_at(full_depth);
-        let prior_prose_interrupted = self.active_flow().is_none()
-            && !self.blank_before_at(full_depth)
-            && self
-                .prior_peer_at(full_depth)
-                .is_some_and(|p| self.table.is_prose_fallback(p.rule));
-        let can_continue_prose = matches!(self.active_flow(), Some(FlowKind::Prose))
-            || headed_open
-            || prior_prose_interrupted;
+        let can_continue_prose = prose_open || headed_open || prior_prose_interrupted;
         let blank_rest = is_blank_rest(cur);
         let mut is_lazy = !pierced && matched_depth < full_depth;
         if is_lazy && (blank_rest || !can_continue_prose) {
@@ -4519,7 +4519,6 @@ impl<'a> Kernel<'a> {
             return SliceRewind::Line0;
         }
         if !entry.in_prose_body
-            && matches!(entry.leaf, None | Some((_, FlowKind::Prose)))
             && !table.rules_in(Phase::ContentDef).is_empty()
             && find_unsettled_def_end(text, table, piece0_start, new_l0_end, entry, None)
                 .0
@@ -5193,6 +5192,11 @@ fn find_unsettled_def_end_with_probe<'a>(
         Bounds::new(piece_start, doc_len),
         DefLookup::none(),
     );
+    k.set_slice_limits(Some(SliceLimits {
+        prose_span: doc_len.saturating_add(1),
+        row_limits: (8, 128),
+        prior_cut: None,
+    }));
     if let Some(hook) = container_run_end {
         k.set_container_run_end(hook);
     }
@@ -5587,25 +5591,23 @@ impl PieceScanner {
                 }
             }
 
-            let (pre_def_end, pre_def_read_to) = if !entry.in_prose_body
-                && matches!(entry.leaf, None | Some((_, FlowKind::Prose)))
-                && !table.rules_in(Phase::ContentDef).is_empty()
-            {
-                find_unsettled_def_end_with_probe(
-                    text,
-                    table,
-                    (piece_start, line0_end),
-                    entry,
-                    hooks.container_run_end,
-                    (
-                        &mut probe_kernel,
-                        &mut self.probe_exit_buf,
-                        &mut self.base_containers_buf,
-                    ),
-                )
-            } else {
-                (None, piece_start)
-            };
+            let (pre_def_end, pre_def_read_to) =
+                if !entry.in_prose_body && !table.rules_in(Phase::ContentDef).is_empty() {
+                    find_unsettled_def_end_with_probe(
+                        text,
+                        table,
+                        (piece_start, line0_end),
+                        entry,
+                        hooks.container_run_end,
+                        (
+                            &mut probe_kernel,
+                            &mut self.probe_exit_buf,
+                            &mut self.base_containers_buf,
+                        ),
+                    )
+                } else {
+                    (None, piece_start)
+                };
             main_kernel.tape.note_read(pre_def_read_to);
             if pre_def_end.is_some() {
                 main_kernel.set_slice_limits(None);

@@ -94,10 +94,12 @@ public struct ContainerOpener: Sendable, Hashable {
 /// a container that holds nodes of the read, or a node of the tile that the
 /// read is a part of.
 public struct NodeHead: Sendable, Hashable {
-    /// The node, with its fields and none of the nodes it holds. Its span
-    /// is empty, at zero, so no head changes when its node moves or is
-    /// more: the whole of it is asked for
-    /// (``Snapshot/containerBounds(inTile:depth:)``).
+    /// The node, with its fields and none of the nodes it holds (a ``Table``
+    /// shell also leaves ``Table/columns`` empty, queried on demand via
+    /// ``Snapshot/tableColumns(inTile:)`` and
+    /// ``Snapshot/tableColumns(inTile:around:)``). Its span is empty, at zero,
+    /// so no head changes when its node moves or is more: the whole of it is
+    /// asked for (``Snapshot/containerBounds(inTile:depth:)``).
     public let shell: any Markup
     /// Which of the lists of nodes that ``shell`` holds takes what the read
     /// has of it after the nodes of its head
@@ -177,4 +179,13 @@ public struct TokenPlace: Sendable, Hashable {
         self.tile = tile
         self.token = token
     }
+}
+
+/// Zero-based starting column index and column slice for a part of a table row
+/// read via ``Snapshot/tableColumns(inTile:around:)``.
+public struct PartTableColumns: Sendable, Hashable {
+    /// Zero-based column index of the first column in ``columns``.
+    public let startColumn: Int
+    /// Logical columns intersecting the read part, in column order.
+    public let columns: [TableColumn]
 }

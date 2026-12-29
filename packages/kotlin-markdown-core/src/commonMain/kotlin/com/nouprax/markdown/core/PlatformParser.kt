@@ -89,6 +89,7 @@ internal const val HELD_TILE_OF: Int = 3
 internal const val HELD_PARTNER_OF: Int = 4
 internal const val HELD_CONTAINER_BOUNDS: Int = 5
 internal const val HELD_UNIT_AT: Int = 6
+internal const val HELD_CELL_COLUMN_AT: Int = 7
 
 internal const val HELD_DOCUMENT: Int = 0
 internal const val HELD_TEXT: Int = 1
@@ -96,3 +97,5 @@ internal const val HELD_TILE_TOKENS: Int = 2
 internal const val HELD_TILE_NODES: Int = 3
 internal const val HELD_TILE_TOKENS_IN: Int = 4
 internal const val HELD_TILE_NODES_IN: Int = 5
+internal const val HELD_TABLE_COLUMNS: Int = 6
+internal const val HELD_PART_TABLE_COLUMNS: Int = 7

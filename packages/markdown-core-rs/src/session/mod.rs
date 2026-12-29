@@ -307,6 +307,12 @@ impl Snapshot {
         self.reader().cell_column_at(tile, offset)
     }
 
+    /// Full column alignment vector of the enclosing table when `tile` belongs
+    /// to a table, resolved in `O(log B + cols)`.
+    pub fn table_columns(&self, tile: usize) -> Option<Vec<Flow>> {
+        self.reader().table_columns(tile)
+    }
+
     /// Starting column index and column alignment vector for the part of a
     /// table row read around `bounds` in `tile`, resolved in `O(log B + part)`.
     pub fn part_table_columns(&self, tile: usize, bounds: Bounds) -> Option<(u32, Vec<Flow>)> {

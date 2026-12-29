@@ -4100,13 +4100,29 @@ impl<'a> Reader<'a> {
         found_col.map(narrow_wide)
     }
 
+    /// Returns the full column alignment vector for a table tile in `O(log B + cols)`.
+    pub(crate) fn table_columns(&self, tile: usize) -> Option<Vec<Flow>> {
+        let pieces = self.pieces(tile)?;
+        self.table_columns_for_pieces(pieces, true)
+            .map(|(_, cols)| cols)
+    }
+
     /// Returns `(start_column, column_alignments)` for the sub-part of `tile` around `bounds` in `O(log B + part)`.
     pub(crate) fn part_table_columns(
         &self,
         tile: usize,
         bounds: Bounds,
     ) -> Option<(u32, Vec<Flow>)> {
+        let all_pieces = self.pieces(tile)?;
         let pieces = self.pieces_in(tile, bounds)?;
+        self.table_columns_for_pieces(pieces.clone(), pieces == all_pieces)
+    }
+
+    fn table_columns_for_pieces(
+        &self,
+        pieces: Range<usize>,
+        full_tile: bool,
+    ) -> Option<(u32, Vec<Flow>)> {
         let (_, first_rec) = self.tree.piece_at(pieces.start)?;
         let mut cur_d = first_rec.entry_state().container_depth();
         for trec in &first_rec.skeleton.block_tape {
@@ -4190,16 +4206,8 @@ impl<'a> Reader<'a> {
             .next_line_end(group.bounds.start)
             .min(self.text.len_bytes());
         let line2_end = self.text.next_line_end(line1_end).min(group.bounds.end);
-        let mut cur_s = o_start;
-        for rec in self.tree.records(group.start_piece) {
-            if cur_s >= line2_end {
-                break;
-            }
-            for &h in &rec.skeleton.rel_holes {
-                delim_holes.push_merged(Bounds::new(cur_s + h.start, cur_s + h.end));
-            }
-            cur_s += rec.piece_bytes();
-        }
+        self.tree
+            .collect_span_holes(Bounds::new(line1_end, line2_end), &mut delim_holes);
         let view = shell_lower_view(
             self.text,
             self.table,
@@ -4211,17 +4219,20 @@ impl<'a> Reader<'a> {
             &[],
             delim_holes.as_slice(),
         );
-        let all_cols = col_fn(&view, st);
+        if full_tile {
+            return Some((0, col_fn(&view, st, 0..usize::MAX)));
+        }
         let start_col = self.tree.cells_before(pieces.start);
-        let row_sub: crate::session::scope::RowCells = self.tree.sum_as(pieces.clone());
-        let take_cols = if start_col == 0 && pieces.len() == self.pieces(tile)?.len() {
-            all_cols.len()
+        let row_sub: crate::session::scope::RowCells = self.tree.sum_as(pieces);
+        let take_cols = row_sub.cells.max(1);
+        let cols = col_fn(&view, st, start_col..start_col.saturating_add(take_cols));
+        let total_hint = st.word_a as usize;
+        let lo = if cols.is_empty() && total_hint > 0 {
+            start_col.min(total_hint)
         } else {
-            row_sub.cells.max(1)
+            start_col
         };
-        let hi = (start_col + take_cols).min(all_cols.len());
-        let lo = start_col.min(hi);
-        Some((narrow_wide(lo), all_cols[lo..hi].to_vec()))
+        Some((narrow_wide(lo), cols))
     }
 }
 

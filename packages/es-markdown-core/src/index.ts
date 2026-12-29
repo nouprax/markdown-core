@@ -20,6 +20,7 @@ export type {
     MarkRole,
     MarkState,
     NodeHead,
+    PartTableColumns,
     Partner,
     TileNodes,
     Token,

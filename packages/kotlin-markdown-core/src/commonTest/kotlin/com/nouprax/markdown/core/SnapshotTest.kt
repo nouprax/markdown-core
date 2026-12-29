@@ -387,4 +387,72 @@ class SnapshotTest {
         assertEquals("new\n\n# one\n\n- a\n- b\n", next.text())
         next.close()
     }
+
+    @Test
+    fun tableColumnReadersAnswerFullTileSubPartAndCellColumnsOnDemand() {
+        val flows = listOf(Flow.NONE, Flow.LEFT, Flow.CENTER, Flow.RIGHT)
+        val header = "|" + (0 until 160).joinToString("") { " 🦀$it |" }
+        val delim =
+            "|" +
+                (0 until 160).joinToString("") {
+                    when (it % 4) {
+                        0 -> " --- |"
+                        1 -> " :--- |"
+                        2 -> " :---: |"
+                        else -> " ---: |"
+                    }
+                }
+        val body = "|" + (0 until 160).joinToString("") { " c$it |" }
+        val source = "# Intro\n\n$header\n$delim\n$body\n"
+        val expected = (0 until 160).map { flows[it % 4] }
+
+        val session = Session.open(source)
+        val held = session.snapshot()
+        try {
+            assertNull(held.tableColumns(0))
+            assertNull(held.partTableColumns(0, Bounds(0, 1)))
+            assertNull(held.cellColumnAt(0, 0L))
+
+            var sawSubPart = false
+            var sawColumn = false
+            for (tile in 1 until held.tileCount) {
+                val cols = held.tableColumns(tile) ?: continue
+                assertEquals(expected, cols.map { it.flow })
+                val whole = held.tileNodes(tile)
+                var at = whole.bounds.start
+                while (at < whole.bounds.end) {
+                    val part = held.tileNodesIn(tile, Bounds(at, at))
+                    val partCols = assertNotNull(held.partTableColumns(tile, part.bounds))
+                    if (partCols.columns.size < expected.size) sawSubPart = true
+                    assertEquals(
+                        expected.subList(partCols.startColumn, partCols.startColumn + partCols.columns.size),
+                        partCols.columns.map { it.flow },
+                    )
+                    val colAt = held.cellColumnAt(tile, at + 2)
+                    if (colAt != null) {
+                        sawColumn = true
+                        assertTrue(colAt in partCols.startColumn..<(partCols.startColumn + partCols.columns.size))
+                    }
+                    at = part.bounds.end
+                }
+            }
+            assertTrue(sawSubPart)
+            assertTrue(sawColumn)
+            assertEquals(
+                ErrorCode.OUT_OF_BOUNDS,
+                assertFailsWith<MarkdownCoreException> { held.tableColumns(held.tileCount) }.code,
+            )
+            assertEquals(
+                ErrorCode.OUT_OF_BOUNDS,
+                assertFailsWith<MarkdownCoreException> { held.partTableColumns(0, Bounds(5, 2)) }.code,
+            )
+        } finally {
+            held.close()
+            session.close()
+        }
+        assertEquals(
+            ErrorCode.SESSION_CLOSED,
+            assertFailsWith<MarkdownCoreException> { held.tableColumns(0) }.code,
+        )
+    }
 }

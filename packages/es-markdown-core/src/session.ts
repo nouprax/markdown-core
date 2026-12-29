@@ -1,14 +1,17 @@
 import { MarkdownCoreError } from "./common/markdown-core-error.js";
 import type { Document } from "./markup/document.js";
+import type { TableColumn } from "./markup/table.js";
 import type { Bounds, TextUnit } from "./markup/values.js";
 import type { Feature } from "./feature.js";
 import {
     applySessionEdits,
     closeSession,
+    heldCellColumnAt,
     heldContainerBounds,
     heldDocument,
     heldPartnerOf,
     heldRevision,
+    heldTableColumns,
     heldText,
     heldTileAt,
     heldTileCount,
@@ -25,7 +28,7 @@ import {
     sessionText,
     switchSessionProfile
 } from "./runtime/parser.js";
-import type { TileNodes, Token } from "./tiles.js";
+import type { PartTableColumns, TileNodes, Token } from "./tiles.js";
 
 /** A predefined profile: `core` is the Markdown Core dialect, every feature
  * on; `commonMark` is strict CommonMark 0.31.2, every feature off. */
@@ -258,6 +261,26 @@ export class Snapshot {
     containerBounds(tile: number, depth: number): Bounds | null {
         if (!Number.isSafeInteger(depth) || depth < 0 || depth > 0xffff) return null;
         return heldContainerBounds(this.requireOpen(), this.tile(tile), depth);
+    }
+
+    /** Zero-based table column index of the cell containing `offset` inside
+     * `tile`, or `null` when `offset` is not inside a table cell of `tile`. */
+    cellColumnAt(tile: number, offset: number): number | null {
+        const held = this.requireOpen();
+        if (!Number.isSafeInteger(tile) || tile < 0 || tile >= 0xffff_ffff) return null;
+        return heldCellColumnAt(held, tile, offset);
+    }
+
+    /** Full column alignment list of the enclosing table when `tile` belongs
+     * to a table, or `null` when `tile` is not in a table. */
+    tableColumns(tile: number): readonly TableColumn[] | null {
+        return heldTableColumns(this.requireOpen(), this.tile(tile))?.columns ?? null;
+    }
+
+    /** Starting zero-based column index and column alignment slice for the
+     * part of `tile` read around `bounds`, or `null` when not in a table. */
+    partTableColumns(tile: number, bounds: Bounds): PartTableColumns | null {
+        return heldTableColumns(this.requireOpen(), this.tile(tile), this.part(bounds));
     }
 
     /** Releases the held revision. Idempotent. */

@@ -48,6 +48,10 @@ uint8_t *markdown_core_snapshot_tile_nodes_in(const markdown_core_snapshot *snap
 uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t token);
 uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
 uint32_t markdown_core_snapshot_unit_at(const markdown_core_snapshot *snapshot, uint32_t offset);
+uint32_t markdown_core_snapshot_cell_column_at(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t offset);
+uint8_t *markdown_core_snapshot_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile);
+uint8_t *markdown_core_snapshot_part_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                                   uint32_t start, uint32_t end);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
@@ -169,6 +173,10 @@ a reader that received only a pointer knows where the message ends.
   read and, after them, the node of each head in the order of the path, as the
   record of that node with no node in it. A node's pre-order ordinal among the
   nodes that were read, which a token's owner names, is its id less 2.
+- Status 6 is the table column slice of one tile or a part of one: `Bool`
+  present (`0` when the queried tile or part is outside any table), and when
+  present `u32` starting zero-based column index followed by `[TableColumn]`
+  (`u32` count and that many `u8` `Flow` ordinals).
 
 The span of a node is a range of the UTF-8 text wherever a node is: in a
 status `0` message and in a status `5` message alike, so that a node of a
