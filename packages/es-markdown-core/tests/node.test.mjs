@@ -2078,7 +2078,7 @@ test("api: a part of a wide row of a table is read alone", () => {
     const row = (cell) => `${cell.repeat(700)}|\n`;
     const session = new Session(row("|h") + row("|-") + row("|c"));
     const held = session.snapshot();
-    assert.equal(held.tileCount, 2);
+    assert.equal(held.tileCount, 3);
     const parts = [];
     for (let tile = 0; tile < held.tileCount; tile += 1) {
         const whole = held.tileNodes(tile);

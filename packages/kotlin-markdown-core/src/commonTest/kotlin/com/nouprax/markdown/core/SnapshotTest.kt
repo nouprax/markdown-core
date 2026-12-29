@@ -272,7 +272,7 @@ class SnapshotTest {
         val session = Session.open(row("|h") + row("|-") + row("|c"))
         val held = session.snapshot()
         try {
-            assertEquals(2, held.tileCount)
+            assertEquals(3, held.tileCount)
             val parts =
                 (0 until held.tileCount).flatMap { tile ->
                     val whole = held.tileNodes(tile)

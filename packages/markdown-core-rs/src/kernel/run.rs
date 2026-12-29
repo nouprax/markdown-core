@@ -168,6 +168,7 @@ pub struct SkeletonHost {
     pub rel_holes: Box<[Bounds]>,
     pub rel_hole_leaves: Box<[PrefixLeaf]>,
     pub host_delim: Option<u8>,
+    pub trim_outer_ws: bool,
     pub linked_prev: bool,
     pub linked_next: bool,
     pub is_cell: bool,
@@ -1732,7 +1733,12 @@ impl<'a> Kernel<'a> {
                 self.text,
                 self.table,
                 self.piece_owner,
-                (host_span.bounds, host_span.host_delim, holes.as_slice()),
+                (
+                    host_span.bounds,
+                    host_span.host_delim,
+                    host_span.slot == 0,
+                    holes.as_slice(),
+                ),
                 defs,
                 (ahead_opt, cuts_opt),
                 &mut self.barren,
@@ -1879,7 +1885,7 @@ impl<'a> Kernel<'a> {
                 .as_ref()
                 .map(|l| (l.state, l.tape_pre_entered));
             if let Some((_, false)) = saved_prose {
-                self.settle_front_content_defs(depth);
+                self.settle_front_content_defs(depth, !prose_continues_next);
             }
             if prose_continues_next {
                 if let Some(leaf) = self.active_leaf.clone() {
@@ -2014,6 +2020,7 @@ impl<'a> Kernel<'a> {
                 rel_holes,
                 rel_hole_leaves,
                 host_delim: hspan.host_delim,
+                trim_outer_ws: hspan.slot == 0,
                 linked_prev,
                 linked_next,
                 is_cell: hspan.host_delim.is_some(),
@@ -2919,7 +2926,7 @@ impl<'a> Kernel<'a> {
                 .as_ref()
                 .is_some_and(|l| l.tape_pre_entered)
             {
-                self.settle_front_content_defs(depth);
+                self.settle_front_content_defs(depth, true);
             }
             if let Some(mut leaf) = self.active_leaf.take() {
                 let end_at = next_pos.max(flow_start).min(line_end);
@@ -3085,7 +3092,7 @@ impl<'a> Kernel<'a> {
 
     /// Probes whether the leading line(s) of `self.prose_lines` form a `Phase::ContentDef`
     /// definition and returns `(claimed_next_pos, max_read_to)`.
-    pub fn front_content_def_probe(&mut self) -> (Option<usize>, usize) {
+    pub fn front_content_def_probe(&mut self, at_prose_end: bool) -> (Option<usize>, usize) {
         let def_specs = self.table.rules_in(Phase::ContentDef);
         if def_specs.is_empty() || self.prose_lines.is_empty() {
             return (None, 0);
@@ -3122,7 +3129,7 @@ impl<'a> Kernel<'a> {
                 out_virt_spaces: 0,
                 at_doc_start: first_line.start == 0 && depth == 0,
                 blank_before: false,
-                prose_open: false,
+                prose_open: !at_prose_end,
                 prior_prose_started: false,
                 pierced: false,
                 active_flow: None,
@@ -3165,7 +3172,7 @@ impl<'a> Kernel<'a> {
     /// Probes whether the leading line(s) of `self.prose_lines` form a `Phase::ContentDef`
     /// definition and returns its ending byte offset (`next_pos`).
     pub fn front_content_def_end(&mut self) -> Option<usize> {
-        self.front_content_def_probe().0
+        self.front_content_def_probe(true).0
     }
 
     #[must_use]
@@ -3173,7 +3180,7 @@ impl<'a> Kernel<'a> {
         self.first_settled_def_end
     }
 
-    fn settle_front_content_defs(&mut self, depth: usize) {
+    fn settle_front_content_defs(&mut self, depth: usize, at_prose_end: bool) {
         let def_specs = self.table.rules_in(Phase::ContentDef);
         if def_specs.is_empty() || self.prose_lines.is_empty() {
             return;
@@ -3218,7 +3225,7 @@ impl<'a> Kernel<'a> {
                         out_virt_spaces: 0,
                         at_doc_start: first_line.start == 0 && depth == 0,
                         blank_before: false,
-                        prose_open: false,
+                        prose_open: !at_prose_end,
                         prior_prose_started: false,
                         pierced: false,
                         active_flow: None,
@@ -3361,7 +3368,7 @@ impl<'a> Kernel<'a> {
                 .as_ref()
                 .is_some_and(|l| l.tape_pre_entered)
         {
-            self.settle_front_content_defs(depth);
+            self.settle_front_content_defs(depth, true);
         }
         let Some(leaf) = self.active_leaf.take() else {
             return;
@@ -4240,7 +4247,7 @@ pub fn run_settled_prose_host(
         text,
         table,
         owner,
-        (*host_bounds, None, host_holes.as_slice()),
+        (*host_bounds, None, true, host_holes.as_slice()),
         defs,
         (ahead_opt, cuts_opt),
         &mut barren,
@@ -4262,6 +4269,7 @@ pub fn run_mid_host(
         (
             host.span.bounds,
             host.span.host_delim,
+            host.span.slot == 0,
             host.holes.as_slice(),
         ),
         defs,
@@ -5237,6 +5245,10 @@ fn find_unsettled_def_end_with_probe<'a>(
         {
             if let Some(de) = k.first_settled_def_end() {
                 best_end = Some(de);
+            } else {
+                let (ce, rt) = k.front_content_def_probe(true);
+                max_read = max_read.max(rt);
+                best_end = ce;
             }
             if scan_pos > piece_start {
                 max_read = max_read.max(k.tape.noted_read_to().max((scan_pos + 1).min(nl)));
@@ -5245,11 +5257,9 @@ fn find_unsettled_def_end_with_probe<'a>(
             break;
         }
         if lines_stepped >= next_probe_step {
-            let (claimed_end, read_to) = k.front_content_def_probe();
+            let (claimed_end, read_to) = k.front_content_def_probe(nl >= doc_len);
             max_read = max_read.max(read_to);
-            if let Some(de) = claimed_end {
-                best_end = Some(de);
-            }
+            best_end = claimed_end;
             unprobed = false;
             if read_to < nl {
                 break;
@@ -5261,11 +5271,9 @@ fn find_unsettled_def_end_with_probe<'a>(
         scan_pos = nl;
     }
     if unprobed {
-        let (claimed_end, read_to) = k.front_content_def_probe();
+        let (claimed_end, read_to) = k.front_content_def_probe(scan_pos >= doc_len);
         max_read = max_read.max(read_to);
-        if let Some(de) = claimed_end {
-            best_end = Some(de);
-        }
+        best_end = claimed_end;
     }
     (
         best_end.map(|de| de.max(line0_end).min(doc_len)),
@@ -5459,6 +5467,7 @@ impl PieceScanRef<'_> {
                 rel_holes: core::mem::take(&mut h.rel_holes),
                 rel_hole_leaves: core::mem::take(&mut h.rel_hole_leaves),
                 host_delim: h.host_delim,
+                trim_outer_ws: h.trim_outer_ws,
                 linked_prev: h.linked_prev,
                 linked_next: h.linked_next,
                 is_cell: h.is_cell,
@@ -5558,6 +5567,7 @@ impl PieceScanner {
         let mut cur_pos = line0_end;
         let mut done_mid_slice = false;
         let mut final_end = line0_end;
+        let mut pre_def_end: Option<usize> = None;
 
         if entry.slice.is_line_start() {
             let tail_mask = table.tail_end_mask();
@@ -5591,7 +5601,8 @@ impl PieceScanner {
                 }
             }
 
-            let (pre_def_end, pre_def_read_to) =
+            let pre_def_read_to;
+            (pre_def_end, pre_def_read_to) =
                 if !entry.in_prose_body && !table.rules_in(Phase::ContentDef).is_empty() {
                     find_unsettled_def_end_with_probe(
                         text,
@@ -5687,10 +5698,17 @@ impl PieceScanner {
         let mut eof_leaf_close: Option<usize> = None;
 
         if !done_mid_slice {
-            let prose_open_now = entry.in_prose_body
-                || main_kernel
-                    .front_content_def_end()
-                    .is_none_or(|de| de < content_end);
+            let settled_front_def = if entry.in_prose_body {
+                None
+            } else if entry.slice.is_line_start() {
+                pre_def_end
+            } else {
+                main_kernel
+                    .front_content_def_probe(content_end >= doc_len)
+                    .0
+            };
+            let prose_open_now =
+                entry.in_prose_body || settled_front_def.is_none_or(|de| de < content_end);
             main_kernel.write_checkpoint_exit(&mut self.exit_buf);
             let mut non_prose_close: Option<usize> = None;
 

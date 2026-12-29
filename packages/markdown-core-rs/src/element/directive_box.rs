@@ -32,6 +32,10 @@ fn shell_of(view: &LowerView<'_>, state: ElemState, sealed: bool) -> (Kind, u32,
     )
 }
 
+const fn canonical_tile_state(state: ElemState) -> ElemState {
+    ElemState { word_a: 0, ..state }
+}
+
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DIRECTIVE_CONTAINER,
     name: "directive_container",
@@ -43,7 +47,9 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::DIRECTIVE_LABEL],
     block: Some(BlockHooks {
         peer_kind,
+        canonical_tile_state,
         shell_of: Some(shell_of),
+        retains_tail_blanks: true,
         ..BlockHooks::simple(open, Some(cont))
     }),
     inline: None,

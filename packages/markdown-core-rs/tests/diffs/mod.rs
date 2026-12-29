@@ -2,9 +2,9 @@
 //! (`docs/architecture/editor-integration.md` A2.1-Tile & A2.1-Container).
 
 use markdown_core::ast::{Bounds, Flow, Kind, Node};
-use markdown_core::session::scope::{diff_shell_fields, same_shell_form};
 use markdown_core::session::{
-    Cause, Class, CommittedEdit, EditDiff, NodeHead, OwnerId, ShellFields, Snapshot, TokenOwner,
+    Cause, Class, CommittedEdit, EditDiff, NodeHead, OwnerId, ShellField, ShellFields, Snapshot,
+    TokenOwner,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,12 +12,122 @@ use std::collections::{BTreeMap, BTreeSet};
 /// its opener, and how much nodes are of its head.
 type Place = Option<(Bounds, u32)>;
 
+fn canonical_shell_form(head: &NodeHead) -> (Kind, u32) {
+    let mut kind = head.shell.kind.clone();
+    match &mut kind {
+        Kind::Callout {
+            variant, collapsed, ..
+        } => {
+            *variant = None;
+            *collapsed = None;
+        }
+        Kind::CodeBlock {
+            info,
+            language,
+            closed,
+            ..
+        } => {
+            *info = None;
+            *language = None;
+            *closed = false;
+        }
+        Kind::List { tight, .. } => {
+            *tight = false;
+        }
+        Kind::Definition { compact, .. } => {
+            *compact = false;
+        }
+        Kind::Heading { level, .. } => {
+            *level = 0;
+        }
+        Kind::Table { columns, .. } => {
+            columns.clear();
+        }
+        _ => {}
+    }
+    (kind, head.slot)
+}
+
+fn test_diff_shell_fields(old: &NodeHead, new: &NodeHead, same_table_cols: bool) -> ShellFields {
+    assert_eq!(
+        canonical_shell_form(old),
+        canonical_shell_form(new),
+        "surviving non-Structure tile changed container shell form or slot: {old:?} vs {new:?}"
+    );
+    let mut out = ShellFields::NONE;
+    if old.shell.anchor != new.shell.anchor {
+        out = out.with(ShellField::Anchor);
+    }
+    if old.shell.attributes != new.shell.attributes {
+        out = out.with(ShellField::Attributes);
+    }
+    if old.closed != new.closed {
+        out = out.with(ShellField::Closed);
+    }
+    if !same_table_cols {
+        out = out.with(ShellField::Columns);
+    }
+    match (&old.shell.kind, &new.shell.kind) {
+        (
+            Kind::Callout {
+                variant: v1,
+                collapsed: c1,
+                ..
+            },
+            Kind::Callout {
+                variant: v2,
+                collapsed: c2,
+                ..
+            },
+        ) if v1 != v2 || c1 != c2 => {
+            out = out.with(ShellField::Callout);
+        }
+        (
+            Kind::CodeBlock {
+                info: i1,
+                language: l1,
+                closed: cl1,
+                ..
+            },
+            Kind::CodeBlock {
+                info: i2,
+                language: l2,
+                closed: cl2,
+                ..
+            },
+        ) => {
+            if i1 != i2 || l1 != l2 {
+                out = out.with(ShellField::CodeInfo);
+            }
+            if cl1 != cl2 {
+                out = out.with(ShellField::Closed);
+            }
+        }
+        (Kind::List { tight: t1, .. }, Kind::List { tight: t2, .. }) if t1 != t2 => {
+            out = out.with(ShellField::Tight);
+        }
+        (Kind::Definition { compact: c1, .. }, Kind::Definition { compact: c2, .. })
+            if c1 != c2 =>
+        {
+            out = out.with(ShellField::Tight);
+        }
+        (Kind::Heading { level: l1, .. }, Kind::Heading { level: l2, .. }) if l1 != l2 => {
+            out = out.with(ShellField::Level);
+        }
+        (Kind::Table { columns: c1, .. }, Kind::Table { columns: c2, .. }) if c1 != c2 => {
+            out = out.with(ShellField::Columns);
+        }
+        _ => {}
+    }
+    out
+}
+
 #[derive(Debug)]
 struct ShellWrap(NodeHead);
 
 impl PartialEq for ShellWrap {
     fn eq(&self, other: &Self) -> bool {
-        same_shell_form(&self.0, &other.0)
+        canonical_shell_form(&self.0) == canonical_shell_form(&other.0)
     }
 }
 
@@ -351,7 +461,7 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
     for (index, owner) in new.block_owners().into_iter().enumerate() {
         let now = new.tile_bounds_at(index);
         let after = look(new, index);
-        let (was, expected) = match old.tile_index_of(owner) {
+        let (was, before_labels, expected) = match old.tile_index_of(owner) {
             Some(at) => {
                 let before = look(old, at);
                 let mut expected = vec![];
@@ -366,12 +476,14 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
                     expected.push(Cause::Structure);
                 }
                 let labels: Vec<&String> = before.labels.iter().chain(&after.labels).collect();
+                let refers_now = labels.into_iter().any(other);
                 (
                     old.tile_bounds_at(at),
-                    (expected, labels.into_iter().any(other)),
+                    before.labels,
+                    (expected, refers_now),
                 )
             }
-            None => (None, (vec![Cause::Structure], false)),
+            None => (None, Vec::new(), (vec![Cause::Structure], false)),
         };
         let (mut causes, refers) = expected;
         if touched(was, now) {
@@ -401,7 +513,8 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
         assert_eq!(
             found.causes.has(Cause::Reference),
             refers,
-            "Reference of tile {index} ({found:?}) in {source:?}"
+            "Reference of tile {index} ({found:?}, was={was:?}, now={now:?}, labels={:?}) in {source:?}",
+            (&before_labels, &after.labels)
         );
     }
 
@@ -477,7 +590,7 @@ pub fn check_diff(source: &str, old: &Snapshot, new: &Snapshot, diff: &EditDiff)
             } else {
                 true
             };
-            let expected_fields = diff_shell_fields(old_head, new_head, same_cols);
+            let expected_fields = test_diff_shell_fields(old_head, new_head, same_cols);
             if !expected_fields.is_vacant() {
                 let matched = diff
                     .containers

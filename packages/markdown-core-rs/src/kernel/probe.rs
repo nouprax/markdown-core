@@ -2268,6 +2268,10 @@ pub const fn default_accepts_block_attrs(_: ElemState) -> bool {
     true
 }
 
+pub const fn default_canonical_tile_state(state: ElemState) -> ElemState {
+    state
+}
+
 /// Callback invoked when a prose fallback block closes to peel any trailing sidecar
 /// (e.g. `#id#` block identifier at the end of a paragraph).
 pub type PeelProseTailFn =
@@ -2336,6 +2340,7 @@ pub struct BlockHooks {
     pub cont_prefix_bytes: ByteMask,
     pub tail_end_bytes: ByteMask,
     pub peer_kind: fn(ElemState) -> BlockPeerKind,
+    pub canonical_tile_state: fn(ElemState) -> ElemState,
     pub accepts_block_attrs: fn(ElemState) -> bool,
     pub wrap_shell: Option<WrapShellFn>,
     pub shell_of: Option<ShellOfFn>,
@@ -2348,6 +2353,7 @@ pub struct BlockHooks {
     pub is_blank_line: bool,
     pub preempts_container: bool,
     pub excludes_tail_blanks: bool,
+    pub retains_tail_blanks: bool,
     pub absorbs_tail_blank: bool,
     pub peels_inline_tail: bool,
     pub host_delim: Option<u8>,
@@ -2370,6 +2376,7 @@ impl BlockHooks {
             cont_prefix_bytes: ByteMask::of(b" \t"),
             tail_end_bytes: ByteMask::NONE,
             peer_kind: default_block_peer_kind,
+            canonical_tile_state: default_canonical_tile_state,
             accepts_block_attrs: default_accepts_block_attrs,
             wrap_shell: None,
             shell_of: None,
@@ -2382,6 +2389,7 @@ impl BlockHooks {
             is_blank_line: false,
             preempts_container: false,
             excludes_tail_blanks: false,
+            retains_tail_blanks: false,
             absorbs_tail_blank: false,
             peels_inline_tail: false,
             host_delim: None,

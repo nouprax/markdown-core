@@ -54,6 +54,20 @@ fn shell_of(_view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u3
     )
 }
 
+const fn canonical_tile_state(state: ElemState) -> ElemState {
+    let marker = (state.flag >> 8) as u8;
+    let canon_marker = if matches!(marker, b'*' | b'+') {
+        b'-'
+    } else {
+        marker
+    };
+    ElemState {
+        flag: (state.flag & 0x000e) | ((canon_marker as u16) << 8),
+        word_a: 0,
+        ..state
+    }
+}
+
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::LIST_ITEM,
     name: "list_item",
@@ -69,6 +83,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: Some(BlockHooks {
         peer_kind,
+        canonical_tile_state,
         wrap_shell: Some(wrap_shell),
         shell_of: Some(shell_of),
         absorbs_tail_blank: true,

@@ -194,7 +194,7 @@ pub fn run_inline_host(
         text,
         table,
         piece_owner,
-        (host, host_delim, holes),
+        (host, host_delim, true, holes),
         defs,
         (ahead_opt, None),
         barren,
@@ -224,7 +224,7 @@ pub fn run_inline_host_with_cuts(
     text: &TextStore,
     table: &PhaseTable,
     piece_owner: OwnerId,
-    (host, host_delim, holes): (Bounds, Option<u8>, HoleSlice<'_>),
+    (host, host_delim, trim_outer_ws, holes): (Bounds, Option<u8>, bool, HoleSlice<'_>),
     defs: DefLookup<'_>,
     (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
     barren: &mut BarrenCache,
@@ -235,7 +235,7 @@ pub fn run_inline_host_with_cuts(
         (host, host_delim, holes),
         defs,
         (ahead_opt, cuts_opt),
-        true,
+        trim_outer_ws,
         barren,
     )
     .0
@@ -4448,6 +4448,7 @@ pub struct PieceInlineLex {
     pub texts: Vec<Box<str>>,
     pub attrs: Vec<Attributes>,
     pub probed_defs: Vec<DefKey>,
+    pub sub_named_defs: Vec<DefKey>,
     pub unresolved_defs: Vec<(DefKey, Bounds)>,
     pub bra_transfer: BraTransfer,
     pub entry_bras: BraState,
@@ -4638,6 +4639,7 @@ pub struct HostPieceRef {
     pub bounds: Bounds,
     pub piece_mask: ByteMask,
     pub at_line_start: bool,
+    pub trim_outer_ws: bool,
     pub is_pure_plain: bool,
     pub has_word_space: bool,
     pub has_folded_veil: bool,
@@ -5600,7 +5602,14 @@ pub fn update_inline_host_pieces(
                     )))
                 && prev_info.bounds.start < prev_info.bounds.end
                 && matches!(text.byte_at(prev_info.bounds.end - 1), Some(b' ' | b'\t'));
-            if prev_had_trimmed_end || prev_now_at_end_ws || prev_info.prior.is_none() {
+            let prev_veils_into_span = prev_info.prior.as_ref().is_some_and(|pr| {
+                pr.lex.is_veiled_middle || pr.lex.veiled_to_rel > pr.lex.piece_len
+            });
+            if prev_had_trimmed_end
+                || prev_now_at_end_ws
+                || prev_veils_into_span
+                || prev_info.prior.is_none()
+            {
                 woken_a.insert(prev_idx);
                 if seen_veil.insert(prev_idx) {
                     veil_todo.push(prev_idx);
@@ -6107,11 +6116,24 @@ pub fn update_inline_host_pieces(
                 ]
                 .into_iter()
                 .flatten()
-                .chain(prior.lex.veiled_peers.iter().map(|&(_, fo, _, _)| fo))
-                .chain(prior.lex.cross_forced_mark_owners.iter().copied())
                 .chain(prior.lex.forced_mark_source_owners.iter().copied())
                 {
                     if pieces.piece_index_of_owner(owner).is_none() {
+                        push_external_owner(external_owners, owner);
+                    }
+                }
+                for owner in prior
+                    .lex
+                    .cross_forced_mark_owners
+                    .iter()
+                    .copied()
+                    .chain(prior.lex.veiled_peers.iter().map(|&(_, fo, _, _)| fo))
+                {
+                    if let Some(u_idx) = pieces.piece_index_of_owner(owner) {
+                        if u_idx > p_idx {
+                            woken_a.insert(u_idx);
+                        }
+                    } else {
                         push_external_owner(external_owners, owner);
                     }
                 }
@@ -6155,6 +6177,34 @@ pub fn update_inline_host_pieces(
                     }
                 }
                 if let Some(src_idx) = min_src {
+                    let rewound: Vec<usize> =
+                        lexed.range(src_idx..p_idx).map(|(&rk, _)| rk).collect();
+                    if !rewound.is_empty() {
+                        veiled_skip_until = 0;
+                        for rk in rewound {
+                            let r_owner = pieces.piece_at(rk).owner;
+                            if let Some(prev_lx) = lexed.remove(&rk) {
+                                for &ow in &prev_lx.cross_forced_mark_owners {
+                                    if let Some(u_idx) = pieces.piece_index_of_owner(ow) {
+                                        woken_a.insert(u_idx);
+                                    }
+                                }
+                            }
+                            veil_folds.remove(&rk);
+                            fresh_ahead.fresh_bras.retain(|&(ow, _), _| ow != r_owner);
+                            woken_a.insert(rk);
+                            queued_forced_marks.retain(|_, list| {
+                                list.retain(|fm| fm.0 != r_owner);
+                                !list.is_empty()
+                            });
+                            forced_veiled_mids.retain(|_, fm| fm.1 != r_owner);
+                            queued_veiled_leads.retain(|_, ql| ql.2 != r_owner);
+                            queued_veiled_peers.retain(|_, list| {
+                                list.retain(|vp| vp.1 != r_owner);
+                                !list.is_empty()
+                            });
+                        }
+                    }
                     active_split_delim = None;
                     woken_a.insert(src_idx);
                     p_idx = src_idx;
@@ -6477,6 +6527,7 @@ pub fn update_inline_host_pieces(
         let mut unclosed_open_bits: Vec<bool> = Vec::new();
         let mut unclosed_inner_bits: Vec<bool> = Vec::new();
         let mut probed_defs: Vec<DefKey> = Vec::new();
+        let mut sub_named_defs: Vec<DefKey> = Vec::new();
         let mut unresolved_defs: Vec<(DefKey, Bounds)> = Vec::new();
         let mut tail_veiled_events: Vec<DraftEvent> = Vec::new();
         let mut tail_veiled_word_break = false;
@@ -7065,13 +7116,15 @@ pub fn update_inline_host_pieces(
                                             probed_defs.push(key);
                                         }
                                     }
-                                    for (uk, ub) in sub_out.unresolved_defs {
-                                        if ub.start >= b_lo && ub.end <= b_hi {
-                                            unresolved_defs.push((
-                                                uk,
-                                                Bounds::new(ub.start - b_lo, ub.end - b_lo),
-                                            ));
+                                    for key in sub_out.named_defs {
+                                        if !sub_named_defs.contains(&key) {
+                                            sub_named_defs.push(key);
                                         }
+                                    }
+                                    for (uk, ub) in sub_out.unresolved_defs {
+                                        let rs = ub.start.saturating_sub(b_lo).min(p_len);
+                                        let re = ub.end.saturating_sub(b_lo).min(p_len);
+                                        unresolved_defs.push((uk, Bounds::new(rs, re)));
                                     }
                                     let mut sub_sink = InlineSink {
                                         events: sub_out.events,
@@ -8085,15 +8138,54 @@ pub fn update_inline_host_pieces(
                                                 }
                                                 set_ord_bit(&mut unclosed_inner_bits, ord);
                                                 if extra_close_len > 0 {
-                                                    let ext_end = (cand_bounds.end
-                                                        + extra_close_len)
-                                                        .min(b_hi);
+                                                    let mut ec = text.cursor_cached(
+                                                        Bounds::new(cand_bounds.end, host.end),
+                                                        hole_list.as_slice(),
+                                                        &mut leaf_cache,
+                                                    );
+                                                    let over_start = ec.pos();
+                                                    ec.step(extra_close_len);
+                                                    let raw_ext_end = ec.pos().min(host.end);
+                                                    let ext_end = raw_ext_end.min(b_hi);
+                                                    let mut close_rule_raw = 0u16;
                                                     if let Some(RelLexItem::BracketClose {
                                                         rel: cb,
+                                                        rule: cr,
                                                         ..
                                                     }) = rel_items.last_mut()
                                                     {
                                                         cb.end = ext_end - b_lo;
+                                                        close_rule_raw = cr.0;
+                                                    }
+                                                    if raw_ext_end > b_hi && b_hi < host.end {
+                                                        let cont_start = over_start.max(b_hi);
+                                                        if cont_start < raw_ext_end {
+                                                            let dst_idx = pieces
+                                                                .piece_index_of_offset(cont_start);
+                                                            let dst_owner =
+                                                                pieces.piece_at(dst_idx).owner;
+                                                            if !cross_forced_mark_owners
+                                                                .contains(&dst_owner)
+                                                            {
+                                                                cross_forced_mark_owners
+                                                                    .push(dst_owner);
+                                                            }
+                                                            queued_forced_marks
+                                                                .entry(dst_idx)
+                                                                .or_default()
+                                                                .push((
+                                                                    info.owner,
+                                                                    cont_start,
+                                                                    raw_ext_end,
+                                                                    RecTag::delimiter(
+                                                                        MarkRole::Inner,
+                                                                        MarkState::Unclosed,
+                                                                    ),
+                                                                    super::probe::SPLIT_CONT_LEAF,
+                                                                    close_rule_raw,
+                                                                ));
+                                                            woken_a.insert(dst_idx);
+                                                        }
                                                     }
                                                     advance_end = ext_end;
                                                 }
@@ -8490,17 +8582,6 @@ pub fn update_inline_host_pieces(
             };
             wake_unveiled_span(uncov_lo, old_end_idx, &mut woken_a);
         }
-        if let Some(ref pr) = info.prior {
-            for &old_ow in &pr.lex.cross_forced_mark_owners {
-                if let Some(u_idx) = pieces.piece_index_of_owner(old_ow) {
-                    if u_idx > p_idx {
-                        woken_a.insert(u_idx);
-                    }
-                } else {
-                    push_external_owner(external_owners, old_ow);
-                }
-            }
-        }
         wake_top_open_closer(p_idx, info.owner, &next_bra_state, &mut woken_a);
         if p_idx + 1 < count {
             if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
@@ -8536,6 +8617,7 @@ pub fn update_inline_host_pieces(
             texts: p_texts,
             attrs: p_attrs,
             probed_defs,
+            sub_named_defs,
             unresolved_defs,
             bra_transfer: p_bra_tr,
             entry_bras: piece_entry_bras,
@@ -10956,7 +11038,7 @@ pub fn update_inline_host_pieces(
 
         let mut texts = p_lex.texts.clone();
         let mut attrs = p_lex.attrs.clone();
-        let mut named_defs: Vec<DefKey> = Vec::new();
+        let mut named_defs: Vec<DefKey> = p_lex.sub_named_defs.clone();
         for fb in &p_lex.local_formed {
             if let Some(ref_fn) = table
                 .spec_of(fb.state.rule)
@@ -10976,7 +11058,14 @@ pub fn update_inline_host_pieces(
                 .and_then(|sp| sp.inline)
                 .and_then(|ih| ih.ref_def_of_state)
             {
-                if let Some(key) = ref_fn(cc.state, &texts) {
+                let hit = if cc.aux_texts.is_empty() {
+                    ref_fn(cc.state, &texts)
+                } else {
+                    let mut st = cc.state;
+                    st.aux = 0;
+                    ref_fn(st, &cc.aux_texts)
+                };
+                if let Some(key) = hit {
                     if !named_defs.contains(&key) {
                         named_defs.push(key);
                     }
@@ -11728,14 +11817,15 @@ pub fn update_inline_host_pieces(
         }
 
         let at_line_or_host_start = !p_lex.is_veiled_middle
-            && (b_lo == host.start
-                || (p_lex.lead_veiled_events.is_empty()
+            && ((b_lo == host.start && info.trim_outer_ws)
+                || (b_lo > host.start
+                    && p_lex.lead_veiled_events.is_empty()
                     && (info.at_line_start
-                        || (b_lo > host.start
-                            && matches!(text.byte_at(b_lo - 1), Some(b'\n' | b'\r'))))));
+                        || matches!(text.byte_at(b_lo - 1), Some(b'\n' | b'\r')))));
         let at_host_end = !p_lex.is_veiled_middle
             && p_lex.tail_veiled_events.is_empty()
-            && info.bounds.end == host.end;
+            && info.bounds.end == host.end
+            && info.trim_outer_ws;
         let at_eol_end = !p_lex.is_veiled_middle
             && p_lex.tail_veiled_events.is_empty()
             && info.bounds.end < host.end
@@ -11959,6 +12049,8 @@ pub fn update_inline_host_pieces(
             }
             let rel_events: Box<[DraftEvent]> =
                 slice_draft_events_for_piece(&pre.abs_events, b_lo, p_len).into_boxed_slice();
+            let out_texts = pre.texts.into_boxed_slice();
+            collect_event_named_defs(table, &rel_events, &out_texts, &mut pre.named_defs);
             let (ev_opens, ev_closes) = unmatched_event_balance(&rel_events);
             let (nd_closes, nd_opens) = non_delim_event_balance(table, &rel_events);
             let fuses_prior = piece_fuses_prior(idx);
@@ -11975,7 +12067,7 @@ pub fn update_inline_host_pieces(
                 has_delim_checkpoint: pre.has_d_cp,
                 email_stats,
                 rel_events,
-                out_texts: pre.texts.into_boxed_slice(),
+                out_texts,
                 out_attrs: pre.attrs.into_boxed_slice(),
                 named_defs: pre.named_defs.into_boxed_slice(),
                 bares: pre.bares.into_boxed_slice(),
@@ -12071,7 +12163,9 @@ pub fn update_inline_host_pieces(
                 }
                 part_pres.push((idx, pre, rel_events, ev_opens, ev_closes, p_email));
             }
-            for (idx, pre, rel_events, ev_opens, ev_closes, p_email) in part_pres {
+            for (idx, mut pre, rel_events, ev_opens, ev_closes, p_email) in part_pres {
+                let out_texts = merged_texts.clone().into_boxed_slice();
+                collect_event_named_defs(table, &rel_events, &out_texts, &mut pre.named_defs);
                 let (nd_closes, nd_opens) = non_delim_event_balance(table, &rel_events);
                 let fuses_prior = piece_fuses_prior(idx);
                 let cache = PieceInlineCache {
@@ -12087,7 +12181,7 @@ pub fn update_inline_host_pieces(
                     has_delim_checkpoint: pre.has_d_cp,
                     email_stats: p_email,
                     rel_events,
-                    out_texts: merged_texts.clone().into_boxed_slice(),
+                    out_texts,
                     out_attrs: merged_attrs.clone().into_boxed_slice(),
                     named_defs: pre.named_defs.into_boxed_slice(),
                     bares: pre.bares.into_boxed_slice(),
@@ -12615,9 +12709,15 @@ fn settle_formed_brackets_incremental(
             prev_active_idx = Some(idx);
 
             let lx = &cluster_lex[&idx];
+            if lx.is_veiled_middle || info.bounds.end <= veiled_atom_end {
+                continue;
+            }
             for it in &lx.items {
                 match *it {
                     RelLexItem::BracketOpen { ord, rel, .. } => {
+                        if b_lo + rel.end <= veiled_atom_end {
+                            continue;
+                        }
                         let fo = next_flat_ord;
                         next_flat_ord += 1;
                         open_flat_map.insert((info.owner, ord), fo);
@@ -12632,6 +12732,9 @@ fn settle_formed_brackets_incremental(
                         });
                     }
                     RelLexItem::BracketClose { ord, rel, .. } => {
+                        if b_lo + rel.end <= veiled_atom_end {
+                            continue;
+                        }
                         let fo = next_flat_ord;
                         next_flat_ord += 1;
                         close_flat_map.insert((info.owner, ord), fo);
@@ -12646,6 +12749,9 @@ fn settle_formed_brackets_incremental(
                         });
                     }
                     RelLexItem::Atom { rel, state, .. } => {
+                        if b_lo + rel.end <= veiled_atom_end {
+                            continue;
+                        }
                         atom_meta.push((idx, state.aux));
                         bra_items.push(BraItemInfo {
                             bounds: Bounds::new(b_lo + rel.start, b_lo + rel.end),
@@ -12657,9 +12763,14 @@ fn settle_formed_brackets_incremental(
                         });
                     }
                     RelLexItem::PlainText { rel, .. } | RelLexItem::MarkerLeaf { rel, .. } => {
+                        let eff_s = (b_lo + rel.start).max(veiled_atom_end);
+                        let eff_e = b_lo + rel.end;
+                        if eff_s >= eff_e {
+                            continue;
+                        }
                         atom_meta.push((idx, NONE_LINK));
                         bra_items.push(BraItemInfo {
-                            bounds: Bounds::new(b_lo + rel.start, b_lo + rel.end),
+                            bounds: Bounds::new(eff_s, eff_e),
                             open_ord: None,
                             close_ord: None,
                             atom_rule: None,
@@ -12668,6 +12779,9 @@ fn settle_formed_brackets_incremental(
                         });
                     }
                     RelLexItem::LineBreak { rel, .. } | RelLexItem::DelimRun { rel, .. } => {
+                        if b_lo + rel.end <= veiled_atom_end {
+                            continue;
+                        }
                         atom_meta.push((idx, NONE_LINK));
                         bra_items.push(BraItemInfo {
                             bounds: Bounds::new(b_lo + rel.start, b_lo + rel.end),
@@ -12706,6 +12820,9 @@ fn settle_formed_brackets_incremental(
             let info = pieces.piece_at(idx);
             let b_lo = info.bounds.start;
             let lx = &cluster_lex[&idx];
+            if lx.is_veiled_middle {
+                continue;
+            }
             for fb in &lx.local_formed {
                 let Some(&o_fo) = open_flat_map.get(&(info.owner, fb.open_ord)) else {
                     continue;
@@ -12983,4 +13100,27 @@ fn non_delim_event_balance(table: &PhaseTable, events: &[DraftEvent]) -> (u32, u
         }
     }
     (closes, opens)
+}
+
+fn collect_event_named_defs(
+    table: &PhaseTable,
+    events: &[DraftEvent],
+    texts: &[Box<str>],
+    out: &mut Vec<DefKey>,
+) {
+    for ev in events {
+        if let DraftEvent::Enter { state, .. } = *ev {
+            if let Some(ref_fn) = table
+                .spec_of(state.rule)
+                .and_then(|sp| sp.inline)
+                .and_then(|ih| ih.ref_def_of_state)
+            {
+                if let Some(key) = ref_fn(state, texts) {
+                    if !out.contains(&key) {
+                        out.push(key);
+                    }
+                }
+            }
+        }
+    }
 }

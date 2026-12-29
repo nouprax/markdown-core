@@ -201,7 +201,6 @@ pub fn diff_shell_fields(old: &NodeHead, new: &NodeHead, same_table_align: bool)
 #[must_use]
 pub fn same_shell_form(old: &NodeHead, new: &NodeHead) -> bool {
     match (&old.shell.kind, &new.shell.kind) {
-        (Kind::Callout { .. }, Kind::Callout { .. }) => true,
         (Kind::CodeBlock { fenced: f1, .. }, Kind::CodeBlock { fenced: f2, .. }) => {
             f1 == f2 && old.slot == new.slot
         }
@@ -219,7 +218,8 @@ pub fn same_shell_form(old: &NodeHead, new: &NodeHead) -> bool {
                 ..
             },
         ) => fl1 == fl2 && s1 == s2 && d1 == d2 && old.slot == new.slot,
-        (Kind::Definition { .. }, Kind::Definition { .. })
+        (Kind::Callout { .. }, Kind::Callout { .. })
+        | (Kind::Definition { .. }, Kind::Definition { .. })
         | (Kind::Heading { .. }, Kind::Heading { .. })
         | (Kind::Table { .. }, Kind::Table { .. }) => old.slot == new.slot,
         (k1, k2) => k1 == k2 && old.slot == new.slot,

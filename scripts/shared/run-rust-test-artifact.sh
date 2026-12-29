@@ -27,15 +27,15 @@ while IFS=$'\t' read -r name rel_dir; do
     chmod +x "$binaries/$name"
     (cd "$root/$rel_dir" && CARGO_MANIFEST_DIR="$root/$rel_dir" "$binaries/$name" "$@") || failed+=("$name")
 done <"$binaries/tests.tsv"
-if [ "${#failed[@]}" -ne 0 ]; then
-    echo "failed Rust test targets: ${failed[*]}" >&2
-    exit 1
-fi
-
 if [ "$#" -eq 0 ]; then
     chmod +x "$binaries/example-linear" "$binaries/example-sublinear"
     MARKDOWN_CORE_LINEAR_BINARY="$binaries/example-linear" \
-        node "$root/scripts/correctness/check-rust-linear.mjs"
+        node "$root/scripts/correctness/check-rust-linear.mjs" || failed+=("example-linear")
     MARKDOWN_CORE_SUBLINEAR_BINARY="$binaries/example-sublinear" \
-        node "$root/scripts/correctness/check-rust-sublinear.mjs"
+        node "$root/scripts/correctness/check-rust-sublinear.mjs" || failed+=("example-sublinear")
+fi
+
+if [ "${#failed[@]}" -ne 0 ]; then
+    echo "failed Rust test targets: ${failed[*]}" >&2
+    exit 1
 fi

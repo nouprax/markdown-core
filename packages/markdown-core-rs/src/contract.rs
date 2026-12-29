@@ -223,13 +223,26 @@ impl MarkState {
 ///
 /// Interpreted exclusively by the owning `ElementSpec` callbacks (`rule`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ElemState {
     pub rule: RuleId,
     pub flag: u16,
     pub word_a: u32,
     pub word_b: u32,
     pub aux: u32,
+}
+
+impl Default for ElemState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            rule: RuleId::default(),
+            flag: 0,
+            word_a: 0,
+            word_b: 0,
+            aux: NONE_LINK,
+        }
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<ElemState>() == 16);

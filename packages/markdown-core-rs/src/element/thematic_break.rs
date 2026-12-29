@@ -10,6 +10,10 @@ use crate::text::TextStore;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{scan_indent_at, strip_line_end, LinePos};
 
+const fn canonical_tile_state(state: ElemState) -> ElemState {
+    ElemState { flag: 0, ..state }
+}
+
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::THEMATIC_BREAK,
     name: "thematic_break",
@@ -27,6 +31,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        canonical_tile_state,
         preempts_container: true,
         absorbs_tail_blank: true,
         ..BlockHooks::simple(open, None)

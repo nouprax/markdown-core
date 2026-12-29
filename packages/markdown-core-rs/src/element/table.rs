@@ -708,8 +708,17 @@ fn emit_table_row_events(
     closed_cells
 }
 
-fn emit_delim_slice_events(probe: &mut BlockProbe<'_, '_>, from: usize, to_pos: usize) {
+fn emit_delim_slice_events(
+    probe: &mut BlockProbe<'_, '_>,
+    from: usize,
+    to_pos: usize,
+    (at_line_start, start_mid_cell, is_whole): (bool, bool, bool),
+) -> (usize, bool) {
     let mut cur = probe.store.cursor_in(Bounds::new(from, to_pos));
+    let mut saw_any_content = !at_line_start;
+    let mut saw_lead_pipe = !at_line_start;
+    let mut in_cell_with_dash = start_mid_cell;
+    let mut closed_cells = 0usize;
     while let Some(b) = cur.peek() {
         let pos = cur.pos();
         match b {
@@ -725,7 +734,23 @@ fn emit_delim_slice_events(probe: &mut BlockProbe<'_, '_>, from: usize, to_pos: 
                     RuleId::TABLE.0,
                 );
             }
-            b'|' | b':' => {
+            b'|' => {
+                cur.step(1);
+                if !saw_any_content && !saw_lead_pipe {
+                    saw_lead_pipe = true;
+                } else if in_cell_with_dash {
+                    closed_cells += 1;
+                    in_cell_with_dash = false;
+                }
+                probe.emit_delimiter(
+                    Bounds::new(pos, pos + 1),
+                    MarkRole::Open,
+                    MarkState::Paired,
+                    RuleId::TABLE,
+                );
+            }
+            b':' => {
+                saw_any_content = true;
                 cur.step(1);
                 probe.emit_delimiter(
                     Bounds::new(pos, pos + 1),
@@ -735,6 +760,8 @@ fn emit_delim_slice_events(probe: &mut BlockProbe<'_, '_>, from: usize, to_pos: 
                 );
             }
             b'-' => {
+                saw_any_content = true;
+                in_cell_with_dash = true;
                 cur.step(1);
                 while cur.peek() == Some(b'-') {
                     cur.step(1);
@@ -747,6 +774,7 @@ fn emit_delim_slice_events(probe: &mut BlockProbe<'_, '_>, from: usize, to_pos: 
                 );
             }
             _ => {
+                saw_any_content = true;
                 cur.step(1);
                 probe.emit_leaf(
                     Bounds::new(pos, cur.pos()),
@@ -757,6 +785,11 @@ fn emit_delim_slice_events(probe: &mut BlockProbe<'_, '_>, from: usize, to_pos: 
             }
         }
     }
+    if is_whole && in_cell_with_dash {
+        closed_cells += 1;
+        in_cell_with_dash = false;
+    }
+    (closed_cells, in_cell_with_dash)
 }
 
 fn parse_align_flows_in(
@@ -1069,7 +1102,7 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         probe.emit_leaf(Bounds::new(from, nb.pos), RecTag::SPACE, 0, RuleId::TABLE.0);
     }
 
-    emit_delim_slice_events(probe, nb.pos, seq_end);
+    let _ = emit_delim_slice_events(probe, nb.pos, seq_end, (true, false, true));
 
     state.flag |= 1;
     ContOutcome::Close {
@@ -1214,41 +1247,60 @@ fn step_row_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceS
 }
 
 fn step_delim_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
-    let table_st = resume.state.unwrap_or(ElemState {
+    let raw_table_st = resume.state.unwrap_or(ElemState {
         rule: RuleId::TABLE,
         ..ElemState::default()
     });
+    let base_table_st = ElemState {
+        word_b: 0,
+        ..raw_table_st
+    };
     let peer_table_st = ElemState {
         rule: RuleId::TABLE,
         flag: 1,
-        word_a: table_st.word_a,
+        word_a: base_table_st.word_a,
         word_b: 0,
         aux: NONE_LINK,
     };
+    let start_mid_cell = !resume.at_line_border && raw_table_st.word_b != 0;
     let from = probe.cursor.pos();
     let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     let pick = find_row_cut_in_probe(probe, from, line_no_eol, false);
     match pick {
         RowCutPick::AfterPipe { cut_at } | RowCutPick::MidCell { cut_at } => {
-            emit_delim_slice_events(probe, from, cut_at);
+            let (closed_cells, in_cell_with_dash) = emit_delim_slice_events(
+                probe,
+                from,
+                cut_at,
+                (resume.at_line_border, start_mid_cell, false),
+            );
+            let resume_table_st = ElemState {
+                word_b: u32::from(in_cell_with_dash),
+                ..base_table_st
+            };
             SliceStepOut {
                 slice_end: cut_at,
                 read_to: cut_at,
-                resume: SliceResume::sub_frame(table_st, None, false, false),
-                leaf_after: Some((table_st, FlowKind::TableRows)),
+                resume: SliceResume::sub_frame(resume_table_st, None, false, false),
+                leaf_after: Some((base_table_st, FlowKind::TableRows)),
                 enter_frame: None,
                 exit_frame: None,
                 exit_sub_frame: None,
                 record_peer: None,
                 is_header: false,
                 check_prose_after: false,
-                closed_cells: 0,
-                row_fresh: false,
+                closed_cells,
+                row_fresh: resume.at_line_border,
             }
         }
         RowCutPick::Whole => {
             let seq_end = trim_end_spaces_tabs(probe.store, from, line_no_eol);
-            emit_delim_slice_events(probe, from, seq_end);
+            let (closed_cells, _) = emit_delim_slice_events(
+                probe,
+                from,
+                seq_end,
+                (resume.at_line_border, start_mid_cell, true),
+            );
             SliceStepOut {
                 slice_end: probe.line_bounds.end,
                 read_to: probe.line_bounds.end,
@@ -1260,8 +1312,8 @@ fn step_delim_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> Slic
                 record_peer: Some(peer_table_st),
                 is_header: false,
                 check_prose_after: false,
-                closed_cells: 0,
-                row_fresh: false,
+                closed_cells,
+                row_fresh: resume.at_line_border,
             }
         }
     }

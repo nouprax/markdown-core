@@ -1086,12 +1086,12 @@ fn unclosed_span_suffix_wakes_on_tail_edits() {
 }
 
 #[test]
-fn wide_table_head_and_delimiter_share_one_tile() {
+fn wide_table_rows_are_tiles_each() {
     let make_row = |cell: &str| format!("{}{}", cell.repeat(700), "|\n");
     let source = format!("{}{}{}", make_row("|h"), make_row("|-"), make_row("|c"));
     let session = open(&source);
     let held = session.snapshot();
-    assert_eq!(held.tile_count(), 2);
+    assert_eq!(held.tile_count(), 3);
     checks::check_nodes(&source, &held);
     checks::check_tokens(&source, &held);
 }

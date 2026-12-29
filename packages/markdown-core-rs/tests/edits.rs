@@ -7014,3 +7014,371 @@ fn eof_edits_under_unclosed_openers() {
         }
     }
 }
+
+#[test]
+fn round_two_incremental_and_diff_cases() {
+    let mut failures: Vec<String> = Vec::new();
+    let cases: &[(&str, Edit, bool)] = &[
+        // Short-mode UTF-8 boundary before multi-byte scalar inside autolink literal
+        (
+            "2345234567😀😀😀de3456789abcde",
+            Edit::insert(0, "http://"),
+            true,
+        ),
+        // 6 incremental vs fresh parse cases
+        ("$$b\n$$~\n#i#", Edit::delete(10, 11), false),
+        ("[==p\n@e\n^==[][]", Edit::insert(15, "]"), false),
+        ("[d]:l \"\"\n\"d", Edit::insert(7, "\\"), false),
+        ("::[ ]", Edit::insert(2, "'"), false),
+        ("$\n::^[ ]", Edit::insert(0, "$$"), false),
+        ("[@m`\n;\n@k[]]", Edit::insert(7, "`"), false),
+        // EditDiff completeness & tightness cases
+        (
+            "[id]: /u\n\n# h\n\n![a\nb\nc][id]\n",
+            Edit::insert(3, "x"),
+            false,
+        ),
+        ("~~t", Edit::replace(0, 2, "=="), false),
+        ("<!--a\n-->", Edit::replace(4, 5, "b"), false),
+        ("- ~~~rs\n2", Edit::replace(5, 7, "js"), false),
+        ("> ```\n", Edit::insert(6, "\n"), false),
+        ("> ```\n", Edit::insert(6, "x"), false),
+        ("[^n]:\n", Edit::insert(6, "x"), false),
+        (
+            "Term\n: \n\n[^fn]: note text\n\n\n",
+            Edit::insert(28, "**"),
+            false,
+        ),
+        // Short-mode block-Read-Ahead `#id#`, Callout slot transition, multi-line refdef title, & excess table cells
+        ("n$x+1$ [\n#d#", Edit::delete(11, 12), true),
+        ("%%ent%%u\n#i#", Edit::delete(11, 12), true),
+        ("$$b\n$$~\n#i#", Edit::delete(10, 11), true),
+        ("> [!note] t1\n> [!tip] t2\n", Edit::delete(0, 13), false),
+        ("[d]:l \"\\\"\nfoo\nbar", Edit::insert(14, "\""), false),
+        ("[d]: /u\n\"\\\"\n\"d", Edit::delete(13, 14), false),
+        (
+            "| a | ** |\n| - | - |\n| c | ** |\n",
+            Edit::delete(15, 19),
+            false,
+        ),
+        (
+            "| a234567890123456 | ** |\n| - | - |\n| b234567890123456 | ** |\n",
+            Edit::insert(38, "x | "),
+            true,
+        ),
+        ("n$x+12345$ [\n#d#", Edit::delete(15, 16), true),
+        ("n$x+1$  \nmore", Edit::delete(9, 13), true),
+        ("\n\n```rust\nbody\n", Edit::replace(6, 8, "**"), false),
+        (
+            "\n\n```rust {.c1}\nbody\n",
+            Edit::replace(13, 14, "2"),
+            false,
+        ),
+        (
+            "word word wo| c1 \n c2 |\n| - | - |\n| v1 | v2 |\n",
+            Edit::replace(29, 34, "\n\n"),
+            false,
+        ),
+    ];
+
+    for &(init, ref ed, short) in cases {
+        let res =
+            std::panic::catch_unwind(|| check_trace(init, &[FuzzStep::Lone(ed.clone())], short));
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err((_, what))) => {
+                failures.push(format!(
+                    "CASE init={init:?} ed={ed:?} short={short} -> ERR: {what}"
+                ));
+            }
+            Err(err_box) => {
+                let text = err_box
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| err_box.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                failures.push(format!(
+                    "CASE init={init:?} ed={ed:?} short={short} -> PANIC: {text}"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Round 2 cases failed ({}):\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn seed_50009_sub_inline_reference_cause() {
+    let init = "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n";
+    let steps = vec![
+        FuzzStep::Dual(
+            Edit::replace(25, 25, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(51, 52, "|20x30]"),
+        ),
+        FuzzStep::Lone(Edit::replace(1, 1, "> [!note] Callout\n")),
+        FuzzStep::Lone(Edit::replace(84, 86, "Term\n:   Def\n")),
+        FuzzStep::Dual(
+            Edit::replace(37, 40, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(75, 78, "http://"),
+        ),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            149,
+            ":> [!note] Callout\n::>]]#id#\nnote]\\\\)| c1 | c2 |\n| - | - |\n| v1 | v2 |\nlou| c1 |# c2 |\n| - | - |\n| v1 | v2http://t[\n[id]: /# \"t\\\\(\"\n\n:::\n|20x3 @b; ]",
+        )),
+        FuzzStep::Lone(Edit::replace(83, 88, "\n")),
+        FuzzStep::Dual(
+            Edit::replace(55, 57, "#id#\n"),
+            Edit::replace(91, 94, "\\\\)"),
+        ),
+        FuzzStep::Lone(Edit::replace(15, 19, "![")),
+        FuzzStep::Lone(Edit::replace(25, 29, "👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+        FuzzStep::Lone(Edit::replace(87, 91, " ")),
+        FuzzStep::Lone(Edit::replace(137, 138, "]")),
+        FuzzStep::Lone(Edit::replace(92, 94, "$x+1$")),
+        FuzzStep::Lone(Edit::replace(100, 104, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Lone(Edit::replace(5, 6, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Lone(Edit::replace(0, 4, "# ")),
+        FuzzStep::Dual(
+            Edit::replace(40, 41, "[[Wiki|Alias]]"),
+            Edit::replace(163, 166, "\n\n[id]: /url \"title\"\n\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(238, 238, "> [!note] Callout\n")),
+        FuzzStep::Dual(
+            Edit::replace(17, 20, "```\n"),
+            Edit::replace(238, 241, ":::box\ninner\n:::\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(54, 54, "Term\n:   Def\n")),
+        FuzzStep::Lone(Edit::replace(70, 70, "$$\na=b\n$$\n")),
+    ];
+    check_trace(init, &steps, false).unwrap();
+
+    // Direct minimal invariant: removing or changing a reference definition referenced
+    // inside a multi-line or single-line sub-inline construct (`:dir[\n[id]: ]`) must
+    // report `Cause::Reference` on the surviving tile and wake the probing piece!
+    check_trace(
+        "[id]: /url \"title\"\n\nttp://t[\n[id]: ]# \"t\\\\(\"\n\n",
+        &[FuzzStep::Lone(Edit::replace(0, 0, "$$\na=b\n$$\n"))],
+        false,
+    )
+    .unwrap();
+    check_trace(
+        "ttp://t[\n[id]: ]# \"t\\\\(\"\n\n",
+        &[
+            FuzzStep::Lone(Edit::replace(0, 0, "[id]: /url\n\n")),
+            FuzzStep::Lone(Edit::replace(0, 12, "[id]: /next\n\n")),
+            FuzzStep::Lone(Edit::replace(0, 13, "")),
+        ],
+        false,
+    )
+    .unwrap();
+
+    // Unclosed fenced CodeBlock opener delimiter swap (` ``` ` <-> ` ~~~ `) does not alter
+    // `TileNodes` or `Token` classes on the opener tile, whereas HTML flow opener delimiter
+    // swap (`<!--` <-> `<?xx`) alters `TileNodes.piece.literal` and MUST report `Cause::Structure`!
+    for short in [false, true] {
+        check_trace(
+            "```\na@k [",
+            &[FuzzStep::Dual(
+                Edit::replace(0, 3, "~~~\n"),
+                Edit::replace(6, 8, "<!--"),
+            )],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "<!--\nbody\n",
+            &[FuzzStep::Lone(Edit::replace(0, 4, "<?xx"))],
+            short,
+        )
+        .unwrap();
+    }
+
+    // Split delimiter run across piece border in `old_tree` (`Deep==$` | `$tain`) broken at
+    // the piece border (`$tai` -> `` ` ``) must include the prior fused prefix piece in `touched_parts`!
+    check_trace(
+        "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
+        &[
+            FuzzStep::Dual(Edit::replace(13, 14, "=="), Edit::replace(32, 35, "]")),
+            FuzzStep::Lone(Edit::replace(1, 3, "# ")),
+            FuzzStep::Lone(Edit::replace(28, 28, "👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+            FuzzStep::Lone(Edit::replace(23, 27, "\n\n")),
+            FuzzStep::Lone(Edit::replace(23, 24, "\\\"")),
+            FuzzStep::Dual(
+                Edit::replace(15, 18, "$$"),
+                Edit::replace(34, 45, "::: box\ninner\n:::\n"),
+            ),
+            FuzzStep::Lone(Edit::replace(44, 46, "[@a ")),
+            FuzzStep::Lone(Edit::replace(16, 20, "`")),
+        ],
+        true,
+    )
+    .unwrap();
+
+    // Multi-piece `TableCell` (`ElemState::default().aux == NONE_LINK`) with an inline citation
+    // `@b` on a later piece must never alias `aux.texts[0]` on piece 0 when woken by a neighbor edit!
+    let wide_cell_doc = format!(
+        ":::\n| - |\n{} @b; {}\nnext row\n",
+        "word ".repeat(30),
+        "tail ".repeat(30)
+    );
+    check_trace(
+        &wide_cell_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(0, 0, "[t](u \"\n\n")),
+            FuzzStep::Lone(Edit::replace(
+                wide_cell_doc.len() + 9,
+                wide_cell_doc.len() + 9,
+                ":::box\ninner\n:::\n",
+            )),
+        ],
+        true,
+    )
+    .unwrap();
+
+    // Flipping `Kind::Definition.compact` (`ShellField::Tight` in `ContainerDelta`) by inserting or
+    // removing a blank line between `DefTerm` and `DefBody` must not over-report `Cause::Structure`
+    // on untouched `DefTerm` or `DefBody` tiles (including 2-piece `:   Def\n\r` tiles)!
+    for short in [false, true] {
+        check_trace(
+            "*x ^[n w0~Term\n:   Def\n\r after\n",
+            &[
+                FuzzStep::Lone(Edit::replace(12, 14, "## Head {#id}\n")),
+                FuzzStep::Lone(Edit::replace(26, 27, "")),
+            ],
+            short,
+        )
+        .unwrap();
+        let wide_term = format!("{}Term\n:   Def\n\r after\n", "word ".repeat(20));
+        let sep_at = wide_term.find('\n').unwrap() + 1;
+        check_trace(
+            &wide_term,
+            &[
+                FuzzStep::Lone(Edit::replace(sep_at, sep_at, "\n")),
+                FuzzStep::Lone(Edit::replace(sep_at, sep_at + 1, "")),
+            ],
+            short,
+        )
+        .unwrap();
+
+        // Containers that retain continued tail blank lines (`DirectiveContainer` and `BlockQuote`,
+        // unlike `Footnote`) must keep their `line_no_eol` span in `block_bounds_at` and
+        // `container_bounds` when closed by an outer `DefBody` ending before EOF.
+        check_trace(
+            "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 24, "Term\n:   Def\n")),
+                FuzzStep::Dual(
+                    Edit::replace(7, 8, ":::box\ninner\n:::\n"),
+                    Edit::replace(19, 19, "\\\""),
+                ),
+                FuzzStep::Lone(Edit::replace(12, 12, "```\n\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "Term\n: > a\n  >   \nx\n",
+            &[FuzzStep::Lone(Edit::replace(15, 16, "    "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "Term\n: [^a]: body\n      \nx\n",
+            &[FuzzStep::Lone(Edit::replace(18, 20, "    "))],
+            short,
+        )
+        .unwrap();
+
+        // Parser-internal marker variants (```` ``` ```` vs `~~~`, `$$` vs `\\[`, `---` vs `***`,
+        // `-` vs `*` on a 1-tile list, and `"  \n"` vs `"\t \n"` on a blank line) that leave
+        // `tile_nodes` and `tile_tokens` identical must report `Cause::Text` only, never `Cause::Structure`.
+        check_trace(
+            "> ```\n\n~",
+            &[FuzzStep::Lone(Edit::replace(2, 5, "~~~\n"))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "$$\n\nx\n",
+            &[FuzzStep::Lone(Edit::replace(0, 2, "\\["))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "---\n",
+            &[FuzzStep::Lone(Edit::replace(0, 3, "***"))],
+            short,
+        )
+        .unwrap();
+        check_trace("- a\n", &[FuzzStep::Lone(Edit::replace(0, 1, "*"))], short).unwrap();
+        check_trace(
+            "a\n  \nb\n",
+            &[FuzzStep::Lone(Edit::replace(2, 4, "\t "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 0, " ")),
+                FuzzStep::Lone(Edit::replace(0, 0, "> ```\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 0, "#id#\n")),
+                FuzzStep::Lone(Edit::replace(0, 0, "\n\n[id]: /url \"title\"\n\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "a\n \r\nb\n",
+            &[FuzzStep::Lone(Edit::replace(3, 4, " "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "a\n\n ",
+            &[FuzzStep::Lone(Edit::replace(3, 3, "\n\n[^fn]: note\n\n"))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "```\nab\n```\n",
+            &[FuzzStep::Lone(Edit::replace(4, 6, "a\n"))],
+            short,
+        )
+        .unwrap();
+        let wide_pad_a: String = (0..120).map(|i| format!("w{i} ")).collect();
+        let wide_pad_b: String = (120..260).map(|i| format!("w{i} ")).collect();
+        let veil_src = format!("lead {wide_pad_a}mid {wide_pad_b}1,2,3,\"k\":4, tail\n");
+        let mid_at = 5 + wide_pad_a.len();
+        let close_at = mid_at + 100;
+        check_trace(
+            &veil_src,
+            &[
+                FuzzStep::Lone(Edit::replace(mid_at, mid_at, "[t](u \"")),
+                FuzzStep::Lone(Edit::replace(close_at, close_at, "``` ")),
+                FuzzStep::Lone(Edit::replace(5, 5, "```")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "  @k.ex.am \n[[id]n]\ne\u{301}@a```\n \"title\"\\\\[]{.c}: n~~ot|e text\n\nf\n",
+            &[FuzzStep::Lone(Edit::replace(42, 44, "猫"))],
+            short,
+        )
+        .unwrap();
+    }
+}

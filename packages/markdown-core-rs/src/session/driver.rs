@@ -8,8 +8,8 @@
 
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{
-    DefKey, DefRecord, ElemState, HostId, MarkRole, OwnerId, Phase, RecTag, RuleId, TapeAux,
-    TapeRec, EXIT_FOLDED, NONE_LINK,
+    DefKey, DefRecord, ElemState, HostId, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId,
+    TapeAux, TapeRec, EXIT_FOLDED, NONE_LINK,
 };
 use crate::kernel::inline::{
     build_veiled_mid_piece_cache, pruned_piece_cache, pure_plain_piece_cache,
@@ -146,10 +146,6 @@ struct DriverScanBufs {
 }
 
 impl DriverScanBufs {
-    fn new(_store: &TextStore, _profile: &DialectProfile) -> Self {
-        Self::default()
-    }
-
     fn scan_one_piece<'h>(
         &mut self,
         (store, profile): (&'h TextStore, &'h DialectProfile),
@@ -208,6 +204,7 @@ impl DriverScanBufs {
                     rel_holes: core::mem::take(&mut h.rel_holes),
                     rel_hole_leaves: core::mem::take(&mut h.rel_hole_leaves),
                     host_delim: h.host_delim,
+                    trim_outer_ws: h.trim_outer_ws,
                     linked_prev: h.linked_prev,
                     linked_next: h.linked_next,
                     is_cell: h.is_cell,
@@ -755,6 +752,7 @@ fn build_folded_veil_piece(
         rel_holes: Box::new([]),
         rel_hole_leaves: Box::new([]),
         host_delim: base_slot.host_delim,
+        trim_outer_ws: base_slot.trim_outer_ws,
         linked_prev: true,
         linked_next: true,
         is_cell: base_slot.is_cell,
@@ -902,7 +900,16 @@ fn run_stale_inline_hosts(
                     .host_slots
                     .first()
                     .is_some_and(|s| s.linked_prev);
-                if prev_linked_next && !cur_linked_prev {
+                let prev_slot_mismatch = cur_linked_prev
+                    && prev_rec.hosts.last().is_some_and(|h| {
+                        !h.cache.delim_transfer.is_non_vacant
+                            || h.cache.lex.piece_len
+                                != h.slot
+                                    .rel_bounds
+                                    .end
+                                    .saturating_sub(h.slot.rel_bounds.start)
+                    });
+                if prev_linked_next && (!cur_linked_prev || prev_slot_mismatch) {
                     extra_peers.push(p_idx - 1);
                 }
             }
@@ -1159,6 +1166,7 @@ fn run_stale_inline_hosts(
                             bounds: hb,
                             piece_mask: rec.seam.byte_mask,
                             at_line_start: true,
+                            trim_outer_ws: slot.trim_outer_ws,
                             has_word_space: rec.skeleton.raw_seam.has_word_space,
                             raw_email: rec.skeleton.raw_seam.email,
                             rel_holes: slot
@@ -1320,6 +1328,11 @@ fn push_slot_partners(cache: &PieceInlineCache, self_owner: OwnerId, out: &mut V
             out.push(oo);
         }
     }
+    for &(oo, _) in &lx.cross_unclosed_aims {
+        if oo != self_owner {
+            out.push(oo);
+        }
+    }
     for u_item in &cache.delim_uses {
         if let Some((fo, _, _)) = u_item.far_peer {
             if fo != self_owner {
@@ -1375,6 +1388,62 @@ fn run_multi_piece_chain(
             };
             if cp_rec.hosts.get(cs_idx).is_some_and(|h| h.cache.was_pruned) {
                 stale_set.insert(rel);
+            }
+        }
+    }
+    let chain_len = chain_span.len();
+    if !stale_set.is_empty() && chain_len > 0 {
+        let mut cands: Vec<usize> = Vec::with_capacity(stale_set.len() * 2 + 1);
+        for &rel in &stale_set {
+            if let Some(prev_rel) = rel.checked_sub(1) {
+                cands.push(prev_rel);
+            }
+            cands.push(rel);
+        }
+        cands.push(chain_len - 1);
+        cands.sort_unstable();
+        cands.dedup();
+        let mut invalid_partners: Vec<OwnerId> = Vec::new();
+        for cand_rel in cands {
+            let abs_p = chain_span.start + cand_rel;
+            let Some((p_start, cp_rec)) = tree.piece_at(abs_p) else {
+                continue;
+            };
+            let cs_idx = if cand_rel == 0 {
+                cp_rec.hosts.len().saturating_sub(1)
+            } else {
+                0
+            };
+            let Some(h_ref) = cp_rec.hosts.get(cs_idx) else {
+                continue;
+            };
+            let mut rel_b = h_ref.slot.rel_bounds;
+            if cand_rel + 1 == chain_len {
+                rel_b.end = host_bounds
+                    .end
+                    .saturating_sub(p_start)
+                    .clamp(rel_b.start, rel_b.end);
+            }
+            let expected_len = rel_b.end.saturating_sub(rel_b.start);
+            if !h_ref.cache.was_pruned
+                && h_ref.cache.delim_transfer.is_non_vacant
+                && h_ref.cache.lex.piece_len != expected_len
+            {
+                stale_set.insert(cand_rel);
+                push_slot_partners(&h_ref.cache, cp_rec.owner_id, &mut invalid_partners);
+            }
+        }
+        for ow in invalid_partners {
+            if let Some(ord) = relations.owner_order(ow) {
+                if let Some((part_abs, _, part_rec)) = tree.piece_at_order_key(*ord) {
+                    if part_rec.owner_id == ow && chain_span.contains(&part_abs) {
+                        stale_set.insert(part_abs - chain_span.start);
+                        continue;
+                    }
+                }
+            }
+            if !external_owners.contains(&ow) {
+                external_owners.push(ow);
             }
         }
     }
@@ -1451,7 +1520,7 @@ fn run_multi_piece_chain(
                 let prev_ord = abs_fold
                     .checked_sub(1)
                     .and_then(|i| tree.piece_item(i))
-                    .map(|r| r.order_key);
+                    .map(|r| r.max_order_key());
                 let next_ord = tree.piece_item(abs_fold + 1).map(|r| r.order_key);
                 let sub_first_ord = fv.subtree.item(0).expect("first").order_key;
                 let sub_last_ord = fv.subtree.item(sub_len - 1).expect("last").order_key;
@@ -1732,6 +1801,11 @@ fn init_unveiled_fold_span(
                         bounds: Bounds::new(p_start, p_end),
                         piece_mask: rec.seam.byte_mask,
                         at_line_start: matches!(b_prev, None | Some(b'\n' | b'\r')),
+                        trim_outer_ws: rec
+                            .skeleton
+                            .host_slots
+                            .first()
+                            .is_none_or(|s| s.trim_outer_ws),
                         has_word_space: rec.skeleton.raw_seam.has_word_space,
                         raw_email: rec.skeleton.raw_seam.email,
                         rel_holes: Vec::new(),
@@ -1934,6 +2008,7 @@ struct OneSlotAccess {
     bounds: Bounds,
     piece_mask: crate::kernel::probe::ByteMask,
     at_line_start: bool,
+    trim_outer_ws: bool,
     has_word_space: bool,
     raw_email: crate::kernel::probe::EmailStats,
     rel_holes: Vec<Bounds>,
@@ -1950,6 +2025,7 @@ impl crate::kernel::inline::HostPieceAccess for OneSlotAccess {
             bounds: self.bounds,
             piece_mask: self.piece_mask,
             at_line_start: self.at_line_start,
+            trim_outer_ws: self.trim_outer_ws,
             is_pure_plain: false,
             has_word_space: self.has_word_space,
             has_folded_veil: false,
@@ -2050,10 +2126,12 @@ fn check_unlinked_plain_slot(
         last_b = slice.last().copied();
         slot_mask = slot_mask.union(crate::kernel::probe::ByteMask::of(slice));
     }
-    if matches!(first_b, Some(b' ' | b'\t')) || matches!(last_b, Some(b' ' | b'\t')) {
+    if slot.trim_outer_ws
+        && (matches!(first_b, Some(b' ' | b'\t')) || matches!(last_b, Some(b' ' | b'\t')))
+    {
         return None;
     }
-    if slot_mask.is_subset_of(SPACE_TAB_MASK)
+    if (slot.trim_outer_ws && slot_mask.is_subset_of(SPACE_TAB_MASK))
         || table.piece_has_inline_stops(slot_mask)
         || slot_mask.first_shared(&table.post_wake_mask()).is_some()
         || slot.host_delim.is_some_and(|d| slot_mask.has(d))
@@ -2085,52 +2163,16 @@ fn slot_cache_is_unlinked_plain(host: &PieceHostSlot, rel_len: usize, has_ws: bo
             ))
 }
 
-fn known_live_cell_on_skel(
-    table: &PhaseTable,
-    skel: &BlockPieceSkeleton,
-    slot: &crate::session::tree::BlockHostSlot,
-) -> bool {
-    if !slot.is_cell {
-        return true;
-    }
-    if skel.entry_state.mid_row() {
-        return false;
-    }
-    let Some((st, _)) = skel.entry_state.leaf else {
-        return false;
-    };
-    let Some(BlockPeerKind::Table { cols }) = table
-        .spec_of(st.rule)
-        .and_then(|s| s.block)
-        .map(|b| (b.peer_kind)(st))
-    else {
-        return false;
-    };
-    let mut cell_ord = 0usize;
-    for cand in &skel.host_slots {
-        if core::ptr::eq(cand, slot) {
-            return cell_ord < cols as usize;
-        }
-        if cand.is_cell {
-            cell_ord += 1;
-        }
-    }
-    false
-}
-
 fn init_slot_cache(
-    text: &TextStore,
-    table: &PhaseTable,
-    doc_len: usize,
-    p_start: usize,
-    skel: &BlockPieceSkeleton,
-    slot: &crate::session::tree::BlockHostSlot,
+    (text, table, doc_len): (&TextStore, &PhaseTable, usize),
+    (p_start, skel): (usize, &BlockPieceSkeleton),
+    (slot, slot_live): (&crate::session::tree::BlockHostSlot, bool),
     blank_cache: &Arc<PieceInlineCache>,
 ) -> (Arc<PieceInlineCache>, bool) {
     const SPACE_TAB_MASK: crate::kernel::probe::ByteMask =
         crate::kernel::probe::ByteMask::of(b" \t");
     let rel_len = slot.rel_bounds.end.saturating_sub(slot.rel_bounds.start);
-    if !slot.linked_prev && !slot.linked_next && known_live_cell_on_skel(table, skel, slot) {
+    if !slot.linked_prev && !slot.linked_next && slot_live {
         let hb = Bounds::new(
             p_start + slot.rel_bounds.start,
             p_start + slot.rel_bounds.end,
@@ -2148,12 +2190,14 @@ fn init_slot_cache(
     }
     let p_end = p_start + skel.piece_bytes;
     let safe_tail_ws = skel.piece_bytes > 0
-        && (!matches!(text.byte_at(p_end - 1), Some(b' ' | b'\t'))
+        && (!slot.trim_outer_ws
+            || !matches!(text.byte_at(p_end - 1), Some(b' ' | b'\t'))
             || (p_end < doc_len
                 && !matches!(text.byte_at(p_end), Some(b' ' | b'\t' | b'\r' | b'\n'))));
-    let safe_lead_ws = p_start > 0
-        && !skel.entry_state.ends_line()
-        && !matches!(text.byte_at(p_start - 1), Some(b'\r' | b'\n'))
+    let safe_lead_ws = !slot.trim_outer_ws
+        || (p_start > 0
+            && !skel.entry_state.ends_line()
+            && !matches!(text.byte_at(p_start - 1), Some(b'\r' | b'\n')))
         || !matches!(text.byte_at(p_start), Some(b' ' | b'\t'));
     let mut eff_mask = skel.raw_seam.byte_mask;
     if slot.linked_next
@@ -2173,13 +2217,14 @@ fn init_slot_cache(
             cur += 1;
         }
     }
-    let is_plain = slot.rel_bounds.start == 0
+    let is_plain = slot_live
+        && slot.rel_bounds.start == 0
         && slot.rel_bounds.end == skel.piece_bytes
         && skel.piece_bytes > 0
         && slot.rel_holes.is_empty()
         && skel.rel_holes.is_empty()
         && !skel.raw_seam.email.has_at
-        && !skel.raw_seam.byte_mask.is_subset_of(SPACE_TAB_MASK)
+        && (!slot.trim_outer_ws || !skel.raw_seam.byte_mask.is_subset_of(SPACE_TAB_MASK))
         && !table.piece_has_inline_stops(eff_mask)
         && safe_lead_ws
         && safe_tail_ws;
@@ -2197,7 +2242,7 @@ fn init_slot_cache(
 
 fn init_initial_hosts(
     (text, table, doc_len): (&TextStore, &PhaseTable, usize),
-    (p_start, skel): (usize, &BlockPieceSkeleton),
+    (p_start, skel, piece_base_cells): (usize, &BlockPieceSkeleton, usize),
     ids: &mut IdSource,
     blank_cache: &Arc<PieceInlineCache>,
     counters_opt: Option<&mut Counters>,
@@ -2206,10 +2251,15 @@ fn init_initial_hosts(
     let mut all_settled = true;
     let mut plain_hosts = 0usize;
     let mut plain_bytes = 0usize;
-    for slot in &skel.host_slots {
+    for (si, slot) in skel.host_slots.iter().enumerate() {
         let rel_len = slot.rel_bounds.end.saturating_sub(slot.rel_bounds.start);
-        let (cache, settled) =
-            init_slot_cache(text, table, doc_len, p_start, skel, slot, blank_cache);
+        let slot_live = skel.slot_is_live(table, piece_base_cells, si);
+        let (cache, settled) = init_slot_cache(
+            (text, table, doc_len),
+            (p_start, skel),
+            (slot, slot_live),
+            blank_cache,
+        );
         if settled {
             if rel_len > 0 {
                 plain_hosts += 1;
@@ -2286,7 +2336,7 @@ fn rebuild_all_on_text(
     let mut skeletons: Vec<(usize, Arc<BlockPieceSkeleton>)> = Vec::new();
     let mut cur_pos = 0usize;
     let mut entry = CheckpointState::doc_start(profile.id());
-    let mut scan_bufs = DriverScanBufs::new(&text, profile);
+    let mut scan_bufs = DriverScanBufs::default();
 
     while cur_pos < doc_len {
         let prose_ctx_hook = |upto: usize| -> (Vec<Bounds>, Vec<Bounds>) {
@@ -2320,7 +2370,14 @@ fn rebuild_all_on_text(
     let mut stale: BTreeSet<usize> = BTreeSet::new();
     let mut assemble_buf = AssembleBuf::default();
 
+    let mut cur_row_cells = 0usize;
     for (p_idx, ((p_start, skel), ord)) in skeletons.into_iter().zip(orders).enumerate() {
+        let piece_base_cells = if !skel.entry_state.mid_row() || skel.row_fresh {
+            0
+        } else {
+            cur_row_cells
+        };
+        cur_row_cells = piece_base_cells + skel.row_cells;
         let owner = ids.alloc_owner();
         relations.put_owner_order(owner, ord);
         if !skel.defs.is_empty() {
@@ -2328,7 +2385,7 @@ fn rebuild_all_on_text(
         }
         let (hosts, needs_inline_run) = init_initial_hosts(
             (&text, table, doc_len),
-            (p_start, &skel),
+            (p_start, &skel, piece_base_cells),
             ids,
             &blank_cache,
             Some(&mut counters),
@@ -2468,7 +2525,6 @@ fn collect_open_prose_ctx(
 fn checkpoints_match_for_reuse(
     left: &CheckpointState,
     right: &CheckpointState,
-    _weak_fence_check: bool,
     ignore_doc_start: bool,
 ) -> bool {
     if left == right {
@@ -2495,30 +2551,57 @@ fn same_block_skeleton(
     if !allow_defs && (!new_s.defs.is_empty() || !old_s.defs.is_empty()) {
         return false;
     }
-    new_s.piece_bytes == old_s.piece_bytes
-        && new_s.piece_no_eol == old_s.piece_no_eol
-        && new_s.text_hash == old_s.text_hash
-        && new_s.built_at_eof == old_s.built_at_eof
-        && new_s.kept_depth == old_s.kept_depth
-        && new_s.held_depth == old_s.held_depth
-        && new_s.ended_with_blank == old_s.ended_with_blank
-        && new_s.tail_blank_quotes == old_s.tail_blank_quotes
-        && new_s.row_cells == old_s.row_cells
-        && new_s.row_fresh == old_s.row_fresh
-        && new_s.eof_closers == old_s.eof_closers
-        && new_s.defs == old_s.defs
-        && new_s.block_tape == old_s.block_tape
-        && new_s.block_aux == old_s.block_aux
-        && new_s.rel_holes == old_s.rel_holes
-        && new_s.raw_seam == old_s.raw_seam
-        && new_s.host_slots == old_s.host_slots
-        && checkpoints_match_for_reuse(
-            &new_s.entry_state,
-            &old_s.entry_state,
-            false,
-            ignore_entry_ds,
-        )
-        && checkpoints_match_for_reuse(&new_s.exit_state, &old_s.exit_state, false, false)
+    let BlockPieceSkeleton {
+        piece_bytes,
+        piece_no_eol,
+        text_hash,
+        block_read_ahead,
+        built_at_eof,
+        ref entry_state,
+        ref exit_state,
+        kept_depth,
+        held_depth,
+        ended_with_blank,
+        tail_blank_quotes,
+        row_cells,
+        row_fresh,
+        eof_closers,
+        balance,
+        ref scope,
+        first_anchor_end,
+        ref defs,
+        ref block_tape,
+        ref block_aux,
+        ref rel_holes,
+        ref raw_seam,
+        ref host_slots,
+    } = *new_s;
+    // `old_s` may be retained whenever its recorded `block_read_ahead` already covers the
+    // rescanned piece's lookahead (for example, `prior_cut` snapping reads `9` bytes while
+    // `old_s` recorded the full rolling window reach).
+    piece_bytes == old_s.piece_bytes
+        && piece_no_eol == old_s.piece_no_eol
+        && text_hash == old_s.text_hash
+        && block_read_ahead <= old_s.block_read_ahead
+        && built_at_eof == old_s.built_at_eof
+        && kept_depth == old_s.kept_depth
+        && held_depth == old_s.held_depth
+        && ended_with_blank == old_s.ended_with_blank
+        && tail_blank_quotes == old_s.tail_blank_quotes
+        && row_cells == old_s.row_cells
+        && row_fresh == old_s.row_fresh
+        && eof_closers == old_s.eof_closers
+        && balance == old_s.balance
+        && *scope == old_s.scope
+        && first_anchor_end == old_s.first_anchor_end
+        && *defs == old_s.defs
+        && *block_tape == old_s.block_tape
+        && *block_aux == old_s.block_aux
+        && *rel_holes == old_s.rel_holes
+        && *raw_seam == old_s.raw_seam
+        && *host_slots == old_s.host_slots
+        && checkpoints_match_for_reuse(entry_state, &old_s.entry_state, ignore_entry_ds)
+        && checkpoints_match_for_reuse(exit_state, &old_s.exit_state, false)
 }
 
 fn span_has_line_break(store: &TextStore, span: Bounds) -> bool {
@@ -2736,6 +2819,335 @@ struct SpliceWin {
     pre_reach: Option<WinPreReach>,
 }
 
+/// Width of the Buzhash rolling CDC hash window (`32` bytes): edits within the leading
+/// `CDC_SEAM_REWIND_SPAN` bytes of an intra-line CDC slice boundary step back one piece so
+/// the rolling cut position re-stabilizes; semantic lookahead correctness is owned exclusively
+/// by `TileTree::combined_reach_before` (`read_ahead_bytes` and `block_read_ahead`).
+const CDC_SEAM_REWIND_SPAN: usize = 32;
+
+fn unfold_edited_veils(
+    prior: &DriverState,
+    edits: &[CommittedEdit],
+    relations: &mut RelationIndex,
+    reach_stale_owners: &mut Vec<OwnerId>,
+    pre_old_splices: &mut Vec<Range<usize>>,
+    pre_work_splices: &mut Vec<Range<usize>>,
+) -> Option<TileTree> {
+    if !prior.tree.has_folded_veil() {
+        return None;
+    }
+    let prior_doc_len = prior.text.len_bytes();
+    let base_count = prior.tree.piece_count();
+    if base_count == 0 {
+        return None;
+    }
+    let mut raw_hits: Vec<usize> = Vec::new();
+    for ed in edits {
+        let probe_lo = ed
+            .old_range
+            .start
+            .saturating_sub(CDC_SEAM_REWIND_SPAN)
+            .min(prior_doc_len);
+        let probe_hi = ed
+            .old_range
+            .end
+            .saturating_add(CDC_SEAM_REWIND_SPAN)
+            .min(prior_doc_len);
+        let hit_lo = prior.tree.piece_at_byte(probe_lo).map_or(0, |(i, _, _)| i);
+        let hit_hi = prior
+            .tree
+            .piece_at_byte(probe_hi)
+            .map_or(base_count.saturating_sub(1), |(i, _, _)| i);
+        prior
+            .tree
+            .collect_folded_veils_in(hit_lo..(hit_hi + 1), &mut raw_hits);
+    }
+    if raw_hits.is_empty() {
+        return None;
+    }
+    raw_hits.sort_unstable();
+    raw_hits.dedup();
+
+    let mut w_tree = prior.tree.clone();
+    let mut shift = 0usize;
+    for f_idx in raw_hits {
+        let w_idx = f_idx + shift;
+        let Some(f_rec) = w_tree.piece_item(w_idx).cloned() else {
+            continue;
+        };
+        let Some(fv) = f_rec.folded_veil.as_ref() else {
+            continue;
+        };
+        let sub_len = fv.subtree.count();
+        if sub_len == 0 {
+            continue;
+        }
+        for h_slot in &f_rec.hosts {
+            let lx = &h_slot.cache.lex;
+            reach_stale_owners.extend(
+                [lx.veil_source_owner, lx.veiled_owner, lx.veiled_end_owner]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if f_idx + 1 < base_count {
+            if let Some(after_rec) = prior.tree.piece_item(f_idx + 1) {
+                reach_stale_owners.push(after_rec.owner_id);
+            }
+        }
+        if fv.defs_epoch != prior.defs_epoch && fv.subtree.stats().is_some_and(|s| s.has_named_defs)
+        {
+            let mut def_offs = Vec::new();
+            collect_def_offsets(&fv.subtree, &mut def_offs);
+            for sub_off in def_offs {
+                if let Some(sub_rec) = fv.subtree.item(sub_off) {
+                    reach_stale_owners.push(sub_rec.owner_id);
+                }
+            }
+        }
+        let prev_ord = w_idx
+            .checked_sub(1)
+            .and_then(|i| w_tree.piece_item(i))
+            .map(|r| r.max_order_key());
+        let next_ord = w_tree.piece_item(w_idx + 1).map(|r| r.order_key);
+        let sub_first_ord = fv.subtree.item(0).expect("first").order_key;
+        let sub_last_ord = fv.subtree.item(sub_len - 1).expect("last").order_key;
+        let orders_fit = prev_ord.is_none_or(|lo_ord| lo_ord < sub_first_ord)
+            && next_ord.is_none_or(|hi_ord| sub_last_ord < hi_ord);
+        relations.drop_owner_order(f_rec.owner_id);
+        if let Some(fh) = f_rec.hosts.first() {
+            relations.withdraw_host(fh.host_id);
+        }
+        if orders_fit {
+            w_tree = w_tree.splice_subtree(w_idx..(w_idx + 1), &fv.subtree);
+        } else {
+            let (next_tree, fresh_orders) =
+                w_tree.allocate_orders_with_re_space(w_idx..(w_idx + 1), sub_len, relations);
+            w_tree = next_tree;
+            let mut rebound: Vec<Arc<PieceRecord>> = Vec::with_capacity(sub_len);
+            for (sub_off, ord) in fresh_orders.into_iter().enumerate() {
+                let item = fv.subtree.item(sub_off).expect("sub item");
+                relations.put_owner_order(item.owner_id, ord);
+                if !item.skeleton.defs.is_empty() {
+                    relations.refresh_owner_defs(item.owner_id, ord);
+                }
+                for h_slot in &item.hosts {
+                    relations.update_host_order(h_slot.host_id, &ord);
+                }
+                rebound.push(Arc::new(item.with_order_key(ord)));
+            }
+            w_tree = w_tree.splice(w_idx..(w_idx + 1), &rebound);
+        }
+        pre_old_splices.push(f_idx..(f_idx + 1));
+        pre_work_splices.push(w_idx..(w_idx + sub_len));
+        shift += sub_len - 1;
+    }
+    Some(w_tree)
+}
+
+fn compute_edit_start_pieces(
+    input: &CommitInput<'_>,
+    prior_tree: &TileTree,
+    table: &PhaseTable,
+    closer_mask: CloserMask,
+    reach_stale_owners: &mut Vec<OwnerId>,
+    counters: &mut Counters,
+) -> (Vec<usize>, Vec<PreReachSpan>) {
+    let prior_doc_len = input.prior.text.len_bytes();
+    let edit_n = input.pos_map.edits.len();
+    let mut edit_starts: Vec<usize> = Vec::with_capacity(edit_n);
+    let mut edit_pre_reach: Vec<PreReachSpan> = Vec::with_capacity(edit_n);
+    let mut seen_l0: Vec<((usize, ElemState, bool), usize)> = Vec::new();
+    for e_idx in 0..edit_n {
+        let ed = &input.pos_map.edits[e_idx];
+        let (hit, hit_pos, hit_rec) = prior_tree
+            .piece_at_byte(ed.old_range.start.min(prior_doc_len))
+            .unwrap_or((0, 0, prior_tree.piece_item(0).expect("non-vacant")));
+        let mut s_old = hit;
+        if hit_rec.entry_state().ends_line()
+            || ed.old_range.start < hit_pos.saturating_add(CDC_SEAM_REWIND_SPAN)
+        {
+            s_old = s_old.saturating_sub(1);
+        }
+        if s_old > 0
+            && prior_tree
+                .piece_item(s_old)
+                .is_some_and(|r| r.skeleton.ended_with_blank)
+        {
+            s_old -= 1;
+        }
+        s_old = prior_tree.skip_soft_raw_blanks_back(s_old);
+        let hit_line_start;
+        (s_old, hit_line_start) = rewind_multi_piece_line(
+            input,
+            prior_tree,
+            table,
+            (hit, hit_pos),
+            s_old,
+            &mut seen_l0,
+        );
+        let s_old_pos = prior_tree.piece_at(s_old).map_or(hit_pos, |(p, _)| p);
+        let (reach_hits, block_hits, reach_steps) =
+            prior_tree.combined_reach_before(s_old, s_old_pos, ed.old_range.start);
+        counters.tree_steps += reach_steps;
+        let mut reach_with_end: Vec<(usize, usize)> = Vec::with_capacity(reach_hits.len());
+        for &r_idx in &reach_hits {
+            if let Some((r_pos, r_rec)) = prior_tree.piece_at(r_idx) {
+                let r_reach_end = r_pos + r_rec.piece_bytes() + r_rec.read_ahead_bytes;
+                reach_with_end.push((r_idx, r_reach_end));
+                if r_reach_end >= ed.old_range.start {
+                    reach_stale_owners.push(r_rec.owner_id);
+                }
+            }
+        }
+        let checked_p = s_old;
+        if let Some(&earliest_block) = block_hits.first() {
+            if earliest_block < s_old {
+                s_old = earliest_block;
+                if let Some((s_pos, _)) = prior_tree.piece_at(s_old) {
+                    if s_pos < hit_line_start {
+                        (s_old, _) = rewind_multi_piece_line(
+                            input,
+                            prior_tree,
+                            table,
+                            (s_old, s_pos),
+                            s_old,
+                            &mut seen_l0,
+                        );
+                    }
+                }
+            }
+        }
+        if closer_mask.bits() != 0 {
+            let closer_hits = prior_tree.collect_eof_closer_pieces(s_old, closer_mask);
+            if let Some(&earliest_closer) = closer_hits.first() {
+                s_old = s_old.min(earliest_closer);
+            }
+        }
+        edit_starts.push(s_old);
+        edit_pre_reach.push((checked_p, s_old_pos, reach_with_end));
+    }
+    for k in (0..edit_n.saturating_sub(1)).rev() {
+        if edit_starts[k + 1] < edit_starts[k] {
+            edit_starts[k] = edit_starts[k + 1];
+        }
+    }
+    (edit_starts, edit_pre_reach)
+}
+
+fn retire_piece_record(
+    old_rec: &PieceRecord,
+    was_taken: bool,
+    relations: &mut RelationIndex,
+    removed_owners: &mut Vec<OwnerId>,
+    reach_stale_owners: &mut Vec<OwnerId>,
+) {
+    if !was_taken {
+        relations.drop_owner_order(old_rec.owner_id);
+        if !old_rec.skeleton.defs.is_empty() {
+            removed_owners.push(old_rec.owner_id);
+        }
+        for h in &old_rec.hosts {
+            relations.withdraw_host(h.host_id);
+            let lx = &h.cache.lex;
+            reach_stale_owners.extend(
+                [lx.veil_source_owner, lx.veiled_owner, lx.veiled_end_owner]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if let Some(ref fv) = old_rec.folded_veil {
+            let sub_n = fv.subtree.count();
+            for sub_i in 0..sub_n {
+                if let Some(sub_rec) = fv.subtree.item(sub_i) {
+                    relations.drop_owner_order(sub_rec.owner_id);
+                    if !sub_rec.skeleton.defs.is_empty() {
+                        removed_owners.push(sub_rec.owner_id);
+                    }
+                    for sh in &sub_rec.hosts {
+                        relations.withdraw_host(sh.host_id);
+                    }
+                }
+            }
+        }
+    } else if !old_rec.skeleton.defs.is_empty() {
+        removed_owners.push(old_rec.owner_id);
+    }
+}
+
+fn wake_row_cutoff_pieces(
+    table: &PhaseTable,
+    tree: &TileTree,
+    new_splices: &[Range<usize>],
+    stale_block_pieces: &mut BTreeSet<usize>,
+) {
+    for new_sp in new_splices {
+        let probe_p = if !new_sp.is_empty() {
+            new_sp.end.saturating_sub(1)
+        } else if new_sp.start < tree.piece_count() {
+            new_sp.start
+        } else {
+            continue;
+        };
+        let Some(probe_rec) = tree.piece_item(probe_p) else {
+            continue;
+        };
+        let Some(table_cols) = probe_rec.active_table_cols(table) else {
+            continue;
+        };
+        let Some(tp) = tree.tile_of(probe_p).and_then(|t| tree.tile_pieces(t)) else {
+            continue;
+        };
+        if tp.len() <= 1 || new_sp.end >= tp.end {
+            continue;
+        }
+        let cutoff_opt = tree.cell_cutoff_piece(tp.clone(), table_cols);
+        let mut back_p = cutoff_opt.unwrap_or(tp.end);
+        while back_p > tp.start {
+            back_p -= 1;
+            let Some(rec) = tree.piece_item(back_p) else {
+                break;
+            };
+            if rec
+                .hosts
+                .iter()
+                .any(|h| h.slot.is_cell && h.cache.was_pruned)
+            {
+                stale_block_pieces.insert(back_p);
+            } else if rec.hosts.iter().any(|h| h.slot.is_cell) {
+                break;
+            }
+        }
+        if let Some(cp) = cutoff_opt {
+            if let Some(c_rec) = tree.piece_item(cp) {
+                let c_base = tree.cells_before(cp);
+                let cp_mismatch = c_rec.hosts.iter().enumerate().any(|(si, h)| {
+                    h.slot.is_cell && (c_rec.host_is_live(table, c_base, si) == h.cache.was_pruned)
+                });
+                if cp_mismatch {
+                    stale_block_pieces.insert(cp);
+                }
+            }
+            let mut fwd_p = cp + 1;
+            while fwd_p < tp.end {
+                let Some(rec) = tree.piece_item(fwd_p) else {
+                    break;
+                };
+                if rec
+                    .hosts
+                    .iter()
+                    .any(|h| h.slot.is_cell && !h.cache.was_pruned)
+                {
+                    stale_block_pieces.insert(fwd_p);
+                } else if rec.hosts.iter().any(|h| h.slot.is_cell) {
+                    break;
+                }
+                fwd_p += 1;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn commit_transaction(
     input: CommitInput<'_>,
@@ -2895,114 +3307,14 @@ pub(crate) fn commit_transaction(
     let mut reach_stale_owners: Vec<OwnerId> = Vec::new();
     let mut pre_old_splices: Vec<Range<usize>> = Vec::new();
     let mut pre_work_splices: Vec<Range<usize>> = Vec::new();
-    let mut work_prior_tree: Option<TileTree> = None;
-
-    if input.prior.tree.has_folded_veil() {
-        let base_count = input.prior.tree.piece_count();
-        let mut expand_set: BTreeSet<usize> = BTreeSet::new();
-        for ed in &input.pos_map.edits {
-            let probe_lo = ed.old_range.start.saturating_sub(64).min(prior_doc_len);
-            let probe_hi = ed.old_range.end.saturating_add(64).min(prior_doc_len);
-            if let Some((idx_lo, _, _)) = input.prior.tree.piece_at_byte(probe_lo) {
-                let idx_hi = input
-                    .prior
-                    .tree
-                    .piece_at_byte(probe_hi)
-                    .map_or(base_count.saturating_sub(1), |(i, _, _)| i);
-                for f_idx in idx_lo..=idx_hi {
-                    if input
-                        .prior
-                        .tree
-                        .piece_item(f_idx)
-                        .is_some_and(|r| r.folded_veil.is_some())
-                    {
-                        expand_set.insert(f_idx);
-                    }
-                }
-            }
-        }
-        if !expand_set.is_empty() {
-            let mut w_tree = input.prior.tree.clone();
-            let mut shift = 0usize;
-            for f_idx in expand_set {
-                let w_idx = f_idx + shift;
-                let Some(f_rec) = w_tree.piece_item(w_idx).cloned() else {
-                    continue;
-                };
-                let Some(fv) = f_rec.folded_veil.as_ref() else {
-                    continue;
-                };
-                let sub_len = fv.subtree.count();
-                if sub_len == 0 {
-                    continue;
-                }
-                for h_slot in &f_rec.hosts {
-                    let lx = &h_slot.cache.lex;
-                    reach_stale_owners.extend(
-                        [lx.veil_source_owner, lx.veiled_owner, lx.veiled_end_owner]
-                            .into_iter()
-                            .flatten(),
-                    );
-                }
-                if f_idx + 1 < base_count {
-                    if let Some(after_rec) = input.prior.tree.piece_item(f_idx + 1) {
-                        reach_stale_owners.push(after_rec.owner_id);
-                    }
-                }
-                if fv.defs_epoch != input.prior.defs_epoch
-                    && fv.subtree.stats().is_some_and(|s| s.has_named_defs)
-                {
-                    let mut def_offs = Vec::new();
-                    collect_def_offsets(&fv.subtree, &mut def_offs);
-                    for sub_off in def_offs {
-                        if let Some(sub_rec) = fv.subtree.item(sub_off) {
-                            reach_stale_owners.push(sub_rec.owner_id);
-                        }
-                    }
-                }
-                let prev_ord = w_idx
-                    .checked_sub(1)
-                    .and_then(|i| w_tree.piece_item(i))
-                    .map(|r| r.order_key);
-                let next_ord = w_tree.piece_item(w_idx + 1).map(|r| r.order_key);
-                let sub_first_ord = fv.subtree.item(0).expect("first").order_key;
-                let sub_last_ord = fv.subtree.item(sub_len - 1).expect("last").order_key;
-                let orders_fit = prev_ord.is_none_or(|lo_ord| lo_ord < sub_first_ord)
-                    && next_ord.is_none_or(|hi_ord| sub_last_ord < hi_ord);
-                relations.drop_owner_order(f_rec.owner_id);
-                if let Some(fh) = f_rec.hosts.first() {
-                    relations.withdraw_host(fh.host_id);
-                }
-                if orders_fit {
-                    w_tree = w_tree.splice_subtree(w_idx..(w_idx + 1), &fv.subtree);
-                } else {
-                    let (next_tree, fresh_orders) = w_tree.allocate_orders_with_re_space(
-                        w_idx..(w_idx + 1),
-                        sub_len,
-                        &mut relations,
-                    );
-                    w_tree = next_tree;
-                    let mut rebound: Vec<Arc<PieceRecord>> = Vec::with_capacity(sub_len);
-                    for (sub_off, ord) in fresh_orders.into_iter().enumerate() {
-                        let item = fv.subtree.item(sub_off).expect("sub item");
-                        relations.put_owner_order(item.owner_id, ord);
-                        if !item.skeleton.defs.is_empty() {
-                            relations.refresh_owner_defs(item.owner_id, ord);
-                        }
-                        for h_slot in &item.hosts {
-                            relations.update_host_order(h_slot.host_id, &ord);
-                        }
-                        rebound.push(Arc::new(item.with_order_key(ord)));
-                    }
-                    w_tree = w_tree.splice(w_idx..(w_idx + 1), &rebound);
-                }
-                pre_old_splices.push(f_idx..(f_idx + 1));
-                pre_work_splices.push(w_idx..(w_idx + sub_len));
-                shift += sub_len - 1;
-            }
-            work_prior_tree = Some(w_tree);
-        }
-    }
+    let work_prior_tree = unfold_edited_veils(
+        input.prior,
+        &input.pos_map.edits,
+        &mut relations,
+        &mut reach_stale_owners,
+        &mut pre_old_splices,
+        &mut pre_work_splices,
+    );
 
     let prior_tree = work_prior_tree.as_ref().unwrap_or(&input.prior.tree);
     let prior_count = prior_tree.piece_count();
@@ -3014,86 +3326,19 @@ pub(crate) fn commit_transaction(
         closer_mask = closer_mask.union(input.prior.text.closer_mask(edit.old_range));
     }
 
-    let mut edit_starts: Vec<usize> = Vec::with_capacity(edit_n);
-    let mut edit_pre_reach: Vec<PreReachSpan> = Vec::with_capacity(edit_n);
-    let mut seen_l0: Vec<((usize, ElemState, bool), usize)> = Vec::new();
-    for e_idx in 0..edit_n {
-        let ed = &input.pos_map.edits[e_idx];
-        let (hit, hit_pos, hit_rec) = prior_tree
-            .piece_at_byte(ed.old_range.start.min(prior_doc_len))
-            .unwrap_or((0, 0, prior_tree.piece_item(0).expect("non-vacant")));
-        let mut s_old = hit;
-        if hit_rec.entry_state().ends_line() || ed.old_range.start < hit_pos.saturating_add(32) {
-            s_old = s_old.saturating_sub(1);
-        }
-        if s_old > 0
-            && prior_tree
-                .piece_item(s_old)
-                .is_some_and(|r| r.skeleton.ended_with_blank)
-        {
-            s_old -= 1;
-        }
-        s_old = prior_tree.skip_soft_raw_blanks_back(s_old);
-        let hit_line_start;
-        (s_old, hit_line_start) = rewind_multi_piece_line(
-            &input,
-            prior_tree,
-            table,
-            (hit, hit_pos),
-            s_old,
-            &mut seen_l0,
-        );
-        let s_old_pos = prior_tree.piece_at(s_old).map_or(hit_pos, |(p, _)| p);
-        let (reach_hits, block_hits, reach_steps) =
-            prior_tree.combined_reach_before(s_old, s_old_pos, ed.old_range.start);
-        counters.tree_steps += reach_steps;
-        let mut reach_with_end: Vec<(usize, usize)> = Vec::with_capacity(reach_hits.len());
-        for &r_idx in &reach_hits {
-            if let Some((r_pos, r_rec)) = prior_tree.piece_at(r_idx) {
-                let r_reach_end = r_pos + r_rec.piece_bytes() + r_rec.read_ahead_bytes;
-                reach_with_end.push((r_idx, r_reach_end));
-                if r_reach_end >= ed.old_range.start {
-                    reach_stale_owners.push(r_rec.owner_id);
-                }
-            }
-        }
-        let checked_p = s_old;
-        if let Some(&earliest_block) = block_hits.first() {
-            if earliest_block < s_old {
-                s_old = earliest_block;
-                if let Some((s_pos, _)) = prior_tree.piece_at(s_old) {
-                    if s_pos < hit_line_start {
-                        (s_old, _) = rewind_multi_piece_line(
-                            &input,
-                            prior_tree,
-                            table,
-                            (s_old, s_pos),
-                            s_old,
-                            &mut seen_l0,
-                        );
-                    }
-                }
-            }
-        }
-        if closer_mask.bits() != 0 {
-            let closer_hits = prior_tree.collect_eof_closer_pieces(s_old, closer_mask);
-            if let Some(&earliest_closer) = closer_hits.first() {
-                s_old = s_old.min(earliest_closer);
-            }
-        }
-        edit_starts.push(s_old);
-        edit_pre_reach.push((checked_p, s_old_pos, reach_with_end));
-    }
-    for k in (0..edit_n.saturating_sub(1)).rev() {
-        if edit_starts[k + 1] < edit_starts[k] {
-            edit_starts[k] = edit_starts[k + 1];
-        }
-    }
+    let (edit_starts, edit_pre_reach) = compute_edit_start_pieces(
+        &input,
+        prior_tree,
+        table,
+        closer_mask,
+        &mut reach_stale_owners,
+        &mut counters,
+    );
 
     let pos_map_ref = &input.pos_map;
     let mut wins: Vec<SpliceWin> = Vec::new();
     let mut cur_e = 0usize;
-    let mut scan_bufs = DriverScanBufs::new(&input.new_text, input.new_profile);
+    let mut scan_bufs = DriverScanBufs::default();
 
     while cur_e < edit_n {
         let mut win_edit_old_lo = input.pos_map.edits[cur_e].old_range.start;
@@ -3362,7 +3607,6 @@ pub(crate) fn commit_transaction(
                             && checkpoints_match_for_reuse(
                                 &entry,
                                 cand_rec.entry_state(),
-                                switches.weak_fence_check,
                                 ignore_doc_start,
                             )
                         {
@@ -3562,17 +3806,13 @@ pub(crate) fn commit_transaction(
 
         for old_idx in w.start_old..w.stop_old {
             if let Some(old_rec) = prior_tree.piece_item(old_idx) {
-                if !taken_owners.contains(&old_rec.owner_id) {
-                    relations.drop_owner_order(old_rec.owner_id);
-                    if !old_rec.skeleton.defs.is_empty() {
-                        removed_owners.push(old_rec.owner_id);
-                    }
-                    for h in &old_rec.hosts {
-                        relations.withdraw_host(h.host_id);
-                    }
-                } else if !old_rec.skeleton.defs.is_empty() {
-                    removed_owners.push(old_rec.owner_id);
-                }
+                retire_piece_record(
+                    old_rec,
+                    taken_owners.contains(&old_rec.owner_id),
+                    &mut relations,
+                    &mut removed_owners,
+                    &mut reach_stale_owners,
+                );
             }
         }
 
@@ -3585,9 +3825,16 @@ pub(crate) fn commit_transaction(
         tree_for_orders = next_tree;
 
         let blank_cache = Arc::new(PieceInlineCache::default());
+        let mut cur_row_cells = tree_for_orders.cells_before(cur_start);
         let mut new_pieces: Vec<Arc<PieceRecord>> = Vec::with_capacity(scanned_items.len());
         for ((i, (new_p_start, skel)), ord) in scanned_items.into_iter().enumerate().zip(new_orders)
         {
+            let piece_base_cells = if !skel.entry_state.mid_row() || skel.row_fresh {
+                0
+            } else {
+                cur_row_cells
+            };
+            cur_row_cells = piece_base_cells + skel.row_cells;
             let prior_opt = bound_prior[i].take();
             let owner = prior_opt
                 .as_ref()
@@ -3609,6 +3856,7 @@ pub(crate) fn commit_transaction(
                             oh.slot.linked_prev == ns.linked_prev
                                 && oh.slot.linked_next == ns.linked_next
                                 && oh.slot.host_delim == ns.host_delim
+                                && oh.slot.trim_outer_ws == ns.trim_outer_ws
                         });
                 if same_host_links {
                     kept_delim_close_owners.insert(owner, cur_start + i);
@@ -3622,6 +3870,7 @@ pub(crate) fn commit_transaction(
                 let mut h_vec = Vec::with_capacity(skel.host_slots.len());
                 for (si, slot) in skel.host_slots.iter().enumerate() {
                     let rel_len = slot.rel_bounds.end.saturating_sub(slot.rel_bounds.start);
+                    let slot_live = skel.slot_is_live(table, piece_base_cells, si);
                     if let Some(old_h) = p_rec.hosts.get(si) {
                         relations.update_host_order(old_h.host_id, &ord);
                         let new_hb = Bounds::new(
@@ -3632,22 +3881,24 @@ pub(crate) fn commit_transaction(
                             old_p_start + old_h.slot.rel_bounds.start,
                             old_p_start + old_h.slot.rel_bounds.end,
                         );
-                        let same_slot_span = same_start
+                        let same_slot_shape = old_h.slot.rel_bounds == slot.rel_bounds
+                            && old_h.slot.rel_holes == slot.rel_holes
+                            && old_h.slot.host_delim == slot.host_delim
+                            && old_h.slot.trim_outer_ws == slot.trim_outer_ws;
+                        let same_slot_span = slot_live
+                            && same_start
                             && !slot.linked_prev
                             && !slot.linked_next
                             && !old_h.slot.linked_prev
                             && !old_h.slot.linked_next
-                            && old_h.slot.rel_bounds == slot.rel_bounds
-                            && old_h.slot.rel_holes == slot.rel_holes
-                            && old_h.slot.host_delim == slot.host_delim
+                            && same_slot_shape
                             && !old_h.cache.was_pruned
                             && old_h.cache.lex.rel_max_read_to <= rel_len
                             && !edits_meet_bounds(&input.pos_map.edits, Some(old_hb), Some(new_hb));
-                        let same_local_slot = same_piece_text
+                        let same_local_slot = slot_live
+                            && same_piece_text
                             && !old_h.cache.was_pruned
-                            && old_h.slot.rel_bounds == slot.rel_bounds
-                            && old_h.slot.rel_holes == slot.rel_holes
-                            && old_h.slot.host_delim == slot.host_delim;
+                            && same_slot_shape;
                         let cache = if same_local_slot || same_slot_span {
                             if !same_slot_span {
                                 all_slots_clean = false;
@@ -3656,12 +3907,9 @@ pub(crate) fn commit_transaction(
                         } else {
                             all_slots_clean = false;
                             init_slot_cache(
-                                &input.new_text,
-                                table,
-                                new_doc_len,
-                                new_p_start,
-                                &skel,
-                                slot,
+                                (&input.new_text, table, new_doc_len),
+                                (new_p_start, &skel),
+                                (slot, slot_live),
                                 &blank_cache,
                             )
                             .0
@@ -3677,12 +3925,9 @@ pub(crate) fn commit_transaction(
                             host_id: ids.alloc_host(),
                             slot: slot.clone(),
                             cache: init_slot_cache(
-                                &input.new_text,
-                                table,
-                                new_doc_len,
-                                new_p_start,
-                                &skel,
-                                slot,
+                                (&input.new_text, table, new_doc_len),
+                                (new_p_start, &skel),
+                                (slot, slot_live),
                                 &blank_cache,
                             )
                             .0,
@@ -3694,7 +3939,7 @@ pub(crate) fn commit_transaction(
                 all_slots_clean = false;
                 init_initial_hosts(
                     (&input.new_text, table, new_doc_len),
-                    (new_p_start, &skel),
+                    (new_p_start, &skel, piece_base_cells),
                     ids,
                     &blank_cache,
                     None,
@@ -3772,7 +4017,18 @@ pub(crate) fn commit_transaction(
         }
         if w.start_old > 0 && new_sp.start > 0 {
             if let Some(prev_rec) = prior_tree.piece_item(w.start_old - 1) {
-                if prev_rec.hosts.iter().any(|h| h.cache.fused_next) {
+                let prev_linked_next = prev_rec.hosts.last().is_some_and(|h| h.slot.linked_next);
+                let was_linked_prev = prior_tree
+                    .piece_item(w.start_old)
+                    .and_then(|r| r.hosts.first())
+                    .is_some_and(|h| h.slot.linked_prev);
+                let now_linked_prev = tree_for_orders
+                    .piece_item(new_sp.start)
+                    .and_then(|r| r.hosts.first())
+                    .is_some_and(|h| h.slot.linked_prev);
+                if prev_rec.hosts.iter().any(|h| h.cache.fused_next)
+                    || (prev_linked_next && was_linked_prev != now_linked_prev)
+                {
                     stale_block_pieces.insert(new_sp.start - 1);
                 }
             }
@@ -3874,6 +4130,9 @@ pub(crate) fn commit_transaction(
                     partner_owners.push(cb.open_owner);
                 }
                 for &(oo, _) in &lx.cross_unres_aims {
+                    partner_owners.push(oo);
+                }
+                for &(oo, _) in &lx.cross_unclosed_aims {
                     partner_owners.push(oo);
                 }
                 for u_item in &c_ref.delim_uses {
@@ -3998,6 +4257,13 @@ pub(crate) fn commit_transaction(
         }
     }
 
+    wake_row_cutoff_pieces(
+        table,
+        &tree_for_orders,
+        &new_splices,
+        &mut stale_block_pieces,
+    );
+
     let has_def_edits = idx_out.touched_key_count > 0;
     let cur_defs_epoch = input
         .prior
@@ -4118,9 +4384,11 @@ fn build_incremental_outcome(
     for old_sp in old_splices {
         let old_lo = old_sp.start.saturating_sub(1);
         let old_hi = (old_sp.end + 1).min(old_tree.piece_count());
-        for p in old_lo..old_hi {
-            if let Some(t) = old_tree.tile_of(p) {
-                cand_old_tiles.insert(t);
+        if old_lo < old_hi {
+            if let (Some(t_lo), Some(t_hi)) =
+                (old_tree.tile_of(old_lo), old_tree.tile_of(old_hi - 1))
+            {
+                cand_old_tiles.extend(t_lo..=t_hi);
             }
         }
     }
@@ -4129,9 +4397,11 @@ fn build_incremental_outcome(
     for new_sp in new_splices {
         let new_lo = new_sp.start.saturating_sub(1);
         let new_hi = (new_sp.end + 1).min(new_tree.piece_count());
-        for p in new_lo..new_hi {
-            if let Some(t) = new_tree.tile_of(p) {
-                cand_new_tiles.insert(t);
+        if new_lo < new_hi {
+            if let (Some(t_lo), Some(t_hi)) =
+                (new_tree.tile_of(new_lo), new_tree.tile_of(new_hi - 1))
+            {
+                cand_new_tiles.extend(t_lo..=t_hi);
             }
         }
     }
@@ -4142,6 +4412,17 @@ fn build_incremental_outcome(
     {
         if let Some(t) = new_tree.tile_of(p) {
             cand_new_tiles.insert(t);
+        }
+        if let Some(rec) = new_tree.piece_item(p) {
+            if let Some(&old_ord) = prior.relations.owner_order(rec.owner_id) {
+                if let Some((old_p, _, old_rec)) = old_tree.piece_at_order_key(old_ord) {
+                    if old_rec.owner_id == rec.owner_id {
+                        if let Some(ot) = old_tree.tile_of(old_p) {
+                            cand_old_tiles.insert(ot);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4729,7 +5010,7 @@ impl PartialEq for FusedEvStream {
 impl Eq for FusedEvStream {}
 
 fn append_leaf_txt(
-    store: &TextStore,
+    (store, table): (&TextStore, &PhaseTable),
     rec: &PieceRecord,
     piece_pos: usize,
     piece_raw: &mut Option<Vec<u8>>,
@@ -4744,8 +5025,25 @@ fn append_leaf_txt(
         }
         return (lo, arena.len());
     }
+    let rule_spec = (trec.rule_or_depth != 0)
+        .then(|| table.spec_of(RuleId(trec.rule_or_depth)))
+        .flatten();
+    let is_inline_delim_rule = rule_spec.is_none_or(|s| {
+        matches!(
+            s.phase,
+            Phase::InlineLexical | Phase::Bracket | Phase::Delimiter | Phase::PostText
+        )
+    });
+    let is_unpaired_delim = is_inline_delim_rule
+        && (trec
+            .tag
+            .as_delimiter()
+            .is_some_and(|(_, st)| st != MarkState::Paired)
+            || (clean_fl & crate::kernel::probe::LONE_DELIM_LEAF) != 0);
+    let is_blank_space_rule = rule_spec.is_some_and(|s| s.semantic.role == ElemRole::BlankLine);
     let need_txt = matches!(trec.tag, RecTag::CONTENT | RecTag::LITERAL)
-        || (trec.tag == RecTag::SPACE && clean_fl != 0);
+        || (trec.tag == RecTag::SPACE && clean_fl != 0 && !is_blank_space_rule)
+        || is_unpaired_delim;
     if !need_txt || trec.rel_start >= trec.rel_end {
         return (lo, lo);
     }
@@ -4819,128 +5117,184 @@ fn frame_closes_on_piece(
     false
 }
 
+struct OpenEvStack {
+    runs: Vec<((usize, bool, bool, bool), usize)>,
+}
+
+impl OpenEvStack {
+    const fn new() -> Self {
+        Self { runs: Vec::new() }
+    }
+    fn push_n(&mut self, item: (usize, bool, bool, bool), count: usize) {
+        if count == 0 {
+            return;
+        }
+        if item.0 == usize::MAX {
+            if let Some(top) = self.runs.last_mut() {
+                if top.0 == item {
+                    top.1 += count;
+                    return;
+                }
+            }
+        }
+        self.runs.push((item, count));
+    }
+    fn push(&mut self, item: (usize, bool, bool, bool)) {
+        self.push_n(item, 1);
+    }
+    fn last(&self) -> Option<&(usize, bool, bool, bool)> {
+        self.runs.last().map(|(item, _)| item)
+    }
+    fn pop(&mut self) -> Option<(usize, bool, bool, bool)> {
+        let top = self.runs.last_mut()?;
+        let out = top.0;
+        if top.1 > 1 {
+            top.1 -= 1;
+        } else {
+            self.runs.pop();
+        }
+        Some(out)
+    }
+}
+
+struct FusedTileCollector {
+    stream: FusedEvStream,
+    open_ev_stack: OpenEvStack,
+    path_hdr_d: usize,
+    shell_sc_d: usize,
+    rel_base: usize,
+    prev_no_eol: usize,
+    base_cells: usize,
+}
+
+impl FusedTileCollector {
+    fn new(
+        store: &TextStore,
+        tree: &TileTree,
+        tile_bounds: Bounds,
+        tp: &Range<usize>,
+        start_piece: usize,
+        table: &PhaseTable,
+    ) -> Self {
+        // `(ev_idx, is_path_shell, is_hdr_in_path, is_shell_sc)`
+        let mut open_ev_stack = OpenEvStack::new();
+        let mut path_hdr_d = 0usize;
+        let mut shell_sc_d = 0usize;
+        let mut rel_base = 0usize;
+        let mut prev_no_eol = 0usize;
+        let mut base_cells = 0usize;
+
+        if start_piece > tp.start {
+            if let Some((sub_pos, sub_rec)) = tree.piece_at(start_piece) {
+                rel_base = sub_pos.saturating_sub(tile_bounds.start);
+                base_cells = tree.cells_before(start_piece);
+                if let Some((prev_pos, prev_rec)) = tree.piece_at(start_piece - 1) {
+                    prev_no_eol =
+                        prev_pos.saturating_sub(tile_bounds.start) + prev_rec.skeleton.piece_no_eol;
+                }
+                let es = sub_rec.entry_state();
+                let push_leaf_seed = |lst: ElemState,
+                                      stack: &mut OpenEvStack,
+                                      hdr_d: &mut usize| {
+                    let l_pk = table
+                        .spec_of(lst.rule)
+                        .and_then(|s| s.block)
+                        .map(|b| (b.peer_kind)(lst));
+                    let is_hdr = l_pk == Some(BlockPeerKind::Header) && es.container_depth() > 0;
+                    let is_tbl = matches!(l_pk, Some(BlockPeerKind::Table { .. }));
+                    let is_raw_lines = matches!(l_pk, Some(BlockPeerKind::RawLines { .. }));
+                    let is_path_leaf = is_tbl
+                        || (is_raw_lines
+                            && tree
+                                .peer_group_around(
+                                    table,
+                                    tp.start,
+                                    es.container_depth(),
+                                    store.len_bytes(),
+                                )
+                                .is_some_and(|sc| sc.end_piece > tp.end));
+                    if is_hdr {
+                        *hdr_d += 1;
+                    }
+                    stack.push((usize::MAX, is_path_leaf, is_hdr, false));
+                };
+                open_ev_stack.push_n((usize::MAX, true, false, false), es.container_depth());
+                let base_rule = es.tape_leaf().map(|(st, _)| st.rule);
+                if let Some((bst, _)) = es.tape_leaf() {
+                    let opened_before_tile = tp.start > 0
+                        && tree
+                            .tail_peer_group_around(
+                                table,
+                                start_piece - 1,
+                                es.container_depth(),
+                                store.len_bytes(),
+                            )
+                            .is_some_and(|sc| sc.start_piece < tp.start);
+                    if opened_before_tile {
+                        open_ev_stack.push((usize::MAX, true, false, false));
+                    } else {
+                        push_leaf_seed(bst, &mut open_ev_stack, &mut path_hdr_d);
+                    }
+                }
+                if !es.slice.at_line_border {
+                    if let Some(sst) = es.slice.state {
+                        if Some(sst.rule) != base_rule {
+                            push_leaf_seed(sst, &mut open_ev_stack, &mut path_hdr_d);
+                        }
+                    }
+                    if let Some(sub_st) = es.slice.sub_state {
+                        let table_cols = sub_rec.active_table_cols(table);
+                        if table_cols.is_none_or(|cols| base_cells < cols) {
+                            push_leaf_seed(sub_st, &mut open_ev_stack, &mut path_hdr_d);
+                        }
+                    }
+                }
+                let sc_runs = tree.open_inline_sidecar_runs_at(table, tp.start, start_piece);
+                for (raw_sc, count) in sc_runs {
+                    let is_sc =
+                        raw_sc && (path_hdr_d > 0 || es.container_depth() > 0 || shell_sc_d > 0);
+                    if is_sc {
+                        shell_sc_d += count;
+                    }
+                    open_ev_stack.push_n((usize::MAX, false, false, is_sc), count);
+                }
+            }
+        }
+
+        Self {
+            stream: FusedEvStream {
+                events: Vec::new(),
+                arena: Vec::new(),
+            },
+            open_ev_stack,
+            path_hdr_d,
+            shell_sc_d,
+            rel_base,
+            prev_no_eol,
+            base_cells,
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn collect_fused_tile_events(
-    store: &TextStore,
-    tree: &TileTree,
-    tile_bounds: Bounds,
-    tp: Range<usize>,
-    sub_tp: Range<usize>,
-    table: &PhaseTable,
+fn extend_fused_tile_events(
+    col: &mut FusedTileCollector,
+    (store, tree, table): (&TextStore, &TileTree, &PhaseTable),
+    (tile_bounds, tp, sub_tp): (Bounds, &Range<usize>, Range<usize>),
     counters: &mut Counters,
-) -> FusedEvStream {
-    struct OpenEvStack {
-        runs: Vec<((usize, bool, bool, bool), usize)>,
+) {
+    if sub_tp.start >= sub_tp.end {
+        return;
     }
-    impl OpenEvStack {
-        const fn new() -> Self {
-            Self { runs: Vec::new() }
-        }
-        fn push_n(&mut self, item: (usize, bool, bool, bool), count: usize) {
-            if count == 0 {
-                return;
-            }
-            if item.0 == usize::MAX {
-                if let Some(top) = self.runs.last_mut() {
-                    if top.0 == item {
-                        top.1 += count;
-                        return;
-                    }
-                }
-            }
-            self.runs.push((item, count));
-        }
-        fn push(&mut self, item: (usize, bool, bool, bool)) {
-            self.push_n(item, 1);
-        }
-        fn last(&self) -> Option<&(usize, bool, bool, bool)> {
-            self.runs.last().map(|(item, _)| item)
-        }
-        fn pop(&mut self) -> Option<(usize, bool, bool, bool)> {
-            let top = self.runs.last_mut()?;
-            let out = top.0;
-            if top.1 > 1 {
-                top.1 -= 1;
-            } else {
-                self.runs.pop();
-            }
-            Some(out)
-        }
-    }
-
     counters.materialized_nodes += sub_tp.len();
-    let mut events: Vec<FusedTileEv> = Vec::new();
-    let mut arena: Vec<u8> = Vec::new();
-    // `(ev_idx, is_path_shell, is_hdr_in_path, is_shell_sc)`
-    let mut open_ev_stack = OpenEvStack::new();
-    let mut path_hdr_d = 0usize;
-    let mut shell_sc_d = 0usize;
-    let mut rel_base = 0usize;
-    let mut prev_no_eol = 0usize;
-    let mut base_cells = 0usize;
-
-    if sub_tp.start > tp.start {
-        if let Some((sub_pos, sub_rec)) = tree.piece_at(sub_tp.start) {
-            rel_base = sub_pos.saturating_sub(tile_bounds.start);
-            base_cells = tree.cells_before(sub_tp.start);
-            if let Some((prev_pos, prev_rec)) = tree.piece_at(sub_tp.start - 1) {
-                prev_no_eol =
-                    prev_pos.saturating_sub(tile_bounds.start) + prev_rec.skeleton.piece_no_eol;
-            }
-            let es = sub_rec.entry_state();
-            let push_leaf_seed = |lst: ElemState, stack: &mut OpenEvStack, hdr_d: &mut usize| {
-                let l_pk = table
-                    .spec_of(lst.rule)
-                    .and_then(|s| s.block)
-                    .map(|b| (b.peer_kind)(lst));
-                let is_hdr = l_pk == Some(BlockPeerKind::Header) && es.container_depth() > 0;
-                let is_tbl = matches!(l_pk, Some(BlockPeerKind::Table { .. }));
-                if is_hdr {
-                    *hdr_d += 1;
-                }
-                stack.push((usize::MAX, is_tbl, is_hdr, false));
-            };
-            open_ev_stack.push_n((usize::MAX, true, false, false), es.container_depth());
-            let base_rule = es.tape_leaf().map(|(st, _)| st.rule);
-            if let Some((bst, _)) = es.tape_leaf() {
-                let opened_before_tile = tree
-                    .tail_peer_group_around(
-                        table,
-                        sub_tp.start - 1,
-                        es.container_depth(),
-                        store.len_bytes(),
-                    )
-                    .is_some_and(|sc| sc.start_piece < tp.start);
-                if opened_before_tile {
-                    open_ev_stack.push((usize::MAX, true, false, false));
-                } else {
-                    push_leaf_seed(bst, &mut open_ev_stack, &mut path_hdr_d);
-                }
-            }
-            if !es.slice.at_line_border {
-                if let Some(sst) = es.slice.state {
-                    if Some(sst.rule) != base_rule {
-                        push_leaf_seed(sst, &mut open_ev_stack, &mut path_hdr_d);
-                    }
-                }
-                if let Some(sub_st) = es.slice.sub_state {
-                    let table_cols = sub_rec.active_table_cols(table);
-                    if table_cols.is_none_or(|cols| base_cells < cols) {
-                        push_leaf_seed(sub_st, &mut open_ev_stack, &mut path_hdr_d);
-                    }
-                }
-            }
-            let sc_runs = tree.open_inline_sidecar_runs_at(table, tp.start, sub_tp.start);
-            for (raw_sc, count) in sc_runs {
-                let is_sc =
-                    raw_sc && (path_hdr_d > 0 || es.container_depth() > 0 || shell_sc_d > 0);
-                if is_sc {
-                    shell_sc_d += count;
-                }
-                open_ev_stack.push_n((usize::MAX, false, false, is_sc), count);
-            }
-        }
-    }
+    let mut events = core::mem::take(&mut col.stream.events);
+    let mut arena = core::mem::take(&mut col.stream.arena);
+    let mut open_ev_stack = core::mem::replace(&mut col.open_ev_stack, OpenEvStack::new());
+    let mut path_hdr_d = col.path_hdr_d;
+    let mut shell_sc_d = col.shell_sc_d;
+    let mut rel_base = col.rel_base;
+    let mut prev_no_eol = col.prev_no_eol;
+    let mut base_cells = col.base_cells;
 
     for (offset_i, rec) in tree.records(sub_tp.start).take(sub_tp.len()).enumerate() {
         if offset_i == 0 {
@@ -4959,6 +5313,7 @@ fn collect_fused_tile_events(
         let mut cell_ord = base_cells + usize::from(in_mid_cell);
         let mut excess_cell_depth =
             usize::from(in_mid_cell && table_cols.is_some_and(|cols| base_cells >= cols));
+        let mut cur_cont_d = rec.entry_state().container_depth();
 
         for (t_idx, trec) in rec.tape.iter().enumerate() {
             let tag = trec.tag;
@@ -5008,7 +5363,14 @@ fn collect_fused_tile_events(
                 }
 
                 let is_cont = spec_opt.is_some_and(|s| s.phase == Phase::Container);
+                let enter_cont_d = cur_cont_d;
+                if is_cont {
+                    cur_cont_d += 1;
+                }
                 let is_tbl = matches!(pk_opt, Some(BlockPeerKind::Table { .. }));
+                let is_raw_lines = matches!(pk_opt, Some(BlockPeerKind::RawLines { .. }));
+                let is_def_body = matches!(pk_opt, Some(BlockPeerKind::DefBody));
+                let is_def_term = matches!(pk_opt, Some(BlockPeerKind::DefTerm));
                 let is_hdr = pk_opt == Some(BlockPeerKind::Header);
                 let is_sidecar_meta = !is_hdr
                     && spec_opt.is_some_and(|s| {
@@ -5016,22 +5378,40 @@ fn collect_fused_tile_events(
                             || (s.semantic.role == ElemRole::InlineSidecar && st.flag != 0)
                     });
 
-                let is_path_shell = (is_cont && !frame_closes_on_piece(tree, p_idx, rec, t_idx))
+                let open_past_piece =
+                    (is_cont || is_raw_lines) && !frame_closes_on_piece(tree, p_idx, rec, t_idx);
+                let open_at_tile_eof = tp.end == tree.piece_count()
+                    && tree.piece_item(tp.end - 1).is_some_and(|last_r| {
+                        if is_cont {
+                            last_r.exit_state().container_depth() > enter_cont_d
+                        } else {
+                            last_r.exit_state().tape_leaf().is_some()
+                        }
+                    });
+                let open_past_tile = open_past_piece
+                    && (is_last_p
+                        || open_at_tile_eof
+                        || if is_cont {
+                            tree.container_scope_at(table, p_idx, enter_cont_d, store.len_bytes())
+                                .is_some_and(|sc| sc.end_piece > tp.end)
+                        } else {
+                            tree.peer_group_around(table, p_idx, enter_cont_d, store.len_bytes())
+                                .is_some_and(|sc| sc.end_piece > tp.end)
+                        });
+                let in_multi_def = (is_def_body || is_def_term)
+                    && tree
+                        .def_group_around(table, p_idx, enter_cont_d, store.len_bytes())
+                        .is_some_and(|sc| sc.start_piece < tp.start || sc.end_piece > tp.end);
+                let is_path_shell = open_past_tile
+                    || (is_def_body && in_multi_def)
                     || (is_tbl
                         && (tp.len() > 1
                             || tree
-                                .peer_group_around(
-                                    table,
-                                    p_idx,
-                                    rec.entry_state().container_depth(),
-                                    store.len_bytes(),
-                                )
+                                .peer_group_around(table, p_idx, enter_cont_d, store.len_bytes())
                                 .is_some_and(|sc| {
                                     sc.end_piece.saturating_sub(sc.start_piece) > 1
                                 })));
-                let parent_is_path = open_ev_stack
-                    .last()
-                    .map_or(rec.entry_state().container_depth() > 0, |top| top.1);
+                let parent_is_path = open_ev_stack.last().map_or(enter_cont_d > 0, |top| top.1);
                 let is_hdr_in_path = is_hdr && parent_is_path;
                 let is_shell_sc =
                     is_sidecar_meta && (path_hdr_d > 0 || parent_is_path || shell_sc_d > 0);
@@ -5043,29 +5423,36 @@ fn collect_fused_tile_events(
                     shell_sc_d += 1;
                 }
 
-                let mask_shell_meta = is_path_shell || is_hdr_in_path || is_shell_sc;
+                let mask_shell_meta =
+                    is_path_shell || is_hdr_in_path || is_shell_sc || (is_def_term && in_multi_def);
+                let cst = spec_opt
+                    .and_then(|s| s.block)
+                    .map_or(st, |b| (b.canonical_tile_state)(st));
                 let ev_idx = events.len();
-                let (aux_txt, aux_txt2, aux_att) = if !mask_shell_meta && st.aux != NONE_LINK {
+                let (aux_txt, aux_txt2, aux_att) = if mask_shell_meta || st.aux == NONE_LINK {
+                    (None, None, None)
+                } else if (st.aux & (1u32 << 31)) != 0 {
+                    let attr_idx = (st.aux & !(1u32 << 31)) as usize;
+                    (None, None, rec.aux.attrs.get(attr_idx).cloned())
+                } else {
                     (
                         rec.aux.texts.get(st.aux as usize).cloned(),
                         ((st.flag >> 8) != 0)
                             .then(|| rec.aux.texts.get((st.aux as usize) + 1).cloned())
                             .flatten(),
-                        rec.aux.attrs.get(st.aux as usize).cloned(),
+                        None,
                     )
-                } else {
-                    (None, None, None)
                 };
                 events.push(FusedTileEv::Enter {
                     rel_start: rel_base + trec.rel_start as usize,
-                    rule: st.rule,
-                    flag: if mask_shell_meta { 0 } else { st.flag },
+                    rule: cst.rule,
+                    flag: if mask_shell_meta { 0 } else { cst.flag },
                     word_a: if (is_path_shell && !is_tbl) || is_hdr_in_path || is_shell_sc {
                         0
                     } else {
-                        st.word_a
+                        cst.word_a
                     },
-                    word_b: if mask_shell_meta { 0 } else { st.word_b },
+                    word_b: if mask_shell_meta { 0 } else { cst.word_b },
                     aux_txt,
                     aux_txt2,
                     aux_att,
@@ -5079,13 +5466,27 @@ fn collect_fused_tile_events(
                     excess_cell_depth -= 1;
                     continue;
                 }
+                let mut ex_rule = RuleId(trec.rule_or_depth);
+                if table
+                    .spec_of(ex_rule)
+                    .is_some_and(|s| s.phase == Phase::Container)
+                {
+                    cur_cont_d = cur_cont_d.saturating_sub(1);
+                }
                 let before_piece = (trec.flag & EXIT_BEFORE_PIECE) != 0;
                 if before_piece && p_idx == tp.start {
                     continue;
                 }
-                let mut ex_rule = RuleId(trec.rule_or_depth);
+                let is_inline_or_blank_exit = table.spec_of(ex_rule).is_some_and(|s| {
+                    matches!(
+                        s.semantic.role,
+                        ElemRole::Inline | ElemRole::InlineSidecar | ElemRole::BlankLine
+                    )
+                });
                 let rel_end = if before_piece {
                     prev_no_eol
+                } else if !is_inline_or_blank_exit {
+                    rel_base + (trec.rel_end as usize).min(rec.skeleton.piece_no_eol)
                 } else {
                     rel_base + trec.rel_end as usize
                 };
@@ -5099,20 +5500,19 @@ fn collect_fused_tile_events(
                         .get(trec.link as usize)
                         .is_some_and(|fst| fst.rule == ex_rule);
                 let skip_implicit_exit = is_last_p
+                    && is_path_or_inh
                     && ((rec.skeleton.built_at_eof
                         && table
                             .spec_of(ex_rule)
                             .is_some_and(|s| s.phase == Phase::Container))
                         || (rec.skeleton.built_at_eof
-                            && is_path_or_inh
                             && is_same_rule_exit
                             && !rec.skeleton.ended_with_blank
                             && (trec.rel_end as usize) >= rec.skeleton.piece_no_eol)
-                        || (is_path_or_inh
-                            && table
-                                .spec_of(ex_rule)
-                                .and_then(|s| s.block)
-                                .is_some_and(|b| b.shell_of.is_some())));
+                        || table
+                            .spec_of(ex_rule)
+                            .and_then(|s| s.block)
+                            .is_some_and(|b| b.shell_of.is_some()));
                 if skip_implicit_exit {
                     let has_close_delim = rec.tape.iter().any(|dr| {
                         dr.rule_or_depth == ex_rule.0
@@ -5146,10 +5546,19 @@ fn collect_fused_tile_events(
                 if (trec.flag & EXIT_FOLDED) != 0 {
                     if let Some(&fst) = rec.aux.states.get(trec.link as usize) {
                         ex_rule = fst.rule;
-                        let was_path = matched_enter.is_none_or(|(_, wp, _, _)| wp);
-                        if !was_path {
-                            folded_meta = Some((fst.flag, fst.word_a, fst.word_b));
-                        }
+                        let fst_hooks = table.spec_of(fst.rule).and_then(|s| s.block);
+                        let fst_pk = fst_hooks.map(|b| (b.peer_kind)(fst));
+                        let cfst = fst_hooks.map_or(fst, |b| (b.canonical_tile_state)(fst));
+                        let fst_multi_def = matches!(
+                            fst_pk,
+                            Some(BlockPeerKind::DefTerm | BlockPeerKind::DefBody)
+                        ) && tree
+                            .def_group_around(table, p_idx, cur_cont_d, store.len_bytes())
+                            .is_some_and(|sc| sc.start_piece < tp.start || sc.end_piece > tp.end);
+                        let mask_folded = matched_enter
+                            .is_none_or(|(_, wp, wh, ws)| wp || wh || ws)
+                            || fst_multi_def;
+                        let mut updated_enter = false;
                         if let Some((e_idx, false, _, _)) = matched_enter {
                             if let Some(FusedTileEv::Enter {
                                 rule,
@@ -5161,19 +5570,28 @@ fn collect_fused_tile_events(
                                 ..
                             }) = events.get_mut(e_idx)
                             {
-                                *rule = fst.rule;
-                                *flag = fst.flag;
-                                *word_a = fst.word_a;
-                                *word_b = fst.word_b;
-                                if fst.aux != NONE_LINK {
-                                    if let Some(ft) = rec.aux.texts.get(fst.aux as usize) {
-                                        *aux_txt = Some(ft.clone());
-                                    }
-                                    if let Some(fa) = rec.aux.attrs.get(fst.aux as usize) {
-                                        *aux_att = Some(fa.clone());
+                                *rule = cfst.rule;
+                                if !mask_folded {
+                                    *flag = cfst.flag;
+                                    *word_a = cfst.word_a;
+                                    *word_b = cfst.word_b;
+                                    if fst.aux != NONE_LINK {
+                                        if (fst.aux & (1u32 << 31)) != 0 {
+                                            let attr_idx = (fst.aux & !(1u32 << 31)) as usize;
+                                            if let Some(fa) = rec.aux.attrs.get(attr_idx) {
+                                                *aux_att = Some(fa.clone());
+                                            }
+                                        } else if let Some(ft) = rec.aux.texts.get(fst.aux as usize)
+                                        {
+                                            *aux_txt = Some(ft.clone());
+                                        }
                                     }
                                 }
+                                updated_enter = true;
                             }
+                        }
+                        if !mask_folded && !updated_enter {
+                            folded_meta = Some((cfst.flag, cfst.word_a, cfst.word_b));
                         }
                     }
                 }
@@ -5189,20 +5607,32 @@ fn collect_fused_tile_events(
             let rel_s = rel_base + trec.rel_start as usize;
             let rel_e = rel_base + trec.rel_end as usize;
             let clean_fl = trec.flag & !crate::kernel::probe::SPLIT_CONT_LEAF;
+            let in_path_top = open_ev_stack
+                .last()
+                .is_some_and(|&(_, was_path, _, _)| was_path);
             let leaf_is_shell_meta = in_excess_cell || shell_sc_d > 0 || {
                 let leaf_rule = RuleId(trec.rule_or_depth);
                 trec.rule_or_depth != 0
-                    && table
-                        .spec_of(leaf_rule)
-                        .and_then(|s| s.block)
-                        .is_some_and(|b| {
+                    && table.spec_of(leaf_rule).is_some_and(|s| {
+                        let is_path_mark =
+                            in_path_top && (tag == RecTag::LITERAL || tag.as_delimiter().is_some());
+                        if s.phase == Phase::Container && is_path_mark {
+                            return true;
+                        }
+                        s.block.is_some_and(|b| {
                             let leaf_pk = (b.peer_kind)(ElemState {
                                 rule: leaf_rule,
                                 ..ElemState::default()
                             });
                             matches!(leaf_pk, BlockPeerKind::Table { .. })
                                 || (path_hdr_d > 0 && leaf_pk == BlockPeerKind::Header)
+                                || (is_path_mark
+                                    && matches!(
+                                        leaf_pk,
+                                        BlockPeerKind::RawLines { fenced: true, .. }
+                                    ))
                         })
+                    })
             };
             if rel_s == rel_e && leaf_is_shell_meta {
                 continue;
@@ -5228,7 +5658,7 @@ fn collect_fused_tile_events(
                 (cur, cur)
             } else {
                 append_leaf_txt(
-                    store,
+                    (store, table),
                     rec,
                     piece_pos,
                     &mut piece_raw,
@@ -5237,15 +5667,10 @@ fn collect_fused_tile_events(
                     &mut arena,
                 )
             };
-            let can_fuse = if in_excess_cell {
-                tag == RecTag::CONTENT
-                    || ((trec.flag & crate::kernel::probe::SPLIT_CONT_LEAF) != 0
-                        && (tag == RecTag::SPACE || tag.as_delimiter().is_some()))
-            } else {
-                matches!(tag, RecTag::CONTENT | RecTag::LITERAL | RecTag::SPACE)
-                    || ((trec.flag & crate::kernel::probe::SPLIT_CONT_LEAF) != 0
-                        && tag.as_delimiter().is_some())
-            };
+            let can_fuse = tag == RecTag::CONTENT
+                || ((trec.flag & crate::kernel::probe::SPLIT_CONT_LEAF) != 0
+                    && (matches!(tag, RecTag::SPACE | RecTag::LITERAL)
+                        || tag.as_delimiter().is_some()));
             if can_fuse {
                 if let Some(FusedTileEv::Leaf {
                     rel_end: ref mut prev_e,
@@ -5284,7 +5709,105 @@ fn collect_fused_tile_events(
         rel_base += rec.piece_bytes();
         base_cells += rec.skeleton.row_cells;
     }
-    FusedEvStream { events, arena }
+    col.stream.events = events;
+    col.stream.arena = arena;
+    col.open_ev_stack = open_ev_stack;
+    col.path_hdr_d = path_hdr_d;
+    col.shell_sc_d = shell_sc_d;
+    col.rel_base = rel_base;
+    col.prev_no_eol = prev_no_eol;
+    col.base_cells = base_cells;
+}
+
+fn finish_fused_tile_events(
+    mut col: FusedTileCollector,
+    tree: &TileTree,
+    table: &PhaseTable,
+    tp: &Range<usize>,
+    end_piece: usize,
+) -> FusedEvStream {
+    if end_piece == tp.end
+        && tp.end > tp.start
+        && tree
+            .piece_item(tp.end - 1)
+            .is_some_and(|last_rec| last_rec.exit_state().ends_line())
+    {
+        if let Some(next_rec) = tree.piece_item(tp.end) {
+            for lead_rec in next_rec
+                .tape
+                .iter()
+                .take_while(|r| r.tag == RecTag::EXIT && (r.flag & EXIT_BEFORE_PIECE) != 0)
+            {
+                let mut ex_rule = RuleId(lead_rec.rule_or_depth);
+                let is_path_or_inh = col
+                    .open_ev_stack
+                    .last()
+                    .is_none_or(|&(_, was_path, _, _)| was_path);
+                let matched_enter = col.open_ev_stack.pop();
+                if let Some((_, _, was_hdr, was_sc)) = matched_enter {
+                    if was_hdr {
+                        col.path_hdr_d = col.path_hdr_d.saturating_sub(1);
+                    }
+                    if was_sc {
+                        col.shell_sc_d = col.shell_sc_d.saturating_sub(1);
+                    }
+                }
+                if is_path_or_inh {
+                    continue;
+                }
+                let mut folded_meta = None;
+                if (lead_rec.flag & EXIT_FOLDED) != 0 {
+                    if let Some(&fst) = next_rec.aux.states.get(lead_rec.link as usize) {
+                        ex_rule = fst.rule;
+                        let cfst = table
+                            .spec_of(fst.rule)
+                            .and_then(|s| s.block)
+                            .map_or(fst, |b| (b.canonical_tile_state)(fst));
+                        let mut updated_enter = false;
+                        if let Some((e_idx, false, _, _)) = matched_enter {
+                            if let Some(FusedTileEv::Enter {
+                                rule,
+                                flag,
+                                word_a,
+                                word_b,
+                                aux_txt,
+                                aux_att,
+                                ..
+                            }) = col.stream.events.get_mut(e_idx)
+                            {
+                                *rule = cfst.rule;
+                                *flag = cfst.flag;
+                                *word_a = cfst.word_a;
+                                *word_b = cfst.word_b;
+                                if fst.aux != NONE_LINK {
+                                    if (fst.aux & (1u32 << 31)) != 0 {
+                                        let attr_idx = (fst.aux & !(1u32 << 31)) as usize;
+                                        if let Some(fa) = next_rec.aux.attrs.get(attr_idx) {
+                                            *aux_att = Some(fa.clone());
+                                        }
+                                    } else if let Some(ft) =
+                                        next_rec.aux.texts.get(fst.aux as usize)
+                                    {
+                                        *aux_txt = Some(ft.clone());
+                                    }
+                                }
+                                updated_enter = true;
+                            }
+                        }
+                        if !updated_enter {
+                            folded_meta = Some((cfst.flag, cfst.word_a, cfst.word_b));
+                        }
+                    }
+                }
+                col.stream.events.push(FusedTileEv::Exit {
+                    rel_end: col.prev_no_eol,
+                    rule: ex_rule,
+                    folded_meta,
+                });
+            }
+        }
+    }
+    col.stream
 }
 
 fn same_immutable_head(
@@ -5424,57 +5947,56 @@ fn same_fused_tile_structure(
     let old_sub = (old_tp.start + trim_pref)..(old_tp.end - trim_suff);
     let new_sub = (new_tp.start + trim_pref)..(new_tp.end - trim_suff);
 
-    if old_sub.len() <= 4 && new_sub.len() <= 4 {
-        return collect_fused_tile_events(
-            old_store, old_tree, old_b, old_tp, old_sub, table, counters,
-        ) == collect_fused_tile_events(
-            new_store, new_tree, new_b, new_tp, new_sub, table, counters,
-        );
-    }
-
     let mut cur_old = old_sub.start;
     let mut cur_new = new_sub.start;
+    let mut cur_seam_matched = pref > 0;
     while cur_old < old_sub.end && cur_new < new_sub.end {
-        let head_old = collect_fused_tile_events(
-            old_store,
-            old_tree,
-            old_b,
-            old_tp.clone(),
-            cur_old..(cur_old + 1),
-            table,
-            counters,
-        );
-        let head_new = collect_fused_tile_events(
-            new_store,
-            new_tree,
-            new_b,
-            new_tp.clone(),
-            cur_new..(cur_new + 1),
-            table,
-            counters,
-        );
-        let head_n = head_old.events.len().min(head_new.events.len());
-        for idx in 0..head_n {
-            let is_tail_ev = idx + 1 == head_old.events.len() || idx + 1 == head_new.events.len();
-            if !same_immutable_head(
-                (&head_old, &head_old.events[idx]),
-                (&head_new, &head_new.events[idx]),
-                is_tail_ev,
-                has_folded,
-            ) {
-                return false;
-            }
-        }
+        let mut col_old =
+            FusedTileCollector::new(old_store, old_tree, old_b, &old_tp, cur_old, table);
+        let mut col_new =
+            FusedTileCollector::new(new_store, new_tree, new_b, &new_tp, cur_new, table);
+        let probe_len = 1 + usize::from(cur_seam_matched);
+        let (probed_old, probed_new) =
+            if old_sub.end - cur_old > probe_len && new_sub.end - cur_new > probe_len {
+                let p_end_old = cur_old + probe_len;
+                let p_end_new = cur_new + probe_len;
+                extend_fused_tile_events(
+                    &mut col_old,
+                    (old_store, old_tree, table),
+                    (old_b, &old_tp, cur_old..p_end_old),
+                    counters,
+                );
+                extend_fused_tile_events(
+                    &mut col_new,
+                    (new_store, new_tree, table),
+                    (new_b, &new_tp, cur_new..p_end_new),
+                    counters,
+                );
+                let head_n = col_old.stream.events.len().min(col_new.stream.events.len());
+                for idx in 0..head_n {
+                    let is_tail_ev = idx + 1 == col_old.stream.events.len()
+                        || idx + 1 == col_new.stream.events.len();
+                    if !same_immutable_head(
+                        (&col_old.stream, &col_old.stream.events[idx]),
+                        (&col_new.stream, &col_new.stream.events[idx]),
+                        is_tail_ev,
+                        has_folded,
+                    ) {
+                        return false;
+                    }
+                }
+                (p_end_old, p_end_new)
+            } else {
+                (cur_old, cur_new)
+            };
 
         let mut p_o = cur_old + 1;
         let mut p_n = cur_new + 1;
         let mut split_run: Option<(usize, usize, usize)> = None;
         while p_o < old_sub.end && p_n < new_sub.end {
             let rem = (old_sub.end - p_o).min(new_sub.end - p_n);
-            if rem >= 3
-                && old_tree.same_seal(p_o..(p_o + 3), new_tree, p_n..(p_n + 3)) == (true, true)
-            {
-                let mut r_lo = 3usize;
+            if old_tree.same_seal(p_o..(p_o + 1), new_tree, p_n..(p_n + 1)) == (true, true) {
+                let mut r_lo = 1usize;
                 let mut r_hi = rem;
                 while r_lo < r_hi {
                     let mid = (r_lo + r_hi).div_ceil(2);
@@ -5486,55 +6008,58 @@ fn same_fused_tile_structure(
                         r_hi = mid - 1;
                     }
                 }
-                split_run = Some((p_o, p_n, r_lo));
-                break;
+                let lo_seam = p_o;
+                let hi_seam = p_o + r_lo - 1;
+                if lo_seam + 1 < hi_seam {
+                    split_run = Some((lo_seam, p_n, r_lo));
+                    break;
+                }
+                p_o += r_lo;
+                p_n += r_lo;
+            } else {
+                p_o += 1;
+                p_n += 1;
             }
-            p_o += 1;
-            p_n += 1;
         }
 
         if let Some((ro, rn, run_len)) = split_run {
-            let win_old = collect_fused_tile_events(
-                old_store,
-                old_tree,
-                old_b,
-                old_tp.clone(),
-                cur_old..(ro + 1),
-                table,
+            let win_end_old = ro + 1;
+            let win_end_new = rn + 1;
+            extend_fused_tile_events(
+                &mut col_old,
+                (old_store, old_tree, table),
+                (old_b, &old_tp, probed_old..win_end_old),
                 counters,
             );
-            let win_new = collect_fused_tile_events(
-                new_store,
-                new_tree,
-                new_b,
-                new_tp.clone(),
-                cur_new..(rn + 1),
-                table,
+            extend_fused_tile_events(
+                &mut col_new,
+                (new_store, new_tree, table),
+                (new_b, &new_tp, probed_new..win_end_new),
                 counters,
             );
+            let win_old = finish_fused_tile_events(col_old, old_tree, table, &old_tp, win_end_old);
+            let win_new = finish_fused_tile_events(col_new, new_tree, table, &new_tp, win_end_new);
             if win_old != win_new {
                 return false;
             }
             cur_old = ro + run_len - 1;
             cur_new = rn + run_len - 1;
+            cur_seam_matched = true;
         } else {
-            return collect_fused_tile_events(
-                old_store,
-                old_tree,
-                old_b,
-                old_tp,
-                cur_old..old_sub.end,
-                table,
-                counters,
-            ) == collect_fused_tile_events(
-                new_store,
-                new_tree,
-                new_b,
-                new_tp,
-                cur_new..new_sub.end,
-                table,
+            extend_fused_tile_events(
+                &mut col_old,
+                (old_store, old_tree, table),
+                (old_b, &old_tp, probed_old..old_sub.end),
                 counters,
             );
+            extend_fused_tile_events(
+                &mut col_new,
+                (new_store, new_tree, table),
+                (new_b, &new_tp, probed_new..new_sub.end),
+                counters,
+            );
+            return finish_fused_tile_events(col_old, old_tree, table, &old_tp, old_sub.end)
+                == finish_fused_tile_events(col_new, new_tree, table, &new_tp, new_sub.end);
         }
     }
     cur_old == old_sub.end && cur_new == new_sub.end
@@ -5733,6 +6258,20 @@ fn collect_piece_containers(table: &PhaseTable, rec: &PieceRecord) -> Vec<(usize
     cands
 }
 
+fn piece_exited_inherited_leaf_before(rec: &PieceRecord) -> bool {
+    rec.entry_state().tape_leaf().is_some_and(|(st, _)| {
+        rec.skeleton
+            .block_tape
+            .iter()
+            .take_while(|tr| tr.tag != RecTag::ENTER && tr.tag != RecTag::HOST)
+            .any(|tr| {
+                tr.tag == RecTag::EXIT
+                    && (tr.flag & EXIT_BEFORE_PIECE) != 0
+                    && (tr.rule_or_depth == st.rule.0 || (tr.flag & EXIT_FOLDED) != 0)
+            })
+    })
+}
+
 /// Checks whether enclosing container opener shapes `(rel_opener_bounds, head_nodes)`,
 /// container tail-token extent coverage, or opener closure changed on `tile`.
 fn same_tile_opener_shape(
@@ -5752,7 +6291,6 @@ fn same_tile_opener_shape(
         let tile_end = tree
             .piece_at(tp.end.saturating_sub(1))
             .map_or(0, |(s, r)| s + r.piece_bytes());
-        let entry = first.entry_state();
         let cands = collect_piece_containers(table, first);
 
         let mut form = Vec::new();
@@ -5855,6 +6393,11 @@ fn same_tile_opener_shape(
             let Some(group) = group else {
                 continue;
             };
+            let anchor_rec = if slot_tag == 5 {
+                tree.piece_item(last_p).unwrap_or(first)
+            } else {
+                first
+            };
             let flow_st = tree
                 .piece_at(group.start_piece)
                 .and_then(|(op_s, op_r)| {
@@ -5865,8 +6408,15 @@ fn same_tile_opener_shape(
                         group.bounds.start.saturating_sub(op_s),
                     )
                 })
-                .or_else(|| find_flow_state_at_depth(table, first, scope_d, 0))
-                .or_else(|| entry.tape_leaf().map(|(st, _)| st));
+                .or_else(|| find_flow_state_at_depth(table, anchor_rec, scope_d, 0))
+                .or_else(|| {
+                    let a_es = anchor_rec.entry_state();
+                    (a_es.container_depth() == scope_d
+                        && anchor_rec.skeleton.kept_depth >= scope_d
+                        && !piece_exited_inherited_leaf_before(anchor_rec))
+                    .then(|| a_es.tape_leaf().map(|(st, _)| st))
+                    .flatten()
+                });
             let is_flow_cont = flow_st.is_some_and(|st| {
                 table
                     .spec_of(st.rule)
@@ -6128,7 +6678,7 @@ fn collect_sec_tokens(
                 } else if trec.rel_start < trec.rel_end {
                     scratch.clear();
                     let (lo, hi) = append_leaf_txt(
-                        store,
+                        (store, table),
                         rec,
                         p_start,
                         &mut piece_raw,
@@ -6152,7 +6702,7 @@ fn collect_sec_tokens(
     out
 }
 
-fn piece_block_enter_states(rec: &PieceRecord) -> Vec<(RuleId, u16, u32, u32)> {
+fn piece_block_enter_states(rec: &PieceRecord, table: &PhaseTable) -> Vec<(RuleId, u16, u32, u32)> {
     rec.skeleton
         .block_tape
         .iter()
@@ -6168,7 +6718,11 @@ fn piece_block_enter_states(rec: &PieceRecord) -> Vec<(RuleId, u16, u32, u32)> {
                     rule: RuleId(tr.rule_or_depth),
                     ..ElemState::default()
                 });
-            (st.rule, st.flag, st.word_a, st.word_b)
+            let cst = table
+                .spec_of(st.rule)
+                .and_then(|s| s.block)
+                .map_or(st, |b| (b.canonical_tile_state)(st));
+            (cst.rule, cst.flag, cst.word_a, cst.word_b)
         })
         .collect()
 }
@@ -6197,9 +6751,12 @@ fn piece_sidecar_form(rec: &PieceRecord, table: &PhaseTable) -> Vec<SidecarFormI
                 || (role == Some(ElemRole::InlineSidecar) && st.flag != 0)
                 || is_anc
             {
+                let cst = spec_opt
+                    .and_then(|s| s.block)
+                    .map_or(st, |b| (b.canonical_tile_state)(st));
                 out.push((
-                    st.rule,
-                    st.flag,
+                    cst.rule,
+                    cst.flag,
                     rec.aux.texts.to_vec(),
                     rec.aux.attrs.to_vec(),
                 ));
@@ -6217,7 +6774,7 @@ fn piece_sidecar_form(rec: &PieceRecord, table: &PhaseTable) -> Vec<SidecarFormI
     out
 }
 
-fn piece_folded_tail(rec: &PieceRecord) -> Vec<(RuleId, u16, u32, u32)> {
+fn piece_folded_tail(rec: &PieceRecord, table: &PhaseTable) -> Vec<(RuleId, u16, u32, u32)> {
     rec.skeleton
         .block_tape
         .iter()
@@ -6233,7 +6790,11 @@ fn piece_folded_tail(rec: &PieceRecord) -> Vec<(RuleId, u16, u32, u32)> {
                     rule: RuleId(tr.rule_or_depth),
                     ..ElemState::default()
                 });
-            (st.rule, st.flag, st.word_a, st.word_b)
+            let cst = table
+                .spec_of(st.rule)
+                .and_then(|s| s.block)
+                .map_or(st, |b| (b.canonical_tile_state)(st));
+            (cst.rule, cst.flag, cst.word_a, cst.word_b)
         })
         .collect()
 }
@@ -6299,7 +6860,23 @@ fn tile_folded_tail(
                         .is_none_or(|sc| sc.start_piece >= tp.start)
                 };
                 if opened_in_tile {
-                    out.push((st.rule, st.flag, st.word_a, st.word_b));
+                    let st_hooks = table.spec_of(st.rule).and_then(|s| s.block);
+                    let st_pk = st_hooks.map(|b| (b.peer_kind)(st));
+                    let cst = st_hooks.map_or(st, |b| (b.canonical_tile_state)(st));
+                    let mask_fl = matches!(
+                        st_pk,
+                        Some(
+                            BlockPeerKind::DefTerm
+                                | BlockPeerKind::DefBody
+                                | BlockPeerKind::Table { .. }
+                        )
+                    );
+                    out.push((
+                        cst.rule,
+                        if mask_fl { 0 } else { cst.flag },
+                        cst.word_a,
+                        cst.word_b,
+                    ));
                 }
             }
         }
@@ -6527,7 +7104,7 @@ fn compute_touched_parts(
         old_tree.piece_item(old_tp.end - 1),
         new_tree.piece_item(new_tp.end - 1),
     ) {
-        if piece_folded_tail(old_last) != piece_folded_tail(new_last) {
+        if piece_folded_tail(old_last, table) != piece_folded_tail(new_last, table) {
             return Box::new([new_bounds]);
         }
     }
@@ -6603,6 +7180,29 @@ fn compute_touched_parts(
         } else {
             suff = suff.saturating_sub(1);
         }
+    }
+
+    if pref > 0 && old_tp.start + pref < old_tp.end {
+        let old_mid_e = old_tp
+            .end
+            .saturating_sub(suff)
+            .max(old_tp.start + pref + 1)
+            .min(old_tp.end);
+        let old_snap = old_tree.snap_split_delim_pieces(&old_tp, old_tp.start + pref, old_mid_e);
+        pref = pref.min(old_snap.start - old_tp.start);
+    }
+    if suff > 0 && pref < old_tp.len().saturating_sub(suff) {
+        let old_mid_s = (old_tp.start + pref).min(old_tp.end);
+        let old_mid_e = old_tp.end - suff;
+        let old_snap = old_tree.snap_split_delim_pieces(&old_tp, old_mid_s, old_mid_e);
+        suff = suff.min(old_tp.end - old_snap.end);
+    }
+    if pref > 0 || suff > 0 {
+        let new_mid_s = new_tp.start + pref;
+        let new_mid_e = (new_tp.end - suff).max(new_mid_s + 1).min(new_tp.end);
+        let new_snap = new_tree.snap_split_delim_pieces(&new_tp, new_mid_s, new_mid_e);
+        pref = pref.min(new_snap.start - new_tp.start);
+        suff = suff.min(new_tp.end - new_snap.end);
     }
 
     // Expand `[mid_start_p .. mid_end_p)` across any enclosing multi-piece non-`Phase::Delimiter`
@@ -6773,7 +7373,7 @@ fn compute_touched_parts(
                 new_tree.piece_item(new_cl),
             ) {
                 (Some(oo), Some(no), Some(oc), Some(nc)) => {
-                    piece_block_enter_states(oo) == piece_block_enter_states(no)
+                    piece_block_enter_states(oo, table) == piece_block_enter_states(no, table)
                         && piece_sidecar_form(oc, table) == piece_sidecar_form(nc, table)
                 }
                 _ => false,

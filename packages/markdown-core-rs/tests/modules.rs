@@ -779,6 +779,36 @@ fn no_shadow_caches_or_linear_piece_walks_in_session() {
         }
     }
 
+    fn has_small_len_threshold(line_code: &str) -> Option<&str> {
+        let mut rest = line_code;
+        while let Some(pos) = rest.find(".len()") {
+            let after_len = &rest[pos + ".len()".len()..];
+            let rest_trim = after_len.trim_start();
+            for op in ["<=", ">=", "==", "!=", "<", ">"] {
+                if let Some(after_op) = rest_trim.strip_prefix(op) {
+                    let num_trim = after_op.trim_start();
+                    let num_end = num_trim
+                        .find(|c: char| !c.is_ascii_digit() && c != '_')
+                        .unwrap_or(num_trim.len());
+                    if num_end > 0 {
+                        let clean_num: String =
+                            num_trim[..num_end].chars().filter(|&c| c != '_').collect();
+                        if let Ok(val) = clean_num.parse::<usize>() {
+                            if val >= 2 {
+                                let span_len = (num_trim.as_ptr() as usize + num_end)
+                                    .saturating_sub(rest[pos..].as_ptr() as usize);
+                                return Some(&rest[pos..pos + span_len]);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            rest = after_len;
+        }
+        None
+    }
+
     for &file in SESSION_WALK_FILES {
         let raw_src = fs::read_to_string(root.join(file)).expect("session file");
         let clean = non_test_code(&raw_src);
@@ -791,6 +821,11 @@ fn no_shadow_caches_or_linear_piece_walks_in_session() {
                         "{file}:{line_num}: forbidden linear piece walk `{pat}`"
                     ));
                 }
+            }
+            if let Some(expr) = has_small_len_threshold(code_part) {
+                bad.push(format!(
+                    "{file}:{line_num}: forbidden cardinality threshold `{expr}`"
+                ));
             }
         }
     }

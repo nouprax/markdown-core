@@ -9,7 +9,11 @@ ABI of `src/ffi.rs`, and one message shape. The message is a projection
 of the [canonical AST contract](../specs/canonical-ast.json): record layouts
 are not listed here because they *are* the contract's kinds, values and
 fields, in the contract's order. Adding a field to a kind changes the wire the
-same way it changes every binding's model.
+same way it changes every binding's model. **MCB4** is an internal,
+co-versioned in-memory contract between `markdown-core-rs` and the bindings
+shipped from the same commit and release; messages are never persisted or
+exchanged across versions, so wire layout refinements travel atomically with
+every binding under the `MCB4` header.
 
 ## Ownership and lifetime
 
@@ -94,15 +98,17 @@ that names no feature or no base each fail with status `1`, failure `7`.
 session is closed, is read from any thread without a lock on the session, and
 is released on any thread with `markdown_core_snapshot_close`. Its readers
 return the document (status `0`), the text (status `3`), the tokens of one
-tile (status `4`) and the nodes of one tile (status `5`), and answer four
+tile or part (status `4`), the nodes of one tile or part (status `5`) and the
+table column slice of one tile or part (status `6`), and answer five
 questions without a message: the tile at an offset or of a diff's owner
 (`UINT32_MAX` for none), the partner of a token (tile in the upper 32 bits,
 token index in the lower; `UINT64_MAX` for none), the whole of a container
 of a tile's path (start in the upper 32 bits, end in the lower; `UINT64_MAX`
-for none), and the offset in the session's unit of a byte of the UTF-8 text
-(`UINT32_MAX` past the text or inside a character). Offsets in and out are
-in the session's unit, but the byte that `markdown_core_snapshot_unit_at`
-takes.
+for none), the zero-based table column index of a tile at an offset
+(`UINT32_MAX` outside any table row), and the offset in the session's unit of
+a byte of the UTF-8 text (`UINT32_MAX` past the text or inside a character).
+Offsets in and out are in the session's unit, but the byte that
+`markdown_core_snapshot_unit_at` takes.
 
 ## Primitives
 

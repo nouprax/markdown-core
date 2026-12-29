@@ -47,6 +47,7 @@ pub const SPEC: ElementSpec = ElementSpec {
         cont_prefix_bytes: ByteMask::of(b" \t>"),
         peer_kind,
         shell_of: Some(shell_of),
+        retains_tail_blanks: true,
         ..BlockHooks::simple(open, Some(cont))
     }),
     inline: None,

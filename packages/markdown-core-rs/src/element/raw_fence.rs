@@ -87,6 +87,19 @@ const fn accepts_block_attrs(state: ElemState) -> bool {
     (state.flag & 4) == 0
 }
 
+const fn canonical_tile_state(state: ElemState) -> ElemState {
+    let keep_bits = if (state.flag & 4) != 0 {
+        4 | 8
+    } else {
+        1 | 4 | 8
+    };
+    ElemState {
+        flag: state.flag & keep_bits,
+        word_a: 0,
+        ..state
+    }
+}
+
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::RAW_FLOW,
     name: "raw_flow",
@@ -110,6 +123,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     block: Some(BlockHooks {
         step_slice: Some(step_slice),
         peer_kind,
+        canonical_tile_state,
         accepts_block_attrs,
         shell_of: Some(shell_of),
         piece_literal: Some(|view, state, has_more| Some(piece_literal(view, state, has_more))),

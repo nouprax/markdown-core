@@ -368,6 +368,7 @@ pub struct BlockHostSlot {
     pub rel_holes: Box<[Bounds]>,
     pub rel_hole_leaves: Box<[PrefixLeaf]>,
     pub host_delim: Option<u8>,
+    pub trim_outer_ws: bool,
     pub linked_prev: bool,
     pub linked_next: bool,
     pub is_cell: bool,
@@ -408,6 +409,107 @@ pub struct BlockPieceSkeleton {
     pub rel_holes: Box<[Bounds]>,
     pub raw_seam: PieceSeam,
     pub host_slots: Box<[BlockHostSlot]>,
+}
+
+impl BlockPieceSkeleton {
+    /// Resolves the enclosing table column count when this skeleton contains table row cells.
+    #[must_use]
+    pub fn active_table_cols(&self, table: &PhaseTable) -> Option<usize> {
+        if let Some((_, cols)) = self.entry_state.row_slice_info(table) {
+            return Some(cols as usize);
+        }
+        if let Some((st, _)) = self.entry_state.leaf {
+            if let Some(BlockPeerKind::Table { cols }) = table
+                .spec_of(st.rule)
+                .and_then(|s| s.block)
+                .map(|b| (b.peer_kind)(st))
+            {
+                return Some(cols as usize);
+            }
+        }
+        for trec in &self.block_tape {
+            let st_opt = if trec.tag == RecTag::ENTER
+                || (trec.tag == RecTag::EXIT && (trec.flag & EXIT_FOLDED) != 0)
+            {
+                self.block_aux.states.get(trec.link as usize).copied()
+            } else {
+                None
+            };
+            if let Some(st) = st_opt {
+                if let Some(pk) = table
+                    .spec_of(st.rule)
+                    .and_then(|s| s.block)
+                    .map(|b| (b.peer_kind)(st))
+                {
+                    match pk {
+                        BlockPeerKind::Table { cols } => return Some(cols as usize),
+                        BlockPeerKind::TableRow { .. } if st.word_a > 0 => {
+                            return Some(st.word_a as usize);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for st_opt in self.entry_state.peers_at_depth.iter().rev() {
+            if let Some(st) = *st_opt {
+                if let Some(BlockPeerKind::Table { cols }) = table
+                    .spec_of(st.rule)
+                    .and_then(|s| s.block)
+                    .map(|b| (b.peer_kind)(st))
+                {
+                    return Some(cols as usize);
+                }
+            }
+        }
+        None
+    }
+
+    /// True if `host_slots[slot_idx]` materializes in the AST (i.e. is not an excess table cell `>= table_cols`).
+    #[must_use]
+    pub fn slot_is_live(&self, table: &PhaseTable, base_cells: usize, slot_idx: usize) -> bool {
+        let Some(slot) = self.host_slots.get(slot_idx) else {
+            return false;
+        };
+        if !slot.is_cell {
+            return true;
+        }
+        let Some(limit) = self.active_table_cols(table) else {
+            return true;
+        };
+        let t_pos = (slot.tape_pos as usize).min(self.block_tape.len());
+        let mut cur_col = base_cells;
+        for trec in &self.block_tape[..t_pos] {
+            if trec.tag == RecTag::ENTER {
+                let pk = table
+                    .spec_of(RuleId(trec.rule_or_depth))
+                    .and_then(|s| s.block)
+                    .map(|b| {
+                        (b.peer_kind)(ElemState {
+                            rule: RuleId(trec.rule_or_depth),
+                            ..ElemState::default()
+                        })
+                    });
+                if matches!(pk, Some(BlockPeerKind::TableRow { .. })) {
+                    cur_col = 0;
+                }
+            } else if trec.tag == RecTag::EXIT && (trec.flag & EXIT_BEFORE_PIECE) == 0 {
+                let pk = table
+                    .spec_of(RuleId(trec.rule_or_depth))
+                    .and_then(|s| s.block)
+                    .map(|b| {
+                        (b.peer_kind)(ElemState {
+                            rule: RuleId(trec.rule_or_depth),
+                            ..ElemState::default()
+                        })
+                    });
+                if matches!(pk, Some(BlockPeerKind::TableCell)) {
+                    cur_col += 1;
+                }
+            }
+        }
+        cur_col < limit
+    }
 }
 
 /// Persistent `L4` subtree of untouched unveiled [`PieceRecord`]s folded underneath one
@@ -483,12 +585,13 @@ impl PieceRecord {
         buf: &mut AssembleBuf,
     ) -> Self {
         let piece_bytes = skeleton.piece_bytes;
+        let piece_no_eol = skeleton.piece_no_eol.min(piece_bytes);
         let mut extra_states = 0usize;
         let mut extra_texts = 0usize;
         let mut extra_attrs = 0usize;
         let mut host_recs = 0usize;
         for h_item in &hosts {
-            let (h_recs, h_states) = count_host_splice(h_item, piece_bytes);
+            let (h_recs, h_states) = count_host_splice(h_item, (piece_bytes, piece_no_eol));
             host_recs += h_recs;
             extra_states += h_states;
             extra_texts += h_item.cache.out_texts.len();
@@ -521,7 +624,7 @@ impl PieceRecord {
             while host_idx < hosts.len() && (hosts[host_idx].slot.tape_pos as usize) == b_idx {
                 splice_host_cache_into_tape(
                     &hosts[host_idx],
-                    piece_bytes,
+                    (piece_bytes, piece_no_eol),
                     &mut tape,
                     (&mut aux_states, &mut aux_texts, &mut aux_attrs),
                     (&mut buf.enter_stack, &mut buf.delim_stack),
@@ -537,7 +640,7 @@ impl PieceRecord {
         while host_idx < hosts.len() {
             splice_host_cache_into_tape(
                 &hosts[host_idx],
-                piece_bytes,
+                (piece_bytes, piece_no_eol),
                 &mut tape,
                 (&mut aux_states, &mut aux_texts, &mut aux_attrs),
                 (&mut buf.enter_stack, &mut buf.delim_stack),
@@ -739,7 +842,7 @@ impl PieceRecord {
         let piece_mark =
             compute_piece_mark(piece_bytes, skeleton.text_hash, &tape_box, &aux, &hosts);
         let piece_seal = Seal::of(piece_bytes, piece_mark);
-        let at_tile_border = skeleton.exit_state.slice.is_line_start();
+        let at_tile_border = skeleton.exit_state.ends_line();
         let tiles = TileSpanStats::of_piece(inline_net, at_tile_border);
         let entry_depth = skeleton.entry_state.container_depth();
         let drop = entry_depth.saturating_sub(skeleton.held_depth) as u32;
@@ -805,13 +908,24 @@ impl PieceRecord {
     /// Attaches a [`FoldedVeilSubtree`] to an assembled veiled-middle [`PieceRecord`].
     #[must_use]
     pub fn with_folded_veil(mut self, folded: FoldedVeilSubtree) -> Self {
-        let sub_has_defs = folded.subtree.stats().is_some_and(|s| s.has_named_defs);
+        let sub_stats = folded.subtree.stats();
+        let sub_has_defs = sub_stats.is_some_and(|s| s.has_named_defs);
+        if let Some(sub_last_ord) = sub_stats.and_then(|s| s.last_order) {
+            self.cached_stats.last_order = Some(self.order_key.max(sub_last_ord));
+        }
         self.folded_veil = Some(folded);
         self.cached_stats.has_folded_veil = true;
         self.cached_stats.all_veil_foldable = false;
         self.cached_stats.has_named_defs |= sub_has_defs;
         self.cached_stats.has_cross_bra_opens = false;
         self
+    }
+
+    /// Upper [`OrderKey`] owned by this piece (`sub_last.order_key` when wrapping a [`FoldedVeilSubtree`]).
+    #[inline]
+    #[must_use]
+    pub fn max_order_key(&self) -> OrderKey {
+        self.cached_stats.last_order.unwrap_or(self.order_key)
     }
 
     /// Rebinds `order_key` in place (used during local Bender et al. tag-range re-spacing).
@@ -826,103 +940,13 @@ impl PieceRecord {
     /// Resolves the enclosing table column count when this piece contains table row cells.
     #[must_use]
     pub fn active_table_cols(&self, table: &PhaseTable) -> Option<usize> {
-        if let Some((_, cols)) = self.entry_state().row_slice_info(table) {
-            return Some(cols as usize);
-        }
-        if let Some((st, _)) = self.entry_state().leaf {
-            if let Some(BlockPeerKind::Table { cols }) = table
-                .spec_of(st.rule)
-                .and_then(|s| s.block)
-                .map(|b| (b.peer_kind)(st))
-            {
-                return Some(cols as usize);
-            }
-        }
-        let b_tape = &self.skeleton.block_tape;
-        let b_aux = &self.skeleton.block_aux;
-        for trec in b_tape {
-            let st_opt = if trec.tag == RecTag::ENTER
-                || (trec.tag == RecTag::EXIT && (trec.flag & EXIT_FOLDED) != 0)
-            {
-                b_aux.states.get(trec.link as usize).copied()
-            } else {
-                None
-            };
-            if let Some(st) = st_opt {
-                if let Some(pk) = table
-                    .spec_of(st.rule)
-                    .and_then(|s| s.block)
-                    .map(|b| (b.peer_kind)(st))
-                {
-                    match pk {
-                        BlockPeerKind::Table { cols } => return Some(cols as usize),
-                        BlockPeerKind::TableRow { .. } if st.word_a > 0 => {
-                            return Some(st.word_a as usize);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        for st_opt in self.entry_state().peers_at_depth.iter().rev() {
-            if let Some(st) = *st_opt {
-                if let Some(BlockPeerKind::Table { cols }) = table
-                    .spec_of(st.rule)
-                    .and_then(|s| s.block)
-                    .map(|b| (b.peer_kind)(st))
-                {
-                    return Some(cols as usize);
-                }
-            }
-        }
-        None
+        self.skeleton.active_table_cols(table)
     }
 
     /// True if `hosts[host_idx]` materializes in the AST (i.e. is not an excess table cell `>= table_cols`).
     #[must_use]
     pub fn host_is_live(&self, table: &PhaseTable, base_cells: usize, host_idx: usize) -> bool {
-        use crate::kernel::probe::BlockPeerKind;
-        let Some(host) = self.hosts.get(host_idx) else {
-            return false;
-        };
-        if !host.slot.is_cell {
-            return true;
-        }
-        let Some(limit) = self.active_table_cols(table) else {
-            return true;
-        };
-        let t_pos = (host.slot.tape_pos as usize).min(self.skeleton.block_tape.len());
-        let mut cur_col = base_cells;
-        for trec in &self.skeleton.block_tape[..t_pos] {
-            if trec.tag == RecTag::ENTER {
-                let pk = table
-                    .spec_of(RuleId(trec.rule_or_depth))
-                    .and_then(|s| s.block)
-                    .map(|b| {
-                        (b.peer_kind)(ElemState {
-                            rule: RuleId(trec.rule_or_depth),
-                            ..ElemState::default()
-                        })
-                    });
-                if matches!(pk, Some(BlockPeerKind::TableRow { .. })) {
-                    cur_col = 0;
-                }
-            } else if trec.tag == RecTag::EXIT && (trec.flag & EXIT_BEFORE_PIECE) == 0 {
-                let pk = table
-                    .spec_of(RuleId(trec.rule_or_depth))
-                    .and_then(|s| s.block)
-                    .map(|b| {
-                        (b.peer_kind)(ElemState {
-                            rule: RuleId(trec.rule_or_depth),
-                            ..ElemState::default()
-                        })
-                    });
-                if matches!(pk, Some(BlockPeerKind::TableCell)) {
-                    cur_col += 1;
-                }
-            }
-        }
-        cur_col < limit
+        host_idx < self.hosts.len() && self.skeleton.slot_is_live(table, base_cells, host_idx)
     }
 
     /// True if any live [`PieceHostSlot`] in this piece named a definition satisfying `pred`.
@@ -955,7 +979,10 @@ pub struct AssembleBuf {
     delim_stack: Vec<usize>,
 }
 
-fn count_host_splice(host: &PieceHostSlot, piece_bytes: usize) -> (usize, usize) {
+fn count_host_splice(
+    host: &PieceHostSlot,
+    (piece_bytes, piece_no_eol): (usize, usize),
+) -> (usize, usize) {
     let holes = &host.slot.rel_holes;
     let hole_leaves = &host.slot.rel_hole_leaves;
     let mut h_cur = 0usize;
@@ -1028,7 +1055,11 @@ fn count_host_splice(host: &PieceHostSlot, piece_bytes: usize) -> (usize, usize)
     }
     let covered_end = (host_base + host.cache.lex.piece_len).min(piece_bytes);
     let slot_end = host.slot.rel_bounds.end.min(piece_bytes);
-    if covered_end < slot_end {
+    let no_eol_end = piece_no_eol.clamp(covered_end, slot_end);
+    if covered_end < no_eol_end {
+        recs += 1;
+    }
+    if no_eol_end < slot_end {
         recs += 1;
     }
     (recs, states)
@@ -1037,7 +1068,7 @@ fn count_host_splice(host: &PieceHostSlot, piece_bytes: usize) -> (usize, usize)
 #[allow(clippy::cast_possible_truncation)]
 fn splice_host_cache_into_tape(
     host: &PieceHostSlot,
-    piece_bytes: usize,
+    (piece_bytes, piece_no_eol): (usize, usize),
     tape: &mut Vec<TapeRec>,
     (aux_states, aux_texts, aux_attrs): (
         &mut Vec<ElemState>,
@@ -1211,9 +1242,20 @@ fn splice_host_cache_into_tape(
     }
     let covered_end = (host_base + host.cache.lex.piece_len).min(piece_bytes);
     let slot_end = host.slot.rel_bounds.end.min(piece_bytes);
-    if covered_end < slot_end {
+    let no_eol_end = piece_no_eol.clamp(covered_end, slot_end);
+    if covered_end < no_eol_end {
         tape.push(TapeRec {
             rel_start: covered_end as u32,
+            rel_end: no_eol_end as u32,
+            tag: RecTag::SPACE,
+            flag: 2,
+            rule_or_depth: 0,
+            link: NONE_LINK,
+        });
+    }
+    if no_eol_end < slot_end {
+        tape.push(TapeRec {
+            rel_start: no_eol_end as u32,
             rel_end: slot_end as u32,
             tag: RecTag::SPACE,
             flag: 2,
@@ -1356,44 +1398,9 @@ fn compute_piece_mark(
     aux: &TapeAux,
     hosts: &[PieceHostSlot],
 ) -> u64 {
-    let mut has_unclosed_fenced_open = false;
-    let mut has_local_non_attr = false;
-    if hosts.is_empty() {
-        for (t_idx, r) in tape.iter().enumerate() {
-            if r.tag == RecTag::ENTER {
-                let has_local_exit = tape.iter().any(|ex| {
-                    ex.tag == RecTag::EXIT
-                        && (ex.flag & EXIT_FOLDED) == 0
-                        && ex.link as usize == t_idx
-                });
-                if has_local_exit {
-                    let is_attr_sidecar = aux
-                        .states
-                        .get(r.link as usize)
-                        .is_some_and(|st| (st.aux & (1u32 << 31)) != 0);
-                    if !is_attr_sidecar {
-                        has_local_non_attr = true;
-                    }
-                } else {
-                    let r_id = r.rule_or_depth;
-                    if tape.iter().any(|d| {
-                        d.rule_or_depth == r_id
-                            && matches!(d.tag.as_delimiter(), Some((MarkRole::Open, _)))
-                    }) {
-                        has_unclosed_fenced_open = true;
-                    }
-                }
-            }
-        }
-    }
-    let is_multi_fenced_opener =
-        hosts.is_empty() && has_unclosed_fenced_open && !has_local_non_attr;
-
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
     h = mix_u64(h, piece_bytes as u64);
-    if !is_multi_fenced_opener {
-        h = mix_u64(h, text_hash);
-    }
+    h = mix_u64(h, text_hash);
     let has_exit_before = tape
         .iter()
         .any(|r| r.tag == RecTag::EXIT && (r.flag & EXIT_BEFORE_PIECE) != 0);
@@ -1454,7 +1461,7 @@ fn compute_piece_mark(
             | (u64::from(link_meta) << 32);
         h = mix_u64(h, meta);
         let _ = t_idx;
-        if rec.tag == RecTag::ENTER && !is_multi_fenced_opener {
+        if rec.tag == RecTag::ENTER {
             if let Some(&st) = aux.states.get(rec.link as usize) {
                 h = mix_state(h, st);
                 if st.aux != NONE_LINK {
@@ -1468,8 +1475,7 @@ fn compute_piece_mark(
                     }
                 }
             }
-        } else if !is_state_link && !is_pos_link && rec.link != NONE_LINK && !is_multi_fenced_opener
-        {
+        } else if !is_state_link && !is_pos_link && rec.link != NONE_LINK {
             if let Some(txt) = aux.texts.get(rec.link as usize) {
                 h = mix_str_bytes(h, txt);
             }
@@ -2625,7 +2631,7 @@ impl TileTree {
         let Some(place) = self.tree.place::<RowCells>(piece_index) else {
             return 0;
         };
-        if !place.item.entry_state().mid_row() {
+        if !place.item.entry_state().mid_row() || place.item.cached_stats.row.fresh {
             return 0;
         }
         place.before.cells
@@ -3372,7 +3378,7 @@ impl TileTree {
                     table,
                     min_cont_depth,
                     &item.entry_state().containers,
-                    &item.tape,
+                    (&item.tape, &item.aux),
                 ) {
                     found = Some(p_start + rel_u.min(item.skeleton.piece_no_eol));
                     return Walk::Stop;
@@ -4234,6 +4240,36 @@ impl TileTree {
         self.tree.stats().is_some_and(|s| s.has_folded_veil)
     }
 
+    /// Collects every piece index in `span` carrying a [`FoldedVeilSubtree`] in `O((1 + F) log B)`.
+    pub fn collect_folded_veils_in(&self, span: Range<usize>, out: &mut Vec<usize>) {
+        let lo = span.start.min(self.tree.count());
+        let hi = span.end.min(self.tree.count());
+        if lo >= hi {
+            return;
+        }
+        self.tree.walk(lo, &mut |visit| match visit {
+            Visit::Tree { stats, first, .. } => {
+                if first >= hi {
+                    Walk::Stop
+                } else if !stats.has_folded_veil {
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, index, .. } => {
+                if index >= hi {
+                    Walk::Stop
+                } else {
+                    if index >= lo && item.folded_veil.is_some() {
+                        out.push(index);
+                    }
+                    Walk::Pass
+                }
+            }
+        });
+    }
+
     #[must_use]
     pub fn slice_pieces(&self, span: Range<usize>) -> SumTree<PieceRecord> {
         self.tree.slice_range(span.start, span.end)
@@ -4528,11 +4564,18 @@ impl TileTree {
         let left_key = splice_span
             .start
             .checked_sub(1)
-            .and_then(|i| self.tree.item(i).map(|r| r.order_key));
+            .and_then(|i| self.tree.item(i).map(|r| r.max_order_key()));
         let right_key = self.tree.item(splice_span.end).map(|r| r.order_key);
         if let Some(bound) = OrderKey::checked_between(left_key, right_key, needed) {
             return (self.clone(), bound);
         }
+
+        let order_slot_count = |idx: usize| -> usize {
+            self.tree
+                .item(idx)
+                .and_then(|r| r.folded_veil.as_ref())
+                .map_or(1, |fv| fv.subtree.count().max(1))
+        };
 
         let count = self.tree.count();
         let mut lo_idx = splice_span.start;
@@ -4543,11 +4586,13 @@ impl TileTree {
             hi_idx = (hi_idx + step).min(count);
             let kept_left = lo_idx..splice_span.start;
             let kept_right = splice_span.end..hi_idx;
-            let total_items = kept_left.len() + needed + kept_right.len();
+            let left_slots: usize = kept_left.clone().map(order_slot_count).sum();
+            let right_slots: usize = kept_right.clone().map(order_slot_count).sum();
+            let total_items = left_slots + needed + right_slots;
             let bound_lo = lo_idx
                 .checked_sub(1)
                 .and_then(|i| self.tree.item(i))
-                .map_or(0u128, |r| r.order_key.to_u128());
+                .map_or(0u128, |r| r.max_order_key().to_u128());
             let bound_hi = self
                 .tree
                 .item(hi_idx)
@@ -4562,20 +4607,24 @@ impl TileTree {
                 let mut rebuilt_left = Vec::with_capacity(kept_left.len());
                 for idx in kept_left {
                     let rec = self.tree.item(idx).expect("left piece");
-                    let new_ord = all_orders[cursor];
-                    cursor += 1;
-                    rebind_piece_order_in_index(rec, new_ord, relations);
-                    rebuilt_left.push(Arc::new(rec.with_order_key(new_ord)));
+                    rebuilt_left.push(rebind_piece_orders(
+                        rec,
+                        &all_orders,
+                        &mut cursor,
+                        relations,
+                    ));
                 }
                 let bound: Vec<OrderKey> = all_orders[cursor..cursor + needed].to_vec();
                 cursor += needed;
                 let mut rebuilt_right = Vec::with_capacity(kept_right.len());
                 for idx in kept_right {
                     let rec = self.tree.item(idx).expect("right piece");
-                    let new_ord = all_orders[cursor];
-                    cursor += 1;
-                    rebind_piece_order_in_index(rec, new_ord, relations);
-                    rebuilt_right.push(Arc::new(rec.with_order_key(new_ord)));
+                    rebuilt_right.push(rebind_piece_orders(
+                        rec,
+                        &all_orders,
+                        &mut cursor,
+                        relations,
+                    ));
                 }
 
                 let tree_after_right = self.splice(splice_span.end..hi_idx, &rebuilt_right);
@@ -4586,6 +4635,40 @@ impl TileTree {
             step = step.saturating_mul(2);
         }
     }
+}
+
+fn rebind_piece_orders(
+    rec: &PieceRecord,
+    all_orders: &[OrderKey],
+    cursor: &mut usize,
+    relations: &mut RelationIndex,
+) -> Arc<PieceRecord> {
+    if let Some(ref fv) = rec.folded_veil {
+        let sub_len = fv.subtree.count();
+        if sub_len > 0 {
+            let first_ord = all_orders[*cursor];
+            let mut rebound_sub = Vec::with_capacity(sub_len);
+            for sub_off in 0..sub_len {
+                let ord = all_orders[*cursor];
+                *cursor += 1;
+                let item = fv.subtree.item(sub_off).expect("folded sub item");
+                rebind_piece_order_in_index(item, ord, relations);
+                rebound_sub.push(Arc::new(item.with_order_key(ord)));
+            }
+            rebind_piece_order_in_index(rec, first_ord, relations);
+            return Arc::new(
+                rec.with_order_key(first_ord)
+                    .with_folded_veil(FoldedVeilSubtree {
+                        defs_epoch: fv.defs_epoch,
+                        subtree: SumTree::from_items(&rebound_sub),
+                    }),
+            );
+        }
+    }
+    let new_ord = all_orders[*cursor];
+    *cursor += 1;
+    rebind_piece_order_in_index(rec, new_ord, relations);
+    Arc::new(rec.with_order_key(new_ord))
 }
 
 fn rebind_piece_order_in_index(
@@ -5212,9 +5295,15 @@ fn untrimmed_content_rel_end_opt(
     table: &PhaseTable,
     min_cont_depth: usize,
     init_containers: &[(ElemState, FlowKind)],
-    tape: &[TapeRec],
+    (tape, aux): (&[TapeRec], &TapeAux),
 ) -> Option<usize> {
     use crate::kernel::probe::ElemRole;
+    let cont_retains_blanks = |cr: RuleId| {
+        table
+            .spec_of(cr)
+            .and_then(|s| s.block)
+            .is_some_and(|b| b.retains_tail_blanks)
+    };
     let mut blank_depth = 0usize;
     let mut cont_stack: Vec<RuleId> = init_containers.iter().map(|&(st, _)| st.rule).collect();
     let mut fresh_cont_depth: Option<usize> = None;
@@ -5224,6 +5313,19 @@ fn untrimmed_content_rel_end_opt(
             let r = RuleId(rec.rule_or_depth);
             let spec_opt = table.spec_of(r);
             if spec_opt.is_some_and(|s| s.semantic.role == ElemRole::BlankLine) {
+                if blank_depth == 0
+                    && cont_stack
+                        .iter()
+                        .skip(min_cont_depth)
+                        .any(|&cr| cont_retains_blanks(cr))
+                {
+                    let word_a = aux
+                        .states
+                        .get(rec.link as usize)
+                        .map_or(0, |st| st.word_a as usize);
+                    let blank_end = (rec.rel_start as usize) + word_a;
+                    max_end = Some(max_end.map_or(blank_end, |m| m.max(blank_end)));
+                }
                 blank_depth += 1;
                 fresh_cont_depth = None;
             } else if spec_opt.is_some_and(|s| s.phase == Phase::Container) {
@@ -5255,11 +5357,7 @@ fn untrimmed_content_rel_end_opt(
                 let d = rec.rule_or_depth as usize;
                 d >= min_cont_depth
                     && ((fresh_cont_depth == Some(d) && rec.tag == RecTag::PREFIX)
-                        || cont_stack
-                            .get(d)
-                            .and_then(|&cr| table.spec_of(cr))
-                            .and_then(|s| s.block)
-                            .is_some_and(|b| !b.excludes_tail_blanks && b.wrap_shell.is_none()))
+                        || cont_stack.get(d).is_some_and(|&cr| cont_retains_blanks(cr)))
             } else {
                 (rec.tag == RecTag::CONTENT && rec.flag != 2)
                     || rec.tag == RecTag::LITERAL
@@ -5279,10 +5377,10 @@ fn untrimmed_content_rel_end(
     table: &PhaseTable,
     min_cont_depth: usize,
     init_containers: &[(ElemState, FlowKind)],
-    tape: &[TapeRec],
+    (tape, aux): (&[TapeRec], &TapeAux),
     fallback_no_eol: usize,
 ) -> usize {
-    untrimmed_content_rel_end_opt(table, min_cont_depth, init_containers, tape)
+    untrimmed_content_rel_end_opt(table, min_cont_depth, init_containers, (tape, aux))
         .unwrap_or(fallback_no_eol)
         .min(fallback_no_eol)
 }
@@ -5557,7 +5655,7 @@ pub fn compute_scope_and_balance(
                                     table,
                                     least_d,
                                     &entry.containers,
-                                    block_tape,
+                                    (block_tape, block_aux),
                                     open_end_pos,
                                 )
                             } else {
@@ -6549,11 +6647,17 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                 .or_else(|| rec.skeleton.host_slots.first().map(|s| (s, None)))
         };
 
-        let (mut rel_bounds, rel_holes, raw_prior) = match slot_opt {
-            Some((slot, cache_opt)) => (slot.rel_bounds, slot.rel_holes.to_vec(), cache_opt),
+        let (mut rel_bounds, rel_holes, trim_outer_ws, raw_prior) = match slot_opt {
+            Some((slot, cache_opt)) => (
+                slot.rel_bounds,
+                slot.rel_holes.to_vec(),
+                slot.trim_outer_ws,
+                cache_opt,
+            ),
             None => (
                 Bounds::new(0, p_bytes),
                 rec.skeleton.rel_holes.to_vec(),
+                true,
                 None,
             ),
         };
@@ -6619,6 +6723,7 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             }
         }
         let is_pure_plain = is_full_piece
+            && trim_outer_ws
             && abs_bounds.start < abs_bounds.end
             && clipped_holes.is_empty()
             && has_non_space
@@ -6630,6 +6735,7 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             bounds: abs_bounds,
             piece_mask: eff_mask,
             at_line_start: rec.entry_state().ends_line(),
+            trim_outer_ws,
             is_pure_plain,
             has_word_space,
             has_folded_veil: rec.folded_veil.is_some(),

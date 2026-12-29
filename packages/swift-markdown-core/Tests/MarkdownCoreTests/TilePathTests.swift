@@ -39,7 +39,7 @@ import Testing
         let session = try Session(row("|h") + row("|-") + row("|c"))
         defer { session.close() }
         let held = try session.snapshot()
-        #expect(held.tileCount == 2)
+        #expect(held.tileCount == 3)
         var slots: [Int?] = []
         var counts: [Int] = []
         for tile in 0..<held.tileCount {

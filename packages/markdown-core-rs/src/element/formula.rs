@@ -57,6 +57,14 @@ const fn flow_accepts_block_attrs(_: ElemState) -> bool {
     false
 }
 
+const fn canonical_flow_tile_state(state: ElemState) -> ElemState {
+    ElemState {
+        flag: state.flag & (1 | 8),
+        word_a: 0,
+        ..state
+    }
+}
+
 pub const FLOW_SPEC: ElementSpec = ElementSpec {
     id: RuleId::FORMULA_FLOW,
     name: "formula_flow",
@@ -81,6 +89,7 @@ pub const FLOW_SPEC: ElementSpec = ElementSpec {
     block: Some(BlockHooks {
         step_slice: Some(step_flow_slice),
         peer_kind: flow_peer_kind,
+        canonical_tile_state: canonical_flow_tile_state,
         accepts_block_attrs: flow_accepts_block_attrs,
         shell_of: Some(flow_shell_of),
         piece_literal: Some(|view, state, has_more| {

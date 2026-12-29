@@ -353,7 +353,7 @@ impl<'a> Reader<'a> {
             }
         } else {
             let first_end = first_start + first_rec.piece_bytes();
-            let ws = if bounds.start > first_start {
+            let ws = if bounds.start > first_start && bounds.start < first_end {
                 Self::folded_sub_bounds(
                     first_start,
                     first_rec,
@@ -363,13 +363,9 @@ impl<'a> Reader<'a> {
             } else {
                 raw_start
             };
-            let we = if bounds.end < raw_end {
-                Self::folded_sub_bounds(
-                    last_start,
-                    last_rec,
-                    Bounds::new(last_start, bounds.end.max(last_start)),
-                )
-                .map_or(raw_end, |sb| sb.end)
+            let we = if bounds.end > last_start && bounds.end < raw_end {
+                Self::folded_sub_bounds(last_start, last_rec, Bounds::new(last_start, bounds.end))
+                    .map_or(raw_end, |sb| sb.end)
             } else {
                 raw_end
             };
@@ -1007,15 +1003,19 @@ impl<'a> Reader<'a> {
 
         // Seed cross-piece inline frames open at `pieces.start` and resolve closing offsets
         // of any inline frames remaining open past `pieces.end` in `O((1 + k) log B)`.
+        let raw_end_b = last_start + last_rec.piece_bytes();
         let tile_span_opt = self
             .tree
             .tile_of(pieces.start)
             .and_then(|t| self.tree.tile_pieces(t));
         if let Some(ref tp) = tile_span_opt {
             if tp.start < pieces.start {
-                let inline_seeds =
-                    self.tree
-                        .open_inline_seeds_at(self.table, tp.start, pieces.start, win_start);
+                let inline_seeds = self.tree.open_inline_seeds_at(
+                    self.table,
+                    tp.start,
+                    pieces.start,
+                    raw_win_start,
+                );
                 for (st, aux_ref, start_b) in inline_seeds {
                     seeds.push(SeedFrame {
                         state: st,
@@ -1030,7 +1030,7 @@ impl<'a> Reader<'a> {
         let unwound_ends = if let Some(ref tp) = tile_span_opt {
             if pieces.end < tp.end {
                 self.tree
-                    .open_inline_ends_after(self.table, pieces.end, tp.end, win_bounds.end)
+                    .open_inline_ends_after(self.table, pieces.end, tp.end, raw_end_b)
             } else {
                 Vec::new()
             }
@@ -1040,7 +1040,6 @@ impl<'a> Reader<'a> {
 
         // 2. Collect window piece tapes (plus any leading `EXIT_BEFORE_PIECE` closers at `pieces.end`
         //    when the window ends at a line boundary) and run `TapeWalker::lower_window_mode`.
-        let raw_end_b = last_start + last_rec.piece_bytes();
         let first_end_b = raw_win_start + first_rec.piece_bytes();
         let head_rel_end = if pieces.len() == 1 {
             win_bounds.end.saturating_sub(win_bounds.start)

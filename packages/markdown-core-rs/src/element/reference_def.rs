@@ -95,6 +95,7 @@ fn scan_reference_def(
     bounds: Bounds,
     holes: crate::text::HoleSlice<'_>,
     allow_attrs: bool,
+    at_prose_end: bool,
 ) -> Result<ParsedRefDef, Miss> {
     let limit = bounds.end;
     let base_cur = store.cursor_in_with_holes(bounds, holes);
@@ -146,13 +147,17 @@ fn scan_reference_def(
     {
         match scan_title_cur(&base_cur, after_dest_ws, limit, false) {
             Ok(parsed_title) => {
-                let abs_end = parsed_title.end_pos;
                 max_read = max_read.max(parsed_title.read_to);
-                title_exhausted = parsed_title.exhausted;
-                let direct_eol = at_line_end_or_limit(store, abs_end, limit);
-                chosen_title = Some((parsed_title.value, Bounds::new(after_dest_ws, abs_end)));
-                pos_after_title = abs_end;
-                line_next_after_title = direct_eol;
+                if parsed_title.exhausted && !at_prose_end {
+                    title_exhausted = true;
+                } else {
+                    let abs_end = parsed_title.end_pos;
+                    title_exhausted = parsed_title.exhausted;
+                    let direct_eol = at_line_end_or_limit(store, abs_end, limit);
+                    chosen_title = Some((parsed_title.value, Bounds::new(after_dest_ws, abs_end)));
+                    pos_after_title = abs_end;
+                    line_next_after_title = direct_eol;
+                }
             }
             Err(Miss::Exhausted { read_to }) => {
                 max_read = max_read.max(read_to);
@@ -223,7 +228,7 @@ fn scan_reference_def(
         });
     }
 
-    if chosen_title.is_none() || eol_before_title {
+    if (!title_exhausted || at_prose_end) && (chosen_title.is_none() || eol_before_title) {
         if let Some(next_line) = dest_line_next {
             let raw_label = base_cur.slice_str(label_inner);
             return Ok(ParsedRefDef {
@@ -261,6 +266,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         Bounds::new(from, probe.line_bounds.end),
         probe.holes,
         allow_attrs,
+        !probe.prose_open,
     ) {
         Ok(def) => def,
         Err(miss) => return ProbeOutcome::Miss(miss),
